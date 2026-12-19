@@ -50,7 +50,8 @@ pub struct CollectOptions {
     /// base merged and of the older bases (see `store_index`). A round
     /// builds when the store has no base, when it doomed a pack, or when the
     /// deltas pass a rebuild limit ([`CollectOptions::index_rebuild_part`],
-    /// [`CollectOptions::index_rebuild_keys`]).
+    /// [`CollectOptions::index_rebuild_keys`]). On by default: the first
+    /// round of this build gives an older store its index (D8).
     pub index_build: bool,
     /// The target size of one shard run of the store index (D4): the build
     /// picks the shard bits so that a run is about this size.
@@ -73,7 +74,8 @@ impl Default for CollectOptions {
             max_packs: 4096,
             tombstone_grace: Duration::from_secs(24 * 60 * 60),
             sort_bytes: SORT_CHUNK_BYTES,
-            index_build: false,
+            // D8: the first round of this build gives a store its index.
+            index_build: true,
             index_shard_bytes: store_index::SHARD_TARGET,
             index_rebuild_part: 8,
             index_rebuild_keys: 64,

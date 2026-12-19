@@ -13,6 +13,11 @@
 //!   is gone (D-10). Lists have pages of a few packs, so consecutive commits
 //!   share pages, and a branch writer can die between the write of its list
 //!   objects and the swap that names them.
+//! - The store index (#709): an object that an index key names is no stray
+//!   snapshot object, no index object keeps a dead pack, and each entry of
+//!   the index that names a pack that is there names one that has the object.
+//!   A run with the index has branch writers that write a delta after each
+//!   commit and a collector with low rebuild limits.
 
 use super::sim::{Fate, Host, Sim};
 use super::{Rng, TestRefs, put_tree, read_all, root_of_with, shape};
@@ -56,6 +61,16 @@ pub fn options() -> CollectOptions {
         dead_one_of: u64::MAX,
         small_packs: 4,
         ..CollectOptions::default()
+    }
+}
+
+/// A round with the store index build on and low rebuild limits (D7): two
+/// delta keys start a rebuild.
+pub fn index_options() -> CollectOptions {
+    CollectOptions {
+        index_build: true,
+        index_rebuild_keys: 2,
+        ..options()
     }
 }
 
@@ -107,6 +122,12 @@ pub struct Log {
     /// Branch writers that died right after the write of a list object
     /// (D-10): before the swap that names it.
     pub list_crashes: u64,
+    /// Deltas of the store index that branch writers wrote.
+    pub deltas: u64,
+    /// Rounds that built a base of the store index, and the delta keys that
+    /// they merged.
+    pub index_builds: u64,
+    pub index_merged: u64,
 }
 
 pub type Shared = Arc<Mutex<Log>>;
@@ -249,6 +270,16 @@ pub fn adopter(host: Arc<Host>, log: Shared, seed: u64, rounds: u64) {
 
 /// Commits to one branch, many times.
 pub fn branch_writer(host: Arc<Host>, log: Shared, branch: &str, seed: u64, commits: u64) {
+    branch_writer_with(host, log, branch, seed, commits, false);
+}
+
+/// [`branch_writer`] that writes a delta of the store index after each
+/// commit (plan 57-09 moves this into the commit).
+pub fn delta_writer(host: Arc<Host>, log: Shared, branch: &str, seed: u64, commits: u64) {
+    branch_writer_with(host, log, branch, seed, commits, true);
+}
+
+fn branch_writer_with(host: Arc<Host>, log: Shared, branch: &str, seed: u64, commits: u64, deltas: bool) {
     let store = store(&host);
     let mut rng = Rng::new(seed);
     let mut left = commits;
@@ -268,7 +299,10 @@ pub fn branch_writer(host: Arc<Host>, log: Shared, branch: &str, seed: u64, comm
                     0 => w.renew(),
                     _ => Ok(()),
                 })?;
-                commit(&store, &w, &log, branch, root)?;
+                let c = commit(&store, &w, &log, branch, root)?;
+                if deltas {
+                    write_commit_delta(&host, &store, &w, &log, &c);
+                }
                 store.clock.sleep(Duration::from_secs(rng.below(8)));
                 w.renew()?;
                 if stream.is_some() {
@@ -291,13 +325,40 @@ pub fn branch_writer(host: Arc<Host>, log: Shared, branch: &str, seed: u64, comm
     }
 }
 
+/// Writes the delta of the store index for the packs of the commit `c`,
+/// with an origin of the writer that stays in flight until the key is
+/// written (the floor keeps the object). An error is checked as any other;
+/// the commit stays.
+fn write_commit_delta(host: &Arc<Host>, store: &Store, w: &Writer, log: &Shared, c: &Commit) {
+    let r = (|| {
+        let mut entries = Vec::new();
+        for p in commit_pack_vec(store, c)? {
+            // A pack that is gone was moved: no entry.
+            if let Some(t) = store.table(p)? {
+                entries.extend(t.entries.into_iter().map(|(id, l)| (id, p, l)));
+            }
+        }
+        entries.sort_by_key(|e| e.0);
+        entries.dedup_by_key(|e| e.0);
+        let origin = w.take_origins(1);
+        let done = crate::store_index::write_delta(store, origin[0], entries);
+        w.release_origins(&origin);
+        done
+    })();
+    match r {
+        Ok(Some(_)) => note(log, |l| l.deltas += 1),
+        Ok(None) => {}
+        Err(e) => check(log, host, "delta", &e),
+    }
+}
+
 fn commit(
     store: &Store,
     w: &Writer,
     log: &Shared,
     branch: &str,
     root: crate::ObjectId,
-) -> crate::Result<()> {
+) -> crate::Result<Commit> {
     let mut done = w.commit(root, 2, b"");
     for _ in 0..4 {
         if !matches!(done, Err(Error::Unfinished(_))) {
@@ -318,20 +379,27 @@ fn commit(
                 .push(format!("{branch} {} has two commits", c.number));
         }
     });
-    Ok(())
+    Ok(c)
 }
 
 /// Collects, again and again. After each round: a snapshot tag that has the
 /// same commit before and after the round still has its object and each of
 /// its packs that was there before the round (O1).
 pub fn collector(host: Arc<Host>, log: Shared, rounds: u64) {
+    collector_with(host, log, rounds, &options());
+}
+
+/// [`collector`] with the options `o`.
+pub fn collector_with(host: Arc<Host>, log: Shared, rounds: u64, o: &CollectOptions) {
     let store = store(&host);
     for _ in 0..rounds {
         let before = snapshot_tags(&store);
-        match collect(&store, &TestRefs, &options()) {
+        match collect(&store, &TestRefs, o) {
             Ok(c) => note(&log, |l| {
                 l.rounds += 1;
                 l.removed += c.packs;
+                l.index_builds += u64::from(c.index == crate::IndexBuild::Built);
+                l.index_merged += c.index_merged;
             }),
             Err(e) => check(&log, &host, "collector", &e),
         }
@@ -511,6 +579,16 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
     if missing > 0 {
         wrong.push(format!("{missing} live objects are in no pack"));
     }
+    // The objects that the keys of the store index name stay: they are no
+    // stray snapshot objects. A key can name an object that is gone (a write
+    // that landed late, after a round removed its object): the index is a
+    // hint, so that is no error. Each entry of the index that names a pack
+    // that is there names one that has the object.
+    let index = index_objects(&store).unwrap_or_else(|e| {
+        wrong.push(format!("the end: the keys of the store index: {e}"));
+        BTreeSet::new()
+    });
+    wrong.extend(check_index(&store, &live));
     let mut objects = BTreeSet::new();
     let each = store.packs.snap_each(&mut |n| {
         objects.insert(n);
@@ -519,6 +597,7 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
     if let Err(e) = each {
         wrong.push(format!("the end: snap_each: {e}"));
     }
+    objects.retain(|o| !index.contains(o) || named.contains(o));
     for n in named.difference(&objects) {
         wrong.push(format!("the end: a live commit names the deleted object {n}"));
     }
@@ -535,6 +614,50 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
             // A commit can still name a moved pack.
             Ok(_) if space == storage::Space::Moved => {}
             r => wrong.push(format!("a {what} is left: {r:?}")),
+        }
+    }
+    wrong
+}
+
+/// The objects that the keys of the store index name: the runs and filters
+/// of each manifest that reads, and the object of each delta key.
+fn index_objects(store: &Store) -> crate::Result<BTreeSet<SnapName>> {
+    use crate::store_index::{DELTA_PREFIX, MANIFEST_PREFIX, Manifest, parse_delta_key};
+    let mut out = BTreeSet::new();
+    for (key, _) in store.values.list(storage::Space::Index, MANIFEST_PREFIX, None, 10_000)? {
+        if let Some((v, _)) = store.values.get(storage::Space::Index, &key)?
+            && let Some(m) = Manifest::from_bytes(&v)
+        {
+            out.extend(m.objects());
+        }
+    }
+    for (key, _) in store.values.list(storage::Space::Index, DELTA_PREFIX, None, 10_000)? {
+        out.extend(parse_delta_key(&key));
+    }
+    Ok(out)
+}
+
+/// Each live object that the store index finds is in the pack that it names,
+/// when that pack is there.
+fn check_index(store: &Store, live: &BTreeSet<crate::ObjectId>) -> Vec<String> {
+    use crate::store_index::{IndexCfg, Probe, StoreIndex};
+    let ix = match StoreIndex::open(store, IndexCfg::default()) {
+        Ok(Some(ix)) => ix,
+        Ok(None) => return Vec::new(),
+        Err(e) => return vec![format!("the end: open the store index: {e}")],
+    };
+    let mut wrong = Vec::new();
+    for id in live {
+        match ix.lookup(id) {
+            Ok(Probe::Found(pack, _)) => match store.table(pack) {
+                Ok(Some(t)) if !t.entries.iter().any(|(i, _)| i == id) => {
+                    wrong.push(format!("the store index names the pack {pack} for an object that it does not have"));
+                }
+                Ok(_) => {}
+                Err(e) => wrong.push(format!("the end: the table of {pack}: {e}")),
+            },
+            Ok(Probe::Miss | Probe::Lost) => {}
+            Err(e) => wrong.push(format!("the end: a lookup in the store index: {e}")),
         }
     }
     wrong
@@ -766,6 +889,51 @@ pub fn random_run_with(
     let wrong = check_end(&sim, &log);
     let mut log = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
     log.list_crashes = crashes.load(Ordering::SeqCst);
+    (wrong, sim, log)
+}
+
+/// A small run with the store index (R11): a tag writer, two branch writers
+/// that write a delta after each commit, a collector with low rebuild limits
+/// ([`index_options`]), a reader and a deleter. Gives what is wrong, and the
+/// log.
+pub fn index_run(seed: u64, rates: Rates) -> (Vec<String>, Arc<Sim>, Log) {
+    let sim = Sim::new(seed, move |c, rng| {
+        let mut hit = |n: u64| n > 0 && rng.below(n) == 0;
+        if hit(rates.stall) {
+            return Fate::Stall(Duration::from_secs(rng.below(180)));
+        }
+        if hit(rates.transient) {
+            return Fate::Transient;
+        }
+        if hit(rates.kill) {
+            return match c.change {
+                true => Fate::KillAfter,
+                false => Fate::Kill,
+            };
+        }
+        if c.change && hit(rates.lost) {
+            return Fate::Lost;
+        }
+        if c.change && hit(rates.late) {
+            return Fate::Late(Duration::from_secs(rng.below(300)));
+        }
+        Fate::Go
+    });
+    let log: Shared = Arc::default();
+    type Run = Box<dyn FnOnce(Arc<Host>) + Send>;
+    let l = |log: &Shared| log.clone();
+    let (a, b, c, d, e, f) = (l(&log), l(&log), l(&log), l(&log), l(&log), l(&log));
+    let actors: Vec<Run> = vec![
+        Box::new(move |h| tag_writer(h, a, seed * 100 + 1, 2)),
+        Box::new(move |h| delta_writer(h, b, "b0", seed * 100 + 2, 4)),
+        Box::new(move |h| delta_writer(h, c, "b1", seed * 100 + 3, 4)),
+        Box::new(move |h| collector_with(h, d, 6, &index_options())),
+        Box::new(move |h| reader(h, e, seed * 100 + 4, 4)),
+        Box::new(move |h| deleter(h, f, seed * 100 + 5, 2)),
+    ];
+    sim.run(actors);
+    let wrong = check_end(&sim, &log);
+    let log = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
     (wrong, sim, log)
 }
 
