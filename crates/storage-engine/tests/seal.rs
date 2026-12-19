@@ -3,7 +3,7 @@
 
 use object_core::hash::{Blake3_256, ObjectHasher, Sha256};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use storage::mem_shared::{MemShared, Switch};
@@ -760,8 +760,8 @@ struct LargeGate {
     /// unclear (so no retry on the store clock), and stores nothing.
     fail: AtomicBool,
     /// The next this many writes of a large pack on an upload thread of the
-    /// writer panic (before any lock of the gate is taken).
-    panics: AtomicU32,
+    /// writer panic (after the lock of this count is let go).
+    panics: std::sync::Mutex<u32>,
     /// `(now, peak)`: the bytes of the large pack writes that run now
     /// (parked or not), and the most of them at one time.
     flying: std::sync::Mutex<(u64, u64)>,
@@ -774,7 +774,7 @@ impl LargeGate {
             state: std::sync::Mutex::new((false, 0)),
             cv: std::sync::Condvar::new(),
             fail: AtomicBool::new(false),
-            panics: AtomicU32::new(0),
+            panics: std::sync::Mutex::new(0),
             flying: std::sync::Mutex::new((0, 0)),
         })
     }
@@ -831,7 +831,13 @@ impl SharedPacks for LargeGate {
             return self.m.write(name, data);
         }
         let upload_thread = std::thread::current().name() == Some("slicefs-upload");
-        if upload_thread && self.panics.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+        let panic_now = upload_thread && {
+            let mut left = self.panics.lock().unwrap();
+            let now = *left > 0;
+            *left -= u32::from(now);
+            now
+        };
+        if panic_now {
             panic!("the gate panics in this upload (a test of WR-01)");
         }
         self.fly(name.len, true);
@@ -1119,7 +1125,7 @@ fn a_panic_in_an_upload_thread_gives_an_error_and_no_hang() {
     let w = branch(&s);
     let threads = w.upload_threads();
     let large: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 390, LARGE)).collect();
-    gate.panics.store(2, Ordering::SeqCst);
+    *gate.panics.lock().unwrap() = 2;
     let mut ids = Vec::new();
     for (n, d) in large[..2].iter().enumerate() {
         ids.push(w.put(d).unwrap());
@@ -1131,7 +1137,7 @@ fn a_panic_in_an_upload_thread_gives_an_error_and_no_hang() {
         w.flush().unwrap();
         assert_eq!(large_packs(&m), n + 1);
     }
-    assert_eq!(gate.panics.load(Ordering::SeqCst), 0, "both panics ran");
+    assert_eq!(*gate.panics.lock().unwrap(), 0, "both panics ran");
     // Two uploads panicked; the slots of the upload threads are not lost.
     for d in &large[2..] {
         ids.push(w.put(d).unwrap());
