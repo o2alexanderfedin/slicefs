@@ -315,6 +315,7 @@ Design pages:
 - [docs/design/storage-many-writers.md](docs/design/storage-many-writers.md): many writers in one store
 - [docs/design/storage-backends.md](docs/design/storage-backends.md): storage backends
 - [docs/design/store-format.md](docs/design/store-format.md): store header and format policy
+- [docs/design/store-index.md](docs/design/store-index.md): the store index, which lets a branch open skip the pack tables
 - [docs/design/limits.md](docs/design/limits.md): limits of a store
 - [docs/design/composition-root.md](docs/design/composition-root.md): the composition root
 
