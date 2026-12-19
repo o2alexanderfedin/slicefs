@@ -6,12 +6,17 @@
 //! runs, on a `ManualClock`: no test waits for real time. Each has a
 //! real-time watchdog.
 
+use std::io::Write;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+use storage::{ErrorKind, PackKey, PackName, SnapName, Space};
 use storage_engine::conformance::TestRefs;
 use storage_engine::conformance::counting::{Packed, store_with_packs};
-use storage_engine::store_index::{IndexCfg, Probe, StoreIndex};
-use storage_engine::{Clock, CollectOptions, ManualClock, ObjectId, collect, read_table};
+use storage_engine::snapshot::{Origin, SnapshotBuilder, SnapshotCfg};
+use storage_engine::store_index::{
+    DELTA_PREFIX, FILTER_TAIL, IndexCfg, Manifest, Probe, RUN_PAGE_BYTES, StoreIndex, delta_key, manifest_key, write_delta,
+};
+use storage_engine::{Clock, CollectOptions, Collected, Error, Loc, ManualClock, ObjectId, WriterId, collect, read_table};
 
 const LIMIT: Duration = Duration::from_secs(120);
 const STEP: Duration = Duration::from_secs(1);
@@ -102,4 +107,330 @@ fn a_sharded_base_with_filters_answers_every_id() {
     assert_eq!(ix.run_reads(), shards, "one run GET for each shard in all");
     assert!(ix.filter_cache_bytes() <= cfg.filter_cache);
     assert_eq!(ix.damaged(), 0);
+}
+
+/// The objects of a store whose ids are in `ids` order, with their packs.
+fn entries_of(p: &Packed, ids: &[ObjectId]) -> Vec<(ObjectId, PackName, Loc)> {
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().expect("a manifest");
+    let mut out: Vec<_> = ids
+        .iter()
+        .map(|id| match ix.lookup(id).unwrap() {
+            Probe::Found(pack, loc) => (*id, pack, loc),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    out.sort_by_key(|e| e.0);
+    out
+}
+
+/// A pack name that no pack has, for an entry of a delta.
+fn fake_pack(n: u8) -> PackName {
+    let mut key = [0u8; 33];
+    key[0] = object_core::hash::DEFAULT_HASHER.tag();
+    key[1] = 0xee;
+    key[2] = n;
+    PackName { key: PackKey(key), len: 4096 }
+}
+
+fn loc() -> Loc {
+    Loc { pack: 0, off: 0, stored: 100, raw: 100, kind: 0 }
+}
+
+fn origin(num: u64) -> Origin {
+    Origin { writer: WriterId(0x5eed), num }
+}
+
+/// The delta keys of the store.
+fn delta_keys(p: &Packed) -> Vec<String> {
+    p.store.values.list(Space::Index, DELTA_PREFIX, None, 1000).unwrap().into_iter().map(|(k, _)| k).collect()
+}
+
+/// A delta of one object is written as one run object and then its key; a
+/// second write of the same delta fails as `AlreadyExists` and changes
+/// nothing. A handle lists the delta keys at its open (one more LIST), reads
+/// each delta whole one time at its first lookup, and looks in the deltas,
+/// newest first, before the base.
+#[test]
+fn deltas_are_written_once_and_read_newest_first_before_the_base() {
+    let _dog = watchdog("deltas_are_written_once_and_read_newest_first_before_the_base", LIMIT);
+    let (p, clock) = packed(40);
+    gc_index(&p, &clock, storage_engine::store_index::SHARD_TARGET);
+    let (in_base, other) = (p.ids[3], p.ids[5]);
+    let fresh = p.store.hasher.id(b"only in a delta");
+    let mut first = vec![(in_base, fake_pack(1), loc()), (fresh, fake_pack(1), loc()), (other, fake_pack(1), loc())];
+    first.sort_by_key(|e| e.0);
+    let older = write_delta(&p.store, origin(10), first.clone()).unwrap().expect("a delta");
+    assert_eq!(delta_keys(&p), [delta_key(older)]);
+    // The same delta again: the object is there, so nothing changes.
+    let again = write_delta(&p.store, origin(10), first.clone());
+    assert!(matches!(again, Err(Error::Store(ref e)) if e.kind == ErrorKind::AlreadyExists), "{again:?}");
+    assert_eq!(delta_keys(&p), [delta_key(older)]);
+    // A newer delta of the same writer names another pack for one id.
+    let newer = write_delta(&p.store, origin(20), [(other, fake_pack(2), loc())]).unwrap().expect("a delta");
+    assert_eq!(delta_keys(&p).len(), 2);
+    // No entry, no object and no key.
+    assert_eq!(write_delta(&p.store, origin(30), []).unwrap(), None);
+    assert_eq!(delta_keys(&p).len(), 2);
+    // The key of an object that is there, made by another: AlreadyExists.
+    let mut keyed = vec![(p.store.hasher.id(b"keyed"), fake_pack(3), loc())];
+    keyed.sort_by_key(|e| e.0);
+    let name = write_delta(&p.store, origin(40), keyed.clone()).unwrap().unwrap();
+    p.store.values.remove(Space::Index, &delta_key(name)).unwrap();
+    storage::swap_sure(&*p.store.values, Space::Index, &delta_key(name), None, b"").unwrap();
+    assert!(matches!(write_delta(&p.store, origin(40), keyed), Err(Error::Store(ref e)) if e.kind == ErrorKind::AlreadyExists));
+
+    let (ix, open) = p.counting.count(|| StoreIndex::open(&p.store, IndexCfg::default()).unwrap().expect("a manifest"));
+    assert_eq!(open.value_lists, 2, "the manifest key and the delta keys: {open:?}");
+    assert_eq!((open.value_gets, open.snap_gets), (1, 0), "the manifest only: {open:?}");
+    assert_eq!(ix.deltas(), 3);
+    let (_, look) = p.counting.count(|| {
+        assert_eq!(ix.lookup(&other).unwrap(), Probe::Found(fake_pack(2), loc()), "the newest delta first");
+        assert_eq!(ix.lookup(&in_base).unwrap(), Probe::Found(fake_pack(1), loc()), "a delta before the base");
+        assert_eq!(ix.lookup(&fresh).unwrap(), Probe::Found(fake_pack(1), loc()));
+        assert!(matches!(ix.lookup(&p.ids[7]).unwrap(), Probe::Found(pack, _) if pack != fake_pack(1)), "then the base");
+        assert_eq!(ix.lookup(&p.store.hasher.id(b"nowhere")).unwrap(), Probe::Miss);
+    });
+    assert_eq!(ix.delta_fetches(), 3, "each delta is read whole one time");
+    assert_eq!(look.value_lists, 0);
+    assert_eq!(ix.damaged(), 0);
+    let _ = newer;
+}
+
+/// Writes `bytes` as a snapshot object under the store hash of the bytes.
+fn put_object(p: &Packed, bytes: &[u8]) -> SnapName {
+    let name = SnapName { key: PackKey(p.store.hasher.id(bytes).0), len: bytes.len() as u64 };
+    let mut f = tempfile::tempfile().unwrap();
+    f.write_all(bytes).unwrap();
+    match p.store.packs.snap_write(name, &f) {
+        Err(e) if e.kind == ErrorKind::AlreadyExists => {}
+        r => r.unwrap(),
+    }
+    name
+}
+
+/// The bytes of a snapshot object.
+fn object(p: &Packed, name: SnapName) -> Vec<u8> {
+    let mut bytes = vec![0u8; name.len as usize];
+    assert_eq!(p.store.packs.snap_read(name, 0, &mut bytes).unwrap(), bytes.len());
+    bytes
+}
+
+fn short_hash(b: &[u8]) -> [u8; 16] {
+    blake3::hash(b).as_bytes()[..16].try_into().unwrap()
+}
+
+/// Changes the tail of a filter object with `f`, and puts the right tail hash
+/// in again: a tail that a writer made on purpose.
+fn retail(bytes: &[u8], f: impl FnOnce(&mut [u8])) -> Vec<u8> {
+    let mut b = bytes.to_vec();
+    let at = b.len() - FILTER_TAIL;
+    f(&mut b[at..]);
+    let hash = short_hash(&b[at..at + 44]);
+    b[at + 44..at + 60].copy_from_slice(&hash);
+    b
+}
+
+/// A store with a base of 2 shards, each with a run and a filter, and the
+/// manifest number of that base.
+fn two_shards() -> (Packed, Manifest, u64) {
+    let (p, clock) = packed(300);
+    gc_index(&p, &clock, 10_000);
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().expect("a manifest");
+    assert_eq!(ix.manifest().bits, 1);
+    assert!(ix.manifest().shards.iter().all(|s| s.run.is_some() && s.filter.is_some()));
+    let (m, n) = (ix.manifest().clone(), ix.number());
+    drop(ix);
+    (p, m, n)
+}
+
+/// Publishes a manifest of `bits` 1 with the runs of `base` and `filter` in
+/// place of the filter of shard 0, as build `n`.
+fn with_filter(p: &Packed, base: &Manifest, filter: SnapName, n: u64) {
+    let mut m = base.clone();
+    m.shards[0].filter = Some(filter);
+    storage::swap_sure(&*p.store.values, Space::Index, &manifest_key(n), None, &m.to_bytes()).unwrap();
+}
+
+/// Each object of the store is found in its pack on the newest manifest.
+fn all_found(p: &Packed, ix: &StoreIndex, what: &str) {
+    for id in &p.ids {
+        match ix.lookup(id).unwrap() {
+            Probe::Found(pack, _) => {
+                let table = read_table(&*p.counting, pack).unwrap();
+                assert!(table.entries.iter().any(|(i, _)| i == id), "{what}: {pack:?} has no {id:?}");
+            }
+            other => panic!("{what}: {id:?} gives {other:?}"),
+        }
+    }
+}
+
+/// A filter object that is cut short, has another role, version or shard
+/// bits, a page count or an id count that does not fit, a page with a bad
+/// hash, or junk bytes is no filter: each object of the store is still found
+/// (a run is read), the filter is counted as damaged one time, and no lookup
+/// panics. A length that no filter has costs no GET.
+#[test]
+fn a_hostile_filter_is_no_filter() {
+    let _dog = watchdog("a_hostile_filter_is_no_filter", LIMIT);
+    let (p, base, number) = two_shards();
+    let good = object(&p, base.shards[0].filter.unwrap());
+    let len = good.len();
+    let mut junk = vec![0u8; 4096 + FILTER_TAIL];
+    junk.iter_mut().enumerate().for_each(|(i, b)| *b = (i * 7) as u8);
+    let cases: Vec<(&str, Vec<u8>, bool)> = vec![
+        ("cut by one byte", good[..len - 1].to_vec(), false),
+        ("cut by one page", good[4096..].to_vec(), true),
+        ("no page", good[len - FILTER_TAIL..].to_vec(), false),
+        ("role 3", retail(&good, |t| t[1] = 3), true),
+        ("version 2", retail(&good, |t| t[0] = 2), true),
+        ("another hash tag", retail(&good, |t| t[2] ^= 0xff), true),
+        ("other shard bits", retail(&good, |t| t[3] = 2), true),
+        ("shard bits above the most", retail(&good, |t| t[3] = 200), true),
+        ("pages past the length", retail(&good, |t| t[36..44].copy_from_slice(&u64::MAX.to_le_bytes())), true),
+        ("zero pages", retail(&good, |t| t[36..44].fill(0)), true),
+        ("more ids than bits", retail(&good, |t| t[28..36].copy_from_slice(&u64::MAX.to_le_bytes())), true),
+        ("bad tail hash", { let mut b = good.clone(); b[len - FILTER_TAIL + 30] ^= 1; b }, true),
+        ("bad magic", { let mut b = good.clone(); b[len - 1] ^= 1; b }, true),
+        ("bad page hash", { let mut b = good.clone(); b[10] ^= 0x40; b }, true),
+        ("junk", junk, true),
+    ];
+    for (k, (what, bytes, fetched)) in cases.into_iter().enumerate() {
+        let n = number + 1 + k as u64;
+        with_filter(&p, &base, put_object(&p, &bytes), n);
+        let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().expect("a manifest");
+        assert_eq!(ix.number(), n);
+        all_found(&p, &ix, what);
+        assert_eq!(ix.damaged(), 1, "{what}: one damaged filter");
+        assert_eq!(ix.filter_fetches(), 1 + u64::from(fetched), "{what}: GETs of filters");
+    }
+    // A filter that is gone: no filter, and one fetch that found nothing.
+    let gone = SnapName { key: PackKey([9; 33]), len: (4096 + FILTER_TAIL) as u64 };
+    with_filter(&p, &base, gone, number + 100);
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    all_found(&p, &ix, "gone");
+    assert_eq!(ix.damaged(), 1);
+}
+
+/// A run cut short and a run of role 0 under a manifest are lost (each
+/// lookup there is a miss, never a wrong pack), and a manifest with shard
+/// bits above the most or a length that does not fit its bits is no
+/// manifest.
+#[test]
+fn a_hostile_run_or_manifest_gives_no_wrong_answer() {
+    let _dog = watchdog("a_hostile_run_or_manifest_gives_no_wrong_answer", LIMIT);
+    let (p, base, number) = two_shards();
+    let run = object(&p, base.shards[0].run.unwrap());
+    let cut = put_object(&p, &run[..run.len() - 1]);
+    let mut m = base.clone();
+    m.shards[0].run = Some(cut);
+    storage::swap_sure(&*p.store.values, Space::Index, &manifest_key(number + 1), None, &m.to_bytes()).unwrap();
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    let shard0 = |id: &ObjectId| id.0[1] >> 7 == 0;
+    let mut lost = 0;
+    for id in &p.ids {
+        match ix.lookup(id).unwrap() {
+            Probe::Found(pack, _) => {
+                assert!(!shard0(id));
+                assert!(read_table(&*p.counting, pack).unwrap().entries.iter().any(|(i, _)| i == id));
+            }
+            Probe::Lost => lost += 1,
+            Probe::Miss => assert!(shard0(id), "a miss only in the lost shard"),
+        }
+    }
+    assert_eq!((lost, ix.damaged()), (1, 1));
+    // Manifests that do not read: the open finds no index.
+    for bytes in [
+        {
+            let mut b = vec![1u8, 17];
+            b.resize(2 + (82 << 17), 0);
+            b
+        },
+        {
+            let mut b = base.to_bytes();
+            b.pop();
+            b
+        },
+        vec![1u8],
+    ] {
+        let n = number + 10 + bytes.len() as u64;
+        storage::swap_sure(&*p.store.values, Space::Index, &manifest_key(n), None, &bytes).unwrap();
+        assert!(StoreIndex::open(&p.store, IndexCfg::default()).unwrap().is_none());
+        p.store.values.remove(Space::Index, &manifest_key(n)).unwrap();
+    }
+}
+
+/// Delta keys that do not read are skipped and the good deltas are read: a
+/// key that does not parse (not counted), and a key whose length field does
+/// not fit its object, that names no object, that names a filter object or
+/// an ordinary snapshot object, or whose object is cut short (each counted
+/// one time).
+#[test]
+fn a_hostile_delta_is_skipped() {
+    let _dog = watchdog("a_hostile_delta_is_skipped", LIMIT);
+    let (p, base, _) = two_shards();
+    let id = p.store.hasher.id(b"in the good delta");
+    let good = write_delta(&p.store, origin(1), [(id, fake_pack(7), loc())]).unwrap().unwrap();
+    let key = |name: SnapName| storage::swap_sure(&*p.store.values, Space::Index, &delta_key(name), None, b"").unwrap();
+    for junk in ["d-junk", "d-", "d-00-0000000000000001"] {
+        storage::swap_sure(&*p.store.values, Space::Index, junk, None, b"").unwrap();
+    }
+    let longer = SnapName { len: good.len + 1, ..good };
+    let shorter = SnapName { len: good.len - 1, ..good };
+    let missing = SnapName { key: PackKey([3; 33]), len: good.len };
+    let bytes = object(&p, good);
+    let cut = put_object(&p, &bytes[..bytes.len() - 1]);
+    // An ordinary snapshot object with one location.
+    let mut b = SnapshotBuilder::new(&p.store.scratch, p.store.hasher, SnapshotCfg { page_bytes: RUN_PAGE_BYTES, ..p.store.t.snapshot }, origin(2)).unwrap();
+    b.add_location(id, ObjectId(fake_pack(8).key.0), 4096, loc()).unwrap();
+    let spool = b.finish().unwrap();
+    let plain = SnapName { key: PackKey(spool.key.0), len: spool.len };
+    p.store.packs.snap_write(plain, spool.file()).unwrap();
+    for name in [longer, shorter, missing, cut, plain, base.shards[0].filter.unwrap()] {
+        key(name);
+    }
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    assert_eq!(ix.deltas(), 7, "the keys that parse");
+    assert_eq!(ix.lookup(&id).unwrap(), Probe::Found(fake_pack(7), loc()));
+    assert_eq!(ix.damaged(), 6, "each delta that does not read, one time");
+    all_found(&p, &ix, "after hostile deltas");
+    assert_eq!(ix.damaged(), 6);
+}
+
+/// The objects of an older build (runs and filters) are collected by a later
+/// round: the collector reads the origin of a filter from its tail and does
+/// not count it as damage. With a newest manifest of an unknown version, no
+/// run and no filter is collected.
+#[test]
+fn rounds_collect_older_filters_and_keep_them_under_an_unknown_manifest() {
+    let _dog = watchdog("rounds_collect_older_filters_and_keep_them_under_an_unknown_manifest", LIMIT);
+    let (p, clock) = packed(300);
+    let o = CollectOptions { index_build: true, index_shard_bytes: 10_000, ..CollectOptions::default() };
+    let round = || -> Collected { clock.drive(STEP, ROUND, || collect(&p.store, &TestRefs, &o).unwrap()) };
+    let snaps = || {
+        let mut v = Vec::new();
+        p.store.packs.snap_each(&mut |n| {
+            v.push(n);
+            Ok(())
+        }).unwrap();
+        v
+    };
+    let before = snaps().len();
+    let mut out = Vec::new();
+    for _ in 0..4 {
+        out.push(round());
+    }
+    assert!(out.iter().all(|c| c.snaps_damaged == 0), "{out:?}");
+    assert!(out.iter().map(|c| c.snaps).sum::<u64>() >= 8, "the runs and filters of older builds go: {out:?}");
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    let named: Vec<SnapName> = ix.manifest().objects().collect();
+    assert_eq!(named.len(), 4, "2 runs and 2 filters");
+    let now = snaps();
+    assert!(now.len() <= before + 2 * named.len(), "{} objects, {before} before", now.len());
+    // A manifest of another version is the newest: nothing of the index goes.
+    let mut foreign = ix.manifest().to_bytes();
+    foreign[0] = 2;
+    storage::swap_sure(&*p.store.values, Space::Index, &manifest_key(ix.number() + 1), None, &foreign).unwrap();
+    let kept = round();
+    assert_eq!((kept.snaps, kept.snaps_damaged), (0, 0), "{kept:?}");
+    assert_eq!(snaps().len(), now.len());
 }
