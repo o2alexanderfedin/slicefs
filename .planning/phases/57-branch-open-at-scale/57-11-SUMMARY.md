@@ -153,7 +153,7 @@ The store-index.md draft was written in STE; the af:plain pass changed five sent
 | Gate | Command | Exit | Time | Result |
 |---|---|---|---|---|
 | macOS, Part A code | `cargo test -q -p storage-engine -p slicefs -p slicefs-cli` | 0 | not timed | 2,366 passed, 0 failed, 15 ignored |
-| macOS, whole workspace | `cargo test -q --workspace` | 124 (own `timeout 3600`) | 3,600 s | 171 test binaries passed, 0 failed; stopped in `storage-engine` (`pack_list` long tests) under load from other processes (deviation 6) |
+| macOS, whole workspace | `cargo test -q --workspace` | 124 (own `timeout 3600`) | 3,600 s | 171 test binaries passed, 0 failed; stopped in `storage-engine` (`pack_list` long tests) under load from other processes (deviation 7) |
 | macOS, the other packages | `cargo test -q -p slicefs-traits -p metadata -p chunk-store -p object-core -p storage -p pools -p prolly -p storage-s3 -p storage-cli -p chunk-bench -p prolly-bench -p index-bench` | 0 | 528 s | 749 passed, 0 failed, 16 ignored |
 | macOS, changed test binaries at the end | `cargo test -q -p storage-engine --test collect_index --test store_index_writer` | 0 | under 3 s | 9 and 15 passed |
 | clippy | `scripts/safety/clippy.sh` | 0 | 37 s | `CLIPPY os=Darwin toolchain=1.100.0 result=ok`, `UNSAFE files=37 tokens=174 result=ok` |
@@ -171,8 +171,8 @@ The coverage failure: `slicefs-cli::collector_tests a_second_collector_is_skippe
 3. **[Plan wording] Steps.** The script already had a `scrub` step (#719), so each tag has 8 steps, not 7 (16 ok lines, the plan asks at least 14).
 4. **[Plan wording] roots.md** already had the `store index:` line and table (57-08); this plan added the rebuild case and the meaning of "up to date".
 5. **[Rule 3] Test fix.** The last round of the new collect_index test used `low()`, whose bytes rule built for the delta of the late tag; it now sets `index_rebuild_part: 1`.
-7. **[Gate not met] Truth 4 of the plan is not met.** The tests-only coverage number at or above 95.00 is not shown: the one run of `coverage.sh` stopped (exit 100) at the #712 watchdog. The gate needs one rerun on a quiet host (owner call). If that run is below 95.00, the first lines to test are the error branches of `cover` (an object that is not a run, a dictionary page that does not read). Ledger: `.planning/WINDOWS.md`, kind unrun-verify, phase 57.
-6. **[Environment] macOS workspace run.** The first `cargo test --workspace` hit its own `timeout 3600` in `storage-engine` (pack_list long tests) while other processes held the machine (load 10 to 19; `each_step` took 697 s against about 60 s in 57-08). No test failed. The workspace was then covered in parts at the final product code (see the gates).
+6. **[Gate not met] Truth 4 of the plan is not met.** The tests-only coverage number at or above 95.00 is not shown: the one run of `coverage.sh` stopped (exit 100) at the #712 watchdog. The gate needs one rerun on a quiet host (owner call). If that run is below 95.00, the first lines to test are the error branches of `cover` (an object that is not a run, a dictionary page that does not read). Ledger: `.planning/WINDOWS.md`, kind unrun-verify, phase 57.
+7. **[Environment] macOS workspace run.** The first `cargo test --workspace` hit its own `timeout 3600` in `storage-engine` (pack_list long tests) while other processes held the machine (load 10 to 19; `each_step` took 697 s against about 60 s in 57-08). No test failed. The workspace was then covered in parts at the final product code (see the gates).
 
 ## Owner decisions (information, no block)
 
