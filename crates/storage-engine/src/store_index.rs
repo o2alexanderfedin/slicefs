@@ -427,10 +427,12 @@ fn newest_key(store: &Store) -> Result<Option<(String, u64)>> {
     Ok(parse_manifest_key(&key).map(|n| (key, n)))
 }
 
-/// True when the store has a manifest key (one LIST): a writer then writes
-/// its deltas (D12). The value is not read.
+/// True when the store has a manifest that this build reads (one LIST and
+/// one GET), as a branch open sees it: a writer then writes its deltas
+/// (D12). A manifest of an unknown version or a damaged one is no manifest,
+/// so no delta is written under it.
 pub(crate) fn has_manifest(store: &Store) -> Result<bool> {
-    Ok(newest_key(store)?.is_some())
+    Ok(newest(store)?.is_some())
 }
 
 /// Writes the manifest of build `n`, once. `CollectorBusy` when the key is

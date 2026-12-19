@@ -274,7 +274,9 @@ pub fn branch_writer(host: Arc<Host>, log: Shared, branch: &str, seed: u64, comm
 }
 
 /// [`branch_writer`] that writes a delta of the store index after each
-/// commit (plan 57-09 moves this into the commit).
+/// commit. Since plan 57-09 a commit of a writer that found a manifest at its
+/// open writes its own delta too, so such a commit has two deltas here; this
+/// one also comes from a writer that opened before the first build.
 pub fn delta_writer(host: Arc<Host>, log: Shared, branch: &str, seed: u64, commits: u64) {
     branch_writer_with(host, log, branch, seed, commits, true);
 }

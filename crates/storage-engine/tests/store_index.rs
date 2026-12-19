@@ -624,13 +624,23 @@ fn a_manifest_of_an_unknown_version_or_length_gives_the_full_read_open() {
         assert!(!w.is_lazy() && w.store_index().is_none(), "case {n}");
         assert!(c.table_reads >= packs, "case {n}: {c:?}");
         assert_eq!(w.get(&p.ids[5]).unwrap(), blob_bytes(5, BLOB), "case {n}");
+        // No delta under a manifest that this build does not read (plan
+        // 57-09): neither a branch writer nor a tag writer writes one.
+        assert!(!w.writes_deltas(), "case {n}");
         w.close().unwrap();
+        let t = Writer::open(&p.store).unwrap();
+        assert!(!t.writes_deltas(), "case {n}: a tag writer");
+        let id = t.put(&blob_bytes(90_000 + n as u64, BLOB)).unwrap();
+        t.publish(&format!("t{n}"), id, 0, b"").unwrap();
+        assert_eq!(t.delta_writes(), 0, "case {n}");
+        t.close().unwrap();
         p.store.values.remove(Space::Index, &key).unwrap();
     }
     // The version 1 value is used.
     let w = open_branch(&p, "main");
-    assert!(w.is_lazy());
+    assert!(w.is_lazy() && w.writes_deltas());
     w.close().unwrap();
+    assert!(Writer::open(&p.store).unwrap().writes_deltas());
 }
 
 /// The collector does not delete, overwrite or shadow a newest manifest of an

@@ -271,7 +271,8 @@ fn round_beside(s: &Store, clock: &ManualClock, o: &CollectOptions, w: &Writer) 
 
 /// Research 3.5: a writer that knows that its lease is lost writes no delta.
 /// Another writer takes the branch with force; the first commit of the old
-/// writer fails with `LeaseLost`, and its later commits write no delta.
+/// writer fails with `LeaseLost`, and its later commits write no delta. A
+/// tag writer whose lease is lost writes no delta at a tag of a held commit.
 #[test]
 fn a_writer_with_a_lost_lease_writes_no_delta() {
     let _dog = watchdog("a_writer_with_a_lost_lease_writes_no_delta", LIMIT);
@@ -293,6 +294,25 @@ fn a_writer_with_a_lost_lease_writes_no_delta() {
     assert_eq!(delta_keys(&p.store).len(), before, "a writer that knows its lease is lost writes no delta");
     new.close().unwrap();
     drop(old);
+
+    // A tag writer whose lease record went: its renew finds the lease lost.
+    // A tag of a held commit (`publish_from`) comes to the delta step with
+    // the entries of its earlier puts and no read of the lease before it:
+    // the lost lease alone stops the delta there.
+    let t = Writer::open(&p.store).unwrap();
+    assert!(t.writes_deltas());
+    t.put(&blob_bytes(40_100, BLOB)).unwrap();
+    t.flush().unwrap();
+    p.store.values.remove(Space::Lease, &t.id().to_string()).unwrap();
+    assert!(t.renew().is_err(), "the lease is lost");
+    let r = Reader::open_tag(&p.store, &p.tag, true).unwrap();
+    let c = r.commit().clone();
+    let before = delta_keys(&p.store).len();
+    assert!(t.publish_from("lost", &r, c.root, c.kind, b"").is_err());
+    assert_eq!(delta_keys(&p.store).len(), before, "no delta after a lost lease");
+    assert_eq!(t.delta_writes(), 0);
+    r.close().unwrap();
+    drop(t);
 }
 
 /// D12 seam: the tag writer of `Writer::open` on an indexed store writes the
@@ -620,4 +640,73 @@ fn the_pin_loop_of_adopt_older_does_not_grow_with_the_store() {
         w.close().unwrap();
     }
     assert_eq!(seen[0], seen[1], "the same counts at both sizes but the run pages and the list pages");
+}
+
+/// T-57-28: with an `index_filter_disk` of 4 pages, the filter pages on the
+/// local disk never pass the budget, each id still answers right, and a page
+/// that went (the oldest goes first) is fetched again.
+#[test]
+fn the_filter_pages_stay_in_their_disk_budget() {
+    let _dog = watchdog("the_filter_pages_stay_in_their_disk_budget", LIMIT);
+    let budget = 4 * 4096u64;
+    let s = mem_store(Tuning { index_filter_disk: budget, ..Tuning::default() });
+    // One shard of 100 ids with a filter of 64 pages.
+    let entries = synthetic_index(&s, 0, 100, 64 * 3264, 1).unwrap();
+    let ix = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    let page = |id: &ObjectId| storage_engine::store_index::filter_page_of(id, 0, 64);
+    // Ids on 8 distinct pages that the index does not have.
+    let mut pages = BTreeSet::new();
+    let spread: Vec<ObjectId> = absent(&s, 5000).into_iter().filter(|id| pages.insert(page(id))).take(8).collect();
+    assert_eq!(spread.len(), 8);
+    for id in &spread {
+        assert_eq!(ix.lookup(id).unwrap(), Probe::Miss);
+        assert!(ix.filter_cache_bytes() <= budget, "{} bytes on the disk", ix.filter_cache_bytes());
+    }
+    assert_eq!(ix.filter_cache_bytes(), budget, "the slots are all taken");
+    // The tail one time, then each of the 8 pages one time.
+    assert_eq!(ix.filter_fetches(), 1 + 8);
+    // The page of the first id went (the oldest goes first): fetched again.
+    assert_eq!(ix.lookup(&spread[0]).unwrap(), Probe::Miss);
+    assert_eq!(ix.filter_fetches(), 1 + 9);
+    // The page of the last id is kept: no GET.
+    assert_eq!(ix.lookup(&spread[7]).unwrap(), Probe::Miss);
+    assert_eq!(ix.filter_fetches(), 1 + 9);
+    for (id, pack) in &entries {
+        assert!(matches!(ix.lookup(id).unwrap(), Probe::Found(got, _) if got == *pack));
+        assert!(ix.filter_cache_bytes() <= budget);
+    }
+}
+
+/// The open files of this process (Linux and macOS have `/dev/fd`).
+fn open_files() -> usize {
+    std::fs::read_dir("/dev/fd").map(|d| d.count()).unwrap_or(0)
+}
+
+/// 57-06 finding: the deltas that an open reads must not each hold an open
+/// file (the launchd limit of a macOS process is 256). With 300 deltas, the
+/// first lookup reads them all, and the open files of the process grow by a
+/// few (the one scratch file of the deltas), not by 300. Other tests of this
+/// binary can open files at the same time, so the bound is 64.
+#[test]
+fn deltas_share_one_open_file() {
+    let _dog = watchdog("deltas_share_one_open_file", LIMIT);
+    let s = mem_store(Tuning::default());
+    let entries = synthetic_index(&s, 0, 10, 10, 1).unwrap();
+    let ids = absent(&s, 300);
+    for (k, id) in ids.iter().enumerate() {
+        let e = vec![(*id, entries[0].1, Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 })];
+        write_delta(&s, storage_engine::snapshot::Origin { writer: WriterId(4), num: k as u64 }, e).unwrap().unwrap();
+    }
+    let ix = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    assert_eq!(ix.deltas(), 300);
+    let before = open_files();
+    assert!(matches!(ix.lookup(&ids[150]).unwrap(), Probe::Found(..)));
+    assert_eq!(ix.delta_fetches(), 300, "each delta was read");
+    let after = open_files();
+    eprintln!("store-index-writer open-files deltas=300 before={before} after={after}");
+    assert!(before > 0, "the test can count the open files");
+    assert!(after < before + 64, "{before} -> {after} open files");
+    for id in &ids {
+        assert!(matches!(ix.lookup(id).unwrap(), Probe::Found(..)));
+    }
 }

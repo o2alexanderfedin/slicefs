@@ -367,11 +367,13 @@ pub struct Tuning {
     /// (research R14). Above it the open lists all packs and reads their
     /// tables (the full refresh), and counts it. The deltas of one handle
     /// share one scratch file on the local disk, so they hold one open file
-    /// in all, not one each. Each delta that reads holds its roots and at
-    /// least one page of 16 KiB in RAM, and a delta of 64 KiB or less is
-    /// whole in RAM: so the RAM of the deltas is at most about
-    /// `index_keys_max x 80 KiB` (50 MiB at the default 640) and is much
-    /// less for the small deltas of most commits. Default 640: 10 times the
+    /// in all, not one each. Each delta that reads holds its roots and its
+    /// part of the page cache (half of `index_page_cache`, at least one page
+    /// of 16 KiB each), and a delta of 64 KiB or less is whole in RAM too:
+    /// so the RAM of the deltas is at most about `index_keys_max x 64 KiB`
+    /// plus that half (72 MiB at the defaults: 40 MiB + 32 MiB). The first
+    /// lookup of a handle reads each listed delta whole, one GET each, one
+    /// after the other. Default 640: 10 times the
     /// delta keys at which a round of the collector rebuilds the base
     /// (`CollectOptions::index_rebuild_keys`, 64). 0 is refused.
     pub index_keys_max: usize,
