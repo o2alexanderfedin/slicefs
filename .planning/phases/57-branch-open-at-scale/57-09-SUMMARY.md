@@ -25,10 +25,10 @@ estimate:
 actuals:
   tokens: 31650
   tasks: 4
-  commits: 8
+  commits: 10
 
 plan_head_before: ab76c519ed2e66c2a81017544f58a8a99cf63032
-plan_head_after: 7591ee7fd07eb7a6b4b999927037a4acedf76e3e
+plan_head_after: d193d4174aaba3d68aaf557bbf06b3692932f502
 
 tech-stack:
   added: []
@@ -90,7 +90,7 @@ Words in this text:
 | `index_filter_disk` | 256 MiB | The bytes of filter pages that one handle keeps on the local disk (65,536 slots of 4 KiB; the oldest page goes first). 0: no filter is read. |
 | `CollectOptions::index_keep_keys` | 10,000 | The most delta keys whose objects a round keeps by name. |
 
-RAM of the deltas: each delta that reads holds its roots and at least one 16 KiB page, and a delta of 64 KiB or less is whole in RAM. At the cap of 640 the bound is about 640 x 80 KiB = 50 MiB. The deltas of most commits are much smaller.
+RAM of the deltas: each delta that reads holds its roots and its part of the page cache (half of `index_page_cache`, at least one 16 KiB page each), and a delta of 64 KiB or less is also whole in RAM. At the cap of 640 the bound is about 640 x 64 KiB + 32 MiB = 72 MiB. The deltas of most commits are much smaller. Requests: the first lookup of a handle reads each listed delta whole, one GET each, one after the other under one lock (up to 640 GETs).
 
 ## Task 1: delta at commit
 
@@ -108,7 +108,8 @@ Test `a_commit_writes_a_delta_and_the_next_writer_uses_it` (200 one-entry packs 
 Other tests in `tests/store_index_writer.rs`:
 
 - `a_delta_object_stays_until_its_key_is_written`: a hook runs 2 rounds of the collector (grace 30 s, the writer renews beside them) between the write of the delta object and the swap of its key. The object stays, and a new handle finds each id through the delta. Mutation run (origin released before the write): the test still passes, because the floor of the lease also keeps the own packs of the same commit, whose numbers are lower than the number of the delta. The log of a delta only has packs that are still in `own` at that time, so the pin is a second guard.
-- `a_writer_with_a_lost_lease_writes_no_delta`: after another writer takes the branch with force, the first commit of the old writer fails, and its later commits write no delta.
+- `a_writer_with_a_lost_lease_writes_no_delta`: after another writer takes the branch with force, the first commit of the old writer fails, and its later commits write no delta (they fail in the read of the lease before the delta step). A tag writer whose lease is lost comes to the delta step at a tag of a held commit (`publish_from`) with the entries of its earlier puts: it writes no delta. A mutation run without the check of the lost lease fails this test.
+- `a_manifest_of_an_unknown_version_or_length_gives_the_full_read_open` (57-05 test, extended): under a manifest of another version, a short one or a long one, neither a branch writer nor a tag writer writes a delta (`has_manifest` reads the value, as a branch open does).
 - `a_tag_writer_on_an_indexed_store_writes_a_delta`: with no manifest a tag writer writes no delta. After a round, a tag writer writes the delta of its tag. A branch of that tag re-puts the node of the tag and commits: 0 pack LISTs, 21 table reads, 2 snapshot GETs.
 
 ## Task 2: switch, key cap, budgets
@@ -117,6 +118,8 @@ Other tests in `tests/store_index_writer.rs`:
 - `above_the_key_cap_the_open_reads_all_tables`: 5 delta keys. Cap 4: not lazy, `index_full_opens` 1, 1 pack LIST, 71 table reads. Cap 5: lazy, 0 pack LISTs. In both cases the writer writes deltas. Cap 0: `BadInput`.
 - `with_no_filter_disk_no_filter_is_read`: 0 filter GETs. 50 misses on a run of 3,000 entries: 11 run GETs (163,736 bytes); each miss reads at most one run page.
 - `the_page_caches_stay_in_their_budget`: budget 262,144 bytes, 8 shards and 4 deltas; the most bytes held at one time: 215,718.
+- `the_filter_pages_stay_in_their_disk_budget`: a budget of 4 pages and lookups on 8 pages: the bytes on the disk stay at most 16,384, the oldest page goes and is fetched again (1 more GET), a kept page costs no GET, and each id answers right.
+- `deltas_share_one_open_file`: 300 deltas read by one lookup: the open files of the process go from 4 to 5.
 
 ## Task 3: the costs that move to the first commit
 
@@ -202,6 +205,8 @@ Through the file writer only chunks of exactly 1 MiB are large, so 32 slots fill
 - `cargo test -q -p storage-engine --test store_index_writer` (11), `--test store_index` (24), `--test store_index_objects` (6), `--test collect_index` (8), `--test pack_list`, `--test branch_open_gets`, `--lib store_index` (17): pass.
 - `cargo test -q -p storage-engine --no-fail-fast` (all, before the GC keep-list change): exit 0.
 - `cargo test -q --workspace --no-fail-fast` (macOS, at cc928f03): 207 test binaries, 3,058 passed, 0 failed, 31 ignored, exit 0. This includes `metadata` (the callers of `adopt_older`), the model and each-step runs, `gc_cli_tests` and `branch_open_gets`.
+- The same at d193d417: 206 binaries, 3,040 passed, 0 failed, 31 ignored; the binary `slicefs-cli --test follow_tests` was ended by SIGABRT (see "Open items"). `follow_tests` alone afterwards: 20 passed, 3 times (23 s each).
+- `store_index_writer` now has 13 tests.
 - `cargo clippy -q -p storage-engine --all-targets --features conformance`: no warning. No `cargo fmt`.
 - Coverage, `scripts/safety/coverage.sh` (Linux Docker, nextest, whole workspace), no host build during each run:
 
@@ -210,6 +215,7 @@ Through the file writer only chunks of exactly 1 MiB are large, so 32 slots fill
 | 1 | cc928f03 | stopped at the first fail: `store_index_writer::the_pin_loop_of_adopt_older_does_not_grow_with_the_store`, 3 puts at 6,001 packs against 1 at 1,101 (deviation 10, fixed in 39c37780) |
 | 2 | 39c37780 | stopped at the first fail: `slicefs commit_timer::tests::timer_commits_changes_and_waits_for_the_gate`, "the timer tries a commit and waits for the gate: not seen in 10s" (see "Open items") |
 | 3 | 39c37780 | 3,044 run, 3,044 passed, 31 skipped; `COVERAGE tests workspace=95.47 ... storage-engine=96.32 slicefs=94.42 slicefs-cli=92.90`, `floor=95.00 result=ok` (57-08: workspace 95.44, storage-engine 96.20) |
+| 4 | d193d417 (final code, after the review fixes) | 3,046 run, 3,046 passed, 31 skipped; `COVERAGE tests workspace=95.47 ... storage=97.71 storage-engine=96.31 slicefs=94.39 slicefs-cli=92.90`, `floor=95.00 result=ok` |
 
 All new tests use `ManualClock` or no clock, and a real-time watchdog. The single-flight tests use threads, a condition variable in the test backend and `yield_now`; they do not sleep.
 
@@ -227,7 +233,7 @@ All new tests use `ManualClock` or no clock, and a real-time watchdog. The singl
 
 **1. [Commit order] Code of Tasks 2 and 4 landed with the Task 1 commit (065c219a).** The reader part of `store_index.rs` was written once for the delta, the `Tuning` sizes, the filter pages and the single flight. So Tasks 2 and 4 have no separate RED commit; their tests came in 841e0821 and 9be1dcd7. The Task 1 verify passed before the other tests were written.
 
-**2. [D12] Tag writers write deltas.** The plan says that a writer "in full mode" writes no delta. D12 says index writes are on when a manifest exists. A `Writer::open` writer now makes one value LIST of the manifest key after its refresh, and its tags write a delta. Without this, the first commit of a branch of a tag that was made after the last round runs a full refresh (O(packs), research Pitfall 7). A branch writer that runs a full refresh later still writes deltas (the mode is fixed at the open).
+**2. [D12] Tag writers write deltas.** The plan says that a writer "in full mode" writes no delta. D12 says index writes are on when a manifest exists. A `Writer::open` writer now reads the newest manifest after its refresh (one value LIST and, when a manifest is there, one value GET), and its tags write a delta. A manifest of an unknown version or a damaged one is no manifest for this check. Without this, the first commit of a branch of a tag that was made after the last round runs a full refresh (O(packs), research Pitfall 7). A branch writer that runs a full refresh later still writes deltas (the mode is fixed at the open).
 
 **3. [Task 4, beyond the action] Runs are read by ranges.** The done line of Task 4 says one 16 KiB run page. With the whole copy, the first lookup in a shard read the whole run (up to 32 MiB at the shard target). Now the open reads at least 64 KiB (tail and roots) and each lookup one page of locations and one of the dictionary (two pages, not one). The roots of a 32 MiB run are about 240 KB, so with 65,536 shards and 8 open runs a lookup in a cold shard reads about 300 KB of roots. See the owner decisions.
 
@@ -247,17 +253,23 @@ All new tests use `ManualClock` or no clock, and a real-time watchdog. The singl
 
 **11. [Name] The writer step is `Writer::write_delta` (7591ee7f),** so the key link of the plan (`commit_on` calls `write_delta`) holds; it was `commit_delta` before. It calls `DeltaLog::write`, which calls `store_index::write_delta`. The coverage run 3 was at 39c37780; 7591ee7f only renames the method (`store_index_writer` and clippy pass).
 
+**12. [Finding] First-commit paths that still reach the full refresh.** These tests do not cover them, and plan 57-10 must not read "no O(packs) cost" past them: a delta that failed (its entries are not in the index until the next round); a writer with the switch off, and an old binary (no delta); objects stored after the last round by a writer that did not find a manifest at its open; and, not verified, a pin whose pack the index names while a round has it condemned (`load_pack` gives no hit, so `pin` lists the manifest key again and then runs the full refresh).
+
+**13. [Choice] The open of a run reads 64 KiB first.** The roots of a 32 MiB run (about 240 KB) need a second GET. `first_read(len)` of `snap_file.rs` would make it one GET of about 1 MiB. No owner-accepted layout byte changed in this plan (folder `sindex/`, manifest version 1, run and delta head byte 14 = 1, filter form, key texts).
+
 ## Owner decisions needed
 
 1. **BOPEN-05 at jobs 4.** Three more rounds give 1.60 [1.43-1.64], above 1.5; all 6 runs give 1.40 [1.02-1.73]. BOPEN-05 is marked complete since the 57-07 addendum. Keep it, or reopen it.
 2. **A cap on the large slots.** With 1 MiB objects put directly, the budget gives 32 slots and 33 threads, and the first commit is about 3 times faster than with 8 slots. Through the file writer the 32 slots fill to at most 17 and give no gain. The default is unchanged.
-3. **`index_keys_max` 640.** Worst-case RAM of the deltas about 50 MiB. A store whose GC runs rarely (no `--gc-interval`) gets more than 640 deltas, and then each branch open is a full refresh again.
+3. **`index_keys_max` 640.** Worst-case RAM of the deltas about 72 MiB, and up to 640 GETs, one after the other, at the first lookup of a handle. A store whose GC runs rarely (no `--gc-interval`) gets more than 640 deltas, and then each branch open is a full refresh again.
 4. **Roots of a run for each cold shard.** At 65,536 shards and 8 open runs, a lookup in a cold shard reads the tail and the roots of its run (about 300 KB for a 32 MiB run). A smaller shard target or more open runs changes this.
 5. **Tag writers write deltas (deviation 2).** Accept, or keep tags out of the index until the next round.
 
 ## Open items
 
 - **Flake seen once, not caused by this plan (as far as known).** Coverage run 2 failed in `slicefs commit_timer::tests::timer_commits_changes_and_waits_for_the_gate`: the timer thread did not come to its wait for the gate in 10 s of real time, and it committed only when the test panicked and let the gate go. During that run, a container of another agent (`rust:1.100.1-slim`, a review scratchpad) ran beside the coverage container. Run 1 (the same slicefs code) and run 3 passed this test. This plan does not change the commit timer or the gate. The cause is not proven. Owner rule "flake seen once: fix now": the test needs an issue (it has the same kind of real-time limit as the tests of #712). No issue was filed (this executor does not push or write to GitHub).
+
+- **Second flake seen once.** In the workspace run at d193d417 the binary `slicefs-cli --test follow_tests` was ended by SIGABRT, after `a_follower_frees_the_slot_at_the_last_close_only` (no watchdog of its own) ran for more than 60 s. The abort came from the 60 s watchdog of another test of the binary; its message was lost with the captured output, so it is not known which test. Alone the binary passed 3 times in 23 s each, and coverage run 4 at the same HEAD passed it. The store of that test has no round of the collector, so it has no manifest, and the code of this plan does one LIST there, as before. The cause is not proven; the test needs an issue (owner rule).
 
 ## Requirements
 
@@ -276,6 +288,8 @@ None.
 
 ## Self-Check: PASSED
 
+(Updated after the review fixes; see the counts below.)
+
 - FOUND: crates/storage-engine/tests/store_index_writer.rs, crates/storage-engine/src/store_index.rs, crates/storage-engine/src/writer.rs, crates/storage-engine/src/store.rs, crates/storage-engine/src/collect.rs
-- FOUND commits (ancestors of HEAD): 065c219a, 841e0821, 8cc46b41, 9be1dcd7, cc928f03, 088f2ab9, 39c37780, 7591ee7f; `git rev-list --count ab76c519..HEAD` = 8 before this SUMMARY commit
+- FOUND commits (ancestors of HEAD): 065c219a, 841e0821, 8cc46b41, 9be1dcd7, cc928f03, 088f2ab9, 39c37780, 7591ee7f, d193d417 (and 37238dc1, the first SUMMARY commit); `git rev-list --count ab76c519..HEAD` = 10 before this commit, 9 of them code, tests or data
 - Acceptance greps: `write_delta` in writer.rs >= 1; `fn a_commit_writes_a_delta_and_the_next_writer_uses_it` 1; `pub store_index: bool` in store.rs 1; `index_keys_max` in store.rs >= 2; `index_filter_disk` in store.rs >= 2; `A long writer calls it` in writer.rs 0; `fn first_commit_after_a_lazy_open_is_bounded_by_the_node` 1; `fn scattered_duplicates_cost_one_table_read_for_each_pack` 1; `fn the_pin_loop_of_adopt_older_does_not_grow_with_the_store` 1; in tests/store_index.rs `fn a_lookup_reads_one_filter_page` 1, `fn same_page_is_fetched_once_in_flight` 1, `fn a_failed_shared_fetch_fails_every_waiter` 1
