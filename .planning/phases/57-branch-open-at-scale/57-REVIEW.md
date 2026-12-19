@@ -339,6 +339,80 @@ delete a seeded file on `feat-<tag>` with the old binary, run the old `gc`
 until it deletes a pack, and then have this build read every branch in lazy
 mode.
 
+## Fixes
+
+Applied on 2026-12-19 on `gsd/phase-57-branch-open-at-scale` (from `ef94364f`), in
+the main checkout (`workflow.use_worktrees` is false). One commit for each
+finding. Each new test failed before its fix; the note says how that was shown.
+No accepted byte layout changed.
+
+| Finding | Status | Commit | Test (fails without the fix) |
+|---|---|---|---|
+| WR-01 | fixed | `b31040c4`, test fix `5f08a551` | `seal.rs::a_panic_in_an_upload_thread_gives_an_error_and_no_hang`. Before: the first flush waited for ever and the watchdog aborted the test. |
+| WR-02 | fixed | `a46c4b40` | `store_index_writer.rs::a_lean_tag_writer_writes_its_delta`. Before: `writes_deltas()` was false. |
+| WR-03 | fixed | `4df727a6` | `collect_index.rs::a_failed_index_step_does_not_stop_the_deletes_of_the_round`. Before (old order put back): the round gave an error. |
+| WR-04 | fixed | `19c08f5c` | `collect_index.rs::a_lost_run_of_a_sharded_base_makes_the_next_round_rebuild` (4 or more shards, packs of many objects). Before: `(Current, 0, 0)`, no build. |
+| WR-05 | fixed | `29f14470` | Unit test `store_index::tests::a_delta_stream_that_fails_writes_no_object_and_no_key` |
+| WR-06 | fixed | `7b2f19bd` | `store_index_writer.rs::local_cache_errors_of_the_index_do_not_fail_puts_and_reads`. Before: the first put failed with `scratch.create`. |
+| WR-07 | fixed | `e99098e5` | `collect_index.rs::an_object_that_the_newest_manifest_names_stays`. Without the guard: 2 objects of the newest manifest were deleted. |
+| WR-08 | fixed | `0cd62063` | `collect_index.rs::a_key_cap_of_usize_max_does_not_overflow`. Before: an overflow panic. |
+| IN-05 | fixed (trivial) | `5d7f8953` | Unit test `store_index::tests::a_damaged_filter_page_frees_its_slot` |
+| IN-06 | partly fixed | `2af26eac` and the tests above | The old-binary gap is closed (see below). |
+| IN-01 | not fixed | - | Not trivial: a change of the error rules of background uploads (`failed` is cleared only by a flush). Left for a follow-up. |
+| IN-02 | not fixed | - | Not trivial: the open is documented as 1 LIST with a limit of 1. A wider list, or a count in the GC line, needs a decision. |
+| IN-03 | not fixed | - | Not trivial: the delta open needs a single flight (`Flights`). Cost and liveness only. |
+| IN-04 | not fixed | - | Not trivial: a read path of excluded packs. Cost only. |
+
+Notes:
+
+- WR-01: `Core::upload` has a drop guard (`Unwound`). When the write panics, the
+  guard frees the pack (`busy = false`, `num = None`), keeps an error in
+  `Flight::failed` for an upload thread, and wakes the waiters. The upload
+  thread catches the panic and serves the next job, so a queued job always has
+  a thread. `Uploads::give` drops the handles of threads that ended.
+- WR-03: the error goes to `Collected::index_errors`, with
+  `IndexBuild::Failed` when the step failed before it chose what to do. The
+  round then deletes its doomed packs. The `store index:` line ends with
+  `; the index step failed in <n> rounds, the next round tries again`. The
+  exit status does not change, as for `index_damaged` (the index is
+  advisory). `CollectorBusy`, `Stopped` and `LeaseLost` still stop the round
+  at once. The test `an_older_base_that_a_round_left_goes_in_the_next_round`
+  now expects an Ok round with 1 index error. `docs/user/roots.md` has the new
+  line.
+- WR-04: `cover` says if the object read to its end. A base run that does not
+  read makes the round build, with no coverage count
+  (`Collected::index_lost_runs`). `docs/design/store-index.md` now says so.
+- WR-05: the entries are a fallible stream (`write_delta_from`). An error
+  returns before `snap_write`, so there is no object and no key. No hook can
+  make the local sort file fail inside a test, so the test gives the function
+  a stream with an error. The old code ended such a stream early and wrote the
+  cut-short delta.
+- WR-06: a filter page that does not read or write on the local disk is a
+  cache miss. A delta that does not copy to the scratch file is read by ranges
+  (also each later delta of that handle). Each error is counted in
+  `StoreIndex::cache_errors`. A commit still needs the scratch folder for its
+  pack-list object (this is older than phase 57 and is no cache of the index),
+  so the test checks puts, pins and gets, not a commit.
+- WR-07: the guard covers both paths. A test can make only the no-build path:
+  this build never shares an object between the old objects and a new build.
+- Checks after all fixes: `cargo test -p storage-engine` (all suites), `cargo test
+  -p chunk-store -p slicefs` (829 passed, 0 failed, 3 ignored), the
+  `slicefs-cli` suites `gc_cli_tests`, `gc_clock_tests`, `scrub_report_tests`
+  and the six `seed_*_tests` (all passed), `scripts/safety/clippy.sh`
+  (`RUST_STABLE=stable`: ok, unsafe count ok), and `docs-check.py pages` for
+  the two changed pages. All ran in the main checkout. The Docker coverage
+  script was not run (it waits for the #712 fix).
+- Old binaries (IN-06): `old-binaries.sh` with `INDEXED=1` writes
+  `doomed.bin` on the branch `idx-doomed` with this build (a second delta
+  names its pack). For each release, the old binary removes the file, the old
+  `gc` deletes that pack, and this build (a lazy writer whose index names the
+  deleted pack) writes the same bytes again and reads them back. The run of
+  `INDEXED=1 scripts/docker-linux-test/run.sh old-binaries` passed for v2.6.0
+  and v2.7.0: `old-gc-deleted-indexed the old gc deleted 1 of 1 packs that the
+  index names` for both. The design page has the lines of the run.
+- IN-06, not done: no test for a concurrent `refresh` and `load_pack` on a
+  lazy writer (a duplicate `st.packs` entry, harmless today).
+
 ---
 
 _Reviewed: 2026-12-19_
