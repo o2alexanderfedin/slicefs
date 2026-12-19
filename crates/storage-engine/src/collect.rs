@@ -991,7 +991,7 @@ impl Collector<'_> {
             };
             // An older base that a round left (it ended after its manifest,
             // before its deletes) goes now: no build must come first.
-            return self.drop_merged(&keys, false, keys.top, kept);
+            return self.drop_merged(&keys, false, keys.top, keys.base(), kept);
         }
         // A key of the last number leaves no number for a new manifest: no
         // build (the manifest that is there stays the newest).
@@ -1002,7 +1002,7 @@ impl Collector<'_> {
         let manifest = self.build_index(packs, sorted, doomed, number)?;
         self.out.index = IndexBuild::Built;
         self.out.index_shards = manifest.shards.iter().filter(|s| s.run.is_some()).count() as u64;
-        self.drop_merged(&keys, true, None, kept)
+        self.drop_merged(&keys, true, None, Some(&manifest), kept)
     }
 
     /// D7, owner answer of 2026-12-20 (finding F1 of plan 57-10): the packs
@@ -1242,7 +1242,14 @@ impl Collector<'_> {
     /// left to the rules of the round. One that does not read stays and is
     /// counted in `index_damaged`. No condemn and doom pair is needed: a
     /// reader that loses a run treats it as a miss (research A5).
-    fn drop_merged(&mut self, keys: &IndexKeys, merged: bool, base: Option<u64>, kept: &Kept) -> Result<()> {
+    ///
+    /// An object that the manifest which stays (`stays`: the base of
+    /// `base`, or the new manifest of a build) names stays too, also when an
+    /// older manifest or a delta key names it (WR-07 of the phase 57 review).
+    /// This build never shares an object between two bases, but a later
+    /// build of manifest version 1 can reuse an unchanged run, or make a
+    /// delta into a run of the base.
+    fn drop_merged(&mut self, keys: &IndexKeys, merged: bool, base: Option<u64>, stays: Option<&store_index::Manifest>, kept: &Kept) -> Result<()> {
         let values = &*self.store.values;
         let deltas = match merged {
             true => &keys.deltas[..],
@@ -1263,7 +1270,8 @@ impl Collector<'_> {
         let deltas = deltas.iter().map(|d| (d.1, false));
         let objects = old.iter().flat_map(|m| m.2.objects()).map(|n| (n, true));
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        // The objects of the manifest that stays are seen already: they stay.
+        let mut seen: HashSet<SnapName> = stays.into_iter().flat_map(|m| m.objects()).collect();
         for (name, filter_ok) in deltas.chain(objects) {
             // Only a live commit, a lease or a hold protects it here: the
             // index names it, and that is what goes.

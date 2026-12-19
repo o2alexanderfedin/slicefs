@@ -738,6 +738,31 @@ fn a_lost_run_of_a_sharded_base_makes_the_next_round_rebuild() {
     assert_eq!((c.index, c.index_lost_runs), (IndexBuild::Current, 0), "{c:?}");
 }
 
+/// WR-07 of the phase 57 review: a later build of manifest version 1 can
+/// reuse an unchanged run in its next manifest. Here a newer manifest key
+/// holds the same bytes as the base, so the older key and the newest one
+/// name the same objects. The round removes the older key, keeps each
+/// object that the newest manifest names, and the index still finds every
+/// blob.
+#[test]
+fn an_object_that_the_newest_manifest_names_stays() {
+    let _dog = watchdog("an_object_that_the_newest_manifest_names_stays", LIMIT);
+    let (p, clock) = packed(30);
+    assert_eq!(round(&p.store, &clock, &low()).index, IndexBuild::Built);
+    let old = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    let shared: Vec<SnapName> = old.manifest().objects().collect();
+    assert!(!shared.is_empty());
+    let newer = old.number() + 1;
+    p.store.values.swap(Space::Index, &manifest_key(newer), None, &old.manifest().to_bytes()).unwrap();
+    let c = round(&p.store, &clock, &low());
+    assert_eq!((c.index, c.index_deleted, c.index_errors), (IndexBuild::Current, 0, 0), "{c:?}");
+    assert!(!has_key(&p, &manifest_key(old.number())), "the older key goes");
+    assert!(shared.iter().all(|o| has_snap(&p, *o)), "the objects of the newest manifest stay");
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    assert_eq!(ix.number(), newer);
+    assert!(p.ids.iter().all(|id| found(&ix, &p, id)), "the index finds every blob");
+}
+
 /// WR-08 of the phase 57 review: `usize::MAX` is a natural value for "no
 /// cap" of the paged key lists (`CollectOptions::index_keep_keys`,
 /// `Tuning::index_keys_max`). It must not overflow: a round keeps every
