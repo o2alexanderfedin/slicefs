@@ -354,6 +354,41 @@ pub struct Tuning {
     /// the dedup map does not have reads one page of the location table of
     /// a base (and one of its dictionary); a kept page is not read again.
     pub base_page_cache_bytes: usize,
+    /// The store index (#709, D12). On (the default): a writer uses the index
+    /// when the store has a round manifest. A branch open then reads the
+    /// manifest and no pack table, and each commit and tag of a writer that
+    /// found a manifest at its open writes one delta of the entries of the
+    /// packs that it stored since its last commit (D6, D11). Off: the writer
+    /// does not read the index (a branch open reads all pack tables, as a
+    /// writer of v2.7.0 does) and writes no delta. The collector builds the
+    /// index with its own switch (`CollectOptions::index_build`).
+    pub store_index: bool,
+    /// The most delta keys of the store index that a branch open reads
+    /// (research R14). Above it the open lists all packs and reads their
+    /// tables (the full refresh), and counts it. The deltas of one handle
+    /// share one scratch file on the local disk, so they hold one open file
+    /// in all, not one each. Each delta that reads holds its roots and at
+    /// least one page of 16 KiB in RAM, and a delta of 64 KiB or less is
+    /// whole in RAM: so the RAM of the deltas is at most about
+    /// `index_keys_max x 80 KiB` (50 MiB at the default 640) and is much
+    /// less for the small deltas of most commits. Default 640: 10 times the
+    /// delta keys at which a round of the collector rebuilds the base
+    /// (`CollectOptions::index_rebuild_keys`, 64). 0 is refused.
+    pub index_keys_max: usize,
+    /// The bytes of RAM of the page caches of one store index handle: half
+    /// for the pages of the runs that are open (an equal part for each of
+    /// at most 8), half for the pages of the deltas (an equal part for each,
+    /// and at least one page of 16 KiB each). Default 64 MiB, as
+    /// `snapshot_cache`.
+    pub index_page_cache: usize,
+    /// The bytes of filter pages of the store index that one handle keeps on
+    /// the local disk, in one scratch file (D5). A lookup reads only the page
+    /// of 4 KiB of the filter that holds the bits of its id (one ranged GET),
+    /// and keeps it; when the file is full, the oldest page goes. 0: no
+    /// filter is read, and each lookup reads the run of its shard. A value
+    /// below one page keeps no page, and each lookup fetches its page.
+    /// Default 256 MiB: 65,536 pages of 4 KiB (D5).
+    pub index_filter_disk: u64,
 }
 
 impl Default for Tuning {
@@ -387,6 +422,10 @@ impl Default for Tuning {
             dedup_snapshots: 2,
             dedup_map_bytes: 16 << 20,
             base_page_cache_bytes: 32 << 20,
+            store_index: true,
+            index_keys_max: 640,
+            index_page_cache: 64 << 20,
+            index_filter_disk: 256 << 20,
         }
     }
 }

@@ -30,7 +30,7 @@ use crate::fetch::{Fetched, Fetching};
 use crate::reader::{Decode, Gaps, Places, Reader, read_located_into};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
-use crate::store_index::{IndexCfg, Probe, StoreIndex};
+use crate::store_index::{DeltaLog, IndexCfg, Opened, Probe, StoreIndex};
 use crate::store::{Refs, SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
@@ -315,6 +315,13 @@ pub struct Writer {
     sindex: Mutex<Option<Arc<StoreIndex>>>,
     /// The lookups that found a run of the store index gone or damaged.
     index_lost: AtomicU64,
+    /// The deltas of the store index that commits and tags wrote.
+    delta_writes: AtomicU64,
+    /// The deltas that failed (counted; the commit went on).
+    delta_errors: AtomicU64,
+    /// The branch opens that found more delta keys than
+    /// `Tuning::index_keys_max` and read all pack tables.
+    index_full_opens: AtomicU64,
 }
 
 /// The parts of a writer that an upload uses. The upload threads of large
@@ -330,6 +337,13 @@ struct Core {
     /// is not on the store clock: an idle thread waits for work, not for time.
     work: Condvar,
     state: Mutex<State>,
+    /// True when this writer writes a delta of the store index at each commit
+    /// and tag (D12: the store had a manifest at the open, and
+    /// `Tuning::store_index` is on). It does not change after the open.
+    delta_on: AtomicBool,
+    /// The entries of the packs that this writer stored since its last
+    /// commit, for its next delta. Its lock is taken with no other lock held.
+    delta: Mutex<DeltaLog>,
 }
 
 /// The upload threads of the one-entry packs of large objects
@@ -601,6 +615,11 @@ impl Writer {
         w.own = own;
         // Only after the lease is there: see A7 of the protocol.
         w.refresh()?;
+        // D12: a store with a manifest gets the deltas of the tags of this
+        // writer too (one LIST of the manifest key).
+        if store.t.store_index && crate::store_index::has_manifest(store)? {
+            w.core.delta_on.store(true, Ordering::Relaxed);
+        }
         Ok(w)
     }
 
@@ -793,11 +812,25 @@ impl Writer {
     /// The first state of a branch writer, after its lease is there (A7): with
     /// a store index, `gc/state` and no pack table (a lazy writer); without
     /// one, the full [`Writer::refresh`] as always. A manifest that does not
-    /// read is no manifest.
+    /// read is no manifest. With `Tuning::store_index` off the index is not
+    /// read (no LIST). A store with more delta keys than
+    /// `Tuning::index_keys_max` gets the full refresh too (counted). A writer
+    /// that found a manifest writes its deltas (D12), also after a full
+    /// refresh.
     fn open_state(&self) -> Result<()> {
-        let Some(index) = StoreIndex::open(&self.store, IndexCfg::default())? else {
+        if !self.store.t.store_index {
             return self.refresh();
+        }
+        let index = match StoreIndex::open_capped(&self.store, IndexCfg::of(&self.store.t))? {
+            Opened::Absent => return self.refresh(),
+            Opened::TooManyDeltas => {
+                self.core.delta_on.store(true, Ordering::Relaxed);
+                self.index_full_opens.fetch_add(1, Ordering::Relaxed);
+                return self.refresh();
+            }
+            Opened::Index(index) => index,
         };
+        self.core.delta_on.store(true, Ordering::Relaxed);
         if let Some((gc, _)) = self.store.gc_state()? {
             self.state().see(&gc);
         }
@@ -978,6 +1011,8 @@ impl Writer {
                 mapped: HashMap::new(),
                 adopted: BTreeSet::new(),
             }),
+            delta_on: AtomicBool::new(false),
+            delta: Mutex::default(),
         });
         let uploads = Uploads {
             core: core.clone(),
@@ -1010,6 +1045,9 @@ impl Writer {
             lazy: AtomicBool::new(false),
             sindex: Mutex::new(None),
             index_lost: AtomicU64::new(0),
+            delta_writes: AtomicU64::new(0),
+            delta_errors: AtomicU64::new(0),
+            index_full_opens: AtomicU64::new(0),
         }
     }
 
@@ -1035,8 +1073,17 @@ impl Writer {
         }
     }
 
-    /// Lists all packs again and reads their tables. A long writer calls it
-    /// from time to time, to find what others stored.
+    /// Lists all packs again and reads their tables: a cost that grows with
+    /// the packs of the store. It ends the lazy mode of a branch writer.
+    /// Its callers: [`Writer::open`] (a writer of tags reads all tables at
+    /// its open), the open of a branch writer when the store has no index
+    /// that it can use (no manifest, `Tuning::store_index` off, or more
+    /// delta keys than `Tuning::index_keys_max`), and the last step of the
+    /// resolve of a lazy writer, after the store index and a newer manifest
+    /// did not answer: in [`Writer::pin`] (and so in each commit, which pins
+    /// its root, and in `put_node`, which pins each link), in a read of an
+    /// object that this writer has no place for, and in `relocate` (after
+    /// the `moved/` records). No code calls it from time to time.
     pub fn refresh(&self) -> Result<()> {
         let list = {
             let mut st = self.state();
@@ -1252,7 +1299,7 @@ impl Writer {
         let Some(old) = lock(&self.sindex).clone() else {
             return Ok(false);
         };
-        match StoreIndex::open_newer(&self.store, IndexCfg::default(), old.number())? {
+        match StoreIndex::open_newer(&self.store, IndexCfg::of(&self.store.t), old.number())? {
             Some(new) => {
                 *lock(&self.sindex) = Some(Arc::new(new));
                 Ok(true)
@@ -1264,6 +1311,59 @@ impl Writer {
     /// The runs of the store index that were found gone or damaged.
     pub fn index_losses(&self) -> u64 {
         self.index_lost.load(Ordering::Relaxed)
+    }
+
+    /// The deltas of the store index that the commits and tags of this
+    /// writer wrote.
+    pub fn delta_writes(&self) -> u64 {
+        self.delta_writes.load(Ordering::Relaxed)
+    }
+
+    /// The deltas that failed: each was counted, and its commit went on.
+    pub fn delta_errors(&self) -> u64 {
+        self.delta_errors.load(Ordering::Relaxed)
+    }
+
+    /// 1 when the open of this branch writer found more delta keys than
+    /// `Tuning::index_keys_max` and read all pack tables, else 0.
+    pub fn index_full_opens(&self) -> u64 {
+        self.index_full_opens.load(Ordering::Relaxed)
+    }
+
+    /// True when the commits and tags of this writer write deltas of the
+    /// store index (D12).
+    pub fn writes_deltas(&self) -> bool {
+        self.core.delta_on.load(Ordering::Relaxed)
+    }
+
+    /// Writes the delta of the store index for the packs that this writer
+    /// stored since its last delta (D6, D11): after the pack-list object and
+    /// before the swap that names the commit or the tag. Its origin number
+    /// stays in the in-flight set until the key is written, so the floor rule
+    /// of the collector keeps the object while no key names it. A writer that
+    /// writes no deltas, or whose lease is lost, writes none. An error is
+    /// counted and the commit goes on (the index is advisory): the entries of
+    /// that delta are not written again.
+    fn commit_delta(&self) {
+        if !self.core.delta_on.load(Ordering::Relaxed) {
+            return;
+        }
+        let log = std::mem::take(&mut *lock(&self.core.delta));
+        if log.is_empty() || lock(&self.held).lost {
+            return;
+        }
+        let origin = self.take_origins(1);
+        let done = log.write(&self.store, origin[0]);
+        self.release_origins(&origin);
+        match done {
+            Ok(Some(_)) => {
+                self.delta_writes.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.delta_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     /// The store index of a lazy writer: `None` for a writer that read all
@@ -1392,6 +1492,9 @@ impl Writer {
         let max_pack = self.store.packs.max_pack();
         if t.large_slots() == 0 {
             return Err(Error::BadInput("large_seals_in_flight is 0: a large object could never upload".into()));
+        }
+        if t.index_keys_max == 0 {
+            return Err(Error::BadInput("index_keys_max is 0: a branch open could read no delta of the store index".into()));
         }
         if t.max_object > Tuning::MAX_OBJECT_LIMIT {
             return Err(Error::BadInput(format!(
@@ -1525,10 +1628,15 @@ impl Writer {
         Ok(out.done().expect("each id has its bytes"))
     }
 
-    /// The object is in the open pack or in a pack of the index. No note of a
-    /// hit. No read of the backend, but for a lazy writer ([`Writer::is_lazy`]),
-    /// which asks the store index and then a full refresh when it has no
-    /// place yet.
+    /// The object is in the open pack or in a pack of the index of places of
+    /// this writer. No note of a hit. A writer that is not lazy answers from
+    /// its local index only, with no read of the backend. A lazy writer
+    /// ([`Writer::is_lazy`]) has only the tables that it read, so a local
+    /// miss is no proof: it asks the store index, a newer manifest and then
+    /// the full refresh, so its "false" is true for the store, at the cost of
+    /// reads that can grow with the packs. No decision of the engine rests
+    /// on this call (research F20); its callers are the `contains` calls of
+    /// a chunk store front and the walk of a closure.
     pub fn contains(&self, id: &ObjectId) -> Result<bool> {
         {
             let st = self.state();
@@ -2433,6 +2541,8 @@ impl Writer {
     /// the tag call is slow. The lease is read again before the last swap when
     /// a swap between had an unknown result.
     fn make_tag(&self, key: &str, commit: Commit, cut: Option<u64>) -> Result<Commit> {
+        // As for a commit: the delta before the swap that names the tag.
+        self.commit_delta();
         {
             let mut held = lock(&self.held);
             self.sync(&mut held)?;
@@ -2602,6 +2712,9 @@ impl Writer {
                 (Some(built.name), None, flight)
             }
         };
+        // D11: the packs are durable and the list object is there; the delta
+        // comes before the swap that names the commit.
+        self.commit_delta();
         let mut held = lock(&self.held);
         if let Some(h) = self.landed_before(&mut held, root, kind, note, cover)? {
             drop(held);
@@ -2842,6 +2955,11 @@ impl Core {
                     for (id, _) in job.entries.iter() {
                         st.fresh.remove(id);
                     }
+                    drop(st);
+                    // The entries of the next delta (D6), with no other lock.
+                    if self.delta_on.load(Ordering::Relaxed) {
+                        lock(&self.delta).add(&self.store, name, &job.entries);
+                    }
                     return Ok(());
                 }
                 Err(e) if unclear(e.kind) => done = Err(e.into()),
@@ -2860,22 +2978,7 @@ impl Core {
 /// A copy of an error of an upload thread, for each call that gives it
 /// (`Flight::failed`): the kind, the call and the text stay.
 fn again(e: &Error) -> Error {
-    let store = |s: &storage::StoreError| storage::StoreError::with(s.kind, s.op, s.to_string());
-    match e {
-        Error::Store(s) => Error::Store(store(s)),
-        Error::Unfinished(s) => Error::Unfinished(store(s)),
-        Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), io.to_string())),
-        Error::LeaseLost => Error::LeaseLost,
-        Error::NameTaken => Error::NameTaken,
-        Error::BranchBusy => Error::BranchBusy,
-        Error::CollectorBusy => Error::CollectorBusy,
-        Error::Stopped => Error::Stopped,
-        Error::NotFound => Error::NotFound,
-        Error::Corrupt(t) => Error::Corrupt(t.clone()),
-        Error::Missing(id) => Error::Missing(*id),
-        Error::BadInput(t) => Error::BadInput(t.clone()),
-        Error::Busy(d) => Error::Busy(*d),
-    }
+    e.copy()
 }
 
 fn held_key(held: &Held) -> &str {

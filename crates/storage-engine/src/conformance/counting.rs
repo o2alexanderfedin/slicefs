@@ -24,6 +24,9 @@ pub struct Counts {
     pub table_reads: u64,
     /// Calls of `snap_read`, and one for each call of `snap_copy` (one GET).
     pub snap_gets: u64,
+    /// The bytes that `snap_read` asked for, and the bytes of the pieces of
+    /// `snap_copy`.
+    pub snap_bytes: u64,
     /// Calls of `Values::get`.
     pub value_gets: u64,
     /// Calls of `SharedPacks::each` (LIST of packs).
@@ -57,6 +60,7 @@ struct Atoms {
     pack_gets: AtomicU64,
     table_reads: AtomicU64,
     snap_gets: AtomicU64,
+    snap_bytes: AtomicU64,
     value_gets: AtomicU64,
     pack_lists: AtomicU64,
     packs_listed: AtomicU64,
@@ -109,6 +113,7 @@ impl CountingStore {
             pack_gets: g(&n.pack_gets),
             table_reads: g(&n.table_reads),
             snap_gets: g(&n.snap_gets),
+            snap_bytes: g(&n.snap_bytes),
             value_gets: g(&n.value_gets),
             pack_lists: g(&n.pack_lists),
             packs_listed: g(&n.packs_listed),
@@ -135,6 +140,7 @@ impl CountingStore {
             &n.pack_gets,
             &n.table_reads,
             &n.snap_gets,
+            &n.snap_bytes,
             &n.value_gets,
             &n.pack_lists,
             &n.packs_listed,
@@ -201,13 +207,17 @@ impl SharedPacks for CountingStore {
     }
     fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
         self.bump(&self.n.snap_gets, 1);
+        self.bump(&self.n.snap_bytes, buf.len() as u64);
         self.packs.snap_read(name, off, buf)
     }
     /// One copy is one GET, so this passes the call on and does not loop over
     /// `snap_read` as the default does.
     fn snap_copy(&self, name: SnapName, to: &mut dyn FnMut(u64, &[u8]) -> storage::Result<()>) -> storage::Result<()> {
         self.bump(&self.n.snap_gets, 1);
-        self.packs.snap_copy(name, to)
+        self.packs.snap_copy(name, &mut |off, piece| {
+            self.bump(&self.n.snap_bytes, piece.len() as u64);
+            to(off, piece)
+        })
     }
     fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
         self.bump(&self.n.snap_lists, 1);

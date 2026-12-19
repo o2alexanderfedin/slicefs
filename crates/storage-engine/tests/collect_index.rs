@@ -198,15 +198,18 @@ fn gc_merges_deltas_and_an_index_run_pins_no_pack() {
 
     // 20 new one-entry packs, and a delta for each new pack.
     let before = packs(&p);
-    let late: Vec<ObjectId> = {
+    // The tag writer writes the delta of its tag too (plan 57-09, D12).
+    let (late, tag_deltas) = {
         let w = Writer::open(&p.store).unwrap();
         let ids: Vec<ObjectId> = (0..20).map(|k| w.put(&blob_bytes(10_000 + k, BLOB)).unwrap()).collect();
         let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
         let root = w.put_node(&node(&ids), &refs).unwrap();
         w.publish("late", root, 1, b"").unwrap();
+        let n = w.delta_writes();
         w.close().unwrap();
-        ids
+        (ids, n)
     };
+    assert_eq!(tag_deltas, 1);
     let new: Vec<PackName> = packs(&p).difference(&before).copied().collect();
     assert!(new.len() >= 20, "{} new packs", new.len());
     let mut deltas = Vec::new();
@@ -236,9 +239,10 @@ fn gc_merges_deltas_and_an_index_run_pins_no_pack() {
     eprintln!("collect-index new_packs={} deltas={} round_two={two:?} round_one_objects={}", new.len(), deltas.len(), objects1.len());
     let extra = after.lock().unwrap().expect("the hook wrote a delta");
     assert_eq!(two.index, IndexBuild::Built, "{two:?}");
-    assert_eq!(two.index_deltas, deltas.len() as u64, "{two:?}");
-    assert_eq!(two.index_merged, deltas.len() as u64, "{two:?}");
-    assert_eq!(two.index_deleted, (deltas.len() + objects1.len()) as u64, "{two:?}");
+    let listed = deltas.len() as u64 + tag_deltas;
+    assert_eq!(two.index_deltas, listed, "{two:?}");
+    assert_eq!(two.index_merged, listed, "{two:?}");
+    assert_eq!(two.index_deleted, listed + objects1.len() as u64, "{two:?}");
     assert_eq!(two.index_damaged, 0);
     let ix2 = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().expect("a base");
     assert!(ix2.number() > ix1.number());

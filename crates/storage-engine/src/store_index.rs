@@ -76,18 +76,19 @@
 //! filter that is gone or damaged is no filter: the lookup reads the run.
 
 use crate::error::{Error, Result, bad, corrupt};
-use crate::index::{BITS, HASH, PAGE, PART_BITS, PageCache, part_of, probes};
-use crate::pack::{Loc, short_hash, u64_at};
-use crate::snap_file::SnapFile;
-use crate::snapshot::{LOC_ENTRY, Origin, ROLE_INDEX_FILTER, ROLE_INDEX_RUN, SnapshotBuilder, SnapshotCfg};
-use crate::store::Store;
+use crate::index::{BITS, HASH, PAGE, PART_BITS, part_of, probes};
+use crate::pack::{ID, Loc, short_hash, u64_at};
+use crate::snap_file::{SnapFile, SnapRead};
+use crate::snapshot::{FIRST_READ, LOC_ENTRY, Origin, ROLE_INDEX_FILTER, ROLE_INDEX_RUN, SnapshotBuilder, SnapshotCfg, SnapshotReader};
+use crate::store::{Store, Tuning};
 use object_core::ObjectId;
-use object_core::extsort::TmpDir;
+use object_core::extsort::{SortCfg, Sorter, TmpDir};
 use object_core::hash::ObjectHasher;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use storage::{ErrorKind, PACK_KEY, PackKey, PackName, Scratch, SnapName, Space, TempScratch, WriterId};
 
 /// The raw bytes of a page of a run (D9): 327 entries of 50 bytes.
@@ -104,8 +105,8 @@ const SHARD_BYTES: usize = 2 * NAME_BYTES;
 pub const MANIFEST_PREFIX: &str = "m-";
 /// The prefix of the keys of the commit deltas.
 pub const DELTA_PREFIX: &str = "d-";
-/// The most delta keys that one open lists: one LIST page. (The cap of D7
-/// and the fall back above it come with a later plan.)
+/// The most delta keys that one round of the collector merges: one LIST
+/// page. (A branch open reads at most `Tuning::index_keys_max` keys.)
 pub const DELTA_LIST: usize = 1000;
 /// The default target size of a shard run (D4): a build picks `bits` so that
 /// a run is about this size.
@@ -426,6 +427,12 @@ fn newest_key(store: &Store) -> Result<Option<(String, u64)>> {
     Ok(parse_manifest_key(&key).map(|n| (key, n)))
 }
 
+/// True when the store has a manifest key (one LIST): a writer then writes
+/// its deltas (D12). The value is not read.
+pub(crate) fn has_manifest(store: &Store) -> Result<bool> {
+    Ok(newest_key(store)?.is_some())
+}
+
 /// Writes the manifest of build `n`, once. `CollectorBusy` when the key is
 /// there: another collector wrote it.
 pub(crate) fn publish(store: &Store, n: u64, manifest: &Manifest) -> Result<()> {
@@ -545,53 +552,218 @@ impl<'a> RunWriter<'a> {
     }
 }
 
-/// The sizes of the reader of a store index. The defaults are small and fixed:
-/// the RAM of an index is at most `open_runs * page_cache` bytes of pages,
-/// the roots of the open runs, and `filter_cache` bytes of filter pages. Each
-/// listed delta that reads adds `max(delta_cache / deltas, 16 KiB)` bytes of
-/// pages and its roots, a delta of at most 64 KiB is whole in RAM, and each
-/// holds one open file. So the deltas that an open reads must stay well below
-/// the open-file limit of the process (256 on macOS by default): the cap of
-/// D7 does that (a later plan). The filters and the deltas are on the local
-/// disk.
+/// The sizes of the reader of a store index, from [`Tuning`]
+/// ([`IndexCfg::of`]). RAM: at most `open_runs` open runs, each with its
+/// roots and `page_cache` bytes of pages; the deltas with their roots and
+/// `max(delta_cache / deltas, 16 KiB)` bytes of pages each (a delta of at
+/// most 64 KiB is whole in RAM). Local disk: one scratch file for the deltas
+/// (each delta is copied there whole, one GET) and one for the filter pages,
+/// of at most `filter_disk` bytes. So the deltas of a handle hold one open
+/// file in all, and the filters one.
 #[derive(Clone, Copy, Debug)]
 pub struct IndexCfg {
     /// The most run objects that are open at one time.
     pub open_runs: usize,
     /// The bytes of the page cache of each open run.
     pub page_cache: usize,
-    /// The bytes of the one page cache of all filters of the handle.
-    pub filter_cache: usize,
     /// The bytes of the page caches of all deltas of the handle.
     pub delta_cache: usize,
+    /// The most delta keys that an open reads (`Tuning::index_keys_max`):
+    /// above it the store has too many deltas for this handle
+    /// ([`Opened::TooManyDeltas`]).
+    pub keys_max: usize,
+    /// The bytes of filter pages on the local disk
+    /// (`Tuning::index_filter_disk`). 0: no filter is read.
+    pub filter_disk: u64,
+}
+
+/// The most fetches of one kind that a handle shares at one time; a fetch
+/// above it runs alone (see [`Flights`]).
+const FLIGHTS_MAX: usize = 1024;
+
+impl IndexCfg {
+    /// The sizes of the reader from the tuning of a store: half of
+    /// `index_page_cache` for the pages of the open runs (an equal part
+    /// each), half for the pages of the deltas.
+    pub fn of(t: &Tuning) -> IndexCfg {
+        let open_runs = 8;
+        IndexCfg {
+            open_runs,
+            page_cache: t.index_page_cache / 2 / open_runs,
+            delta_cache: t.index_page_cache / 2,
+            keys_max: t.index_keys_max,
+            filter_disk: t.index_filter_disk,
+        }
+    }
 }
 
 impl Default for IndexCfg {
     fn default() -> Self {
-        IndexCfg { open_runs: 8, page_cache: 1 << 20, filter_cache: 1 << 20, delta_cache: 1 << 20 }
+        IndexCfg::of(&Tuning::default())
     }
 }
 
-/// The name of the one scratch file of the filters of a handle.
+/// The names of the scratch files of a handle.
 const FILTERS: &str = "filters";
+const DELTAS: &str = "deltas";
 
-/// The filter of a shard in the scratch file of a handle.
+/// One fetch that many lookups wait for: the first caller fetches, the
+/// others wait for its result.
+struct Shared<V> {
+    done: Mutex<Option<std::result::Result<V, Error>>>,
+    ready: Condvar,
+}
+
+/// The fetches in flight of one kind, by key (single flight, #716): a
+/// lookup that needs a page that another lookup fetches now waits for that
+/// fetch and gets its result; on an error, each of them gets the error, and
+/// a later lookup fetches again (no result is kept here, and no retry is
+/// added). At most [`FLIGHTS_MAX`] keys are in the table; a fetch above it
+/// runs alone.
+struct Flights<K, V> {
+    map: Mutex<HashMap<K, Arc<Shared<V>>>>,
+    /// The lookups that waited for the fetch of another one.
+    waits: Arc<AtomicU64>,
+}
+
+/// The leader of a fetch: on each way out (also a panic) it gives its
+/// result to the waiters, and takes its key out of the table.
+struct Lead<'a, K: Hash + Eq, V> {
+    flights: &'a Flights<K, V>,
+    key: Option<K>,
+    shared: Arc<Shared<V>>,
+}
+
+impl<K: Hash + Eq, V> Lead<'_, K, V> {
+    fn end(&mut self, r: std::result::Result<V, Error>) {
+        if let Some(key) = self.key.take() {
+            lock(&self.flights.map).remove(&key);
+        }
+        *lock(&self.shared.done) = Some(r);
+        self.shared.ready.notify_all();
+    }
+}
+
+impl<K: Hash + Eq, V> Drop for Lead<'_, K, V> {
+    fn drop(&mut self) {
+        if self.key.is_some() {
+            self.end(Err(corrupt("a shared fetch of the store index ended with no answer")));
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl<K: Hash + Eq + Clone, V: Clone> Flights<K, V> {
+    fn new(waits: Arc<AtomicU64>) -> Self {
+        Flights { map: Mutex::new(HashMap::new()), waits }
+    }
+
+    /// The result of `fetch` for `key`: fetched now, or the result of the
+    /// fetch of the same key that another thread runs now.
+    fn run(&self, key: K, fetch: impl FnOnce() -> Result<V>) -> Result<V> {
+        let shared = {
+            let mut map = lock(&self.map);
+            match map.get(&key) {
+                Some(s) => Err(Arc::clone(s)),
+                None if map.len() >= FLIGHTS_MAX => return fetch(),
+                None => {
+                    let s = Arc::new(Shared { done: Mutex::new(None), ready: Condvar::new() });
+                    map.insert(key.clone(), Arc::clone(&s));
+                    Ok(s)
+                }
+            }
+        };
+        match shared {
+            Ok(shared) => {
+                let mut lead = Lead { flights: self, key: Some(key), shared };
+                let r = fetch();
+                lead.end(match &r {
+                    Ok(v) => Ok(v.clone()),
+                    Err(e) => Err(e.copy()),
+                });
+                r
+            }
+            Err(shared) => {
+                self.waits.fetch_add(1, Ordering::SeqCst);
+                let mut done = lock(&shared.done);
+                while done.is_none() {
+                    done = shared.ready.wait(done).unwrap_or_else(|e| e.into_inner());
+                }
+                match done.as_ref().expect("a result") {
+                    Ok(v) => Ok(v.clone()),
+                    Err(e) => Err(e.copy()),
+                }
+            }
+        }
+    }
+}
+
+/// The filter of a shard: its page count, or gone or damaged.
 #[derive(Clone, Copy)]
 enum FilterAt {
-    /// A thread fetches it now; the others read the run.
-    Loading,
-    /// At `base` in the file, with `parts` parts.
-    Ready { base: u64, parts: u64 },
+    /// The tail was read: the filter has this many pages.
+    Ready(u64),
     /// Gone or damaged: the lookups read the run.
     Dead,
 }
 
-/// The filters of a handle: one scratch file on the local disk, which grows
-/// by each filter that a lookup fetches.
-struct Filters {
-    scratch: Option<Arc<TempScratch>>,
-    end: u64,
-    at: HashMap<usize, FilterAt>,
+/// The filter pages of a handle on the local disk: one scratch file of
+/// slots of 4 KiB, at most `max` of them. When all slots are taken, the
+/// oldest page goes. The lock of the handle covers each read and write of
+/// the file, so a slot is never read while another page goes into it.
+struct FilterDisk {
+    dir: std::path::PathBuf,
+    scratch: Option<TempScratch>,
+    slots: HashMap<(usize, u64), u64>,
+    order: VecDeque<(usize, u64)>,
+    /// The slots that were given out: the file is this many pages long.
+    used: u64,
+    max: u64,
+}
+
+impl FilterDisk {
+    /// The page of `key` when it is kept and checks against its hash. A page
+    /// that does not check is dropped, and a later fetch puts it again.
+    fn get(&mut self, key: (usize, u64)) -> Result<Option<Arc<[u8]>>> {
+        let (Some(scratch), Some(slot)) = (&self.scratch, self.slots.get(&key).copied()) else {
+            return Ok(None);
+        };
+        let mut page = vec![0u8; PAGE];
+        scratch.read(FILTERS, slot * PAGE as u64, &mut page)?;
+        if short_hash(&page[..PART_BYTES]) != page[PART_BYTES..] {
+            self.slots.remove(&key);
+            self.order.retain(|k| *k != key);
+            return Ok(None);
+        }
+        Ok(Some(page.into()))
+    }
+
+    /// Keeps the page of `key`, in a free slot or in the slot of the oldest
+    /// page. Nothing when the budget has no slot.
+    fn put(&mut self, key: (usize, u64), page: &[u8]) -> Result<()> {
+        if self.max == 0 || self.slots.contains_key(&key) {
+            return Ok(());
+        }
+        if self.scratch.is_none() {
+            let scratch = TempScratch::new(&self.dir);
+            scratch.create(FILTERS)?;
+            self.scratch = Some(scratch);
+        }
+        let slot = if self.used < self.max {
+            self.used += 1;
+            self.used - 1
+        } else {
+            let Some(old) = self.order.pop_front() else { return Ok(()) };
+            self.slots.remove(&old).expect("the slot of a kept page")
+        };
+        self.scratch.as_ref().expect("the file of the filters").write(FILTERS, slot * PAGE as u64, page)?;
+        self.slots.insert(key, slot);
+        self.order.push_back(key);
+        Ok(())
+    }
 }
 
 /// What a lookup found.
@@ -607,6 +779,38 @@ pub enum Probe {
     Lost,
 }
 
+/// What an open of the store index found ([`StoreIndex::open_capped`]).
+pub enum Opened {
+    /// No manifest that this build reads.
+    Absent,
+    /// A manifest and at most `keys_max` delta keys.
+    Index(StoreIndex),
+    /// A manifest, and more delta keys than `keys_max`: the caller lists all
+    /// packs (the full refresh). The store has an index all the same, so a
+    /// writer writes its deltas.
+    TooManyDeltas,
+}
+
+/// The counts of the reads of a handle. The read functions of its runs and
+/// deltas share them.
+#[derive(Default)]
+struct Reads {
+    /// GETs of run objects (the open, and each ranged read of a page).
+    runs: Arc<AtomicU64>,
+    /// Bytes of those GETs.
+    run_bytes: Arc<AtomicU64>,
+    /// GETs of filter objects (the tail, and each page).
+    filters: AtomicU64,
+    /// Bytes of those GETs.
+    filter_bytes: AtomicU64,
+    /// GETs of delta objects (one whole copy each, or ranged reads of a long
+    /// one).
+    deltas: Arc<AtomicU64>,
+    /// Bytes of the ranged reads of long deltas (a whole copy is not
+    /// counted here).
+    delta_bytes: Arc<AtomicU64>,
+}
+
 /// An open store index: a manifest, and the runs that lookups opened.
 pub struct StoreIndex {
     store: Store,
@@ -616,18 +820,16 @@ pub struct StoreIndex {
     cfg: IndexCfg,
     /// The open runs by shard, the last used at the end.
     runs: Mutex<Vec<(usize, Arc<SnapFile>)>>,
-    /// The runs that were gone or damaged.
+    /// The runs, filters and deltas that were gone or damaged.
     damaged: AtomicU64,
-    /// The reads of run objects from the backend.
-    reads: Arc<AtomicU64>,
+    reads: Arc<Reads>,
     /// The shards whose run was found gone or damaged: a lookup there is a
     /// miss with no request. A newer manifest has its own handle.
     dead: Vec<AtomicBool>,
-    filters: Mutex<Filters>,
-    /// The pages of the filters, by (shard, offset in the file).
-    filter_pages: PageCache,
-    /// The fetches of filter objects from the backend.
-    filter_fetches: AtomicU64,
+    /// The filters whose tail was read, or that are dead, by shard.
+    filters: Mutex<HashMap<usize, FilterAt>>,
+    /// The filter pages on the local disk.
+    filter_disk: Mutex<FilterDisk>,
     /// The lookups that a filter answered with "no".
     filter_no: AtomicU64,
     /// The lookups that read a run.
@@ -636,15 +838,41 @@ pub struct StoreIndex {
     delta_names: Vec<SnapName>,
     /// The deltas that read, newest first, after the first lookup.
     deltas: Mutex<Option<Arc<[Arc<SnapFile>]>>>,
-    /// The reads of delta objects from the backend.
-    delta_reads: Arc<AtomicU64>,
+    /// The lookups that waited for the fetch of another lookup.
+    waits: Arc<AtomicU64>,
+    /// Single flight of the opens of runs, by shard.
+    run_opens: Flights<usize, Arc<SnapFile>>,
+    /// Single flight of the ranged reads of runs, by object, offset and
+    /// length.
+    run_pages: Arc<Flights<(PackKey, u64, usize), Arc<Vec<u8>>>>,
+    /// Single flight of the tails of filters, by shard.
+    filter_tails: Flights<usize, FilterTail>,
+    /// Single flight of the pages of filters, by shard and page.
+    filter_pages: Flights<(usize, u64), Arc<[u8]>>,
 }
 
-/// The delta objects whose keys a LIST of the store gives (at most
-/// [`DELTA_LIST`]). A key that does not parse is skipped.
-fn list_deltas(store: &Store) -> Result<Vec<SnapName>> {
-    let list = store.again(|| store.values.list(Space::Index, DELTA_PREFIX, None, DELTA_LIST))?;
-    Ok(list.into_iter().filter_map(|(key, _)| parse_delta_key(&key)).collect())
+/// The delta objects whose keys a LIST of the store gives, in pages of at
+/// most `Tuning::page` keys. `None` when there are more than `max` keys (any
+/// key of the prefix counts, also one that does not parse); a key that does
+/// not parse is skipped.
+fn list_deltas(store: &Store, max: usize) -> Result<Option<Vec<SnapName>>> {
+    let mut names = Vec::new();
+    let mut keys = 0usize;
+    let mut after: Option<String> = None;
+    loop {
+        let want = (max + 1 - keys).min(store.t.page.max(1));
+        let page = store.again(|| store.values.list(Space::Index, DELTA_PREFIX, after.as_deref(), want))?;
+        let end = page.len() < want;
+        keys += page.len();
+        after = page.last().map(|k| k.0.clone());
+        names.extend(page.into_iter().filter_map(|(key, _)| parse_delta_key(&key)));
+        if keys > max {
+            return Ok(None);
+        }
+        if end {
+            return Ok(Some(names));
+        }
+    }
 }
 
 /// Writes the delta of one commit (D6): one unsharded run object of
@@ -686,6 +914,115 @@ pub fn write_delta(store: &Store, origin: Origin, entries: impl IntoIterator<Ite
     }
 }
 
+/// The bytes of a record of a [`DeltaLog`]: id, pack key, pack length,
+/// offset, stored length, raw length, kind.
+const DREC: usize = ID + PACK_KEY + 8 + 4 + 4 + 4 + 1;
+
+/// The entries of the packs that a writer stored since its last commit, for
+/// the delta of the next commit (D6, D11): an external sort with a fixed
+/// buffer (`SnapshotCfg::sort_bytes`), so the RAM does not grow with the
+/// entries. A write that fails marks the log broken: the next delta is not
+/// written (it is counted as failed), and the commit goes on.
+#[derive(Default)]
+pub(crate) struct DeltaLog {
+    sorter: Option<Sorter<DREC>>,
+    broken: bool,
+}
+
+impl DeltaLog {
+    /// Adds the entries of the pack `pack`.
+    pub(crate) fn add(&mut self, store: &Store, pack: PackName, entries: &[(ObjectId, Loc)]) {
+        if self.broken {
+            return;
+        }
+        let done = (|| -> Result<()> {
+            let sorter = match &mut self.sorter {
+                Some(s) => s,
+                None => {
+                    let cfg = SortCfg { chunk_records: (store.t.snapshot.sort_bytes / DREC).max(1), fan_in: store.t.snapshot.fan_in };
+                    self.sorter.insert(Sorter::new(Arc::new(TmpDir::new(&store.scratch)?), "delta", cfg))
+                }
+            };
+            for (id, l) in entries {
+                let mut r = [0u8; DREC];
+                r[..ID].copy_from_slice(&id.0);
+                r[ID..ID + PACK_KEY].copy_from_slice(&pack.key.0);
+                let mut at = ID + PACK_KEY;
+                for (n, w) in [(pack.len, 8), (u64::from(l.off), 4), (u64::from(l.stored), 4), (u64::from(l.raw), 4)] {
+                    r[at..at + w].copy_from_slice(&n.to_be_bytes()[8 - w..]);
+                    at += w;
+                }
+                r[at] = l.kind;
+                sorter.push(r)?;
+            }
+            Ok(())
+        })();
+        if done.is_err() {
+            self.broken = true;
+            self.sorter = None;
+        }
+    }
+
+    /// True when no entry was added (and no add failed).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sorter.is_none() && !self.broken
+    }
+
+    /// Writes the delta of the log with `origin` ([`write_delta`]): the
+    /// entries in the order of the id, the first entry of an id that is in
+    /// two packs. `None` with no entry. An error when an add failed: then
+    /// nothing is written.
+    pub(crate) fn write(self, store: &Store, origin: Origin) -> Result<Option<SnapName>> {
+        if self.broken {
+            return Err(Error::Io(std::io::Error::other("a write of the delta log of the writer failed")));
+        }
+        let Some(sorter) = self.sorter else {
+            return Ok(None);
+        };
+        let sorted = sorter.finish()?;
+        let mut reader = sorted.reader()?;
+        let mut failed: Option<std::io::Error> = None;
+        let mut last: Option<ObjectId> = None;
+        let entries = std::iter::from_fn(|| loop {
+            let r = match reader.next_rec() {
+                Ok(Some(r)) => r,
+                Ok(None) => return None,
+                Err(e) => {
+                    failed = Some(e);
+                    return None;
+                }
+            };
+            let id = ObjectId(r[..ID].try_into().expect("an id"));
+            if last == Some(id) {
+                continue;
+            }
+            last = Some(id);
+            let pack = PackName { key: PackKey(r[ID..ID + PACK_KEY].try_into().expect("a key")), len: u64_be(&r, ID + PACK_KEY, 8) };
+            let at = ID + PACK_KEY + 8;
+            let loc = Loc {
+                pack: 0,
+                off: u64_be(&r, at, 4) as u32,
+                stored: u64_be(&r, at + 4, 4) as u32,
+                raw: u64_be(&r, at + 8, 4) as u32,
+                kind: r[at + 12],
+            };
+            return Some((id, pack, loc));
+        });
+        let written = write_delta(store, origin, entries)?;
+        match failed {
+            Some(e) => Err(e.into()),
+            None => Ok(written),
+        }
+    }
+}
+
+/// The big-endian number of `w` bytes at `at`.
+fn u64_be(r: &[u8], at: usize, w: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b[8 - w..].copy_from_slice(&r[at..at + w]);
+    u64::from_be_bytes(b)
+}
+
 /// True for an error that says that an object is gone or damaged.
 fn is_damage(e: &Error) -> bool {
     match e {
@@ -699,19 +1036,30 @@ impl StoreIndex {
     /// Opens the newest manifest of the store: one LIST and one GET of a
     /// value, then one LIST of the delta keys, and no read of a run or a
     /// delta. `None` when the store has no manifest (and then no delta is
-    /// listed).
+    /// listed), or more delta keys than `cfg.keys_max`.
     pub fn open(store: &Store, cfg: IndexCfg) -> Result<Option<StoreIndex>> {
+        Ok(match Self::open_capped(store, cfg)? {
+            Opened::Index(ix) => Some(ix),
+            Opened::Absent | Opened::TooManyDeltas => None,
+        })
+    }
+
+    /// [`StoreIndex::open`] that tells a store with too many delta keys
+    /// (more than `cfg.keys_max`, research R14) from a store with no index.
+    pub fn open_capped(store: &Store, cfg: IndexCfg) -> Result<Opened> {
         let Some((number, manifest)) = newest(store)? else {
-            return Ok(None);
+            return Ok(Opened::Absent);
         };
-        let deltas = list_deltas(store)?;
-        Ok(Some(StoreIndex::of(store, cfg, number, manifest, deltas)))
+        Ok(match list_deltas(store, cfg.keys_max)? {
+            Some(deltas) => Opened::Index(StoreIndex::of(store, cfg, number, manifest, deltas)),
+            None => Opened::TooManyDeltas,
+        })
     }
 
     /// The newest manifest when its build number is above `than`: one LIST,
     /// and a GET of the value and a LIST of the delta keys only when it is
     /// newer. `None` otherwise (also when the newest manifest does not
-    /// read).
+    /// read, or when the store has more delta keys than `cfg.keys_max`).
     pub fn open_newer(store: &Store, cfg: IndexCfg, than: u64) -> Result<Option<StoreIndex>> {
         let Some((key, number)) = newest_key(store)? else {
             return Ok(None);
@@ -725,12 +1073,15 @@ impl StoreIndex {
         let Some(manifest) = Manifest::from_bytes(&value) else {
             return Ok(None);
         };
-        let deltas = list_deltas(store)?;
+        let Some(deltas) = list_deltas(store, cfg.keys_max)? else {
+            return Ok(None);
+        };
         Ok(Some(StoreIndex::of(store, cfg, number, manifest, deltas)))
     }
 
     fn of(store: &Store, cfg: IndexCfg, number: u64, manifest: Manifest, delta_names: Vec<SnapName>) -> StoreIndex {
         let dead = (0..manifest.shards.len()).map(|_| AtomicBool::new(false)).collect();
+        let waits = Arc::new(AtomicU64::new(0));
         StoreIndex {
             store: store.clone(),
             number,
@@ -738,16 +1089,26 @@ impl StoreIndex {
             cfg,
             runs: Mutex::new(Vec::new()),
             damaged: AtomicU64::new(0),
-            reads: Arc::new(AtomicU64::new(0)),
+            reads: Arc::new(Reads::default()),
             dead,
-            filters: Mutex::new(Filters { scratch: None, end: 0, at: HashMap::new() }),
-            filter_pages: PageCache::new(cfg.filter_cache),
-            filter_fetches: AtomicU64::new(0),
+            filters: Mutex::new(HashMap::new()),
+            filter_disk: Mutex::new(FilterDisk {
+                dir: store.scratch.clone(),
+                scratch: None,
+                slots: HashMap::new(),
+                order: VecDeque::new(),
+                used: 0,
+                max: cfg.filter_disk / PAGE as u64,
+            }),
             filter_no: AtomicU64::new(0),
             run_lookups: AtomicU64::new(0),
             delta_names,
             deltas: Mutex::new(None),
-            delta_reads: Arc::new(AtomicU64::new(0)),
+            run_opens: Flights::new(Arc::clone(&waits)),
+            run_pages: Arc::new(Flights::new(Arc::clone(&waits))),
+            filter_tails: Flights::new(Arc::clone(&waits)),
+            filter_pages: Flights::new(Arc::clone(&waits)),
+            waits,
         }
     }
 
@@ -759,13 +1120,19 @@ impl StoreIndex {
     /// The reads of delta objects from the backend since the open: one GET
     /// for each delta, at the first lookup.
     pub fn delta_fetches(&self) -> u64 {
-        self.delta_reads.load(Ordering::Relaxed)
+        self.reads.deltas.load(Ordering::Relaxed)
     }
 
-    /// The fetches of filter objects from the backend since the open: one
-    /// GET each.
+    /// The GETs of filter objects since the open: one ranged GET of the tail
+    /// of each filter that a lookup used, and one of each page of 4 KiB that
+    /// a lookup needed and the local disk did not have.
     pub fn filter_fetches(&self) -> u64 {
-        self.filter_fetches.load(Ordering::Relaxed)
+        self.reads.filters.load(Ordering::Relaxed)
+    }
+
+    /// The bytes of the GETs of [`StoreIndex::filter_fetches`].
+    pub fn filter_bytes(&self) -> u64 {
+        self.reads.filter_bytes.load(Ordering::Relaxed)
     }
 
     /// The lookups that a filter answered with "no" (no run read).
@@ -779,9 +1146,15 @@ impl StoreIndex {
         self.run_lookups.load(Ordering::Relaxed)
     }
 
-    /// The bytes of the filter pages in RAM.
-    pub fn filter_cache_bytes(&self) -> usize {
-        self.filter_pages.bytes()
+    /// The bytes of the filter pages on the local disk.
+    pub fn filter_cache_bytes(&self) -> u64 {
+        lock(&self.filter_disk).slots.len() as u64 * PAGE as u64
+    }
+
+    /// The lookups that waited for a fetch of another lookup (single flight)
+    /// since the open.
+    pub fn flight_waits(&self) -> u64 {
+        self.waits.load(Ordering::SeqCst)
     }
 
     /// The build number of the manifest.
@@ -794,33 +1167,42 @@ impl StoreIndex {
         &self.manifest
     }
 
-    /// The runs that were gone or damaged since the open.
+    /// The runs, filters and deltas that were gone or damaged since the
+    /// open (each one time).
     pub fn damaged(&self) -> u64 {
         self.damaged.load(Ordering::Relaxed)
     }
 
-    /// The reads of run objects from the backend since the open: one for each
-    /// open of a run (a whole copy, or the ranged read of its tail).
+    /// The reads of run objects from the backend since the open: the ranged
+    /// read of the tail and roots at the open of a run (the whole run when it
+    /// is not longer than that read), and one ranged read of each page that
+    /// a lookup needed.
     pub fn run_reads(&self) -> u64 {
-        self.reads.load(Ordering::Relaxed)
+        self.reads.runs.load(Ordering::Relaxed)
+    }
+
+    /// The bytes of the reads of [`StoreIndex::run_reads`].
+    pub fn run_bytes(&self) -> u64 {
+        self.reads.run_bytes.load(Ordering::Relaxed)
     }
 
     /// The runs that are open now.
     pub fn open_runs(&self) -> usize {
-        self.runs.lock().unwrap_or_else(|e| e.into_inner()).len()
+        lock(&self.runs).len()
     }
 
-    /// The bytes of the page caches of the open runs.
+    /// The bytes of the page caches of the open runs and of the deltas.
     pub fn cache_bytes(&self) -> usize {
-        let runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
-        runs.iter().map(|(_, r)| r.reader.cache_bytes()).sum()
+        let runs: usize = lock(&self.runs).iter().map(|(_, r)| r.reader.cache_bytes()).sum();
+        let deltas: usize = lock(&self.deltas).as_ref().map_or(0, |d| d.iter().map(|f| f.reader.cache_bytes()).sum());
+        runs + deltas
     }
 
-    /// Looks `id` up in the run of its shard. The run opens at the first
-    /// lookup, and at most `open_runs` stay open. A run that is gone or
-    /// damaged gives [`Probe::Lost`] one time (and is counted); the shard then
-    /// answers [`Probe::Miss`] with no request. An error of the backend is an
-    /// error.
+    /// Looks `id` up in the deltas, and then in the run of its shard. The run
+    /// opens at the first lookup, and at most `open_runs` stay open. A run
+    /// that is gone or damaged gives [`Probe::Lost`] one time (and is
+    /// counted); the shard then answers [`Probe::Miss`] with no request. An
+    /// error of the backend is an error.
     pub fn lookup(&self, id: &ObjectId) -> Result<Probe> {
         if let Some(found) = self.in_deltas(id)? {
             return Ok(found);
@@ -871,21 +1253,25 @@ impl StoreIndex {
         Ok(None)
     }
 
-    /// The deltas that read, newest first: each is read whole one time (one
-    /// GET) at the first call. The order is by the number of the origin, the
-    /// highest first, then by the key: the numbers of one writer rise, and
-    /// those of two writers do not say which is newer. An error of the
-    /// backend is an error, and a later lookup tries again.
+    /// The deltas that read, newest first: each is copied whole one time (one
+    /// GET) at the first call into the one scratch file of the deltas of
+    /// this handle (a delta longer than `Tuning::snapshot_whole_max` is read
+    /// by ranges). The order is by the number of the origin, the highest
+    /// first, then by the key: the numbers of one writer rise, and those of
+    /// two writers do not say which is newer. An error of the backend is an
+    /// error, and a later lookup tries again.
     fn open_deltas(&self) -> Result<Arc<[Arc<SnapFile>]>> {
-        let mut state = self.deltas.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock(&self.deltas);
         if let Some(open) = &*state {
             return Ok(Arc::clone(open));
         }
         let cache = (self.cfg.delta_cache / self.delta_names.len()).max(RUN_PAGE_BYTES);
+        let scratch = Arc::new(TempScratch::new(&self.store.scratch));
+        let mut end = 0u64;
         let mut open = Vec::with_capacity(self.delta_names.len());
         let mut damaged = 0;
         for name in &self.delta_names {
-            match SnapFile::open_with(&self.store, *name, cache, Some(Arc::clone(&self.delta_reads))) {
+            match self.open_delta(&scratch, &mut end, *name, cache) {
                 Ok(f) if f.reader.role() == ROLE_INDEX_RUN => open.push((f.reader.origin(), *name, Arc::new(f))),
                 Ok(_) => damaged += 1,
                 Err(e) if is_damage(&e) => damaged += 1,
@@ -899,9 +1285,61 @@ impl StoreIndex {
         Ok(open)
     }
 
+    /// Opens one delta: a copy at `end` in the scratch file of the deltas,
+    /// or ranged reads of a long one.
+    fn open_delta(&self, scratch: &Arc<TempScratch>, end: &mut u64, name: SnapName, cache: usize) -> Result<SnapFile> {
+        let read: SnapRead = if name.len <= self.store.t.snapshot_whole_max {
+            if *end == 0 {
+                scratch.create(DELTAS)?;
+            }
+            let base = *end;
+            *end += name.len;
+            self.store.again(|| {
+                self.reads.deltas.fetch_add(1, Ordering::Relaxed);
+                self.store.packs.snap_copy(name, &mut |off, piece| {
+                    if off.checked_add(piece.len() as u64).is_none_or(|e| e > name.len) {
+                        return Err(crate::pack::corrupt("a piece past the end of an index delta"));
+                    }
+                    scratch.write(DELTAS, base + off, piece)
+                })
+            })?;
+            let scratch = Arc::clone(scratch);
+            Box::new(move |off, buf| Ok(scratch.read(DELTAS, base + off, buf)?))
+        } else {
+            self.ranged(name, Arc::clone(&self.reads.deltas), Arc::clone(&self.reads.delta_bytes))
+        };
+        let reader = SnapshotReader::open_with(read, name.len, self.store.hasher, FIRST_READ)?;
+        Ok(SnapFile { reader: reader.with_cache(cache) })
+    }
+
+    /// A read function of the object `name` by ranges of the backend: each
+    /// read is one GET, counted in `gets` (and its bytes in `bytes`), and
+    /// the concurrent reads of the same range share one GET.
+    fn ranged(&self, name: SnapName, gets: Arc<AtomicU64>, bytes: Arc<AtomicU64>) -> SnapRead {
+        let store = self.store.clone();
+        let flights = Arc::clone(&self.run_pages);
+        Box::new(move |off, buf| {
+            let len = buf.len();
+            let got = flights.run((name.key, off, len), || {
+                let mut b = vec![0u8; len];
+                let n = store.again(|| {
+                    gets.fetch_add(1, Ordering::Relaxed);
+                    bytes.fetch_add(len as u64, Ordering::Relaxed);
+                    store.packs.snap_read(name, off, &mut b)
+                })?;
+                match n == len {
+                    true => Ok(Arc::new(b)),
+                    false => Err(corrupt(format_args!("the index object {name} is short"))),
+                }
+            })?;
+            buf.copy_from_slice(&got);
+            Ok(())
+        })
+    }
+
     /// Drops a delta that gave damage at a lookup, and counts it.
     fn drop_delta(&self, delta: &Arc<SnapFile>) {
-        let mut state = self.deltas.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock(&self.deltas);
         if let Some(open) = &*state
             && open.iter().any(|d| Arc::ptr_eq(d, delta))
         {
@@ -910,10 +1348,14 @@ impl StoreIndex {
         }
     }
 
-    /// The open run of a shard, opened now when it is not.
+    /// The open run of a shard, opened now when it is not. The open reads
+    /// the tail and the roots of the run by one ranged read (the whole run
+    /// when it is short), and a lookup reads one page by a ranged read; the
+    /// lookups of other threads that need the same open or page wait for
+    /// that read (single flight).
     fn run(&self, shard: usize, name: SnapName) -> Result<Arc<SnapFile>> {
         {
-            let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut runs = lock(&self.runs);
             if let Some(at) = runs.iter().position(|(s, _)| *s == shard) {
                 let used = runs.remove(at);
                 let run = Arc::clone(&used.1);
@@ -921,13 +1363,16 @@ impl StoreIndex {
                 return Ok(run);
             }
         }
-        // No lock during the read of the backend. Two threads that open the
-        // same run both read it, and one copy stays.
-        let run = Arc::new(SnapFile::open_with(&self.store, name, self.cfg.page_cache, Some(Arc::clone(&self.reads)))?);
-        if run.reader.role() != ROLE_INDEX_RUN {
-            return Err(corrupt(format_args!("the object {name} is not an index run")));
-        }
-        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        // No lock during the read of the backend.
+        let run = self.run_opens.run(shard, || {
+            let read = self.ranged(name, Arc::clone(&self.reads.runs), Arc::clone(&self.reads.run_bytes));
+            let reader = SnapshotReader::open_with(read, name.len, self.store.hasher, FIRST_READ)?;
+            if reader.role() != ROLE_INDEX_RUN {
+                return Err(corrupt(format_args!("the object {name} is not an index run")));
+            }
+            Ok(Arc::new(SnapFile { reader: reader.with_cache(self.cfg.page_cache) }))
+        })?;
+        let mut runs = lock(&self.runs);
         if let Some(at) = runs.iter().position(|(s, _)| *s == shard) {
             return Ok(Arc::clone(&runs[at].1));
         }
@@ -938,85 +1383,47 @@ impl StoreIndex {
         Ok(run)
     }
 
-    /// False when the filter of the shard says that `id` is not in its run.
-    /// A filter that is gone or damaged says "maybe" (and is counted); an
-    /// error of the backend is an error.
+    /// False when the filter of the shard says that `id` is not in its run:
+    /// one ranged GET of the tail of the filter at its first use, and one of
+    /// the page of 4 KiB that holds the bits of `id` when the local disk does
+    /// not keep it. A filter that is gone or damaged says "maybe" (and is
+    /// counted one time); an error of the backend is an error. With no disk
+    /// budget no filter is read.
     fn maybe(&self, shard: usize, name: SnapName, id: &ObjectId) -> Result<bool> {
-        let Some((scratch, base, parts)) = self.filter(shard, name)? else {
+        if self.cfg.filter_disk == 0 {
+            return Ok(true);
+        }
+        let Some(pages) = self.filter_tail(shard, name)? else {
             return Ok(true);
         };
-        let at = base + filter_part(id, self.manifest.bits, parts) * PAGE as u64;
-        let load = || -> storage::Result<Arc<[u8]>> {
-            let mut page = vec![0u8; PAGE];
-            scratch.read(FILTERS, at, &mut page)?;
-            if short_hash(&page[..PART_BYTES]) != page[PART_BYTES..] {
-                return Err(crate::pack::corrupt("a page of an index filter"));
-            }
-            Ok(page.into())
+        let page = filter_part(id, self.manifest.bits, pages);
+        let Some(bits) = self.filter_page(shard, name, page)? else {
+            return Ok(true);
         };
-        let all = |page: &[u8]| probes(id).all(|(byte, mask)| page[byte] & mask != 0);
-        match self.filter_pages.with((shard as u64, at), load, all) {
-            Ok(maybe) => Ok(maybe),
-            Err(e) => {
-                let e = Error::from(e);
-                if !is_damage(&e) {
-                    return Err(e);
-                }
-                self.filter_dead(shard);
-                Ok(true)
-            }
+        Ok(probes(id).all(|(byte, mask)| bits[byte] & mask != 0))
+    }
+
+    /// The page count of the filter of a shard: its tail is read one time
+    /// (one ranged GET of 68 bytes). `None`: the filter is gone or damaged.
+    fn filter_tail(&self, shard: usize, name: SnapName) -> Result<Option<u64>> {
+        match lock(&self.filters).get(&shard) {
+            Some(FilterAt::Ready(pages)) => return Ok(Some(*pages)),
+            Some(FilterAt::Dead) => return Ok(None),
+            None => {}
         }
-    }
-
-    /// Marks the filter of a shard gone or damaged, and counts it.
-    fn filter_dead(&self, shard: usize) {
-        let mut filters = self.filters.lock().unwrap_or_else(|e| e.into_inner());
-        filters.at.insert(shard, FilterAt::Dead);
-        self.damaged.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The place of the filter of a shard in the scratch file, fetched now
-    /// when it is not there. `None`: it is gone or damaged, or another thread
-    /// fetches it now.
-    fn filter(&self, shard: usize, name: SnapName) -> Result<Option<(Arc<TempScratch>, u64, u64)>> {
-        let (scratch, base) = {
-            let mut filters = self.filters.lock().unwrap_or_else(|e| e.into_inner());
-            match filters.at.get(&shard) {
-                Some(FilterAt::Ready { base, parts }) => {
-                    let scratch = Arc::clone(filters.scratch.as_ref().expect("a filter is in the file"));
-                    return Ok(Some((scratch, *base, *parts)));
-                }
-                Some(FilterAt::Loading | FilterAt::Dead) => return Ok(None),
-                None => {}
-            }
-            // A length that no filter has, or a filter larger than an object
-            // that is read whole: no GET, and no room in the file.
-            let fits = name.len >= (PAGE + FILTER_TAIL) as u64
-                && (name.len - FILTER_TAIL as u64).is_multiple_of(PAGE as u64)
-                && name.len <= self.store.t.snapshot_whole_max;
-            if !fits {
-                drop(filters);
-                self.filter_dead(shard);
-                return Ok(None);
-            }
-            if filters.scratch.is_none() {
-                let scratch = TempScratch::new(&self.store.scratch);
-                scratch.create(FILTERS)?;
-                filters.scratch = Some(Arc::new(scratch));
-            }
-            let base = filters.end;
-            filters.end += name.len;
-            filters.at.insert(shard, FilterAt::Loading);
-            (Arc::clone(filters.scratch.as_ref().expect("the file of the filters")), base)
-        };
-        // No lock during the read of the backend.
-        match self.fetch_filter(&scratch, base, name) {
-            Ok(tail) if tail.bits == self.manifest.bits => {
-                let mut filters = self.filters.lock().unwrap_or_else(|e| e.into_inner());
-                filters.at.insert(shard, FilterAt::Ready { base, parts: tail.pages });
-                Ok(Some((scratch, base, tail.pages)))
-            }
+        // A length that no filter has: no GET.
+        if name.len < (PAGE + FILTER_TAIL) as u64 || !(name.len - FILTER_TAIL as u64).is_multiple_of(PAGE as u64) {
+            self.filter_dead(shard);
+            return Ok(None);
+        }
+        let read = |off: u64, buf: &mut [u8]| -> Result<()> { self.filter_read(name, off, buf) };
+        let tail = self.filter_tails.run(shard, || FilterTail::read(read, name.len, self.store.hasher));
+        match tail {
             // A filter of other shard bits places its ids in other parts.
+            Ok(t) if t.bits == self.manifest.bits => {
+                lock(&self.filters).entry(shard).or_insert(FilterAt::Ready(t.pages));
+                Ok(Some(t.pages))
+            }
             Ok(_) => {
                 self.filter_dead(shard);
                 Ok(None)
@@ -1025,39 +1432,80 @@ impl StoreIndex {
                 self.filter_dead(shard);
                 Ok(None)
             }
-            Err(e) => {
-                // A later lookup tries again.
-                self.filters.lock().unwrap_or_else(|e| e.into_inner()).at.remove(&shard);
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 
-    /// Copies the filter object `name` to `base` in the scratch file (one
-    /// GET), and reads its tail there.
-    fn fetch_filter(&self, scratch: &TempScratch, base: u64, name: SnapName) -> Result<FilterTail> {
-        self.store.again(|| {
-            self.filter_fetches.fetch_add(1, Ordering::Relaxed);
-            self.store.packs.snap_copy(name, &mut |off, piece| {
-                if off.checked_add(piece.len() as u64).is_none_or(|end| end > name.len) {
-                    return Err(crate::pack::corrupt("a piece past the end of an index filter"));
-                }
-                scratch.write(FILTERS, base + off, piece)
-            })
-        })?;
-        let mut tail = [0u8; FILTER_TAIL];
-        scratch.read(FILTERS, base + name.len - FILTER_TAIL as u64, &mut tail)?;
-        FilterTail::parse(&tail, name.len, self.store.hasher)
+    /// The page `page` of the filter of a shard: from the local disk, or
+    /// fetched now by one ranged GET of 4 KiB, checked against its hash and
+    /// kept on the disk. `None`: the page does not check (the filter is
+    /// dead).
+    fn filter_page(&self, shard: usize, name: SnapName, page: u64) -> Result<Option<Arc<[u8]>>> {
+        if let Some(bits) = lock(&self.filter_disk).get((shard, page))? {
+            return Ok(Some(bits));
+        }
+        let got = self.filter_pages.run((shard, page), || {
+            let mut b = vec![0u8; PAGE];
+            self.filter_read(name, page * PAGE as u64, &mut b)?;
+            if short_hash(&b[..PART_BYTES]) != b[PART_BYTES..] {
+                return Err(corrupt("a page of an index filter"));
+            }
+            let b: Arc<[u8]> = b.into();
+            lock(&self.filter_disk).put((shard, page), &b)?;
+            Ok(b)
+        });
+        match got {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if is_damage(&e) => {
+                self.filter_dead(shard);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
-    /// Drops the run of a shard, counts it, and marks the shard: later
-    /// lookups there answer with a miss and make no request.
+    /// One ranged GET of a filter object, counted with its bytes.
+    fn filter_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> Result<()> {
+        let n = self.store.again(|| {
+            self.reads.filters.fetch_add(1, Ordering::Relaxed);
+            self.reads.filter_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            self.store.packs.snap_read(name, off, buf)
+        })?;
+        match n == buf.len() {
+            true => Ok(()),
+            false => Err(corrupt("an index filter is short")),
+        }
+    }
+
+    /// Marks the filter of a shard gone or damaged, and counts it one time.
+    fn filter_dead(&self, shard: usize) {
+        if !matches!(lock(&self.filters).insert(shard, FilterAt::Dead), Some(FilterAt::Dead)) {
+            self.damaged.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Drops the run of a shard, counts it one time, and marks the shard:
+    /// later lookups there answer with a miss and make no request.
     fn lose(&self, shard: usize) -> Probe {
-        self.dead[shard].store(true, Ordering::Relaxed);
-        self.runs.lock().unwrap_or_else(|e| e.into_inner()).retain(|(s, _)| *s != shard);
-        self.damaged.fetch_add(1, Ordering::Relaxed);
+        if !self.dead[shard].swap(true, Ordering::Relaxed) {
+            self.damaged.fetch_add(1, Ordering::Relaxed);
+        }
+        lock(&self.runs).retain(|(s, _)| *s != shard);
         Probe::Lost
     }
+
+    /// The bytes that the deltas read by ranges since the open (a whole copy
+    /// is not counted).
+    pub fn delta_bytes(&self) -> u64 {
+        self.reads.delta_bytes.load(Ordering::Relaxed)
+    }
+}
+
+/// The page of the filter of a shard that holds the bits of `id`, for a
+/// manifest of `bits` shard bits and a filter of `pages` pages. Tests use it
+/// to pick ids of other pages.
+pub fn filter_page_of(id: &ObjectId, bits: u8, pages: u64) -> u64 {
+    filter_part(id, bits, pages)
 }
 
 #[cfg(test)]
@@ -1298,8 +1746,11 @@ mod tests {
         let false_maybe = ix.run_lookups() - before;
         eprintln!("store-index filter 10000 absent ids: {false_maybe} run lookups (0.82% = 82 derived)");
         assert!((30..=160).contains(&false_maybe), "{false_maybe}");
-        assert_eq!((ix.filter_fetches(), ix.damaged()), (4, 0));
-        assert!(ix.filter_cache_bytes() <= IndexCfg::default().filter_cache);
+        // The tail of each of the 4 filters and each of their 16 pages, one
+        // ranged GET each; the local disk keeps every page.
+        assert_eq!((ix.filter_fetches(), ix.damaged()), (4 + 16, 0));
+        assert_eq!(ix.filter_bytes(), 4 * FILTER_TAIL as u64 + 16 * PAGE as u64);
+        assert_eq!(ix.filter_cache_bytes(), 16 * PAGE as u64);
     }
 
     #[test]

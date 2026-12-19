@@ -111,9 +111,10 @@ fn gc_builds_the_index_and_a_branch_open_uses_it() {
     show("duplicate-put", &dup);
     assert_eq!(id, p.ids[7]);
     assert_eq!(dup.table_reads, 1, "one table read of the pack that the index names");
-    // The filter of the shard (one GET) said "maybe", and the run opens one
-    // time (one GET).
-    assert_eq!(dup.snap_gets, 2, "the filter and the run open one time each");
+    // The filter of the shard said "maybe": a ranged GET of its tail and
+    // one of its page (plan 57-09 Task 4). The run opens one time (one
+    // ranged GET of its tail and roots, which holds the whole short run).
+    assert_eq!(dup.snap_gets, 3, "the tail and the page of the filter, and the run open");
     assert_eq!(dup.puts, 0);
     w.flush().unwrap();
     assert_eq!(p.counting.pack_count().unwrap(), packs, "a duplicate stores no pack");

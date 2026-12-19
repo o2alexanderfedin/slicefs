@@ -87,7 +87,9 @@ fn a_sharded_base_with_filters_answers_every_id() {
         miss.snap_gets,
         ix.damaged()
     );
-    assert!(fetches <= shards, "at most one filter GET for each shard: {fetches}");
+    // Each filter has one page (about 626 ids for 4080 bytes of bits): its
+    // tail and its page are one ranged GET each (plan 57-09 Task 4).
+    assert!(fetches <= 2 * shards, "at most the tail and the page of each filter: {fetches}");
     assert_eq!(no + runs, 1000);
     assert!(runs <= 30, "a run is read only for a false positive of a filter: {runs}");
     assert!(ix.run_reads() <= runs.min(shards), "a run GET only after a filter said maybe");
@@ -103,9 +105,10 @@ fn a_sharded_base_with_filters_answers_every_id() {
         let table = read_table(&*p.counting, pack).unwrap();
         assert!(table.entries.iter().any(|(i, _)| i == id), "{pack:?} has no {id:?}");
     }
-    assert_eq!(ix.filter_fetches(), shards, "one filter GET for each shard in all");
-    assert_eq!(ix.run_reads(), shards, "one run GET for each shard in all");
-    assert!(ix.filter_cache_bytes() <= cfg.filter_cache);
+    assert_eq!(ix.filter_fetches(), 2 * shards, "the tail and the one page of each filter in all");
+    assert_eq!(ix.filter_bytes(), shards * (FILTER_TAIL as u64 + 4096), "no filter is read whole but by its pages");
+    assert_eq!(ix.run_reads(), shards, "one run GET for each shard in all (a run of 31 KB is in its first read)");
+    assert!(ix.filter_cache_bytes() <= cfg.filter_disk);
     assert_eq!(ix.damaged(), 0);
 }
 
@@ -306,7 +309,16 @@ fn a_hostile_filter_is_no_filter() {
         assert_eq!(ix.number(), n);
         all_found(&p, &ix, what);
         assert_eq!(ix.damaged(), 1, "{what}: one damaged filter");
-        assert_eq!(ix.filter_fetches(), 1 + u64::from(fetched), "{what}: GETs of filters");
+        // The good filter of the other shard: its tail and its one page
+        // (plan 57-09 Task 4). The bad one: no GET when its length fits no
+        // filter, one GET of a tail that does not read, or the tail and
+        // the page whose hash is wrong.
+        let bad = match (fetched, what) {
+            (false, _) => 0,
+            (true, "bad page hash") => 2,
+            (true, _) => 1,
+        };
+        assert_eq!(ix.filter_fetches(), 2 + bad, "{what}: GETs of filters");
     }
     // A filter that is gone: no filter, and one fetch that found nothing.
     let gone = SnapName { key: PackKey([9; 33]), len: (4096 + FILTER_TAIL) as u64 };
