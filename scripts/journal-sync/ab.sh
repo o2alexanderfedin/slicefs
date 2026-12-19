@@ -1,0 +1,48 @@
+#!/bin/bash
+# ab.sh: A/B of the journal sync (#716) with two builds of the example
+# `journal_sync_bench` (crates/storage/examples/journal_sync_bench.rs).
+# The runs alternate (A, B, B, A, ...) for each client count, so a busy
+# machine hits both builds the same way. Each run uses a new journal in a
+# new folder on the local disk. The summary gives the median and min-max of
+# each value over the runs.
+#
+# usage: scripts/journal-sync/ab.sh A_BIN B_BIN [ROUNDS] [OPS] [WORK_DIR]
+#   ROUNDS    runs of each build for each client count (default 6)
+#   OPS       append+sync calls of each client in a run (default 40)
+#   WORK_DIR  where the journals go (default: a new temp folder)
+# Output: one raw line per run on stderr, then a table on stdout.
+set -euo pipefail
+a=${1:?A_BIN}; b=${2:?B_BIN}; rounds=${3:-6}; ops=${4:-40}
+work=${5:-$(mktemp -d)}
+mkdir -p "$work"
+raw=$(mktemp)
+trap 'rm -f "$raw"' EXIT
+n=0
+for r in $(seq 1 "$rounds"); do
+  for clients in 1 4 8; do
+    if [ $((r % 2)) -eq 1 ]; then order="A B"; else order="B A"; fi
+    for side in $order; do
+      if [ "$side" = A ]; then bin=$a; else bin=$b; fi
+      n=$((n + 1))
+      dir="$work/run-$n"
+      line=$("$bin" "$dir" "$clients" "$ops")
+      rm -rf "$dir"
+      echo "side=$side round=$r $line" | tee -a "$raw" >&2
+    done
+  done
+done
+python3 - "$raw" <<'PY'
+import re, statistics, sys
+rows = {}
+for line in open(sys.argv[1]):
+    kv = dict(re.findall(r"(\w+)=(\S+)", line))
+    rows.setdefault((int(kv["clients"]), kv["side"]), []).append(kv)
+def cell(runs, key):
+    v = [float(r[key]) for r in runs]
+    return f"{statistics.median(v):.1f} ({min(v):.1f}-{max(v):.1f})"
+print("| Clients | Build | Runs | Syncs/s | p50 ms | p99 ms |")
+print("|---|---|---|---|---|---|")
+for (clients, side), runs in sorted(rows.items()):
+    print(f"| {clients} | {side} | {len(runs)} | {cell(runs, 'syncs_per_s')} | "
+          f"{cell(runs, 'p50_ms')} | {cell(runs, 'p99_ms')} |")
+PY
