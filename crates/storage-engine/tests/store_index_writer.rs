@@ -722,6 +722,43 @@ fn get_all(p: &Packed, w: &Writer, ids: &[ObjectId]) -> Counts {
     .1
 }
 
+/// WR-02 of the phase 57 review: the lean tag writer of `slicefs seed`
+/// (`Writer::open_lean`) on an indexed store writes the delta of its tag
+/// (D11, D12). A lazy writer of a branch of that tag then reads each seeded
+/// object with no pack LIST (no full refresh), before any GC round.
+#[test]
+fn a_lean_tag_writer_writes_its_delta() {
+    let _dog = watchdog("a_lean_tag_writer_writes_its_delta", LIMIT);
+    let (p, clock) = packed(50);
+    assert_eq!(gc(&p, &clock).index, IndexBuild::Built);
+    let w = Writer::open_lean(&p.store, &[]).unwrap();
+    assert!(w.writes_deltas(), "a store with a manifest gets the deltas of a lean writer");
+    let seeds = 90_000..90_010u64;
+    let ids: Vec<ObjectId> = seeds.clone().map(|k| w.put(&blob_bytes(k, BLOB)).unwrap()).collect();
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    w.publish_with_snapshot("seeded", root, 1, b"", &TestRefs).unwrap();
+    assert_eq!((w.delta_writes(), w.delta_errors()), (1, 0));
+    w.close().unwrap();
+    assert_eq!(delta_keys(&p.store).len(), 1);
+    make_branch(&p.store, "seeded", "s");
+    let r = open_branch(&p.store, "s");
+    assert!(r.is_lazy());
+    let got = get_all(&p, &r, &ids);
+    show("lean-writer-objects", &got);
+    assert_eq!(got.pack_lists, 0, "no full refresh: {got:?}");
+    assert!(r.is_lazy());
+    for (k, id) in seeds.zip(&ids) {
+        assert_eq!(r.get(id).unwrap(), blob_bytes(k, BLOB));
+    }
+    r.close().unwrap();
+    // A store with no manifest gets no delta from a lean writer.
+    let (q, _) = packed(5);
+    let w = Writer::open_lean(&q.store, &[]).unwrap();
+    assert!(!w.writes_deltas());
+    w.close().unwrap();
+}
+
 /// D7, owner answer of 2026-12-20 (F1 of plan 57-10): a writer that writes
 /// no delta (the switch off: the seam of a v2.6.0 or v2.7.0 writer) commits
 /// after a build. Before the next round, a lazy writer of the branch needs

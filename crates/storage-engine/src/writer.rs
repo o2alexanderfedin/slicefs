@@ -730,6 +730,13 @@ impl Writer {
     /// a put of a new object does.
     pub fn open_lean(store: &Store, snaps: &[SnapName]) -> Result<Writer> {
         let mut w = Self::open_bare(store)?;
+        // D12, as `Writer::open` (WR-02 of the phase 57 review): `slicefs
+        // seed` writes its tag with this writer, and a store with a manifest
+        // gets the delta of that tag (one LIST of the manifest key), so a
+        // branch of the tag opens lazy and finds the seeded objects.
+        if store.t.store_index && crate::store_index::has_manifest(store)? {
+            w.core.delta_on.store(true, Ordering::Relaxed);
+        }
         // #719: the bad copies that scrub recorded: a hit of the map skips them.
         store.load_bad_copies()?;
         // Only after the lease is there: the lease, then `gc/state`, then the
