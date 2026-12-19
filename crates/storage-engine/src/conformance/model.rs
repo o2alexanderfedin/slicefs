@@ -584,7 +584,7 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
     // that landed late, after a round removed its object): the index is a
     // hint, so that is no error. Each entry of the index that names a pack
     // that is there names one that has the object.
-    let index = index_objects(&store).unwrap_or_else(|e| {
+    let index = index_objects(&store, &mut wrong).unwrap_or_else(|e| {
         wrong.push(format!("the end: the keys of the store index: {e}"));
         BTreeSet::new()
     });
@@ -619,17 +619,19 @@ pub fn check_end(sim: &Arc<Sim>, log: &Shared) -> Vec<String> {
     wrong
 }
 
-/// The objects that the keys of the store index name: the runs and filters
-/// of each manifest that reads, and the object of each delta key.
-fn index_objects(store: &Store) -> crate::Result<BTreeSet<SnapName>> {
-    use crate::store_index::{DELTA_PREFIX, MANIFEST_PREFIX, Manifest, parse_delta_key};
+/// The objects that the keys of the store index name after all rounds: the
+/// runs and filters of the newest manifest, and the object of each delta key.
+/// An older manifest is wrong here: the rounds remove it (also a round that
+/// builds nothing), so its objects are not exempt.
+fn index_objects(store: &Store, wrong: &mut Vec<String>) -> crate::Result<BTreeSet<SnapName>> {
+    use crate::store_index::{DELTA_PREFIX, IndexCfg, MANIFEST_PREFIX, StoreIndex, parse_delta_key};
     let mut out = BTreeSet::new();
-    for (key, _) in store.values.list(storage::Space::Index, MANIFEST_PREFIX, None, 10_000)? {
-        if let Some((v, _)) = store.values.get(storage::Space::Index, &key)?
-            && let Some(m) = Manifest::from_bytes(&v)
-        {
-            out.extend(m.objects());
-        }
+    let manifests = store.values.list(storage::Space::Index, MANIFEST_PREFIX, None, 10_000)?;
+    if manifests.len() > 1 {
+        wrong.push(format!("the end: {} manifests of the store index are left", manifests.len()));
+    }
+    if let Some(ix) = StoreIndex::open(store, IndexCfg::default())? {
+        out.extend(ix.manifest().objects());
     }
     for (key, _) in store.values.list(storage::Space::Index, DELTA_PREFIX, None, 10_000)? {
         out.extend(parse_delta_key(&key));

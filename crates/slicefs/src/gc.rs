@@ -127,11 +127,16 @@ pub fn index_line(c: &storage_engine::Collected) -> String {
         IndexBuild::Foreign => "no build, a newer SliceFS version wrote the index".to_owned(),
         IndexBuild::NoNumber => "no build, no build number is free".to_owned(),
         IndexBuild::Off => "no build, the index build is off".to_owned(),
+        IndexBuild::NotRun => "no build, no round of the collector ran".to_owned(),
     };
-    match c.index_damaged {
-        0 => format!("store index: {text}"),
-        n => format!("store index: {text}; {n} damaged index objects kept"),
+    let mut line = format!("store index: {text}");
+    if c.index != IndexBuild::Built && c.index_deleted > 0 {
+        line.push_str(&format!("; deleted {} old index objects", c.index_deleted));
     }
+    if c.index_damaged > 0 {
+        line.push_str(&format!("; {} damaged index objects kept", c.index_damaged));
+    }
+    line
 }
 
 /// Run `slicefs gc` on the store at `store_path` with the services of `app`
@@ -232,5 +237,8 @@ mod tests {
         assert_eq!(index_line(&c(IndexBuild::Foreign)), "store index: no build, a newer SliceFS version wrote the index");
         assert_eq!(index_line(&c(IndexBuild::NoNumber)), "store index: no build, no build number is free");
         assert_eq!(index_line(&c(IndexBuild::Off)), "store index: no build, the index build is off");
+        assert_eq!(index_line(&Collected::default()), "store index: no build, no round of the collector ran");
+        let cleaned = Collected { index_deleted: 4, ..c(IndexBuild::Current) };
+        assert_eq!(index_line(&cleaned), "store index: no build, the index is up to date; deleted 4 old index objects");
     }
 }

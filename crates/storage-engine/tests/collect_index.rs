@@ -59,10 +59,12 @@ fn round(s: &Store, clock: &ManualClock, o: &CollectOptions) -> Collected {
 /// prefix of the LIST.
 type Hook = Box<dyn FnMut(Space, &str) + Send>;
 
-/// Values that run a hook after each LIST.
+/// Values that run a hook after each LIST, and fail the next `fail` removes
+/// of a manifest key.
 struct Hooked {
     inner: Arc<dyn Values>,
     hook: Mutex<Option<Hook>>,
+    fail: Mutex<u32>,
 }
 
 impl Values for Hooked {
@@ -73,6 +75,11 @@ impl Values for Hooked {
         self.inner.swap(space, key, expected, new)
     }
     fn remove(&self, space: Space, key: &str) -> storage::Result<()> {
+        let mut fail = self.fail.lock().unwrap();
+        if space == Space::Index && key.starts_with("m-") && *fail > 0 {
+            *fail -= 1;
+            return Err(storage::StoreError::new(storage::ErrorKind::Io, "a fault of the test"));
+        }
         self.inner.remove(space, key)
     }
     fn remove_if(&self, space: Space, key: &str, version: &Version) -> storage::Result<()> {
@@ -91,7 +98,14 @@ impl Values for Hooked {
 /// `p.store`, which has no hook.
 fn hooked(p: &Packed, hook: Hook) -> Store {
     let mut s = p.store.clone();
-    s.values = Arc::new(Hooked { inner: p.store.values.clone(), hook: Mutex::new(Some(hook)) });
+    s.values = Arc::new(Hooked { inner: p.store.values.clone(), hook: Mutex::new(Some(hook)), fail: Mutex::new(0) });
+    s
+}
+
+/// `p.store` with values that fail the next `n` removes of a manifest key.
+fn failing(p: &Packed, n: u32) -> Store {
+    let mut s = p.store.clone();
+    s.values = Arc::new(Hooked { inner: p.store.values.clone(), hook: Mutex::new(None), fail: Mutex::new(n) });
     s
 }
 
@@ -219,6 +233,7 @@ fn gc_merges_deltas_and_an_index_run_pins_no_pack() {
         }),
     );
     let two = round(&hs, &clock, &low());
+    eprintln!("collect-index new_packs={} deltas={} round_two={two:?} round_one_objects={}", new.len(), deltas.len(), objects1.len());
     let extra = after.lock().unwrap().expect("the hook wrote a delta");
     assert_eq!(two.index, IndexBuild::Built, "{two:?}");
     assert_eq!(two.index_deltas, deltas.len() as u64, "{two:?}");
@@ -484,4 +499,90 @@ fn damaged_and_hostile_index_keys_remove_no_other_object() {
     let c = round(&p.store, &clock, &o);
     assert_eq!(c.index, IndexBuild::NoNumber, "{c:?}");
     assert!(named.iter().all(|n| has_snap(&p, *n)), "no build, no delete");
+}
+
+/// A round that ends after its manifest and before its deletes (here: the
+/// remove of the older manifest key fails) leaves the older base. The next
+/// round has a base and nothing to build, and still removes the older key
+/// and its objects; the newest base stays.
+#[test]
+fn an_older_base_that_a_round_left_goes_in_the_next_round() {
+    let _dog = watchdog("an_older_base_that_a_round_left_goes_in_the_next_round", LIMIT);
+    let (p, clock) = packed(20);
+    round(&p.store, &clock, &low());
+    let old = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    let old_objects: Vec<SnapName> = old.manifest().objects().collect();
+    assert!(!old_objects.is_empty());
+    let forced = CollectOptions { index_rebuild_keys: 0, ..low() };
+    let s = failing(&p, 1);
+    let failed = clock.drive(STEP, ROUND, || collect(&s, &TestRefs, &forced));
+    assert!(failed.is_err(), "the remove of the older manifest key failed");
+    let new = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    assert!(new.number() > old.number(), "the new manifest was written first");
+    assert!(has_key(&p, &manifest_key(old.number())) && old_objects.iter().all(|o| has_snap(&p, *o)));
+    let c = round(&p.store, &clock, &low());
+    assert_eq!(c.index, IndexBuild::Current, "{c:?}");
+    assert_eq!(c.index_deleted, old_objects.len() as u64, "{c:?}");
+    assert!(!has_key(&p, &manifest_key(old.number())) && old_objects.iter().all(|o| !has_snap(&p, *o)));
+    assert!(new.manifest().objects().all(|o| has_snap(&p, o)), "the newest base stays");
+    let c = round(&p.store, &clock, &low());
+    assert_eq!((c.index, c.index_deleted), (IndexBuild::Current, 0), "{c:?}");
+}
+
+/// Keys that name a gone object or an object that is no index object: a
+/// rebuild removes the keys and no object. An object that no commit names
+/// then has no name, and a later round collects it by the floor rule. A
+/// manifest key that is removed between the LIST and the GET of a round is
+/// no manifest.
+#[test]
+fn index_keys_of_gone_or_other_objects_remove_only_the_keys() {
+    let _dog = watchdog("index_keys_of_gone_or_other_objects_remove_only_the_keys", LIMIT);
+    let (p, clock) = packed(20);
+    let o = CollectOptions { index_rebuild_keys: 1, ..low() };
+    round(&p.store, &clock, &o);
+    // A key of an object that is not there.
+    let mut fake = [0u8; 33];
+    fake[0] = p.store.hasher.tag();
+    fake[1] = 0xab;
+    let gone = SnapName { key: storage::PackKey(fake), len: 999 };
+    p.store.values.swap(Space::Index, &delta_key(gone), None, &[]).unwrap();
+    // A key of an ordinary snapshot object (role 0) of a writer with no
+    // lease, that no commit names.
+    let cfg = storage_engine::snapshot::SnapshotCfg { page_bytes: storage_engine::store_index::RUN_PAGE_BYTES, ..p.store.t.snapshot };
+    let mut b = storage_engine::snapshot::SnapshotBuilder::new(&p.store.scratch, p.store.hasher, cfg, origin(7)).unwrap();
+    let pack = places(&p)[&p.ids[2]];
+    let (id, loc) = read_table(&*p.counting, pack).unwrap().entries[0];
+    b.add_location(id, ObjectId(pack.key.0), pack.len, loc).unwrap();
+    let spool = b.finish().unwrap();
+    let plain = SnapName { key: storage::PackKey(spool.key.0), len: spool.len };
+    p.store.packs.snap_write(plain, spool.file()).unwrap();
+    p.store.values.swap(Space::Index, &delta_key(plain), None, &[]).unwrap();
+
+    let c = round(&p.store, &clock, &o);
+    assert_eq!((c.index, c.index_merged, c.index_damaged), (IndexBuild::Built, 2, 0), "{c:?}");
+    assert!(!has_key(&p, &delta_key(gone)) && !has_key(&p, &delta_key(plain)), "both keys go");
+    assert!(has_snap(&p, plain), "a key never removes an object that is no index object");
+    let c = round(&p.store, &clock, &o);
+    assert!(!has_snap(&p, plain) && c.snaps == 1, "with no key, the floor rule collects it: {c:?}");
+
+    // A newer copy of the manifest under another key, removed right after
+    // the LIST of the manifest keys.
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    let extra = manifest_key(ix.number() + 5);
+    p.store.values.swap(Space::Index, &extra, None, &ix.manifest().to_bytes()).unwrap();
+    let (s, k) = (p.store.clone(), extra.clone());
+    let mut done = false;
+    let hs = hooked(
+        &p,
+        Box::new(move |space, prefix| {
+            if space == Space::Index && prefix == "m-" && !done {
+                done = true;
+                s.values.remove(Space::Index, &k).unwrap();
+            }
+        }),
+    );
+    let c = round(&hs, &clock, &o);
+    assert_eq!((c.index, c.index_damaged), (IndexBuild::Current, 0), "the removed key is no manifest: {c:?}");
+    assert!(!has_key(&p, &extra));
+    assert!(ix.manifest().objects().all(|n| has_snap(&p, n)));
 }

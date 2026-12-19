@@ -343,7 +343,7 @@ The first line is `expiry: removed <n> ended ref(s)` when the expiry pass delete
 | `missing` | The live objects that no pack has. |
 | `skipped` | 1 when a name was made or changed while the round read the names. The round then deleted no pack. The next round tries again. |
 
-The store index is a list of each object and the pack that has it. With an index, a branch open does not read the table of each pack. Only the collector builds the index. The first `slicefs gc` on a store with no index builds it. A delta is a small index object for new packs. A later round merges the deltas into a new index.
+The store index is a list of each object and the pack that has it. With an index, a branch open does not read the table of each pack. Only the collector builds the index. The first collector round on a store with no index builds it. A round runs in `slicefs gc`, and in a writable mount with `--gc-interval`. A delta is a small index object for new packs. A later round merges the deltas into a new index.
 
 A round builds a new index in these cases:
 
@@ -362,8 +362,9 @@ After all rounds, the command prints one `store index:` line:
 | `store index: no build, a newer SliceFS version wrote the index` | This version does not know the form of the index. It does not change or delete it. |
 | `store index: no build, no build number is free` | An index key has the last build number. No new index can get a number. |
 | `store index: no build, the index build is off` | The collector does not build the index. |
+| `store index: no build, no round of the collector ran` | No round got to the index step. For example, another collector ran. |
 
-When an index object does not read, the line ends with `; <d> damaged index objects kept`. These objects stay in the store.
+A round with no build can delete an older index that an earlier round did not delete. Then the line ends with `; deleted <k> old index objects`. When an index object does not read, the line ends with `; <d> damaged index objects kept`. These objects stay in the store.
 
 - `--grace SECS` is the time between the choice of a pack and its delete. The default is 0.
 - `--name-grace SECS` is the time that a deleted name stays taken, on the clock of the process. The default is 24 hours. A new process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. The process runs for that time (use `--for SECS`). Or you give a smaller value.

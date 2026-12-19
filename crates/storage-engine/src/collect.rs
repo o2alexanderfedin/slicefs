@@ -135,8 +135,11 @@ pub struct Collected {
 /// What a round did with the store index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IndexBuild {
-    /// The build is off (`CollectOptions::index_build`).
+    /// No round came to the step of the store index (a busy collector, or
+    /// no collector).
     #[default]
+    NotRun,
+    /// The build is off (`CollectOptions::index_build`).
     Off,
     /// The round wrote a new base and its manifest.
     Built,
@@ -836,7 +839,9 @@ impl Collector<'_> {
                 true => IndexBuild::Current,
                 false => IndexBuild::BelowLimit,
             };
-            return Ok(());
+            // An older base that a round left (it ended after its manifest,
+            // before its deletes) goes now: no build must come first.
+            return self.drop_merged(&keys, false, keys.top, kept);
         }
         // A key of the last number leaves no number for a new manifest: no
         // build (the manifest that is there stays the newest).
@@ -847,7 +852,7 @@ impl Collector<'_> {
         let manifest = self.build_index(packs, sorted, doomed, number)?;
         self.out.index = IndexBuild::Built;
         self.out.index_shards = manifest.shards.iter().filter(|s| s.run.is_some()).count() as u64;
-        self.drop_merged(&keys, kept)
+        self.drop_merged(&keys, true, None, kept)
     }
 
     /// Writes one run object and one filter object for each shard from the
@@ -916,9 +921,10 @@ impl Collector<'_> {
         Ok(manifest)
     }
 
-    /// After a build: removes the delta keys that step 3 listed and the
-    /// manifest keys of the older bases, and then the objects that they
-    /// name. A key goes first, so that a crash leaves an object that no key
+    /// Removes the manifest keys that step 3 listed but for the one of build
+    /// `base` (after a build: all of them; they are older), with `merged` the
+    /// delta keys that step 3 listed, and then the objects that they name. A
+    /// manifest key that does not read goes too. A key goes first, so that a crash leaves an object that no key
     /// names (a later round collects it), not a key with no object. Any
     /// writer can make a key, so an object goes only when it reads as an
     /// index object (a run or a delta for a delta key, a run or a filter for
@@ -926,19 +932,26 @@ impl Collector<'_> {
     /// left to the rules of the round. One that does not read stays and is
     /// counted in `index_damaged`. No condemn and doom pair is needed: a
     /// reader that loses a run treats it as a miss (research A5).
-    fn drop_merged(&mut self, keys: &IndexKeys, kept: &Kept) -> Result<()> {
+    fn drop_merged(&mut self, keys: &IndexKeys, merged: bool, base: Option<u64>, kept: &Kept) -> Result<()> {
         let values = &*self.store.values;
-        for (key, _) in &keys.deltas {
+        let deltas = match merged {
+            true => &keys.deltas[..],
+            false => &[],
+        };
+        let old: Vec<&(String, u64, store_index::Manifest)> = keys.manifests.iter().filter(|m| Some(m.1) != base).collect();
+        if deltas.is_empty() && old.is_empty() && keys.damaged.is_empty() {
+            return Ok(());
+        }
+        for (key, _) in deltas {
             self.store.again(|| values.remove(Space::Index, key))?;
             self.out.index_merged += 1;
         }
-        let old = keys.manifests.iter().map(|m| &m.0).chain(&keys.damaged);
-        for key in old {
+        for key in old.iter().map(|m| &m.0).chain(&keys.damaged) {
             self.store.again(|| values.remove(Space::Index, key))?;
         }
         self.beat()?;
-        let deltas = keys.deltas.iter().map(|d| (d.1, false));
-        let objects = keys.manifests.iter().flat_map(|m| m.2.objects()).map(|n| (n, true));
+        let deltas = deltas.iter().map(|d| (d.1, false));
+        let objects = old.iter().flat_map(|m| m.2.objects()).map(|n| (n, true));
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for (name, filter_ok) in deltas.chain(objects) {
