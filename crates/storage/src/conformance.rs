@@ -236,12 +236,20 @@ pub fn snap_objects(p: &dyn SharedPacks, dir: &std::path::Path, stray: &dyn Fn()
 }
 
 fn values(v: &dyn Values, conditional_delete: bool) {
+    // The space of the store index is empty on a fresh backend, and a list
+    // or a get of it is no error (a directory store has no folder for it
+    // until the first key).
+    assert_eq!(v.list(Space::Index, "", None, 100).unwrap(), []);
+    assert_eq!(v.list(Space::Index, "m-", None, 1).unwrap(), []);
+    assert_eq!(v.get(Space::Index, "m-0").unwrap(), None);
+    v.remove(Space::Index, "m-0").unwrap();
     for space in [
         Space::Name,
         Space::Lease,
         Space::Gc,
         Space::Branch,
         Space::Moved,
+        Space::Index,
     ] {
         assert_eq!(v.get(space, "a").unwrap(), None);
         let wrong = Version(b"\"wrong\"".to_vec());
