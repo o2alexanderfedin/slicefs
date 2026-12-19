@@ -584,8 +584,9 @@ fn first_commit_after_a_lazy_open_is_bounded_by_the_node() {
 
 /// Research R15: the loop of `adopt_older` (a new branch writer pins each
 /// object of a closure, then commits) makes the same requests at about 100
-/// and about 5,000 other packs (but the pages of the run): it keeps the
-/// indexed path, and its cost is bounded by its closure.
+/// and about 5,000 other packs (but the pages of the run, and the pages of
+/// the pack list of the commit): it keeps the indexed path, and its cost is
+/// bounded by its closure.
 #[test]
 fn the_pin_loop_of_adopt_older_does_not_grow_with_the_store() {
     let _dog = watchdog("the_pin_loop_of_adopt_older_does_not_grow_with_the_store", LIMIT);
@@ -610,8 +611,13 @@ fn the_pin_loop_of_adopt_older_does_not_grow_with_the_store() {
         );
         assert_eq!((c.table_reads, c.pack_lists), (K, 0), "{c:?}");
         assert!(w.is_lazy());
-        seen.push(flat(&c));
+        // The puts are the pages of the new pack list of the commit (D-10)
+        // over the 1,000 hit packs: where a page ends depends on the pack
+        // keys, which hold the random id of the writer, so their number
+        // changes from run to run (1 or 3 seen), at each store size.
+        assert!(c.puts <= 8, "{c:?}");
+        seen.push(Counts { puts: 0, ..flat(&c) });
         w.close().unwrap();
     }
-    assert_eq!(seen[0], seen[1], "the same counts at both sizes but the run pages");
+    assert_eq!(seen[0], seen[1], "the same counts at both sizes but the run pages and the list pages");
 }
