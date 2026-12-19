@@ -752,11 +752,19 @@ struct LargeGate {
     /// `(hold, parked)`.
     state: std::sync::Mutex<(bool, usize)>,
     cv: std::sync::Condvar,
+    /// The next write of a large pack fails with an error that is not
+    /// unclear (so no retry on the store clock), and stores nothing.
+    fail: AtomicBool,
 }
 
 impl LargeGate {
     fn new(m: &Arc<MemShared>) -> Arc<LargeGate> {
-        Arc::new(LargeGate { m: m.clone(), state: std::sync::Mutex::new((false, 0)), cv: std::sync::Condvar::new() })
+        Arc::new(LargeGate {
+            m: m.clone(),
+            state: std::sync::Mutex::new((false, 0)),
+            cv: std::sync::Condvar::new(),
+            fail: AtomicBool::new(false),
+        })
     }
 
     fn hold(&self, on: bool) {
@@ -800,6 +808,9 @@ impl SharedPacks for LargeGate {
                     g = self.cv.wait(g).unwrap();
                 }
                 g.1 -= 1;
+            }
+            if self.fail.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::with(ErrorKind::NoSpace, "write", "the gate fails this write"));
             }
         }
         self.m.write(name, data)
@@ -1008,4 +1019,143 @@ fn a_large_put_returns_before_its_upload_ends() {
     let r = Reader::open_all(&s).unwrap();
     assert_eq!(r.get(&storage_engine::object_id(&large)).unwrap(), large);
     r.close().unwrap();
+}
+
+/// The large packs that are durable (more than 1000 bytes: see [`LargeGate`]).
+fn large_packs(m: &MemShared) -> usize {
+    packs_of(m).iter().filter(|p| p.len > 1000).count()
+}
+
+/// An upload thread fails: each later put gives the error, the flush gives
+/// it (and so a commit fails and names no pack), and the next flush uploads
+/// the pack again.
+#[test]
+fn a_failed_background_upload_is_given_by_put_and_flush() {
+    let _dog = watchdog("a_failed_background_upload_is_given_by_put_and_flush", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let large = noise(310, LARGE);
+    let middle = noise(311, MIDDLE);
+    gate.fail.store(true, Ordering::SeqCst);
+    let id = w.put(&large).unwrap();
+    // The upload thread fails: from then on, a put gives the error.
+    until(&|| "no put gave the error of the upload thread".to_string(), || w.put(&middle).is_err());
+    let e = w.put(&middle).unwrap_err();
+    assert!(matches!(&e, Error::Store(se) if se.kind == ErrorKind::NoSpace), "{e:?}");
+    assert_eq!(w.get(&id).unwrap(), large, "the object stays in the sealed pack");
+    // The commit flushes: it gives the error and names no pack.
+    let e = w.commit(id, 0, b"").unwrap_err();
+    assert!(matches!(&e, Error::Store(se) if se.kind == ErrorKind::NoSpace), "{e:?}");
+    assert!(w.head().is_none(), "no commit");
+    assert_eq!(large_packs(&m), 0, "the failed write stored nothing");
+    // The error was given once: the next flush uploads the pack again.
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), 1);
+    w.put(&middle).unwrap();
+    let c = w.commit(id, 0, b"").unwrap();
+    assert_eq!(w.head().unwrap().mark, c.mark);
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    assert_eq!(r.get(&id).unwrap(), large);
+    r.close().unwrap();
+}
+
+/// With `large_seals_in_flight` = 2, five large puts of one thread: at most
+/// two uploads are in the gate at once, the third put waits for a slot (on
+/// the store clock, which does not move), at most two upload threads live,
+/// and all five packs are durable after the flush.
+#[test]
+fn background_uploads_keep_the_large_slot_bound() {
+    let _dog = watchdog("background_uploads_keep_the_large_slot_bound", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..5).map(|n| noise(n + 320, LARGE)).collect();
+    let done = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        sc.spawn(|| {
+            for d in &large {
+                w.put(d).unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        gate.wait_parked(2);
+        until(&|| "the third large put does not wait".to_string(), || manual.next_deadline().is_some());
+        assert!(w.slot_waits() >= 1, "slot_waits {}", w.slot_waits());
+        assert!(!done.load(Ordering::SeqCst), "no large slot was free");
+        assert_eq!(gate.parked(), 2, "only two large uploads run");
+        assert_eq!(w.upload_threads()(), 2, "two upload threads");
+        gate.hold(false);
+    });
+    assert!(done.load(Ordering::SeqCst));
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), 5, "five large packs are durable");
+    assert!(w.upload_threads()() <= 2);
+    for d in &large {
+        assert_eq!(&w.get(&storage_engine::object_id(d)).unwrap(), d);
+    }
+}
+
+/// Close waits for an upload that runs, and no upload thread is left after
+/// it; a writer that drops with no close ends its threads too.
+#[test]
+fn close_and_drop_end_the_upload_threads() {
+    let _dog = watchdog("close_and_drop_end_the_upload_threads", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let threads = w.upload_threads();
+    let closed = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        w.put(&noise(330, LARGE)).unwrap();
+        gate.wait_parked(1);
+        assert_eq!(threads(), 1);
+        let closed = &closed;
+        sc.spawn(move || {
+            w.close().unwrap();
+            closed.store(true, Ordering::SeqCst);
+        });
+        // The close waits for the parked upload.
+        gate.wait_parked(1);
+        assert!(!closed.load(Ordering::SeqCst), "the close did not wait for the upload");
+        gate.hold(false);
+    });
+    assert!(closed.load(Ordering::SeqCst));
+    assert_eq!(threads(), 0, "no upload thread is left after close");
+    // Drop with no close.
+    let w = branch(&s);
+    let threads = w.upload_threads();
+    w.put(&noise(331, LARGE)).unwrap();
+    until(&|| format!("threads: {}", threads()), || threads() == 1);
+    drop(w);
+    assert_eq!(threads(), 0, "no upload thread is left after drop");
+}
+
+/// Another writer takes the branch: the old writer with upload threads gets
+/// `LeaseLost` at its commit, as a writer that uploads on the thread of the
+/// put does, and its data is in no commit.
+#[test]
+fn a_lost_lease_gives_lease_lost_with_background_uploads() {
+    let _dog = watchdog("a_lost_lease_gives_lease_lost_with_background_uploads", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let take = storage_engine::Take { force: true, ..storage_engine::Take::plain() };
+    let w2 = Writer::open_branch_with(&s, "b", &mut |_, _| Ok(()), &take).unwrap();
+    let large = noise(340, LARGE);
+    let id = w.put(&large).unwrap();
+    assert!(matches!(w.renew(), Err(Error::LeaseLost)));
+    let e = w.commit(id, 0, b"");
+    assert!(matches!(e, Err(Error::LeaseLost)), "{:?}", e.map(|_| ()));
+    assert!(w2.head().is_none(), "the old writer made no commit");
+    drop(w);
+    w2.close().unwrap();
 }

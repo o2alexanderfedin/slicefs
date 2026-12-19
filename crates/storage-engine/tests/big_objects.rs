@@ -323,13 +323,15 @@ fn fill(n: u64, buf: &mut [u8]) {
 /// one fills; each object is a large one-entry pack),
 /// reads a quarter back in a random order, and checks the growth of
 /// the memory of the process. The check is on Linux only. The process must
-/// have no other test: use `in_own_process`.
-fn stream_and_read(chunk_mib: usize, total_mib: usize) {
+/// have no other test: use `in_own_process`. `background` turns on
+/// `Tuning::background_uploads`: the bound is the same, because a sealed large
+/// pack holds its slot until it is durable.
+fn stream_and_read(chunk_mib: usize, total_mib: usize, background: bool) {
     let count = total_mib / chunk_mib;
     let dir = tempfile::tempdir().unwrap();
     let d = Arc::new(SharedDir::open(&dir.path().join("store")).unwrap());
     let mut s = Store::new(d.clone(), d, dir.path().join("scratch"));
-    s.t = Tuning::for_chunk_max((chunk_mib * MIB) as u32);
+    s.t = Tuning { background_uploads: background, ..Tuning::for_chunk_max((chunk_mib * MIB) as u32) };
     let (seals, large, pack, object) = (s.t.seals_in_flight, s.t.large_seals_in_flight, s.t.pack_bytes, s.t.max_object);
     let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
     // The two buffers of the test are in the base, and so are the first
@@ -411,19 +413,26 @@ fn in_own_process(name: &str, f: impl FnOnce()) {
 /// The gate: 256 MiB of 16 MiB objects.
 #[test]
 fn big_objects_memory_256mib() {
-    in_own_process("big_objects_memory_256mib", || stream_and_read(16, 256));
+    in_own_process("big_objects_memory_256mib", || stream_and_read(16, 256, false));
 }
 
 /// The same bound for a profile with 4 MiB chunks (no 16 MiB chunks): 256 MiB
 /// of 4 MiB objects.
 #[test]
 fn big_objects_memory_256mib_of_4mib_chunks() {
-    in_own_process("big_objects_memory_256mib_of_4mib_chunks", || stream_and_read(4, 256));
+    in_own_process("big_objects_memory_256mib_of_4mib_chunks", || stream_and_read(4, 256, false));
+}
+
+/// The bound of 4 MiB chunks with the upload threads of large packs on
+/// (#709): the sealed packs in RAM stay at most `large_seals_in_flight`.
+#[test]
+fn big_objects_memory_256mib_of_4mib_chunks_background() {
+    in_own_process("big_objects_memory_256mib_of_4mib_chunks_background", || stream_and_read(4, 256, true));
 }
 
 /// The long run: 1 GiB of 16 MiB objects, 256 MiB read back.
 #[test]
 #[ignore = "long: see LONG-TESTS.md"]
 fn big_objects_memory_1gib() {
-    in_own_process("big_objects_memory_1gib", || stream_and_read(16, 1024));
+    in_own_process("big_objects_memory_1gib", || stream_and_read(16, 1024, false));
 }
