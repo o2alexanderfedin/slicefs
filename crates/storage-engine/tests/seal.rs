@@ -1065,9 +1065,9 @@ fn a_failed_background_upload_is_given_by_put_and_flush() {
 }
 
 /// With `large_seals_in_flight` = 2, five large puts of one thread: at most
-/// two uploads are in the gate at once, the third put waits for a slot (on
-/// the store clock, which does not move), at most two upload threads live,
-/// and all five packs are durable after the flush.
+/// two uploads are in the gate at once, the third put waits for a slot (with
+/// no time limit: the two packs in flight are its own), at most two upload
+/// threads live, and all five packs are durable after the flush.
 #[test]
 fn background_uploads_keep_the_large_slot_bound() {
     let _dog = watchdog("background_uploads_keep_the_large_slot_bound", LIMIT);
@@ -1087,8 +1087,8 @@ fn background_uploads_keep_the_large_slot_bound() {
             done.store(true, Ordering::SeqCst);
         });
         gate.wait_parked(2);
-        until(&|| "the third large put does not wait".to_string(), || manual.next_deadline().is_some());
-        assert!(w.slot_waits() >= 1, "slot_waits {}", w.slot_waits());
+        until(&|| "the third large put does not wait".to_string(), || w.slot_waits() >= 1);
+        assert!(manual.next_deadline().is_none(), "a wait for own packs is not on the clock");
         assert!(!done.load(Ordering::SeqCst), "no large slot was free");
         assert_eq!(gate.parked(), 2, "only two large uploads run");
         assert_eq!(w.upload_threads()(), 2, "two upload threads");
@@ -1161,4 +1161,38 @@ fn a_lost_lease_gives_lease_lost_with_background_uploads() {
     assert!(w2.head().is_none(), "the old writer made no commit");
     drop(w);
     w2.close().unwrap();
+}
+
+/// One putting thread whose own packs fill the large slots waits until an
+/// upload ends, also past `slot_wait`, and does not give `Busy`: with the
+/// upload on its own thread it would wait for that upload too (#709).
+#[test]
+fn one_putting_thread_does_not_get_busy_from_its_own_uploads() {
+    let _dog = watchdog("one_putting_thread_does_not_get_busy_from_its_own_uploads", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let wait = Duration::from_millis(100);
+    let (s, manual) = gated_store(&gate, &m, Tuning { slot_wait: wait, ..background_tuning(1) });
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..2).map(|n| noise(n + 350, LARGE)).collect();
+    let done = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        sc.spawn(|| {
+            for d in &large {
+                w.put(d).unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        gate.wait_parked(1);
+        until(&|| "the second large put does not wait".to_string(), || w.slot_waits() >= 1);
+        // The store clock goes far past `slot_wait`: the put still waits.
+        manual.advance(wait * 10);
+        assert!(!done.load(Ordering::SeqCst), "the put gave up while its own upload runs");
+        gate.hold(false);
+    });
+    assert!(done.load(Ordering::SeqCst));
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), 2);
 }

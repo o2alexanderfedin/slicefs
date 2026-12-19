@@ -490,7 +490,10 @@ rules of the uploads of large chunks and the measured facts.
   writer closes or drops) upload the pack. A get finds the object in RAM until
   the upload ends. `Writer::flush`, and so each commit, returns only when each
   sealed pack is durable, and gives the first error of such an upload. Each
-  put gives that error too, until the flush. A sealed large pack holds its slot
+  put gives that error too, until the flush. A put that finds the large slots
+  full while a pack of its own thread uploads waits until an upload ends, with
+  no `Tuning::slot_wait` limit. Thus one thread that puts does not get `Busy`
+  from its own uploads. A sealed large pack holds its slot
   until it is durable, so the RAM bound above does not change. With the switch
   off, the thread of the put uploads the pack. Packs of many objects upload on
   the thread of the put in both cases. The default is on (see the final run
@@ -514,7 +517,8 @@ whose max chunk is above 1 MiB, until the end of `store.put` of that chunk.
 With the switch off, that put includes the upload of a large pack. Thus the
 streams of `seed` workers, of `import` and of the FUSE writers of streams
 upload one large chunk at a time in the whole process. With the switch on, the
-put ends when the pack is sealed, and the lock is free before the upload.
+put ends when the pack is sealed, and the lock is free before the upload. A
+put that waits for a free slot still holds the lock.
 
 ### Method
 

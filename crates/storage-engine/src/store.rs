@@ -263,7 +263,11 @@ pub struct Tuning {
     /// drops (#709). A get finds the object in RAM until its upload ends.
     /// `flush`, and so each commit, returns only when each sealed pack is
     /// durable, and gives the first error of such an upload; each put gives
-    /// that error too until the flush. The RAM bound does not change: a sealed
+    /// that error too until the flush. A put that finds the large slots full
+    /// while a pack of its own thread uploads waits until an upload ends, with
+    /// no `slot_wait` limit (as it would wait for its own upload with the
+    /// switch off), so one putting thread never gets `Busy` from its own
+    /// uploads. The RAM bound does not change: a sealed
     /// large pack holds its slot until it is durable, so these packs hold at
     /// most `large_seals_in_flight x (max_object + 102)` bytes. Off: the put
     /// uploads the pack itself, as a put that fills a pack of many objects

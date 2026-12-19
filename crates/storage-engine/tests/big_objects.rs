@@ -324,9 +324,9 @@ fn fill(n: u64, buf: &mut [u8]) {
 /// one fills; each object is a large one-entry pack),
 /// reads a quarter back in a random order, and checks the growth of
 /// the memory of the process. The check is on Linux only. The process must
-/// have no other test: use `in_own_process`. `background` turns on
-/// `Tuning::background_uploads`: the bound is the same, because a sealed large
-/// pack holds its slot until it is durable.
+/// have no other test: use `in_own_process`. `background` sets
+/// `Tuning::background_uploads` (on by default): the bound is the same both
+/// ways, because a sealed large pack holds its slot until it is durable.
 fn stream_and_read(chunk_mib: usize, total_mib: usize, background: bool) {
     let count = total_mib / chunk_mib;
     let dir = tempfile::tempdir().unwrap();
@@ -414,26 +414,33 @@ fn in_own_process(name: &str, f: impl FnOnce()) {
 /// The gate: 256 MiB of 16 MiB objects.
 #[test]
 fn big_objects_memory_256mib() {
-    in_own_process("big_objects_memory_256mib", || stream_and_read(16, 256, false));
+    in_own_process("big_objects_memory_256mib", || stream_and_read(16, 256, Tuning::default().background_uploads));
 }
 
 /// The same bound for a profile with 4 MiB chunks (no 16 MiB chunks): 256 MiB
 /// of 4 MiB objects.
 #[test]
 fn big_objects_memory_256mib_of_4mib_chunks() {
-    in_own_process("big_objects_memory_256mib_of_4mib_chunks", || stream_and_read(4, 256, false));
+    in_own_process("big_objects_memory_256mib_of_4mib_chunks", || stream_and_read(4, 256, Tuning::default().background_uploads));
 }
 
 /// The bound of 4 MiB chunks with the upload threads of large packs on
-/// (#709): the sealed packs in RAM stay at most `large_seals_in_flight`.
+/// (#709): the sealed packs in RAM stay at most `large_seals_in_flight`. The
+/// default is on; this test keeps it on also if the default changes.
 #[test]
 fn big_objects_memory_256mib_of_4mib_chunks_background() {
     in_own_process("big_objects_memory_256mib_of_4mib_chunks_background", || stream_and_read(4, 256, true));
+}
+
+/// The same bound with the upload on the thread of the put (switch off).
+#[test]
+fn big_objects_memory_256mib_of_4mib_chunks_upload_on_put() {
+    in_own_process("big_objects_memory_256mib_of_4mib_chunks_upload_on_put", || stream_and_read(4, 256, false));
 }
 
 /// The long run: 1 GiB of 16 MiB objects, 256 MiB read back.
 #[test]
 #[ignore = "long: see LONG-TESTS.md"]
 fn big_objects_memory_1gib() {
-    in_own_process("big_objects_memory_1gib", || stream_and_read(16, 1024, false));
+    in_own_process("big_objects_memory_1gib", || stream_and_read(16, 1024, Tuning::default().background_uploads));
 }
