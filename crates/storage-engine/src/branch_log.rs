@@ -17,7 +17,7 @@
 use crate::error::{Error, Result, bad};
 use crate::liveness::{Alive, HostIds, Verdict};
 use crate::writer::{Item, end_dead};
-use crate::store::{Clock, Store, key_of};
+use crate::store::{Clock, SliceScope, Store, key_of};
 use crate::{Commit, ObjectId, Take, Writer};
 use std::any::Any;
 use std::fs::{self, File, TryLockError};
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use storage::{FileJournal, FileSync, Journal, Lsn, WriterId};
+use storage::{FileJournal, FileSync, Gather, Journal, JournalClock, JournalWait, Lsn, WriterId};
 
 /// A note of the journal: its id and the writers.
 const NOTE: u8 = 0;
@@ -45,8 +45,9 @@ pub trait LogHome {
     /// inode of the lock file, read from the handle that holds the lock; a home
     /// that cannot say it gives `None`, and then no lease gets a proof.
     fn lock(&self, key: &str) -> Result<Locked>;
-    /// The journal of `key`. A journal that is not there is made.
-    fn journal(&self, key: &str) -> Result<Arc<dyn Journal>>;
+    /// The journal of `key`. A journal that is not there is made. A journal
+    /// of files waits before a disk sync as `gather` says, on `clock`.
+    fn journal(&self, key: &str, gather: Gather, clock: Arc<dyn JournalClock>) -> Result<Arc<dyn Journal>>;
     /// Gives the journal of `key` another name, so that the next call of
     /// [`LogHome::journal`] makes a new one. Says where the old one is. The
     /// caller has dropped its handle.
@@ -108,11 +109,9 @@ impl LogHome for DirHome {
         }
     }
 
-    fn journal(&self, key: &str) -> Result<Arc<dyn Journal>> {
-        Ok(Arc::new(FileJournal::open_with(
-            &self.dir.join(format!("{key}.journal")),
-            self.sync,
-        )?))
+    fn journal(&self, key: &str, gather: Gather, clock: Arc<dyn JournalClock>) -> Result<Arc<dyn Journal>> {
+        let dir = self.dir.join(format!("{key}.journal"));
+        Ok(Arc::new(FileJournal::open_tuned(&dir, self.sync, gather, clock)?))
     }
 
     fn set_aside(&self, key: &str) -> Result<String> {
@@ -213,6 +212,28 @@ fn read(journal: Arc<dyn Journal>) -> Result<Found> {
     })
 }
 
+/// The clock of a store as the clock of the wait of a journal.
+struct JournalTime(Arc<dyn Clock>);
+
+impl JournalClock for JournalTime {
+    fn now(&self) -> Duration {
+        self.0.now()
+    }
+
+    fn wait(&self) -> Box<dyn JournalWait + '_> {
+        Box::new(ScopedWait(SliceScope::new(&*self.0)))
+    }
+}
+
+/// One wait of a journal in slices of the clock of the store.
+struct ScopedWait<'a>(SliceScope<'a>);
+
+impl JournalWait for ScopedWait<'_> {
+    fn slice(&self, left: Duration) -> Duration {
+        self.0.slice(left)
+    }
+}
+
 impl BranchLog {
     /// Opens a branch for writing, with the journal of this machine in the
     /// directory `local`. The caller then replays.
@@ -233,7 +254,9 @@ impl BranchLog {
         // The lock is held. A lease that has the same kernel and the same lock
         // file as this open is the lease of a dead writer (`Writer::open_branch_with`).
         let alive = alive_of(home, file, opts.store_id, branch);
-        let first = read(home.journal(&key)?)?;
+        let clock: Arc<dyn JournalClock> = Arc::new(JournalTime(store.clock.clone()));
+        let journal = || home.journal(&key, store.t.journal_gather, clock.clone());
+        let first = read(journal()?)?;
         let on_wait = |holder, waited, most| {
             if let Some(f) = &opts.on_wait {
                 f(WaitInfo {
@@ -270,7 +293,7 @@ impl BranchLog {
             &mut |last, new| {
                 let mut f = match open.take() {
                     Some(f) => f,
-                    None => read(home.journal(&key)?)?,
+                    None => read(journal()?)?,
                 };
                 // Nobody wrote the branch before, or this journal was there.
                 let fits = match last.0 {
@@ -281,7 +304,7 @@ impl BranchLog {
                     if f.records {
                         drop(f);
                         aside = Some(PathBuf::from(home.set_aside(&key)?));
-                        f = read(home.journal(&key)?)?;
+                        f = read(journal()?)?;
                     }
                     f.id = None;
                     f.writers.clear();

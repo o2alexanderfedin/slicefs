@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::mem::MemStore;
-use storage::{Journal, Lsn};
+use storage::{Gather, Journal, JournalClock, Lsn};
 
 /// The next fake id of a lock file. Each file of each [`MemHome`] has its own.
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
@@ -141,7 +141,7 @@ impl LogHome for MemHome {
         Ok((Box::new(held), Some(file)))
     }
 
-    fn journal(&self, key: &str) -> Result<Arc<dyn Journal>> {
+    fn journal(&self, key: &str, _: Gather, _: Arc<dyn JournalClock>) -> Result<Arc<dyn Journal>> {
         Ok(self.store(key)?)
     }
 

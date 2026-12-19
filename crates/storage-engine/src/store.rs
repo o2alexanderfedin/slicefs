@@ -309,6 +309,10 @@ pub struct Tuning {
     /// the dedup map does not have reads one page of the location table of
     /// a base (and one of its dictionary); a kept page is not read again.
     pub base_page_cache_bytes: usize,
+    /// The short wait of the journal of a branch before a disk sync, for the
+    /// callers that the last disk sync let go (see [`storage::Gather`]). The
+    /// clock of the wait is the clock of the store.
+    pub journal_gather: storage::Gather,
 }
 
 impl Default for Tuning {
@@ -339,6 +343,7 @@ impl Default for Tuning {
             dedup_snapshots: 2,
             dedup_map_bytes: 16 << 20,
             base_page_cache_bytes: 32 << 20,
+            journal_gather: storage::Gather::default(),
         }
     }
 }
