@@ -21,7 +21,11 @@
 # branch `main` writable after its gc, writes the file indexed.bin and
 # unmounts: its commit writes a delta key, so the base store has a real index
 # with a base and a delta. The script fails when the gc gives no `store index:
-# built` line or when no delta key is there after the write.
+# built` line or when no delta key is there after the write. Then this build
+# clones the tag `base` as the branch `idx-doomed`, writes the file doomed.bin
+# on it the same way (a second delta), and keeps the names of the packs that
+# this write added: the index names them (WR-03 to WR-08 review of phase 57,
+# gap of IN-06).
 # For each tag, on a fresh copy of the base store in /tmp/old-bin/<tag>:
 #   store-create  (a fact, no ok/FAIL: the old `store create` on the copy, once
 #                  before the probe folder is there as a control, once after it.
@@ -36,6 +40,15 @@
 #   old-gc-keeps-index  after the old `gc`: sindex/ has the same files as
 #                 before it, each file of snap/ that was there before stays, and
 #                 each record of `badcopy/` stays
+#   old-delete-indexed  (INDEXED=1, no [store-dir]) the old binary mounts
+#                 `idx-doomed` writable, removes doomed.bin and unmounts
+#   old-gc-deletes-indexed-pack  (INDEXED=1, no [store-dir]) the old `gc`
+#                 (exit 0) deletes at least one pack that the delta of
+#                 doomed.bin names, and the files of sindex/ do not change
+#   new-write-after-old-delete  (INDEXED=1, no [store-dir]) this build mounts
+#                 `idx-doomed` writable (a lazy writer: the index names the
+#                 deleted pack), writes doomed.bin again and unmounts; then it
+#                 mounts the branch read-only and checks the sha256
 #   rehash-dry-run the old `rehash --branch feat-<tag> --dry-run --to sha256`; exit
 #                 0; the tree listing (names, kinds, sizes) is the same before and
 #                 after. A fact line `rehash-dry-run-control` first gives the
@@ -123,9 +136,31 @@ else
     if iw > $W/base-write.log 2>&1 && [ -n "$(find $R/base/sindex -type f -name 'd-*' 2>/dev/null)" ]; then
       echo "base store: a write of this build on main wrote a delta"
     else echo "base store: FAIL (no delta key after the write of this build)"; cat $W/base-write.log; exit 1; fi
-    echo "fact base index-keys manifests=$(find $R/base/sindex -type f -name 'm-*' | wc -l) deltas=$(find $R/base/sindex -type f -name 'd-*' | wc -l) snap-files=$(find $R/base/snap -type f | wc -l)"
+    # A second delta: doomed.bin on its own branch. The packs that this
+    # write adds are named by the index; the old binary frees them below.
+    head -c 262144 /dev/urandom > $W/doomed.bin; DOOMSUM=$(sha256sum < $W/doomed.bin | cut -d' ' -f1)
+    (cd $R/base/pack && find . -type f | LC_ALL=C sort) > $W/packs.before
+    dw(){ timeout -s KILL 60 $B root clone $R/base base --name idx-doomed || return 1
+      mount_bg $B $R/base --branch idx-doomed || return 1
+      timeout -s KILL 60 cp $W/doomed.bin $MNT/doomed.bin && timeout -s KILL 60 sync -f $MNT/doomed.bin || { unmount_wait $B; return 1; }
+      unmount_wait $B; }
+    if dw > $W/base-doomed.log 2>&1 && [ "$(find $R/base/sindex -type f -name 'd-*' | wc -l)" -ge 2 ]; then
+      echo "base store: a write of this build on idx-doomed wrote a second delta"
+    else echo "base store: FAIL (no second delta key after the write on idx-doomed)"; cat $W/base-doomed.log; exit 1; fi
+    DOOMED=$(comm -13 $W/packs.before <(cd $R/base/pack && find . -type f | LC_ALL=C sort))
+    [ -n "$DOOMED" ] || { echo "base store: FAIL (the write on idx-doomed added no pack)"; exit 1; }
+    echo "fact base index-keys manifests=$(find $R/base/sindex -type f -name 'm-*' | wc -l) deltas=$(find $R/base/sindex -type f -name 'd-*' | wc -l) snap-files=$(find $R/base/snap -type f | wc -l) doomed-packs=$(printf '%s\n' "$DOOMED" | grep -c .)"
   fi
 fi
+# check_branch BRANCH FILE SUM ...: the files and sums that the branch must have.
+check_branch(){ local br=$1 rc=0; shift
+  mount_bg $B $C --read-only --branch $br || return 1
+  while [ $# -gt 0 ]; do
+    [ "$(timeout -s KILL 60 sha256sum < $MNT/$1 | cut -d' ' -f1)" = "$2" ] || { echo "$br/$1: sha256 differs"; rc=1; }
+    shift 2; done
+  if [ -z "$GIVEN" ]; then (cd $MNT && timeout -s KILL 60 sha256sum -c --strict --quiet $W/seed.sums) || { echo "$br: seeded files: sha256 differs"; rc=1; }; fi
+  unmount_wait $B || rc=1
+  return $rc; }
 head -c 262144 /dev/urandom > $W/new.bin; NEWSUM=$(sha256sum < $W/new.bin | cut -d' ' -f1)
 
 for tag in $TAGS; do
@@ -184,6 +219,33 @@ for tag in $TAGS; do
     echo "kept $(printf '%s\n' "$GC_BEFORE" | grep -c .) files of sindex/ and snap/, $(printf '%s\n' "$RECS" | grep -c .) records of badcopy/"; }
   step $tag old-gc-keeps-index ogk
 
+  # The old collector deletes a pack that the index names (IN-06 of the
+  # phase 57 review): the old binary removes doomed.bin from idx-doomed, so
+  # the packs of its write hold no live object, and the old `gc` deletes them.
+  if [ -z "$GIVEN" ] && [ "${INDEXED:-}" = 1 ]; then
+    od(){ mount_bg $O $C --branch idx-doomed || return 1
+      timeout -s KILL 60 rm $MNT/doomed.bin && timeout -s KILL 60 sync || { unmount_wait $O; return 1; }
+      unmount_wait $O; }
+    step $tag old-delete-indexed od
+    ogd(){ local gone
+      timeout -s KILL 300 $O gc $C || return 1
+      gone=$(comm -23 <(printf '%s\n' "$DOOMED") <(cd $C/pack && find . -type f | LC_ALL=C sort))
+      [ -n "$gone" ] || { echo "the old gc deleted no pack that the index names"; return 1; }
+      [ "$(sindex_list)" = "$SINDEX_BEFORE" ] || { echo "the files of sindex/ changed"; return 1; }
+      echo "the old gc deleted $(printf '%s\n' "$gone" | grep -c .) of $(printf '%s\n' "$DOOMED" | grep -c .) packs that the index names"; }
+    step $tag old-gc-deletes-indexed-pack ogd
+    echo "fact $tag old-gc-deleted-indexed $(grep '^the old gc deleted ' $W/step.log || echo 'no count')"
+    # This build: a lazy writer whose index names the deleted packs writes
+    # the same bytes again (a dedup hit on a gone pack must store a copy),
+    # and a read-only mount reads them back.
+    nwd(){ mount_bg $B $C --branch idx-doomed || return 1
+      [ ! -e $MNT/doomed.bin ] || { echo "doomed.bin is still on idx-doomed"; unmount_wait $B; return 1; }
+      timeout -s KILL 60 cp $W/doomed.bin $MNT/doomed.bin && timeout -s KILL 60 sync -f $MNT/doomed.bin || { unmount_wait $B; return 1; }
+      unmount_wait $B || return 1
+      check_branch idx-doomed doomed.bin "$DOOMSUM"; }
+    step $tag new-write-after-old-delete nwd
+  fi
+
   # A control with no probe folder and no --branch: the answer of the old binary
   # on the base store alone (v2.6.0 asks for a commit on the branch of the host).
   cp -a $R/base $C.ctl
@@ -204,15 +266,6 @@ for tag in $TAGS; do
   step $tag read-back rb
 
   # new-gc-after-old: this build reads every branch back, then runs its gc.
-  # check_branch BRANCH FILE SUM ...: the files and sums that the branch must have.
-  check_branch(){ local br=$1 rc=0; shift
-    mount_bg $B $C --read-only --branch $br || return 1
-    while [ $# -gt 0 ]; do
-      [ "$(timeout -s KILL 60 sha256sum < $MNT/$1 | cut -d' ' -f1)" = "$2" ] || { echo "$br/$1: sha256 differs"; rc=1; }
-      shift 2; done
-    if [ -z "$GIVEN" ]; then (cd $MNT && timeout -s KILL 60 sha256sum -c --strict --quiet $W/seed.sums) || { echo "$br: seeded files: sha256 differs"; rc=1; }; fi
-    unmount_wait $B || rc=1
-    return $rc; }
   nga(){ local rc=0
     if [ -z "$GIVEN" ]; then
       if [ "${INDEXED:-}" = 1 ]; then check_branch main indexed.bin "$IDXSUM" || rc=1; else check_branch main || rc=1; fi

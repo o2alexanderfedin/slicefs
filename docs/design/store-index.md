@@ -251,7 +251,7 @@ What the rows say (L1 to L4):
 |---|---|---|
 | v2.6.0 or v2.7.0 reader or writer | Does not read `Space::Index`. Adds packs with no delta. | The index is incomplete. This build falls back (rule 1), and its next GC round builds a new base (D7). |
 | v2.6.0 or v2.7.0 collector | Lists `snap/`. A role 3 object fails `SnapshotReader::open` with `Corrupt`, and a role 4 object is not a snapshot object. The collector counts `snaps_damaged` and keeps the object. | The runs, deltas and filters stay. The keys stay. No wrong delete. |
-| v2.6.0 or v2.7.0 collector, pack delete | Updates no index. | The entries name deleted packs. A table read gives `NotFound`, so there is no hit. The next build of this build names only the packs that it lists. |
+| v2.6.0 or v2.7.0 collector, pack delete | Updates no index. | The entries name deleted packs. A table read gives `NotFound`, so there is no hit. The next build of this build names only the packs that it lists. The run on a real index below shows this with the release binaries (`old-gc-deletes-indexed-pack`). |
 | v2.7.0 `store create` on a store with `sindex/` | Treats the folder as more entries of the user: the folder has all engine folders, so it is a store. | Exit 0 and "store exists, same settings: nothing was written". The tree is the same after it. |
 | v2.6.0 `store create` | The command does not exist in v2.6.0. | Exit 2, "unrecognized subcommand 'store'". |
 
@@ -259,11 +259,11 @@ What the rows say (L1 to L4):
 
 The first probe (plan 57-01) ran before any code wrote an index object. It used a folder with one junk key as a stand-in. Each step passed for v2.6.0 and v2.7.0: `root create`, a branch write, `gc`, `rehash --dry-run` and a read back by this build. The old collector did not delete or change the junk key.
 
-### Run on a real index (plan 57-11)
+### Run on a real index (plan 57-11, run again after the phase 57 review)
 
 The run is `INDEXED=1 scripts/docker-linux-test/run.sh old-binaries`. It ran on Linux in Docker. The script `old-binaries.sh` ran the release binaries of v2.6.0 and v2.7.0. Each binary is the gnu tar of its release. The host checked each tar against its own line of the `SHA256SUMS` of the release before the run.
 
-This build made the base store with the default settings: `store create`, `seed` of a small tree (one file above 1 MiB) as the tag `base`, and `root clone` of the tag as the branch `main`. Then this build ran `gc`, which built the index. Then this build mounted `main` writable, wrote one file and unmounted. Its commit wrote a delta. For each tag, the script made a fresh copy of the base store, with one record of a bad copy in `badcopy/` (#719).
+This build made the base store with the default settings: `store create`, `seed` of a small tree (one file above 1 MiB) as the tag `base`, and `root clone` of the tag as the branch `main`. Then this build ran `gc`, which built the index. Then this build mounted `main` writable, wrote one file and unmounted. Its commit wrote a delta. Then this build cloned the tag `base` as the branch `idx-doomed`, wrote the file `doomed.bin` on it in the same way, and kept the names of the packs that this write added. Its commit wrote a second delta, which names these packs. For each tag, the script made a fresh copy of the base store, with one record of a bad copy in `badcopy/` (#719).
 
 A step line has the form `<tag> <step>: ok` or `<tag> <step>: FAIL`. A fact line has the form `fact <tag> <name> ...`. These are the lines of the run, word for word:
 
@@ -272,7 +272,8 @@ base store: made by the new binary
 base store: indexed by the new binary (1 keys in sindex/)
 fact base gc store index: built 1 shards, merged 0 deltas, deleted 0 old index objects
 base store: a write of this build on main wrote a delta
-fact base index-keys manifests=1 deltas=1 snap-files=6
+base store: a write of this build on idx-doomed wrote a second delta
+fact base index-keys manifests=1 deltas=2 snap-files=8 doomed-packs=1
 == v2.6.0: slicefs 2.6.0
 fact v2.6.0 store-create-control exit=2 line=error: unrecognized subcommand 'store'
 fact v2.6.0 store-create exit=2 line=error: unrecognized subcommand 'store' tree=same
@@ -281,11 +282,15 @@ v2.6.0 branch-write: ok
 v2.6.0 scrub: ok
 v2.6.0 gc: ok
 v2.6.0 old-gc-keeps-index: ok
+v2.6.0 old-delete-indexed: ok
+v2.6.0 old-gc-deletes-indexed-pack: ok
+fact v2.6.0 old-gc-deleted-indexed the old gc deleted 1 of 1 packs that the index names
+v2.6.0 new-write-after-old-delete: ok
 fact v2.6.0 rehash-dry-run-control exit=1 line=slicefs rehash error: no committed state found on the branch of /tmp/old-bin/work/v2.6.0.ctl
 v2.6.0 rehash-dry-run: ok
 v2.6.0 read-back: ok
 v2.6.0 new-gc-after-old: ok
-fact v2.6.0 new-gc store index: built 1 shards, merged 1 deltas, deleted 3 old index objects
+fact v2.6.0 new-gc store index: built 1 shards, merged 3 deltas, deleted 5 old index objects
 == v2.7.0: slicefs 2.7.0
 fact v2.7.0 store-create-control exit=0 line=store exists, same settings: nothing was written
 fact v2.7.0 store-create exit=0 line=store exists, same settings: nothing was written tree=same
@@ -294,11 +299,15 @@ v2.7.0 branch-write: ok
 v2.7.0 scrub: ok
 v2.7.0 gc: ok
 v2.7.0 old-gc-keeps-index: ok
-fact v2.7.0 rehash-dry-run-control exit=0 line=Objects of another hash: 186, about 1706808 bytes. A real run writes every value into the new store; this is an estimate of how many objects change their hash.
+v2.7.0 old-delete-indexed: ok
+v2.7.0 old-gc-deletes-indexed-pack: ok
+fact v2.7.0 old-gc-deleted-indexed the old gc deleted 1 of 1 packs that the index names
+v2.7.0 new-write-after-old-delete: ok
+fact v2.7.0 rehash-dry-run-control exit=0 line=Objects of another hash: 197, about 1969149 bytes. A real run writes every value into the new store; this is an estimate of how many objects change their hash.
 v2.7.0 rehash-dry-run: ok
 v2.7.0 read-back: ok
 v2.7.0 new-gc-after-old: ok
-fact v2.7.0 new-gc store index: built 1 shards, merged 1 deltas, deleted 3 old index objects
+fact v2.7.0 new-gc store index: built 1 shards, merged 3 deltas, deleted 5 old index objects
 ```
 
 What the steps did:
@@ -308,9 +317,12 @@ What the steps did:
 - `scrub` ran the old `scrub` with exit 0. The files of `sindex/` and the records of `badcopy/` stayed.
 - `gc` ran the old collector with exit 0.
 - `old-gc-keeps-index` checked the store after the old `gc`: `sindex/` had the same files as before, no file of `snap/` that was there before was gone, and each record of `badcopy/` stayed.
+- `old-delete-indexed` mounted `idx-doomed` writable with the old binary, removed `doomed.bin`, and unmounted. After this, the packs of `doomed.bin` held no live object.
+- `old-gc-deletes-indexed-pack` ran the old `gc` with exit 0. It deleted the pack that the second delta names (the fact line gives the count). The files of `sindex/` did not change.
+- `new-write-after-old-delete` mounted `idx-doomed` writable with this build. The writer was lazy, and its index named the deleted pack. It wrote `doomed.bin` again with the same bytes and unmounted. Then a read-only mount of this build checked the sha256 of `doomed.bin` and of each seeded file. So a dedup hit on a pack that an old collector deleted stores a new copy, and no data is lost.
 - `rehash-dry-run` ran the old `rehash --branch <branch> --dry-run --to sha256`. It exited 0, and the tree of the copy (names, kinds and sizes) was the same after it.
 - `read-back` mounted the branch of the old binary read-only with this build, and checked the sha256 of the new file and of each seeded file.
-- `new-gc-after-old` mounted `main` and the branch of the old binary read-only with this build. It checked the sha256 of each seeded file, of the file of this build on `main`, and of the file of the old binary. Then this build ran `gc` with exit 0. Its line said that it built a new base and merged the delta. This run does not show which rule of D7 caused the build. The delta of this build can also hold 1/8 or more of the bytes of the small base. The engine test `a_commit_of_an_old_writer_makes_the_next_round_rebuild` and the v2.6.0 fixture test `an_old_writer_on_an_indexed_copy_loses_no_data` show the build for packs with no entry alone.
+- `new-gc-after-old` mounted `main` and the branch of the old binary read-only with this build. It checked the sha256 of each seeded file, of the file of this build on `main`, and of the file of the old binary. Then this build ran `gc` with exit 0. Its line said that it built a new base and merged the deltas. This run does not show which rule of D7 caused the build. The delta of this build can also hold 1/8 or more of the bytes of the small base. The engine test `a_commit_of_an_old_writer_makes_the_next_round_rebuild` and the v2.6.0 fixture test `an_old_writer_on_an_indexed_copy_loses_no_data` show the build for packs with no entry alone.
 
 A `rehash` of v2.6.0 without `--branch` stops with "no committed state found on the branch of ...". The control line shows that this is the answer on the base store alone. It is a v2.6.0 behavior and not a cost of the index.
 
