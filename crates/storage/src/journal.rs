@@ -67,8 +67,9 @@ struct State {
     /// True while a `sync` call waits for the callers of the last disk sync
     /// to append, before it starts the next disk sync.
     gathering: bool,
-    /// How many `sync` calls the last disk sync let go. Zero after a failure
-    /// or a drop, and before the first disk sync.
+    /// How many `sync` calls the last disk sync let go. Zero after a failed
+    /// disk sync, after a disk sync of a file that a drop replaced, and
+    /// before the first disk sync. Only a hint for the wait.
     cohort: usize,
     /// `next` at the end of the last disk sync.
     end_next: u64,
