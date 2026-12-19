@@ -738,7 +738,11 @@ impl FilterDisk {
             return Ok(None);
         };
         let mut page = vec![0u8; PAGE];
-        scratch.read(FILTERS, slot * PAGE as u64, &mut page)?;
+        if let Err(e) = scratch.read(FILTERS, slot * PAGE as u64, &mut page) {
+            self.slots.remove(&key);
+            self.order.retain(|k| *k != key);
+            return Err(e.into());
+        }
         if short_hash(&page[..PART_BYTES]) != page[PART_BYTES..] {
             self.slots.remove(&key);
             self.order.retain(|k| *k != key);
@@ -838,6 +842,10 @@ pub struct StoreIndex {
     filter_disk: Mutex<FilterDisk>,
     /// The lookups that a filter answered with "no".
     filter_no: AtomicU64,
+    /// The errors of the local caches (the filter pages on the disk, the
+    /// copies of the deltas). Each is a miss of the cache, not an error of
+    /// a lookup (WR-06 of the phase 57 review).
+    cache_errors: AtomicU64,
     /// The lookups that read a run.
     run_lookups: AtomicU64,
     /// The delta objects that the open listed.
@@ -1111,6 +1119,7 @@ impl StoreIndex {
                 max: cfg.filter_disk / PAGE as u64,
             }),
             filter_no: AtomicU64::new(0),
+            cache_errors: AtomicU64::new(0),
             run_lookups: AtomicU64::new(0),
             delta_names,
             deltas: Mutex::new(None),
@@ -1148,6 +1157,13 @@ impl StoreIndex {
     /// The lookups that a filter answered with "no" (no run read).
     pub fn filter_no(&self) -> u64 {
         self.filter_no.load(Ordering::Relaxed)
+    }
+
+    /// The errors of the local caches of this handle: a filter page that did
+    /// not read from or write to the local disk, or a delta that did not
+    /// copy to the local disk (it is then read by ranges).
+    pub fn cache_errors(&self) -> u64 {
+        self.cache_errors.load(Ordering::Relaxed)
     }
 
     /// The lookups that read a run (a filter said "maybe", or there was
@@ -1277,7 +1293,9 @@ impl StoreIndex {
         }
         let cache = (self.cfg.delta_cache / self.delta_names.len()).max(RUN_PAGE_BYTES);
         let scratch = Arc::new(TempScratch::new(&self.store.scratch));
-        let mut end = 0u64;
+        // `None` after an error of the local scratch file: the later deltas
+        // are read by ranges (WR-06).
+        let mut end = Some(0u64);
         let mut open = Vec::with_capacity(self.delta_names.len());
         let mut damaged = 0;
         for name in &self.delta_names {
@@ -1296,30 +1314,55 @@ impl StoreIndex {
     }
 
     /// Opens one delta: a copy at `end` in the scratch file of the deltas,
-    /// or ranged reads of a long one.
-    fn open_delta(&self, scratch: &Arc<TempScratch>, end: &mut u64, name: SnapName, cache: usize) -> Result<SnapFile> {
-        let read: SnapRead = if name.len <= self.store.t.snapshot_whole_max {
-            if *end == 0 {
-                scratch.create(DELTAS)?;
+    /// or ranged reads of a long one. `end` is `None` when the scratch file
+    /// does not work: then each delta is read by ranges.
+    fn open_delta(&self, scratch: &Arc<TempScratch>, end: &mut Option<u64>, name: SnapName, cache: usize) -> Result<SnapFile> {
+        let read: SnapRead = match self.copy_delta(scratch, end, name)? {
+            Some(base) => {
+                let scratch = Arc::clone(scratch);
+                Box::new(move |off, buf| Ok(scratch.read(DELTAS, base + off, buf)?))
             }
-            let base = *end;
-            *end += name.len;
-            self.store.again(|| {
-                self.reads.deltas.fetch_add(1, Ordering::Relaxed);
-                self.store.packs.snap_copy(name, &mut |off, piece| {
-                    if off.checked_add(piece.len() as u64).is_none_or(|e| e > name.len) {
-                        return Err(crate::pack::corrupt("a piece past the end of an index delta"));
-                    }
-                    scratch.write(DELTAS, base + off, piece)
-                })
-            })?;
-            let scratch = Arc::clone(scratch);
-            Box::new(move |off, buf| Ok(scratch.read(DELTAS, base + off, buf)?))
-        } else {
-            self.ranged(name, Arc::clone(&self.reads.deltas), Arc::clone(&self.reads.delta_bytes))
+            None => self.ranged(name, Arc::clone(&self.reads.deltas), Arc::clone(&self.reads.delta_bytes)),
         };
         let reader = SnapshotReader::open_with(read, name.len, self.store.hasher, FIRST_READ)?;
         Ok(SnapFile { reader: reader.with_cache(cache) })
+    }
+
+    /// Copies the delta `name` whole (one GET) to `end` in the scratch file of
+    /// the deltas, and gives its offset there. `None` for a delta longer than
+    /// `Tuning::snapshot_whole_max`, and when the local scratch file does not
+    /// work (WR-06 of the phase 57 review): a cache error is counted and sets
+    /// `end` to `None`, and the caller reads the delta by ranges. An error of
+    /// the backend is an error.
+    fn copy_delta(&self, scratch: &TempScratch, end: &mut Option<u64>, name: SnapName) -> Result<Option<u64>> {
+        let Some(at) = *end else { return Ok(None) };
+        if name.len > self.store.t.snapshot_whole_max {
+            return Ok(None);
+        }
+        let failed = |end: &mut Option<u64>| {
+            self.cache_errors.fetch_add(1, Ordering::Relaxed);
+            *end = None;
+            Ok(None)
+        };
+        if at == 0 && scratch.create(DELTAS).is_err() {
+            return failed(end);
+        }
+        *end = Some(at + name.len);
+        let local = AtomicBool::new(false);
+        let copied = self.store.again(|| {
+            self.reads.deltas.fetch_add(1, Ordering::Relaxed);
+            self.store.packs.snap_copy(name, &mut |off, piece| {
+                if off.checked_add(piece.len() as u64).is_none_or(|e| e > name.len) {
+                    return Err(crate::pack::corrupt("a piece past the end of an index delta"));
+                }
+                scratch.write(DELTAS, at + off, piece).inspect_err(|_| local.store(true, Ordering::Relaxed))
+            })
+        });
+        match copied {
+            Ok(()) => Ok(Some(at)),
+            Err(_) if local.load(Ordering::Relaxed) => failed(end),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// A read function of the object `name` by ranges of the backend: each
@@ -1450,9 +1493,16 @@ impl StoreIndex {
     /// fetched now by one ranged GET of 4 KiB, checked against its hash and
     /// kept on the disk. `None`: the page does not check (the filter is
     /// dead).
+    ///
+    /// The local disk is a cache: an error there is a miss of the cache,
+    /// counted in `cache_errors`, not an error of the lookup (WR-06).
     fn filter_page(&self, shard: usize, name: SnapName, page: u64) -> Result<Option<Arc<[u8]>>> {
-        if let Some(bits) = lock(&self.filter_disk).get((shard, page))? {
-            return Ok(Some(bits));
+        match lock(&self.filter_disk).get((shard, page)) {
+            Ok(Some(bits)) => return Ok(Some(bits)),
+            Ok(None) => {}
+            Err(_) => {
+                self.cache_errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let got = self.filter_pages.run((shard, page), || {
             let mut b = vec![0u8; PAGE];
@@ -1461,7 +1511,9 @@ impl StoreIndex {
                 return Err(corrupt("a page of an index filter"));
             }
             let b: Arc<[u8]> = b.into();
-            lock(&self.filter_disk).put((shard, page), &b)?;
+            if lock(&self.filter_disk).put((shard, page), &b).is_err() {
+                self.cache_errors.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(b)
         });
         match got {

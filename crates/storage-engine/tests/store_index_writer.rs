@@ -722,6 +722,41 @@ fn get_all(p: &Packed, w: &Writer, ids: &[ObjectId]) -> Counts {
     .1
 }
 
+/// WR-06 of the phase 57 review: the filter pages on the local disk and the
+/// local copies of the deltas are caches. When the scratch folder refuses
+/// each file (here its path is a regular file), a lazy writer still dedups
+/// through the base and through a delta, pins and reads the objects of
+/// both; the cache errors are counted, and no lookup fails. (A commit writes
+/// its pack-list object through the scratch folder, so it is not part of
+/// this test: that file is no cache of the index.)
+#[test]
+fn local_cache_errors_of_the_index_do_not_fail_puts_and_reads() {
+    let _dog = watchdog("local_cache_errors_of_the_index_do_not_fail_puts_and_reads", LIMIT);
+    let (p, clock) = packed(50);
+    assert_eq!(gc(&p, &clock).index, IndexBuild::Built);
+    let a = Writer::open_branch_new(&p.store, "a", &mut |_, _| Ok(())).unwrap();
+    let fresh = put_and_commit(&a, 95_000..95_003u64);
+    a.close().unwrap();
+    assert_eq!(delta_keys(&p.store).len(), 1);
+    make_branch(&p.store, &p.tag, "b");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("not-a-folder");
+    std::fs::write(&file, b"x").unwrap();
+    let mut bad = p.store.clone();
+    bad.scratch = file;
+    let w = open_branch(&bad, "b");
+    assert!(w.is_lazy());
+    assert_eq!(w.put(&blob_bytes(3, BLOB)).unwrap(), p.ids[3], "a dedup hit through the base");
+    assert_eq!(w.put(&blob_bytes(95_000, BLOB)).unwrap(), fresh[0], "a dedup hit through the delta");
+    assert_eq!(w.get(&p.ids[5]).unwrap(), blob_bytes(5, BLOB));
+    assert_eq!(w.get(&fresh[1]).unwrap(), blob_bytes(95_001, BLOB));
+    let ix = w.store_index().expect("a lazy writer has the index");
+    assert!(ix.cache_errors() > 0, "the cache errors are counted");
+    w.pin(&p.ids[7]).unwrap();
+    w.pin(&fresh[2]).unwrap();
+    w.close().unwrap();
+}
+
 /// WR-02 of the phase 57 review: the lean tag writer of `slicefs seed`
 /// (`Writer::open_lean`) on an indexed store writes the delta of its tag
 /// (D11, D12). A lazy writer of a branch of that tag then reads each seeded
