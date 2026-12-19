@@ -224,16 +224,19 @@ fn a_lazy_writer_stores_a_new_copy_of_a_recorded_bad_copy() {
     w.commit(root, 1, b"").unwrap();
     w.close().unwrap();
 
-    // A new open (lazy again, through the delta of the commit) reads X, and a
-    // put of X stores nothing.
+    // A new open is lazy again. A put of X first: the delta of the commit
+    // names the new copy, so the put stores nothing and the writer stays
+    // lazy (no full refresh). Then a read gives X, still lazy.
     let s = process(&m, &clock);
     let w = branch(&s, "b");
     assert!(w.is_lazy());
-    assert_eq!(w.get(&id).unwrap(), x);
     let count = pack_count(&m);
     w.put(&x).unwrap();
     w.flush().unwrap();
     assert_eq!(pack_count(&m), count, "no third copy");
+    assert!(w.is_lazy(), "the put found the new copy through the index");
+    assert_eq!(w.get(&id).unwrap(), x);
+    assert!(w.is_lazy(), "the read found the new copy through the index");
     w.close().unwrap();
     // After a round, the index names the new copy.
     let s = process(&m, &clock);
