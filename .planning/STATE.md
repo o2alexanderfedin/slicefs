@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 57
 current_phase_name: Branch open at scale
 status: executing
-stopped_at: Completed 57-07-PLAN.md
-last_updated: "2026-12-19T06:46:24.394Z"
+stopped_at: Completed 57-08-PLAN.md
+last_updated: "2026-12-19T08:55:22.870Z"
 last_activity: 2026-12-19
-last_activity_desc: Phase 57 execution (57-01..07 done)
-state_head: 508dd74c433907a1e1f980dfcafecb4aeb42300c
+last_activity_desc: Phase 57 execution (57-01..08 done)
+state_head: c907370b303e39ff3d9be537b56e5a96147ee30c
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 17
-  completed_plans: 13
+  completed_plans: 14
   percent: 17
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 57 (Branch open at scale) — EXECUTING
-Plan: 7 of 11 complete (57-01..07); next 57-08
+Plan: 8 of 11 complete (57-01..08); next 57-09
 Status: Executing Phase 57
-Last activity: 2026-12-19 — 57-07 done (background uploads of large packs, default on; BOPEN-05 not met at the default slot count: owner decision on large_seals_in_flight)
+Last activity: 2026-12-19 — 57-08 done (GC merges and keeps the store index by D7; index build on by default; `slicefs gc` prints a `store index:` line; old binaries v2.6.0/v2.7.0 pass on an indexed store)
 
 
 ## Performance Metrics
@@ -108,6 +108,7 @@ Last activity: 2026-12-19 — 57-07 done (background uploads of large packs, def
 | Phase 57 P05 | 54min | 3 tasks | 11 files |
 | Phase 57 P06 | 55min | 3 tasks | 12 files |
 | Phase 57 P07 | 90min | 3 tasks | 12 files |
+| Phase 57 P08 | 150min | 3 tasks | 16 files |
 
 ## Accumulated Context
 
@@ -206,6 +207,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 57]: 57-06: the filter part is part_of over the digest with the shard bits shifted out (measured 0.86% false maybe at 10 bits/id, 0.82% derived)
 - [Phase 57]: 57-06: delta key value is empty; deltas are read newest first by origin number; an indexed open makes 2 value LISTs (manifest and delta keys)
 - [Phase 57]: 57-07: Tuning::background_uploads on by default (A/B: 13308 vs 29608 ms at +40 ms, jobs 1, 2 slots); BOPEN-05 not met at default slots (1.88 / 4.30); 8 slots give 0.70 / 1.40 - slot default is an owner decision
+- [Phase 57]: 57-08: GC rebuilds the store index by D7 (no base, a doomed pack, deltas at 1/8 of base run bytes or 64 keys); index_build on by default (D8)
+- [Phase 57]: 57-08: GC lists index keys before the pack list; manifest last; then removes merged delta keys and older manifest keys, then objects that read as index objects and no live commit names
+- [Phase 57]: 57-08: a round with no build still removes an older base left by an interrupted round
 
 ### Pending Todos
 
@@ -297,8 +301,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-19T06:46:24.128Z
-Stopped at: Completed 57-07-PLAN.md
+Last session: 2026-12-19T08:55:22.632Z
+Stopped at: Completed 57-08-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
