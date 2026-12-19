@@ -99,3 +99,53 @@ fn another_home_had_the_branch_so_the_journal_is_set_aside() {
     assert!(records(&log).is_empty(), "no record of home 1 is replayed");
     assert_eq!(w.head().unwrap().root, root2);
 }
+
+/// A home that keeps what each `journal` call got.
+struct Spy {
+    home: MemHome,
+    got: std::sync::Mutex<Vec<(storage::Gather, Arc<dyn storage::JournalClock>)>>,
+}
+
+impl storage_engine::LogHome for Spy {
+    fn lock(&self, key: &str) -> storage_engine::Result<storage_engine::Locked> {
+        self.home.lock(key)
+    }
+
+    fn journal(
+        &self,
+        key: &str,
+        gather: storage::Gather,
+        clock: Arc<dyn storage::JournalClock>,
+    ) -> storage_engine::Result<Arc<dyn storage::Journal>> {
+        self.got.lock().unwrap().push((gather, clock.clone()));
+        self.home.journal(key, gather, clock)
+    }
+
+    fn set_aside(&self, key: &str) -> storage_engine::Result<String> {
+        self.home.set_aside(key)
+    }
+
+    fn ids(&self) -> storage_engine::HostIds {
+        self.home.ids()
+    }
+}
+
+#[test]
+fn the_journal_gets_the_wait_of_the_tuning_and_the_clock_of_the_store() {
+    use std::time::Duration;
+    use storage_engine::{Clock, TICK};
+    let (mut s, clock) = world();
+    let gather = storage::Gather { cap: Duration::from_millis(5), divisor: 4, arm_after: 3 };
+    s.t.journal_gather = gather;
+    let spy = Spy { home: MemHome::new(1), got: Default::default() };
+    let (_w, _log) = BranchLog::open_with(&s, "b", &spy, &OpenOptions::default()).unwrap();
+    let got = spy.got.lock().unwrap();
+    assert!(!got.is_empty(), "the open made no journal");
+    for (g, c) in got.iter() {
+        assert_eq!(*g, gather);
+        clock.sleep(Duration::from_secs(7));
+        assert_eq!(c.now(), clock.now(), "the journal reads the clock of the store");
+        // A wait of the journal goes in slices of the clock of the store.
+        assert_eq!(c.wait().slice(Duration::from_secs(1)), TICK);
+    }
+}
