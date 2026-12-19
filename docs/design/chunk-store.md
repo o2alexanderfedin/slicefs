@@ -619,9 +619,11 @@ runs). The 1-minute load was 24.6 to 151.3 during the runs.
 - The default of the switch: at +40 ms, 1 thread and 2 slots, the first commit
   of 256/1024/4096 took 13308 ms [13247-13435] with the switch on and 29608 ms
   [29459-29822] with it off. The ranges do not overlap, so the default is on.
-- With the default values (switch on, 2 slots), the ratio at +40 ms is 1.88
-  (1 thread) and 4.30 (4 threads). A gap is still there at both. The gap of
-  #709 is thus smaller at the default values, but not closed.
+- With the default values of that commit (switch on, 2 slots), the ratio at
+  +40 ms is 1.88 (1 thread) and 4.30 (4 threads). A gap was still there at
+  both. The gap of #709 was thus smaller at those default values, but not
+  closed. For the default values of now (slots from the budget), see
+  [Budget](#budget).
 - With the switch on and 8 slots, the ratio at +40 ms is 0.70 (1 thread) and
   1.40 (4 threads): below 1.5 at both. With 4 slots it is 1.03 and 2.38.
 - With the switch off, the slot value does not change the time at +40 ms

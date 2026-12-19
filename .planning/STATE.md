@@ -6,10 +6,10 @@ current_phase: 57
 current_phase_name: Branch open at scale
 status: executing
 stopped_at: Completed 57-08-PLAN.md
-last_updated: "2026-12-19T08:55:22.870Z"
+last_updated: "2026-12-19T09:22:34.382Z"
 last_activity: 2026-12-19
 last_activity_desc: Phase 57 execution (57-01..08 done)
-state_head: c907370b303e39ff3d9be537b56e5a96147ee30c
+state_head: 1720bf4a8d028d035522d75fb53a898ffc74da98
 progress:
   total_phases: 6
   completed_phases: 1
@@ -210,6 +210,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 57]: 57-08: GC rebuilds the store index by D7 (no base, a doomed pack, deltas at 1/8 of base run bytes or 64 keys); index_build on by default (D8)
 - [Phase 57]: 57-08: GC lists index keys before the pack list; manifest last; then removes merged delta keys and older manifest keys, then objects that read as index objects and no live commit names
 - [Phase 57]: 57-08: a round with no build still removes an older base left by an interrupted round
+- [Phase 57]: 57-07 owner answer 2026-12-19: large upload slots = max(2, 32 MiB / max_object) (Tuning::large_seal_bytes_in_flight; large_seals_in_flight is an Option override that wins); 8 slots for 4 MiB chunks, 2 for 16 MiB, 32 for 1 MiB; A/B at +40 ms: 0.59 [0.52-0.72] jobs 1, 1.07 [1.06-1.38] jobs 4; BOPEN-05 met
 
 ### Pending Todos
 

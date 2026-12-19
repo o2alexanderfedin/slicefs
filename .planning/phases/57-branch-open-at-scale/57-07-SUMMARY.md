@@ -43,9 +43,10 @@ key-decisions:
   - "Tuning::background_uploads default on: at +40 ms, jobs 1, 2 slots, on 13308 [13247-13435] ms against off 29608 [29459-29822] ms"
   - "An error of an upload thread: each put gives a copy until the next flush; that flush gives it once and clears it; the failed pack stays sealed and the flush after it uploads it again"
   - "large_seals_in_flight stays 2: a higher default is an owner decision (RAM)"
+  - "Owner answer 2026-12-19 (addendum): large slots = max(2, 32 MiB / max_object) from Tuning::large_seal_bytes_in_flight; large_seals_in_flight is an Option override that wins; BOPEN-05 met (0.59 / 1.07)"
   - "A put whose own background packs fill the large slots waits with no slot_wait limit (as it waited for its own inline upload before), so one putting thread never gets Busy"
 
-requirements-completed: []
+requirements-completed: [BOPEN-05]
 
 duration: 90min
 completed: 2026-12-19
@@ -56,7 +57,9 @@ status: complete
 
 A large put now returns when its one-entry pack is sealed, and up to `large_seals_in_flight` threads of the writer upload those packs (`Tuning::background_uploads`, default on). The first commit of 256/1024/4096 at +40 ms went from 29608 ms to 13308 ms with one putting thread, but the gap to 4/8/32 is still there at the default values.
 
-**BOPEN-05 not met.** At the default values (switch on, `large_seals_in_flight` 2) the final ratio at +40 ms is **1.88 at jobs 1** and **4.30 at jobs 4** (threshold: below 1.5 at both). With the switch on and 8 slots the ratio is 0.70 (jobs 1) and 1.40 (jobs 4), below 1.5 at both; with 4 slots it is 1.03 and 2.38. The default of `large_seals_in_flight` was not changed (owner decision, see the end).
+> Superseded by the addendum "Owner answer (2026-12-19): upload slots from a byte budget" at the end: with slots from a 32 MiB budget (8 for 4 MiB chunks), BOPEN-05 is met.
+
+**BOPEN-05 not met (at the values of this plan).** At the default values (switch on, `large_seals_in_flight` 2) the final ratio at +40 ms is **1.88 at jobs 1** and **4.30 at jobs 4** (threshold: below 1.5 at both). With the switch on and 8 slots the ratio is 0.70 (jobs 1) and 1.40 (jobs 4), below 1.5 at both; with 4 slots it is 1.03 and 2.38. The default of `large_seals_in_flight` was not changed (owner decision, see the end).
 
 S = c6456cf1fd8f358e32ba645524cfd4eac70c2d7c (HEAD at the start of the plan).
 
@@ -165,3 +168,85 @@ None new. T-57-19: flush waits for each sealed pack and gives the error; the fai
 - `docs-check pages` (chunk-store.md, store-index.md), `same-facts` and `summary` against origin/develop: ok.
 - `grep -c background_uploads crates/storage-engine/src/store.rs` >= 1; `grep -c 'fn a_large_put_returns_before_its_upload_ends' seal.rs` = 1.
 - Not done on purpose: `requirements mark-complete` (BOPEN-05 is not met).
+
+## Owner answer (2026-12-19): upload slots from a byte budget
+
+The owner decision on the default of `large_seals_in_flight` (see "Owner decision needed" above): the number of large slots comes from a byte budget of 32 MiB for each writer, `slots = max(2, 32 MiB / max_object)`. No new PLAN file; this addendum records the change.
+
+**BOPEN-05 is met.** At +40 ms with the default values, the ratio is **0.59 [0.52-0.72] at jobs 1** and **1.07 [1.06-1.38] at jobs 4**. Both medians are below 1.5, and both min-max ranges are entirely below 1.5. BOPEN-05 is marked complete in REQUIREMENTS.md.
+
+S = ed025369f891ec05778a93bdea24cce56fddac6b (HEAD at the start of this change).
+
+### What was built (commit 9b8f7f3b)
+
+- `Tuning::large_seal_bytes_in_flight: usize` (default `32 << 20`): the budget. Injectable as any other `Tuning` field; no global.
+- `Tuning::large_seals_in_flight` is now `Option<usize>`. `None` (default): the slots come from the budget. `Some(n)`: an override that wins over the budget, also when `n` is 2 (the old default). `Some(0)` is still refused at the open of a writer (`BadInput`). An `Option` was used because a `== default` test (as `ChunkStore::prepare` does for other sizes) cannot tell an explicit 2 from the default.
+- `Tuning::large_slots()`: the one place that resolves the count, `large_seals_in_flight.unwrap_or(max(2, budget / max_object))`. The writer uses it at its three sites (thread start, tuning check, slot check). `ChunkStore::prepare` needed no change: it sets `max_object` from the profile (at least 1 MiB), and the count follows lazily.
+- The divisor is `max_object`, not the raw profile max: a slot buffer is bounded by `max_object`, and `max_object` is at least 1 MiB.
+
+| Profile max chunk | `max_object` | slots |
+|---|---|---|
+| 32 KiB (default profile 4/8/32) | 1 MiB | 32, not used: no chunk reaches `large_object_min` (1 MiB) |
+| 1 MiB | 1 MiB | 32 |
+| 4 MiB | 4 MiB | 8 |
+| 12 MiB | 12 MiB | 2 |
+| 16 MiB | 16 MiB | 2 |
+
+Precedence (documented on the field, on `large_slots()` and in `docs/design/chunk-store.md`): explicit `large_seals_in_flight` > budget rule > floor of 2.
+
+Where the budget bound is not exact (documented):
+- The budget counts object bytes; each slot adds 102 bytes (entry and tail). With 4 MiB chunks, 8 x (4 MiB + 102) is 816 bytes above 32 MiB.
+- A budget below `2 x max_object` still gives 2 slots (the floor).
+- With 1 MiB chunks (and the default sizes), a writer can now have up to 32 upload threads and 32 large PUTs at once (was 2). The RAM of those slots stays at about 32 MiB.
+
+### Tests
+
+- `big_objects.rs` `large_slots_follow_the_byte_budget`: defaults (`None`, 32 MiB, 32 slots), `for_chunk_max` of 64 KiB / 1 / 4 / 12 / 16 MiB gives 32 / 32 / 8 / 2 / 2 with `slots x max_object <= budget`; overrides 1, 2, 3, 64 win; budget 64 MiB gives 16, budget 1 MiB gives 2. `for_chunk_max_follows_the_chunk` now asserts `None` and 2 slots for 16 MiB.
+- `profile_tests.rs` `the_large_slots_follow_the_max_chunk_of_the_profile` (through the chunk-store front, `ChunkStore::on_mem_tuned`): profiles 256K/512K/1M -> 32, 256/1024/4096 -> 8, 1M/4M/16M -> 2; the default profile -> `max_object` 1 MiB, 32 slots, and its max chunk is below `large_object_min`; overrides 1/2/3 win.
+- `seal.rs` (on the `LargeGate` backend and the manual clock; the gate now also counts the bytes of large pack writes in flight and their peak): `the_large_bytes_in_flight_stay_in_the_budget` (budget 7000, `max_object` 2000 -> 3 slots; 6 puts of 2000 bytes from one thread; 3 parked, 3 upload threads, the 4th put waits off the clock; peak pack bytes in flight > 4000 and <= 7000 + 3 x 102), `a_small_budget_still_gives_two_large_slots` (budget 1000 -> 2), `an_explicit_large_slot_count_wins_over_the_budget` (budget gives 8, `Some(2)` gives 2 parked, peak <= 2 x 2102). A mutation run (override ignored in `large_slots()`) fails the override test. No new real-time wait.
+- `cargo test -q -p storage-engine -p chunk-store`: 629 passed, 0 failed, 5 ignored (exit 0). `cargo clippy -q -p storage-engine -p chunk-store --all-targets`: no warning. `cargo check -q --workspace --all-targets`: exit 0. No Docker run in this step (57-09/57-11 run it). The Linux memory bound of `big_objects` uses `large_slots()`; for 4 MiB chunks it grows from 2 to 8 slots (bound about 160 MiB); for 16 MiB chunks it is unchanged (2 slots).
+
+### A/B with the new default (commit 1720bf4a for the data)
+
+Binary: release build of 9b8f7f3b, copied to the scratchpad; no cargo command ran during the run.
+
+```text
+BIN=<first_commit_ab of 9b8f7f3b> AB_ROUNDS=3 AB_DELAYS=40 AB_JOBS="1 4" timeout 1800 scripts/upload-slots/ab.sh run .planning/phases/57-branch-open-at-scale/runs/upload-budget
+```
+
+12 runs, interleaved, mem backend, 1 GiB, dirty tree false, no `--large-slots` and no `--background-uploads` flag (build defaults: switch on, 8 slots for 256/1024/4096). Load1 39.7 to 52.4 (higher than the 57-07 run at jobs 4: 26 to 32).
+
+| jobs | profile | first commit ms: median [min-max] | max in flight |
+|---|---|---|---|
+| 1 | 4/8/32 | 7871 [6722-8985] | 1 |
+| 1 | 256/1024/4096 | 4658 [4656-4831] | 8 |
+| 4 | 4/8/32 | 3876 [3040-3908] | 2 |
+| 4 | 256/1024/4096 | 4156 [4141-4208] | 8 |
+
+Ratio at +40 ms; the range is min(big)/max(base) to max(big)/min(base), computed by script from the JSON files:
+
+| jobs | 57-07 default (on, 2 slots) | 57-07 on, 8 slots | new default (budget, 8 slots) | range of the new ratio |
+|---|---|---|---|---|
+| 1 | 1.88 | 0.70 | **0.59** | 0.52-0.72 |
+| 4 | 4.30 | 1.40 | **1.07** | 1.06-1.38 |
+
+- `max in flight` = 8 on the 256/1024/4096 rows: the default resolved to 8 slots.
+- At jobs 4 the time of 256/1024/4096 (4156 ms) is close to the 57-07 run with 8 slots (4014 ms). The ratio is lower mainly because 4/8/32 ran slower in this run (3876 ms against 2868 ms in 57-07, at a higher load). With the 57-07 4/8/32 median, the ratio would be 4156 / 2868 = 1.45: still below 1.5, with a thin margin.
+- The run was made once; no re-run.
+
+### Docs
+
+`docs/design/chunk-store.md`, section "Uploads of large chunks (#709)": the "Slots" rule uses `large_slots()`, a new "Slot count" rule with the budget, the override, the floor and a table by max chunk; a new subsection "Budget" with the command, the table and the ratio of this run. `crates/storage-engine/LONG-TESTS.md`: the bound uses `large_slots()` (2 slots for 16 MiB, 8 for 4 MiB). `scripts/upload-slots/ab.sh` and `first_commit_ab.rs`: the help text names the override and the budget.
+
+| file | kind | af:plain | same-facts |
+|---|---|---|---|
+| docs/design/chunk-store.md | edit | yes | n/a (written in STE in one pass; no draft to compare) |
+| crates/storage-engine/LONG-TESTS.md | edit | yes | n/a |
+
+`python3 -I scripts/docs-check.py pages docs/design/chunk-store.md`: ok. The 4 rows of the new run table are on the page byte for byte.
+
+### Commits
+
+- 9b8f7f3b feat(57-07): large upload slots from a 32 MiB byte budget per writer
+- 1720bf4a docs(57-07): slot count from the 32 MiB budget and the A/B of the new default
+- the docs commit of this addendum and REQUIREMENTS.md comes after.
