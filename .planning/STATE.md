@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 57
 current_phase_name: Branch open at scale
 status: executing
-stopped_at: Completed 57-05-PLAN.md
-last_updated: "2026-12-18T22:34:43.724Z"
-last_activity: 2026-12-18
-last_activity_desc: Phase 57 execution (57-01..05 done)
-state_head: c64cc3ebd5ea37a05e7a51e74b97b8cbcb32c847
+stopped_at: Completed 57-06-PLAN.md
+last_updated: "2026-12-19T03:58:33.717Z"
+last_activity: 2026-12-19
+last_activity_desc: Phase 57 execution (57-01..06 done)
+state_head: 5308c02e6555014d05f7cd4646237467d18682f2
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 17
-  completed_plans: 11
+  completed_plans: 12
   percent: 17
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 57 (Branch open at scale) — EXECUTING
-Plan: 5 of 11 complete (57-01..05); next 57-06
+Plan: 6 of 11 complete (57-01..06); next 57-07
 Status: Executing Phase 57
-Last activity: 2026-12-18 — 57-05 done (thin store index path; switch off by default)
+Last activity: 2026-12-19 — 57-06 done (shards with filters, deltas and keys, hostile-input checks; switch off by default)
 
 
 ## Performance Metrics
@@ -106,6 +106,7 @@ Last activity: 2026-12-18 — 57-05 done (thin store index path; switch off by d
 | Phase 57 P03 | 20min | 2 tasks | 3 files |
 | Phase 57 P04 | 60min | 3 tasks | 5 files |
 | Phase 57 P05 | 54min | 3 tasks | 11 files |
+| Phase 57 P06 | 55min | 3 tasks | 12 files |
 
 ## Accumulated Context
 
@@ -200,6 +201,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 57]: 57-03: --chunk-profile help and docs state the large-chunk rule (1 MiB (1024 KiB) or more = own object); no speed claim, BOPEN-05 open
 - [Phase 57]: 57-05: owner answered 2026-12-18: manifest value = version byte 1, bits byte, 2^bits shards of 82 bytes (little endian); an unknown version is no manifest for a reader (full refresh) and the collector keeps it and every run; key number = build number (newest + 1); a later version change needs a read path or conversion for each older version
 - [Phase 57]: 57-05: a lost index run marks its shard dead for its handle; a newer manifest gives a new handle; resolve, pin and relocate list the manifest keys once more before the full refresh; a lazy writer ends lazy mode at its first full refresh
+- [Phase 57]: 57-06: role-3 runs and deltas carry a version byte (head byte 14 = 1); the filter (role 4) is its own form (4 KiB pages with BLAKE3 short hash, 68-byte tail with version 1, magic slfsfilt); owner to confirm these one-way bytes before 57-08 turns the build on
+- [Phase 57]: 57-06: the filter part is part_of over the digest with the shard bits shifted out (measured 0.86% false maybe at 10 bits/id, 0.82% derived)
+- [Phase 57]: 57-06: delta key value is empty; deltas are read newest first by origin number; an indexed open makes 2 value LISTs (manifest and delta keys)
 
 ### Pending Todos
 
@@ -291,8 +295,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-18T22:34:43.474Z
-Stopped at: Completed 57-05-PLAN.md
+Last session: 2026-12-19T03:58:33.400Z
+Stopped at: Completed 57-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
