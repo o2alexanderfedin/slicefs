@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 4
+open_count: 5
 waived_count: 0
 fixed_count: 2
-total_count: 6
-last_updated: 2026-12-19T14:32:31.123Z
+total_count: 7
+last_updated: 2026-12-19T21:56:13.570Z
 ---
 
 # Broken Windows Ledger
@@ -21,6 +21,7 @@ last_updated: 2026-12-19T14:32:31.123Z
 | 4 | 34 | deviation | docs/user/roots.md |  | 34-07: roots.md 'At the unmount' says a kept temp ref (a mount that did not end cleanly) has no end time, and the kept-ref note has no end-time clause; 34-08 (sweep_temp_refs) must change both texts | fixed |  | 2026-12-01T10:24:38.716Z | 2026-12-01T11:16:09.123Z |
 | 5 | 41 | skipped-test | crates/slicefs-cli/tests/temp_branch_tests.rs |  | 41-20: a_crashed_temp_mount_is_removed_by_the_expiry_sweep is ignored (needs plan 41-35 liveness proof); the sweep, root keep and root delete treat the lease of a killed temp mount as live | open |  | 2026-12-06T01:09:22.023Z |  |
 | 6 | 57 | unmet-truth | crates/slicefs/tests/branch_open_gets.rs |  | 57-10: root create after gc is bounded but not equal at about 100 and 5,000 packs (snapshot GETs 4 vs 7-9; table reads 2, 3 at 40,007 packs); BOPEN-01 waits for the owner | open |  | 2026-12-19T14:32:31.123Z |  |
+| 7 | 57 | unrun-verify | scripts/safety/coverage.sh |  | 57-11 coverage gate gave no number: exit 100, slicefs-cli collector_tests a_second_collector_is_skipped_with_a_note hit its 60 s real-time watchdog under host load (#712); needs one rerun on a quiet host | open |  | 2026-12-19T21:56:13.570Z |  |
 
 ````json
 [
@@ -99,6 +100,19 @@ last_updated: 2026-12-19T14:32:31.123Z
     "status": "open",
     "reason": "",
     "recorded_at": "2026-12-19T14:32:31.123Z",
+    "resolved_at": null,
+    "milestone": "v2.8"
+  },
+  {
+    "id": 7,
+    "kind": "unrun-verify",
+    "phase": "57",
+    "file": "scripts/safety/coverage.sh",
+    "line": null,
+    "description": "57-11 coverage gate gave no number: exit 100, slicefs-cli collector_tests a_second_collector_is_skipped_with_a_note hit its 60 s real-time watchdog under host load (#712); needs one rerun on a quiet host",
+    "status": "open",
+    "reason": "",
+    "recorded_at": "2026-12-19T21:56:13.570Z",
     "resolved_at": null,
     "milestone": "v2.8"
   }

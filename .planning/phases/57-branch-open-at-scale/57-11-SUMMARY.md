@@ -62,7 +62,7 @@ status: complete
 
 # Phase 57 Plan 11: GC coverage rebuild, old binaries on a real index, the design page, and the gates Summary
 
-GC now builds a new base of the store index when a listed pack has an object that neither the base nor a delta names (owner answer of 2026-12-20, finding F1 of 57-10). It finds those packs from the pack dictionaries of the base runs and the deltas, with no layout change. After the commit of an old writer, the next `slicefs gc` builds, and the next branch open reads no pack table. The v2.6.0 and v2.7.0 binaries work on a store with a real base and a delta (16 of 16 steps ok). `docs/design/store-index.md` is now the design page of what was built.
+GC now builds a new base of the store index when a listed pack has an object that neither the base nor a delta names (owner answer of 2026-12-20, finding F1 of 57-10). It finds those packs from the pack dictionaries of the base runs and the deltas, with no layout change. After the commit of an old writer, the next `slicefs gc` builds, and the next branch open reads no pack table. The v2.6.0 and v2.7.0 binaries work on a store with a real base and a delta (16 of 16 steps ok). `docs/design/store-index.md` is now the design page of what was built. The macOS and Linux tests pass, but the coverage gate gave no number: its one run stopped at the 60 s watchdog of a `slicefs-cli` collector test (#712) while the host was under load.
 
 ## Part A: the coverage rule of D7 (commit 9756a253, tests 936948f9)
 
@@ -171,6 +171,7 @@ The coverage failure: `slicefs-cli::collector_tests a_second_collector_is_skippe
 3. **[Plan wording] Steps.** The script already had a `scrub` step (#719), so each tag has 8 steps, not 7 (16 ok lines, the plan asks at least 14).
 4. **[Plan wording] roots.md** already had the `store index:` line and table (57-08); this plan added the rebuild case and the meaning of "up to date".
 5. **[Rule 3] Test fix.** The last round of the new collect_index test used `low()`, whose bytes rule built for the delta of the late tag; it now sets `index_rebuild_part: 1`.
+7. **[Gate not met] Truth 4 of the plan is not met.** The tests-only coverage number at or above 95.00 is not shown: the one run of `coverage.sh` stopped (exit 100) at the #712 watchdog. The gate needs one rerun on a quiet host (owner call). If that run is below 95.00, the first lines to test are the error branches of `cover` (an object that is not a run, a dictionary page that does not read). Ledger: `.planning/WINDOWS.md`, kind unrun-verify, phase 57.
 6. **[Environment] macOS workspace run.** The first `cargo test --workspace` hit its own `timeout 3600` in `storage-engine` (pack_list long tests) while other processes held the machine (load 10 to 19; `each_step` took 697 s against about 60 s in 57-08). No test failed. The workspace was then covered in parts at the final product code (see the gates).
 
 ## Owner decisions (information, no block)
