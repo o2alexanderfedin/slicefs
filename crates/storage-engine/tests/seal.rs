@@ -738,7 +738,7 @@ fn class_tuning(large_slots: usize) -> Tuning {
         large_object_min: 1000,
         pack_objects: 1,
         seals_in_flight: 2,
-        large_seals_in_flight: large_slots,
+        large_seals_in_flight: Some(large_slots),
         // The thread of the put uploads: the tests of plan 57-02 are of that
         // path. `background_tuning` turns the upload threads on.
         background_uploads: false,
@@ -758,6 +758,9 @@ struct LargeGate {
     /// The next write of a large pack fails with an error that is not
     /// unclear (so no retry on the store clock), and stores nothing.
     fail: AtomicBool,
+    /// `(now, peak)`: the bytes of the large pack writes that run now
+    /// (parked or not), and the most of them at one time.
+    flying: std::sync::Mutex<(u64, u64)>,
 }
 
 impl LargeGate {
@@ -767,7 +770,23 @@ impl LargeGate {
             state: std::sync::Mutex::new((false, 0)),
             cv: std::sync::Condvar::new(),
             fail: AtomicBool::new(false),
+            flying: std::sync::Mutex::new((0, 0)),
         })
+    }
+
+    /// The most bytes of large pack writes that ran at one time.
+    fn peak_bytes(&self) -> u64 {
+        self.flying.lock().unwrap().1
+    }
+
+    fn fly(&self, add: u64, start: bool) {
+        let mut f = self.flying.lock().unwrap();
+        if start {
+            f.0 += add;
+            f.1 = f.1.max(f.0);
+        } else {
+            f.0 -= add;
+        }
     }
 
     fn hold(&self, on: bool) {
@@ -803,20 +822,13 @@ impl SharedPacks for LargeGate {
         self.m.max_pack()
     }
     fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
-        if name.len > 1000 {
-            let mut g = self.state.lock().unwrap();
-            if g.0 {
-                g.1 += 1;
-                while g.0 {
-                    g = self.cv.wait(g).unwrap();
-                }
-                g.1 -= 1;
-            }
-            if self.fail.swap(false, Ordering::SeqCst) {
-                return Err(StoreError::with(ErrorKind::NoSpace, "write", "the gate fails this write"));
-            }
+        if name.len <= 1000 {
+            return self.m.write(name, data);
         }
-        self.m.write(name, data)
+        self.fly(name.len, true);
+        let r = self.large_write(name, data);
+        self.fly(name.len, false);
+        r
     }
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
         self.m.read(name, off, buf)
@@ -838,6 +850,26 @@ impl SharedPacks for LargeGate {
     }
     fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
         self.m.snap_remove(names)
+    }
+}
+
+impl LargeGate {
+    /// The write of a large pack: parked while `hold` is on.
+    fn large_write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        {
+            let mut g = self.state.lock().unwrap();
+            if g.0 {
+                g.1 += 1;
+                while g.0 {
+                    g = self.cv.wait(g).unwrap();
+                }
+                g.1 -= 1;
+            }
+            if self.fail.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::with(ErrorKind::NoSpace, "write", "the gate fails this write"));
+            }
+        }
+        self.m.write(name, data)
     }
 }
 
@@ -974,7 +1006,7 @@ fn a_large_put_gives_busy_after_slot_wait() {
 #[test]
 fn zero_large_slots_is_a_bad_tuning() {
     let m = Arc::new(MemShared::new());
-    let s = store(&m, Tuning { large_seals_in_flight: 0, ..Tuning::default() });
+    let s = store(&m, Tuning { large_seals_in_flight: Some(0), ..Tuning::default() });
     let w = branch(&s);
     assert!(matches!(w.put(b"x"), Err(Error::BadInput(_))));
 }
@@ -1101,6 +1133,100 @@ fn background_uploads_keep_the_large_slot_bound() {
     for d in &large {
         assert_eq!(&w.get(&storage_engine::object_id(d)).unwrap(), d);
     }
+}
+
+// ── Large slots from a byte budget (owner answer of 2026-12-19, #709) ────────
+
+/// The classes of [`class_tuning`] with no slot override: the large slots come
+/// from `budget / max_object` (at least 2). The upload threads are on.
+fn budget_tuning(max_object: usize, budget: usize) -> Tuning {
+    Tuning {
+        max_object,
+        large_seals_in_flight: None,
+        large_seal_bytes_in_flight: budget,
+        background_uploads: true,
+        ..class_tuning(1)
+    }
+}
+
+/// `count` large puts of `len` bytes from one thread while the gate holds
+/// each large write. Gives the large writes parked when the putting thread
+/// waits for a slot, and the upload threads at that time. All packs are
+/// durable after the flush, and the putting thread waited (no slot was
+/// free). The wait is not on the store clock (the packs are its own).
+fn held_puts(t: Tuning, count: u64, len: usize, slots: usize) -> (Arc<LargeGate>, usize, usize) {
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, manual) = gated_store(&gate, &m, t);
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..count).map(|n| noise(n + 360, len)).collect();
+    let done = AtomicBool::new(false);
+    let (mut parked, mut threads) = (0, 0);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        sc.spawn(|| {
+            for d in &large {
+                w.put(d).unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        gate.wait_parked(slots);
+        until(&|| "the next large put does not wait".to_string(), || w.slot_waits() >= 1);
+        assert!(manual.next_deadline().is_none(), "a wait for own packs is not on the clock");
+        assert!(!done.load(Ordering::SeqCst), "no large slot was free");
+        (parked, threads) = (gate.parked(), w.upload_threads()());
+        gate.hold(false);
+    });
+    assert!(done.load(Ordering::SeqCst));
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), count as usize, "each large pack is durable");
+    assert!(w.upload_threads()() <= slots);
+    for d in &large {
+        assert_eq!(&w.get(&storage_engine::object_id(d)).unwrap(), d);
+    }
+    (gate, parked, threads)
+}
+
+/// With no override, a budget of 7000 bytes and objects of `max_object` =
+/// 2000 bytes give 3 slots: 3 uploads at once, never more, and the object
+/// bytes in flight (6000) stay in the budget. The pack bytes in flight stay
+/// at most the budget plus 102 bytes (entry and tail) for each slot.
+#[test]
+fn the_large_bytes_in_flight_stay_in_the_budget() {
+    let _dog = watchdog("the_large_bytes_in_flight_stay_in_the_budget", LIMIT);
+    let (max_object, budget) = (2000, 7000);
+    let t = budget_tuning(max_object, budget);
+    assert_eq!(t.large_slots(), 3);
+    let (gate, parked, threads) = held_puts(t, 6, max_object, 3);
+    assert_eq!((parked, threads), (3, 3), "three uploads, three upload threads");
+    assert!(3 * max_object <= budget, "the object bytes of the slots");
+    let peak = gate.peak_bytes();
+    assert!(peak > 2 * max_object as u64, "three packs flew at once: {peak}");
+    assert!(peak <= (budget + 3 * 102) as u64, "the pack bytes in flight: {peak}");
+}
+
+/// A budget below two objects still gives 2 slots (the floor).
+#[test]
+fn a_small_budget_still_gives_two_large_slots() {
+    let _dog = watchdog("a_small_budget_still_gives_two_large_slots", LIMIT);
+    let t = budget_tuning(2000, 1000);
+    assert_eq!(t.large_slots(), 2);
+    let (_gate, parked, threads) = held_puts(t, 4, 2000, 2);
+    assert_eq!((parked, threads), (2, 2));
+}
+
+/// An explicit `large_seals_in_flight` wins over the budget: the budget
+/// gives 8 slots, the override 2, and only 2 uploads run at once.
+#[test]
+fn an_explicit_large_slot_count_wins_over_the_budget() {
+    let _dog = watchdog("an_explicit_large_slot_count_wins_over_the_budget", LIMIT);
+    let t = Tuning { large_seals_in_flight: Some(2), ..budget_tuning(2000, 16000) };
+    assert_eq!(budget_tuning(2000, 16000).large_slots(), 8);
+    assert_eq!(t.large_slots(), 2);
+    let (gate, parked, threads) = held_puts(t, 4, 2000, 2);
+    assert_eq!((parked, threads), (2, 2), "the override, not the budget");
+    assert!(gate.peak_bytes() <= 2 * (2000 + 102));
 }
 
 /// Close waits for an upload that runs, and no upload thread is left after

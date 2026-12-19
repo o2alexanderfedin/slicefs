@@ -9,9 +9,11 @@ Linux only, so run these in Docker (the host, macOS, keeps freed memory).
 writer (`Tuning::for_chunk_max(16 << 20)`: 64 MiB packs, 2 seals in flight,
 2 large seals in flight) and reads 256 MiB back in a random order. The growth
 of the peak resident memory must stay below `(1 + seals_in_flight) x 64 MiB +
-large_seals_in_flight x (16 MiB + 102) + 64 MiB` (about 288 MiB), and below the
+large_slots() x (16 MiB + 102) + 64 MiB` (about 288 MiB), and below the
 owner's 512 MiB. `big_objects_memory_256mib_of_4mib_chunks` runs the same
-check with 4 MiB chunks (no 16 MiB chunks). These tests use the default of
+check with 4 MiB chunks (no 16 MiB chunks). The large slots come from a budget
+of 32 MiB (`Tuning::large_slots`): 2 slots for 16 MiB chunks, 8 for 4 MiB
+chunks. These tests use the default of
 `Tuning::background_uploads` (on since plan 57-07);
 `big_objects_memory_256mib_of_4mib_chunks_background` and
 `big_objects_memory_256mib_of_4mib_chunks_upload_on_put` set it on and off. The test runs itself again in a process of its own,

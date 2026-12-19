@@ -241,24 +241,36 @@ pub struct Tuning {
     /// How many full packs of many objects (small and ordinary) upload at the
     /// same time. A put that fills one more waits. A one-entry pack of a large
     /// object does not take one of these slots: it takes one of
-    /// `large_seals_in_flight`. So RAM holds at most one open pack for each
+    /// [`Tuning::large_slots`]. So RAM holds at most one open pack for each
     /// class that has many objects (small and ordinary), plus this many full
-    /// packs, plus the large packs of `large_seals_in_flight`.
+    /// packs, plus the large packs of `large_slots()`.
     pub seals_in_flight: usize,
-    /// How many one-entry packs of large objects (raw size of
-    /// `large_object_min` or more) upload at the same time. A put of one more
-    /// large object waits (it gives `Busy` after `slot_wait`, as for
-    /// `seals_in_flight`). One slot holds one buffer of at most
-    /// `max_object + ENTRY + TAIL` bytes (`max_object + 102`), so these slots
-    /// hold at most `large_seals_in_flight x (max_object + 102)` bytes of RAM.
+    /// An override of the number of large slots: how many one-entry packs of
+    /// large objects (raw size of `large_object_min` or more) upload at the
+    /// same time. `None` (the default): the number comes from
+    /// `large_seal_bytes_in_flight` (see [`Tuning::large_slots`]). `Some(n)`:
+    /// `n` slots, whatever the budget is; `Some(0)` is refused at the open of
+    /// a writer. A put of one more large object waits (it gives `Busy` after
+    /// `slot_wait`, as for `seals_in_flight`). One slot holds one buffer of
+    /// at most `max_object + ENTRY + TAIL` bytes (`max_object + 102`), so the
+    /// slots hold at most `large_slots() x (max_object + 102)` bytes of RAM.
     /// With `background_uploads` off, an upload runs on the thread of the put,
     /// so more slots help only when more threads put at the same time; with it
     /// on, the upload threads of the writer fill the slots also for one
-    /// putting thread. At least 1.
-    pub large_seals_in_flight: usize,
+    /// putting thread.
+    pub large_seals_in_flight: Option<usize>,
+    /// The byte budget of the large slots of one writer, when
+    /// `large_seals_in_flight` is `None`: the slots are
+    /// `max(2, large_seal_bytes_in_flight / max_object)`. Default 32 MiB: 32
+    /// slots for a `max_object` of 1 MiB (the default sizes, and each profile
+    /// whose max chunk is 1 MiB or less), 8 for 4 MiB chunks, 2 for 16 MiB
+    /// chunks. The budget counts object bytes; each slot adds 102 bytes of
+    /// entry and tail. A budget below `2 x max_object` still gives 2 slots.
+    /// Owner decision of 2026-12-19 (plan 57-07, #709).
+    pub large_seal_bytes_in_flight: usize,
     /// A put of a large object (a one-entry pack, see `large_object_min`)
     /// returns when its pack is sealed in RAM, and the writer uploads the
-    /// pack on a thread of its own: at most `large_seals_in_flight` such
+    /// pack on a thread of its own: at most `large_slots()` such
     /// threads, started on first use and ended when the writer closes or
     /// drops (#709). A get finds the object in RAM until its upload ends.
     /// `flush`, and so each commit, returns only when each sealed pack is
@@ -269,11 +281,11 @@ pub struct Tuning {
     /// switch off), so one putting thread never gets `Busy` from its own
     /// uploads. The RAM bound does not change: a sealed
     /// large pack holds its slot until it is durable, so these packs hold at
-    /// most `large_seals_in_flight x (max_object + 102)` bytes. Off: the put
+    /// most `large_slots() x (max_object + 102)` bytes. Off: the put
     /// uploads the pack itself, as a put that fills a pack of many objects
     /// does. Packs of many objects upload on the thread of the put in both
     /// cases. Default on: in the interleaved A/B of plan 57-07 (1 GiB, one
-    /// putting thread, 40 ms for each request, `large_seals_in_flight` 2) the
+    /// putting thread, 40 ms for each request, 2 large slots) the
     /// first commit of 256/1024/4096 took 13308 ms [13247-13435] with it on
     /// and 29608 ms [29459-29822] with it off.
     pub background_uploads: bool,
@@ -360,7 +372,8 @@ impl Default for Tuning {
             poll: Duration::from_secs(2),
             page: 1000,
             seals_in_flight: 2,
-            large_seals_in_flight: 2,
+            large_seals_in_flight: None,
+            large_seal_bytes_in_flight: 32 << 20,
             background_uploads: true,
             small_object_max: 4 << 10,
             large_object_min: 1 << 20,
@@ -407,6 +420,16 @@ impl Tuning {
         Duration::from_secs(5 * 60).min(self.expire / 3)
     }
 
+    /// The number of large slots of a writer: `large_seals_in_flight` when
+    /// the caller set it (the override wins), else
+    /// `max(2, large_seal_bytes_in_flight / max_object)`. So the object bytes
+    /// of the large packs in flight stay at most the budget (plus 102 bytes
+    /// for each slot), unless the budget is below `2 x max_object`.
+    pub fn large_slots(&self) -> usize {
+        self.large_seals_in_flight
+            .unwrap_or_else(|| (self.large_seal_bytes_in_flight / self.max_object.max(1)).max(2))
+    }
+
     /// The most bytes of an object that any store holds: 16 MiB. A bigger
     /// `max_object` is refused at the first put.
     pub const MAX_OBJECT_LIMIT: usize = 16 << 20;
@@ -420,7 +443,8 @@ impl Tuning {
     /// with their table. So 16 MiB chunks give 64 MiB packs. A put sends a
     /// chunk of `large_object_min` or more to a pack of its own; an ordinary
     /// pack holds such a chunk only as a copy of the collector.
-    /// `seals_in_flight` and `large_seals_in_flight` stay 2. A `max_chunk` above `MAX_OBJECT_LIMIT`
+    /// `seals_in_flight` stays 2; the large slots follow `max_object` (see
+    /// [`Tuning::large_slots`]). A `max_chunk` above `MAX_OBJECT_LIMIT`
     /// gives a `max_object` that the first put refuses.
     pub fn for_chunk_max(max_chunk: u32) -> Tuning {
         let chunk = max_chunk as usize;

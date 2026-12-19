@@ -15,9 +15,11 @@
 //! The profile is in whole KiB. `--jobs N` is the number of putting threads
 //! (the files are `--files`, default `--jobs`; jobs 1 is the case of one big
 //! file, as in #709). `--bytes` is the total, split in equal files.
-//! `--large-slots N` sets `Tuning::large_seals_in_flight` (the injection
-//! point: the `Store` tuning before the front is made); without it the
-//! default of the build stays. `--background-uploads on|off` sets
+//! `--large-slots N` sets `Tuning::large_seals_in_flight` (the override of
+//! the slot count; the injection point: the `Store` tuning before the front
+//! is made); without it the default of the build stays (the slots come from
+//! `Tuning::large_seal_bytes_in_flight` and the max chunk, see
+//! `Tuning::large_slots`). `--background-uploads on|off` sets
 //! `Tuning::background_uploads` (plan 57-07, #709) in the same way; without it
 //! the default of the build stays. `--direct BYTES` puts objects of that size
 //! straight into the chunk store with `ChunkStore::put`, from the same
@@ -437,7 +439,7 @@ fn measure(run: &Run<'_>, dir: &Path) -> Res<String> {
         Store::new(d.clone(), d, scratch)
     };
     if let Some(n) = large_slots {
-        store.t.large_seals_in_flight = *n;
+        store.t.large_seals_in_flight = Some(*n);
     }
     if let Some(b) = background {
         store.t.background_uploads = *b;

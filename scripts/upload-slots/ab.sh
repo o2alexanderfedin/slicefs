@@ -14,8 +14,9 @@
 #        AB_JOBS         putting threads, one file each (default "1 4")
 #        AB_PROFILES     profiles MIN/AVG/MAX in KiB (default "4/8/32 256/1024/4096");
 #                        a profile whose MAX is 16384 (16 MiB chunks) is refused
-#        AB_LARGE_SLOTS  values of Tuning::large_seals_in_flight, each run with each
-#                        (default empty: the default of the build, no flag)
+#        AB_LARGE_SLOTS  values of Tuning::large_seals_in_flight (the slot override), each run
+#                        with each (default empty: the default of the build, no flag: slots from
+#                        the 32 MiB budget of Tuning::large_seal_bytes_in_flight)
 #        AB_BACKGROUND   values of Tuning::background_uploads, "on" and/or "off", each run
 #                        with each (default empty: the default of the build, no flag)
 #        AB_BACKEND      dir or mem (default mem: the request wait alone; the dir backend adds a local

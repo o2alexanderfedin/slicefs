@@ -6,7 +6,7 @@
 //! - A full pack is uploaded by the thread that filled it, with no lock held.
 //!   Until it is durable, its objects are read from RAM. At most
 //!   [`crate::Tuning::seals_in_flight`] packs of many objects are in this state,
-//!   and at most [`crate::Tuning::large_seals_in_flight`] one-entry packs of
+//!   and at most [`crate::Tuning::large_slots`] one-entry packs of
 //!   large objects (two separate counts). With
 //!   [`crate::Tuning::background_uploads`] a one-entry pack is uploaded by a
 //!   thread of the writer, and the put returns when the pack is sealed (#709).
@@ -17,7 +17,7 @@
 //!
 //! The caller calls [`Writer::renew`] each [`crate::Tuning::renew`], also while
 //! other calls run. The only threads made here are the upload threads of
-//! [`crate::Tuning::background_uploads`]: at most `large_seals_in_flight`,
+//! [`crate::Tuning::background_uploads`]: at most `large_slots()`,
 //! ended when the writer closes or drops.
 
 use crate::dedup::{BaseLookup, DedupMap};
@@ -173,7 +173,7 @@ struct Sealed {
     /// A thread uploads it now. When it is false, the last upload failed.
     busy: bool,
     /// A one-entry pack of a large object: it counts against
-    /// `large_seals_in_flight`, not against `seals_in_flight`.
+    /// [`Tuning::large_slots`], not against `seals_in_flight`.
     large: bool,
     /// The thread whose put gave the pack to the upload threads
     /// ([`Tuning::background_uploads`]); `None` when the thread of a put
@@ -192,7 +192,7 @@ struct Flight {
     /// Packs of many objects in flight and the spare are at most
     /// `seals_in_flight`, so with the two open packs (small and ordinary) they
     /// are at most `2 + seals_in_flight` buffers, and the one-entry packs of
-    /// large objects are at most `large_seals_in_flight` buffers more, each of
+    /// large objects are at most `large_slots()` buffers more, each of
     /// at most `max_object + ENTRY + TAIL` bytes. A new try
     /// of a pack writes a copy with a new origin (see `Core::write_pack`):
     /// one more buffer for each such try while it runs. Each open pack and each
@@ -333,7 +333,7 @@ struct Core {
 }
 
 /// The upload threads of the one-entry packs of large objects
-/// ([`Tuning::background_uploads`]): at most `large_seals_in_flight`, each
+/// ([`Tuning::background_uploads`]): at most `large_slots()`, each
 /// started when a queued pack finds no idle thread. Dropped (or
 /// [`Uploads::stop`]): no thread takes a new job, each one ends its upload,
 /// and all are joined.
@@ -347,12 +347,12 @@ struct Uploads {
 impl Uploads {
     /// Queues a sealed large pack for the threads. The caller holds the lock
     /// of `fl`. Starts a thread when no idle thread is there and fewer than
-    /// `large_seals_in_flight` live. Gives the job back when no thread can
+    /// `large_slots()` live. Gives the job back when no thread can
     /// start and none lives: the caller uploads it itself.
     fn give(&self, job: Job, fl: &mut Flight) -> Option<Job> {
         fl.queue.push_back(job);
         let mut threads = lock(&self.threads);
-        if fl.queue.len() > fl.idle && threads.len() < self.core.store.t.large_seals_in_flight {
+        if fl.queue.len() > fl.idle && threads.len() < self.core.store.t.large_slots() {
             let core = self.core.clone();
             let live = self.live.clone();
             live.fetch_add(1, Ordering::SeqCst);
@@ -1390,7 +1390,7 @@ impl Writer {
     fn check_tuning(&self) -> Result<()> {
         let t = &self.store.t;
         let max_pack = self.store.packs.max_pack();
-        if t.large_seals_in_flight == 0 {
+        if t.large_slots() == 0 {
             return Err(Error::BadInput("large_seals_in_flight is 0: a large object could never upload".into()));
         }
         if t.max_object > Tuning::MAX_OBJECT_LIMIT {
@@ -1602,7 +1602,7 @@ impl Writer {
                 let mut fl = lock(&self.core.flight);
                 // A large pack counts against the large slots, any other
                 // full pack against the slots of the packs of many objects.
-                let slots = if large { t.large_seals_in_flight } else { t.seals_in_flight };
+                let slots = if large { t.large_slots() } else { t.seals_in_flight };
                 if fl.packs.iter().filter(|s| s.large == large).count() >= slots.max(1) {
                     drop(opens);
                     self.slot_waits.fetch_add(1, Ordering::Relaxed);
