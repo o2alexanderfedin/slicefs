@@ -1344,7 +1344,7 @@ impl Writer {
     /// writes no deltas, or whose lease is lost, writes none. An error is
     /// counted and the commit goes on (the index is advisory): the entries of
     /// that delta are not written again.
-    fn commit_delta(&self) {
+    fn write_delta(&self) {
         if !self.core.delta_on.load(Ordering::Relaxed) {
             return;
         }
@@ -2542,7 +2542,7 @@ impl Writer {
     /// a swap between had an unknown result.
     fn make_tag(&self, key: &str, commit: Commit, cut: Option<u64>) -> Result<Commit> {
         // As for a commit: the delta before the swap that names the tag.
-        self.commit_delta();
+        self.write_delta();
         {
             let mut held = lock(&self.held);
             self.sync(&mut held)?;
@@ -2714,7 +2714,7 @@ impl Writer {
         };
         // D11: the packs are durable and the list object is there; the delta
         // comes before the swap that names the commit.
-        self.commit_delta();
+        self.write_delta();
         let mut held = lock(&self.held);
         if let Some(h) = self.landed_before(&mut held, root, kind, note, cover)? {
             drop(held);
