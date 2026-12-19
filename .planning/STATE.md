@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 57
 current_phase_name: Branch open at scale
 status: executing
-stopped_at: Completed 57-08-PLAN.md
-last_updated: "2026-12-19T09:22:34.382Z"
+stopped_at: Completed 57-09-PLAN.md
+last_updated: "2026-12-19T11:10:34.801Z"
 last_activity: 2026-12-19
-last_activity_desc: Phase 57 execution (57-01..08 done)
-state_head: 1720bf4a8d028d035522d75fb53a898ffc74da98
+last_activity_desc: Phase 57 execution (57-01..09 done)
+state_head: 7591ee7fd07eb7a6b4b999927037a4acedf76e3e
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 17
-  completed_plans: 14
+  completed_plans: 15
   percent: 17
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 57 (Branch open at scale) — EXECUTING
-Plan: 8 of 11 complete (57-01..08); next 57-09
+Plan: 9 of 11 complete (57-01..09); next 57-10
 Status: Executing Phase 57
-Last activity: 2026-12-19 — 57-08 done (GC merges and keeps the store index by D7; index build on by default; `slicefs gc` prints a `store index:` line; old binaries v2.6.0/v2.7.0 pass on an indexed store)
+Last activity: 2026-12-19 — 57-09 done (each commit and tag writes a store index delta; Tuning store_index, index_keys_max, index_page_cache, index_filter_disk; a lookup reads one 4 KiB filter page; single flight; GC keeps at most 10,000 delta keys; owner decisions in 57-09-SUMMARY)
 
 
 ## Performance Metrics
@@ -109,6 +109,7 @@ Last activity: 2026-12-19 — 57-08 done (GC merges and keeps the store index by
 | Phase 57 P06 | 55min | 3 tasks | 12 files |
 | Phase 57 P07 | 90min | 3 tasks | 12 files |
 | Phase 57 P08 | 150min | 3 tasks | 16 files |
+| Phase 57 P09 | 3h | 4 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -211,6 +212,10 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 57]: 57-08: GC lists index keys before the pack list; manifest last; then removes merged delta keys and older manifest keys, then objects that read as index objects and no live commit names
 - [Phase 57]: 57-08: a round with no build still removes an older base left by an interrupted round
 - [Phase 57]: 57-07 owner answer 2026-12-19: large upload slots = max(2, 32 MiB / max_object) (Tuning::large_seal_bytes_in_flight; large_seals_in_flight is an Option override that wins); 8 slots for 4 MiB chunks, 2 for 16 MiB, 32 for 1 MiB; A/B at +40 ms: 0.59 [0.52-0.72] jobs 1, 1.07 [1.06-1.38] jobs 4; BOPEN-05 met
+- [Phase 57]: 57-09: every commit and tag of a writer that found a manifest writes one delta; tag writers too (D12 read as written)
+- [Phase 57]: 57-09: index_keys_max 640; deltas of a handle share one scratch file (one open file); RAM of deltas at most about 50 MiB
+- [Phase 57]: 57-09: a lookup reads the filter tail once and only its 4 KiB filter page; runs read by ranges; single flight for each page
+- [Phase 57]: 57-09: adopt_older keeps the indexed path (R15); a GC round keeps at most 10,000 delta keys
 
 ### Pending Todos
 
@@ -302,8 +307,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-19T08:55:22.632Z
-Stopped at: Completed 57-08-PLAN.md
+Last session: 2026-12-19T11:10:34.544Z
+Stopped at: Completed 57-09-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
