@@ -44,14 +44,24 @@ pub struct CollectOptions {
     /// of one sort. The packs that live commits name are in such a sort
     /// (D-10), so this bounds them too, whatever the length of the lists.
     pub sort_bytes: usize,
-    /// Build the store index at the end of a round: one base of run objects
-    /// from the places of all objects, and then its round manifest, last
-    /// (see `store_index`). Off by default; the full rules of the build
-    /// (when to rebuild, deltas) come with a later plan.
+    /// Build the store index at the end of a round (D7, D8): the shard and
+    /// filter objects of a new base from the places of all objects, then its
+    /// round manifest, last, and then the delete of the delta keys that the
+    /// base merged and of the older bases (see `store_index`). A round
+    /// builds when the store has no base, when it doomed a pack, or when the
+    /// deltas pass a rebuild limit ([`CollectOptions::index_rebuild_part`],
+    /// [`CollectOptions::index_rebuild_keys`]).
     pub index_build: bool,
     /// The target size of one shard run of the store index (D4): the build
     /// picks the shard bits so that a run is about this size.
     pub index_shard_bytes: u64,
+    /// D7: a round rebuilds the base when the listed deltas hold at least
+    /// one part in so many of the bytes of the base runs (8: one eighth). 0
+    /// counts as 1.
+    pub index_rebuild_part: u64,
+    /// D7: a round rebuilds the base when it lists at least so many delta
+    /// keys. With 0, each round rebuilds.
+    pub index_rebuild_keys: usize,
 }
 
 impl Default for CollectOptions {
@@ -65,6 +75,8 @@ impl Default for CollectOptions {
             sort_bytes: SORT_CHUNK_BYTES,
             index_build: false,
             index_shard_bytes: store_index::SHARD_TARGET,
+            index_rebuild_part: 8,
+            index_rebuild_keys: 64,
         }
     }
 }
@@ -103,6 +115,39 @@ pub struct Collected {
     /// dictionary of its snapshot object) that gave damage (D-10). The list
     /// objects stay, and the commit is walked as any other commit.
     pub lists_damaged: u64,
+    /// What the round did with the store index.
+    pub index: IndexBuild,
+    /// The shards of the base that the round built (each has a run).
+    pub index_shards: u64,
+    /// The delta keys that the round listed at its start.
+    pub index_deltas: u64,
+    /// The delta keys that the new base merged: they were removed.
+    pub index_merged: u64,
+    /// The index objects that the round deleted after a build: the merged
+    /// deltas and the runs and filters of older bases.
+    pub index_deleted: u64,
+    /// Index objects and manifests that do not read. They stay.
+    pub index_damaged: u64,
+}
+
+/// What a round did with the store index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndexBuild {
+    /// The build is off (`CollectOptions::index_build`).
+    #[default]
+    Off,
+    /// The round wrote a new base and its manifest.
+    Built,
+    /// The store has a base and no delta: no build is needed.
+    Current,
+    /// The store has a base, and its deltas are below the rebuild limit.
+    BelowLimit,
+    /// A manifest of the store has a version that this build does not know
+    /// (a newer build wrote it): no build, and no index object is deleted.
+    Foreign,
+    /// A manifest key has the last build number: no number is left for a
+    /// new base.
+    NoNumber,
 }
 
 /// What the live names are, in a size that does not grow with their count:
@@ -332,6 +377,7 @@ fn round(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) 
         snaps: Vec::new(),
         out: Collected::default(),
         index_foreign: false,
+        index_keys: IndexKeys::default(),
         named_peak: 0,
     };
     let mut done = c.run();
@@ -436,9 +482,11 @@ struct Collector<'a> {
     /// The snapshot objects that step 3 listed.
     snaps: Vec<SnapName>,
     out: Collected,
-    /// The newest store index manifest has a version that this build does not
-    /// know: no build, and no run object is collected.
+    /// A store index manifest has a version that this build does not know:
+    /// no build, and no run or filter object is collected.
     index_foreign: bool,
+    /// The keys of the store index that step 3 listed before the packs.
+    index_keys: IndexKeys,
     /// The most names of named packs that the round held in RAM at one time
     /// (D-10). For tests.
     named_peak: usize,
@@ -468,6 +516,65 @@ struct Kept {
     /// The snapshot objects and the list objects that a live commit, a lease
     /// (`committing`) or a hold names.
     snaps: HashSet<SnapName>,
+    /// The objects that a key of the store index names ([`Collector::keep_index`]).
+    index: HashSet<SnapName>,
+}
+
+impl Kept {
+    fn has(&self, name: &SnapName) -> bool {
+        self.snaps.contains(name) || self.index.contains(name)
+    }
+}
+
+/// The keys of the store index that a round lists before its list of the
+/// packs (research 3.4): a delta listed here names packs that were written
+/// before the pack list, so the places of the round have its entries, and a
+/// build of the round merges it.
+#[derive(Default)]
+struct IndexKeys {
+    /// The manifest keys whose value reads: key, build number, manifest.
+    manifests: Vec<(String, u64, store_index::Manifest)>,
+    /// The manifest keys whose value is of this version and does not read.
+    damaged: Vec<String>,
+    /// The highest build number of a manifest key, also of a key whose value
+    /// does not read.
+    top: Option<u64>,
+    /// The delta keys (at most [`store_index::DELTA_LIST`]) and the objects
+    /// that they name. Empty when the build is off.
+    deltas: Vec<(String, SnapName)>,
+}
+
+impl IndexKeys {
+    /// The base that a reader opens: the manifest of the highest number, when
+    /// it reads.
+    fn base(&self) -> Option<&store_index::Manifest> {
+        let top = self.top?;
+        self.manifests.iter().find(|m| m.1 == top).map(|m| &m.2)
+    }
+
+    /// True when the deltas pass the rebuild limit of D7. With no delta only
+    /// a key limit of 0 passes it.
+    fn past_limit(&self, o: &CollectOptions, base: &store_index::Manifest) -> bool {
+        if o.index_rebuild_keys == 0 {
+            return true;
+        }
+        if self.deltas.is_empty() {
+            return false;
+        }
+        let base_bytes: u64 = base.shards.iter().filter_map(|s| s.run).map(|r| r.len).sum();
+        let delta_bytes: u64 = self.deltas.iter().map(|d| d.1.len).sum();
+        self.deltas.len() >= o.index_rebuild_keys || delta_bytes.saturating_mul(o.index_rebuild_part.max(1)) >= base_bytes
+    }
+}
+
+/// What a read of the tail of a snapshot object gives.
+enum SnapLook {
+    /// It is gone.
+    Gone,
+    /// Its tail does not read.
+    Damaged,
+    /// Its origin and its role.
+    Read(Origin, u8),
 }
 
 /// The live set of a round.
@@ -528,8 +635,8 @@ impl Collector<'_> {
         let snaps = self.unnamed_snaps(&kept)?;
         if condemned.is_empty() && snaps.is_empty() {
             // The first round on a clean store ends here, so the index is
-            // built here too.
-            return self.build_index(&packs, &sorted, &[]);
+            // built here too (D8).
+            return self.index_round(&packs, &sorted, &[], &kept);
         }
         let copied = self.copy(&packs, &mut condemned, &sorted, &live)?;
         if !copied.is_empty() {
@@ -614,7 +721,7 @@ impl Collector<'_> {
             }
             // A snapshot object that a commit, a lease or a hold of step 8
             // names stays.
-            let snaps = snaps.into_iter().filter(|s| !kept.snaps.contains(s)).collect();
+            let snaps = snaps.into_iter().filter(|s| !kept.has(s)).collect();
             (doomed, snaps)
         } else {
             self.out.skipped += 1;
@@ -628,47 +735,132 @@ impl Collector<'_> {
         self.swap()?;
         // The index has no entry of a pack that the next step deletes.
         let gone = self.gc.doomed.clone();
-        self.build_index(&packs, &sorted, &gone)?;
+        self.index_round(&packs, &sorted, &gone, &kept)?;
         // Step 11.
         self.delete_doomed()
     }
 
-    /// The run objects that the newest round manifest names stay: they are
-    /// not unnamed snapshot objects. They pin no pack: nothing here reads
-    /// their dictionaries (research C5).
-    ///
-    /// A newest manifest of an unknown version (a newer build wrote it) names
-    /// objects that this build cannot read: then every run object stays
-    /// (`unnamed_snaps`) and no index is built over it.
-    fn keep_index(&mut self, kept: &mut Kept) -> Result<()> {
-        match store_index::newest_checked(self.store)? {
-            store_index::Newest::Manifest(_, manifest) => kept.snaps.extend(manifest.objects()),
-            store_index::Newest::UnknownVersion => self.index_foreign = true,
-            store_index::Newest::Absent => {}
+    /// Lists the keys of the store index, in step 3 before the list of the
+    /// packs (research 3.4): each manifest key with its value, and with the
+    /// build on, the delta keys (one LIST of at most
+    /// [`store_index::DELTA_LIST`]). A manifest of a version that this build
+    /// does not know sets `index_foreign`. A manifest of this version that
+    /// does not read is counted in `index_damaged`.
+    fn list_index(&mut self) -> Result<()> {
+        let store = self.store;
+        let mut keys = IndexKeys::default();
+        let mut found = Vec::new();
+        store.keys(Space::Index, store_index::MANIFEST_PREFIX, &mut |key, _| {
+            if let Some(n) = store_index::parse_manifest_key(&key) {
+                found.push((key, n));
+            }
+            Ok(())
+        })?;
+        for (key, n) in found {
+            // A key that was removed after the list is no manifest.
+            let Some((value, _)) = store.get(Space::Index, &key)? else { continue };
+            keys.top = keys.top.max(Some(n));
+            if store_index::Manifest::is_unknown_version(&value) {
+                self.index_foreign = true;
+                continue;
+            }
+            match store_index::Manifest::from_bytes(&value) {
+                Some(m) => keys.manifests.push((key, n, m)),
+                None => {
+                    self.out.index_damaged += 1;
+                    keys.damaged.push(key);
+                }
+            }
         }
+        if self.o.index_build {
+            let list = || store.values.list(Space::Index, store_index::DELTA_PREFIX, None, store_index::DELTA_LIST);
+            keys.deltas = store
+                .again(list)?
+                .into_iter()
+                .filter_map(|(key, _)| store_index::parse_delta_key(&key).map(|name| (key, name)))
+                .collect();
+        }
+        self.index_keys = keys;
         Ok(())
     }
 
-    /// Writes the base of the store index when `CollectOptions::index_build`
-    /// is on: one run object and one filter object for each shard from the
-    /// places of `sorted` (in the order of the ids, one run and one filter in
-    /// RAM at a time; the shard bits from the records of `sorted` and
-    /// `CollectOptions::index_shard_bytes`), without the
-    /// packs of `doomed` and the packs that are not durable for sure, and
-    /// then the round manifest, last. The runs of an older round are not
-    /// named by the new manifest any more, so a later round finds them
-    /// unnamed and removes them (`unnamed_snaps`). A build that fails leaves
-    /// run objects that no key names, which that round collects in the same
-    /// way.
-    fn build_index(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, doomed: &[PackName]) -> Result<()> {
-        if !self.o.index_build || self.index_foreign {
+    /// The objects that a key of the store index names stay: they are not
+    /// unnamed snapshot objects (the runs and filters of each manifest that
+    /// step 3 read, and the object of each delta key that is there now, from
+    /// a list of all delta keys). They pin no pack: nothing here reads their
+    /// dictionaries (research C5).
+    ///
+    /// The keys are not live names: they do not go to `NamesDigest` (research
+    /// C6). Each commit can make a delta key, so with them in the digest no
+    /// round would doom a pack.
+    fn keep_index(&mut self, kept: &mut Kept) -> Result<()> {
+        for (_, _, m) in &self.index_keys.manifests {
+            kept.index.extend(m.objects());
+        }
+        self.store.keys(Space::Index, store_index::DELTA_PREFIX, &mut |key, _| {
+            kept.index.extend(store_index::parse_delta_key(&key));
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The store index at the end of a round (D7, D8, research 3.4). With
+    /// `CollectOptions::index_build` on and no manifest of an unknown
+    /// version, a round builds a new base when the store has no base that
+    /// reads, when the round doomed a pack (`doomed`), or when the deltas
+    /// that step 3 listed pass the rebuild limit. A build writes the shard
+    /// and filter objects from the places of `sorted` and then the new
+    /// manifest, last; only then it removes the delta keys that step 3
+    /// listed and the manifest keys of the older bases, and then the objects
+    /// that those keys name ([`Collector::drop_merged`]). A delta that came
+    /// after the list of step 3 stays.
+    fn index_round(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, doomed: &[PackName], kept: &Kept) -> Result<()> {
+        if !self.o.index_build {
+            self.out.index = IndexBuild::Off;
             return Ok(());
         }
+        if self.index_foreign {
+            self.out.index = IndexBuild::Foreign;
+            return Ok(());
+        }
+        let keys = std::mem::take(&mut self.index_keys);
+        self.out.index_deltas = keys.deltas.len() as u64;
+        let rebuild = match keys.base() {
+            None => true,
+            Some(base) => !doomed.is_empty() || keys.past_limit(self.o, base),
+        };
+        if !rebuild {
+            self.out.index = match keys.deltas.is_empty() {
+                true => IndexBuild::Current,
+                false => IndexBuild::BelowLimit,
+            };
+            return Ok(());
+        }
+        // A key of the last number leaves no number for a new manifest: no
+        // build (the manifest that is there stays the newest).
+        let Some(number) = keys.top.map_or(Some(self.gc.round), |n| n.checked_add(1)) else {
+            self.out.index = IndexBuild::NoNumber;
+            return Ok(());
+        };
+        let manifest = self.build_index(packs, sorted, doomed, number)?;
+        self.out.index = IndexBuild::Built;
+        self.out.index_shards = manifest.shards.iter().filter(|s| s.run.is_some()).count() as u64;
+        self.drop_merged(&keys, kept)
+    }
+
+    /// Writes one run object and one filter object for each shard from the
+    /// places of `sorted` (in the order of the ids, one run and one filter in
+    /// RAM at a time; the shard bits from the records of `sorted` and
+    /// `CollectOptions::index_shard_bytes`), without the packs of `doomed`
+    /// and the packs that are not durable for sure, and then the manifest of
+    /// build `number`, last. A build that fails leaves run objects that no
+    /// key names, which a later round collects (`unnamed_snaps`).
+    fn build_index(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, doomed: &[PackName], number: u64) -> Result<store_index::Manifest> {
         // The records are an upper bound of the entries (an id can have
         // more than one place): a filter gets 10 bits or more for each id.
         let bits = store_index::shard_bits(sorted.len(), self.o.index_shard_bytes);
         let origins = self.writer.take_origins(2 << bits);
-        let built = self.write_index(packs, sorted, doomed, bits, &origins);
+        let built = self.write_index(packs, sorted, doomed, bits, &origins, number);
         self.writer.release_origins(&origins);
         built
     }
@@ -680,21 +872,9 @@ impl Collector<'_> {
         doomed: &[PackName],
         bits: u8,
         origins: &[Origin],
-    ) -> Result<()> {
+        number: u64,
+    ) -> Result<store_index::Manifest> {
         let store = self.store;
-        // A number that no manifest key of this store has: the keys are
-        // listed, and the junk among them (a key that is no manifest key)
-        // does not count.
-        let mut number = None;
-        store.keys(Space::Index, store_index::MANIFEST_PREFIX, &mut |key, _| {
-            number = number.max(store_index::parse_manifest_key(&key));
-            Ok(())
-        })?;
-        // A key of the last number leaves no number for a new manifest: no
-        // build (the manifest that is there stays the newest).
-        let Some(number) = number.map_or(Some(self.gc.round), |n| n.checked_add(1)) else {
-            return Ok(());
-        };
         let gone: HashSet<PackName> = doomed.iter().copied().collect();
         let mut next = origins.iter().copied();
         let mut origin = || next.next().ok_or_else(|| corrupt("a store index build has no origin left"));
@@ -727,8 +907,61 @@ impl Collector<'_> {
             runs.push(ObjectId(id), pack, loc)?;
         }
         let manifest = runs.finish()?;
+        // The state proves that this collector still owns the round: one that
+        // was taken over writes no manifest over a newer round.
+        self.swap()?;
+        store_index::publish(store, number, &manifest)?;
+        Ok(manifest)
+    }
+
+    /// After a build: removes the delta keys that step 3 listed and the
+    /// manifest keys of the older bases, and then the objects that they
+    /// name. A key goes first, so that a crash leaves an object that no key
+    /// names (a later round collects it), not a key with no object. Any
+    /// writer can make a key, so an object goes only when it reads as an
+    /// index object (a run or a delta for a delta key, a run or a filter for
+    /// a manifest) and no live commit names it (`kept`); any other object is
+    /// left to the rules of the round. One that does not read stays and is
+    /// counted in `index_damaged`. No condemn and doom pair is needed: a
+    /// reader that loses a run treats it as a miss (research A5).
+    fn drop_merged(&mut self, keys: &IndexKeys, kept: &Kept) -> Result<()> {
+        let values = &*self.store.values;
+        for (key, _) in &keys.deltas {
+            self.store.again(|| values.remove(Space::Index, key))?;
+            self.out.index_merged += 1;
+        }
+        let old = keys.manifests.iter().map(|m| &m.0).chain(&keys.damaged);
+        for key in old {
+            self.store.again(|| values.remove(Space::Index, key))?;
+        }
         self.beat()?;
-        store_index::publish(store, number, &manifest)
+        let deltas = keys.deltas.iter().map(|d| (d.1, false));
+        let objects = keys.manifests.iter().flat_map(|m| m.2.objects()).map(|n| (n, true));
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for (name, filter_ok) in deltas.chain(objects) {
+            // Only a live commit, a lease or a hold protects it here: the
+            // index names it, and that is what goes.
+            if kept.snaps.contains(&name) || !seen.insert(name) {
+                continue;
+            }
+            match self.snap_look(name)? {
+                SnapLook::Read(_, ROLE_INDEX_RUN) => out.push(name),
+                SnapLook::Read(_, ROLE_INDEX_FILTER) if filter_ok => out.push(name),
+                SnapLook::Read(..) | SnapLook::Gone => {}
+                SnapLook::Damaged => self.out.index_damaged += 1,
+            }
+            self.beat()?;
+        }
+        for part in out.chunks(256) {
+            self.store.again(|| self.store.packs.snap_remove(part)).or_else(|e| match e.kind {
+                ErrorKind::Ambiguous => self.store.packs.snap_remove(part),
+                _ => Err(e),
+            })?;
+            self.out.index_deleted += part.len() as u64;
+            self.beat()?;
+        }
+        Ok(())
     }
 
     fn sorter<const N: usize>(&self, name: &'static str) -> Result<Sorter<N>> {
@@ -833,7 +1066,7 @@ impl Collector<'_> {
     fn unnamed_snaps(&mut self, kept: &Kept) -> Result<Vec<SnapName>> {
         let mut out = Vec::new();
         for name in std::mem::take(&mut self.snaps) {
-            if kept.snaps.contains(&name) {
+            if kept.has(&name) {
                 continue;
             }
             let Some((origin, role)) = self.snap_origin(name)? else {
@@ -865,6 +1098,19 @@ impl Collector<'_> {
     /// not of the snapshot form can be a filter of the store index: its own
     /// tail has the origin.
     fn snap_origin(&mut self, name: SnapName) -> Result<Option<(Origin, u8)>> {
+        Ok(match self.snap_look(name)? {
+            SnapLook::Read(origin, role) => Some((origin, role)),
+            SnapLook::Gone => None,
+            SnapLook::Damaged => {
+                self.out.snaps_damaged += 1;
+                None
+            }
+        })
+    }
+
+    /// The origin and the role in the tail of a snapshot object or of a
+    /// filter of the store index, with no count.
+    fn snap_look(&self, name: SnapName) -> Result<SnapLook> {
         let store = self.store;
         let read = |off: u64, buf: &mut [u8]| -> Result<()> {
             let n = store.again(|| store.packs.snap_read(name, off, buf))?;
@@ -880,22 +1126,19 @@ impl Collector<'_> {
         };
         let gone = |e: &Error| matches!(e, Error::Store(e) if e.kind == ErrorKind::NotFound);
         let e = match SnapshotReader::open(read, name.len, store.hasher) {
-            Ok(object) => return Ok(Some((object.origin(), object.role()))),
+            Ok(object) => return Ok(SnapLook::Read(object.origin(), object.role())),
             Err(e) => e,
         };
         if gone(&e) {
-            return Ok(None);
+            return Ok(SnapLook::Gone);
         }
         if !damaged(&e) {
             return Err(e);
         }
         match FilterTail::read(read, name.len, store.hasher) {
-            Ok(tail) => Ok(Some((tail.origin, ROLE_INDEX_FILTER))),
-            Err(e) if gone(&e) => Ok(None),
-            Err(e) if damaged(&e) => {
-                self.out.snaps_damaged += 1;
-                Ok(None)
-            }
+            Ok(tail) => Ok(SnapLook::Read(tail.origin, ROLE_INDEX_FILTER)),
+            Err(e) if gone(&e) => Ok(SnapLook::Gone),
+            Err(e) if damaged(&e) => Ok(SnapLook::Damaged),
             Err(e) => Err(e),
         }
     }
@@ -1370,6 +1613,9 @@ impl Collector<'_> {
     /// Step 3: the packs, the places of all objects, and an index of them.
     #[allow(clippy::type_complexity, reason = "three results of one walk")]
     fn packs(&mut self) -> Result<(Vec<Pack>, Index, Sorter<PLACE>)> {
+        // The keys of the store index before the packs: the packs of a
+        // listed delta are in the list below (research 3.4).
+        self.list_index()?;
         let mut listed = Vec::new();
         self.store.packs.each(&mut |l| {
             listed.push(l);
@@ -2172,6 +2418,7 @@ mod tests {
             snaps: Vec::new(),
             out: Collected::default(),
             index_foreign: false,
+            index_keys: IndexKeys::default(),
             named_peak: 0,
         };
         assert!(c.leases().unwrap().iter().all(|f| f.lease.id != x), "no list shows the lease");

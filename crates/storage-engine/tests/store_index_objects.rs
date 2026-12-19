@@ -16,7 +16,7 @@ use storage_engine::snapshot::{Origin, SnapshotBuilder, SnapshotCfg};
 use storage_engine::store_index::{
     DELTA_PREFIX, FILTER_TAIL, IndexCfg, Manifest, Probe, RUN_PAGE_BYTES, StoreIndex, delta_key, manifest_key, write_delta,
 };
-use storage_engine::{Clock, CollectOptions, Collected, Error, Loc, ManualClock, ObjectId, WriterId, collect, read_table};
+use storage_engine::{Clock, CollectOptions, Collected, Error, IndexBuild, Loc, ManualClock, ObjectId, WriterId, collect, read_table};
 
 const LIMIT: Duration = Duration::from_secs(120);
 const STEP: Duration = Duration::from_secs(1);
@@ -409,15 +409,16 @@ fn a_hostile_delta_is_skipped() {
     assert_eq!(ix.delta_fetches(), 8, "each delta is fetched one time");
 }
 
-/// The objects of an older build (runs and filters) are collected by a later
-/// round: the collector reads the origin of a filter from its tail and does
-/// not count it as damage. With a newest manifest of an unknown version, no
-/// run and no filter is collected.
+/// The objects of an older build (runs and filters) are deleted by the
+/// round that rebuilds: the collector reads the role of a filter from its
+/// tail and does not count it as damage. With a newest manifest of an unknown
+/// version, no run and no filter is collected.
 #[test]
 fn rounds_collect_older_filters_and_keep_them_under_an_unknown_manifest() {
     let _dog = watchdog("rounds_collect_older_filters_and_keep_them_under_an_unknown_manifest", LIMIT);
     let (p, clock) = packed(300);
-    let o = CollectOptions { index_build: true, index_shard_bytes: 10_000, ..CollectOptions::default() };
+    // A rebuild limit of 0 keys: each round rebuilds.
+    let o = CollectOptions { index_build: true, index_shard_bytes: 10_000, index_rebuild_keys: 0, ..CollectOptions::default() };
     let round = || -> Collected { clock.drive(STEP, ROUND, || collect(&p.store, &TestRefs, &o).unwrap()) };
     let snaps = || {
         let mut v = Vec::new();
@@ -432,8 +433,9 @@ fn rounds_collect_older_filters_and_keep_them_under_an_unknown_manifest() {
     for _ in 0..4 {
         out.push(round());
     }
-    assert!(out.iter().all(|c| c.snaps_damaged == 0), "{out:?}");
-    assert!(out.iter().map(|c| c.snaps).sum::<u64>() >= 8, "the runs and filters of older builds go: {out:?}");
+    assert!(out.iter().all(|c| c.snaps_damaged == 0 && c.index_damaged == 0), "{out:?}");
+    assert!(out.iter().all(|c| c.index == IndexBuild::Built), "{out:?}");
+    assert_eq!(out.iter().map(|c| c.index_deleted).sum::<u64>(), 12, "the runs and filters of 3 older builds go: {out:?}");
     let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
     let named: Vec<SnapName> = ix.manifest().objects().collect();
     assert_eq!(named.len(), 4, "2 runs and 2 filters");
@@ -444,6 +446,7 @@ fn rounds_collect_older_filters_and_keep_them_under_an_unknown_manifest() {
     foreign[0] = 2;
     storage::swap_sure(&*p.store.values, Space::Index, &manifest_key(ix.number() + 1), None, &foreign).unwrap();
     let kept = round();
-    assert_eq!((kept.snaps, kept.snaps_damaged), (0, 0), "{kept:?}");
+    assert_eq!((kept.snaps, kept.snaps_damaged, kept.index_deleted), (0, 0, 0), "{kept:?}");
+    assert_eq!(kept.index, IndexBuild::Foreign);
     assert_eq!(snaps().len(), now.len());
 }

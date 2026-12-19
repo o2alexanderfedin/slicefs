@@ -46,6 +46,13 @@ fn gc(p: &Packed, clock: &ManualClock, index_build: bool) {
     clock.drive(STEP, ROUND, || collect(&p.store, &TestRefs, &o).unwrap());
 }
 
+/// One round of the collector with the index build on, that rebuilds the
+/// base also with no delta (a rebuild limit of 0 keys).
+fn gc_rebuild(p: &Packed, clock: &ManualClock) {
+    let o = CollectOptions { index_build: true, index_rebuild_keys: 0, ..CollectOptions::default() };
+    clock.drive(STEP, ROUND, || collect(&p.store, &TestRefs, &o).unwrap());
+}
+
 /// A branch that has the commit of the tag, closed: the next open takes it.
 fn make_branch(p: &Packed, name: &str) {
     let r = Reader::open_tag(&p.store, &p.tag, true).unwrap();
@@ -304,10 +311,12 @@ fn a_lost_run_is_found_again_through_a_newer_manifest() {
     let w = open_branch(&p, "main");
     let first = w.store_index().unwrap();
     assert_eq!(first.number(), 0);
-    // Another round makes a new manifest and new runs.
-    gc(&p, &clock, true);
+    // Another round makes a new manifest and new runs, and removes the old
+    // ones.
+    gc_rebuild(&p, &clock);
     let old = first.manifest().shards[0].run.unwrap();
-    p.store.packs.snap_remove(&[old]).unwrap();
+    let mut b = [0u8; 4];
+    assert!(p.store.packs.snap_read(old, 0, &mut b).is_err(), "the round removed the old run");
     let (id, c) = p.counting.count(|| w.put(&blob_bytes(11, BLOB)).unwrap());
     assert_eq!(id, p.ids[11]);
     assert_eq!(w.index_losses(), 1);
@@ -405,10 +414,10 @@ fn a_damaged_manifest_falls_back_to_the_full_read_open() {
     w.close().unwrap();
 }
 
-/// Two rounds in a row: the second builds a second manifest (a new number, no
-/// clash), keeps the runs of the first (they are named by the newest manifest
-/// when the round starts), and the third removes them (no manifest names them
-/// any more), with no pack pinned by a run.
+/// A round with a base and no delta builds nothing and keeps the runs of the
+/// base. A round that rebuilds writes a second manifest (a new number, no
+/// clash), and then removes the key of the first manifest and its objects;
+/// the objects of the new manifest stay, with no pack pinned by a run.
 #[test]
 fn a_round_keeps_the_runs_of_the_newest_manifest_and_removes_older_ones() {
     let _dog = watchdog("a_round_keeps_the_runs_of_the_newest_manifest_and_removes_older_ones", LIMIT);
@@ -421,16 +430,20 @@ fn a_round_keeps_the_runs_of_the_newest_manifest_and_removes_older_ones() {
     assert_eq!(m1.number(), 0);
     let r1 = m1.manifest().shards[0].run.unwrap();
     gc(&p, &clock, true);
+    let same = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    assert_eq!(same.number(), 0, "a base and no delta: no build");
+    assert!(has(r1));
+    gc_rebuild(&p, &clock);
     let m2 = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
     assert_eq!(m2.number(), 1);
     let r2 = m2.manifest().shards[0].run.unwrap();
     assert_ne!(r1, r2);
-    assert!(has(r1) && has(r2), "round 2 kept the run of manifest 1");
-    gc(&p, &clock, true);
+    assert!(!has(r1), "the rebuild removed the run of manifest 1");
+    assert!(p.store.values.get(Space::Index, &manifest_key(0)).unwrap().is_none(), "and its key");
+    gc_rebuild(&p, &clock);
     let m3 = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
     assert_eq!(m3.number(), 2);
-    assert!(!has(r1), "round 3 removed the run that no newest manifest names");
-    assert!(has(r2) && has(m3.manifest().shards[0].run.unwrap()), "round 3 kept the runs of manifest 2 and 3");
+    assert!(!has(r2) && has(m3.manifest().shards[0].run.unwrap()), "the newest base stays, the older goes");
 }
 
 /// The index pins no pack: a pack that only the index names is condemned and
