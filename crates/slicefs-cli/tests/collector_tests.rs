@@ -9,7 +9,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chunk_store::ChunkStore;
 use metadata::store::{DictMetadataStore, RefsInit};
@@ -22,6 +22,7 @@ use slicefs_cli::gc::{gc_report, GcOptions};
 use slicefs_cli::handlers as h;
 use slicefs_cli::lease::LeaseSetup;
 use slicefs_cli::mount::{start, StartArgs, Started};
+use slicefs::FileSync;
 use slicefs_traits::metadata::MetadataStore;
 use storage::mem_shared::{MemShared, Switch};
 use storage_engine::{Clock, CollectOptions, Error, ManualClock, Reader, Store};
@@ -36,15 +37,28 @@ fn short() -> storage_engine::Tuning {
     common::short_lease(RENEW, POLL, EXPIRE)
 }
 
+/// The builder of every `App` of this file: its stores make no sync call
+/// (`FileSync::Skip`). The stores are in temporary folders, and no test
+/// crashes the system. With full syncs one test made about 180 of them, at
+/// about 20 ms each on macOS (#712).
+fn no_sync() -> slicefs::AppBuilder {
+    common::builder(slicefs::Config::default()).file_sync(FileSync::Skip)
+}
+
+/// The `App` of a test with the default times, on the system clock.
+fn plain_app() -> slicefs::App {
+    no_sync().build().unwrap()
+}
+
 /// The `App` of the mounts, the opens and the collectors of this file that
 /// use the short lease times.
 fn short_app() -> slicefs::App {
-    common::app_with(short())
+    no_sync().tuning(short()).build().unwrap()
 }
 
 /// [`short_app`] on the clock `clock`: every store that it opens waits on it.
 fn manual_app(clock: &Arc<ManualClock>) -> slicefs::App {
-    common::manual_app(Arc::clone(clock), short())
+    no_sync().tuning(short()).clock(Arc::clone(clock) as Arc<dyn Clock>).build().unwrap()
 }
 
 /// No test waits longer than this for a thing that must happen.
@@ -126,7 +140,7 @@ fn unmount(started: Started) {
 
 /// Mounts `args`, runs `f`, and unmounts clean.
 fn mounted<T>(store: &Path, args: StartArgs, f: impl FnOnce(&Started) -> T) -> T {
-    mounted_on(&common::app(None), store, args, f)
+    mounted_on(&plain_app(), store, args, f)
 }
 
 /// [`mounted`] through `app` (an `App` on the clock of the test).
@@ -159,7 +173,7 @@ fn pack_bytes_now(store: &Path) -> u64 {
 }
 
 fn seeded(dir: &Path) -> PathBuf {
-    seeded_on(&common::app(None), dir)
+    seeded_on(&plain_app(), dir)
 }
 
 /// [`seeded`] through `app` (an `App` on the clock of the test).
@@ -499,7 +513,7 @@ fn the_collector_thread_says_a_failed_round_and_goes_on() {
 /// object that a ref reaches has a SHA-256 id: the copies too.
 #[test]
 fn gc_keeps_every_ref_on_a_sha256_store_with_16mib_chunks() {
-    let app = common::app(None);
+    let app = plain_app();
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -581,12 +595,15 @@ fn gc_keeps_every_ref_on_a_sha256_store_with_16mib_chunks() {
 // ── A dead writer ───────────────────────────────────────────────────────────
 
 /// A writer that was killed (no close, no renew) holds the lease of its branch.
-/// A round that runs past `expire` ends it.
+/// A round that runs past `expire` ends it. The round waits on the clock of
+/// the test, not for `expire` of real time (#712).
 #[test]
 fn a_dead_writer_lease_is_expired() {
-    let app = short_app();
+    let _dog = common::watchdog("a_dead_writer_lease_is_expired", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
     let dir = TempDir::new().unwrap();
-    let store = seeded(dir.path());
+    let store = seeded_on(&app, dir.path());
     let lines = Lines::default();
     let take = storage_engine::OpenOptions { store_id: Some(common::TEST_STORE_ID), ..lines.setup().open_options(false, &short()) };
     let dead = slicefs_cli::open::open_branch(&app, &store, "dead", Some(&dir.path().join("local")), None, true, &take).unwrap();
@@ -596,10 +613,11 @@ fn a_dead_writer_lease_is_expired() {
     let held = || es.branch_leased("dead").unwrap();
     assert!(held(), "the lease record is there");
 
-    let begin = Instant::now();
-    let done = collector::run_collect(&es, &CollectOptions::default()).unwrap();
+    let begin = clock.now();
+    let done = clock.drive(POLL, LIMIT, || collector::run_collect(&es, &CollectOptions::default())).unwrap();
+    let used = clock.now().saturating_sub(begin);
     assert_eq!(done.expired, 1, "{done:?}");
-    assert!(begin.elapsed() >= EXPIRE, "the round waited for the lease to expire: {:?}", begin.elapsed());
+    assert!(used >= EXPIRE, "the round waited for the lease to expire: {used:?} of the clock");
     assert!(!held(), "the lease record is gone");
 }
 
