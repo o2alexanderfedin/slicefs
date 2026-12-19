@@ -352,7 +352,7 @@ No accepted byte layout changed.
 | WR-02 | fixed | `a46c4b40` | `store_index_writer.rs::a_lean_tag_writer_writes_its_delta`. Before: `writes_deltas()` was false. |
 | WR-03 | fixed | `4df727a6` | `collect_index.rs::a_failed_index_step_does_not_stop_the_deletes_of_the_round`. Before (old order put back): the round gave an error. |
 | WR-04 | fixed | `19c08f5c` | `collect_index.rs::a_lost_run_of_a_sharded_base_makes_the_next_round_rebuild` (4 or more shards, packs of many objects). Before: `(Current, 0, 0)`, no build. |
-| WR-05 | fixed | `29f14470` | Unit test `store_index::tests::a_delta_stream_that_fails_writes_no_object_and_no_key` |
+| WR-05 | fixed | `29f14470`, test `27f95d9b` | Unit tests `store_index::tests::a_delta_log_whose_sort_file_fails_writes_no_delta` (a real `DeltaLog` whose spilled sort file is cut after 3 records; with the old stream it wrote a delta) and `a_delta_stream_that_fails_writes_no_object_and_no_key` |
 | WR-06 | fixed | `7b2f19bd` | `store_index_writer.rs::local_cache_errors_of_the_index_do_not_fail_puts_and_reads`. Before: the first put failed with `scratch.create`. |
 | WR-07 | fixed | `e99098e5` | `collect_index.rs::an_object_that_the_newest_manifest_names_stays`. Without the guard: 2 objects of the newest manifest were deleted. |
 | WR-08 | fixed | `0cd62063` | `collect_index.rs::a_key_cap_of_usize_max_does_not_overflow`. Before: an overflow panic. |
@@ -369,7 +369,14 @@ Notes:
   guard frees the pack (`busy = false`, `num = None`), keeps an error in
   `Flight::failed` for an upload thread, and wakes the waiters. The upload
   thread catches the panic and serves the next job, so a queued job always has
-  a thread. `Uploads::give` drops the handles of threads that ended.
+  a thread. `Uploads::give` drops the handles of threads that ended. Left
+  open: a panic inside `write_shared` leaves the number of that try in
+  `State::writing`, so the floor of the writer stays low until the writer
+  ends. The collector then keeps more of this writer (safe, a cost only).
+- WR-02: `Writer::open_lean` now makes one LIST of the manifest key when
+  `Tuning::store_index` is on, as `Writer::open` does. No test counts the
+  requests of a seed open (`base_lookup_requests` counts GETs of the base
+  only, and passed).
 - WR-03: the error goes to `Collected::index_errors`, with
   `IndexBuild::Failed` when the step failed before it chose what to do. The
   round then deletes its doomed packs. The `store index:` line ends with
@@ -383,10 +390,9 @@ Notes:
   read makes the round build, with no coverage count
   (`Collected::index_lost_runs`). `docs/design/store-index.md` now says so.
 - WR-05: the entries are a fallible stream (`write_delta_from`). An error
-  returns before `snap_write`, so there is no object and no key. No hook can
-  make the local sort file fail inside a test, so the test gives the function
-  a stream with an error. The old code ended such a stream early and wrote the
-  cut-short delta.
+  returns before `snap_write`, so there is no object and no key.
+  `DeltaLog::write` ends in `write_sorted`, so a unit test can cut the sort
+  file between the sort and the read.
 - WR-06: a filter page that does not read or write on the local disk is a
   cache miss. A delta that does not copy to the scratch file is read by ranges
   (also each later delta of that handle). Each error is counted in
@@ -395,21 +401,29 @@ Notes:
   so the test checks puts, pins and gets, not a commit.
 - WR-07: the guard covers both paths. A test can make only the no-build path:
   this build never shares an object between the old objects and a new build.
-- Checks after all fixes: `cargo test -p storage-engine` (all suites), `cargo test
+- Checks after all fixes: `cargo test -p storage-engine` (all suites; the
+  store_index unit tests and seal tests again after the last two test
+  commits), `cargo test -p storage-s3 --test base_lookup_requests`, `cargo
+  test -p slicefs-cli --test tar_view_tests`, `cargo test
   -p chunk-store -p slicefs` (829 passed, 0 failed, 3 ignored), the
   `slicefs-cli` suites `gc_cli_tests`, `gc_clock_tests`, `scrub_report_tests`
   and the six `seed_*_tests` (all passed), `scripts/safety/clippy.sh`
   (`RUST_STABLE=stable`: ok, unsafe count ok), and `docs-check.py pages` for
   the two changed pages. All ran in the main checkout. The Docker coverage
   script was not run (it waits for the #712 fix).
-- Old binaries (IN-06): `old-binaries.sh` with `INDEXED=1` writes
+- Old binaries (IN-06): the review asks for an old collector that deletes a
+  pack the index names, and for this build to stay correct after it. (An old
+  binary cannot be stopped from that delete: it does not read the index.) `old-binaries.sh` with `INDEXED=1` writes
   `doomed.bin` on the branch `idx-doomed` with this build (a second delta
   names its pack). For each release, the old binary removes the file, the old
   `gc` deletes that pack, and this build (a lazy writer whose index names the
   deleted pack) writes the same bytes again and reads them back. The run of
   `INDEXED=1 scripts/docker-linux-test/run.sh old-binaries` passed for v2.6.0
   and v2.7.0: `old-gc-deleted-indexed the old gc deleted 1 of 1 packs that the
-  index names` for both. The design page has the lines of the run.
+  index names` for both. The design page has the lines of the run. The step
+  checks the sha256 of the files only. `main` and `feat-<tag>` are read
+  through read-only mounts of this build, and `idx-doomed` through a writable
+  mount (the lazy writer) and then a read-only mount.
 - IN-06, not done: no test for a concurrent `refresh` and `load_pack` on a
   lazy writer (a duplicate `st.packs` entry, harmless today).
 
