@@ -351,13 +351,14 @@ A round builds a new index in these cases:
 - The round deleted packs.
 - The deltas hold one eighth or more of the bytes of the index.
 - There are 64 deltas or more.
+- A pack has objects that the index and the deltas do not name. A writer that writes no delta makes such packs. An example is a v2.6.0 or v2.7.0 binary. Until the new build, each branch open that needs these objects reads the table of each pack.
 
 After all rounds, the command prints one `store index:` line:
 
 | Line | What it means |
 |---|---|
 | `store index: built <n> shards, merged <m> deltas, deleted <k> old index objects` | A round wrote a new index in `<n>` parts (shards). It merged `<m>` deltas. Then it deleted the `<k>` objects of the deltas and of the older index. |
-| `store index: no build, the index is up to date` | The store has an index, and there is no delta. |
+| `store index: no build, the index is up to date` | The store has an index, and there is no delta. The index names a place of each object in each pack. |
 | `store index: no build, <m> new deltas are below the rebuild limit` | The store has an index. The `<m>` deltas are too few or too small for a new build. |
 | `store index: no build, a newer SliceFS version wrote the index` | This version does not know the form of the index. It does not change or delete it. |
 | `store index: no build, no build number is free` | An index key has the last build number. No new index can get a number. |

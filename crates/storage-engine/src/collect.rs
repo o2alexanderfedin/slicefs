@@ -9,7 +9,7 @@ use crate::record::{
 };
 use crate::store::{GC_KEY, Refs, Store, Tuning};
 use crate::liveness::Verdict;
-use crate::pack_list::{commit_objects, commit_packs, list_of};
+use crate::pack_list::{ListReader, commit_objects, commit_packs, list_of};
 use crate::snapshot::{Origin, ROLE_INDEX_FILTER, ROLE_INDEX_RUN, SnapshotReader};
 use crate::store_index::{self, FilterTail, RunWriter};
 use crate::writer::{Writer, drop_marker, finish_tag};
@@ -48,10 +48,13 @@ pub struct CollectOptions {
     /// filter objects of a new base from the places of all objects, then its
     /// round manifest, last, and then the delete of the delta keys that the
     /// base merged and of the older bases (see `store_index`). A round
-    /// builds when the store has no base, when it doomed a pack, or when the
+    /// builds when the store has no base, when it doomed a pack, when the
     /// deltas pass a rebuild limit ([`CollectOptions::index_rebuild_part`],
-    /// [`CollectOptions::index_rebuild_keys`]). On by default: the first
-    /// round of this build gives an older store its index (D8).
+    /// [`CollectOptions::index_rebuild_keys`]), or when an object of a
+    /// listed pack has no place in a pack that the base or a delta names
+    /// (for example the packs of a writer that writes no delta: a v2.6.0 or
+    /// v2.7.0 writer). On by default: the first round of this build gives an
+    /// older store its index (D8).
     pub index_build: bool,
     /// The target size of one shard run of the store index (D4): the build
     /// picks the shard bits so that a run is about this size.
@@ -144,6 +147,10 @@ pub struct Collected {
     pub index_deleted: u64,
     /// Index objects and manifests that do not read. They stay.
     pub index_damaged: u64,
+    /// The packs that hold an object which the base and the deltas do not
+    /// name (D7, owner answer of 2026-12-20). A count above 0 makes the
+    /// round build a new base. Counted only when no other rule of D7 builds.
+    pub index_uncovered: u64,
     /// True when the store had more delta keys than
     /// `CollectOptions::index_keep_keys`: the round kept the objects of the
     /// first keys only.
@@ -161,9 +168,12 @@ pub enum IndexBuild {
     Off,
     /// The round wrote a new base and its manifest.
     Built,
-    /// The store has a base and no delta: no build is needed.
+    /// The store has a base and no delta, and the base names a place of
+    /// each object of the listed packs: no build is needed.
     Current,
-    /// The store has a base, and its deltas are below the rebuild limit.
+    /// The store has a base, its deltas are below the rebuild limit, and
+    /// the base and the deltas name a place of each object of the listed
+    /// packs.
     BelowLimit,
     /// A manifest of the store has a version that this build does not know
     /// (a newer build wrote it): no build, and no index object is deleted.
@@ -904,8 +914,10 @@ impl Collector<'_> {
     /// The store index at the end of a round (D7, D8, research 3.4). With
     /// `CollectOptions::index_build` on and no manifest of an unknown
     /// version, a round builds a new base when the store has no base that
-    /// reads, when the round doomed a pack (`doomed`), or when the deltas
-    /// that step 3 listed pass the rebuild limit. A build writes the shard
+    /// reads, when the round doomed a pack (`doomed`), when the deltas
+    /// that step 3 listed pass the rebuild limit, or when a listed pack has
+    /// an object that the base and the deltas do not name
+    /// ([`Collector::uncovered`]). A build writes the shard
     /// and filter objects from the places of `sorted` and then the new
     /// manifest, last; only then it removes the delta keys that step 3
     /// listed and the manifest keys of the older bases, and then the objects
@@ -924,7 +936,11 @@ impl Collector<'_> {
         self.out.index_deltas = keys.deltas.len() as u64;
         let rebuild = match keys.base() {
             None => true,
-            Some(base) => !doomed.is_empty() || keys.past_limit(self.o, base),
+            Some(base) if !doomed.is_empty() || keys.past_limit(self.o, base) => true,
+            Some(base) => {
+                self.out.index_uncovered = self.uncovered(packs, sorted, base, &keys.deltas)?;
+                self.out.index_uncovered > 0
+            }
         };
         if !rebuild {
             self.out.index = match keys.deltas.is_empty() {
@@ -945,6 +961,139 @@ impl Collector<'_> {
         self.out.index = IndexBuild::Built;
         self.out.index_shards = manifest.shards.iter().filter(|s| s.run.is_some()).count() as u64;
         self.drop_merged(&keys, true, None, kept)
+    }
+
+    /// D7, owner answer of 2026-12-20 (finding F1 of plan 57-10): the packs
+    /// that hold an object which neither the base nor a delta names. Such a
+    /// pack comes from a writer that writes no delta (a v2.6.0 or v2.7.0
+    /// writer, a writer with `Tuning::store_index` off, or one that opened
+    /// before the first base), and each branch open that needs its objects
+    /// reads all pack tables until a new base names them.
+    ///
+    /// No index object holds a list of the packs that it covers, so the
+    /// packs come from the pack dictionaries of the runs of the base and of
+    /// the deltas that step 3 listed (one open and the dictionary pages of
+    /// each object; no location page). An object is named when one of its
+    /// places (durable for sure) is in a named pack. A pack counts when an
+    /// object with no named place has a place in it, and that place is not
+    /// of a live writer: a live writer writes its delta at its next commit,
+    /// and the packs of a writer that ends are looked at in a later round.
+    /// The places of `sorted` are those of the packs of step 3, so a pack
+    /// that came after the pack list is not looked at in this round.
+    ///
+    /// A commit between the key list of step 3 and the pack list has its
+    /// delta key before the swap that moves the floor of its writer
+    /// (`Writer::write_delta`), so when packs are left, the delta keys are
+    /// listed once more and the objects of the new keys are read too.
+    ///
+    /// A build names a place of each object that has a place durable for
+    /// sure, so after a build no object counts here and the next round does
+    /// not build again for this rule.
+    fn uncovered(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, base: &store_index::Manifest, listed: &[(String, SnapName)]) -> Result<u64> {
+        let order = by_name(packs);
+        let mut named = vec![false; packs.len()];
+        let objects: Vec<SnapName> = base.shards.iter().filter_map(|s| s.run).chain(listed.iter().map(|d| d.1)).collect();
+        for name in objects {
+            self.cover(name, packs, &order, &mut named)?;
+        }
+        let left = self.count_uncovered(packs, sorted, &named)?;
+        if left == 0 {
+            return Ok(0);
+        }
+        let store = self.store;
+        let seen: HashSet<SnapName> = listed.iter().map(|d| d.1).collect();
+        let list = || store.values.list(Space::Index, store_index::DELTA_PREFIX, None, store_index::DELTA_LIST);
+        let fresh: Vec<SnapName> = store
+            .again(list)?
+            .into_iter()
+            .filter_map(|(key, _)| store_index::parse_delta_key(&key))
+            .filter(|name| !seen.contains(name))
+            .collect();
+        if fresh.is_empty() {
+            return Ok(left);
+        }
+        for name in fresh {
+            self.cover(name, packs, &order, &mut named)?;
+        }
+        self.count_uncovered(packs, sorted, &named)
+    }
+
+    /// Marks in `named` the listed packs that the pack dictionary of the
+    /// index object `name` names. An object that is gone, that does not
+    /// read or that is not a run or a delta (any writer can make a delta
+    /// key) names no pack. A dictionary that does not read to its end names
+    /// no pack either: a reader of that object finds no place in it.
+    fn cover(&mut self, name: SnapName, packs: &[Pack], order: &[usize], named: &mut [bool]) -> Result<()> {
+        self.beat()?;
+        let lost = |e: &Error| match e {
+            Error::Store(e) => matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound),
+            Error::Corrupt(_) => true,
+            _ => false,
+        };
+        let mut r = match ListReader::open(self.store, name) {
+            Ok(r) => r,
+            Err(e) if lost(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if r.role() != ROLE_INDEX_RUN {
+            return Ok(());
+        }
+        let (mut at, mut hit) = (0, Vec::new());
+        loop {
+            let page = match r.next_page() {
+                Ok(Some(page)) => page,
+                Ok(None) => break,
+                Err(e) if lost(&e) => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            hit.extend(page.iter().filter_map(|p| listed_at(packs, order, &mut at, p)));
+        }
+        for n in hit {
+            named[n] = true;
+        }
+        Ok(())
+    }
+
+    /// The packs of [`Collector::uncovered`] for the packs `named`: one pass
+    /// over the places of `sorted` (all places of an id are next to each
+    /// other). A place that is not durable for sure is left out, as a build
+    /// leaves it out.
+    fn count_uncovered(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, named: &[bool]) -> Result<u64> {
+        let mut found = vec![false; packs.len()];
+        let mut r = sorted.reader()?;
+        let mut id: Option<[u8; ID]> = None;
+        let mut known = false;
+        let mut good: Vec<usize> = Vec::new();
+        let mut end = |known: bool, good: &mut Vec<usize>| {
+            if !known {
+                for n in good.iter() {
+                    found[*n] = true;
+                }
+            }
+            good.clear();
+        };
+        let mut seen = 0u64;
+        while let Some(rec) = r.next_rec()? {
+            seen += 1;
+            if seen.is_multiple_of(4096) {
+                self.beat()?;
+            }
+            if rec[ID] == NOT_SURE {
+                continue;
+            }
+            let this: [u8; ID] = rec[..ID].try_into().expect("33 bytes");
+            if id != Some(this) {
+                end(known, &mut good);
+                (id, known) = (Some(this), false);
+            }
+            let n = u32::from_be_bytes(rec[ID + 1..ID + 5].try_into().expect("4 bytes")) as usize;
+            known |= named[n];
+            if rec[ID] == GOOD {
+                good.push(n);
+            }
+        }
+        end(known, &mut good);
+        Ok(found.iter().filter(|f| **f).count() as u64)
     }
 
     /// Writes one run object and one filter object for each shard from the

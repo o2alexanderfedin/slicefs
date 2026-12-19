@@ -14,7 +14,7 @@ use storage::{SnapName, Space, Values, Version};
 use storage_engine::conformance::counting::{Counts, Packed, blob_bytes, store_with_packs, synthetic_index};
 use storage_engine::conformance::{TestRefs, node};
 use storage_engine::store_index::{DELTA_PREFIX, IndexCfg, Probe, RUN_PAGE_BYTES, StoreIndex, parse_delta_key, write_delta};
-use storage_engine::{Clock, CollectOptions, Collected, Error, Loc, ManualClock, ObjectId, Reader, Store, Take, Tuning, WriterId, Writer, collect};
+use storage_engine::{Clock, CollectOptions, Collected, Error, IndexBuild, Loc, ManualClock, ObjectId, Reader, Store, Take, Tuning, WriterId, Writer, collect};
 use storage::mem_shared::MemShared;
 
 const LIMIT: Duration = Duration::from_secs(300);
@@ -709,5 +709,126 @@ fn deltas_share_one_open_file() {
     assert!(after < before + 64, "{before} -> {after} open files");
     for id in &ids {
         assert!(matches!(ix.lookup(id).unwrap(), Probe::Found(..)));
+    }
+}
+
+/// Gets each of `ids` through `w` and gives the counts of the gets.
+fn get_all(p: &Packed, w: &Writer, ids: &[ObjectId]) -> Counts {
+    p.counting.count(|| {
+        for id in ids {
+            w.get(id).unwrap();
+        }
+    })
+    .1
+}
+
+/// D7, owner answer of 2026-12-20 (F1 of plan 57-10): a writer that writes
+/// no delta (the switch off: the seam of a v2.6.0 or v2.7.0 writer) commits
+/// after a build. Before the next round, a lazy writer of the branch needs
+/// the full refresh for those objects. The next round finds packs that the
+/// base and the deltas do not name and builds a new base. Then the open of
+/// the branch reads no pack table, the gets of the new objects make no pack
+/// LIST, and the round after that builds nothing.
+#[test]
+fn a_commit_of_an_old_writer_makes_the_next_round_rebuild() {
+    let _dog = watchdog("a_commit_of_an_old_writer_makes_the_next_round_rebuild", LIMIT);
+    let (p, clock) = packed(200);
+    assert_eq!(gc(&p, &clock).index, IndexBuild::Built);
+    make_branch(&p.store, &p.tag, "b");
+    let off = tuned(&p.store, |t| t.store_index = false);
+    let old = open_branch(&off, "b");
+    let ids = put_and_commit(&old, 70_000..70_010u64);
+    old.close().unwrap();
+    assert!(delta_keys(&p.store).is_empty(), "the old writer writes no delta");
+
+    // Control: the base does not name the new packs.
+    let r = open_branch(&p.store, "b");
+    assert!(r.is_lazy());
+    let before = get_all(&p, &r, &ids);
+    show("old-writer-objects-before-gc", &before);
+    assert_eq!(before.pack_lists, 1, "the full refresh: {before:?}");
+    r.close().unwrap();
+
+    let c = gc(&p, &clock);
+    assert_eq!(c.index, IndexBuild::Built, "{c:?}");
+    assert!(c.index_uncovered >= ids.len() as u64, "{c:?}");
+
+    let (r, open) = p.counting.count(|| open_branch(&p.store, "b"));
+    show("old-writer-branch-open-after-gc", &open);
+    assert!(r.is_lazy());
+    assert_eq!((open.pack_lists, open.table_reads, open.pack_gets), (0, 0, 0), "{open:?}");
+    let after = get_all(&p, &r, &ids);
+    show("old-writer-objects-after-gc", &after);
+    assert_eq!(after.pack_lists, 0, "no full refresh: {after:?}");
+    assert!(r.is_lazy());
+    for (k, id) in (70_000..70_010u64).zip(&ids) {
+        assert_eq!(r.get(id).unwrap(), blob_bytes(k, BLOB));
+    }
+    r.close().unwrap();
+
+    // The new base names every pack: no rebuild loop.
+    for _ in 0..2 {
+        let c = gc(&p, &clock);
+        assert_eq!((c.index, c.index_uncovered), (IndexBuild::Current, 0), "{c:?}");
+    }
+}
+
+/// D7, owner answer of 2026-12-20: a round builds nothing for the packs
+/// that the base or a delta names, for the packs of a live writer (its
+/// next commit writes their delta), and for a pack whose objects all have a
+/// named place in another pack.
+#[test]
+fn a_round_builds_nothing_when_each_pack_is_named() {
+    let _dog = watchdog("a_round_builds_nothing_when_each_pack_is_named", LIMIT);
+    let (p, clock) = packed(100);
+    assert_eq!(gc(&p, &clock).index, IndexBuild::Built);
+    let c = gc(&p, &clock);
+    assert_eq!((c.index, c.index_uncovered), (IndexBuild::Current, 0), "{c:?}");
+
+    // A writer with deltas: its packs are named by its delta.
+    let a = Writer::open_branch_new(&p.store, "a", &mut |_, _| Ok(())).unwrap();
+    assert!(a.writes_deltas());
+    put_and_commit(&a, 80_000..80_005u64);
+    a.close().unwrap();
+    let c = gc(&p, &clock);
+    assert_eq!((c.index, c.index_deltas, c.index_uncovered), (IndexBuild::BelowLimit, 1, 0), "{c:?}");
+
+    // A live writer with no delta and packs that no commit names yet.
+    make_branch(&p.store, &p.tag, "b");
+    let off = tuned(&p.store, |t| t.store_index = false);
+    let live = open_branch(&off, "b");
+    for k in 81_000..81_005u64 {
+        live.put(&blob_bytes(k, BLOB)).unwrap();
+    }
+    live.flush().unwrap();
+    let c = round_beside(&p.store, &clock, &CollectOptions::default(), &live);
+    assert_eq!((c.index, c.index_uncovered), (IndexBuild::BelowLimit, 0), "the packs of a live writer: {c:?}");
+    // At its commit and end its packs are no longer of a live writer.
+    put_and_commit(&live, 81_000..81_005u64);
+    live.close().unwrap();
+    let c = gc(&p, &clock);
+    assert_eq!(c.index, IndexBuild::Built, "{c:?}");
+    assert!(c.index_uncovered >= 5, "{c:?}");
+
+    // Two writers with no delta store the same new blob, each in its own
+    // pack, and each keeps it with a snapshot tag, so both packs stay whole
+    // (a snapshot commit names them). A build names one place of each
+    // object; then the other packs hold only objects with a named place.
+    let w1 = Writer::open(&off).unwrap();
+    let w2 = Writer::open(&off).unwrap();
+    let id = w1.put(&blob_bytes(82_000, BLOB)).unwrap();
+    assert_eq!(w2.put(&blob_bytes(82_000, BLOB)).unwrap(), id);
+    for (w, tag) in [(&w1, "dup1"), (&w2, "dup2")] {
+        let root = w.put_node(&node(&[id]), &[(id, 0)]).unwrap();
+        w.publish_with_snapshot(tag, root, 1, b"", &TestRefs).unwrap();
+    }
+    w1.close().unwrap();
+    w2.close().unwrap();
+    let c = gc(&p, &clock);
+    assert_eq!((c.index, c.packs), (IndexBuild::Built, 0), "{c:?}");
+    assert!(c.index_uncovered >= 2, "{c:?}");
+    for _ in 0..2 {
+        let c = gc(&p, &clock);
+        assert_eq!((c.index, c.index_uncovered, c.packs), (IndexBuild::Current, 0, 0), "{c:?}");
     }
 }

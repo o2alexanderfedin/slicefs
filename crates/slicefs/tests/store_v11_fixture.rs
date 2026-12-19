@@ -840,8 +840,10 @@ fn the_first_gc_indexes_a_copy_of_the_fixture() {
 /// of an indexed copy and commits: no delta key. A writer with the index on
 /// then opens the branch and reads that file right: the index does not have
 /// its objects, so the writer falls back to the full read (a LIST of the
-/// packs). A second `slicefs gc` runs with no error, and the branch and every
-/// tag read back after it.
+/// packs). A second `slicefs gc` finds the packs that the index does not
+/// name and builds a new base (D7, owner answer of 2026-12-20). A writable
+/// mount after it reads the branch with no LIST of the packs, and the branch
+/// and every tag read back.
 #[test]
 fn an_old_writer_on_an_indexed_copy_loses_no_data() {
     let manifest = Manifest::read().unwrap();
@@ -873,14 +875,24 @@ fn an_old_writer_on_an_indexed_copy_loses_no_data() {
     compare(&branch, &got, &want).unwrap_or_else(|e| panic!("the branch after the old writer: {e}"));
     assert!(counts.pack_lists >= 1, "the objects of the old writer are found by the full read: {counts:?}");
 
-    // A second gc, and every ref reads back after it: the branch through a
-    // writable mount (its counts are printed: they show whether the index of
-    // the second gc names the objects of the old writer) and a read-only one.
+    // A second gc builds a new base that names the packs of the old writer,
+    // and every ref reads back after it: the branch through a writable mount
+    // with no full read, and through a read-only one.
     let line = gc_line(&app, &store);
     eprintln!("fixture second gc: {line}");
+    assert!(line.starts_with("store index: built "), "the packs of the old writer make the second gc build: {line}");
+    assert_eq!(index_keys(&store), (1, 0), "the new base replaces the old one");
+    let open = count_branch_open(&app, &backend, &store, &branch);
+    eprintln!("fixture branch open after the second gc: {open:?} requests={}", open.requests());
+    assert_eq!((open.table_reads, open.pack_lists, open.packs_listed), (0, 0, 0), "a lazy open: {open:?}");
     let (got, counts) = writable_listing(&app, &backend, &store, &branch);
     eprintln!("fixture lazy mount after the second gc: {counts:?} requests={}", counts.requests());
     compare(&branch, &got, &want).unwrap_or_else(|e| panic!("the branch after the second gc: {e}"));
+    assert_eq!((counts.pack_lists, counts.packs_listed), (0, 0), "the new base names the objects of the old writer: {counts:?}");
+    // A third gc builds nothing: the base names every pack.
+    let line = gc_line(&app, &store);
+    eprintln!("fixture third gc: {line}");
+    assert_eq!(line, "store index: no build, the index is up to date");
     let got = ref_listing(&app, &store, &branch, "branch", &|_| {}).unwrap_or_else(|e| panic!("{e}"));
     compare(&branch, &got, &want).unwrap_or_else(|e| panic!("the branch after the second gc: {e}"));
     check_tags(&app, &store, &manifest);

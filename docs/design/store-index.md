@@ -71,7 +71,14 @@ Parts that all three layouts share:
 
 - Where: in the round that already has the sorted (id, pack) file, and in both exits of `Collector::run`. `Collector::run` returns early when nothing is condemned and no snapshot object is unnamed. The first GC of a clean store takes that exit, so the index step must run before it.
 - Order: list the index keys first. Then list the packs and read the tables (this is step 3 today). Then build the shard and filter objects from the sorted file, one shard at a time. Then create the round manifest last. Then delete the deltas that the first list showed, and the older rounds. A delta that came later is not deleted.
-- When: build when the store has no base, or when the deltas hold at least a fraction of the base bytes, or when the delta count is above a cap (D7). With a threshold of f x base bytes, the amortized write amplification is 1 + 1/f (derived): 9 at 1/8, 5 at 1/4, 3 at 1/2.
+- When: GC builds a new base in these conditions (D7):
+  - The store has no base.
+  - The round deletes a pack.
+  - The deltas hold at least a fraction of the base bytes.
+  - The number of deltas is above a cap.
+  - A listed pack has an object that the base and the deltas do not name (owner answer of 2026-12-20).
+
+  A writer that writes no delta makes such packs. Examples are a v2.6.0 or v2.7.0 writer, a writer with `Tuning::store_index` off, and a writer that opened before the first base. GC finds these packs from the pack dictionaries of the base runs and of the deltas. For this check, GC reads no location page. An object is named when one of its places is in a pack that a dictionary names. The packs of a live writer do not count, because its next commit writes their delta. After a build, the base names every object. Thus the next round does not build again for this rule. With a threshold of f x base bytes, the amortized write amplification is 1 + 1/f (derived): 9 at 1/8, 5 at 1/4, 3 at 1/2.
 - Delete: no condemn-and-doom pair is necessary. A reader that loses a run treats it as a miss, and a run never comes back under the same key.
 - First build for an old store (D8): the first GC of the new build writes the first base. A store that has no GC run keeps the full read. There is no new command, and there is no build at commit.
 - A GC round is refused while a reader holds the store lock. So a store that always has a read-only mount of a store that this release can only read does not get its first index from the CLI.
