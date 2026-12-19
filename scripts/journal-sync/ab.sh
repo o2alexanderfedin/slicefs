@@ -6,14 +6,17 @@
 # new folder on the local disk. The summary gives the median and min-max of
 # each value over the runs.
 #
-# usage: scripts/journal-sync/ab.sh A_BIN B_BIN [ROUNDS] [OPS] [WORK_DIR]
+# usage: scripts/journal-sync/ab.sh A_BIN B_BIN [ROUNDS] [OPS] [WORK_DIR] [THINK_US]
 #   ROUNDS    runs of each build for each client count (default 6)
 #   OPS       append+sync calls of each client in a run (default 40)
 #   WORK_DIR  where the journals go (default: a new temp folder)
+#   THINK_US  0 (default): each client runs in a closed loop. Else each
+#             client waits a random time before each op (exponential, with
+#             this mean in microseconds). Use about one disk sync time.
 # Output: one raw line per run on stderr, then a table on stdout.
 set -euo pipefail
 a=${1:?A_BIN}; b=${2:?B_BIN}; rounds=${3:-6}; ops=${4:-40}
-work=${5:-$(mktemp -d)}
+work=${5:-$(mktemp -d)}; think=${6:-0}
 mkdir -p "$work"
 raw=$(mktemp)
 trap 'rm -f "$raw"' EXIT
@@ -25,13 +28,13 @@ for r in $(seq 1 "$rounds"); do
       if [ "$side" = A ]; then bin=$a; else bin=$b; fi
       n=$((n + 1))
       dir="$work/run-$n"
-      line=$("$bin" "$dir" "$clients" "$ops")
+      line=$("$bin" "$dir" "$clients" "$ops" "$think")
       rm -rf "$dir"
       echo "side=$side round=$r $line" | tee -a "$raw" >&2
     done
   done
 done
-python3 - "$raw" <<'PY'
+python3 - "$raw" "$think" <<'PY'
 import re, statistics, sys
 rows = {}
 for line in open(sys.argv[1]):
@@ -40,6 +43,7 @@ for line in open(sys.argv[1]):
 def cell(runs, key):
     v = [float(r[key]) for r in runs]
     return f"{statistics.median(v):.1f} ({min(v):.1f}-{max(v):.1f})"
+print(f"Think time (mean): {sys.argv[2]} us")
 print("| Clients | Build | Runs | Syncs/s | mean ms | p50 ms | p99 ms |")
 print("|---|---|---|---|---|---|---|")
 for (clients, side), runs in sorted(rows.items()):
