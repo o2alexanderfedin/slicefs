@@ -18,6 +18,8 @@
 //! - `drop_before` can put a new file in place during a disk sync of the old
 //!   file. The new file is durable as a whole, so the result of the old disk
 //!   sync changes nothing: not the durable position and not the broken flag.
+//! - A disk sync that panics breaks the journal. Each `sync` call that waits
+//!   for it gets an error.
 //! - One process at a time has the journal.
 
 use crate::error::io_err;
@@ -27,7 +29,7 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 const MAGIC: &[u8; 8] = b"slfsjrn1";
 /// The bytes before the first record: magic, floor, CRC.
@@ -159,6 +161,21 @@ pub fn try_lock_brief(file: &File) -> std::result::Result<(), fs::TryLockError> 
     }
 }
 
+/// Ends a disk sync that panics: the journal is broken, and each waiting
+/// `sync` call gets an error and does not wait forever. A disk sync that
+/// returns forgets it.
+struct PanicGuard<'a>(&'a FileJournal);
+
+impl Drop for PanicGuard<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.syncing = false;
+        s.broken = true;
+        drop(s);
+        self.0.synced.notify_all();
+    }
+}
+
 impl FileJournal {
     /// Opens or makes the journal of a directory. Io when another process or
     /// another handle has it (after a wait of at most 200 ms, see
@@ -278,7 +295,9 @@ impl Journal for FileJournal {
         s.syncing = true;
         let (file, next, gen) = (s.file.clone(), s.next, s.gen);
         drop(s);
+        let guard = PanicGuard(self);
         let done = (self.data_sync)(&file);
+        std::mem::forget(guard);
         let mut s = self.state.lock().unwrap();
         s.syncing = false;
         // After a new file came in place, the result is of a file that is
@@ -656,6 +675,40 @@ mod tests {
             assert_eq!(second.join().unwrap().unwrap_err().kind, ErrorKind::Io);
         });
         assert_eq!(gate.calls(), 1, "no disk sync after the failure");
+    }
+
+    #[test]
+    fn a_disk_sync_that_panics_fails_each_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = quick(dir.path());
+        let (started_tx, started) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel::<()>();
+        let (started_tx, go_rx) = (Mutex::new(started_tx), Mutex::new(go_rx));
+        j.data_sync = Box::new(move |_| {
+            started_tx.lock().unwrap().send(()).unwrap();
+            go_rx.lock().unwrap().recv_timeout(BOUND).expect("no go");
+            panic!("the disk sync panics");
+        });
+        j.append(b"a").unwrap();
+        std::thread::scope(|sc| {
+            let first = sc.spawn(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| j.sync())).is_err()
+            });
+            started.recv_timeout(BOUND).expect("no disk sync started");
+            let waiters: Vec<_> = (0..3).map(|_| sc.spawn(|| j.sync())).collect();
+            waiting(&j, 3);
+            go.send(()).unwrap();
+            assert!(first.join().unwrap(), "the panic goes to the caller");
+            for t in waiters {
+                assert_eq!(t.join().unwrap().unwrap_err().kind, ErrorKind::Io);
+            }
+        });
+        let s = j.state.lock().unwrap();
+        assert!(s.broken && !s.syncing && s.waiting == 0);
+        assert_eq!(s.durable, 0);
+        drop(s);
+        assert_eq!(j.sync().unwrap_err().kind, ErrorKind::Io);
+        assert_eq!(j.append(b"b").unwrap_err().kind, ErrorKind::Io);
     }
 
     /// A drop puts a new file in place while the old file has a disk sync.
