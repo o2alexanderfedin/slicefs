@@ -48,9 +48,12 @@ fn short() -> storage_engine::Tuning {
 }
 
 /// The builder of an `App` with the short lease times on the clock `clock`:
-/// every store that the `App` opens waits on it.
+/// every store that the `App` opens waits on it. The stores make no sync call
+/// (`FileSync::Skip`): they are in temporary folders, and no test crashes the
+/// system. With full syncs one test made about 180 of them, at about 20 ms
+/// each on macOS (#712).
 fn manual_builder(clock: &Arc<ManualClock>) -> slicefs::AppBuilder {
-    common::builder(slicefs::Config::default()).tuning(short()).clock(Arc::clone(clock) as Arc<dyn Clock>)
+    common::builder(slicefs::Config::default()).tuning(short()).clock(Arc::clone(clock) as Arc<dyn Clock>).file_sync(slicefs::FileSync::Skip)
 }
 
 /// A collector that gives each round to `inner`. `calls` counts a round when
