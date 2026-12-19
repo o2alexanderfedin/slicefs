@@ -222,11 +222,15 @@ fn snap_bound(c: &Counts) -> u64 {
 /// packs: no LIST of the packs, and the same value requests (the LIST of the
 /// manifest keys, of the delta keys, and of the records of bad copies, which
 /// `badcopy_lists` counts on its own). The branch open reads no table and no
-/// snapshot object. `root create` commits an empty tree: its puts find two
-/// objects that an older commit stored, and the proof of each such hit is one
-/// table read (the same at both sizes). Its snapshot GETs (pages of a filter or
-/// of a run) have a bound that does not depend on the packs. The test of the
-/// store with no gc stays above: there the counts grow.
+/// snapshot object. `root create` reads two small objects that older commits
+/// stored, each in its own pack, and the proof of the place that the index
+/// gives is a read of the table of that pack: 2 table reads at both sizes.
+/// One of the two packs holds the tree nodes of the seed, so its table grows
+/// with the files of the seed (not with the count of packs); above 64 KiB a
+/// table takes two reads (seen at about 40,000 files). The snapshot GETs of
+/// `root create` (pages of a filter or of a run) have a bound that does not
+/// depend on the packs. The test of the store with no gc stays above: there
+/// the counts grow.
 #[test]
 fn root_create_and_branch_open_are_flat_after_gc() -> Result<()> {
     let _dog = watchdog("root_create_and_branch_open_are_flat_after_gc", LIMIT);

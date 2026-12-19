@@ -873,9 +873,14 @@ fn an_old_writer_on_an_indexed_copy_loses_no_data() {
     compare(&branch, &got, &want).unwrap_or_else(|e| panic!("the branch after the old writer: {e}"));
     assert!(counts.pack_lists >= 1, "the objects of the old writer are found by the full read: {counts:?}");
 
-    // A second gc, and every ref reads back after it.
+    // A second gc, and every ref reads back after it: the branch through a
+    // writable mount (its counts are printed: they show whether the index of
+    // the second gc names the objects of the old writer) and a read-only one.
     let line = gc_line(&app, &store);
     eprintln!("fixture second gc: {line}");
+    let (got, counts) = writable_listing(&app, &backend, &store, &branch);
+    eprintln!("fixture lazy mount after the second gc: {counts:?} requests={}", counts.requests());
+    compare(&branch, &got, &want).unwrap_or_else(|e| panic!("the branch after the second gc: {e}"));
     let got = ref_listing(&app, &store, &branch, "branch", &|_| {}).unwrap_or_else(|e| panic!("{e}"));
     compare(&branch, &got, &want).unwrap_or_else(|e| panic!("the branch after the second gc: {e}"));
     check_tags(&app, &store, &manifest);
