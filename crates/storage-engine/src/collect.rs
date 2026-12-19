@@ -893,7 +893,8 @@ impl Collector<'_> {
         let mut after: Option<String> = None;
         let mut n = 0usize;
         loop {
-            let want = (max + 1 - n).min(page_len);
+            // Saturating: `usize::MAX` is a natural value for "no cap".
+            let want = max.saturating_sub(n).saturating_add(1).min(page_len);
             let page = self.store.again(|| self.store.values.list(Space::Index, store_index::DELTA_PREFIX, after.as_deref(), want))?;
             let end = page.len() < want;
             after = page.last().map(|k| k.0.clone());

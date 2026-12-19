@@ -866,7 +866,8 @@ fn list_deltas(store: &Store, max: usize) -> Result<Option<Vec<SnapName>>> {
     let mut keys = 0usize;
     let mut after: Option<String> = None;
     loop {
-        let want = (max + 1 - keys).min(store.t.page.max(1));
+        // Saturating: `usize::MAX` is a natural value for "no cap".
+        let want = max.saturating_sub(keys).saturating_add(1).min(store.t.page.max(1));
         let page = store.again(|| store.values.list(Space::Index, DELTA_PREFIX, after.as_deref(), want))?;
         let end = page.len() < want;
         keys += page.len();

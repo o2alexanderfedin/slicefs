@@ -622,6 +622,27 @@ fn a_flood_of_delta_keys_keeps_a_bounded_list() {
     assert!(names[..5].iter().all(|n| has_snap(&p, *n)));
 }
 
+/// WR-08 of the phase 57 review: `usize::MAX` is a natural value for "no
+/// cap" of the paged key lists (`CollectOptions::index_keep_keys`,
+/// `Tuning::index_keys_max`). It must not overflow: a round keeps every
+/// delta object, and an open of the index reads every delta.
+#[test]
+fn a_key_cap_of_usize_max_does_not_overflow() {
+    let _dog = watchdog("a_key_cap_of_usize_max_does_not_overflow", LIMIT);
+    let (p, clock) = packed(50);
+    round(&p.store, &clock, &low());
+    let one = entries_of(&p, places(&p)[&p.ids[0]]);
+    let names: Vec<SnapName> = (0..3).map(|k| write_delta(&p.store, origin(700 + k), one.clone()).unwrap().unwrap()).collect();
+    let keep = CollectOptions { index_rebuild_keys: 1000, index_rebuild_part: 1, index_keep_keys: usize::MAX, ..low() };
+    let done = round(&p.store, &clock, &keep);
+    assert_eq!(done.index, IndexBuild::BelowLimit, "{done:?}");
+    assert!(!done.index_keep_full, "{done:?}");
+    assert!(names.iter().all(|n| has_snap(&p, *n)), "each delta object stays");
+    let cfg = IndexCfg { keys_max: usize::MAX, ..IndexCfg::default() };
+    let ix = StoreIndex::open(&p.store, cfg).unwrap().expect("an index with no key cap");
+    assert_eq!(ix.deltas(), 3);
+}
+
 /// D7, owner answer of 2026-12-20: a commit that lands between the LIST of
 /// the delta keys of step 3 and the LIST of the packs has packs in the pack
 /// list of the round and a delta key that step 3 did not list. The coverage
