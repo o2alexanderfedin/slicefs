@@ -257,8 +257,10 @@ longer in the store before you copy the file back.
      <store> <ref>`. See [Branches, tags and pins](roots.md). This also
      removes the other files of the ref.
 
-   A clean scrub now does not show that the bad object is gone. Scrub
-   reads only the objects that a root uses.
+   Then run `slicefs scrub <store>` again. A report shows at most 8 roots in
+   the `via` lines. If the report still shows the object, do step 2 again.
+   A clean scrub does not show that the bad object is gone. Scrub reads only
+   the objects that a root uses.
 3. **Run GC:** `slicefs gc <store>`.
 4. **Make sure that the pack is gone.** On a directory store, this command
    must print nothing:
@@ -269,7 +271,8 @@ longer in the store before you copy the file back.
 
    GC deletes a pack when no root uses an object in it. When at least one
    fifth of a pack is dead, GC copies the live objects to a new pack and
-   deletes the old pack. GC does not copy the bad object. When most of the
+   deletes the old pack. After step 2, no root uses the bad object, so GC
+   does not copy it. When most of the
    pack holds data of other files, the pack stays. Then do step 5.
    Otherwise go to step 6.
 5. **If the pack stays, copy the store.** `slicefs rehash` writes the live
@@ -286,7 +289,9 @@ longer in the store before you copy the file back.
    - The new store needs disk space for all the live data.
    - Rehash refuses a branch that a mount holds. Unmount first.
    - Rehash reads and checks each object. While a root still uses the bad
-     object, rehash stops with exit status 1. Then do step 2 again.
+     object, rehash stops with exit status 1, and the new store is not
+     complete. Then remove that new store, do step 2 again, and run rehash
+     again with a new path.
    - From now on, use the new store.
 6. **Copy the files back and compare them.** Mount the store (or the new
    store). Copy each file from the backup. Unmount, and mount again. Then
@@ -297,13 +302,13 @@ longer in the store before you copy the file back.
 Another way: make a new store from the backup. Use `slicefs store create`,
 `slicefs seed <new store> <backup folder> --name <tag>` and `slicefs root
 clone <new store> <tag> --name <branch>`. A new store has none of the old
-objects.
+objects. It holds only the files of the backup.
 
 What we tested: SliceFS on Linux, a directory store, a damaged chunk and a
 damaged metadata node (the chunk list of a file), and a tag that held the
 file. Each step above gave a file equal to the backup after a new mount. See
 [#719](https://github.com/o2alexanderfedin/slicefs/issues/719). We did not
-test a pin, an S3 store or macOS.
+test a pin, a branch mount with `--root`, an S3 store or macOS.
 
 ### How GC treats a bad object
 
