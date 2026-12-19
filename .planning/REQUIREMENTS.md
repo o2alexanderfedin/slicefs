@@ -7,7 +7,7 @@
 
 ### Branch open at scale (#709)
 
-- [ ] **BOPEN-01**: `root create` and `mount --branch` on a store with N packs make a number of GETs that does not grow with N. A test compares a store with about 100 packs and a store with about 5,000 packs.
+- [x] **BOPEN-01**: `root create` and `mount --branch` on a store with N packs make a number of GETs that does not grow with N. A test compares a store with about 100 packs and a store with about 5,000 packs.
 - [x] **BOPEN-02**: A store made by `v2.6.0` or `v2.7.0` (format 11) opens a branch and writes correctly. The fixture-store test in CI still passes. A new object, if any, is optional, and a store without it has a read path.
 - [x] **BOPEN-03**: Dedup still works after the change: a write of data that is already in an old pack adds no new chunk.
 - [x] **BOPEN-04**: The docs of `--chunk-profile` say that a profile with chunks of 1 MiB or more gives one object for each chunk.
@@ -63,7 +63,7 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| BOPEN-01 | Phase 57 | Pending |
+| BOPEN-01 | Phase 57 | Complete |
 | BOPEN-02 | Phase 57 | Complete |
 | BOPEN-03 | Phase 57 | Complete |
 | BOPEN-04 | Phase 57 | Complete |

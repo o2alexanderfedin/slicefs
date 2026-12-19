@@ -218,3 +218,8 @@ None. Test code only. T-57-30 (old-writer test), T-57-31 (`record`, `same_store`
 - FOUND files: crates/slicefs/tests/branch_open_gets.rs, crates/slicefs/tests/store_v11_fixture.rs, crates/slicefs-cli/tests/rehash_tests.rs.
 - Acceptance greps: each of the 7 test names prints 1; the fixture guard prints `present`.
 - `docs-check summary 57-10-SUMMARY.md b01bc588 HEAD`: ok (no docs page changed).
+
+## Owner answer (2026-12-20)
+
+1. BOPEN-01 is complete. The branch open is flat at 6 requests. `root create` grows only from 19 to 26 requests between 103 and 40,007 packs. F2 (check an object by its hash, not by its pack's whole table) and F3 (scrub reports a damaged index object) are in issue #730.
+2. F1: yes. GC also rebuilds the index when it finds a pack that neither the index nor a delta covers, for example packs of a v2.6.0 or v2.7.0 writer. This changes the rebuild rule D7. The work is in plan 57-11, or a small step before it.
