@@ -142,7 +142,7 @@ Each run (`rehash_with_index`) does these steps and checks:
 1. `record` before the dry run.
 2. `rehash --dry-run`.
 3. `same_store` (this also runs scrub on the source).
-4. The tree of the source files is unchanged. The dry run makes no `sindex/`, because `tree()` lists folders.
+4. The tree of the source files is unchanged, byte for byte (`tree()` lists folders and files, so a new index key or folder fails it). In this matrix `sindex/` exists before the dry run; that a read-only open of a store with no index makes no `sindex/` folder is shown by the existing dry-run tests on stores with no gc (for example `dry_run_changes_nothing_and_reports_an_estimate`).
 5. `copy_and_compare(store, &[])` runs the dry run and the real run, and checks that the source is unchanged, that the copy is done, that the kept refs are the same, that no holder branch is left, that every live ID has the SHA-256 tag, that each kept ref has the same files through its own commit, and that scrub of the copy passes.
 6. The copy has no `sindex/` folder.
 
@@ -193,9 +193,9 @@ Scrub of the source passes with the damaged run object in `snap/`. Scrub does no
 
 ## Findings (not fixed: product behavior and owner-accepted rules)
 
-**F1. An old writer's packs stay out of the index after a gc.** After a commit with no delta (a v2.6.0 or v2.7.0 writer, or `store_index` off), the next `slicefs gc` prints `store index: no build, the index is up to date`. By D7 a round rebuilds only for a doomed pack, for no base, or for enough deltas. The index then does not name the new packs, and each lazy open that needs their objects is a full read (1 pack LIST each time) until a later rebuild. The data is safe; the cost is a full read. A round lists all packs already, so a possible fix is to rebuild when the pack list has a pack that neither the base nor a delta names. This is a change of the D7 rule and is for the owner or for 57-11.
+**F1. An old writer's packs stay out of the index after a gc.** After a commit with no delta (a v2.6.0 or v2.7.0 writer, or `store_index` off), the next `slicefs gc` prints `store index: no build, the index is up to date`. By D7 a round rebuilds only for a doomed pack, for no base, or for enough deltas. The index then does not name the new packs, and each lazy open that needs their objects is a full read (1 pack LIST each time) until a later rebuild. The data is safe; the cost is a full read. Measured here only on the fixture (1 pack LIST of 6 packs, the same counts before and after the second gc); the cost at 5,000 packs is not measured here (engine row of 57-05: 203 table reads at 203 packs). After one commit by a v2.6.0 or v2.7.0 writer, a `mount --branch` of that branch is a full read again until a rebuild, while gc prints "up to date". The old-binaries run of 57-11 will meet this. A round lists all packs already, so a possible fix is to rebuild when the pack list has a pack that neither the base nor a delta names. This is a change of the D7 rule and is for the owner or for 57-11.
 
-**F2. The proof read of an index hit reads the whole table of the pack.** For `root create` this is one GET of a 253-byte pack and one of a 64 KiB table, and two GETs (161 KiB) at about 40,000 seed files, for a 10-byte object. The read path could check the object by its hash (`pack::verified` already does this check) and skip the table read for a read. A put that dedups still needs a proof. This changes rule C2 of the research; owner decision.
+**F2. The proof read of an index hit reads the whole table of the pack (observed in the trace; the calling code was not traced).** For `root create` this is one GET of a 253-byte pack and one of a 64 KiB table, and two GETs (161 KiB) at about 40,000 seed files, for a 10-byte object. The read path could check the object by its hash (`pack::verified` already does this check) and skip the table read for a read. A put that dedups still needs a proof. This changes rule C2 of the research; it is a question for the owner, not a measured fix.
 
 **F3. Scrub does not report a damaged index object.** With a run object changed in `snap/`, scrub of the source passes. The index is advisory, so this is not data loss, but an operator does not see the damage.
 
@@ -210,7 +210,7 @@ None.
 
 ## Threat Flags
 
-None. Test code only. T-57-30 (old-writer test), T-57-31 (`record` and `same_store` and `tree()` around each dry run, with each index state) and T-57-32 (temp copies only, the fixture guard) are covered as the plan says.
+None. Test code only. T-57-30 (old-writer test), T-57-31 (`record`, `same_store` and `tree()` around each dry run, with each index state; no index folder made by a read-only open is shown by the existing dry-run tests on stores with no index) and T-57-32 (temp copies only, the fixture guard) are covered as the plan says.
 
 ## Self-Check: PASSED
 

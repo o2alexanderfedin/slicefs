@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 3
+open_count: 4
 waived_count: 0
 fixed_count: 2
-total_count: 5
-last_updated: 2026-12-06T01:09:22.023Z
+total_count: 6
+last_updated: 2026-12-19T14:32:31.123Z
 ---
 
 # Broken Windows Ledger
@@ -20,6 +20,7 @@ last_updated: 2026-12-06T01:09:22.023Z
 | 3 | 34 | deviation | docs/user/roots.md |  | roots.md 'At the unmount' (34-06 interim: unmount keeps the temp ref) becomes false at 34-07; 34-07 must replace it and add the unmount clause to the --temp help in cli.rs | fixed |  | 2026-12-01T09:48:10.784Z | 2026-12-01T10:24:38.253Z |
 | 4 | 34 | deviation | docs/user/roots.md |  | 34-07: roots.md 'At the unmount' says a kept temp ref (a mount that did not end cleanly) has no end time, and the kept-ref note has no end-time clause; 34-08 (sweep_temp_refs) must change both texts | fixed |  | 2026-12-01T10:24:38.716Z | 2026-12-01T11:16:09.123Z |
 | 5 | 41 | skipped-test | crates/slicefs-cli/tests/temp_branch_tests.rs |  | 41-20: a_crashed_temp_mount_is_removed_by_the_expiry_sweep is ignored (needs plan 41-35 liveness proof); the sweep, root keep and root delete treat the lease of a killed temp mount as live | open |  | 2026-12-06T01:09:22.023Z |  |
+| 6 | 57 | unmet-truth | crates/slicefs/tests/branch_open_gets.rs |  | 57-10: root create after gc is bounded but not equal at about 100 and 5,000 packs (snapshot GETs 4 vs 7-9; table reads 2, 3 at 40,007 packs); BOPEN-01 waits for the owner | open |  | 2026-12-19T14:32:31.123Z |  |
 
 ````json
 [
@@ -87,6 +88,19 @@ last_updated: 2026-12-06T01:09:22.023Z
     "recorded_at": "2026-12-06T01:09:22.023Z",
     "resolved_at": null,
     "milestone": "v2.5"
+  },
+  {
+    "id": 6,
+    "kind": "unmet-truth",
+    "phase": "57",
+    "file": "crates/slicefs/tests/branch_open_gets.rs",
+    "line": null,
+    "description": "57-10: root create after gc is bounded but not equal at about 100 and 5,000 packs (snapshot GETs 4 vs 7-9; table reads 2, 3 at 40,007 packs); BOPEN-01 waits for the owner",
+    "status": "open",
+    "reason": "",
+    "recorded_at": "2026-12-19T14:32:31.123Z",
+    "resolved_at": null,
+    "milestone": "v2.8"
   }
 ]
 ````
