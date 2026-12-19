@@ -547,10 +547,13 @@ impl<'a> RunWriter<'a> {
 
 /// The sizes of the reader of a store index. The defaults are small and fixed:
 /// the RAM of an index is at most `open_runs * page_cache` bytes of pages,
-/// the roots of the open runs, `filter_cache` bytes of filter pages, and
-/// about `delta_cache` bytes of delta pages (at least one page for each
-/// delta) with the roots of the deltas. The filters and the deltas are on
-/// the local disk.
+/// the roots of the open runs, and `filter_cache` bytes of filter pages. Each
+/// listed delta that reads adds `max(delta_cache / deltas, 16 KiB)` bytes of
+/// pages and its roots, a delta of at most 64 KiB is whole in RAM, and each
+/// holds one open file. So the deltas that an open reads must stay well below
+/// the open-file limit of the process (256 on macOS by default): the cap of
+/// D7 does that (a later plan). The filters and the deltas are on the local
+/// disk.
 #[derive(Clone, Copy, Debug)]
 pub struct IndexCfg {
     /// The most run objects that are open at one time.
@@ -1259,6 +1262,54 @@ mod tests {
         assert_eq!(ix.lookup(&empty).unwrap(), Probe::Miss);
         assert_eq!(ix.run_reads(), 0);
         assert_eq!(StoreIndex::open(&store, IndexCfg::default()).unwrap().unwrap().damaged(), 0);
+    }
+
+    /// Filters of 4 parts in 4 shards: the ids of a shard spread over all
+    /// parts (the shard bits are shifted out), every id is found, and absent
+    /// ids read a run at about the false-positive rate of 10 bits and 7
+    /// probes for each id (0.82%, derived).
+    #[test]
+    fn filters_of_many_parts_answer_at_their_rate() {
+        let (store, _dir) = store();
+        let all = entries(52_224);
+        let num = AtomicU64::new(0);
+        let mut origin = || Ok(Origin { writer: WriterId(7), num: num.fetch_add(1, Ordering::Relaxed) });
+        let mut w = RunWriter::new(&store, 2, &mut origin).unwrap().with_filters(all.len() as u64);
+        for (i, p, l) in &all {
+            w.push(*i, *p, *l).unwrap();
+        }
+        let m = w.finish().unwrap();
+        publish(&store, 1, &m).unwrap();
+        for (k, shard) in m.shards.iter().enumerate() {
+            let name = shard.filter.expect("a filter");
+            assert_eq!(name.len, (4 * PAGE + FILTER_TAIL) as u64, "4 parts");
+            let parts: std::collections::BTreeSet<u64> =
+                all.iter().filter(|e| shard_of(&e.0, 2) == k).map(|e| filter_part(&e.0, 2, 4)).collect();
+            assert_eq!(parts.len(), 4, "shard {k}: the ids spread over all parts");
+        }
+        let ix = StoreIndex::open(&store, IndexCfg::default()).unwrap().unwrap();
+        for (i, p, _) in &all {
+            assert!(matches!(ix.lookup(i).unwrap(), Probe::Found(got, _) if got == *p));
+        }
+        let before = ix.run_lookups();
+        for k in 0..10_000u64 {
+            assert_eq!(ix.lookup(&id(10_000_000 + k)).unwrap(), Probe::Miss);
+        }
+        let false_maybe = ix.run_lookups() - before;
+        eprintln!("store-index filter 10000 absent ids: {false_maybe} run lookups (0.82% = 82 derived)");
+        assert!((30..=160).contains(&false_maybe), "{false_maybe}");
+        assert_eq!((ix.filter_fetches(), ix.damaged()), (4, 0));
+        assert!(ix.filter_cache_bytes() <= IndexCfg::default().filter_cache);
+    }
+
+    #[test]
+    fn shard_bits_give_the_shards_of_the_design_page() {
+        // About 32 MiB for each run: 1, 16, 256 and 2,048 shards at 5K, 10M,
+        // 100M and 1B ids (D4); at most MAX_BITS.
+        let bits = |n: u64| shard_bits(n, SHARD_TARGET);
+        assert_eq!([bits(0), bits(5_037), bits(10_000_000), bits(100_000_000), bits(1_000_000_000)], [0, 0, 4, 8, 11]);
+        assert_eq!(shard_bits(u64::MAX, 1), MAX_BITS);
+        assert_eq!(shard_bits(10, 0), 9, "a target of 0 is 1 byte");
     }
 
     #[test]
