@@ -109,20 +109,6 @@ fn a_sharded_base_with_filters_answers_every_id() {
     assert_eq!(ix.damaged(), 0);
 }
 
-/// The objects of a store whose ids are in `ids` order, with their packs.
-fn entries_of(p: &Packed, ids: &[ObjectId]) -> Vec<(ObjectId, PackName, Loc)> {
-    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().expect("a manifest");
-    let mut out: Vec<_> = ids
-        .iter()
-        .map(|id| match ix.lookup(id).unwrap() {
-            Probe::Found(pack, loc) => (*id, pack, loc),
-            other => panic!("{other:?}"),
-        })
-        .collect();
-    out.sort_by_key(|e| e.0);
-    out
-}
-
 /// A pack name that no pack has, for an entry of a delta.
 fn fake_pack(n: u8) -> PackName {
     let mut key = [0u8; 33];
@@ -171,13 +157,32 @@ fn deltas_are_written_once_and_read_newest_first_before_the_base() {
     // No entry, no object and no key.
     assert_eq!(write_delta(&p.store, origin(30), []).unwrap(), None);
     assert_eq!(delta_keys(&p).len(), 2);
-    // The key of an object that is there, made by another: AlreadyExists.
-    let mut keyed = vec![(p.store.hasher.id(b"keyed"), fake_pack(3), loc())];
-    keyed.sort_by_key(|e| e.0);
+    // The key is there and the object is not (a collector removed it): the
+    // object is written again, and the key, which names it, stays.
+    let keyed = vec![(p.store.hasher.id(b"keyed"), fake_pack(3), loc())];
     let name = write_delta(&p.store, origin(40), keyed.clone()).unwrap().unwrap();
+    p.store.packs.snap_remove(&[name]).unwrap();
+    assert_eq!(write_delta(&p.store, origin(40), keyed).unwrap(), Some(name));
+    assert_eq!(delta_keys(&p).len(), 3);
+    // A key with another value (another writer, or another version of the
+    // key): AlreadyExists, and the value stays.
+    let valued = vec![(p.store.hasher.id(b"other value"), fake_pack(4), loc())];
+    let name = write_delta(&p.store, origin(60), valued.clone()).unwrap().unwrap();
+    p.store.packs.snap_remove(&[name]).unwrap();
     p.store.values.remove(Space::Index, &delta_key(name)).unwrap();
-    storage::swap_sure(&*p.store.values, Space::Index, &delta_key(name), None, b"").unwrap();
-    assert!(matches!(write_delta(&p.store, origin(40), keyed), Err(Error::Store(ref e)) if e.kind == ErrorKind::AlreadyExists));
+    storage::swap_sure(&*p.store.values, Space::Index, &delta_key(name), None, b"x").unwrap();
+    let again = write_delta(&p.store, origin(60), valued);
+    assert!(matches!(again, Err(Error::Store(ref e)) if e.kind == ErrorKind::AlreadyExists), "{again:?}");
+    assert_eq!(p.store.values.get(Space::Index, &delta_key(name)).unwrap().unwrap().0, b"x");
+    p.store.values.remove(Space::Index, &delta_key(name)).unwrap();
+    p.store.packs.snap_remove(&[name]).unwrap();
+    assert_eq!(delta_keys(&p).len(), 3);
+    // Ids out of order, or one id twice: refused, and nothing is written.
+    let (a, b) = (first[0], first[1]);
+    for bad in [vec![b, a], vec![a, a]] {
+        assert!(matches!(write_delta(&p.store, origin(50), bad), Err(Error::BadInput(_))));
+    }
+    assert_eq!(delta_keys(&p).len(), 3);
 
     let (ix, open) = p.counting.count(|| StoreIndex::open(&p.store, IndexCfg::default()).unwrap().expect("a manifest"));
     assert_eq!(open.value_lists, 2, "the manifest key and the delta keys: {open:?}");
@@ -279,7 +284,7 @@ fn a_hostile_filter_is_no_filter() {
     junk.iter_mut().enumerate().for_each(|(i, b)| *b = (i * 7) as u8);
     let cases: Vec<(&str, Vec<u8>, bool)> = vec![
         ("cut by one byte", good[..len - 1].to_vec(), false),
-        ("cut by one page", good[4096..].to_vec(), true),
+        ("one page more", [vec![0u8; 4096], good.clone()].concat(), true),
         ("no page", good[len - FILTER_TAIL..].to_vec(), false),
         ("role 3", retail(&good, |t| t[1] = 3), true),
         ("version 2", retail(&good, |t| t[0] = 2), true),
@@ -362,8 +367,8 @@ fn a_hostile_run_or_manifest_gives_no_wrong_answer() {
 /// Delta keys that do not read are skipped and the good deltas are read: a
 /// key that does not parse (not counted), and a key whose length field does
 /// not fit its object, that names no object, that names a filter object or
-/// an ordinary snapshot object, or whose object is cut short (each counted
-/// one time).
+/// an ordinary snapshot object, whose object is cut short, or whose object
+/// has a page with a bad hash (each counted one time).
 #[test]
 fn a_hostile_delta_is_skipped() {
     let _dog = watchdog("a_hostile_delta_is_skipped", LIMIT);
@@ -379,21 +384,29 @@ fn a_hostile_delta_is_skipped() {
     let missing = SnapName { key: PackKey([3; 33]), len: good.len };
     let bytes = object(&p, good);
     let cut = put_object(&p, &bytes[..bytes.len() - 1]);
+    // A page with a bad hash: the object opens, and the lookup finds the
+    // damage (the first page starts right after the 64-byte head).
+    let mut paged = bytes.clone();
+    paged[70] ^= 0xff;
+    let paged = put_object(&p, &paged);
     // An ordinary snapshot object with one location.
     let mut b = SnapshotBuilder::new(&p.store.scratch, p.store.hasher, SnapshotCfg { page_bytes: RUN_PAGE_BYTES, ..p.store.t.snapshot }, origin(2)).unwrap();
     b.add_location(id, ObjectId(fake_pack(8).key.0), 4096, loc()).unwrap();
     let spool = b.finish().unwrap();
     let plain = SnapName { key: PackKey(spool.key.0), len: spool.len };
     p.store.packs.snap_write(plain, spool.file()).unwrap();
-    for name in [longer, shorter, missing, cut, plain, base.shards[0].filter.unwrap()] {
+    for name in [longer, shorter, missing, cut, plain, base.shards[0].filter.unwrap(), paged] {
         key(name);
     }
     let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
-    assert_eq!(ix.deltas(), 7, "the keys that parse");
+    assert_eq!(ix.deltas(), 8, "the keys that parse");
+    // The id is in the good delta and in the delta with the bad page; the
+    // order of the two is by their keys (same origin number 1).
     assert_eq!(ix.lookup(&id).unwrap(), Probe::Found(fake_pack(7), loc()));
-    assert_eq!(ix.damaged(), 6, "each delta that does not read, one time");
     all_found(&p, &ix, "after hostile deltas");
-    assert_eq!(ix.damaged(), 6);
+    assert_eq!(ix.lookup(&id).unwrap(), Probe::Found(fake_pack(7), loc()));
+    assert_eq!(ix.damaged(), 7, "each delta that does not read, one time");
+    assert_eq!(ix.delta_fetches(), 8, "each delta is fetched one time");
 }
 
 /// The objects of an older build (runs and filters) are collected by a later

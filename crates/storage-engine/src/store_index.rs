@@ -104,6 +104,9 @@ const SHARD_BYTES: usize = 2 * NAME_BYTES;
 pub const MANIFEST_PREFIX: &str = "m-";
 /// The prefix of the keys of the commit deltas.
 pub const DELTA_PREFIX: &str = "d-";
+/// The most delta keys that one open lists: one LIST page. (The cap of D7
+/// and the fall back above it come with a later plan.)
+pub const DELTA_LIST: usize = 1000;
 /// The default target size of a shard run (D4): a build picks `bits` so that
 /// a run is about this size.
 pub const SHARD_TARGET: u64 = 32 << 20;
@@ -544,8 +547,10 @@ impl<'a> RunWriter<'a> {
 
 /// The sizes of the reader of a store index. The defaults are small and fixed:
 /// the RAM of an index is at most `open_runs * page_cache` bytes of pages,
-/// the roots of the open runs, and `filter_cache` bytes of filter pages. The
-/// filters are on the local disk.
+/// the roots of the open runs, `filter_cache` bytes of filter pages, and
+/// about `delta_cache` bytes of delta pages (at least one page for each
+/// delta) with the roots of the deltas. The filters and the deltas are on
+/// the local disk.
 #[derive(Clone, Copy, Debug)]
 pub struct IndexCfg {
     /// The most run objects that are open at one time.
@@ -554,11 +559,13 @@ pub struct IndexCfg {
     pub page_cache: usize,
     /// The bytes of the one page cache of all filters of the handle.
     pub filter_cache: usize,
+    /// The bytes of the page caches of all deltas of the handle.
+    pub delta_cache: usize,
 }
 
 impl Default for IndexCfg {
     fn default() -> Self {
-        IndexCfg { open_runs: 8, page_cache: 1 << 20, filter_cache: 1 << 20 }
+        IndexCfg { open_runs: 8, page_cache: 1 << 20, filter_cache: 1 << 20, delta_cache: 1 << 20 }
     }
 }
 
@@ -622,6 +629,58 @@ pub struct StoreIndex {
     filter_no: AtomicU64,
     /// The lookups that read a run.
     run_lookups: AtomicU64,
+    /// The delta objects that the open listed.
+    delta_names: Vec<SnapName>,
+    /// The deltas that read, newest first, after the first lookup.
+    deltas: Mutex<Option<Arc<[Arc<SnapFile>]>>>,
+    /// The reads of delta objects from the backend.
+    delta_reads: Arc<AtomicU64>,
+}
+
+/// The delta objects whose keys a LIST of the store gives (at most
+/// [`DELTA_LIST`]). A key that does not parse is skipped.
+fn list_deltas(store: &Store) -> Result<Vec<SnapName>> {
+    let list = store.again(|| store.values.list(Space::Index, DELTA_PREFIX, None, DELTA_LIST))?;
+    Ok(list.into_iter().filter_map(|(key, _)| parse_delta_key(&key)).collect())
+}
+
+/// Writes the delta of one commit (D6): one unsharded run object of
+/// `entries`, which come in strictly rising order of the id, with `origin`,
+/// and then its create-once key (D2). The value of the key is empty: its text
+/// names the object. `None` with no entry: nothing is written.
+/// `AlreadyExists` when the object is there (an origin is used one time), or
+/// when the key is there with another value. A key that is there with the
+/// same (empty) value names this object, so that is no error. A key that
+/// fails leaves an object that no key names, which the collector removes
+/// when the origin is below the floor of its writer.
+pub fn write_delta(store: &Store, origin: Origin, entries: impl IntoIterator<Item = (ObjectId, PackName, Loc)>) -> Result<Option<SnapName>> {
+    let cfg = SnapshotCfg { page_bytes: RUN_PAGE_BYTES, ..store.t.snapshot };
+    let mut builder: Option<SnapshotBuilder> = None;
+    let mut last: Option<ObjectId> = None;
+    for (id, pack, loc) in entries {
+        if last.is_some_and(|l| l >= id) {
+            return Err(bad("the ids of a store index delta are not in rising order"));
+        }
+        last = Some(id);
+        let b = match &mut builder {
+            Some(b) => b,
+            None => builder.insert(SnapshotBuilder::new(&store.scratch, store.hasher, cfg, origin)?.with_role(ROLE_INDEX_RUN)),
+        };
+        b.add_location(id, ObjectId(pack.key.0), pack.len, loc)?;
+    }
+    let Some(b) = builder else {
+        return Ok(None);
+    };
+    let spool = b.finish()?;
+    let name = SnapName { key: PackKey(spool.key.0), len: spool.len };
+    store.packs.snap_write(name, spool.file())?;
+    match storage::swap_sure(&*store.values, Space::Index, &delta_key(name), None, &[]) {
+        Ok(_) => Ok(Some(name)),
+        Err(e) if e.kind == ErrorKind::CasConflict => {
+            Err(storage::StoreError::new(ErrorKind::AlreadyExists, "the key of a store index delta").into())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// True for an error that says that an object is gone or damaged.
@@ -635,14 +694,21 @@ fn is_damage(e: &Error) -> bool {
 
 impl StoreIndex {
     /// Opens the newest manifest of the store: one LIST and one GET of a
-    /// value, and no read of a run. `None` when the store has no manifest.
+    /// value, then one LIST of the delta keys, and no read of a run or a
+    /// delta. `None` when the store has no manifest (and then no delta is
+    /// listed).
     pub fn open(store: &Store, cfg: IndexCfg) -> Result<Option<StoreIndex>> {
-        Ok(newest(store)?.map(|(number, manifest)| StoreIndex::of(store, cfg, number, manifest)))
+        let Some((number, manifest)) = newest(store)? else {
+            return Ok(None);
+        };
+        let deltas = list_deltas(store)?;
+        Ok(Some(StoreIndex::of(store, cfg, number, manifest, deltas)))
     }
 
     /// The newest manifest when its build number is above `than`: one LIST,
-    /// and a GET of the value only when it is newer. `None` otherwise (also
-    /// when the newest manifest does not read).
+    /// and a GET of the value and a LIST of the delta keys only when it is
+    /// newer. `None` otherwise (also when the newest manifest does not
+    /// read).
     pub fn open_newer(store: &Store, cfg: IndexCfg, than: u64) -> Result<Option<StoreIndex>> {
         let Some((key, number)) = newest_key(store)? else {
             return Ok(None);
@@ -653,10 +719,14 @@ impl StoreIndex {
         let Some((value, _)) = store.get(Space::Index, &key)? else {
             return Ok(None);
         };
-        Ok(Manifest::from_bytes(&value).map(|m| StoreIndex::of(store, cfg, number, m)))
+        let Some(manifest) = Manifest::from_bytes(&value) else {
+            return Ok(None);
+        };
+        let deltas = list_deltas(store)?;
+        Ok(Some(StoreIndex::of(store, cfg, number, manifest, deltas)))
     }
 
-    fn of(store: &Store, cfg: IndexCfg, number: u64, manifest: Manifest) -> StoreIndex {
+    fn of(store: &Store, cfg: IndexCfg, number: u64, manifest: Manifest, delta_names: Vec<SnapName>) -> StoreIndex {
         let dead = (0..manifest.shards.len()).map(|_| AtomicBool::new(false)).collect();
         StoreIndex {
             store: store.clone(),
@@ -672,7 +742,21 @@ impl StoreIndex {
             filter_fetches: AtomicU64::new(0),
             filter_no: AtomicU64::new(0),
             run_lookups: AtomicU64::new(0),
+            delta_names,
+            deltas: Mutex::new(None),
+            delta_reads: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// The delta objects that the open listed (also those that do not read).
+    pub fn deltas(&self) -> usize {
+        self.delta_names.len()
+    }
+
+    /// The reads of delta objects from the backend since the open: one GET
+    /// for each delta, at the first lookup.
+    pub fn delta_fetches(&self) -> u64 {
+        self.delta_reads.load(Ordering::Relaxed)
     }
 
     /// The fetches of filter objects from the backend since the open: one
@@ -735,6 +819,9 @@ impl StoreIndex {
     /// answers [`Probe::Miss`] with no request. An error of the backend is an
     /// error.
     pub fn lookup(&self, id: &ObjectId) -> Result<Probe> {
+        if let Some(found) = self.in_deltas(id)? {
+            return Ok(found);
+        }
         let shard = shard_of(id, self.manifest.bits);
         let Some(name) = self.manifest.shards[shard].run else {
             return Ok(Probe::Miss);
@@ -760,6 +847,63 @@ impl StoreIndex {
             Ok(None) => Ok(Probe::Miss),
             Err(e) if is_damage(&e) => Ok(self.lose(shard)),
             Err(e) => Err(e),
+        }
+    }
+
+    /// The entry of `id` in the deltas, newest first. A delta that is gone or
+    /// damaged is dropped and counted; it does not make a shard dead.
+    fn in_deltas(&self, id: &ObjectId) -> Result<Option<Probe>> {
+        if self.delta_names.is_empty() {
+            return Ok(None);
+        }
+        let deltas = self.open_deltas()?;
+        for delta in deltas.iter() {
+            match delta.reader.location(id) {
+                Ok(Some((key, len, loc))) => return Ok(Some(Probe::Found(PackName { key: PackKey(key.0), len }, loc))),
+                Ok(None) => {}
+                Err(e) if is_damage(&e) => self.drop_delta(delta),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The deltas that read, newest first: each is read whole one time (one
+    /// GET) at the first call. The order is by the number of the origin, the
+    /// highest first, then by the key: the numbers of one writer rise, and
+    /// those of two writers do not say which is newer. An error of the
+    /// backend is an error, and a later lookup tries again.
+    fn open_deltas(&self) -> Result<Arc<[Arc<SnapFile>]>> {
+        let mut state = self.deltas.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(open) = &*state {
+            return Ok(Arc::clone(open));
+        }
+        let cache = (self.cfg.delta_cache / self.delta_names.len()).max(RUN_PAGE_BYTES);
+        let mut open = Vec::with_capacity(self.delta_names.len());
+        let mut damaged = 0;
+        for name in &self.delta_names {
+            match SnapFile::open_with(&self.store, *name, cache, Some(Arc::clone(&self.delta_reads))) {
+                Ok(f) if f.reader.role() == ROLE_INDEX_RUN => open.push((f.reader.origin(), *name, Arc::new(f))),
+                Ok(_) => damaged += 1,
+                Err(e) if is_damage(&e) => damaged += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        self.damaged.fetch_add(damaged, Ordering::Relaxed);
+        open.sort_by(|a, b| b.0.num.cmp(&a.0.num).then(b.0.writer.cmp(&a.0.writer)).then(a.1.key.cmp(&b.1.key)));
+        let open: Arc<[Arc<SnapFile>]> = open.into_iter().map(|(_, _, f)| f).collect();
+        *state = Some(Arc::clone(&open));
+        Ok(open)
+    }
+
+    /// Drops a delta that gave damage at a lookup, and counts it.
+    fn drop_delta(&self, delta: &Arc<SnapFile>) {
+        let mut state = self.deltas.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(open) = &*state
+            && open.iter().any(|d| Arc::ptr_eq(d, delta))
+        {
+            *state = Some(open.iter().filter(|d| !Arc::ptr_eq(d, delta)).cloned().collect());
+            self.damaged.fetch_add(1, Ordering::Relaxed);
         }
     }
 

@@ -1462,3 +1462,57 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> NodeIds<'_, R> {
         Ok(self.r.advance(&mut self.c)?.map(|(id, _, _)| id))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_core::hash::DEFAULT_HASHER;
+
+    /// The bytes of an object of one location, of `role`.
+    fn object(role: u8) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SnapshotCfg { page_bytes: 4096, ..SnapshotCfg::default() };
+        let origin = Origin { writer: WriterId(1), num: 2 };
+        let mut b = SnapshotBuilder::new(dir.path(), DEFAULT_HASHER, cfg, origin).unwrap().with_role(role);
+        let loc = Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 };
+        b.add_location(DEFAULT_HASHER.id(b"a"), DEFAULT_HASHER.id(b"pack"), 4096, loc).unwrap();
+        let spool = b.finish().unwrap();
+        let mut bytes = vec![0u8; spool.len as usize];
+        spool.read_at(0, &mut bytes).unwrap();
+        bytes
+    }
+
+    fn open(bytes: &[u8]) -> Result<u8> {
+        let read = |off: u64, buf: &mut [u8]| -> Result<()> {
+            buf.copy_from_slice(&bytes[off as usize..off as usize + buf.len()]);
+            Ok(())
+        };
+        Ok(SnapshotReader::open(read, bytes.len() as u64, DEFAULT_HASHER)?.role())
+    }
+
+    /// A run of the store index has the version byte 1 in its head; the other
+    /// roles have 0 there, as before. A run of another version, with a tail
+    /// hash that fits it, does not read: this build does not know its form.
+    #[test]
+    fn a_run_has_a_version_byte_and_another_version_does_not_read() {
+        for role in [ROLE_SNAP, ROLE_LIST_INDEX, ROLE_LIST_PAGE] {
+            let b = object(role);
+            assert_eq!((b[H_ROLE], b[H_VERSION]), (role, 0));
+            assert_eq!(open(&b).unwrap(), role);
+        }
+        let mut run = object(ROLE_INDEX_RUN);
+        assert_eq!((run[H_ROLE], run[H_VERSION]), (ROLE_INDEX_RUN, INDEX_RUN_VERSION));
+        assert_eq!(open(&run).unwrap(), ROLE_INDEX_RUN);
+        // Version 2, with the tail hash of the changed head.
+        run[H_VERSION] = 2;
+        let at = run.len() - TAIL;
+        let roots_start = u64_at(&run[at..], 16) as usize;
+        let mut check = blake3::Hasher::new();
+        check.update(&run[..HEAD]);
+        check.update(&run[roots_start..at]);
+        check.update(&run[at..at + T_HASH]);
+        let hash = check.finalize();
+        run[at + T_HASH..at + T_MAGIC].copy_from_slice(&hash.as_bytes()[..16]);
+        assert!(matches!(open(&run), Err(Error::Store(e)) if e.kind == storage::ErrorKind::Corrupt));
+    }
+}

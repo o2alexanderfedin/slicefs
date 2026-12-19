@@ -130,7 +130,7 @@ fn indexed_open_is_flat() {
             assert_eq!(c.pack_gets, 0, "{path} at {n}: {c:?}");
             assert_eq!(c.pack_lists, 0, "{path} at {n}: {c:?}");
             assert_eq!(c.packs_listed, 0, "{path} at {n}: {c:?}");
-            assert_eq!(c.value_lists, 1, "{path} at {n}: one LIST of the manifest key");
+            assert_eq!(c.value_lists, 2, "{path} at {n}: one LIST of the manifest key and one of the delta keys");
         }
         seen.push((packs, create, mount));
     }

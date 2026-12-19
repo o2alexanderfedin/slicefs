@@ -94,7 +94,7 @@ fn gc_builds_the_index_and_a_branch_open_uses_it() {
     assert_eq!(open.pack_gets, 0);
     assert_eq!(open.pack_lists, 0, "no pack LIST");
     assert_eq!(open.snap_gets, 0, "no run is read at the open");
-    assert_eq!(open.value_lists, 1, "one LIST of the manifest key");
+    assert_eq!(open.value_lists, 2, "one LIST of the manifest key and one of the delta keys");
     assert_eq!(open.value_gets, 3, "the branch record, gc/state and the manifest");
 
     // A put of a chunk of an old pack: the index names the pack, its table is
@@ -311,7 +311,9 @@ fn a_lost_run_is_found_again_through_a_newer_manifest() {
     let (id, c) = p.counting.count(|| w.put(&blob_bytes(11, BLOB)).unwrap());
     assert_eq!(id, p.ids[11]);
     assert_eq!(w.index_losses(), 1);
-    assert_eq!((c.table_reads, c.pack_lists, c.value_lists), (1, 0, 1), "the new run answers: {c:?}");
+    // The LIST of the manifest keys, and the LIST of the delta keys of the
+    // new handle.
+    assert_eq!((c.table_reads, c.pack_lists, c.value_lists), (1, 0, 2), "the new run answers: {c:?}");
     assert!(w.is_lazy());
     assert_eq!(w.store_index().unwrap().number(), 1, "the writer has the new manifest");
     w.close().unwrap();
