@@ -216,6 +216,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 57]: 57-09: index_keys_max 640; deltas of a handle share one scratch file (one open file); RAM of deltas at most about 50 MiB
 - [Phase 57]: 57-09: a lookup reads the filter tail once and only its 4 KiB filter page; runs read by ranges; single flight for each page
 - [Phase 57]: 57-09: adopt_older keeps the indexed path (R15); a GC round keeps at most 10,000 delta keys
+- [Phase 57]: 2026-12-19: origin/develop merged into phase 57 (#718/#721 journal shared sync, #722/#726 docs, #719 bad copies #723/#725/#726); sindex/ and badcopy/ are both lazy spaces (made by the first key write)
+- [Phase 57]: 2026-12-19: #719 rule applied to the store index: the index build skips a known bad copy when the id has another copy (with only bad copies it names the first); a lazy branch open reads the badcopy/ records (one LIST), so a put does not dedup to a recorded bad copy that the index names
 
 ### Pending Todos
 
