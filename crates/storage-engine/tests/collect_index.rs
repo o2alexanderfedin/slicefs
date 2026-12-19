@@ -621,3 +621,43 @@ fn a_flood_of_delta_keys_keeps_a_bounded_list() {
     assert!(!done.index_keep_full, "{done:?}");
     assert!(names[..5].iter().all(|n| has_snap(&p, *n)));
 }
+
+/// D7, owner answer of 2026-12-20: a commit that lands between the LIST of
+/// the delta keys of step 3 and the LIST of the packs has packs in the pack
+/// list of the round and a delta key that step 3 did not list. The coverage
+/// check lists the delta keys one more time, finds that delta, and builds
+/// nothing. The delta key stays for a later merge.
+#[test]
+fn a_commit_between_the_key_list_and_the_pack_list_makes_no_build() {
+    let _dog = watchdog("a_commit_between_the_key_list_and_the_pack_list_makes_no_build", LIMIT);
+    let (p, clock) = packed(50);
+    assert_eq!(round(&p.store, &clock, &low()).index, IndexBuild::Built);
+    let s = p.store.clone();
+    let mut done = false;
+    let hs = hooked(
+        &p,
+        Box::new(move |space, prefix| {
+            if done || space != Space::Index || prefix != "d-" {
+                return;
+            }
+            done = true;
+            // A tag writer on an indexed store writes a delta at its tag.
+            let w = Writer::open(&s).unwrap();
+            assert!(w.writes_deltas());
+            let ids: Vec<ObjectId> = (90_000..90_004u64).map(|k| w.put(&blob_bytes(k, BLOB)).unwrap()).collect();
+            let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+            let root = w.put_node(&node(&ids), &refs).unwrap();
+            w.publish("late", root, 1, b"").unwrap();
+            assert_eq!(w.delta_writes(), 1);
+            w.close().unwrap();
+        }),
+    );
+    let c = round(&hs, &clock, &low());
+    assert_eq!((c.index, c.index_deltas, c.index_uncovered), (IndexBuild::Current, 0, 0), "{c:?}");
+    let keys = p.store.values.list(Space::Index, "d-", None, 100).unwrap();
+    assert_eq!(keys.len(), 1, "the delta of the late tag stays: {keys:?}");
+    // The next round lists that delta: below the limits (the bytes rule at
+    // the whole base), and no build.
+    let c = round(&p.store, &clock, &CollectOptions { index_rebuild_part: 1, ..low() });
+    assert_eq!((c.index, c.index_deltas, c.index_uncovered), (IndexBuild::BelowLimit, 1, 0), "{c:?}");
+}

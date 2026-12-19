@@ -132,7 +132,7 @@ GC is the only process that builds and merges the index. A GC round does these s
 5. **Build.** It writes one run and one filter for each shard from the sorted file of the round, one shard at a time. It leaves out the packs that it dooms and the places that are not durable for sure. It names a bad copy (#719) only when the object has no other copy. Then it writes the manifest key last, after a swap of `gc/state` that proves that this collector still owns the round.
 6. **Delete.** After the manifest, it removes the delta keys that step 1 listed and the older manifest keys, then the objects that they name. A key goes before its object, so a crash leaves an object with no key, which a later round collects. An object goes only when it reads as an index object and no live commit names it. A delta that came after the list of step 1 stays. A round with no build also removes an older base that an earlier round left.
 
-A writer that writes no delta makes packs that the index does not name: a v2.6.0 or v2.7.0 writer, a writer with `Tuning::store_index` off, and a writer that opened before the first base. GC finds them from the pack dictionaries of the base runs and of the listed deltas. It reads no location page for this. An object is named when one of its places is in a pack that a dictionary names. The packs of a live writer do not count, because its next commit writes their delta. When packs are left, GC lists the delta keys again. This finds the delta of a commit that came between the key list and the pack list. After a build the base names every object, so the next round does not build again for this rule. In each round with no other reason to build, the check costs one open and the dictionary pages of each base run and of each listed delta. A damaged base run names no pack, so it makes GC build.
+A writer that writes no delta makes packs that the index does not name: a v2.6.0 or v2.7.0 writer, a writer with `Tuning::store_index` off, and a writer that opened before the first base. GC finds them from the pack dictionaries of the base runs and of the listed deltas. It reads no location page for this. An object is named when one of its places is in a pack that a dictionary names. The packs of a live writer do not count, because its next commit writes their delta. When packs are left, GC lists the delta keys again. This finds the delta of a commit that came between the key list and the pack list. After a build the base names every object, so the next round does not build again for this rule. In each round with no other reason to build, the check costs one open and the dictionary pages of each base run and of each listed delta. A dictionary entry is there only when its pack has at least one object in its shard. Thus the dictionaries hold at most one entry of 41 bytes for each object. A round already reads the pack tables (46 bytes for each object), and this check reads less than that. At 1B objects in packs of 16,384 objects (`Tuning::pack_objects`) and 2,048 shards, the dictionaries hold about 125M entries (derived). That is 5.1 GB before compression, against 46 GB of tables. A base run that is gone names no pack. A base run whose tail or dictionary does not read names no pack either. Thus such a run makes GC build. This check does not find damage that is only in a location page.
 
 `slicefs gc` prints one `store index:` line. [roots.md](../user/roots.md) lists the lines and what they mean.
 
@@ -162,7 +162,7 @@ Engine level (plan 57-05, the open step only):
 | `root create` and `mount --branch` | none | 5,001 | 5,001 | 1 | 5,005 |
 | `root create` and `mount --branch` | built by one GC round | 101 and 5,001 | 0 | 0 | 4 |
 
-The badcopy LIST of #719 came later. It adds 1 LIST to each open.
+Two LISTs came later: the LIST of the delta keys (plan 57-09) and the LIST of the records of bad copies (#719). Thus an indexed open now makes 6 requests (see the next table).
 
 Through `App` (plan 57-10, files of 5,000 bytes, one pack each):
 
@@ -193,6 +193,8 @@ The first commit after a lazy open (plan 57-09, D13): K = 1,000 one-entry object
 The cost follows the objects of the commit, not the packs of the store. Only the run GETs grow with the pages of the run that the ids touch.
 
 A writer that writes no delta (plan 57-11, 200 one-entry packs and 10 new objects): before the next GC round, a lazy writer needs the full refresh for those objects (228 requests, 212 table reads). The next round builds a new base. After it, the branch open makes 6 requests and no table read, and the reads of the 10 objects make no pack LIST.
+
+A GC round with no build (100 one-entry packs, the pack of the tag, and 1 shard) made 2 snapshot GETs (17,623 bytes) to check the dictionaries. The same round read 101 pack tables.
 
 ## What Phase 62 measured
 

@@ -782,8 +782,12 @@ fn a_round_builds_nothing_when_each_pack_is_named() {
     let _dog = watchdog("a_round_builds_nothing_when_each_pack_is_named", LIMIT);
     let (p, clock) = packed(100);
     assert_eq!(gc(&p, &clock).index, IndexBuild::Built);
-    let c = gc(&p, &clock);
+    // The coverage check of a round with no other reason to build reads the
+    // dictionary of each base run (here one run of 101 packs).
+    let (c, idle) = p.counting.count(|| gc(&p, &clock));
+    show("idle-round", &idle);
     assert_eq!((c.index, c.index_uncovered), (IndexBuild::Current, 0), "{c:?}");
+    assert!(idle.snap_gets <= 4, "the run open and its dictionary pages: {idle:?}");
 
     // A writer with deltas: its packs are named by its delta.
     let a = Writer::open_branch_new(&p.store, "a", &mut |_, _| Ok(())).unwrap();
