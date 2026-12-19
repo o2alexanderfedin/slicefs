@@ -22,10 +22,12 @@
 //! 3. Run rounds of the collector of `App` ([`crate::CollectorService`],
 //!    [`crate::collector::run_rounds`]) until one does nothing, and then for
 //!    `--for` seconds more. With [`crate::collector::NoCollector`] the command
-//!    ends after its first idle round; steps 2 and 4 still run. `--grace` is
+//!    ends after its first idle round; steps 2, 4 and 5 still run. `--grace` is
 //!    the time between condemn and doom (default 0). `--name-grace` is the
 //!    time that a deleted name stays taken (default 24 h). A round says one line ([`crate::collector::round_line`]).
-//! 4. Print the disk usage of the store before and after.
+//! 4. Print one line about the store index ([`index_line`]): what the rounds
+//!    built, or why they built nothing.
+//! 5. Print the disk usage of the store before and after.
 //!
 //! Exit status 1 when a round shows a pack that does not read (`damaged`) or a
 //! live object that no pack has (`missing`); the other collector of a busy
@@ -111,6 +113,27 @@ pub fn usage_line(before: StoreSize, after: StoreSize) -> String {
     )
 }
 
+/// The one line about the store index (#709, D8): what the rounds of a run
+/// did with it, or why they built nothing. It has no path and no host name.
+pub fn index_line(c: &storage_engine::Collected) -> String {
+    use storage_engine::IndexBuild;
+    let text = match c.index {
+        IndexBuild::Built => format!(
+            "built {} shards, merged {} deltas, deleted {} old index objects",
+            c.index_shards, c.index_merged, c.index_deleted
+        ),
+        IndexBuild::Current => "no build, the index is up to date".to_owned(),
+        IndexBuild::BelowLimit => format!("no build, {} new deltas are below the rebuild limit", c.index_deltas),
+        IndexBuild::Foreign => "no build, a newer SliceFS version wrote the index".to_owned(),
+        IndexBuild::NoNumber => "no build, no build number is free".to_owned(),
+        IndexBuild::Off => "no build, the index build is off".to_owned(),
+    };
+    match c.index_damaged {
+        0 => format!("store index: {text}"),
+        n => format!("store index: {text}; {n} damaged index objects kept"),
+    }
+}
+
 /// Run `slicefs gc` on the store at `store_path` with the services of `app`
 /// and print the report, a line at a time.
 ///
@@ -166,6 +189,7 @@ fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService), s
 
     let store = crate::open::collector_store(app, store_path)?;
     let total = crate::collector::run_rounds(&*app.collector(), &store, &opts.collect_options(), opts.stay, say).map_err(|e| format!("gc: {e}"))?;
+    say(&index_line(&total));
     say(&usage_line(before, store_usage(app, store_path)?));
     if total.damaged > 0 || total.missing > 0 {
         return Err(format!("gc: {} packs do not read and {} live objects have no pack: run slicefs scrub", total.damaged, total.missing).into());
