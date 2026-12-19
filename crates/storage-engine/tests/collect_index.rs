@@ -505,8 +505,9 @@ fn damaged_and_hostile_index_keys_remove_no_other_object() {
     assert!(named.iter().all(|n| has_snap(&p, *n)), "no build, no delete");
 }
 
-/// A round that ends after its manifest and before its deletes (here: the
-/// remove of the older manifest key fails) leaves the older base. The next
+/// A round whose index step fails after its manifest and before its deletes
+/// (here: the remove of the older manifest key fails) leaves the older base;
+/// the round counts the error and ends with Ok (WR-03). The next
 /// round has a base and nothing to build, and still removes the older key
 /// and its objects; the newest base stays.
 #[test]
@@ -519,8 +520,8 @@ fn an_older_base_that_a_round_left_goes_in_the_next_round() {
     assert!(!old_objects.is_empty());
     let forced = CollectOptions { index_rebuild_keys: 0, ..low() };
     let s = failing(&p, 1);
-    let failed = clock.drive(STEP, ROUND, || collect(&s, &TestRefs, &forced));
-    assert!(failed.is_err(), "the remove of the older manifest key failed");
+    let failed = round(&s, &clock, &forced);
+    assert_eq!((failed.index, failed.index_errors), (IndexBuild::Built, 1), "the remove of the older manifest key failed: {failed:?}");
     let new = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
     assert!(new.number() > old.number(), "the new manifest was written first");
     assert!(has_key(&p, &manifest_key(old.number())) && old_objects.iter().all(|o| has_snap(&p, *o)));
@@ -620,6 +621,76 @@ fn a_flood_of_delta_keys_keeps_a_bounded_list() {
     let done = round(&p.store, &clock, &keep);
     assert!(!done.index_keep_full, "{done:?}");
     assert!(names[..5].iter().all(|n| has_snap(&p, *n)));
+}
+
+/// Packs whose `snap_write` fails (a backend that refuses the objects of
+/// the index build), and that pass each other call.
+struct NoSnapWrites(Arc<dyn SharedPacks>);
+
+impl SharedPacks for NoSnapWrites {
+    fn max_pack(&self) -> u64 {
+        self.0.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.0.write(name, data)
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.0.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.0.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.0.each(f)
+    }
+    fn snap_write(&self, _name: SnapName, _from: &std::fs::File) -> storage::Result<()> {
+        Err(storage::StoreError::new(storage::ErrorKind::Io, "a fault of the test"))
+    }
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.0.snap_read(name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.0.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
+        self.0.snap_remove(names)
+    }
+}
+
+/// WR-03 of the phase 57 review: the store index is advisory, so an error of
+/// its step does not fail the round. A round that dooms the packs of a
+/// deleted tag and whose index build fails (each `snap_write` fails) still
+/// deletes those packs, ends with Ok, says that its index step failed, and
+/// keeps the old base. The next round on the good backend has no error.
+#[test]
+fn a_failed_index_step_does_not_stop_the_deletes_of_the_round() {
+    let _dog = watchdog("a_failed_index_step_does_not_stop_the_deletes_of_the_round", LIMIT);
+    let (p, clock) = packed(100);
+    assert_eq!(round(&p.store, &clock, &low()).index, IndexBuild::Built);
+    let before = packs(&p);
+    let w = Writer::open(&p.store).unwrap();
+    let ids: Vec<ObjectId> = (60_000..60_010u64).map(|k| w.put(&blob_bytes(k, BLOB)).unwrap()).collect();
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    w.publish("ten", root, 1, b"").unwrap();
+    w.close().unwrap();
+    let ten: Vec<PackName> = packs(&p).difference(&before).copied().collect();
+    assert!(ten.len() >= 10, "{} new packs", ten.len());
+    let number = || StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap().number();
+    let n1 = number();
+    p.store.delete_tag("ten").unwrap();
+    let mut bad = p.store.clone();
+    bad.packs = Arc::new(NoSnapWrites(p.store.packs.clone()));
+    let o = CollectOptions { grace: Duration::from_secs(60), ..low() };
+    let c = round(&bad, &clock, &o);
+    assert_eq!((c.index, c.index_errors), (IndexBuild::Failed, 1), "{c:?}");
+    let left = packs(&p);
+    assert!(ten.iter().all(|t| !left.contains(t)), "the doomed packs went in the same round: {c:?}");
+    assert!(c.packs >= 10, "{c:?}");
+    assert_eq!(number(), n1, "the old base stays");
+    let c = round(&p.store, &clock, &low());
+    assert_eq!(c.index_errors, 0, "{c:?}");
+    assert!(number() >= n1);
 }
 
 /// WR-08 of the phase 57 review: `usize::MAX` is a natural value for "no

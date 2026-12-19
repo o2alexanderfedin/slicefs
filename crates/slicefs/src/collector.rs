@@ -178,6 +178,7 @@ fn add_index(all: &mut Collected, c: &Collected) {
     all.index_damaged = all.index_damaged.max(c.index_damaged);
     all.index_keep_full |= c.index_keep_full;
     all.index_uncovered += c.index_uncovered;
+    all.index_errors += c.index_errors;
     if all.index != IndexBuild::Built {
         (all.index, all.index_deltas) = (c.index, c.index_deltas);
     }

@@ -155,6 +155,10 @@ pub struct Collected {
     /// `CollectOptions::index_keep_keys`: the round kept the objects of the
     /// first keys only.
     pub index_keep_full: bool,
+    /// The index steps that failed (a LIST, a write of an index object, a
+    /// local scratch file). The index is advisory: the round went on and
+    /// deleted its doomed packs, and the next round tries again.
+    pub index_errors: u64,
 }
 
 /// What a round did with the store index.
@@ -181,6 +185,9 @@ pub enum IndexBuild {
     /// A manifest key has the last build number: no number is left for a
     /// new base.
     NoNumber,
+    /// The index step failed before it knew what to do
+    /// (`Collected::index_errors`). The round went on.
+    Failed,
 }
 
 /// What the live names are, in a size that does not grow with their count:
@@ -723,7 +730,8 @@ impl Collector<'_> {
         if condemned.is_empty() && snaps.is_empty() {
             // The first round on a clean store ends here, so the index is
             // built here too (D8).
-            return self.index_round(&packs, &sorted, &[], &kept);
+            let indexed = self.index_round(&packs, &sorted, &[], &kept);
+            return self.index_failed(indexed);
         }
         let copied = self.copy(&packs, &mut condemned, &sorted, &live)?;
         // The packs from here on are the copies of this round.
@@ -824,9 +832,30 @@ impl Collector<'_> {
         self.swap()?;
         // The index has no entry of a pack that the next step deletes.
         let gone = self.gc.doomed.clone();
-        self.index_round(&packs, &sorted, &gone, &kept)?;
-        // Step 11.
+        let indexed = self.index_round(&packs, &sorted, &gone, &kept);
+        self.index_failed(indexed)?;
+        // Step 11, also after an error of the index step.
         self.delete_doomed()
+    }
+
+    /// The store index is advisory (WR-03 of the phase 57 review): an error
+    /// of its step is counted in `Collected::index_errors`, and the round
+    /// goes on to its deletes. The doomed packs are in the state of step 10,
+    /// and the build reads the places of `sorted`, not the packs, so the
+    /// deletes do not need the index. A collector that was taken over, that
+    /// was asked to stop or whose lease is lost stops as before.
+    fn index_failed(&mut self, done: Result<()>) -> Result<()> {
+        match done {
+            Ok(()) => Ok(()),
+            Err(e @ (Error::CollectorBusy | Error::Stopped | Error::LeaseLost)) => Err(e),
+            Err(_) => {
+                self.out.index_errors += 1;
+                if self.out.index == IndexBuild::NotRun {
+                    self.out.index = IndexBuild::Failed;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Lists the keys of the store index, in step 3 before the list of the

@@ -364,8 +364,11 @@ After all rounds, the command prints one `store index:` line:
 | `store index: no build, no build number is free` | An index key has the last build number. No new index can get a number. |
 | `store index: no build, the index build is off` | The collector does not build the index. |
 | `store index: no build, no round of the collector ran` | No round got to the index step. For example, another collector ran. |
+| `store index: no build` | The index step of the round failed before it decided if a build was necessary. See the end of the line. |
 
 A round with no build can delete an older index that an earlier round did not delete. Then the line ends with `; deleted <k> old index objects`. When an index object does not read, the line ends with `; <d> damaged index objects kept`. These objects stay in the store.
+
+When the index step of a round fails (for example, a write of an index object or of a local scratch file fails), the line ends with `; the index step failed in <n> rounds, the next round tries again`. The index only helps to find objects. Thus the round still deletes the packs that it chose, and the exit status does not change.
 
 - `--grace SECS` is the time between the choice of a pack and its delete. The default is 0.
 - `--name-grace SECS` is the time that a deleted name stays taken, on the clock of the process. The default is 24 hours. A new process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. The process runs for that time (use `--for SECS`). Or you give a smaller value.

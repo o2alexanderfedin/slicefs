@@ -128,6 +128,7 @@ pub fn index_line(c: &storage_engine::Collected) -> String {
         IndexBuild::NoNumber => "no build, no build number is free".to_owned(),
         IndexBuild::Off => "no build, the index build is off".to_owned(),
         IndexBuild::NotRun => "no build, no round of the collector ran".to_owned(),
+        IndexBuild::Failed => "no build".to_owned(),
     };
     let mut line = format!("store index: {text}");
     if c.index != IndexBuild::Built && c.index_deleted > 0 {
@@ -135,6 +136,10 @@ pub fn index_line(c: &storage_engine::Collected) -> String {
     }
     if c.index_damaged > 0 {
         line.push_str(&format!("; {} damaged index objects kept", c.index_damaged));
+    }
+    if c.index_errors > 0 {
+        let rounds = if c.index_errors == 1 { "1 round".to_owned() } else { format!("{} rounds", c.index_errors) };
+        line.push_str(&format!("; the index step failed in {rounds}, the next round tries again"));
     }
     line
 }
@@ -238,6 +243,13 @@ mod tests {
         assert_eq!(index_line(&c(IndexBuild::NoNumber)), "store index: no build, no build number is free");
         assert_eq!(index_line(&c(IndexBuild::Off)), "store index: no build, the index build is off");
         assert_eq!(index_line(&Collected::default()), "store index: no build, no round of the collector ran");
+        let failed = Collected { index_errors: 1, ..c(IndexBuild::Failed) };
+        assert_eq!(index_line(&failed), "store index: no build; the index step failed in 1 round, the next round tries again");
+        let late = Collected { index_errors: 2, ..built };
+        assert_eq!(
+            index_line(&late),
+            "store index: built 8 shards, merged 3 deltas, deleted 19 old index objects; the index step failed in 2 rounds, the next round tries again"
+        );
         let cleaned = Collected { index_deleted: 4, ..c(IndexBuild::Current) };
         assert_eq!(index_line(&cleaned), "store index: no build, the index is up to date; deleted 4 old index objects");
     }
