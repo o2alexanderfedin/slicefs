@@ -1401,6 +1401,70 @@ mod tests {
         panic!("no record of {id:?} could be damaged");
     }
 
+    /// The bytes of the file `name` in the root directory, read through the
+    /// writer of a session. `None`: a read failed.
+    fn read_back(meta: &DictMetadataStore, cs: &ChunkStore, name: &str) -> Option<Vec<u8>> {
+        let ino = meta.lookup_name(1, name.as_bytes()).ok()?;
+        let manifest = meta.manifest_of(ino).ok()??;
+        let mut out = Vec::new();
+        for key in meta.manifest_entries(&manifest).ok()? {
+            out.extend(crate::content::get_all(cs, &key)?);
+        }
+        Some(out)
+    }
+
+    /// #719, the restore test of the issue, at crate level on a directory
+    /// store. Each `commit_with` is one mount. The damage is in `which`: the
+    /// last chunk of the file, or its manifest (a metadata node). In a mount
+    /// the read fails; then `rm` and `cp` of the same bytes, and the read
+    /// works. After two more mounts the read still works, from the writer
+    /// and from a read-only store. Then scrub is clean and gc ends with Ok.
+    fn restore(meta_node: bool) {
+        let dir = new_store();
+        let store = dir.path();
+        let bytes = data(21, 300_000);
+        let key = commit_file(store, 1, "f", &bytes);
+        let bad = if meta_node {
+            let (cs, _, meta) = live_meta(store);
+            let ino = meta.lookup_name(1, b"f").unwrap();
+            let manifest = to_id(&meta.manifest_of(ino).unwrap().unwrap());
+            drop((cs, meta));
+            manifest
+        } else {
+            last_object(store, &key)
+        };
+        damage(store, &bad);
+        commit_with(store, 2, |meta, cs| {
+            assert!(read_back(meta, cs, "f").is_none(), "the read fails");
+            meta.unlink_name(1, b"f").unwrap();
+            add_file(meta, cs, 1, "f", &bytes);
+            assert_eq!(read_back(meta, cs, "f").as_deref(), Some(&bytes[..]), "after rm and cp");
+        });
+        for mount in 0..2 {
+            commit_with(store, 3, |meta, cs| {
+                assert_eq!(read_back(meta, cs, "f").as_deref(), Some(&bytes[..]), "mount {mount}");
+            });
+            let (cs, _, meta) = live_meta(store);
+            assert_eq!(read_back(&meta, &cs, "f").as_deref(), Some(&bytes[..]), "read-only, mount {mount}");
+        }
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let report = scrub_with(&app, store, true, CAPS, &mut || {}).unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        crate::gc::gc_report(&app, store, &crate::gc::GcOptions::default()).unwrap();
+        let (cs, _, meta) = live_meta(store);
+        assert_eq!(read_back(&meta, &cs, "f").as_deref(), Some(&bytes[..]), "after gc");
+    }
+
+    #[test]
+    fn a_file_with_a_damaged_chunk_is_restored_by_rm_and_cp() {
+        restore(false);
+    }
+
+    #[test]
+    fn a_file_with_a_damaged_manifest_is_restored_by_rm_and_cp() {
+        restore(true);
+    }
+
     /// A use of the live root.
     fn live(path: &str) -> FileUse {
         FileUse { root: "live", version: None, ref_id: None, path: path.to_string(), xattr: None, incomplete: false, label: "live".to_string() }

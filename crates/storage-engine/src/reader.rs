@@ -18,7 +18,7 @@ use crate::snapshot::{ROLE_SNAP, SnapshotReader};
 use crate::store::Store;
 use object_core::ObjectId;
 use pools::PooledBuf;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
@@ -30,7 +30,14 @@ struct Known {
     /// objects are found in `index`, which has the tables of the packs that
     /// their moved/ records name.
     gone: HashSet<PackName>,
+    /// #719: other places of objects whose copy was bad, at most
+    /// [`MOST_OTHERS`].
+    alt: HashMap<ObjectId, (PackName, Loc)>,
 }
+
+/// The most other places that a reader keeps. Past it, a read of such an
+/// object reads the bad copy and looks again.
+const MOST_OTHERS: usize = 4096;
 
 /// The snapshot object of a commit.
 struct Snap {
@@ -252,6 +259,7 @@ impl Reader {
                 index: Index::new(scratch, store.t.index_in_ram, store.t.index_cache),
                 packs: Vec::new(),
                 gone: HashSet::new(),
+                alt: HashMap::new(),
             }),
             commit,
             hold,
@@ -284,6 +292,8 @@ impl Reader {
     fn load(&self, known: &mut Known, mut names: Vec<PackName>) -> Result<bool> {
         let mut any = false;
         let mut seen = HashSet::new();
+        // #719: the bad copies, added at the end where no other copy is.
+        let mut skipped = Vec::new();
         while !names.is_empty() {
             names.retain(|n| seen.insert(*n));
             let mut gone = Vec::new();
@@ -294,7 +304,11 @@ impl Reader {
                         let pack = known.packs.len() as u64;
                         known.packs.push(name);
                         for (id, l) in t.entries {
-                            known.index.add(id, Loc { pack, ..l })?;
+                            if self.store.bad.has(&id, &name.key) {
+                                skipped.push((id, Loc { pack, ..l }));
+                            } else {
+                                known.index.add(id, Loc { pack, ..l })?;
+                            }
                         }
                     }
                     None => gone.push(name),
@@ -303,6 +317,7 @@ impl Reader {
             })?;
             names = self.moved(&gone)?;
         }
+        crate::writer::add_bad(&mut known.index, skipped)?;
         Ok(any)
     }
 
@@ -502,6 +517,13 @@ impl Reader {
 
 impl Places for Reader {
     fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        // #719: a place that [`Places::others`] found. Only a process that
+        // knows a bad copy looks.
+        if !self.store.bad.is_empty()
+            && let Some(p) = lock(&self.known).alt.get(id)
+        {
+            return Ok(Some(*p));
+        }
         if let Some(snap) = &self.snap {
             let Some((pack, loc)) = snap.place(id)? else {
                 return Ok(None);
@@ -529,6 +551,61 @@ impl Places for Reader {
     fn lost(&self, id: &ObjectId) -> Error {
         Reader::lost(self, id)
     }
+
+    fn others(&self, ids: &[ObjectId]) -> Result<Vec<Option<(PackName, Loc)>>> {
+        let bad = &self.store.bad;
+        let usable = |p: &(PackName, Loc), id: &ObjectId| !bad.has(id, &p.0.key);
+        // The index of a plain commit first: it can have another place.
+        let mut found: Vec<Option<(PackName, Loc)>> = {
+            let known = lock(&self.known);
+            let mut found = Vec::new();
+            for id in ids {
+                let at = known.index.find(id)?.map(|l| (known.packs[l.pack as usize], l));
+                found.push(at.filter(|p| usable(p, id)));
+            }
+            found
+        };
+        if found.iter().any(Option::is_none) {
+            // One pass over the tables of all packs of the store.
+            let mut names = Vec::new();
+            self.store.packs.each(&mut |l: Listed| {
+                if l.sure {
+                    names.push(l.name);
+                }
+                Ok(())
+            })?;
+            let want: HashMap<ObjectId, Vec<usize>> = ids
+                .iter()
+                .enumerate()
+                .filter(|(n, _)| found[*n].is_none())
+                .fold(HashMap::new(), |mut m, (n, id)| {
+                    m.entry(*id).or_default().push(n);
+                    m
+                });
+            self.store.tables(&names, &mut |name, table| {
+                for (id, l) in table.map(|t| t.entries).unwrap_or_default() {
+                    if let Some(at) = want.get(&id)
+                        && !bad.has(&id, &name.key)
+                    {
+                        for n in at {
+                            found[*n].get_or_insert((name, l));
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        // Later reads of these objects go to the new places.
+        let mut known = lock(&self.known);
+        for (id, p) in ids.iter().zip(&found) {
+            if let Some(p) = p
+                && (known.alt.len() < MOST_OTHERS || known.alt.contains_key(id))
+            {
+                known.alt.insert(*id, *p);
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// Where the objects of a reader or of a writer are. A call of it does no read
@@ -541,6 +618,11 @@ pub(crate) trait Places {
     fn relocate(&self, gone: &[PackName]) -> Result<bool>;
     /// The error for an object that is in no pack.
     fn lost(&self, id: &ObjectId) -> Error;
+    /// #719: the copies of these objects that a read found are bad (they are
+    /// in [`Store::bad`]). Looks for a copy of each one that is not known to
+    /// be bad, in one pass for all of them, and gives it (`None`: no other
+    /// copy). Only a read that failed calls it.
+    fn others(&self, ids: &[ObjectId]) -> Result<Vec<Option<(PackName, Loc)>>>;
 }
 
 /// How a batch read joins two objects of a pack across a gap.
@@ -574,6 +656,8 @@ pub(crate) fn read_located_into(
 ) -> Result<Fetched> {
     let mut out = Fetching::new(ids.len());
     let mut todo: Vec<usize> = (0..ids.len()).collect();
+    // #719: the places of objects whose first copy was bad.
+    let mut alt: HashMap<usize, (PackName, Loc)> = HashMap::new();
     let each = store.t.read_gap;
     // The bytes between objects that this call may still read.
     let mut left = match gaps {
@@ -584,7 +668,11 @@ pub(crate) fn read_located_into(
         // The places by pack.
         let mut places: BTreeMap<PackName, Vec<(Loc, usize)>> = BTreeMap::new();
         for i in &todo {
-            let Some((pack, l)) = from.place(&ids[*i])? else {
+            let place = match alt.get(i) {
+                Some(p) => Some(*p),
+                None => from.place(&ids[*i])?,
+            };
+            let Some((pack, l)) = place else {
                 return Err(from.lost(&ids[*i]));
             };
             places.entry(pack).or_default().push((l, *i));
@@ -614,11 +702,15 @@ pub(crate) fn read_located_into(
         let ext_room = stored.saturating_add(left.min(each.saturating_mul(joins)));
         let mut ext = Extent { buf: store.buffers.take(usize::try_from(ext_room).unwrap_or(usize::MAX)), parts: Vec::new() };
         let mut gone: Vec<(PackName, Vec<usize>)> = Vec::new();
+        // The ids whose copy was bad, and that pack.
+        let mut bad: Vec<(usize, PackName)> = Vec::new();
         for (pack, at) in places {
             let mut join = Join { limit, each, left: &mut left };
-            if !read_pack_into(store, pack, &at, ids, &mut join, &mut ext, &mut out, &mut dec)? {
+            let mut failed = Vec::new();
+            if !read_pack_into(store, pack, &at, ids, &mut join, &mut ext, &mut out, &mut dec, &mut failed)? {
                 gone.push((pack, at.into_iter().map(|(_, i)| i).collect()));
             }
+            bad.extend(failed.into_iter().map(|i| (i, pack)));
         }
         // The objects checked in place get their parts; the ids of a gone
         // pack get new parts in the next round.
@@ -628,16 +720,41 @@ pub(crate) fn read_located_into(
                 out.set(i, b, range);
             }
         }
-        let Some((first, _)) = gone.first() else {
-            return Ok(out.done().expect("each id has its bytes"));
-        };
-        let first = *first;
-        // The collector copied what is live, and deleted these.
-        let names: Vec<PackName> = gone.iter().map(|(p, _)| *p).collect();
-        if !from.relocate(&names)? {
-            return Err(corrupt(format_args!("pack {first} is gone")));
+        todo = Vec::new();
+        if !bad.is_empty() {
+            // #719: another copy of each bad one, or the error as before.
+            let wanted: Vec<ObjectId> = bad.iter().map(|(i, _)| ids[*i]).collect();
+            for ((i, pack), other) in bad.into_iter().zip(from.others(&wanted)?) {
+                match other {
+                    // A copy that the set could not note can come again.
+                    Some(p) if p.0 != pack => {
+                        alt.insert(i, p);
+                        todo.push(i);
+                    }
+                    _ => {
+                        let id = ids[i].to_hex();
+                        return Err(corrupt(format_args!("object {id} in pack {pack}")));
+                    }
+                }
+            }
         }
-        todo = gone.into_iter().flat_map(|(_, i)| i).collect();
+        if let Some((first, _)) = gone.first() {
+            let first = *first;
+            // The collector copied what is live, and deleted these.
+            let names: Vec<PackName> = gone.iter().map(|(p, _)| *p).collect();
+            if !from.relocate(&names)? {
+                return Err(corrupt(format_args!("pack {first} is gone")));
+            }
+            for (_, at) in gone {
+                for i in at {
+                    alt.remove(&i);
+                    todo.push(i);
+                }
+            }
+        }
+        if todo.is_empty() {
+            return Ok(out.done().expect("each id has its bytes"));
+        }
     }
     Err(corrupt("packs go away again and again"))
 }
@@ -706,9 +823,20 @@ struct Extent {
     parts: Vec<(usize, Range<usize>)>,
 }
 
+/// How often a read of a copy is tried before the copy counts as bad. The
+/// check of the bytes against the id is exact: the same bytes on the disk give
+/// the same result each time. One more read rules out a fault of one transfer
+/// or of RAM. A third read finds nothing that the second does not. A bad copy
+/// that is not bad costs little: this process stores the object again at its
+/// next put, and reads another copy (#719).
+pub(crate) const READS_OF_A_COPY: usize = 2;
+
 /// Reads objects of one pack into the extent buffer of the round. A read
 /// joins the next object when the gap before it fits in the join rule and
-/// the read stays at most `join.limit` bytes. False: the pack is gone.
+/// the read stays at most `join.limit` bytes. False: the pack is gone. An
+/// object whose bytes are wrong after [`READS_OF_A_COPY`] reads is a bad
+/// copy: it goes to [`Store::bad`] and its place in `ids` to `bad`, and the
+/// other objects of the pack are read.
 #[allow(clippy::too_many_arguments, reason = "the parts of one round of a batch read")]
 fn read_pack_into(
     store: &Store,
@@ -719,6 +847,7 @@ fn read_pack_into(
     ext: &mut Extent,
     out: &mut Fetching,
     dec: &mut Decode,
+    bad: &mut Vec<usize>,
 ) -> Result<bool> {
     let mut from = 0;
     while from < at.len() {
@@ -739,7 +868,7 @@ fn read_pack_into(
         let len = (end - first) as usize;
         // One wrong read is no damage.
         let mut left: Vec<&(Loc, usize)> = at[from..to].iter().collect();
-        for _ in 0..3 {
+        for _ in 0..READS_OF_A_COPY {
             // Each try reads after the filled bytes: a part of an earlier try
             // keeps its own checked bytes, which do not change.
             let base = ext.buf.len();
@@ -773,9 +902,9 @@ fn read_pack_into(
                 break;
             }
         }
-        if let Some((_, i)) = left.first() {
-            let id = ids[*i].to_hex();
-            return Err(corrupt(format_args!("object {id} in pack {pack}")));
+        for (_, i) in left {
+            store.bad.add(ids[*i], pack.key);
+            bad.push(*i);
         }
         from = to;
     }

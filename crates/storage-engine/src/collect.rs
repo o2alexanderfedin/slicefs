@@ -325,7 +325,7 @@ fn round(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) 
         snaps: Vec::new(),
         out: Collected::default(),
         named_peak: 0,
-        bad: BadCopies::default(),
+        bad: RoundBad::new(store),
     };
     let mut done = c.run();
     if matches!(done, Err(Error::Corrupt(_)))
@@ -433,7 +433,7 @@ struct Collector<'a> {
     /// (D-10). For tests.
     named_peak: usize,
     /// The copies that this round found bad (#719).
-    bad: BadCopies,
+    bad: RoundBad,
 }
 
 /// The most bad copies that a round keeps in RAM. A bad copy is rare (it is
@@ -448,20 +448,29 @@ const MOST_BAD: usize = 1 << 16;
 /// object counts for ([`holder`]) and never the copy that stays when step 9
 /// dooms another copy. The round does not delete a copy only because it is
 /// bad: its pack goes only by the normal rules.
-pub(crate) struct BadCopies {
+pub(crate) struct RoundBad {
     set: HashSet<(ObjectId, PackName)>,
     /// The most copies in `set`.
     most: usize,
+    /// The bad copies of the process ([`Store::bad`]): a bad copy goes there
+    /// too, and a copy there counts as bad here.
+    store: crate::bad_copies::BadCopies,
 }
 
-impl Default for BadCopies {
-    fn default() -> Self {
-        BadCopies { set: HashSet::new(), most: MOST_BAD }
+impl RoundBad {
+    fn new(store: &Store) -> RoundBad {
+        RoundBad { set: HashSet::new(), most: MOST_BAD, store: store.bad.clone() }
     }
-}
 
-impl BadCopies {
-    /// Notes a bad copy. False when the set is full: the copy is not noted.
+    /// Notes a copy whose bytes are wrong, also in [`Store::bad`]. False when
+    /// the set of the round is full: the copy is not noted.
+    fn bad(&mut self, id: ObjectId, pack: PackName) -> bool {
+        self.store.add(id, pack.key);
+        self.add(id, pack)
+    }
+
+    /// Notes a copy that is of no use in this round. False when the set is
+    /// full: the copy is not noted.
     fn add(&mut self, id: ObjectId, pack: PackName) -> bool {
         if self.set.len() >= self.most && !self.set.contains(&(id, pack)) {
             return false;
@@ -472,7 +481,8 @@ impl BadCopies {
 
     /// The copy of the object in the pack is known to be bad.
     pub(crate) fn has(&self, id: &[u8; ID], pack: PackName) -> bool {
-        !self.set.is_empty() && self.set.contains(&(ObjectId(*id), pack))
+        let id = ObjectId(*id);
+        (!self.set.is_empty() && self.set.contains(&(id, pack))) || self.store.has(&id, &pack.key)
     }
 }
 
@@ -1455,7 +1465,7 @@ impl Collector<'_> {
             packs: packs.iter().map(|p| p.name).collect(),
             index,
             late: None,
-            bad: std::mem::take(&mut self.bad),
+            bad: std::mem::replace(&mut self.bad, RoundBad::new(self.store)),
         };
         loop {
             // The nodes that were not read before.
@@ -1488,7 +1498,7 @@ impl Collector<'_> {
             }
             live.nodes.push(fresh.finish()?);
         }
-        self.bad = std::mem::take(&mut reader.bad);
+        self.bad = std::mem::replace(&mut reader.bad, RoundBad::new(self.store));
         live.ids.push(ids.finish()?);
         Ok(())
     }
@@ -1654,7 +1664,7 @@ impl Collector<'_> {
             };
             let (Stored::Good(stored), Some(l)) = (&stored, loc) else {
                 if matches!(stored, Stored::Bad) {
-                    self.bad.add(id, packs[n].name);
+                    self.bad.bad(id, packs[n].name);
                 }
                 bad.insert(n);
                 continue;
@@ -1811,15 +1821,18 @@ impl Collector<'_> {
                 Some(l) => read_stored(self.store, packs[n].name, &id, &l)?,
                 None => Stored::Gone,
             };
-            match stored {
+            let noted = match stored {
                 Stored::Good(_) => continue,
-                Stored::Bad => self.out.bad_copies += 1,
+                Stored::Bad => {
+                    self.out.bad_copies += 1;
+                    self.bad.bad(id, packs[n].name)
+                }
                 // A pack that stays and does not have the copy: no place to
                 // count on in this round. It is noted as a bad one is, in this
                 // round only.
-                Stored::Gone => {}
-            }
-            if !self.bad.add(id, packs[n].name) {
+                Stored::Gone => self.bad.add(id, packs[n].name),
+            };
+            if !noted {
                 return Ok(Checked::Full);
             }
             out = Checked::Bad;
@@ -1950,7 +1963,7 @@ struct Nodes<'a> {
     /// The packs that came after step 3.
     late: Option<(Vec<PackName>, Index)>,
     /// The copies that did not read right.
-    bad: BadCopies,
+    bad: RoundBad,
 }
 
 impl Nodes<'_> {
@@ -1962,7 +1975,7 @@ impl Nodes<'_> {
             Ok(match read_stored(store, name, id, l)? {
                 Stored::Good(s) => check(&store.codecs, store.hasher, id, l, &s),
                 Stored::Bad => {
-                    bad.add(*id, name);
+                    bad.bad(*id, name);
                     None
                 }
                 Stored::Gone => None,
@@ -2072,7 +2085,7 @@ enum Checked {
 /// Reads the stored bytes of an object and checks them.
 fn read_stored(store: &Store, pack: PackName, id: &ObjectId, l: &Loc) -> Result<Stored> {
     let mut buf = vec![0; l.stored as usize];
-    for _ in 0..3 {
+    for _ in 0..crate::reader::READS_OF_A_COPY {
         match store.again(|| store.packs.read(pack, u64::from(l.off), &mut buf)) {
             Ok(n) if n == buf.len() && check(&store.codecs, store.hasher, id, l, &buf).is_some() => {
                 return Ok(Stored::Good(buf));
@@ -2182,7 +2195,7 @@ mod tests {
             snaps: Vec::new(),
             out: Collected::default(),
             named_peak: 0,
-            bad: BadCopies::default(),
+            bad: RoundBad::new(s),
         }
     }
 
@@ -2342,11 +2355,15 @@ mod tests {
         c.writer.close().unwrap();
         let names = sim.pack_names();
         assert!(names.contains(&q) && names.contains(&gone), "nothing is doomed");
-        // With room, the dead pack goes and Q stays.
+        // The process knows the bad copy now: the next round, with room,
+        // does not read it again. The dead pack goes, and X keeps a good copy
+        // (in Q, or in a copy of it: the bad copy no longer counts for P, so P
+        // has dead bytes too).
+        assert!(s.bad.has(&object_id(&x), &p.key));
         let c = collect(&s, &TestRefs, &options()).unwrap();
-        assert_eq!(c.bad_copies, 1);
-        let names = sim.pack_names();
-        assert!(names.contains(&q) && !names.contains(&gone));
+        assert_eq!(c.bad_copies, 0);
+        assert!(!sim.pack_names().contains(&gone));
+        assert!(!good_copies(&s, &object_id(&x)).is_empty());
     }
 
     /// Writes a pack of one object with this origin, under the hash of its
