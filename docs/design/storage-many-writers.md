@@ -339,7 +339,20 @@ time. A new collector drops the condemned list and deletes the doomed packs.
    empty doomed list, and the next round tries again. The round counts as
    `skipped`.
 9. A condemned pack stays when a lease saved it, or when it has a live object
-   that no other good pack has. "Good" means: not condemned, and its table reads.
+   that no other good copy has. A good copy is in a pack that is not condemned
+   and whose table reads, and its bytes match its object ID. Before the
+   collector dooms a copy of a live object, it reads the copy that stays and
+   compares it with the object ID (#719). It does not read a copy that step 5
+   of this round made, because step 5 checked those bytes. When the copy that
+   stays is bad, the collector records it and checks the next copy that stays.
+   When no copy that stays is good, a good condemned copy stays, and its pack
+   is not doomed. A copy that the round knows is bad is never the copy that
+   stays. It is also never the copy that a live object counts for in step 5.
+   The collector does not delete a copy only because it is bad. Its pack goes
+   only by the normal rules. The collector reads only duplicates: live objects
+   that have one copy in a doomed pack and one copy in a pack that stays. Such
+   duplicates are rare. When more than 65536 copies in one round are bad, the
+   round dooms nothing.
 10. **Doom** the rest: swap. From here there is no way back.
 11. Delete the doomed packs. Then swap the doomed list to empty.
 

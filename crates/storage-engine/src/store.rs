@@ -1,5 +1,6 @@
 //! A store, and what all its users share: limits, retries, tables, tags.
 
+use crate::bad_copies::BadCopies;
 use crate::buffers::Buffers;
 use crate::codecs::{Codecs, DEFAULT_CODECS};
 use crate::error::{Error, Result, bad, corrupt};
@@ -391,6 +392,10 @@ pub struct Tuning {
     /// below one page keeps no page, and each lookup fetches its page.
     /// Default 256 MiB: 65,536 pages of 4 KiB (D5).
     pub index_filter_disk: u64,
+    /// The short wait of the journal of a branch before a disk sync, for the
+    /// callers that the last disk sync let go (see [`storage::Gather`]). The
+    /// clock of the wait is the clock of the store.
+    pub journal_gather: storage::Gather,
 }
 
 impl Default for Tuning {
@@ -428,6 +433,7 @@ impl Default for Tuning {
             index_keys_max: 640,
             index_page_cache: 64 << 20,
             index_filter_disk: 256 << 20,
+            journal_gather: storage::Gather::default(),
         }
     }
 }
@@ -529,6 +535,9 @@ pub struct Store {
     pub lease_home: Option<Arc<crate::liveness::LeaseHome>>,
     /// What this process saw of the holds; see [`HoldWatch`].
     pub holds: HoldWatch,
+    /// The copies of objects that this process found bad (#719); see
+    /// [`BadCopies`].
+    pub bad: BadCopies,
     /// The zstd contexts of the objects that this store compresses and
     /// reads. The composition root gives its own; [`Store::new`] makes
     /// [`Codecs::pooled`] with [`DEFAULT_CODECS`].
@@ -558,6 +567,7 @@ impl Store {
             hasher: DEFAULT_HASHER,
             lease_home: None,
             holds: HoldWatch::default(),
+            bad: BadCopies::default(),
             codecs: Arc::new(Codecs::pooled(DEFAULT_CODECS)),
             buffers: Arc::new(Buffers::pooled()),
         }
@@ -624,6 +634,38 @@ impl Store {
             None => Ok(None),
             Some((v, version)) => Ok(Some((Gc::from_bytes(&v)?, version))),
         }
+    }
+
+    /// #719: reads the records of bad copies that scrub wrote, and adds them
+    /// to [`Store::bad`]. One list of the space, which is normally empty. A key
+    /// of another form is not a record of this build: it is left alone.
+    pub fn load_bad_copies(&self) -> Result<()> {
+        self.keys(Space::BadCopy, "", &mut |key, _| {
+            if let Some((id, pack)) = crate::bad_copies::parse_record(&key) {
+                self.bad.add(id, pack);
+            }
+            Ok(())
+        })
+    }
+
+    /// #719: writes a durable record of each bad copy that this process knows
+    /// (scrub calls it after its reads). Gives the count of new records. A
+    /// record that is there already stays as it is.
+    pub fn record_bad_copies(&self) -> Result<usize> {
+        let mut made = 0;
+        for (id, pack) in self.bad.list() {
+            let key = crate::bad_copies::record_key(&id, &pack);
+            if self.get(Space::BadCopy, &key)?.is_some() {
+                continue;
+            }
+            match swap_sure(&*self.values, Space::BadCopy, &key, None, &[]) {
+                Ok(_) => made += 1,
+                // Another scrub wrote it in the meantime.
+                Err(e) if e.kind == ErrorKind::CasConflict => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(made)
     }
 
     /// Where the objects of a deleted pack are now.

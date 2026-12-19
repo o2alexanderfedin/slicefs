@@ -243,6 +243,12 @@ fn values(v: &dyn Values, conditional_delete: bool) {
     assert_eq!(v.list(Space::Index, "m-", None, 1).unwrap(), []);
     assert_eq!(v.get(Space::Index, "m-0").unwrap(), None);
     v.remove(Space::Index, "m-0").unwrap();
+    // The space of the records of bad copies (#719) is empty on a fresh
+    // backend, and a list or a get of it is no error (a directory store has
+    // no folder for it until the first key).
+    assert_eq!(v.list(Space::BadCopy, "", None, 100).unwrap(), []);
+    assert_eq!(v.get(Space::BadCopy, "a").unwrap(), None);
+    v.remove(Space::BadCopy, "a").unwrap();
     for space in [
         Space::Name,
         Space::Lease,
@@ -250,6 +256,7 @@ fn values(v: &dyn Values, conditional_delete: bool) {
         Space::Branch,
         Space::Moved,
         Space::Index,
+        Space::BadCopy,
     ] {
         assert_eq!(v.get(space, "a").unwrap(), None);
         let wrong = Version(b"\"wrong\"".to_vec());

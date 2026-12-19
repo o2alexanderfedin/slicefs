@@ -12,7 +12,7 @@
 #        scripts/docker-linux-test/run.sh raw-names   (D-4: a tag mount and a branch mount show raw byte names and a raw symlink target (find, ls, cat, readlink, stat); a new raw name on the branch mount is refused; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh tar-view   (OBJ-07: mount --root TAG --tar shows one file whose SHA-256 equals root tar; tar -tf lists it, dd reads at offsets match, a write and a tag with no view are refused; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh fixture-v11   (FMT-01: the format-11 fixture of v2.6.0, each ref mounted read-only from a copy, sha256sum -c and the MANIFEST listing; by hand, and in CI through all and smoke)
-#        scripts/docker-linux-test/run.sh old-binaries [store-dir]   (Phase 57 probe: the release binaries v2.6.0 and v2.7.0 on a copy of a store of this build with an index/ folder; the host downloads each tar with gh and checks it against its line of the release SHA256SUMS first; by hand, not in CI; see old-binaries.sh)
+#        scripts/docker-linux-test/run.sh old-binaries [store-dir]   (Phase 57 and #719: the release binaries v2.6.0 and v2.7.0 on a copy of a store of this build with a store index in sindex/ and a record in badcopy/; the host downloads each tar with gh and checks it against its line of the release SHA256SUMS first; by hand, not in CI; see old-binaries.sh)
 #        scripts/docker-linux-test/run.sh seed-root   (D-4: the seed facts tests as root, with the device test (mknod) and the raw-name case that APFS refuses; by hand)
 #        scripts/docker-linux-test/run.sh cli-test <test-file> [test-args ...]   (one test file of slicefs-cli, for example the Linux-only fuse_mount_tests or sigterm_mount_tests; the arguments after the name go to the test binary; by hand)
 #        scripts/docker-linux-test/run.sh bigwrite [size-MiB ...]   (#98 memory check; by hand, not in CI)
@@ -57,7 +57,8 @@ case "${1:-all}" in
   tar-view) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/tar-view.sh /target/debug/slicefs' ;;
   fixture-v11) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/fixture-v11.sh /target/debug/slicefs' ;;
   old-binaries)
-    # The probe of the store index proposal (plan 57-01): the release binaries
+    # The old-binary probe of the store index (Phase 57) and of the records of
+    # bad copies (#719): the release binaries
     # run only in the container, on a store copy in /tmp. The host step needs gh
     # and shasum. Each tar must have exactly one line in the SHA256SUMS of its
     # release and must match it, else this mode exits 1 before any run. The

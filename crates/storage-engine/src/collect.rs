@@ -123,6 +123,10 @@ pub struct Collected {
     /// Snapshot objects that no live commit names and whose tail does not
     /// read. They stay: their writer is not known.
     pub snaps_damaged: u64,
+    /// Copies that step 9 read and checked before it doomed another copy of
+    /// the same object (#719), and those of them that were bad.
+    pub checked: u64,
+    pub bad_copies: u64,
     /// Reads of the pack list of a live commit (its list object, or the
     /// dictionary of its snapshot object) that gave damage (D-10). The list
     /// objects stay, and the commit is walked as any other commit.
@@ -398,6 +402,7 @@ fn round(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) 
         index_foreign: false,
         index_keys: IndexKeys::default(),
         named_peak: 0,
+        bad: RoundBad::new(store),
     };
     let mut done = c.run();
     if matches!(done, Err(Error::Corrupt(_)))
@@ -509,6 +514,58 @@ struct Collector<'a> {
     /// The most names of named packs that the round held in RAM at one time
     /// (D-10). For tests.
     named_peak: usize,
+    /// The copies that this round found bad (#719).
+    bad: RoundBad,
+}
+
+/// The most bad copies that a round keeps in RAM. A bad copy is rare (it is
+/// damage), so this is far above a normal count. Past it, a bad copy is not
+/// noted, and step 9 keeps all condemned copies of its object.
+const MOST_BAD: usize = 1 << 16;
+
+/// The copies (an object in a pack) that a round read and found bad (#719),
+/// and copies that step 9 did not find in a pack that stays.
+/// Damage is a property of one copy, not of the id: another pack can have a
+/// good copy of the same object. A bad copy is never the copy that a live
+/// object counts for ([`holder`]) and never the copy that stays when step 9
+/// dooms another copy. The round does not delete a copy only because it is
+/// bad: its pack goes only by the normal rules.
+pub(crate) struct RoundBad {
+    set: HashSet<(ObjectId, PackName)>,
+    /// The most copies in `set`.
+    most: usize,
+    /// The bad copies of the process ([`Store::bad`]): a bad copy goes there
+    /// too, and a copy there counts as bad here.
+    store: crate::bad_copies::BadCopies,
+}
+
+impl RoundBad {
+    fn new(store: &Store) -> RoundBad {
+        RoundBad { set: HashSet::new(), most: MOST_BAD, store: store.bad.clone() }
+    }
+
+    /// Notes a copy whose bytes are wrong, also in [`Store::bad`]. False when
+    /// the set of the round is full: the copy is not noted.
+    fn bad(&mut self, id: ObjectId, pack: PackName) -> bool {
+        self.store.add(id, pack.key);
+        self.add(id, pack)
+    }
+
+    /// Notes a copy that is of no use in this round. False when the set is
+    /// full: the copy is not noted.
+    fn add(&mut self, id: ObjectId, pack: PackName) -> bool {
+        if self.set.len() >= self.most && !self.set.contains(&(id, pack)) {
+            return false;
+        }
+        self.set.insert((id, pack));
+        true
+    }
+
+    /// The copy of the object in the pack is known to be bad.
+    pub(crate) fn has(&self, id: &[u8; ID], pack: PackName) -> bool {
+        let id = ObjectId(*id);
+        (!self.set.is_empty() && self.set.contains(&(id, pack))) || self.store.has(&id, &pack.key)
+    }
 }
 
 /// The roots of a walk, in sort files: those that must read, and holds.
@@ -610,6 +667,7 @@ impl Collector<'_> {
         self.expire()?;
         self.tombstones()?;
         self.clean_moved()?;
+        self.clean_bad_copies()?;
         // Step 3: the packs, and then the leases.
         let (mut packs, index, mut places) = self.packs()?;
         // Step 4.
@@ -658,6 +716,8 @@ impl Collector<'_> {
             return self.index_round(&packs, &sorted, &[], &kept);
         }
         let copied = self.copy(&packs, &mut condemned, &sorted, &live)?;
+        // The packs from here on are the copies of this round.
+        let made = packs.len();
         if !copied.is_empty() {
             places = self.sorter("places")?;
             let mut r = sorted.reader()?;
@@ -734,7 +794,7 @@ impl Collector<'_> {
             self.mark(&mut live, seeds.sure, &packs, &index, true)?;
             self.mark(&mut live, seeds.held, &packs, &index, false)?;
             // Step 9.
-            let (doomed, moved) = self.decide(&packs, &condemned, &saved, &frozen, &sorted, &live)?;
+            let (doomed, moved) = self.decide(&packs, &condemned, &saved, &frozen, made, &sorted, &live)?;
             for (name, to) in moved {
                 self.write_moved(name, to)?;
             }
@@ -1838,6 +1898,7 @@ impl Collector<'_> {
             packs: packs.iter().map(|p| p.name).collect(),
             index,
             late: None,
+            bad: std::mem::replace(&mut self.bad, RoundBad::new(self.store)),
         };
         loop {
             // The nodes that were not read before.
@@ -1870,6 +1931,7 @@ impl Collector<'_> {
             }
             live.nodes.push(fresh.finish()?);
         }
+        self.bad = std::mem::replace(&mut reader.bad, RoundBad::new(self.store));
         live.ids.push(ids.finish()?);
         Ok(())
     }
@@ -1920,9 +1982,9 @@ impl Collector<'_> {
     ) -> Result<(Vec<u64>, u64)> {
         let mut bytes = vec![0u64; packs.len()];
         let mut missing = 0;
-        join(places, live, &mut |_, at| {
+        join(places, live, &mut |id, at| {
             let n = match full {
-                Some(full) => holder(packs, full, at),
+                Some(full) => holder(packs, full, at, &|n| self.bad.has(id, packs[n].name)),
                 None => at.first().map(|a| a.1),
             };
             match n {
@@ -2031,14 +2093,17 @@ impl Collector<'_> {
             let loc = table.as_ref().and_then(|t| t.1.get(&id)).copied();
             let stored = match loc {
                 Some(l) => read_stored(self.store, packs[n].name, &id, &l)?,
-                None => None,
+                None => Stored::Gone,
             };
-            let (Some(stored), Some(l)) = (stored, loc) else {
+            let (Stored::Good(stored), Some(l)) = (&stored, loc) else {
+                if matches!(stored, Stored::Bad) {
+                    self.bad.bad(id, packs[n].name);
+                }
                 bad.insert(n);
                 continue;
             };
             self.out.copied += stored.len() as u64;
-            self.writer.store_new(id, &stored, l.raw, l.kind, false)?;
+            self.writer.store_new(id, stored, l.raw, l.kind, false)?;
         }
         condemned.retain(|n| !bad.contains(n));
         self.writer.flush()?;
@@ -2053,41 +2118,73 @@ impl Collector<'_> {
     /// Step 9: the packs to doom, and where the live objects of them are. A
     /// pack that a lease saved or that a live snapshot commit names (`frozen`,
     /// by pack, from step 8) stays.
+    ///
+    /// #719: a copy of a live object is doomed only when another copy stays
+    /// that is good. Before a doom counts on a copy that stays, that copy is
+    /// read and checked ([`Collector::check_stays`]), except a copy that this
+    /// round made (`made`: the packs from this index on; [`Collector::copy`]
+    /// checked their bytes). A bad copy is noted, and the next look counts on
+    /// the next copy that stays. When no copy that stays is good, the best
+    /// condemned copy that is not known to be bad stays (its pack is not
+    /// doomed), and it is checked in the same way. Only live objects with a
+    /// copy in a doomed pack and a copy in a pack that stays are read:
+    /// duplicates, which are rare.
+    #[allow(clippy::too_many_arguments, reason = "the packs, their places and the live set of one round")]
     #[allow(clippy::type_complexity, reason = "the packs and their places")]
     fn decide(
-        &self,
+        &mut self,
         packs: &[Pack],
         condemned: &[usize],
         saved: &BTreeSet<PackName>,
         frozen: &[bool],
+        made: usize,
         places: &SortedFile<PLACE>,
         live: &Live,
     ) -> Result<(Vec<PackName>, BTreeMap<PackName, BTreeSet<PackName>>)> {
         let mut go: BTreeSet<usize> = condemned.iter().copied().collect();
         go.retain(|n| !saved.contains(&packs[*n].name) && !frozen[*n]);
         // A pack that stays counts for all objects, so more than one look can
-        // be needed until nothing changes. Each look can only let more stay.
+        // be needed until nothing changes. Each look can only let more stay,
+        // and each check can only note more bad copies.
         loop {
-            let before = go.len();
-            join(places, live, &mut |_, at| {
-                let stays = |n: &usize, good: u8| !go.contains(n) && good != NOT_SURE;
-                if !at.iter().any(|(good, n, _)| stays(n, *good)) {
-                    // The best one stays.
-                    if let Some((_, n, _)) = at.first() {
-                        go.remove(n);
+            loop {
+                let before = go.len();
+                let bad = &self.bad;
+                join(places, live, &mut |id, at| {
+                    let known_bad = |n: usize| bad.has(id, packs[n].name);
+                    let stays = |n: usize, good: u8| !go.contains(&n) && good != NOT_SURE && !known_bad(n);
+                    if !at.iter().any(|(good, n, _)| stays(*n, *good)) {
+                        // The best one that is not known to be bad stays. When
+                        // all are bad and one stays, nothing more stays.
+                        let all_go = at.iter().all(|a| go.contains(&a.1));
+                        let keep = at.iter().find(|a| !known_bad(a.1)).or(at.first().filter(|_| all_go));
+                        if let Some((_, n, _)) = keep {
+                            go.remove(n);
+                        }
                     }
+                    Ok(())
+                })?;
+                if go.len() == before {
+                    break;
                 }
-                Ok(())
-            })?;
-            if go.len() == before {
-                break;
+            }
+            match self.check_stays(packs, &go, made, places, live)? {
+                Checked::Good => break,
+                Checked::Bad => {}
+                Checked::Full => {
+                    // Too many bad copies to keep in RAM: doom nothing in this
+                    // round. The next round looks again.
+                    go.clear();
+                    break;
+                }
             }
         }
         let mut moved: BTreeMap<PackName, BTreeSet<PackName>> = BTreeMap::new();
-        join(places, live, &mut |_, at| {
+        let bad = &self.bad;
+        join(places, live, &mut |id, at| {
             let stays = at
                 .iter()
-                .find(|(g, n, _)| !go.contains(n) && *g != NOT_SURE);
+                .find(|(g, n, _)| !go.contains(n) && *g != NOT_SURE && !bad.has(id, packs[*n].name));
             for (_, n, _) in at {
                 if let (true, Some((_, to, _))) = (go.contains(n), stays) {
                     let to = packs[*to].name;
@@ -2097,6 +2194,83 @@ impl Collector<'_> {
             Ok(())
         })?;
         Ok((go.iter().map(|n| packs[*n].name).collect(), moved))
+    }
+
+    /// Step 9, #719 (see [`Collector::decide`]): for each live object with a
+    /// copy in `go`, reads and checks the copy that stays, in the order of
+    /// the packs (one read of a table for each pack).
+    fn check_stays(
+        &mut self,
+        packs: &[Pack],
+        go: &BTreeSet<usize>,
+        made: usize,
+        places: &SortedFile<PLACE>,
+        live: &Live,
+    ) -> Result<Checked> {
+        let mut need = self.sorter::<{ 4 + ID }>("check")?;
+        let mut any = false;
+        let bad = &self.bad;
+        join(places, live, &mut |id, at| {
+            if !at.iter().any(|a| go.contains(&a.1)) {
+                return Ok(());
+            }
+            let mut stays = at
+                .iter()
+                .filter(|(g, n, _)| !go.contains(n) && *g != NOT_SURE && !bad.has(id, packs[*n].name))
+                .map(|a| a.1);
+            // A copy of this round is good; with none, the first one that
+            // stays is checked.
+            let first = stays.next();
+            if first.is_some_and(|n| n >= made) || stays.any(|n| n >= made) {
+                return Ok(());
+            }
+            if let Some(n) = &first {
+                let mut rec = [0; 4 + ID];
+                rec[..4].copy_from_slice(&(*n as u32).to_be_bytes());
+                rec[4..].copy_from_slice(id);
+                need.push(rec)?;
+                any = true;
+            }
+            Ok(())
+        })?;
+        if !any {
+            return Ok(Checked::Good);
+        }
+        let need = need.finish()?;
+        let mut r = need.reader()?;
+        let mut table: Option<(usize, HashMap<ObjectId, Loc>)> = None;
+        let mut out = Checked::Good;
+        while let Some(rec) = r.next_rec()? {
+            let n = u32::from_be_bytes(rec[..4].try_into().expect("4 bytes")) as usize;
+            let id = ObjectId(rec[4..].try_into().expect("an id"));
+            if table.as_ref().is_none_or(|t| t.0 != n) {
+                let entries = self.store.table(packs[n].name)?.map(|t| t.entries).unwrap_or_default();
+                table = Some((n, entries.into_iter().collect()));
+                self.beat()?;
+            }
+            let loc = table.as_ref().and_then(|t| t.1.get(&id)).copied();
+            self.out.checked += 1;
+            let stored = match loc {
+                Some(l) => read_stored(self.store, packs[n].name, &id, &l)?,
+                None => Stored::Gone,
+            };
+            let noted = match stored {
+                Stored::Good(_) => continue,
+                Stored::Bad => {
+                    self.out.bad_copies += 1;
+                    self.bad.bad(id, packs[n].name)
+                }
+                // A pack that stays and does not have the copy: no place to
+                // count on in this round. It is noted as a bad one is, in this
+                // round only.
+                Stored::Gone => self.bad.add(id, packs[n].name),
+            };
+            if !noted {
+                return Ok(Checked::Full);
+            }
+            out = Checked::Bad;
+        }
+        Ok(out)
     }
 
     /// Says where the objects of a pack are, before it is doomed.
@@ -2120,6 +2294,40 @@ impl Collector<'_> {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// #719: the records of bad copies that scrub wrote. The record of a pack
+    /// that is gone is removed; the others go to [`Store::bad`], so the round
+    /// does not count on those copies. A key of another form is left alone.
+    /// The list is normally empty, and then nothing else is read.
+    fn clean_bad_copies(&mut self) -> Result<()> {
+        let mut records = Vec::new();
+        self.store.keys(Space::BadCopy, "", &mut |key, _| {
+            records.push(key);
+            Ok(())
+        })?;
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut there = HashSet::new();
+        self.store.packs.each(&mut |l| {
+            there.insert(l.name.key);
+            Ok(())
+        })?;
+        for key in records {
+            match crate::bad_copies::parse_record(&key) {
+                Some((id, pack)) if there.contains(&pack) => {
+                    self.store.bad.add(id, pack);
+                }
+                Some(_) => {
+                    let values = &self.store.values;
+                    self.store.again(|| values.remove(Space::BadCopy, &key))?;
+                }
+                None => {}
+            }
+            self.beat()?;
+        }
+        Ok(())
     }
 
     /// Removes the records of moved packs that no live commit can need. The
@@ -2196,7 +2404,18 @@ struct Full {
 /// 3. one that a live commit names. Two writers that stored equal objects
 ///    have two packs of equal length (K1): the one of the live commit stays;
 /// 4. the first one.
-fn holder(packs: &[Pack], full: &Full, at: &[(u8, usize, u32)]) -> Option<usize> {
+///
+/// A copy that is known to be bad (`bad`, #719) is never the holder while the
+/// object has another copy.
+fn holder(packs: &[Pack], full: &Full, at: &[(u8, usize, u32)], bad: &dyn Fn(usize) -> bool) -> Option<usize> {
+    // No allocation on the normal path: no copy is bad.
+    let good: Vec<(u8, usize, u32)>;
+    let at = if at.iter().any(|a| bad(a.1)) && !at.iter().all(|a| bad(a.1)) {
+        good = at.iter().copied().filter(|a| !bad(a.1)).collect();
+        &good[..]
+    } else {
+        at
+    };
     let best = at.first()?.0;
     let dead = |n: usize| packs[n].name.len.saturating_sub(full.bytes[n] + TAIL as u64);
     let rank = |n: usize| (dead(n), std::cmp::Reverse(packs[n].name.len), !full.named[n], n);
@@ -2210,18 +2429,30 @@ struct Nodes<'a> {
     index: &'a Index,
     /// The packs that came after step 3.
     late: Option<(Vec<PackName>, Index)>,
+    /// The copies that did not read right.
+    bad: RoundBad,
 }
 
 impl Nodes<'_> {
     /// `beat` shows that the collector lives.
     fn get(&mut self, id: &ObjectId, beat: &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>> {
-        let one = |packs: &[PackName], index: &Index| -> Result<Option<Vec<u8>>> {
+        let store = self.store;
+        let bad = &mut self.bad;
+        let mut read = |name: PackName, l: &Loc| -> Result<Option<Vec<u8>>> {
+            Ok(match read_stored(store, name, id, l)? {
+                Stored::Good(s) => check(&store.codecs, store.hasher, id, l, &s),
+                Stored::Bad => {
+                    bad.bad(*id, name);
+                    None
+                }
+                Stored::Gone => None,
+            })
+        };
+        let mut one = |packs: &[PackName], index: &Index| -> Result<Option<Vec<u8>>> {
             let Some(l) = index.find(id)? else {
                 return Ok(None);
             };
-            let name = packs[l.pack as usize];
-            let stored = read_stored(self.store, name, id, &l)?;
-            Ok(stored.and_then(|s| check(&self.store.codecs, self.store.hasher, id, &l, &s)))
+            read(packs[l.pack as usize], &l)
         };
         if let Some(d) = one(&self.packs, self.index)? {
             return Ok(d);
@@ -2249,8 +2480,7 @@ impl Nodes<'_> {
                 let pack = packs.len() as u64;
                 index.add(i, Loc { pack, ..l })?;
                 if i == *id && found.is_none() {
-                    let stored = read_stored(self.store, name, id, &l)?;
-                    found = stored.and_then(|s| check(&self.store.codecs, self.store.hasher, id, &l, &s));
+                    found = read(name, &l)?;
                 }
             }
             packs.push(name);
@@ -2299,21 +2529,40 @@ fn unreadable(id: &ObjectId) -> Error {
     ))
 }
 
-/// The stored bytes of an object, when they are right.
-fn read_stored(store: &Store, pack: PackName, id: &ObjectId, l: &Loc) -> Result<Option<Vec<u8>>> {
+/// What a read of one copy of an object gave.
+enum Stored {
+    /// The stored bytes, and they are right.
+    Good(Vec<u8>),
+    /// The bytes do not match the id: the copy is bad (#719).
+    Bad,
+    /// The pack is gone. That is no damage of the copy.
+    Gone,
+}
+
+/// What [`Collector::check_stays`] found.
+enum Checked {
+    /// Each copy that stays and was read is good.
+    Good,
+    /// Some were not: they are noted, and step 9 looks again.
+    Bad,
+    /// The set of bad copies is full.
+    Full,
+}
+
+/// Reads the stored bytes of an object and checks them.
+fn read_stored(store: &Store, pack: PackName, id: &ObjectId, l: &Loc) -> Result<Stored> {
     let mut buf = vec![0; l.stored as usize];
-    for _ in 0..3 {
+    for _ in 0..crate::reader::READS_OF_A_COPY {
         match store.again(|| store.packs.read(pack, u64::from(l.off), &mut buf)) {
             Ok(n) if n == buf.len() && check(&store.codecs, store.hasher, id, l, &buf).is_some() => {
-                return Ok(Some(buf));
+                return Ok(Stored::Good(buf));
             }
-            Err(e) if !matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => {
-                return Err(e.into());
-            }
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(Stored::Gone),
+            Err(e) if e.kind != ErrorKind::Corrupt => return Err(e.into()),
             _ => {}
         }
     }
-    Ok(None)
+    Ok(Stored::Bad)
 }
 
 fn node(id: &ObjectId, kind: u8) -> [u8; NODE] {
@@ -2400,6 +2649,198 @@ mod tests {
     use crate::conformance::{TestRefs, blob};
     use crate::pack::{Origin, object_id};
 
+    /// A collector that holds the state, as a round makes it.
+    fn collector<'a>(s: &'a Store, o: &'a CollectOptions, stop: &'a AtomicBool) -> Collector<'a> {
+        let writer = Writer::open_bare(s).unwrap();
+        let gc = acquire(s, writer.id()).unwrap();
+        Collector {
+            store: s,
+            refs: &TestRefs,
+            o,
+            stop,
+            gc: gc.0,
+            version: gc.1,
+            writer,
+            beaten: s.clock.now(),
+            watch: HashMap::new(),
+            writers: BTreeSet::new(),
+            floors: HashMap::new(),
+            snaps: Vec::new(),
+            out: Collected::default(),
+            index_foreign: false,
+            index_keys: IndexKeys::default(),
+            named_peak: 0,
+            bad: RoundBad::new(s),
+        }
+    }
+
+    /// Writes a pack of these objects (stored as they are) with this origin,
+    /// under the hash of its bytes.
+    fn put_objects(s: &Store, objs: &[&[u8]], origin: Origin) -> PackName {
+        let mut data = Vec::new();
+        let mut entries = Vec::new();
+        for obj in objs {
+            let loc = Loc {
+                pack: 0,
+                off: data.len() as u32,
+                stored: obj.len() as u32,
+                raw: obj.len() as u32,
+                kind: 0,
+            };
+            data.extend_from_slice(obj);
+            entries.push((object_id(obj), loc));
+        }
+        crate::pack::seal(&mut data, &entries, origin);
+        let name = PackName {
+            key: PackKey(crate::pack::key_of(s.hasher, &data).0),
+            len: data.len() as u64,
+        };
+        s.packs.write(name, &data).unwrap();
+        name
+    }
+
+    /// The packs that have a good copy of the object.
+    fn good_copies(s: &Store, id: &ObjectId) -> Vec<PackName> {
+        let mut names = Vec::new();
+        s.packs
+            .each(&mut |l| {
+                names.push(l.name);
+                Ok(())
+            })
+            .unwrap();
+        let mut good = Vec::new();
+        for name in names {
+            let entries = s.table(name).unwrap().map(|t| t.entries).unwrap_or_default();
+            for (i, l) in entries {
+                if i == *id && matches!(read_stored(s, name, id, &l).unwrap(), Stored::Good(_)) {
+                    good.push(name);
+                }
+            }
+        }
+        good
+    }
+
+    /// A live tree of these blobs: a node with a reference to each one.
+    fn live(s: &Store, blobs: &[&[u8]]) {
+        let w = Writer::open_branch(s, "b", &mut |_, _| Ok(())).unwrap();
+        let ids: Vec<ObjectId> = blobs.iter().map(|b| object_id(b)).collect();
+        let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+        let root = w.put_node(&crate::conformance::node(&ids), &refs).unwrap();
+        w.commit(root, 1, b"").unwrap();
+        w.close().unwrap();
+    }
+
+    /// #719, hazard 1. Object X has a bad copy in pack P, which the round does
+    /// not condemn, and a good copy in pack Q, which it condemns. The round
+    /// reads the copy in P before it dooms Q: P is bad, so Q stays. With no
+    /// damage, Q goes, after one read of the copy in P.
+    #[test]
+    fn a_bad_copy_is_never_the_copy_that_stays() {
+        for damaged in [true, false] {
+            let sim = Sim::new(1, |_, _| Fate::Go);
+            let s = store(&sim.outside());
+            let (x, f1, f2, dead) = (blob(1), blob(2), blob(3), blob(4));
+            let origin = |num| Origin { writer: WriterId(0x719), num };
+            let p = put_objects(&s, &[&x, &f1, &f2], origin(1));
+            let q = put_objects(&s, &[&x, &dead], origin(2));
+            if damaged {
+                sim.damage(p, 0);
+            }
+            live(&s, &[&x, &f1, &f2]);
+            let c = collect(&s, &TestRefs, &options()).unwrap();
+            let names = sim.pack_names();
+            assert!(names.contains(&p), "damaged {damaged}: P is not condemned");
+            assert_eq!(c.checked, 1, "damaged {damaged}: one read of the copy that stays");
+            assert_eq!(c.bad_copies, u64::from(damaged), "damaged {damaged}");
+            assert_eq!(names.contains(&q), damaged, "damaged {damaged}: Q stays only when P is bad");
+            assert!(!good_copies(&s, &object_id(&x)).is_empty(), "damaged {damaged}: a good copy of X stays");
+            // A second round keeps it too.
+            collect(&s, &TestRefs, &options()).unwrap();
+            assert!(!good_copies(&s, &object_id(&x)).is_empty(), "damaged {damaged}: after a second round");
+        }
+    }
+
+    /// #719, hazard 2. The round condemns both packs of X. When the bad copy
+    /// in P comes first, its copy fails and P stays; then Q is not doomed
+    /// because P stays. When Q comes first, X is copied from it. Each order
+    /// keeps a good copy of X and of the other live object of P.
+    #[test]
+    fn two_condemned_copies_keep_the_good_one_in_each_order() {
+        let mut orders = BTreeSet::new();
+        for k in 0..40 {
+            let sim = Sim::new(1, |_, _| Fate::Go);
+            let s = store(&sim.outside());
+            let (x, f1) = (blob(1), blob(2));
+            let origin = |num| Origin { writer: WriterId(0x719), num };
+            let p = put_objects(&s, &[&x, &f1, &blob(100 + k)], origin(1));
+            let q = put_objects(&s, &[&x, &blob(200 + k)], origin(2));
+            sim.damage(p, 0);
+            live(&s, &[&x, &f1]);
+            collect(&s, &TestRefs, &options()).unwrap();
+            orders.insert(p.key < q.key);
+            assert!(!good_copies(&s, &object_id(&x)).is_empty(), "k {k}: a good copy of X stays");
+            assert!(!good_copies(&s, &object_id(&f1)).is_empty(), "k {k}: f1 stays");
+            if orders.len() == 2 && k > 4 {
+                break;
+            }
+        }
+        assert_eq!(orders.len(), 2, "both orders of P and Q");
+    }
+
+    /// #719, cost: a round that copies the live objects of its condemned
+    /// packs reads no copy in step 9: its own copies are checked already.
+    #[test]
+    fn a_normal_copy_reads_nothing_more() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let s = store(&sim.outside());
+        let origin = |num| Origin { writer: WriterId(0x719), num };
+        let (a, b) = (blob(1), blob(2));
+        let p = put_objects(&s, &[&a, &blob(3)], origin(1));
+        let q = put_objects(&s, &[&b, &blob(4)], origin(2));
+        live(&s, &[&a, &b]);
+        let c = collect(&s, &TestRefs, &options()).unwrap();
+        assert!(c.copied > 0 && c.packs >= 2, "{c:?}");
+        assert_eq!((c.checked, c.bad_copies), (0, 0));
+        let names = sim.pack_names();
+        assert!(!names.contains(&p) && !names.contains(&q));
+        assert_eq!(good_copies(&s, &object_id(&a)).len(), 1);
+        assert_eq!(good_copies(&s, &object_id(&b)).len(), 1);
+    }
+
+    /// #719: past its limit, the set of bad copies notes nothing more, and
+    /// step 9 then dooms nothing in the round.
+    #[test]
+    fn a_full_set_of_bad_copies_dooms_nothing() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let s = store(&sim.outside());
+        let (x, f1, f2, dead) = (blob(1), blob(2), blob(3), blob(4));
+        let origin = |num| Origin { writer: WriterId(0x719), num };
+        let p = put_objects(&s, &[&x, &f1, &f2], origin(1));
+        let q = put_objects(&s, &[&x, &dead], origin(2));
+        // A dead pack, which a round dooms when the set has room.
+        let gone = put_objects(&s, &[&blob(5), &blob(6)], origin(3));
+        sim.damage(p, 0);
+        live(&s, &[&x, &f1, &f2]);
+        let (stop, o) = (AtomicBool::new(false), options());
+        let mut c = collector(&s, &o, &stop);
+        c.bad.most = 0;
+        assert!(!c.bad.add(object_id(&x), p), "no room");
+        c.run().unwrap();
+        c.free().unwrap();
+        c.writer.close().unwrap();
+        let names = sim.pack_names();
+        assert!(names.contains(&q) && names.contains(&gone), "nothing is doomed");
+        // The process knows the bad copy now: the next round, with room,
+        // does not read it again. The dead pack goes, and X keeps a good copy
+        // (in Q, or in a copy of it: the bad copy no longer counts for P, so P
+        // has dead bytes too).
+        assert!(s.bad.has(&object_id(&x), &p.key));
+        let c = collect(&s, &TestRefs, &options()).unwrap();
+        assert_eq!(c.bad_copies, 0);
+        assert!(!sim.pack_names().contains(&gone));
+        assert!(!good_copies(&s, &object_id(&x)).is_empty());
+    }
+
     /// Writes a pack of one object with this origin, under the hash of its
     /// bytes. `bad`: a pack whose table does not read.
     fn put_pack(s: &Store, origin: Origin, bad: bool) -> PackName {
@@ -2447,27 +2888,8 @@ mod tests {
         let above = put_pack(&s, origin(6), false);
         let bad_below = put_pack(&s, origin(3), true);
         let bad_above = put_pack(&s, origin(7), true);
-        let writer = Writer::open_bare(&s).unwrap();
-        let gc = acquire(&s, writer.id()).unwrap();
         let (stop, o) = (AtomicBool::new(false), options());
-        let mut c = Collector {
-            store: &s,
-            refs: &TestRefs,
-            o: &o,
-            stop: &stop,
-            gc: gc.0,
-            version: gc.1,
-            writer,
-            beaten: s.clock.now(),
-            watch: HashMap::new(),
-            writers: BTreeSet::new(),
-            floors: HashMap::new(),
-            snaps: Vec::new(),
-            out: Collected::default(),
-            index_foreign: false,
-            index_keys: IndexKeys::default(),
-            named_peak: 0,
-        };
+        let mut c = collector(&s, &o, &stop);
         assert!(c.leases().unwrap().iter().all(|f| f.lease.id != x), "no list shows the lease");
         let (packs, _, _) = c.packs().unwrap();
         let look = |name: PackName| packs.iter().find(|p| p.name == name).unwrap().look;
@@ -2512,17 +2934,17 @@ mod tests {
             let named = (0..2).map(|n| n != at_copy).collect();
             let full = Full { bytes: vec![live; 2], named };
             let at = [(GOOD, 0, 100), (GOOD, 1, 100)];
-            assert_eq!(holder(&packs, &full, &at), Some(at_copy), "flip {flip}");
+            assert_eq!(holder(&packs, &full, &at, &|_| false), Some(at_copy), "flip {flip}");
             // A better class wins first.
             let at = [(GOOD, 1 - at_copy, 100), (OF_WRITER, at_copy, 100)];
-            assert_eq!(holder(&packs, &full, &at), Some(1 - at_copy), "flip {flip}");
+            assert_eq!(holder(&packs, &full, &at, &|_| false), Some(1 - at_copy), "flip {flip}");
         }
         // K1: two equal packs; the one that a live commit names wins.
         for named in [0, 1] {
             let packs = vec![pack(1, copy), pack(2, copy)];
             let full = Full { bytes: vec![live; 2], named: vec![named == 0, named == 1] };
             let at = [(GOOD, 0, 100), (GOOD, 1, 100)];
-            assert_eq!(holder(&packs, &full, &at), Some(named), "named {named}");
+            assert_eq!(holder(&packs, &full, &at, &|_| false), Some(named), "named {named}");
         }
         // Two small packs with only live objects, and their merge.
         let fits = |len: u64| len - TAIL as u64;
@@ -2537,10 +2959,21 @@ mod tests {
             let named = (0..3).map(|n| n != merge).collect();
             let full = Full { bytes, named };
             let at = [(GOOD, 0, 10), (GOOD, 1, 10), (GOOD, 2, 10)];
-            assert_eq!(holder(&packs, &full, &at), Some(merge), "flip {flip}");
+            assert_eq!(holder(&packs, &full, &at, &|_| false), Some(merge), "flip {flip}");
         }
         let none = Full { bytes: Vec::new(), named: Vec::new() };
-        assert_eq!(holder(&[], &none, &[]), None);
+        assert_eq!(holder(&[], &none, &[], &|_| false), None);
+        // #719: a copy that is known to be bad is never the holder, also when
+        // it is of a better class or has fewer dead bytes. When all copies are
+        // bad, the rule is as before.
+        let packs = vec![pack(1, copy), pack(2, source)];
+        let full = Full { bytes: vec![live; 2], named: vec![true, true] };
+        let at = [(GOOD, 0, 100), (GOOD, 1, 100)];
+        assert_eq!(holder(&packs, &full, &at, &|_| false), Some(0));
+        assert_eq!(holder(&packs, &full, &at, &|n| n == 0), Some(1));
+        let at = [(GOOD, 0, 100), (OF_WRITER, 1, 100)];
+        assert_eq!(holder(&packs, &full, &at, &|n| n == 0), Some(1));
+        assert_eq!(holder(&packs, &full, &at, &|_| true), Some(0));
     }
 
     /// Finding 5. Holds of commits that are gone: the collector lists the

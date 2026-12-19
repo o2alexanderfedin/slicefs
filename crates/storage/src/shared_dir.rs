@@ -365,12 +365,13 @@ impl SharedDir {
         self.dir.join(space.dir()).join(key)
     }
 
-    /// True for the space of the store index when its folder is not there:
+    /// True for a space that a store opens without (the store index, and
+    /// #719: the records of bad copies) when its folder is not there:
     /// [`SharedDir::open`] does not make it (a store of an older build has
     /// none), so a read of it has nothing to find and takes no lock, which
     /// would make the lock file.
     fn not_made(&self, space: Space) -> bool {
-        space == Space::Index && !self.dir.join(space.dir()).is_dir()
+        lazy(space) && !self.dir.join(space.dir()).is_dir()
     }
 
     fn swap_value(
@@ -381,10 +382,11 @@ impl SharedDir {
         new: &[u8],
     ) -> Result<Version> {
         let op = "swap";
-        // The first write of the store index makes its folder, and syncs the
+        // The first write of a space that a store opens without (the store
+        // index, the records of bad copies) makes its folder, and syncs the
         // name in the store folder. Before the lock: the lock file is made
         // beside the folder.
-        if space == Space::Index {
+        if lazy(space) {
             // A failed sync of the store folder leaves the name of the new
             // folder not durable, and a retry would find the folder and skip
             // the sync: this handle is broken, as after any failed sync.
@@ -683,6 +685,12 @@ impl Values for SharedDir {
     }
 }
 
+/// True for a space whose folder [`SharedDir::open`] does not make: the first
+/// key write makes it. A store of an older build has none of these folders.
+fn lazy(space: Space) -> bool {
+    matches!(space, Space::Index | Space::BadCopy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,5 +974,55 @@ mod tests {
         assert!(dir.path().join("sindex").is_dir());
         assert_eq!(s.swap(Space::Index, "m-0", None, b"x").map_err(|e| e.kind), Err(ErrorKind::Io));
         assert_eq!(s.get(Space::Index, "m-0").unwrap(), None);
+    }
+
+    /// The records of bad copies (#719): a read of a store with no `badcopy/`
+    /// folder finds nothing and makes no folder and no lock file; the first
+    /// swap makes both, and the later calls work as for the other spaces.
+    #[test]
+    fn the_bad_copy_space_is_made_by_its_first_write_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SharedDir::open(dir.path()).unwrap();
+        let tree = |d: &Path| {
+            let mut names: Vec<String> =
+                fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        let before = tree(dir.path());
+        assert!(!before.iter().any(|n| n.contains("badcopy")));
+        assert_eq!(s.get(Space::BadCopy, "m-0").unwrap(), None);
+        assert!(s.list(Space::BadCopy, "", None, 9).unwrap().is_empty());
+        Values::remove(&s, Space::BadCopy, "m-0").unwrap();
+        s.remove_if(Space::BadCopy, "m-0", &Version(b"x".to_vec())).unwrap();
+        assert_eq!(tree(dir.path()), before, "a read made a folder or a file");
+        // The first write makes the folder and the lock file.
+        let v = s.swap(Space::BadCopy, "m-0", None, b"one").unwrap();
+        let after = tree(dir.path());
+        assert!(after.contains(&"badcopy".to_string()) && after.contains(&"lock-badcopy".to_string()), "{after:?}");
+        assert_eq!(s.get(Space::BadCopy, "m-0").unwrap(), Some((b"one".to_vec(), v.clone())));
+        assert_eq!(s.list(Space::BadCopy, "m-", None, 9).unwrap(), [("m-0".to_string(), 3)]);
+        assert_eq!(s.swap(Space::BadCopy, "m-0", None, b"two").map_err(|e| e.kind), Err(ErrorKind::CasConflict));
+        s.remove_if(Space::BadCopy, "m-0", &v).unwrap();
+        assert_eq!(s.get(Space::BadCopy, "m-0").unwrap(), None);
+        // The folder is made once; a second store handle sees it.
+        let t = SharedDir::open(dir.path()).unwrap();
+        assert!(t.list(Space::BadCopy, "", None, 9).unwrap().is_empty());
+    }
+
+    /// A sync that fails at the first record of a bad copy is an error,
+    /// and the handle is not used any more.
+    #[test]
+    fn a_failed_sync_of_the_bad_copy_folder_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SharedDir::with_sync(dir.path(), |_| Err(io::Error::other("the sync fails"))).unwrap();
+        // `with_sync` made the other folders with the real sync (`all_fn`), so
+        // only the new folder meets the failing one.
+        assert_eq!(s.swap(Space::BadCopy, "m-0", None, b"x").map_err(|e| e.kind), Err(ErrorKind::Io));
+        // The folder is there now, but its name may not be durable: a retry
+        // does not succeed on the handle that saw the failure.
+        assert!(dir.path().join("badcopy").is_dir());
+        assert_eq!(s.swap(Space::BadCopy, "m-0", None, b"x").map_err(|e| e.kind), Err(ErrorKind::Io));
+        assert_eq!(s.get(Space::BadCopy, "m-0").unwrap(), None);
     }
 }

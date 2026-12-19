@@ -1,16 +1,21 @@
 #!/bin/bash
 # The release binaries v2.6.0 and v2.7.0 on a store that this build made and
-# that has an `index/` folder (Phase 57, plan 57-01: the old-binary probe of the
-# store index proposal, docs/design/store-index.md), inside the container only.
+# that has a store index in `sindex/` (Phase 57, docs/design/store-index.md) and
+# records of bad copies in `badcopy/` (#719, docs/design/store-format.md), inside
+# the container only. They must ignore both folders: open, write, scrub and gc
+# the store with no harm, and keep each key of `sindex/`, each index object of
+# `snap/` and each record of `badcopy/`.
 # Usage: old-binaries.sh <new-binary> <binaries-dir> [store-dir]
 # <binaries-dir> holds v2.6.0/slicefs and v2.7.0/slicefs (run.sh mode
 # old-binaries downloads them and checks their SHA256SUMS line).
 # Without [store-dir], the script makes the base store itself, with <new-binary>
 # and default settings: `store create`, `seed` of a small tree (a few files with
 # a known sha256, one above 1 MiB) as the tag `base`, `root clone` of the tag as
-# the branch `main`. With [store-dir] (plan 57-11: a store that this build
-# indexed; it must have the tag `base`), the script copies that store and puts no
-# probe folder in it; the read back then checks only the file that the old
+# the branch `main`, and then this build runs `gc` on it once, so the base has
+# a store index (`sindex/` and its objects in `snap/`). With [store-dir] (plan
+# 57-11: a store that this build indexed and whose scrub may have written
+# records; it must have the tag `base`), the script copies that store and puts
+# no probe record in it; the read back then checks only the file that the old
 # binary wrote.
 # For each tag, on a fresh copy of the base store in /tmp/old-bin/<tag>:
 #   store-create  (a fact, no ok/FAIL: the old `store create` on the copy, once
@@ -20,18 +25,23 @@
 #                 the tag `base` as the branch `feat-<tag>`; both exit 0
 #   branch-write  the old `mount --branch feat-<tag>` (writable); a new file of
 #                 known bytes; unmount; exit 0; the daemon ends in 15 s
-#   gc            the old `gc`; exit 0; the `index/` folder and its file stay
-#                 (with [store-dir]: each file of sindex/ and snap/ stays)
+#   scrub         the old `scrub`; exit 0 (the store has no damage); the
+#                 files of sindex/ and the records of badcopy/ stay
+#   gc            the old `gc`; exit 0; each file of sindex/ and snap/ that was
+#                 there before stays, and each record of `badcopy/` stays
 #   rehash-dry-run the old `rehash --branch feat-<tag> --dry-run --to sha256`; exit
 #                 0; the tree listing (names, kinds, sizes) is the same before and
 #                 after. A fact line `rehash-dry-run-control` first gives the
 #                 answer on a copy with no probe folder and no --branch.
 #   read-back     this build mounts the branch read-only and checks the sha256
 #                 of the new file and of each seeded file
-# The probe folder is a LOCATION PROBE ONLY: `index/` with one file `d-probe` of
-# a few junk bytes, and an empty file `lock-index` in the store root (the engine
-# keeps a `lock-<space>` file beside each space folder). It is not a layout choice and no index object exists in this
-# build; plan 57-11 repeats the run on the real layout.
+# The index is the real one of this build (the `gc` of the base store, or the
+# given store). The probe record is a record as this build writes it:
+# `badcopy/<pack>-<id>` (the key of a pack of the store and an object ID), a
+# value file of 24 random bytes (the version of a directory store) and an
+# empty value, and an empty file `lock-badcopy` in the store root (the engine
+# keeps a `lock-<space>` file beside each space folder). The object ID is not
+# in the pack, so the record changes nothing for this build either.
 # Each step prints `<tag> <name>: ok` or `<tag> <name>: FAIL` at column 0, and
 # nothing else on that line; details are indented lines. Each fact prints as
 # `fact <tag> <name> key=value ...`. The exit code is 1 when a step failed. A
@@ -85,6 +95,10 @@ else
   . /dk/seed-flow.sh
   if seed_flow "$B" $R/base $W/src base main > $W/base.log 2>&1; then echo "base store: made by the new binary"
   else echo "base store: FAIL"; cat $W/base.log; exit 1; fi
+  # The store index of this build: its first gc builds it.
+  if timeout -s KILL 300 $B gc $R/base > $W/base-gc.log 2>&1 && [ -n "$(find $R/base/sindex -type f 2>/dev/null)" ]; then
+    echo "base store: indexed by the new binary ($(find $R/base/sindex -type f | wc -l) keys in sindex/)"
+  else echo "base store: FAIL (no store index after gc)"; cat $W/base-gc.log; exit 1; fi
 fi
 head -c 262144 /dev/urandom > $W/new.bin; NEWSUM=$(sha256sum < $W/new.bin | cut -d' ' -f1)
 
@@ -96,7 +110,10 @@ for tag in $TAGS; do
   tree $C > $W/tree.before
   out=$(timeout -s KILL 30 $O store create $C 2>&1 </dev/null); rc=$?
   echo "fact $tag store-create-control exit=$rc line=$(printf '%s' "$out" | head -n 1)"
-  if [ -z "$GIVEN" ]; then mkdir -p $C/index; printf 'probe-junk-bytes' > $C/index/d-probe; : > $C/lock-index; fi
+  if [ -z "$GIVEN" ]; then
+    P=$(cd $C/pack && find . -type f | head -n 1 | xargs basename)
+    mkdir -p $C/badcopy; head -c 24 /dev/urandom > "$C/badcopy/$P-1e$(printf '%064d' 7)"; : > $C/lock-badcopy
+  fi
   tree $C > $W/tree.before
   out=$(timeout -s KILL 30 $O store create $C 2>&1 </dev/null); rc=$?
   tree $C > $W/tree.after
@@ -114,18 +131,28 @@ for tag in $TAGS; do
     unmount_wait $O; }
   step $tag branch-write bw
 
-  # With a given store (indexed by this build): the store index is in sindex/
-  # (owner answer of plan 57-01), and its runs and filters are in snap/. The
-  # old gc must keep each key of sindex/ and each object of snap/ (research
-  # F14: an old collector keeps role 3 and role 4 objects).
+  # The store index is in sindex/ (owner answer of plan 57-01), and its runs
+  # and filters are in snap/. The old binaries must keep each key of sindex/
+  # and each object of snap/ (research F14: an old collector keeps role 3 and
+  # role 4 objects), and must not change or remove any record of badcopy/.
   idx_list(){ (cd $C && find sindex snap -type f ! -name 'lock-*' 2>/dev/null | LC_ALL=C sort); }
+  rec_list(){ (cd $C && find badcopy -type f -exec sha256sum {} + 2>/dev/null | LC_ALL=C sort); }
+  RECS=$(rec_list)
+  [ -n "$RECS" ] || echo "    | note: the store has no record"
+  [ -n "$(cd $C && find sindex -type f 2>/dev/null)" ] || echo "    | note: the store has no store index"
+  kept(){ local before=$1 what=$2 gone
+    [ -d $C/sindex ] || { echo "$what: sindex/ is gone"; return 1; }
+    gone=$(comm -23 <(printf '%s\n' "$before") <(idx_list))
+    [ -z "$gone" ] || { echo "$what removed: $gone"; return 1; }
+    [ "$(rec_list)" = "$RECS" ] || { echo "$what changed badcopy/"; return 1; }; }
+  sc(){ local before; before=$(idx_list)
+    timeout -s KILL 300 $O scrub $C || return 1
+    kept "$before" scrub; }
+  step $tag scrub sc
   gcs(){ local before; before=$(idx_list)
     timeout -s KILL 300 $O gc $C || return 1
-    if [ -z "$GIVEN" ]; then [ -f $C/index/d-probe ] && [ "$(cat $C/index/d-probe)" = probe-junk-bytes ] || { echo "index/d-probe is gone or changed"; return 1; }
-    else [ -d $C/sindex ] || { echo "sindex/ is gone"; return 1; }
-      local gone; gone=$(comm -23 <(printf '%s\n' "$before") <(idx_list))
-      [ -z "$gone" ] || { echo "the old gc removed: $gone"; return 1; }
-      echo "kept $(printf '%s\n' "$before" | grep -c .) files of sindex/ and snap/"; fi; }
+    kept "$before" gc || return 1
+    echo "kept $(printf '%s\n' "$before" | grep -c .) files of sindex/ and snap/, $(printf '%s\n' "$RECS" | grep -c .) records of badcopy/"; }
   step $tag gc gcs
 
   # A control with no probe folder and no --branch: the answer of the old binary

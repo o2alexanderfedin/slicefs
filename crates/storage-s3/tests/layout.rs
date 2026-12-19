@@ -29,7 +29,7 @@ const LIMIT: Duration = Duration::from_secs(300);
 /// The bucket of `common::config`.
 const BUCKET: &str = "storage-s3";
 /// The spaces of the values.
-const SPACES: [Space; 6] = [Space::Name, Space::Lease, Space::Gc, Space::Branch, Space::Moved, Space::Index];
+const SPACES: [Space; 7] = [Space::Name, Space::Lease, Space::Gc, Space::Branch, Space::Moved, Space::Index, Space::BadCopy];
 
 /// A real-time watchdog: the process aborts when the test has not dropped the
 /// returned sender after `limit`, so a hang fails CI and does not block it.
@@ -438,4 +438,33 @@ fn a_value_of_the_index_space_is_under_its_folder() {
     assert!(dir_names(dir.path()).contains(&format!("sindex/{key}")));
     assert!(fs::read(dir.path().join("sindex").join(key)).unwrap().ends_with(b"manifest"));
     assert_eq!(d.get(Space::Index, key).unwrap().unwrap().0, b"manifest");
+}
+
+/// #719: the space of the records of bad copies maps to its folder:
+/// `PREFIX/badcopy/<key>` on S3 and `badcopy/<key>` under the root of a
+/// directory store. Both have no such name before the first key.
+#[test]
+fn a_record_of_a_bad_copy_is_under_its_folder() {
+    let _dog = watchdog("a_record_of_a_bad_copy_is_under_its_folder", LIMIT);
+    assert_eq!(Space::BadCopy.dir(), "badcopy");
+    let key = format!("{}-{}", "1e".repeat(33), "1e".repeat(33));
+
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "ACCESSKEYTEXT", "SECRETKEYTEXT");
+    let (_, values) = paused_shared(&cfg);
+    assert_eq!(values.list(Space::BadCopy, "", None, 1).unwrap(), []);
+    assert!(s3_names(&stub, &cfg.prefix).is_empty());
+    values.swap(Space::BadCopy, &key, None, b"").unwrap();
+    let names = s3_names(&stub, &cfg.prefix);
+    assert_eq!(names, BTreeSet::from([format!("badcopy/{key}")]));
+    assert_eq!(parts(&names), BTreeMap::from([("badcopy", 1)]));
+    assert_eq!(values.get(Space::BadCopy, &key).unwrap().unwrap().0, b"");
+
+    let dir = tempfile::tempdir().unwrap();
+    let d = SharedDir::shared(dir.path()).unwrap();
+    assert_eq!(d.list(Space::BadCopy, "", None, 1).unwrap(), []);
+    assert!(!dir.path().join("badcopy").exists());
+    d.swap(Space::BadCopy, &key, None, b"").unwrap();
+    assert!(dir_names(dir.path()).contains(&format!("badcopy/{key}")));
+    assert_eq!(d.get(Space::BadCopy, &key).unwrap().unwrap().0, b"");
 }

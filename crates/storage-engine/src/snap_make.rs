@@ -335,20 +335,25 @@ pub fn make_keeping(
         }
         let oid = ObjectId(id);
         // The first place in a pack that counts. The order of the packs in
-        // `loaded` is the order in which their tables came.
+        // `loaded` is the order in which their tables came. #719: a copy that
+        // is known to be bad is the place only when no other copy counts.
         let mut found = None;
+        let mut bad_one = None;
         while let Some(rec) = now.filter(|rec| rec[..ID] == id[..]) {
             let n = u32::from_be_bytes(rec[ID..ID + 4].try_into().expect("4 bytes")) as usize;
             let counts = match keep.as_deref_mut() {
                 None => true,
                 Some(k) => *held[n].get_or_insert_with(|| (k.held)(loaded[n])),
             };
-            if counts {
+            if counts && store.bad.has(&oid, &loaded[n].key) {
+                bad_one.get_or_insert((n, rec));
+            } else if counts {
                 found = Some((n, rec));
                 break;
             }
             now = r.next_rec()?;
         }
+        let found = found.or(bad_one);
         let Some((n, rec)) = found else {
             let Some(k) = keep.as_deref_mut() else {
                 return Err(Error::Missing(oid));

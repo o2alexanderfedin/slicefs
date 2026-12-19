@@ -36,8 +36,13 @@ Before the two passes, scrub reads the root node of each distinct tree: the
 tree of the live root and the tree of each ref. The line `Roots verified`
 gives the count.
 
-Scrub opens the store only to read it. It does not change the data of the
-store. It does not repair damage. A hold is a lease record in the store.
+Scrub does not change the data of the store, and it does not repair damage.
+On a store that this release can write, scrub writes one record for each bad
+copy that it finds. The records are in the folder `badcopy/` of the store
+(#719). A copy is one stored instance of an object in one pack. When another
+pack has a good copy of the same object, the read uses the good copy, and the
+report does not show the object. Scrub still writes the record of the bad
+copy. A hold is a lease record in the store.
 When the store header has a node id and this machine has a boot id, the
 hold also has a lock file `lease+<id>.lock` in the journal folder of this
 machine. Scrub removes the record and the file at the end. Its sorter can write temp files below
@@ -131,7 +136,7 @@ Bad objects      : 1
 
 Damaged objects
 ---------------
-1e5ce74d0ddf315f4c  damaged: damaged data: object ObjectId(1e:5ce74d0ddf315f4c)
+1e878cf493ba24e7ae  damaged: damaged data: object 1e878cf493ba24e7aeb7dfb545963ba085600f035934d4f0752a91369562e5f91a in pack 1eddc085c9e8d4c9c68b38911f8158095626ab2fe747492ea3d13bc9d6fa7ea96e
   via live
   live: /d00000/f5
 ```
@@ -151,7 +156,7 @@ Bad objects      : 1
 
 Damaged objects
 ---------------
-1ebf3b7fc3bf6e07c3  damaged: damaged data: object ObjectId(1e:bf3b7fc3bf6e07c3)
+1ea022fa6f397794d0  damaged: damaged data: object 1ea022fa6f397794d08e838a67ac7c4ee4d518c8907ce6e1229d1c993ff86a350a in pack 1e493ac94fe44606e2412b10a3f4c6b41a22e4ea779831dda5a2955e997aa79608
   via ref 018bcf (v1)
   ref 018bcf (v1): /big.bin
 ```
@@ -227,41 +232,36 @@ Exit status:
 
 ## What to do after damage
 
-1. Mount the store. For each `live:` path in the report, delete the file.
-   Then copy the file back from a backup. Do not write over the file in
-   place. A write to a part of the file can read the bad chunk.
-   For each `ref` path, the file is in the tree of that ref:
-   - A branch: mount it with `slicefs mount <mountpoint> --store <store>
-     --root <ref>`. Then delete the file and copy it back as above.
-   - A tag or a pin: its mount is read-only. Thus you cannot delete the file.
-     If you do not need the state of the ref, delete the ref with
-     `slicefs root delete <store> <ref>`. See [Branches, tags and
-     pins](roots.md).
-2. Unmount the store. Run `slicefs scrub <store>` again. Then run `slicefs gc
-   <store>`. A GC round can then delete the bad record.
+Damage is in one stored copy of an object. The ID of the object does not change. When the store gets a good copy of the same bytes, each file, tag and pin that uses the object reads the good copy ([#719](https://github.com/o2alexanderfedin/slicefs/issues/719)).
 
-GC removes a bad object only when no file and no ref uses it:
+A mount reads the records of bad copies when it starts. When you copy a file back from a backup, SliceFS does not use a bad copy that has a record. It stores the bytes again.
 
-- GC keeps a bad object while a file or a ref uses it. To find the live
-  objects, GC reads the metadata nodes, but not the chunk data. Thus it does
-  not see that a chunk is bad.
-- GC can copy the live objects of a pack to a new pack. It checks the hash of
-  each object that it copies. If an object does not match its ID, GC does not
-  copy it, and the pack stays. Thus GC does not copy a bad record, and scrub
-  still finds the damage.
-- When you delete the files that use a bad chunk, no live commit uses the
-  chunk. Scrub then does not report it. A later GC round deletes the bad
-  record when it deletes or rewrites the pack of the record.
-- GC can fail to read a metadata node of a live tag or branch head, for
-  example a node of the chunk list of a file. Then GC stops and deletes
-  nothing. The error is `object <id> of a live tag or branch cannot be read;
-  nothing is deleted until it reads again or its name is deleted`. Delete the
-  listed files, or the ref that holds them, first. Then run GC again.
-- GC exits with status 1 when a pack does not read or a live object has no
-  pack.
+1. **Run scrub first, and keep the report.** Save the output of `slicefs scrub <store>`. The report shows each path that uses a bad object. Scrub also writes the records of the bad copies.
+2. **Copy each file back.** Mount the store. For each `live:` path, delete the file and copy it from the backup. For a `ref` path in a branch, mount that branch with `slicefs mount <mountpoint> --store <store> --root <ref>`, and do the same steps. Then unmount.
+   - A tag or a pin is read-only. You do not have to change it. When one file in a branch has the same bytes again, a read of the tag or the pin also gets the good bytes.
+3. **Compare the files and run scrub again.** Mount the store. Compare each file with the backup, for example with `cmp <backup> <mountpoint>/<path>`. Then run `slicefs scrub <store>`. Remove the backup only when the files are equal and scrub is clean.
+
+Notes:
+
+- Do step 1 before step 2. If there is no record, a copy of the same bytes can use the bad copy again. If a read of the damaged file fails in the same mount, that mount also knows about the bad copy.
+- Use a mount of this release or of a later release. Releases v2.6.0 and v2.7.0 do not read the records.
+- The bad copy stays in its pack. GC deletes the bad copy only when the normal rules remove its pack. GC removes the record when the pack is gone.
+
+Another method: make a new store from the backup. Use `slicefs store create`, `slicefs seed <new store> <backup folder> --name <tag>` and `slicefs root clone <new store> <tag> --name <branch>`. A new store has none of the old objects. It has only the files of the backup.
+
+What we tested: SliceFS on Linux (FUSE in Docker), a directory store, a damaged chunk and a damaged metadata node (the chunk list of a file). Scrub ran first. Then the mount deleted the file and copied it back, with no read before. After two new mounts, the file was equal to the backup, and then scrub and GC gave exit status 0. The same steps also worked when a failed read in the mount was used in place of scrub. See [#719](https://github.com/o2alexanderfedin/slicefs/issues/719). We did not test a pin, a branch mount with `--root`, an S3 store or macOS.
+
+### How GC treats a bad copy
+
+- GC keeps a bad object while a file or a ref uses it. To find the live objects, GC reads the metadata nodes, but not the chunk data. Thus GC does not see that a chunk is bad.
+- An object can have two copies. Before GC deletes one copy, it reads the copy that stays and checks its hash. If that copy is bad, GC keeps the other copy. GC never keeps only the bad copy of an object.
+- GC can copy the live objects of a pack to a new pack. It checks the hash of each object that it copies. If an object does not match its ID, GC does not copy it, and the pack stays.
+- GC does not delete a copy only because the copy is bad. The bad copy goes when the normal rules remove its pack.
+- If the store has no good copy of a metadata node of a live tag or branch head, GC can fail to read that node. Then GC stops and deletes nothing. The error is `object <id> of a live tag or branch cannot be read; nothing is deleted until it reads again or its name is deleted`. Copy the file back (step 2), or delete the ref that holds it. Then run GC again.
+- GC exits with status 1 when a pack does not read or a live object has no pack.
 
 Metadata:
 
 - An `unreadable metadata` entry with `(listing incomplete below here)`
   tells you that the files below that path are not listed. They can also be
-  damaged. Restore all of them from a backup.
+  damaged. Restore all of them from a backup, with the steps above.

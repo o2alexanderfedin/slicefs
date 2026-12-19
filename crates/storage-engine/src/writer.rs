@@ -20,6 +20,7 @@
 //! [`crate::Tuning::background_uploads`]: at most `large_slots()`,
 //! ended when the writer closes or drops.
 
+use crate::bad_copies::BadCopies;
 use crate::dedup::{BaseLookup, DedupMap};
 use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
@@ -117,6 +118,8 @@ struct State {
     /// ([`Writer::publish_from_with_snapshot`], #531). Each one is saved as
     /// the pack of a hit is, until the tag of the build is made.
     adopted: BTreeSet<PackName>,
+    /// The bad copies of the store ([`Store::bad`], #719).
+    bad: BadCopies,
 }
 
 /// The open pack of a class.
@@ -446,6 +449,27 @@ impl Places for Writer {
     fn lost(&self, id: &ObjectId) -> Error {
         Error::Missing(*id)
     }
+
+    /// #719: the index first (a put can have stored a new copy), then one new
+    /// list of all packs, whose index skips the bad copies. The new index
+    /// stays, so later reads go to the good copies.
+    fn others(&self, ids: &[ObjectId]) -> Result<Vec<Option<(PackName, Loc)>>> {
+        let look = |ids: &[ObjectId]| -> Result<Vec<Option<(PackName, Loc)>>> {
+            let st = self.state();
+            let mut found = Vec::new();
+            for id in ids {
+                let at = st.index.find(id)?.map(|l| (st.packs[l.pack as usize], l));
+                found.push(at.filter(|(p, _)| !self.store.bad.has(id, &p.key)));
+            }
+            Ok(found)
+        };
+        let found = look(ids)?;
+        if found.iter().all(Option::is_some) {
+            return Ok(found);
+        }
+        self.refresh()?;
+        look(ids)
+    }
 }
 
 /// A stream that is being written: a commit of another thread keeps what it
@@ -565,7 +589,13 @@ impl State {
     }
 
     /// The object is there for a commit of this writer. Notes the hit.
-    fn hit(&mut self, id: &ObjectId) -> Result<bool> {
+    ///
+    /// #719: a copy that is known to be bad gives no hit to a put (`any`
+    /// false): the put then stores a new copy, and [`State::add`] makes the
+    /// new copy the place of the object. A pin (`any` true) takes it: the
+    /// object is in the store, and a change of a file with a bad chunk must
+    /// not fail. With no bad copy, the check is one load of an integer.
+    fn hit(&mut self, id: &ObjectId, any: bool) -> Result<bool> {
         if self.fresh.contains(id) {
             return Ok(true);
         }
@@ -573,6 +603,9 @@ impl State {
             return Ok(false);
         };
         let pack = self.packs[l.pack as usize];
+        if !any && self.bad.has(id, &pack.key) {
+            return Ok(false);
+        }
         // A pack with a hit that still counts is saved in each round.
         if self.excluded.contains_key(&pack) && !self.noted(&pack) {
             return Ok(false);
@@ -588,12 +621,15 @@ impl State {
         hits.into_iter().any(|(_, h)| h.contains(pack)) || own
     }
 
-    /// Adds a pack to the index.
+    /// Adds a pack to the index. A bad copy (#719) is the place of its
+    /// object only when the index has no other place.
     fn add(&mut self, name: PackName, entries: &[(ObjectId, Loc)]) -> Result<()> {
         let pack = self.packs.len() as u64;
         self.packs.push(name);
         for (id, l) in entries {
-            self.index.add(*id, Loc { pack, ..*l })?;
+            if !self.bad.has(id, &name.key) || self.index.find(id)?.is_none() {
+                self.index.add(*id, Loc { pack, ..*l })?;
+            }
         }
         Ok(())
     }
@@ -663,6 +699,8 @@ impl Writer {
     /// a put of a new object does.
     pub fn open_lean(store: &Store, snaps: &[SnapName]) -> Result<Writer> {
         let mut w = Self::open_bare(store)?;
+        // #719: the bad copies that scrub recorded: a hit of the map skips them.
+        store.load_bad_copies()?;
         // Only after the lease is there: the lease, then `gc/state`, then the
         // packs (A7). The snapshot objects name the packs here.
         if let Some((gc, _)) = store.gc_state()? {
@@ -990,6 +1028,7 @@ impl Writer {
             slot: Condvar::new(),
             work: Condvar::new(),
             state: Mutex::new(State {
+                bad: store.bad.clone(),
                 index: new_index(store),
                 packs: Vec::new(),
                 excluded: HashMap::new(),
@@ -1085,6 +1124,9 @@ impl Writer {
     /// object that this writer has no place for, and in `relocate` (after
     /// the `moved/` records). No code calls it from time to time.
     pub fn refresh(&self) -> Result<()> {
+        // #719: the bad copies that scrub recorded, before the index is built,
+        // so the build and the hits skip them.
+        self.store.load_bad_copies()?;
         let list = {
             let mut st = self.state();
             st.lists += 1;
@@ -1107,11 +1149,18 @@ impl Writer {
         }
         let mut index = new_index(&self.store);
         let mut packs: Vec<PackName> = Vec::new();
+        let bad = &self.store.bad;
+        // #719: the bad copies, added after the pass where no other copy is.
+        let mut skipped = Vec::new();
         self.store.tables(&names, &mut |name, table| {
             // A pack that does not read gives no hits.
             for (id, l) in table.map(|t| t.entries).unwrap_or_default() {
-                let pack = packs.len() as u64;
-                index.add(id, Loc { pack, ..l })?;
+                let l = Loc { pack: packs.len() as u64, ..l };
+                if bad.has(&id, &name.key) {
+                    skipped.push((id, l));
+                } else {
+                    index.add(id, l)?;
+                }
             }
             packs.push(name);
             Ok(())
@@ -1122,12 +1171,17 @@ impl Writer {
         for p in late {
             if !packs.contains(&p) {
                 for (id, l) in self.store.table(p)?.map(|t| t.entries).unwrap_or_default() {
-                    let pack = packs.len() as u64;
-                    index.add(id, Loc { pack, ..l })?;
+                    let l = Loc { pack: packs.len() as u64, ..l };
+                    if bad.has(&id, &p.key) {
+                        skipped.push((id, l));
+                    } else {
+                        index.add(id, l)?;
+                    }
                 }
                 packs.push(p);
             }
         }
+        add_bad(&mut index, skipped)?;
         // The packs that a later answer of the collector named stay out.
         st.excluded.retain(|_, seen| *seen >= list);
         for p in gc.condemned.iter().chain(&gc.doomed) {
@@ -1205,7 +1259,7 @@ impl Writer {
             return Err(bad("the object is too long"));
         }
         let id = self.store.object_id(data);
-        if self.state().hit(&id)? || self.map_hit(&id)? {
+        if self.state().hit(&id, false)? || self.map_hit(&id, false)? {
             return Ok(id);
         }
         let level = self.store.t.zstd_level;
@@ -1231,14 +1285,16 @@ impl Writer {
     /// The object is in a pack of the dedup map, of a base snapshot or of the
     /// store index, and that pack gives a hit (see [`Writer::open_lean`]).
     /// False with none of them. The lookup holds no lock; the read of the table
-    /// of a pack runs with no lock held, one time for each pack.
-    fn map_hit(&self, id: &ObjectId) -> Result<bool> {
+    /// of a pack runs with no lock held, one time for each pack. `any`: see
+    /// [`State::hit`] (#719: a known bad copy that the index names gives no
+    /// hit to a put).
+    fn map_hit(&self, id: &ObjectId, any: bool) -> Result<bool> {
         let Some(pack) = self.locate(id)? else {
             return Ok(false);
         };
         match self.load_pack(pack)? {
             Loaded::No => Ok(false),
-            _ => self.state().hit(id),
+            _ => self.state().hit(id, any),
         }
     }
 
@@ -1551,16 +1607,16 @@ impl Writer {
     /// references must be a part of the head that the next commit replaces, or
     /// of a commit that a hold keeps: this looks at the object only.
     pub fn pin(&self, id: &ObjectId) -> Result<()> {
-        if self.state().hit(id)? || self.map_hit(id)? {
+        if self.state().hit(id, true)? || self.map_hit(id, true)? {
             return Ok(());
         }
         // A lazy writer looks at a newer manifest first (one LIST).
-        if self.lazy.load(Ordering::Relaxed) && self.newer_index()? && self.map_hit(id)? {
+        if self.lazy.load(Ordering::Relaxed) && self.newer_index()? && self.map_hit(id, true)? {
             return Ok(());
         }
         // The collector may have moved it.
         self.refresh()?;
-        if self.state().hit(id)? || self.map_hit(id)? {
+        if self.state().hit(id, true)? || self.map_hit(id, true)? {
             return Ok(());
         }
         Err(Error::Missing(*id))
@@ -1696,7 +1752,7 @@ impl Writer {
         loop {
             let mut opens = lock(&self.open);
             // Another thread can have put it.
-            if dedup && self.state().hit(&id)? {
+            if dedup && self.state().hit(&id, false)? {
                 return Ok(());
             }
             let open = opens.of(class);
@@ -2983,6 +3039,18 @@ fn again(e: &Error) -> Error {
 
 fn held_key(held: &Held) -> &str {
     held.lease.committing.as_ref().map_or("", |(k, _)| k)
+}
+
+/// #719: adds the bad copies that an index build skipped, each one only when
+/// the index has no other place of its object. A pin takes such a copy, and a
+/// read of it is Corrupt, not Missing.
+pub(crate) fn add_bad(index: &mut Index, skipped: Vec<(ObjectId, Loc)>) -> Result<()> {
+    for (id, l) in skipped {
+        if index.find(&id)?.is_none() {
+            index.add(id, l)?;
+        }
+    }
+    Ok(())
 }
 
 fn new_index(store: &Store) -> Index {
