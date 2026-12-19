@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 57
 current_phase_name: Branch open at scale
 status: executing
-stopped_at: Completed 57-06-PLAN.md
-last_updated: "2026-12-19T03:58:33.717Z"
+stopped_at: Completed 57-07-PLAN.md
+last_updated: "2026-12-19T06:46:24.394Z"
 last_activity: 2026-12-19
-last_activity_desc: Phase 57 execution (57-01..06 done)
-state_head: 5308c02e6555014d05f7cd4646237467d18682f2
+last_activity_desc: Phase 57 execution (57-01..07 done)
+state_head: 508dd74c433907a1e1f980dfcafecb4aeb42300c
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 17
-  completed_plans: 12
+  completed_plans: 13
   percent: 17
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 57 (Branch open at scale) — EXECUTING
-Plan: 6 of 11 complete (57-01..06); next 57-07
+Plan: 7 of 11 complete (57-01..07); next 57-08
 Status: Executing Phase 57
-Last activity: 2026-12-19 — 57-06 done (shards with filters, deltas and keys, hostile-input checks; switch off by default)
+Last activity: 2026-12-19 — 57-07 done (background uploads of large packs, default on; BOPEN-05 not met at the default slot count: owner decision on large_seals_in_flight)
 
 
 ## Performance Metrics
@@ -107,6 +107,7 @@ Last activity: 2026-12-19 — 57-06 done (shards with filters, deltas and keys, 
 | Phase 57 P04 | 60min | 3 tasks | 5 files |
 | Phase 57 P05 | 54min | 3 tasks | 11 files |
 | Phase 57 P06 | 55min | 3 tasks | 12 files |
+| Phase 57 P07 | 90min | 3 tasks | 12 files |
 
 ## Accumulated Context
 
@@ -204,6 +205,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 57]: 57-06: role-3 runs and deltas carry a version byte (head byte 14 = 1); the filter (role 4) is its own form (4 KiB pages with BLAKE3 short hash, 68-byte tail with version 1, magic slfsfilt); owner to confirm these one-way bytes before 57-08 turns the build on
 - [Phase 57]: 57-06: the filter part is part_of over the digest with the shard bits shifted out (measured 0.86% false maybe at 10 bits/id, 0.82% derived)
 - [Phase 57]: 57-06: delta key value is empty; deltas are read newest first by origin number; an indexed open makes 2 value LISTs (manifest and delta keys)
+- [Phase 57]: 57-07: Tuning::background_uploads on by default (A/B: 13308 vs 29608 ms at +40 ms, jobs 1, 2 slots); BOPEN-05 not met at default slots (1.88 / 4.30); 8 slots give 0.70 / 1.40 - slot default is an owner decision
 
 ### Pending Todos
 
@@ -295,8 +297,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-19T03:58:33.400Z
-Stopped at: Completed 57-06-PLAN.md
+Last session: 2026-12-19T06:46:24.128Z
+Stopped at: Completed 57-07-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
