@@ -307,3 +307,51 @@ pub fn blob_bytes(seed: u64, len: usize) -> Vec<u8> {
         })
         .collect()
 }
+
+/// An index that a test builds with no pack: `2^bits` shards with
+/// `per_shard` ids each (the ids of `id_of(k)` that fall in each shard, in
+/// rising order), each entry in a pack name that no pack has (the lookup of
+/// the index reads no pack), and a filter object for each shard sized for
+/// `filter_ids` ids per shard (an upper bound gives more pages). The
+/// manifest is written as build `number`. Gives the entries.
+pub fn synthetic_index(
+    store: &Store,
+    bits: u8,
+    per_shard: usize,
+    filter_ids: u64,
+    number: u64,
+) -> crate::Result<Vec<(ObjectId, storage::PackName)>> {
+    use crate::store_index::{RunWriter, shard_of};
+    let shards = 1usize << bits;
+    let mut found: Vec<Vec<ObjectId>> = vec![Vec::new(); shards];
+    let mut k = 0u64;
+    while found.iter().any(|f| f.len() < per_shard) {
+        let id = store.hasher.id(format!("synthetic {k}").as_bytes());
+        k += 1;
+        let s = shard_of(&id, bits);
+        if found[s].len() < per_shard {
+            found[s].push(id);
+        }
+    }
+    let mut all: Vec<ObjectId> = found.into_iter().flatten().collect();
+    all.sort();
+    let entries: Vec<(ObjectId, storage::PackName)> = all
+        .iter()
+        .enumerate()
+        .map(|(n, id)| {
+            let mut key = [0u8; 33];
+            key[0] = store.hasher.tag();
+            key[1..9].copy_from_slice(&(n as u64).to_be_bytes());
+            (*id, storage::PackName { key: storage::PackKey(key), len: 4096 })
+        })
+        .collect();
+    let num = AtomicU64::new(1 << 32);
+    let mut origin = || Ok(crate::snapshot::Origin { writer: storage::WriterId(0x51e7), num: num.fetch_add(1, Ordering::Relaxed) });
+    let mut w = RunWriter::new(store, bits, &mut origin)?.with_filters(filter_ids << bits);
+    for (id, pack) in &entries {
+        w.push(*id, *pack, crate::Loc { pack: 0, off: 0, stored: 100, raw: 100, kind: 0 })?;
+    }
+    let manifest = w.finish()?;
+    crate::store_index::publish(store, number, &manifest)?;
+    Ok(entries)
+}

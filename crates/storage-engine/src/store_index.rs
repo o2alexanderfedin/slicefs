@@ -701,6 +701,10 @@ impl<K: Hash + Eq + Clone, V: Clone> Flights<K, V> {
     }
 }
 
+/// The ranged reads of index objects in flight, by object, offset and
+/// length.
+type RangeFlights = Flights<(PackKey, u64, usize), Arc<Vec<u8>>>;
+
 /// The filter of a shard: its page count, or gone or damaged.
 #[derive(Clone, Copy)]
 enum FilterAt {
@@ -784,7 +788,7 @@ pub enum Opened {
     /// No manifest that this build reads.
     Absent,
     /// A manifest and at most `keys_max` delta keys.
-    Index(StoreIndex),
+    Index(Box<StoreIndex>),
     /// A manifest, and more delta keys than `keys_max`: the caller lists all
     /// packs (the full refresh). The store has an index all the same, so a
     /// writer writes its deltas.
@@ -844,7 +848,7 @@ pub struct StoreIndex {
     run_opens: Flights<usize, Arc<SnapFile>>,
     /// Single flight of the ranged reads of runs, by object, offset and
     /// length.
-    run_pages: Arc<Flights<(PackKey, u64, usize), Arc<Vec<u8>>>>,
+    run_pages: Arc<RangeFlights>,
     /// Single flight of the tails of filters, by shard.
     filter_tails: Flights<usize, FilterTail>,
     /// Single flight of the pages of filters, by shard and page.
@@ -1039,7 +1043,7 @@ impl StoreIndex {
     /// listed), or more delta keys than `cfg.keys_max`.
     pub fn open(store: &Store, cfg: IndexCfg) -> Result<Option<StoreIndex>> {
         Ok(match Self::open_capped(store, cfg)? {
-            Opened::Index(ix) => Some(ix),
+            Opened::Index(ix) => Some(*ix),
             Opened::Absent | Opened::TooManyDeltas => None,
         })
     }
@@ -1051,7 +1055,7 @@ impl StoreIndex {
             return Ok(Opened::Absent);
         };
         Ok(match list_deltas(store, cfg.keys_max)? {
-            Some(deltas) => Opened::Index(StoreIndex::of(store, cfg, number, manifest, deltas)),
+            Some(deltas) => Opened::Index(Box::new(StoreIndex::of(store, cfg, number, manifest, deltas))),
             None => Opened::TooManyDeltas,
         })
     }
@@ -1751,6 +1755,70 @@ mod tests {
         assert_eq!((ix.filter_fetches(), ix.damaged()), (4 + 16, 0));
         assert_eq!(ix.filter_bytes(), 4 * FILTER_TAIL as u64 + 16 * PAGE as u64);
         assert_eq!(ix.filter_cache_bytes(), 16 * PAGE as u64);
+    }
+
+    #[test]
+    fn a_full_table_of_flights_fetches_alone_and_a_lost_leader_wakes_its_waiters() {
+        // Above FLIGHTS_MAX keys a fetch runs alone: no wait, no entry.
+        let f: Flights<u64, u64> = Flights::new(Arc::new(AtomicU64::new(0)));
+        {
+            let mut map = lock(&f.map);
+            for k in 0..FLIGHTS_MAX as u64 {
+                map.insert(k, Arc::new(Shared { done: Mutex::new(None), ready: Condvar::new() }));
+            }
+        }
+        assert_eq!(f.run(u64::MAX, || Ok(7)).unwrap(), 7);
+        assert_eq!(lock(&f.map).len(), FLIGHTS_MAX);
+        // A leader that unwinds gives its waiters an error and frees its key.
+        let f: Arc<Flights<u64, u64>> = Arc::new(Flights::new(Arc::new(AtomicU64::new(0))));
+        let (started, go) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|sc| {
+            let leader = sc.spawn(|| {
+                f.run(1, || {
+                    started.wait();
+                    go.wait();
+                    panic!("the fetch of the test ends");
+                })
+            });
+            started.wait();
+            let waiter = sc.spawn(|| f.run(1, || Ok(9)));
+            while f.waits.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            go.wait();
+            assert!(leader.join().is_err());
+            assert!(matches!(waiter.join().unwrap(), Err(Error::Corrupt(_))));
+        });
+        assert!(lock(&f.map).is_empty());
+        assert_eq!(f.run(1, || Ok(3)).unwrap(), 3, "a later fetch runs again");
+    }
+
+    #[test]
+    fn a_delta_log_writes_its_ids_once_in_order() {
+        let (store, _dir) = store();
+        let mut log = DeltaLog::default();
+        assert!(log.is_empty());
+        let all = entries(40);
+        let (a, b) = all.split_at(20);
+        let strip = |e: &[(ObjectId, PackName, Loc)]| e.iter().map(|(i, _, l)| (*i, *l)).collect::<Vec<_>>();
+        // The second pack repeats an id of the first one: the delta has it
+        // once, with the first pack in the order of the records.
+        let mut again = strip(b);
+        again.push((a[0].0, a[0].2));
+        log.add(&store, pack(1), &strip(a));
+        log.add(&store, pack(2), &again);
+        let name = log.write(&store, Origin { writer: WriterId(5), num: 1 }).unwrap().unwrap();
+        let f = SnapFile::open(&store, name).unwrap();
+        assert_eq!(f.reader.location_count(), 40);
+        for (i, _, l) in &all {
+            let (_, _, got) = f.reader.location(i).unwrap().unwrap();
+            assert_eq!((got.off, got.stored, got.raw, got.kind), (l.off, l.stored, l.raw, l.kind));
+        }
+        // An empty log writes nothing; a broken one is an error.
+        assert_eq!(DeltaLog::default().write(&store, Origin { writer: WriterId(5), num: 2 }).unwrap(), None);
+        let broken = DeltaLog { sorter: None, broken: true };
+        assert!(!broken.is_empty());
+        assert!(broken.write(&store, Origin { writer: WriterId(5), num: 3 }).is_err());
     }
 
     #[test]

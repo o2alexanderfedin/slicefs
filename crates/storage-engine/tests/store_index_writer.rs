@@ -11,10 +11,11 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use storage::{SnapName, Space, Values, Version};
-use storage_engine::conformance::counting::{Counts, Packed, blob_bytes, store_with_packs};
+use storage_engine::conformance::counting::{Counts, Packed, blob_bytes, store_with_packs, synthetic_index};
 use storage_engine::conformance::{TestRefs, node};
-use storage_engine::store_index::{DELTA_PREFIX, IndexCfg, Probe, StoreIndex, parse_delta_key};
-use storage_engine::{Clock, CollectOptions, Collected, ManualClock, ObjectId, Reader, Store, Take, Writer, collect};
+use storage_engine::store_index::{DELTA_PREFIX, IndexCfg, Probe, RUN_PAGE_BYTES, StoreIndex, parse_delta_key, write_delta};
+use storage_engine::{Clock, CollectOptions, Collected, Error, Loc, ManualClock, ObjectId, Reader, Store, Take, Tuning, WriterId, Writer, collect};
+use storage::mem_shared::MemShared;
 
 const LIMIT: Duration = Duration::from_secs(300);
 const STEP: Duration = Duration::from_secs(1);
@@ -329,4 +330,146 @@ fn a_tag_writer_on_an_indexed_store_writes_a_delta() {
     assert!(first.table_reads <= ids.len() as u64 + 1, "{first:?}");
     assert!(b.is_lazy());
     b.close().unwrap();
+}
+
+/// `s` with the tuning that `f` changes.
+fn tuned(s: &Store, f: impl FnOnce(&mut Tuning)) -> Store {
+    let mut t = s.clone();
+    f(&mut t.t);
+    t
+}
+
+/// D12, the seam of an older writer: with `store_index` off, a branch open on
+/// an indexed store lists all packs and reads their tables (and lists no
+/// index key), its commit writes no delta, and each read is right.
+#[test]
+fn with_the_switch_off_the_writer_neither_reads_nor_writes_the_index() {
+    let _dog = watchdog("with_the_switch_off_the_writer_neither_reads_nor_writes_the_index", LIMIT);
+    let (p, clock) = packed(200);
+    gc(&p, &clock);
+    make_branch(&p.store, &p.tag, "b");
+    let off = tuned(&p.store, |t| t.store_index = false);
+    let (w, open) = p.counting.count(|| open_branch(&off, "b"));
+    show("switch-off-open", &open);
+    assert!(!w.is_lazy() && w.store_index().is_none() && !w.writes_deltas());
+    assert_eq!(open.pack_lists, 1, "the full refresh");
+    assert!(open.table_reads >= 201, "{open:?}");
+    assert_eq!(open.value_lists, 0, "no LIST of the keys of the store index");
+    put_and_commit(&w, 60_000..60_010u64);
+    assert_eq!((w.delta_writes(), w.delta_errors()), (0, 0));
+    assert!(delta_keys(&p.store).is_empty(), "no delta");
+    for (k, id) in p.ids[..200].iter().enumerate() {
+        assert_eq!(w.get(id).unwrap(), blob_bytes(k as u64, BLOB));
+    }
+    w.close().unwrap();
+    // A tag writer with the switch off lists no manifest key and writes no
+    // delta.
+    let (t, open) = p.counting.count(|| Writer::open(&off).unwrap());
+    assert_eq!(open.value_lists, 0);
+    assert!(!t.writes_deltas());
+    t.close().unwrap();
+}
+
+/// Research R14: a branch open reads at most `index_keys_max` delta keys.
+/// With more keys it lists all packs and reads their tables, and counts it
+/// (the store has an index all the same, so the writer writes its deltas);
+/// with as many keys as the cap it is lazy. A cap of 0 is refused.
+#[test]
+fn above_the_key_cap_the_open_reads_all_tables() {
+    let _dog = watchdog("above_the_key_cap_the_open_reads_all_tables", LIMIT);
+    let (p, clock) = packed(50);
+    gc(&p, &clock);
+    let a = Writer::open_branch_new(&p.store, "a", &mut |_, _| Ok(())).unwrap();
+    for c in 0..5u64 {
+        put_and_commit(&a, 70_000 + 10 * c..70_000 + 10 * c + 3);
+    }
+    a.close().unwrap();
+    assert_eq!(delta_keys(&p.store).len(), 5);
+    make_branch(&p.store, &p.tag, "b");
+    for (cap, lazy) in [(4usize, false), (5, true)] {
+        let s = tuned(&p.store, |t| t.index_keys_max = cap);
+        let (w, open) = p.counting.count(|| open_branch(&s, "b"));
+        show(&format!("key-cap-{cap}"), &open);
+        assert_eq!(w.is_lazy(), lazy, "cap {cap}");
+        assert_eq!(w.index_full_opens(), u64::from(!lazy));
+        assert!(w.writes_deltas(), "an indexed store gets deltas also from a full open");
+        assert_eq!(open.pack_lists, u64::from(!lazy), "cap {cap}: {open:?}");
+        w.close().unwrap();
+    }
+    let zero = tuned(&p.store, |t| t.index_keys_max = 0);
+    let w = Writer::open(&zero).unwrap();
+    assert!(matches!(w.put(&blob_bytes(1, 10)), Err(Error::BadInput(_))), "a cap of 0 is refused");
+    w.close().unwrap();
+}
+
+/// A store on a memory backend with a scratch folder of the system.
+fn mem_store(t: Tuning) -> Store {
+    let m = Arc::new(MemShared::new());
+    let mut s = Store::new(m.clone(), m, std::env::temp_dir());
+    s.t = t;
+    s
+}
+
+/// `n` ids that no index of the test has.
+fn absent(s: &Store, n: u64) -> Vec<ObjectId> {
+    (0..n).map(|k| s.hasher.id(format!("absent {k}").as_bytes())).collect()
+}
+
+/// With `index_filter_disk` 0 no filter is read, every lookup answers right,
+/// and a miss costs at most one ranged GET of a page of the run (after the
+/// one read of its tail and roots at the open).
+#[test]
+fn with_no_filter_disk_no_filter_is_read() {
+    let _dog = watchdog("with_no_filter_disk_no_filter_is_read", LIMIT);
+    let s = mem_store(Tuning { index_filter_disk: 0, ..Tuning::default() });
+    // One shard of 3,000 entries: a run of about 270 KB, longer than the
+    // first read of an open (64 KiB).
+    let entries = synthetic_index(&s, 0, 3000, 3000, 1).unwrap();
+    let ix = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    for (id, pack) in &entries {
+        assert!(matches!(ix.lookup(id).unwrap(), Probe::Found(got, _) if got == *pack));
+    }
+    assert_eq!((ix.filter_fetches(), ix.filter_no(), ix.filter_cache_bytes()), (0, 0, 0), "no filter");
+    let ix = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    let misses = absent(&s, 50);
+    assert_eq!(ix.lookup(&misses[0]).unwrap(), Probe::Miss);
+    assert!(ix.run_reads() <= 2, "the open and at most one page: {}", ix.run_reads());
+    for id in &misses[1..] {
+        let before = ix.run_reads();
+        assert_eq!(ix.lookup(id).unwrap(), Probe::Miss);
+        assert!(ix.run_reads() - before <= 1, "a miss reads at most one run page");
+    }
+    eprintln!("store-index-writer no-filter misses=50 run_gets={} run_bytes={}", ix.run_reads(), ix.run_bytes());
+    assert_eq!(ix.filter_fetches(), 0);
+}
+
+/// With a small `index_page_cache`, the pages that the caches of the runs and
+/// of the deltas hold never pass the budget.
+#[test]
+fn the_page_caches_stay_in_their_budget() {
+    let _dog = watchdog("the_page_caches_stay_in_their_budget", LIMIT);
+    let budget = 256 << 10;
+    let s = mem_store(Tuning { index_page_cache: budget, ..Tuning::default() });
+    let entries = synthetic_index(&s, 3, 3000, 3000, 1).unwrap();
+    // Four deltas of 600 ids each that the base does not have.
+    let extra = absent(&s, 2400);
+    let pack = entries[0].1;
+    for (k, part) in extra.chunks(600).enumerate() {
+        let mut e: Vec<(ObjectId, storage::PackName, Loc)> =
+            part.iter().map(|id| (*id, pack, Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 })).collect();
+        e.sort_by_key(|x| x.0);
+        write_delta(&s, storage_engine::snapshot::Origin { writer: WriterId(3), num: k as u64 }, e).unwrap().unwrap();
+    }
+    let cfg = IndexCfg::of(&s.t);
+    assert!(cfg.page_cache >= RUN_PAGE_BYTES && cfg.page_cache < 2 * RUN_PAGE_BYTES, "{cfg:?}");
+    let ix = StoreIndex::open(&s, cfg).unwrap().unwrap();
+    assert_eq!(ix.deltas(), 4);
+    let mut most = 0;
+    for id in entries.iter().map(|e| e.0).chain(extra.iter().copied()) {
+        assert!(matches!(ix.lookup(&id).unwrap(), Probe::Found(..)));
+        most = most.max(ix.cache_bytes());
+        assert!(ix.cache_bytes() <= budget, "{} bytes", ix.cache_bytes());
+    }
+    eprintln!("store-index-writer page-cache budget={budget} most={most} open_runs={}", ix.open_runs());
+    assert!(most > 0);
 }

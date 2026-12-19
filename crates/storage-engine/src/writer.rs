@@ -828,7 +828,7 @@ impl Writer {
                 self.index_full_opens.fetch_add(1, Ordering::Relaxed);
                 return self.refresh();
             }
-            Opened::Index(index) => index,
+            Opened::Index(index) => *index,
         };
         self.core.delta_on.store(true, Ordering::Relaxed);
         if let Some((gc, _)) = self.store.gc_state()? {
