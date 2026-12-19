@@ -869,6 +869,9 @@ impl Writer {
             Opened::Index(index) => *index,
         };
         self.core.delta_on.store(true, Ordering::Relaxed);
+        // #719: the bad copies that scrub recorded (one LIST), so a copy that
+        // the index names and that is known bad gives no hit to a put.
+        self.store.load_bad_copies()?;
         if let Some((gc, _)) = self.store.gc_state()? {
             self.state().see(&gc);
         }

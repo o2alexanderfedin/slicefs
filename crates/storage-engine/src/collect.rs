@@ -980,6 +980,11 @@ impl Collector<'_> {
         let mut runs = RunWriter::new(store, bits, &mut origin)?.with_filters(sorted.len());
         let mut r = sorted.reader()?;
         let mut last: Option<[u8; ID]> = None;
+        // #719: the first known bad copy of the id that is not yet pushed. It
+        // is the entry only when the id has no other copy (as `State::add` of
+        // a writer does), so a lookup never names a bad copy when a good one
+        // is there.
+        let mut fallback: Option<([u8; ID], PackName, Loc)> = None;
         let mut seen = 0u64;
         while let Some(rec) = r.next_rec()? {
             seen += 1;
@@ -995,7 +1000,9 @@ impl Collector<'_> {
             if gone.contains(&pack) {
                 continue;
             }
-            last = Some(id);
+            if let Some((f, p, l)) = fallback.take_if(|f| f.0 != id) {
+                runs.push(ObjectId(f), p, l)?;
+            }
             let loc = Loc {
                 pack: 0,
                 stored: u32_at(&rec, ID + 5),
@@ -1003,7 +1010,16 @@ impl Collector<'_> {
                 raw: u32_at(&rec, ID + 13),
                 kind: rec[ID + 17],
             };
+            if self.bad.has(&id, pack) {
+                fallback.get_or_insert((id, pack, loc));
+                continue;
+            }
+            fallback = None;
+            last = Some(id);
             runs.push(ObjectId(id), pack, loc)?;
+        }
+        if let Some((f, p, l)) = fallback {
+            runs.push(ObjectId(f), p, l)?;
         }
         let manifest = runs.finish()?;
         // The state proves that this collector still owns the round: one that
