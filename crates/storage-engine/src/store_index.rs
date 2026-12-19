@@ -727,6 +727,10 @@ struct FilterDisk {
     order: VecDeque<(usize, u64)>,
     /// The slots that were given out: the file is this many pages long.
     used: u64,
+    /// Given-out slots whose page was dropped (it did not check or read, or
+    /// its write failed): a later put uses them first (IN-05 of the phase 57
+    /// review), so local damage does not shrink the cache.
+    free: Vec<u64>,
     max: u64,
 }
 
@@ -739,13 +743,11 @@ impl FilterDisk {
         };
         let mut page = vec![0u8; PAGE];
         if let Err(e) = scratch.read(FILTERS, slot * PAGE as u64, &mut page) {
-            self.slots.remove(&key);
-            self.order.retain(|k| *k != key);
+            self.drop_slot(key, slot);
             return Err(e.into());
         }
         if short_hash(&page[..PART_BYTES]) != page[PART_BYTES..] {
-            self.slots.remove(&key);
-            self.order.retain(|k| *k != key);
+            self.drop_slot(key, slot);
             return Ok(None);
         }
         Ok(Some(page.into()))
@@ -762,17 +764,29 @@ impl FilterDisk {
             scratch.create(FILTERS)?;
             self.scratch = Some(scratch);
         }
-        let slot = if self.used < self.max {
+        let slot = if let Some(slot) = self.free.pop() {
+            slot
+        } else if self.used < self.max {
             self.used += 1;
             self.used - 1
         } else {
             let Some(old) = self.order.pop_front() else { return Ok(()) };
             self.slots.remove(&old).expect("the slot of a kept page")
         };
-        self.scratch.as_ref().expect("the file of the filters").write(FILTERS, slot * PAGE as u64, page)?;
+        if let Err(e) = self.scratch.as_ref().expect("the file of the filters").write(FILTERS, slot * PAGE as u64, page) {
+            self.free.push(slot);
+            return Err(e.into());
+        }
         self.slots.insert(key, slot);
         self.order.push_back(key);
         Ok(())
+    }
+
+    /// Drops the page of `key` and frees its slot.
+    fn drop_slot(&mut self, key: (usize, u64), slot: u64) {
+        self.slots.remove(&key);
+        self.order.retain(|k| *k != key);
+        self.free.push(slot);
     }
 }
 
@@ -1116,6 +1130,7 @@ impl StoreIndex {
                 slots: HashMap::new(),
                 order: VecDeque::new(),
                 used: 0,
+                free: Vec::new(),
                 max: cfg.filter_disk / PAGE as u64,
             }),
             filter_no: AtomicU64::new(0),
@@ -1616,6 +1631,31 @@ mod tests {
         }
         assert_eq!(w.entries(), all.len() as u64);
         w.finish().unwrap()
+    }
+
+    /// A filter page that checks: its bits and their short hash.
+    fn filter_bytes(seed: u8) -> Vec<u8> {
+        let mut page = vec![seed; PAGE];
+        let h = short_hash(&page[..PART_BYTES]);
+        page[PART_BYTES..].copy_from_slice(&h);
+        page
+    }
+
+    /// IN-05 of the phase 57 review: a page that does not check frees its
+    /// slot, so the cache of 2 slots still keeps 2 pages after it.
+    #[test]
+    fn a_damaged_filter_page_frees_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk = FilterDisk { dir: dir.path().to_path_buf(), scratch: None, slots: HashMap::new(), order: VecDeque::new(), used: 0, free: Vec::new(), max: 2 };
+        disk.put((0, 0), &filter_bytes(1)).unwrap();
+        // Local damage of slot 0.
+        disk.scratch.as_ref().unwrap().write(FILTERS, 0, &[0xee; 16]).unwrap();
+        assert!(disk.get((0, 0)).unwrap().is_none(), "a damaged page is dropped");
+        disk.put((0, 1), &filter_bytes(2)).unwrap();
+        disk.put((0, 2), &filter_bytes(3)).unwrap();
+        assert_eq!(disk.get((0, 1)).unwrap().as_deref(), Some(&filter_bytes(2)[..]));
+        assert_eq!(disk.get((0, 2)).unwrap().as_deref(), Some(&filter_bytes(3)[..]));
+        assert_eq!(disk.used, 2);
     }
 
     /// WR-05 of the phase 57 review: an entry that does not read (a read
