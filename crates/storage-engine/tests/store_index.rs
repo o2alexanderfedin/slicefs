@@ -582,3 +582,56 @@ fn a_manifest_key_of_the_last_number_stops_the_build_without_an_error() {
     let keys = p.store.values.list(Space::Index, "", None, 10).unwrap();
     assert_eq!(keys.len(), 1, "{keys:?}");
 }
+
+/// A newest manifest that this build cannot trust (another version, or a wrong
+/// length) is no manifest for a reader: the open falls back to the full read,
+/// and the data is right.
+#[test]
+fn a_manifest_of_an_unknown_version_or_length_gives_the_full_read_open() {
+    let _dog = watchdog("a_manifest_of_an_unknown_version_or_length_gives_the_full_read_open", LIMIT);
+    let (p, _clock) = indexed(30);
+    let packs = p.counting.pack_count().unwrap();
+    let good = p.store.values.get(Space::Index, &manifest_key(0)).unwrap().unwrap().0;
+    assert_eq!(good[0], storage_engine::store_index::VERSION);
+    let mut newer = good.clone();
+    newer[0] = storage_engine::store_index::VERSION + 1;
+    let mut short = good.clone();
+    short.pop();
+    let mut long = good.clone();
+    long.push(0);
+    for (n, bad) in [newer, short, long].into_iter().enumerate() {
+        let key = manifest_key(10 + n as u64);
+        p.store.values.swap(Space::Index, &key, None, &bad).unwrap();
+        let (w, c) = p.counting.count(|| open_branch(&p, "main"));
+        assert!(!w.is_lazy() && w.store_index().is_none(), "case {n}");
+        assert!(c.table_reads >= packs, "case {n}: {c:?}");
+        assert_eq!(w.get(&p.ids[5]).unwrap(), blob_bytes(5, BLOB), "case {n}");
+        w.close().unwrap();
+        p.store.values.remove(Space::Index, &key).unwrap();
+    }
+    // The version 1 value is used.
+    let w = open_branch(&p, "main");
+    assert!(w.is_lazy());
+    w.close().unwrap();
+}
+
+/// The collector does not delete, overwrite or shadow a newest manifest of an
+/// unknown version, and it keeps the run objects: it builds no index over it.
+#[test]
+fn a_round_leaves_a_manifest_of_an_unknown_version_and_every_run_alone() {
+    let _dog = watchdog("a_round_leaves_a_manifest_of_an_unknown_version_and_every_run_alone", LIMIT);
+    let (p, clock) = indexed(20);
+    let run = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap().manifest().shards[0].run.unwrap();
+    let mut foreign = p.store.values.get(Space::Index, &manifest_key(0)).unwrap().unwrap().0;
+    foreign[0] = storage_engine::store_index::VERSION + 1;
+    let key = manifest_key(7);
+    p.store.values.swap(Space::Index, &key, None, &foreign).unwrap();
+    for _ in 0..3 {
+        gc(&p, &clock, true);
+    }
+    let keys = p.store.values.list(Space::Index, "", None, 10).unwrap();
+    assert_eq!(keys.iter().map(|k| k.0.clone()).collect::<Vec<_>>(), [key.clone(), manifest_key(0)], "no new manifest");
+    assert_eq!(p.store.values.get(Space::Index, &key).unwrap().unwrap().0, foreign, "the value is as it was");
+    let mut head = [0u8; 4];
+    assert!(p.store.packs.snap_read(run, 0, &mut head).is_ok(), "no run object was collected");
+}

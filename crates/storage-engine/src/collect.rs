@@ -10,7 +10,7 @@ use crate::record::{
 use crate::store::{GC_KEY, Refs, Store, Tuning};
 use crate::liveness::Verdict;
 use crate::pack_list::{commit_objects, commit_packs, list_of};
-use crate::snapshot::{Origin, SnapshotReader};
+use crate::snapshot::{Origin, ROLE_INDEX_RUN, SnapshotReader};
 use crate::store_index::{self, RunWriter};
 use crate::writer::{Writer, drop_marker, finish_tag};
 use object_core::ObjectId;
@@ -327,6 +327,7 @@ fn round(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) 
         floors: HashMap::new(),
         snaps: Vec::new(),
         out: Collected::default(),
+        index_foreign: false,
         named_peak: 0,
     };
     let mut done = c.run();
@@ -431,6 +432,9 @@ struct Collector<'a> {
     /// The snapshot objects that step 3 listed.
     snaps: Vec<SnapName>,
     out: Collected,
+    /// The newest store index manifest has a version that this build does not
+    /// know: no build, and no run object is collected.
+    index_foreign: bool,
     /// The most names of named packs that the round held in RAM at one time
     /// (D-10). For tests.
     named_peak: usize,
@@ -628,9 +632,15 @@ impl Collector<'_> {
     /// The run objects that the newest round manifest names stay: they are
     /// not unnamed snapshot objects. They pin no pack: nothing here reads
     /// their dictionaries (research C5).
-    fn keep_index(&self, kept: &mut Kept) -> Result<()> {
-        if let Some((_, manifest)) = store_index::newest(self.store)? {
-            kept.snaps.extend(manifest.objects());
+    ///
+    /// A newest manifest of an unknown version (a newer build wrote it) names
+    /// objects that this build cannot read: then every run object stays
+    /// (`unnamed_snaps`) and no index is built over it.
+    fn keep_index(&mut self, kept: &mut Kept) -> Result<()> {
+        match store_index::newest_checked(self.store)? {
+            store_index::Newest::Manifest(_, manifest) => kept.snaps.extend(manifest.objects()),
+            store_index::Newest::UnknownVersion => self.index_foreign = true,
+            store_index::Newest::Absent => {}
         }
         Ok(())
     }
@@ -645,7 +655,7 @@ impl Collector<'_> {
     /// run objects that no key names, which that round collects in the same
     /// way.
     fn build_index(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, doomed: &[PackName]) -> Result<()> {
-        if !self.o.index_build {
+        if !self.o.index_build || self.index_foreign {
             return Ok(());
         }
         let bits = 0u8;
@@ -818,9 +828,14 @@ impl Collector<'_> {
             if kept.snaps.contains(&name) {
                 continue;
             }
-            let Some(origin) = self.snap_origin(name)? else {
+            let Some((origin, role)) = self.snap_origin(name)? else {
                 continue;
             };
+            // A manifest of an unknown version names run objects that this
+            // build cannot tell from unnamed ones.
+            if self.index_foreign && role == ROLE_INDEX_RUN {
+                continue;
+            }
             let floor = match self.floors.get(&origin.writer) {
                 Some(f) => *f,
                 None => {
@@ -837,9 +852,9 @@ impl Collector<'_> {
         Ok(out)
     }
 
-    /// The origin in the tail of a snapshot object. `None`: it is gone, or
+    /// The origin in the tail of a snapshot object, and its role. `None`: it is gone, or
     /// its tail does not read (counted in `snaps_damaged`).
-    fn snap_origin(&mut self, name: SnapName) -> Result<Option<Origin>> {
+    fn snap_origin(&mut self, name: SnapName) -> Result<Option<(Origin, u8)>> {
         let store = self.store;
         let read = |off: u64, buf: &mut [u8]| -> Result<()> {
             let n = store.again(|| store.packs.snap_read(name, off, buf))?;
@@ -849,7 +864,7 @@ impl Collector<'_> {
             }
         };
         match SnapshotReader::open(read, name.len, store.hasher) {
-            Ok(object) => Ok(Some(object.origin())),
+            Ok(object) => Ok(Some((object.origin(), object.role()))),
             Err(Error::Store(e)) if e.kind == ErrorKind::NotFound => Ok(None),
             Err(Error::Store(e)) if e.kind == ErrorKind::Corrupt => {
                 self.out.snaps_damaged += 1;
@@ -2134,6 +2149,7 @@ mod tests {
             floors: HashMap::new(),
             snaps: Vec::new(),
             out: Collected::default(),
+            index_foreign: false,
             named_peak: 0,
         };
         assert!(c.leases().unwrap().iter().all(|f| f.lease.id != x), "no list shows the lease");

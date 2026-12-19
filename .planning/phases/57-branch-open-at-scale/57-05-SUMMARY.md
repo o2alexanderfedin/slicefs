@@ -39,8 +39,8 @@ key-files:
     - crates/storage-engine/tests/branch_open_gets.rs
 
 key-decisions:
-  - "OPEN OWNER DECISION (one-way bytes, nothing pins them): the manifest value is one byte `bits` (limit 16), then 2^bits shards of 82 bytes (run name, filter name; each name is a 33-byte key and a u64 length, little endian); no version byte; a name of 33 zero bytes and length 0 means none. The owner must see this before the first release."
-  - "OPEN OWNER DECISION (one-way key meaning): the number in `m-<u64::MAX - n:016x>` is a build number (newest listed number + 1, or gc.round for the first), not gc.round. gc.round is bumped only when a round condemns something, so a round with the early exit would reuse a key and fail the create-once swap."
+  - "Owner answer 2026-12-18: manifest value = version byte (1), `bits` byte (limit 16), then 2^bits shards of 82 bytes (run name, filter name; 33-byte key and u64 length, little endian); zero name = none; an unknown version is no manifest for a reader and the collector keeps it and every run"
+  - "Owner OK 2026-12-18: the number in `m-<u64::MAX - n:016x>` is a build number (newest listed number + 1, or gc.round for the first), not gc.round"
   - "A lost run marks its shard dead for that handle (later lookups miss with no request); only a newer manifest gives a new handle"
   - "A lazy writer ends its lazy mode at the first full refresh and then behaves as a full writer"
   - "PLACE (the sorted places record of a GC round) grew from 42 to 51 bytes so that the base build can read offset, raw length and kind; internal scratch format, no store format change"
@@ -53,20 +53,19 @@ status: complete
 
 A GC round with `CollectOptions::index_build` writes one base run object and then the round manifest. A branch open on that store lists the manifest key, reads the manifest and nothing else: 4 requests at 100 packs and at 5,000 packs, no pack table read, no pack LIST. A put of a chunk of an old pack dedups through the index (one table read, no new pack). A read, a pin, a relocate or a `contains` that the index cannot answer lists the manifest keys once more and then runs the full refresh. The build switch is off by default and no store of today has a manifest, so the product does not change until plan 57-08.
 
-## Open owner decisions (read first)
+## Owner answer on the manifest (2026-12-18, applied after the first report)
 
-No source of the phase pins these. I chose them to be the smallest reading of the approved proposal (82 bytes for each shard; 1.3 KB at 16 shards). They are one-way once a release writes them. The switch is off and nothing writes a manifest by default, so the bytes can still change at no cost until plan 57-08 turns the build on. Plans 57-06 and 57-08 must not go on before the owner says yes (a STATE blocker says so).
+The owner answered the open decision. Both points are now code and tests.
 
-| What | Chosen | Alternatives |
-|---|---|---|
-| Manifest header | one byte `bits`, no version byte, no magic | a version byte; `bits` as u32 |
-| `bits` limit | 16 (65,536 shards, a value of about 5.4 MB, under `MAX_ROOT`) | 11 (the 1B row needs 11) |
-| Length bytes | u64 little endian (the byte order of the other store records) | big endian |
-| Missing name | 33 zero bytes and length 0; a half-zero name is damage | an `Option` byte |
-| Value length | exactly `1 + 82 * 2^bits`, else the value is no manifest | a count field |
-| Key number | build number: the newest listed number + 1, or `gc.round` for the first build; a key of the last number stops the build with no error | the real `gc.round` plus a bump of the round on the early exit |
+1. **Manifest value: a version byte is added.** Byte 0 is the format version (1), byte 1 is `bits`, then `2^bits` shards of 82 bytes. The value length must be exactly `2 + 82 * 2^bits`. `bits` is at most 16, lengths are little endian, and a name of 33 zero bytes with length 0 means none. The owner note is "Mind conversion is necessary", so:
+   - A reader that sees an unknown version does not fail the open and does not trust the value. The manifest is absent for it, and the open uses the full refresh of today.
+   - The collector does not delete, overwrite or shadow a newest manifest of an unknown version. With such a manifest it builds no index (`index_foreign`), and it keeps every run object (`unnamed_snaps` skips role 3).
+   - Any later change of the value needs a read path or a conversion for every older version (store rule since v2.6.0). This is a comment in `store_index.rs` and a paragraph in `docs/design/store-index.md` (status still "proposal").
+2. **Manifest key number: the build number is kept.** The number in `m-<u64::MAX - n:016x>` is the newest listed number + 1 (`gc.round` for the first build), not `gc.round`. The owner agreed.
 
-The role byte 3, the key texts (`m-<n:016x>` with `n = u64::MAX - build`, `d-<66 hex>-<len:016x>`), the entry bytes (50 + 41) and the page size 16 KiB are as the answered D1, D2, D3, D9.
+Tests: the version 1 round trip and the 1,314-byte size at 16 shards (unit); a wrong length, a wrong version and the old form with no version byte are refused (unit); a manifest of another version, a short value and a long value each give the full-read open with right data (`a_manifest_of_an_unknown_version_or_length_gives_the_full_read_open`); a round leaves a newest manifest of an unknown version and every run alone, and the test fails when the guard is removed (`a_round_leaves_a_manifest_of_an_unknown_version_and_every_run_alone`). A value that is damaged but has version 1 stays "absent", and a build may go on over it.
+
+The first report said "no version byte" and "1 + 82 * 2^bits". Those were replaced by this answer. The STATE blocker is removed.
 
 ## Owner D values used
 

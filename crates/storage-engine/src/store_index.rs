@@ -24,13 +24,21 @@
 //! - the **round manifest** `m-<n:016x>` where `n` is `u64::MAX` minus the
 //!   build number, so the newest manifest sorts first and `list(prefix "m-",
 //!   limit 1)` gives it. Only the collector writes it, after all the runs it
-//!   names are durable. The value is one byte `bits`, and then for each of the
-//!   `2^bits` shards the name of its run and the name of its filter: a key of
-//!   33 bytes and a length of 8 bytes (little endian), twice, 82 bytes in
-//!   all. A name of 33 zero bytes and length 0 means none (a shard with no
-//!   entry has no run; a filter is written by a later build). The length of
-//!   the value must be `1 + 82 * 2^bits`, and `bits` is at most
-//!   [`MAX_BITS`].
+//!   names are durable. The value is one byte of format version
+//!   ([`VERSION`], 1), one byte `bits`, and then for each of the `2^bits`
+//!   shards the name of its run and the name of its filter: a key of 33 bytes
+//!   and a length of 8 bytes (little endian), twice, 82 bytes in all. A name
+//!   of 33 zero bytes and length 0 means none (a shard with no entry has no
+//!   run; a filter is written by a later build). The length of the value must
+//!   be `2 + 82 * 2^bits`, and `bits` is at most [`MAX_BITS`].
+//!
+//!   **Versions.** A reader that sees another version does not fail and does
+//!   not trust the value: the manifest is absent for it, and the open falls
+//!   back to the full refresh. The collector does not delete, overwrite or
+//!   shadow it: with a newest manifest of an unknown version it builds no
+//!   index and keeps every run object. Any later change of this value needs a
+//!   read path or a conversion for every older version (the store rule since
+//!   v2.6.0): a new version is added next to this one, never in its place.
 //! - the **delta key** `d-<run hex 66>-<len:016x>`: it names a run object that
 //!   one commit wrote. The text names the object, so a LIST gives it with no
 //!   GET.
@@ -51,6 +59,8 @@ use storage::{ErrorKind, PACK_KEY, PackKey, PackName, SnapName, Space};
 
 /// The raw bytes of a page of a run (D9): 327 entries of 50 bytes.
 pub const RUN_PAGE_BYTES: usize = 16 << 10;
+/// The format version of the value of a round manifest (the first byte).
+pub const VERSION: u8 = 1;
 /// The most shards bits of a manifest: 65,536 shards, a value of about 5 MB.
 pub const MAX_BITS: u8 = 16;
 /// The bytes of a name in a manifest: a key and a length.
@@ -138,7 +148,8 @@ fn take_name(b: &[u8]) -> std::result::Result<Option<SnapName>, ()> {
 impl Manifest {
     /// The bytes of the value.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(1 + SHARD_BYTES * self.shards.len());
+        let mut out = Vec::with_capacity(2 + SHARD_BYTES * self.shards.len());
+        out.push(VERSION);
         out.push(self.bits);
         for s in &self.shards {
             put_name(&mut out, s.run);
@@ -147,11 +158,16 @@ impl Manifest {
         out
     }
 
-    /// The manifest of a value, or `None` when the value is not one: no
-    /// byte, `bits` above [`MAX_BITS`], a length that does not fit `bits`, or
-    /// a name that is half none.
+    /// The manifest of a value, or `None` when the value is not one: another
+    /// version (see [`Manifest::is_unknown_version`]), no `bits` byte, `bits`
+    /// above [`MAX_BITS`], a length that does not fit `bits`, or a name that
+    /// is half none.
     pub fn from_bytes(b: &[u8]) -> Option<Manifest> {
-        let (&bits, rest) = b.split_first()?;
+        let (&version, rest) = b.split_first()?;
+        if version != VERSION {
+            return None;
+        }
+        let (&bits, rest) = rest.split_first()?;
         if bits > MAX_BITS || rest.len() != SHARD_BYTES << bits {
             return None;
         }
@@ -162,6 +178,13 @@ impl Manifest {
             shards.push(Shard { run, filter });
         }
         Some(Manifest { bits, shards })
+    }
+
+    /// True for a value whose first byte is another version than this build
+    /// knows: it may be a good manifest of a newer build, so the collector
+    /// must not delete or shadow what it names.
+    pub fn is_unknown_version(b: &[u8]) -> bool {
+        b.first().is_some_and(|v| *v != VERSION)
     }
 
     /// Each object that the manifest names (a run or a filter).
@@ -176,15 +199,36 @@ impl Manifest {
 /// one GET of a value. A manifest that was removed between the two is looked
 /// for again one time.
 pub(crate) fn newest(store: &Store) -> Result<Option<(u64, Manifest)>> {
+    Ok(match newest_checked(store)? {
+        Newest::Manifest(n, m) => Some((n, m)),
+        Newest::Absent | Newest::UnknownVersion => None,
+    })
+}
+
+/// What the newest manifest key of a store holds.
+pub(crate) enum Newest {
+    /// No manifest, or one that does not read (damaged).
+    Absent,
+    /// A manifest of this version.
+    Manifest(u64, Manifest),
+    /// A value of another version: not read, and not to be deleted.
+    UnknownVersion,
+}
+
+/// [`newest`] that tells a value of an unknown version from no manifest.
+pub(crate) fn newest_checked(store: &Store) -> Result<Newest> {
     for _ in 0..2 {
         let Some((key, n)) = newest_key(store)? else {
-            return Ok(None);
+            return Ok(Newest::Absent);
         };
         if let Some((value, _)) = store.get(Space::Index, &key)? {
-            return Ok(Manifest::from_bytes(&value).map(|m| (n, m)));
+            if Manifest::is_unknown_version(&value) {
+                return Ok(Newest::UnknownVersion);
+            }
+            return Ok(Manifest::from_bytes(&value).map_or(Newest::Absent, |m| Newest::Manifest(n, m)));
         }
     }
-    Ok(None)
+    Ok(Newest::Absent)
 }
 
 /// The key of the newest manifest and its build number: one LIST. `None` when
@@ -599,11 +643,12 @@ mod tests {
         ];
         let m = Manifest { bits: 2, shards };
         let bytes = m.to_bytes();
-        assert_eq!(bytes.len(), 1 + 82 * 4);
+        assert_eq!(bytes.len(), 2 + 82 * 4);
+        assert_eq!(&bytes[..2], &[VERSION, 2], "the version, then bits");
         assert_eq!(Manifest::from_bytes(&bytes), Some(m.clone()));
         assert_eq!(m.objects().count(), 3);
         // The size of a manifest of 16 shards, from the design page.
-        assert_eq!(Manifest { bits: 4, shards: vec![Shard::default(); 16] }.to_bytes().len(), 1313);
+        assert_eq!(Manifest { bits: 4, shards: vec![Shard::default(); 16] }.to_bytes().len(), 1314);
         let wrong = |f: &dyn Fn(&mut Vec<u8>)| {
             let mut b = bytes.clone();
             f(&mut b);
@@ -612,15 +657,26 @@ mod tests {
         assert_eq!(Manifest::from_bytes(&[]), None);
         wrong(&|b| b.truncate(b.len() - 1));
         wrong(&|b| b.push(0));
-        wrong(&|b| b[0] = 3);
-        wrong(&|b| b[0] = MAX_BITS + 1);
+        wrong(&|b| b[1] = 3);
+        wrong(&|b| b[1] = MAX_BITS + 1);
         // A key with length 0, and a length with no key.
-        wrong(&|b| b[1 + PACK_KEY..1 + NAME_BYTES].fill(0));
-        wrong(&|b| b[1 + 2 * SHARD_BYTES..1 + 2 * SHARD_BYTES + PACK_KEY].fill(0));
+        wrong(&|b| b[2 + PACK_KEY..2 + NAME_BYTES].fill(0));
+        wrong(&|b| b[2 + 2 * SHARD_BYTES..2 + 2 * SHARD_BYTES + PACK_KEY].fill(0));
         // Bits above the most, with the length that fits them: still refused.
-        let mut huge = vec![MAX_BITS + 1];
-        huge.resize(1 + (SHARD_BYTES << (MAX_BITS + 1)), 0);
+        let mut huge = vec![VERSION, MAX_BITS + 1];
+        huge.resize(2 + (SHARD_BYTES << (MAX_BITS + 1)), 0);
         assert_eq!(Manifest::from_bytes(&huge), None);
+        // Another version, also with a length that fits: no manifest, and it
+        // is called unknown (a newer build may have written it).
+        for version in [0, 2, 255] {
+            let mut b = bytes.clone();
+            b[0] = version;
+            assert_eq!(Manifest::from_bytes(&b), None);
+            assert!(Manifest::is_unknown_version(&b));
+        }
+        assert!(!Manifest::is_unknown_version(&bytes) && !Manifest::is_unknown_version(&[]));
+        // The old form (no version byte) is not this one.
+        assert_eq!(Manifest::from_bytes(&bytes[1..]), None);
     }
 
     #[test]
