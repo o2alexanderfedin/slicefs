@@ -130,7 +130,11 @@ fn indexed_open_is_flat() {
             assert_eq!(c.pack_gets, 0, "{path} at {n}: {c:?}");
             assert_eq!(c.pack_lists, 0, "{path} at {n}: {c:?}");
             assert_eq!(c.packs_listed, 0, "{path} at {n}: {c:?}");
-            assert_eq!(c.value_lists, 2, "{path} at {n}: one LIST of the manifest key and one of the delta keys");
+            assert_eq!(
+                (c.value_lists - c.badcopy_lists, c.badcopy_lists),
+                (2, 1),
+                "{path} at {n}: one LIST of the manifest key and one of the delta keys, and one of the records of bad copies (#719)"
+            );
         }
         seen.push((packs, create, mount));
     }

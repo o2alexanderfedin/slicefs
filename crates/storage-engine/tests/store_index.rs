@@ -101,7 +101,11 @@ fn gc_builds_the_index_and_a_branch_open_uses_it() {
     assert_eq!(open.pack_gets, 0);
     assert_eq!(open.pack_lists, 0, "no pack LIST");
     assert_eq!(open.snap_gets, 0, "no run is read at the open");
-    assert_eq!(open.value_lists, 2, "one LIST of the manifest key and one of the delta keys");
+    assert_eq!(
+        (open.value_lists - open.badcopy_lists, open.badcopy_lists),
+        (2, 1),
+        "one LIST of the manifest key and one of the delta keys, and one of the records of bad copies (#719)"
+    );
     assert_eq!(open.value_gets, 3, "the branch record, gc/state and the manifest");
 
     // A put of a chunk of an old pack: the index names the pack, its table is
@@ -191,7 +195,12 @@ fn pin_resolves_through_the_index_then_the_full_refresh() {
     assert!(w.is_lazy());
     let (late, _) = add_late(&p, 30_000);
     let ((), c) = p.counting.count(|| w.pin(&late).unwrap());
-    assert_eq!((c.pack_lists, c.value_lists), (1, 1), "the index lacks it: one LIST of the keys, then one full refresh: {c:?}");
+    // The full refresh lists the records of bad copies too (#719).
+    assert_eq!(
+        (c.pack_lists, c.value_lists - c.badcopy_lists, c.badcopy_lists),
+        (1, 1, 1),
+        "the index lacks it: one LIST of the keys, then one full refresh: {c:?}"
+    );
     assert!(!w.is_lazy());
     // No pack has it: Missing, and one refresh more (as for a full writer).
     let none = storage_engine::object_id(b"no pack has these bytes");
@@ -242,7 +251,8 @@ fn relocate_with_no_record_falls_back_to_the_full_refresh() {
     assert_ne!(copy, from);
     let (got, c) = p.counting.count(|| w.get(&p.ids[5]).unwrap());
     assert_eq!(got, blob_bytes(5, BLOB));
-    assert_eq!(c.value_lists, 1, "no record: the index keys are listed once more: {c:?}");
+    assert_eq!(c.value_lists - c.badcopy_lists, 1, "no record: the index keys are listed once more: {c:?}");
+    assert_eq!(c.badcopy_lists, 1, "the full refresh lists the records of bad copies (#719): {c:?}");
     assert_eq!(c.pack_lists, 1, "no record: the full refresh lists the packs: {c:?}");
     assert!(!w.is_lazy());
     w.close().unwrap();
@@ -272,7 +282,7 @@ fn a_run_that_is_gone_is_dropped_counted_and_the_read_falls_back() {
     // full refresh answers.
     let (got, c) = p.counting.count(|| w.get(&p.ids[9]).unwrap());
     assert_eq!(got, blob_bytes(9, BLOB));
-    assert_eq!((c.value_lists, c.pack_lists), (1, 1), "{c:?}");
+    assert_eq!((c.value_lists - c.badcopy_lists, c.badcopy_lists, c.pack_lists), (1, 1, 1), "{c:?}");
     assert_eq!(w.index_losses(), 1);
     w.close().unwrap();
     // Blob 3 is in two packs now. A round with the build on makes a base that

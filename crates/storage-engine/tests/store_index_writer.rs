@@ -374,7 +374,8 @@ fn with_the_switch_off_the_writer_neither_reads_nor_writes_the_index() {
     assert!(!w.is_lazy() && w.store_index().is_none() && !w.writes_deltas());
     assert_eq!(open.pack_lists, 1, "the full refresh");
     assert!(open.table_reads >= 201, "{open:?}");
-    assert_eq!(open.value_lists, 0, "no LIST of the keys of the store index");
+    assert_eq!(open.value_lists - open.badcopy_lists, 0, "no LIST of the keys of the store index");
+    assert_eq!(open.badcopy_lists, 1, "the full refresh lists the records of bad copies (#719)");
     put_and_commit(&w, 60_000..60_010u64);
     assert_eq!((w.delta_writes(), w.delta_errors()), (0, 0));
     assert!(delta_keys(&p.store).is_empty(), "no delta");
@@ -385,7 +386,7 @@ fn with_the_switch_off_the_writer_neither_reads_nor_writes_the_index() {
     // A tag writer with the switch off lists no manifest key and writes no
     // delta.
     let (t, open) = p.counting.count(|| Writer::open(&off).unwrap());
-    assert_eq!(open.value_lists, 0);
+    assert_eq!(open.value_lists - open.badcopy_lists, 0);
     assert!(!t.writes_deltas());
     t.close().unwrap();
 }

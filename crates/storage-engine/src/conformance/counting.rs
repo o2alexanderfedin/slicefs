@@ -39,6 +39,10 @@ pub struct Counts {
     pub snaps_listed: u64,
     /// Calls of `Values::list`.
     pub value_lists: u64,
+    /// The calls of `Values::list` of the records of bad copies (#719), also
+    /// counted in `value_lists`: a writer lists them at its open and at each
+    /// full refresh.
+    pub badcopy_lists: u64,
     /// The pairs that those calls gave.
     pub values_listed: u64,
     /// Calls of `write`, `write_shared` and `snap_write`.
@@ -67,6 +71,7 @@ struct Atoms {
     snap_lists: AtomicU64,
     snaps_listed: AtomicU64,
     value_lists: AtomicU64,
+    badcopy_lists: AtomicU64,
     values_listed: AtomicU64,
     puts: AtomicU64,
     value_swaps: AtomicU64,
@@ -120,6 +125,7 @@ impl CountingStore {
             snap_lists: g(&n.snap_lists),
             snaps_listed: g(&n.snaps_listed),
             value_lists: g(&n.value_lists),
+            badcopy_lists: g(&n.badcopy_lists),
             values_listed: g(&n.values_listed),
             puts: g(&n.puts),
             value_swaps: g(&n.value_swaps),
@@ -147,6 +153,7 @@ impl CountingStore {
             &n.snap_lists,
             &n.snaps_listed,
             &n.value_lists,
+            &n.badcopy_lists,
             &n.values_listed,
             &n.puts,
             &n.value_swaps,
@@ -248,6 +255,9 @@ impl Values for CountingStore {
     }
     fn list(&self, space: Space, prefix: &str, after: Option<&str>, limit: usize) -> storage::Result<Vec<(String, u64)>> {
         self.bump(&self.n.value_lists, 1);
+        if space == Space::BadCopy {
+            self.bump(&self.n.badcopy_lists, 1);
+        }
         let got = self.values.list(space, prefix, after, limit)?;
         self.bump(&self.n.values_listed, got.len() as u64);
         Ok(got)
