@@ -9,9 +9,9 @@
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use storage::{PackName, SharedPacks, SnapName, Space};
-use storage_engine::conformance::counting::{Counts, Packed, blob_bytes, store_with_packs};
+use storage_engine::conformance::counting::{Counts, Packed, blob_bytes, store_with_packs, synthetic_index};
 use storage_engine::conformance::{TestRefs, condemn, move_pack};
-use storage_engine::store_index::{IndexCfg, StoreIndex, manifest_key};
+use storage_engine::store_index::{FILTER_TAIL, IndexCfg, Probe, StoreIndex, filter_page_of, manifest_key, shard_of};
 use storage_engine::{Clock, CollectOptions, Error, ManualClock, ObjectId, Origin, Reader, Take, WriterId, Writer, collect, read_table};
 
 const LIMIT: Duration = Duration::from_secs(120);
@@ -652,4 +652,271 @@ fn a_round_leaves_a_manifest_of_an_unknown_version_and_every_run_alone() {
     assert_eq!(p.store.values.get(Space::Index, &key).unwrap().unwrap().0, foreign, "the value is as it was");
     let mut head = [0u8; 4];
     assert!(p.store.packs.snap_read(run, 0, &mut head).is_ok(), "no run object was collected");
+}
+
+/// Packs whose `snap_read` calls can be held (Task 4 of plan 57-09): while
+/// `hold` is on, each call waits until the test releases it; the next
+/// released call fails when `fail` is set. Each call is counted by its
+/// object, offset and length.
+struct Gate {
+    inner: Arc<dyn SharedPacks>,
+    st: std::sync::Mutex<GateSt>,
+    cv: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct GateSt {
+    hold: bool,
+    held: usize,
+    released: u64,
+    fail: bool,
+    gets: std::collections::HashMap<(storage::PackKey, u64, usize), u32>,
+}
+
+impl Gate {
+    fn st(&self) -> std::sync::MutexGuard<'_, GateSt> {
+        self.st.lock().unwrap()
+    }
+
+    /// Lets the held calls go; with `fail` they fail.
+    fn release(&self, fail: bool) {
+        let mut st = self.st();
+        st.fail = fail;
+        st.released += 1;
+        self.cv.notify_all();
+    }
+}
+
+impl SharedPacks for Gate {
+    fn max_pack(&self) -> u64 {
+        self.inner.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.inner.write(name, data)
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.inner.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.inner.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.each(f)
+    }
+    fn snap_write(&self, name: SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.inner.snap_write(name, from)
+    }
+    fn snap_read(&self, name: SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        let mut st = self.st();
+        *st.gets.entry((name.key, off, buf.len())).or_default() += 1;
+        if st.hold {
+            st.held += 1;
+            let ticket = st.released;
+            while st.released == ticket {
+                st = self.cv.wait(st).unwrap();
+            }
+            st.held -= 1;
+            if std::mem::take(&mut st.fail) {
+                return Err(storage::StoreError::new(storage::ErrorKind::Io, "a fault of the test"));
+            }
+        }
+        drop(st);
+        self.inner.snap_read(name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[SnapName]) -> storage::Result<()> {
+        self.inner.snap_remove(names)
+    }
+}
+
+/// A store over a counting memory backend with a scratch folder of the
+/// system.
+fn counted_store() -> (storage_engine::Store, Arc<storage_engine::conformance::counting::CountingStore>) {
+    let c = storage_engine::conformance::counting::CountingStore::memory();
+    (storage_engine::Store::new(c.clone(), c.clone(), std::env::temp_dir()), c)
+}
+
+/// The same store with its packs behind a [`Gate`].
+fn gated(s: &storage_engine::Store) -> (storage_engine::Store, Arc<Gate>) {
+    let gate = Arc::new(Gate { inner: s.packs.clone(), st: Default::default(), cv: Default::default() });
+    let mut g = s.clone();
+    g.packs = gate.clone();
+    (g, gate)
+}
+
+/// Plan 57-09 Task 4: a lookup of an id that the index does not have makes
+/// one ranged GET of the tail of the filter of its shard (68 bytes) and one
+/// of the one page of 4 KiB that holds its bits; the filter says "no", and
+/// no run is read. Before this plan the lookup read the whole filter.
+#[test]
+fn a_lookup_reads_one_filter_page() {
+    let _dog = watchdog("a_lookup_reads_one_filter_page", LIMIT);
+    let (s, c) = counted_store();
+    // One shard with a filter of 64 pages (sized for 208,896 ids).
+    synthetic_index(&s, 0, 100, 64 * 3264, 1).unwrap();
+    let ix = StoreIndex::open(&s, IndexCfg::default()).unwrap().unwrap();
+    let filter = ix.manifest().shards[0].filter.unwrap();
+    assert_eq!(filter.len, (64 * 4096 + FILTER_TAIL) as u64);
+    let id = s.hasher.id(b"not in the index");
+    let (probe, got) = c.count(|| ix.lookup(&id).unwrap());
+    eprintln!("store-index one-filter-page {got:?} whole_filter_bytes={}", filter.len);
+    assert_eq!(probe, Probe::Miss);
+    assert_eq!(ix.filter_no(), 1, "the filter said no");
+    assert_eq!((got.snap_gets, got.snap_bytes), (2, (FILTER_TAIL + 4096) as u64), "the tail and one page");
+    assert_eq!((ix.filter_fetches(), ix.filter_bytes()), (2, (FILTER_TAIL + 4096) as u64));
+    assert_eq!(ix.run_reads(), 0, "no run read");
+    // A second id of the same page reads nothing; one of another page reads
+    // that page only.
+    let same = (0..).map(|k| s.hasher.id(format!("same {k}").as_bytes())).find(|i| filter_page_of(i, 0, 64) == filter_page_of(&id, 0, 64)).unwrap();
+    let (_, again) = c.count(|| ix.lookup(&same).unwrap());
+    let other = (0..).map(|k| s.hasher.id(format!("other {k}").as_bytes())).find(|i| filter_page_of(i, 0, 64) != filter_page_of(&id, 0, 64)).unwrap();
+    let (_, next) = c.count(|| ix.lookup(&other).unwrap());
+    assert_eq!((again.snap_gets, next.snap_gets, next.snap_bytes), (0, 1, 4096));
+}
+
+/// Plan 57-09 Task 4: the bytes that 1,000 absent lookups read do not grow
+/// with the filter: with 8 and with 64 shards (100 ids each, filters of 128
+/// pages), each lookup reads its one page (the ids are picked so that no two
+/// of them share a page in either store, so no page is read from the local
+/// disk), and each filter its tail one time: 1,000 x 4 KiB + tails, against
+/// 4 MiB (8 shards) and 32 MiB (64 shards) of whole filters.
+#[test]
+fn bytes_read_do_not_grow_with_the_filter() {
+    let _dog = watchdog("bytes_read_do_not_grow_with_the_filter", LIMIT);
+    let pages = 128u64;
+    let stores: Vec<_> = [3u8, 6]
+        .into_iter()
+        .map(|bits| {
+            let (s, c) = counted_store();
+            synthetic_index(&s, bits, 100, pages * 3264, 1).unwrap();
+            (bits, s, c)
+        })
+        .collect();
+    let mut seen = [std::collections::HashSet::new(), std::collections::HashSet::new()];
+    let mut ids = Vec::new();
+    let mut k = 0u64;
+    while ids.len() < 1000 {
+        let id = stores[0].1.hasher.id(format!("absent {k}").as_bytes());
+        k += 1;
+        let at: Vec<(usize, u64)> = [3u8, 6].iter().map(|b| (shard_of(&id, *b), filter_page_of(&id, *b, pages))).collect();
+        if !seen[0].contains(&at[0]) && !seen[1].contains(&at[1]) {
+            seen[0].insert(at[0]);
+            seen[1].insert(at[1]);
+            ids.push(id);
+        }
+    }
+    let mut page_bytes = Vec::new();
+    for (bits, s, c) in &stores {
+        let ix = StoreIndex::open(s, IndexCfg::default()).unwrap().unwrap();
+        let whole: u64 = ix.manifest().shards.iter().map(|sh| sh.filter.unwrap().len).sum();
+        let (_, got) = c.count(|| {
+            for id in &ids {
+                assert_eq!(ix.lookup(id).unwrap(), Probe::Miss);
+            }
+        });
+        let shards = 1u64 << bits;
+        eprintln!(
+            "store-index filter-bytes shards={shards} lookups=1000 snap_gets={} snap_bytes={} filter_no={} whole_filters={whole}",
+            got.snap_gets,
+            got.snap_bytes,
+            ix.filter_no()
+        );
+        let tails = shards * FILTER_TAIL as u64;
+        assert_eq!(ix.filter_no(), 1000, "no false positive at 100 ids in 128 pages");
+        assert_eq!(got.snap_bytes, 1000 * 4096 + tails, "one page for each lookup and each tail one time");
+        assert_eq!(got.snap_gets, 1000 + shards);
+        page_bytes.push(got.snap_bytes - tails);
+    }
+    assert_eq!(page_bytes[0], page_bytes[1], "the same page bytes with 8 and with 64 shards");
+}
+
+/// Runs `n` threads that each look up `id` on `ix`, while the gate holds
+/// each GET until the other `n - 1` lookups wait for it (single flight).
+/// `fail_first` fails the first held GET. Gives the result of each thread.
+fn look_up_together(ix: &StoreIndex, gate: &Gate, id: ObjectId, n: usize, fail_first: bool) -> Vec<storage_engine::Result<Probe>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    gate.st().hold = true;
+    let done = AtomicUsize::new(0);
+    let out = std::sync::Mutex::new(Vec::new());
+    let base = ix.flight_waits();
+    std::thread::scope(|sc| {
+        for _ in 0..n {
+            sc.spawn(|| {
+                let r = ix.lookup(&id);
+                out.lock().unwrap().push(r);
+                done.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        let mut step = 0u64;
+        let mut fail = fail_first;
+        while done.load(Ordering::SeqCst) < n {
+            let held = gate.st().held;
+            if held == 1 && ix.flight_waits() == base + (step + 1) * (n as u64 - 1) {
+                // The waiters of the next step come only after this call
+                // has left the gate, so the next target of the waits is met
+                // only by the next held call.
+                gate.release(std::mem::take(&mut fail));
+                step += 1;
+            }
+            assert!(held <= 1, "one GET at a time: the others wait for it");
+            std::thread::yield_now();
+        }
+    });
+    gate.st().hold = false;
+    out.into_inner().unwrap()
+}
+
+/// Plan 57-09 Task 4 (#716, read side): 8 threads look up the same id while
+/// the store holds each GET open. The filter tail, the filter page, the
+/// open of the run, its page of locations and its page of the dictionary
+/// are each one GET; the other 7 lookups wait for each, and all 8 get the
+/// right pack.
+#[test]
+fn same_page_is_fetched_once_in_flight() {
+    let _dog = watchdog("same_page_is_fetched_once_in_flight", LIMIT);
+    let (s, _c) = counted_store();
+    // One shard of 3,000 entries: a run longer than the first read of an
+    // open, so its pages are reads of their own.
+    let entries = synthetic_index(&s, 0, 3000, 3000, 1).unwrap();
+    let (g, gate) = gated(&s);
+    let ix = StoreIndex::open(&g, IndexCfg::default()).unwrap().unwrap();
+    let (id, pack) = entries[1500];
+    let got = look_up_together(&ix, &gate, id, 8, false);
+    assert_eq!(got.len(), 8);
+    for r in got {
+        assert!(matches!(r, Ok(Probe::Found(p, _)) if p == pack), "{r:?}");
+    }
+    let gets = gate.st().gets.clone();
+    eprintln!("store-index single-flight gets={} waits={}", gets.len(), ix.flight_waits());
+    assert!(gets.values().all(|n| *n == 1), "one GET for each range: {gets:?}");
+    assert_eq!(gets.len(), 5, "filter tail, filter page, run open, location page, dictionary page");
+    assert_eq!(ix.flight_waits(), 5 * 7);
+    assert_eq!((ix.filter_fetches(), ix.run_reads()), (2, 3));
+}
+
+/// Plan 57-09 Task 4: the held GET (the tail of the filter) fails; each of
+/// the 8 lookups that shared it gets the error (no retry is added), and a
+/// later lookup fetches it again and answers.
+#[test]
+fn a_failed_shared_fetch_fails_every_waiter() {
+    let _dog = watchdog("a_failed_shared_fetch_fails_every_waiter", LIMIT);
+    let (s, _c) = counted_store();
+    let entries = synthetic_index(&s, 0, 3000, 3000, 1).unwrap();
+    let (g, gate) = gated(&s);
+    let ix = StoreIndex::open(&g, IndexCfg::default()).unwrap().unwrap();
+    let (id, pack) = entries[10];
+    let got = look_up_together(&ix, &gate, id, 8, true);
+    assert_eq!(got.len(), 8);
+    for r in &got {
+        assert!(matches!(r, Err(Error::Store(e)) if e.kind == storage::ErrorKind::Io), "{r:?}");
+    }
+    assert_eq!(ix.flight_waits(), 7);
+    assert_eq!(ix.damaged(), 0, "an error of the backend is no damage");
+    let tail = ix.manifest().shards[0].filter.unwrap();
+    let key = (tail.key, tail.len - FILTER_TAIL as u64, FILTER_TAIL);
+    assert_eq!(gate.st().gets[&key], 1);
+    assert!(matches!(ix.lookup(&id).unwrap(), Probe::Found(p, _) if p == pack));
+    assert_eq!(gate.st().gets[&key], 2, "a later lookup fetches the tail again");
 }
