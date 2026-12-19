@@ -202,3 +202,7 @@ None. The build switch is off by design (plan 57-08 turns it on).
 - FOUND: crates/storage-engine/tests/store_index_objects.rs, crates/storage-engine/src/store_index.rs
 - FOUND commits: 486ffdf2, 15e985d7, 13ac897e, 5570fa20, 5308c02e (all ancestors of HEAD); `git rev-list --count ec6e0485..HEAD` = 5
 - Acceptance greps: `ROLE_INDEX_FILTER` in snapshot.rs 2 (>= 1); `pub(crate) fn part_of` in index.rs 1; `index_shard_bytes` in collect.rs 4 (>= 2); `pub fn write_delta` in store_index.rs 1; `fn ` in tests/store_index_objects.rs 21 (>= 8); `Space::Index` in storage/src/conformance.rs 5 (>= 1)
+
+## Owner answer (2026-12-18)
+
+The owner accepted all five layouts listed under "Decisions for you": run and delta version byte (head byte 14 = 1), the filter in its own form (4 KiB pages, 68-byte tail, magic `slfsfilt`, role 4 in the tail), the shifted filter part rule, the empty delta key value, and the delta order by origin number. The collector-test timeout under load is filed as issue #712.
