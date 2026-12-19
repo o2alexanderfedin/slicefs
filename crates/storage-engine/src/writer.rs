@@ -7,14 +7,18 @@
 //!   Until it is durable, its objects are read from RAM. At most
 //!   [`crate::Tuning::seals_in_flight`] packs of many objects are in this state,
 //!   and at most [`crate::Tuning::large_seals_in_flight`] one-entry packs of
-//!   large objects (two separate counts).
+//!   large objects (two separate counts). With
+//!   [`crate::Tuning::background_uploads`] a one-entry pack is uploaded by a
+//!   thread of the writer, and the put returns when the pack is sealed (#709).
 //! - A pack name is sent one time. After an unclear answer the pack gets a new
 //!   number.
 //! - Each put belongs to a generation. A commit starts a new one, and when it
 //!   worked, the older ones need no protection of their own any more.
 //!
 //! The caller calls [`Writer::renew`] each [`crate::Tuning::renew`], also while
-//! other calls run. No thread is made here.
+//! other calls run. The only threads made here are the upload threads of
+//! [`crate::Tuning::background_uploads`]: at most `large_seals_in_flight`,
+//! ended when the writer closes or drops.
 
 use crate::dedup::{BaseLookup, DedupMap};
 use crate::error::{Error, Result, bad, corrupt};
@@ -33,7 +37,7 @@ use object_core::hash::ObjectHasher;
 use pools::PooledBuf;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
@@ -186,11 +190,22 @@ struct Flight {
     /// are at most `2 + seals_in_flight` buffers, and the one-entry packs of
     /// large objects are at most `large_seals_in_flight` buffers more, each of
     /// at most `max_object + ENTRY + TAIL` bytes. A new try
-    /// of a pack writes a copy with a new origin (see `Writer::write_pack`):
+    /// of a pack writes a copy with a new origin (see `Core::write_pack`):
     /// one more buffer for each such try while it runs. Each open pack and each
     /// sealed pack also have their map of places (`at`), of at most
     /// `pack_objects` ids each.
     spare: Vec<u8>,
+    /// The sealed large packs that wait for an upload thread
+    /// ([`Tuning::background_uploads`]). Each one is in `packs` too, busy.
+    queue: VecDeque<Job>,
+    /// The upload threads that wait for a job.
+    idle: usize,
+    /// The upload threads end: the writer closes or drops.
+    stop: bool,
+    /// The first error of an upload thread since the last `flush`. Each put
+    /// gives it (a copy), and the next `flush` gives it and clears it. The
+    /// pack of that upload stays sealed: a later flush uploads it again.
+    failed: Option<Error>,
 }
 
 /// A sealed pack that one thread uploads.
@@ -244,8 +259,9 @@ pub struct Writer {
     id: WriterId,
     /// The key of the lease or of the branch.
     key: String,
-    /// Lock order: `tag`, then `listing`, then `open`, then `flight`, then
-    /// `held`, then `state`. A backend call runs with none of `open`,
+    /// Lock order: `tag`, then `listing`, then `open`, then `flight` (of
+    /// `core`), then the thread list of `uploads`, then `held`, then `state`
+    /// (of `core`). A backend call runs with none of `open`,
     /// `flight` and `state` held. `held` is held only across the calls on the lease record itself
     /// (its swap, and its read after a swap with an unknown result): the record
     /// has one chain of versions. No other backend call (the tag of a publish)
@@ -259,16 +275,16 @@ pub struct Writer {
     /// T-49-21), and no other commit of this writer moves the head between.
     listing: Mutex<()>,
     open: Mutex<Opens>,
-    flight: Mutex<Flight>,
-    /// Tells that a sealed pack ended its upload, or failed.
-    slot: Condvar,
+    /// `flight`, `state` and the condvars, which the upload threads share.
+    core: Arc<Core>,
+    /// The upload threads of large packs ([`Tuning::background_uploads`]).
+    uploads: Uploads,
     /// A put waits for a free upload slot with no time limit (see
     /// [`Writer::wait_for_slots`]).
     slot_backpressure: AtomicBool,
     /// The turns in which a put waited for a free upload slot.
     slot_waits: AtomicU64,
     held: Mutex<Held>,
-    state: Mutex<State>,
     /// The journal lock of a branch writer (see [`crate::BranchLog`]). Row 1 of
     /// the liveness proof holds only while a live lease keeps its flock, so the
     /// writer keeps it as long as it lives.
@@ -295,6 +311,93 @@ pub struct Writer {
     sindex: Mutex<Option<Arc<StoreIndex>>>,
     /// The lookups that found a run of the store index gone or damaged.
     index_lost: AtomicU64,
+}
+
+/// The parts of a writer that an upload uses. The upload threads of large
+/// packs ([`Tuning::background_uploads`], #709) share it with the writer, so
+/// they need no `Writer`.
+struct Core {
+    store: Store,
+    id: WriterId,
+    flight: Mutex<Flight>,
+    /// Tells that a sealed pack ended its upload, or failed.
+    slot: Condvar,
+    /// Wakes an idle upload thread: a job is queued, or the threads stop. It
+    /// is not on the store clock: an idle thread waits for work, not for time.
+    work: Condvar,
+    state: Mutex<State>,
+}
+
+/// The upload threads of the one-entry packs of large objects
+/// ([`Tuning::background_uploads`]): at most `large_seals_in_flight`, each
+/// started when a queued pack finds no idle thread. Dropped (or
+/// [`Uploads::stop`]): no thread takes a new job, each one ends its upload,
+/// and all are joined.
+struct Uploads {
+    core: Arc<Core>,
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// The upload threads that live now.
+    live: Arc<AtomicUsize>,
+}
+
+impl Uploads {
+    /// Queues a sealed large pack for the threads. The caller holds the lock
+    /// of `fl`. Starts a thread when no idle thread is there and fewer than
+    /// `large_seals_in_flight` live. Gives the job back when no thread can
+    /// start and none lives: the caller uploads it itself.
+    fn give(&self, job: Job, fl: &mut Flight) -> Option<Job> {
+        fl.queue.push_back(job);
+        let mut threads = lock(&self.threads);
+        if fl.queue.len() > fl.idle && threads.len() < self.core.store.t.large_seals_in_flight {
+            let core = self.core.clone();
+            let live = self.live.clone();
+            live.fetch_add(1, Ordering::SeqCst);
+            let started = std::thread::Builder::new().name("slicefs-upload".into()).spawn(move || {
+                let _gone = Gone(&live);
+                core.serve();
+            });
+            match started {
+                Ok(h) => threads.push(h),
+                Err(_) => {
+                    self.live.fetch_sub(1, Ordering::SeqCst);
+                    if threads.is_empty() {
+                        return fl.queue.pop_back();
+                    }
+                }
+            }
+        }
+        drop(threads);
+        self.core.work.notify_all();
+        None
+    }
+
+    /// Ends the threads: each one ends the upload that it runs, and takes no
+    /// new job. A queued pack stays sealed; what no commit has goes with the
+    /// writer.
+    fn stop(&self) {
+        lock(&self.core.flight).stop = true;
+        self.core.work.notify_all();
+        let threads = std::mem::take(&mut *lock(&self.threads));
+        for t in threads {
+            // A thread that panicked has ended too.
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Uploads {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Counts an upload thread down when it ends, on each path.
+struct Gone<'a>(&'a AtomicUsize);
+
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Places for Writer {
@@ -843,25 +946,12 @@ impl Writer {
         place: Place,
         version: Version,
     ) -> Writer {
-        Writer {
+        let core = Arc::new(Core {
             store: store.clone(),
             id,
-            key,
-            tag: Mutex::default(),
-            listing: Mutex::default(),
-            open: Mutex::default(),
             flight: Mutex::default(),
             slot: Condvar::new(),
-            slot_backpressure: AtomicBool::new(false),
-            slot_waits: AtomicU64::new(0),
-            held: Mutex::new(Held {
-                lease,
-                place,
-                version,
-                lost: false,
-                unsure: false,
-                pending: None,
-            }),
+            work: Condvar::new(),
             state: Mutex::new(State {
                 index: new_index(store),
                 packs: Vec::new(),
@@ -884,6 +974,31 @@ impl Writer {
                 mapped: HashMap::new(),
                 adopted: BTreeSet::new(),
             }),
+        });
+        let uploads = Uploads {
+            core: core.clone(),
+            threads: Mutex::default(),
+            live: Arc::default(),
+        };
+        Writer {
+            store: store.clone(),
+            id,
+            key,
+            tag: Mutex::default(),
+            listing: Mutex::default(),
+            open: Mutex::default(),
+            core,
+            uploads,
+            slot_backpressure: AtomicBool::new(false),
+            slot_waits: AtomicU64::new(0),
+            held: Mutex::new(Held {
+                lease,
+                place,
+                version,
+                lost: false,
+                unsure: false,
+                pending: None,
+            }),
             lock: None,
             own: None,
             map: None,
@@ -900,7 +1015,7 @@ impl Writer {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        lock(&self.state)
+        lock(&self.core.state)
     }
 
     /// The id of this writer.
@@ -1010,6 +1125,14 @@ impl Writer {
         self.slot_waits.load(Ordering::Relaxed)
     }
 
+    /// Reads the number of upload threads of this writer that live now
+    /// ([`Tuning::background_uploads`]). The reader works also after the
+    /// writer closed or dropped: then it gives 0 (for tests and counts).
+    pub fn upload_threads(&self) -> impl Fn() -> usize + Send + Sync + 'static {
+        let live = self.uploads.live.clone();
+        move || live.load(Ordering::SeqCst)
+    }
+
     /// Stores an object. It is durable after a publish or a commit. Its raw
     /// size sets the kind of pack that it goes to (see
     /// [`Tuning::small_object_max`] and [`Tuning::large_object_min`]).
@@ -1021,6 +1144,12 @@ impl Writer {
     /// commit of a branch keeps its nodes there.
     fn put_as(&self, data: &[u8], node: bool) -> Result<ObjectId> {
         self.check_tuning()?;
+        // An upload thread failed: each put gives that error until a flush.
+        if self.store.t.background_uploads
+            && let Some(e) = &lock(&self.core.flight).failed
+        {
+            return Err(again(e));
+        }
         if data.len() > self.store.t.max_object {
             return Err(bad("the object is too long"));
         }
@@ -1374,7 +1503,7 @@ impl Writer {
         // because an upload adds to the index before it leaves the list.
         if !out.missing().is_empty() {
             let sealed: Vec<_> = {
-                let fl = lock(&self.flight);
+                let fl = lock(&self.core.flight);
                 fl.packs
                     .iter()
                     .map(|s| (s.data.clone(), s.entries.clone(), s.at.clone()))
@@ -1466,7 +1595,7 @@ impl Writer {
             let mut job = None;
             // A large object is a full pack of its own: it needs a slot too.
             if full || large {
-                let mut fl = lock(&self.flight);
+                let mut fl = lock(&self.core.flight);
                 // A large pack counts against the large slots, any other
                 // full pack against the slots of the packs of many objects.
                 let slots = if large { t.large_seals_in_flight } else { t.seals_in_flight };
@@ -1505,9 +1634,15 @@ impl Writer {
                     let at = HashMap::from([(id, 0)]);
                     let job = self.seal(data, vec![(id, loc)], at, true, &mut fl);
                     self.state().fresh.insert(id);
+                    // An upload thread takes it: the put returns now, and the
+                    // pack holds its slot until it is durable (#709).
+                    let job = match t.background_uploads {
+                        true => self.uploads.give(job, &mut fl),
+                        false => Some(job),
+                    };
                     drop(fl);
                     drop(opens);
-                    return self.upload(job);
+                    return job.map_or(Ok(()), |j| self.upload(j));
                 }
                 job = Some(self.detach(open, &mut fl));
             }
@@ -1621,50 +1756,23 @@ impl Writer {
             return self.upload(job);
         }
         match limit {
-            None => drop(self.slot.wait(fl).unwrap_or_else(|e| e.into_inner())),
+            None => drop(self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner())),
             Some((scope, d)) => {
                 let scope = scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock));
-                drop(self.slot.wait_timeout(fl, scope.slice(d)).unwrap_or_else(|e| e.into_inner()));
+                drop(self.core.slot.wait_timeout(fl, scope.slice(d)).unwrap_or_else(|e| e.into_inner()));
             }
         }
         Ok(())
     }
 
-    /// Uploads a sealed pack, with no lock held. After an error the pack stays
-    /// in the list, with its objects, for the next try.
+    /// Uploads a sealed pack on this thread (see [`Core::upload`]).
     fn upload(&self, job: Job) -> Result<()> {
-        let done = self.write_pack(&job);
-        {
-            let mut fl = lock(&self.flight);
-            match &done {
-                Ok(()) => {
-                    fl.packs.retain(|s| s.seq != job.seq);
-                    // Nobody else reads this buffer now: it serves the next pack.
-                    if let Ok(mut buf) = Arc::try_unwrap(job.data) {
-                        buf.clear();
-                        fl.spare = buf;
-                    }
-                }
-                Err(_) => {
-                    if let Some(s) = fl.packs.iter_mut().find(|s| s.seq == job.seq) {
-                        s.busy = false;
-                        // A try used the number of the seal.
-                        s.num = None;
-                    }
-                }
-            }
-        }
-        self.slot.notify_all();
-        done
+        self.core.upload(job, false)
     }
 
-    /// A new pack number, held in `writing` until the caller's write ends.
+    /// A new pack number (see [`Core::take_num`]).
     fn take_num(&self) -> u64 {
-        let mut st = self.state();
-        let num = st.next;
-        st.next += 1;
-        st.writing.insert(num);
-        num
+        self.core.take_num()
     }
 
     /// `n` new origins for objects that this writer stores outside its packs
@@ -1778,70 +1886,23 @@ impl Writer {
         Ok((self.make_tag(&key, commit, None)?, peak))
     }
 
-    /// Writes the bytes of a sealed pack. The pack is the own one of this
-    /// writer only after the backend said Ok.
-    fn write_pack(&self, job: &Job) -> Result<()> {
-        let len = job.data.len() as u64;
-        let mut done = Err(Error::LeaseLost);
-        // The number of the seal goes out with the first try only. Each later
-        // try (after an unclear answer, or a new upload of a pack that
-        // failed) takes a new number and writes a copy with that origin in
-        // its tail: other bytes under another name, so a name and a key are
-        // sent one time only.
-        let mut first = job.num;
-        for _ in 0..4 {
-            let (num, data) = match first.take() {
-                Some(num) => (num, Arc::clone(&job.data)),
-                None => {
-                    let num = self.take_num();
-                    let mut copy = job.data.to_vec();
-                    pack::set_origin(&mut copy, Origin { writer: self.id, num });
-                    (num, Arc::new(copy))
-                }
-            };
-            let key = PackKey(pack::key_of(self.store.hasher, &data).0);
-            let name = PackName { key, len };
-            let wrote = self.store.packs.write_shared(name, data);
-            let mut st = self.state();
-            st.writing.remove(&num);
-            match wrote {
-                Ok(()) => {
-                    let generation = st.generation;
-                    st.own.insert(num, (generation, name));
-                    st.own_nums.insert(key, num);
-                    st.add(name, &job.entries)?;
-                    for (id, _) in job.entries.iter() {
-                        st.fresh.remove(id);
-                    }
-                    return Ok(());
-                }
-                Err(e) if unclear(e.kind) => done = Err(e.into()),
-                Err(e) => {
-                    done = Err(e.into());
-                    break;
-                }
-            }
-            drop(st);
-            self.store.clock.sleep(Duration::from_millis(20));
-        }
-        done
-    }
-
     /// The packs that were written and that no commit covers.
     pub(crate) fn own_packs(&self) -> Vec<PackName> {
         self.state().own.values().map(|o| o.1).collect()
     }
 
     /// After Ok each earlier put is in a durable pack. It seals the open pack
-    /// of each class, waits for uploads of other threads, and makes again an
-    /// upload that failed.
+    /// of each class, waits for uploads of other threads and of the upload
+    /// threads, and makes again an upload that failed. After an upload thread
+    /// failed, it gives that first error (once), when the other uploads of its
+    /// packs have ended; the failed pack stays sealed for the next flush.
     pub fn flush(&self) -> Result<()> {
         let limit = self.store.t.seals_in_flight.max(1);
         let mut upto = 0;
         for class in [Class::Small, Class::Ordinary] {
             upto = loop {
                 let mut opens = lock(&self.open);
-                let mut fl = lock(&self.flight);
+                let mut fl = lock(&self.core.flight);
                 let open = opens.of(class);
                 if open.entries.is_empty() {
                     break fl.next;
@@ -1861,17 +1922,27 @@ impl Writer {
                 break upto;
             };
         }
-        let mut fl = lock(&self.flight);
+        let mut fl = lock(&self.core.flight);
         while fl.packs.iter().any(|s| s.seq < upto) {
-            if let Some(job) = Self::claim(&mut fl, |s| s.seq < upto) {
+            // An upload thread failed: the flush gives its error when no
+            // upload of its packs runs any more, and does not upload the
+            // failed pack again (the next flush does).
+            if fl.failed.is_some() {
+                if !fl.packs.iter().any(|s| s.seq < upto && s.busy) {
+                    break;
+                }
+            } else if let Some(job) = Self::claim(&mut fl, |s| s.seq < upto) {
                 drop(fl);
                 self.upload(job)?;
-                fl = lock(&self.flight);
-            } else {
-                fl = self.slot.wait(fl).unwrap_or_else(|e| e.into_inner());
+                fl = lock(&self.core.flight);
+                continue;
             }
+            fl = self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner());
         }
-        Ok(())
+        match fl.failed.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Renews the lease, and answers the collector.
@@ -2611,6 +2682,9 @@ impl Writer {
 
     /// Ends the writer. What it did not publish goes.
     pub fn close(mut self) -> Result<()> {
+        // No upload runs after the lease ends: the threads end their uploads
+        // first.
+        self.uploads.stop();
         if self.finish_pending()?.is_some() {
             lock(&self.held).lease.committing = None;
         }
@@ -2647,6 +2721,144 @@ impl Writer {
             lock.remove();
         }
         Ok(())
+    }
+}
+
+impl Core {
+    /// The loop of an upload thread: it takes a queued large pack, uploads
+    /// it, and waits for the next one, until the writer stops the threads.
+    fn serve(&self) {
+        loop {
+            let job = {
+                let mut fl = lock(&self.flight);
+                loop {
+                    if fl.stop {
+                        return;
+                    }
+                    if let Some(job) = fl.queue.pop_front() {
+                        break job;
+                    }
+                    fl.idle += 1;
+                    fl = self.work.wait(fl).unwrap_or_else(|e| e.into_inner());
+                    fl.idle -= 1;
+                }
+            };
+            // The error is in `Flight::failed`: a put and the flush give it.
+            let _ = self.upload(job, true);
+        }
+    }
+
+    /// Uploads a sealed pack, with no lock held. After an error the pack stays
+    /// in the list, with its objects, for the next try. An upload thread
+    /// (`background`) keeps the first error in `Flight::failed`, under the
+    /// same lock that marks the pack failed: a flush never sees the failed
+    /// pack without the error.
+    fn upload(&self, job: Job, background: bool) -> Result<()> {
+        let done = self.write_pack(&job);
+        {
+            let mut fl = lock(&self.flight);
+            match &done {
+                Ok(()) => {
+                    fl.packs.retain(|s| s.seq != job.seq);
+                    // Nobody else reads this buffer now: it serves the next pack.
+                    if let Ok(mut buf) = Arc::try_unwrap(job.data) {
+                        buf.clear();
+                        fl.spare = buf;
+                    }
+                }
+                Err(e) => {
+                    if let Some(s) = fl.packs.iter_mut().find(|s| s.seq == job.seq) {
+                        s.busy = false;
+                        // A try used the number of the seal.
+                        s.num = None;
+                    }
+                    if background && fl.failed.is_none() {
+                        fl.failed = Some(again(e));
+                    }
+                }
+            }
+        }
+        self.slot.notify_all();
+        done
+    }
+
+    /// A new pack number, held in `writing` until the caller's write ends.
+    fn take_num(&self) -> u64 {
+        let mut st = lock(&self.state);
+        let num = st.next;
+        st.next += 1;
+        st.writing.insert(num);
+        num
+    }
+
+    /// Writes the bytes of a sealed pack. The pack is the own one of this
+    /// writer only after the backend said Ok.
+    fn write_pack(&self, job: &Job) -> Result<()> {
+        let len = job.data.len() as u64;
+        let mut done = Err(Error::LeaseLost);
+        // The number of the seal goes out with the first try only. Each later
+        // try (after an unclear answer, or a new upload of a pack that
+        // failed) takes a new number and writes a copy with that origin in
+        // its tail: other bytes under another name, so a name and a key are
+        // sent one time only.
+        let mut first = job.num;
+        for _ in 0..4 {
+            let (num, data) = match first.take() {
+                Some(num) => (num, Arc::clone(&job.data)),
+                None => {
+                    let num = self.take_num();
+                    let mut copy = job.data.to_vec();
+                    pack::set_origin(&mut copy, Origin { writer: self.id, num });
+                    (num, Arc::new(copy))
+                }
+            };
+            let key = PackKey(pack::key_of(self.store.hasher, &data).0);
+            let name = PackName { key, len };
+            let wrote = self.store.packs.write_shared(name, data);
+            let mut st = lock(&self.state);
+            st.writing.remove(&num);
+            match wrote {
+                Ok(()) => {
+                    let generation = st.generation;
+                    st.own.insert(num, (generation, name));
+                    st.own_nums.insert(key, num);
+                    st.add(name, &job.entries)?;
+                    for (id, _) in job.entries.iter() {
+                        st.fresh.remove(id);
+                    }
+                    return Ok(());
+                }
+                Err(e) if unclear(e.kind) => done = Err(e.into()),
+                Err(e) => {
+                    done = Err(e.into());
+                    break;
+                }
+            }
+            drop(st);
+            self.store.clock.sleep(Duration::from_millis(20));
+        }
+        done
+    }
+}
+
+/// A copy of an error of an upload thread, for each call that gives it
+/// (`Flight::failed`): the kind, the call and the text stay.
+fn again(e: &Error) -> Error {
+    let store = |s: &storage::StoreError| storage::StoreError::with(s.kind, s.op, s.to_string());
+    match e {
+        Error::Store(s) => Error::Store(store(s)),
+        Error::Unfinished(s) => Error::Unfinished(store(s)),
+        Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), io.to_string())),
+        Error::LeaseLost => Error::LeaseLost,
+        Error::NameTaken => Error::NameTaken,
+        Error::BranchBusy => Error::BranchBusy,
+        Error::CollectorBusy => Error::CollectorBusy,
+        Error::Stopped => Error::Stopped,
+        Error::NotFound => Error::NotFound,
+        Error::Corrupt(t) => Error::Corrupt(t.clone()),
+        Error::Missing(id) => Error::Missing(*id),
+        Error::BadInput(t) => Error::BadInput(t.clone()),
+        Error::Busy(d) => Error::Busy(*d),
     }
 }
 

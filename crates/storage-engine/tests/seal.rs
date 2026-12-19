@@ -964,3 +964,48 @@ fn zero_large_slots_is_a_bad_tuning() {
     let w = branch(&s);
     assert!(matches!(w.put(b"x"), Err(Error::BadInput(_))));
 }
+
+// ── Background uploads of large packs (#709, plan 57-07) ─────────────────────
+
+/// The classes of [`class_tuning`], with the upload threads of large packs on.
+fn background_tuning(large_slots: usize) -> Tuning {
+    Tuning { background_uploads: true, ..class_tuning(large_slots) }
+}
+
+/// A large put returns while the upload of its pack is parked: an upload
+/// thread of the writer runs it. A get finds the object in the sealed pack,
+/// and `flush` returns only after the upload ends.
+#[test]
+fn a_large_put_returns_before_its_upload_ends() {
+    let _dog = watchdog("a_large_put_returns_before_its_upload_ends", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let large = noise(300, LARGE);
+    let flushed = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        // On the test thread: a put that waited for the parked upload would
+        // never return, and the watchdog would fail the test.
+        let id = w.put(&large).unwrap();
+        gate.wait_parked(1);
+        assert_eq!(w.upload_threads()(), 1, "one upload thread runs the upload");
+        assert_eq!(w.get(&id).unwrap(), large, "the get reads the sealed pack");
+        assert!(packs_of(&m).is_empty(), "the pack is not durable yet");
+        sc.spawn(|| {
+            w.flush().unwrap();
+            flushed.store(true, Ordering::SeqCst);
+        });
+        // The flush waits for the parked upload.
+        gate.wait_parked(1);
+        assert!(!flushed.load(Ordering::SeqCst), "the large pack is not durable yet");
+        gate.hold(false);
+    });
+    assert!(flushed.load(Ordering::SeqCst));
+    assert_eq!(packs_of(&m).len(), 1, "the large pack is durable");
+    let r = Reader::open_all(&s).unwrap();
+    assert_eq!(r.get(&storage_engine::object_id(&large)).unwrap(), large);
+    r.close().unwrap();
+}

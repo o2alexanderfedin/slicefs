@@ -251,9 +251,25 @@ pub struct Tuning {
     /// `seals_in_flight`). One slot holds one buffer of at most
     /// `max_object + ENTRY + TAIL` bytes (`max_object + 102`), so these slots
     /// hold at most `large_seals_in_flight x (max_object + 102)` bytes of RAM.
-    /// An upload runs on the thread of the put, so more slots help only when
-    /// more threads put at the same time. At least 1.
+    /// With `background_uploads` off, an upload runs on the thread of the put,
+    /// so more slots help only when more threads put at the same time; with it
+    /// on, the upload threads of the writer fill the slots also for one
+    /// putting thread. At least 1.
     pub large_seals_in_flight: usize,
+    /// A put of a large object (a one-entry pack, see `large_object_min`)
+    /// returns when its pack is sealed in RAM, and the writer uploads the
+    /// pack on a thread of its own: at most `large_seals_in_flight` such
+    /// threads, started on first use and ended when the writer closes or
+    /// drops (#709). A get finds the object in RAM until its upload ends.
+    /// `flush`, and so each commit, returns only when each sealed pack is
+    /// durable, and gives the first error of such an upload; each put gives
+    /// that error too until the flush. The RAM bound does not change: a sealed
+    /// large pack holds its slot until it is durable, so these packs hold at
+    /// most `large_seals_in_flight x (max_object + 102)` bytes. Off: the put
+    /// uploads the pack itself, as a put that fills a pack of many objects
+    /// does. Packs of many objects upload on the thread of the put in both
+    /// cases.
+    pub background_uploads: bool,
     /// The size classes (format 11, three classes). An object whose raw size is
     /// below this value goes to a small pack (see `small_pack_bytes`). A chunk
     /// store sets it to the minimum chunk size of its profile, so the small
@@ -338,6 +354,7 @@ impl Default for Tuning {
             page: 1000,
             seals_in_flight: 2,
             large_seals_in_flight: 2,
+            background_uploads: false,
             small_object_max: 4 << 10,
             large_object_min: 1 << 20,
             small_pack_bytes: 8 << 20,
