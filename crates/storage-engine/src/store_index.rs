@@ -892,10 +892,19 @@ fn list_deltas(store: &Store, max: usize) -> Result<Option<Vec<SnapName>>> {
 /// fails leaves an object that no key names, which the collector removes
 /// when the origin is below the floor of its writer.
 pub fn write_delta(store: &Store, origin: Origin, entries: impl IntoIterator<Item = (ObjectId, PackName, Loc)>) -> Result<Option<SnapName>> {
+    write_delta_from(store, origin, entries.into_iter().map(Ok))
+}
+
+/// [`write_delta`] of entries that can fail to read (the sort file of a
+/// [`DeltaLog`]). An error of an entry ends the write before the object and
+/// its key are written (WR-05 of the phase 57 review): a delta that is cut
+/// short is never published.
+fn write_delta_from(store: &Store, origin: Origin, entries: impl IntoIterator<Item = Result<(ObjectId, PackName, Loc)>>) -> Result<Option<SnapName>> {
     let cfg = SnapshotCfg { page_bytes: RUN_PAGE_BYTES, ..store.t.snapshot };
     let mut builder: Option<SnapshotBuilder> = None;
     let mut last: Option<ObjectId> = None;
-    for (id, pack, loc) in entries {
+    for entry in entries {
+        let (id, pack, loc) = entry?;
         if last.is_some_and(|l| l >= id) {
             return Err(bad("the ids of a store index delta are not in rising order"));
         }
@@ -988,16 +997,14 @@ impl DeltaLog {
         };
         let sorted = sorter.finish()?;
         let mut reader = sorted.reader()?;
-        let mut failed: Option<std::io::Error> = None;
         let mut last: Option<ObjectId> = None;
+        // A read error is an entry of the stream: it ends the write with no
+        // object and no key (WR-05).
         let entries = std::iter::from_fn(|| loop {
             let r = match reader.next_rec() {
                 Ok(Some(r)) => r,
                 Ok(None) => return None,
-                Err(e) => {
-                    failed = Some(e);
-                    return None;
-                }
+                Err(e) => return Some(Err(e.into())),
             };
             let id = ObjectId(r[..ID].try_into().expect("an id"));
             if last == Some(id) {
@@ -1013,13 +1020,9 @@ impl DeltaLog {
                 raw: u64_be(&r, at + 8, 4) as u32,
                 kind: r[at + 12],
             };
-            return Some((id, pack, loc));
+            return Some(Ok((id, pack, loc)));
         });
-        let written = write_delta(store, origin, entries)?;
-        match failed {
-            Some(e) => Err(e.into()),
-            None => Ok(written),
-        }
+        write_delta_from(store, origin, entries)
     }
 }
 
@@ -1561,6 +1564,33 @@ mod tests {
         }
         assert_eq!(w.entries(), all.len() as u64);
         w.finish().unwrap()
+    }
+
+    /// WR-05 of the phase 57 review: an entry that does not read (a read
+    /// error of the local sort file of a `DeltaLog`) ends the write of the
+    /// delta with that error, and no object and no key is written. The same
+    /// entries with no error give one delta and its key.
+    #[test]
+    fn a_delta_stream_that_fails_writes_no_object_and_no_key() {
+        let (s, _dir) = store();
+        let all = entries(50);
+        let origin = Origin { writer: WriterId(9), num: 1 };
+        let cut = all.iter().enumerate().map(|(k, e)| match k {
+            25 => Err(Error::Io(std::io::Error::other("a read error of the sort file"))),
+            _ => Ok(*e),
+        });
+        assert!(matches!(write_delta_from(&s, origin, cut), Err(Error::Io(_))));
+        assert!(s.values.list(Space::Index, DELTA_PREFIX, None, 10).unwrap().is_empty(), "no key");
+        let mut objects = 0;
+        s.packs.snap_each(&mut |_| {
+            objects += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(objects, 0, "no object");
+        let name = write_delta_from(&s, Origin { num: 2, ..origin }, all.iter().map(|e| Ok(*e))).unwrap().expect("a delta");
+        assert_eq!(s.values.list(Space::Index, DELTA_PREFIX, None, 10).unwrap().len(), 1);
+        assert!(parse_delta_key(&delta_key(name)).is_some());
     }
 
     #[test]
