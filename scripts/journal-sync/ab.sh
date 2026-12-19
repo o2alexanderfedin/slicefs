@@ -40,9 +40,9 @@ for line in open(sys.argv[1]):
 def cell(runs, key):
     v = [float(r[key]) for r in runs]
     return f"{statistics.median(v):.1f} ({min(v):.1f}-{max(v):.1f})"
-print("| Clients | Build | Runs | Syncs/s | p50 ms | p99 ms |")
-print("|---|---|---|---|---|---|")
+print("| Clients | Build | Runs | Syncs/s | mean ms | p50 ms | p99 ms |")
+print("|---|---|---|---|---|---|---|")
 for (clients, side), runs in sorted(rows.items()):
     print(f"| {clients} | {side} | {len(runs)} | {cell(runs, 'syncs_per_s')} | "
-          f"{cell(runs, 'p50_ms')} | {cell(runs, 'p99_ms')} |")
+          f"{cell(runs, 'mean_ms')} | {cell(runs, 'p50_ms')} | {cell(runs, 'p99_ms')} |")
 PY
