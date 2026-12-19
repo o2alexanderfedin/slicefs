@@ -473,3 +473,145 @@ fn the_page_caches_stay_in_their_budget() {
     eprintln!("store-index-writer page-cache budget={budget} most={most} open_runs={}", ix.open_runs());
     assert!(most > 0);
 }
+
+/// The two stores of Task 3: K = 1,000 one-entry objects (the blobs 0..K)
+/// and about 100 or about 5,000 other one-entry packs, each indexed by one
+/// round of the collector.
+const K: u64 = 1000;
+
+fn indexed(others: u64) -> (Packed, Arc<ManualClock>) {
+    let (p, clock) = packed(K + others);
+    gc(&p, &clock);
+    (p, clock)
+}
+
+/// The counts that must not grow with the store: all but those of the
+/// snapshot space (the pages of the run depend on how many pages the K ids
+/// span).
+fn flat(c: &Counts) -> Counts {
+    Counts { snap_gets: 0, snap_bytes: 0, ..*c }
+}
+
+/// The most run GETs of a lookup of ids that span a run of `n` entries: the
+/// open, each page of locations and each page of the dictionary.
+fn run_gets_bound(n: u64) -> u64 {
+    let loc = n.div_ceil((RUN_PAGE_BYTES / 50) as u64);
+    let dict = n.div_ceil((RUN_PAGE_BYTES / 41) as u64);
+    1 + loc + dict
+}
+
+/// Research R2 (a write of old data scattered over many packs): a lazy writer
+/// puts again K objects that are in K distinct one-entry packs. At about 100
+/// and about 5,000 other packs: no new pack, no pack LIST, K table reads, and
+/// the run GETs are at most the open and the pages of the run.
+#[test]
+fn scattered_duplicates_cost_one_table_read_for_each_pack() {
+    let _dog = watchdog("scattered_duplicates_cost_one_table_read_for_each_pack", LIMIT);
+    let mut seen = Vec::new();
+    for others in [100u64, 5000] {
+        let (p, _clock) = indexed(others);
+        make_branch(&p.store, &p.tag, "b");
+        let w = open_branch(&p.store, "b");
+        assert!(w.is_lazy());
+        let packs = p.counting.pack_count().unwrap();
+        let (_, c) = p.counting.count(|| {
+            for k in 0..K {
+                w.put(&blob_bytes(k, BLOB)).unwrap();
+            }
+            w.flush().unwrap();
+        });
+        let ix = w.store_index().unwrap();
+        let n = K + others + 1;
+        eprintln!(
+            "store-index-writer scattered others={others} {c:?} run_gets={} run_bytes={} filter_gets={} filter_bytes={} bound={}",
+            ix.run_reads(),
+            ix.run_bytes(),
+            ix.filter_fetches(),
+            ix.filter_bytes(),
+            run_gets_bound(n)
+        );
+        assert_eq!(p.counting.pack_count().unwrap(), packs, "no new pack");
+        assert_eq!((c.table_reads, c.pack_lists, c.puts), (K, 0, 0), "{c:?}");
+        assert!(ix.run_reads() <= run_gets_bound(n), "{} run GETs", ix.run_reads());
+        assert_eq!(c.snap_gets, ix.run_reads() + ix.filter_fetches(), "no other snapshot GET");
+        seen.push(flat(&c));
+        w.close().unwrap();
+    }
+    assert_eq!(seen[0], seen[1], "the same counts at both sizes but the run pages");
+}
+
+/// Research F19, D13, Pitfall 7: a lazy writer re-puts one node that links
+/// K objects of K distinct old one-entry packs and commits. From the
+/// `put_node` to the end of the commit: at most K table reads, no pack LIST
+/// (the root pin of the commit is a local hit; the links are found through
+/// the index), and the same counts at about 100 and about 5,000 other packs
+/// (but the pages of the run, and the pages of the pack list of the commit).
+#[test]
+fn first_commit_after_a_lazy_open_is_bounded_by_the_node() {
+    let _dog = watchdog("first_commit_after_a_lazy_open_is_bounded_by_the_node", LIMIT);
+    let mut seen = Vec::new();
+    for others in [100u64, 5000] {
+        let (p, _clock) = indexed(others);
+        make_branch(&p.store, &p.tag, "c");
+        let w = open_branch(&p.store, "c");
+        let ids = &p.ids[..K as usize];
+        let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+        let (_, c) = p.counting.count(|| {
+            let root = w.put_node(&node(ids), &refs).unwrap();
+            w.commit(root, 1, b"first").unwrap();
+        });
+        let ix = w.store_index().unwrap();
+        eprintln!(
+            "store-index-writer first-commit others={others} {c:?} requests={} run_gets={} filter_gets={}",
+            c.requests(),
+            ix.run_reads(),
+            ix.filter_fetches()
+        );
+        assert!(c.table_reads <= K, "{c:?}");
+        assert_eq!(c.pack_lists, 0, "no full refresh");
+        assert!(w.is_lazy());
+        assert!(ix.run_reads() <= run_gets_bound(K + others + 1));
+        // The puts: the node pack, the delta, and the pack-list object of
+        // the commit (D-10), which writes the pages of the list of the head
+        // that change: 1 at 1,101 packs, 4 at 6,001 (bounded by the pages of
+        // the list, not by the index).
+        assert!(c.puts <= 8, "{c:?}");
+        seen.push(Counts { puts: 0, ..flat(&c) });
+        w.close().unwrap();
+    }
+    assert_eq!(seen[0], seen[1], "the same counts at both sizes but the run pages and the list pages");
+}
+
+/// Research R15: the loop of `adopt_older` (a new branch writer pins each
+/// object of a closure, then commits) makes the same requests at about 100
+/// and about 5,000 other packs (but the pages of the run): it keeps the
+/// indexed path, and its cost is bounded by its closure.
+#[test]
+fn the_pin_loop_of_adopt_older_does_not_grow_with_the_store() {
+    let _dog = watchdog("the_pin_loop_of_adopt_older_does_not_grow_with_the_store", LIMIT);
+    let mut seen = Vec::new();
+    for others in [100u64, 5000] {
+        let (p, _clock) = indexed(others);
+        let ids = &p.ids[..K as usize];
+        let (w, c) = p.counting.count(|| {
+            let w = Writer::open_branch_new(&p.store, "adopted", &mut |_, _| Ok(())).unwrap();
+            for id in ids {
+                w.pin(id).unwrap();
+            }
+            w.commit(ids[0], 0, b"adopt").unwrap();
+            w
+        });
+        let ix = w.store_index().unwrap();
+        eprintln!(
+            "store-index-writer adopt-older others={others} {c:?} requests={} run_gets={} filter_gets={}",
+            c.requests(),
+            ix.run_reads(),
+            ix.filter_fetches()
+        );
+        assert_eq!((c.table_reads, c.pack_lists), (K, 0), "{c:?}");
+        assert!(w.is_lazy());
+        seen.push(flat(&c));
+        w.close().unwrap();
+    }
+    assert_eq!(seen[0], seen[1], "the same counts at both sizes but the run pages");
+}
