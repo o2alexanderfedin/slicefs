@@ -63,6 +63,15 @@ pub struct CollectOptions {
     /// D7: a round rebuilds the base when it lists at least so many delta
     /// keys. With 0, each round rebuilds.
     pub index_rebuild_keys: usize,
+    /// The most delta keys whose objects a round keeps by name (steps 4
+    /// and 8), so the RAM of the round stays bounded (41 bytes for each key)
+    /// when a writer makes very many keys. The objects of the keys after it
+    /// follow the floor rule of snapshot objects with no name: an object of
+    /// a writer that has ended can go, and its key then names nothing (the
+    /// index is advisory: only a dedup is lost). Default 10,000: 10 times
+    /// the keys that one round merges, and far above `Tuning::index_keys_max`
+    /// (640), so that no delta that a branch open reads is left out.
+    pub index_keep_keys: usize,
 }
 
 impl Default for CollectOptions {
@@ -79,6 +88,7 @@ impl Default for CollectOptions {
             index_shard_bytes: store_index::SHARD_TARGET,
             index_rebuild_part: 8,
             index_rebuild_keys: 64,
+            index_keep_keys: 10 * store_index::DELTA_LIST,
         }
     }
 }
@@ -130,6 +140,10 @@ pub struct Collected {
     pub index_deleted: u64,
     /// Index objects and manifests that do not read. They stay.
     pub index_damaged: u64,
+    /// True when the store had more delta keys than
+    /// `CollectOptions::index_keep_keys`: the round kept the objects of the
+    /// first keys only.
+    pub index_keep_full: bool,
 }
 
 /// What a round did with the store index.
@@ -802,11 +816,29 @@ impl Collector<'_> {
         for (_, _, m) in &self.index_keys.manifests {
             kept.index.extend(m.objects());
         }
-        self.store.keys(Space::Index, store_index::DELTA_PREFIX, &mut |key, _| {
-            kept.index.extend(store_index::parse_delta_key(&key));
-            Ok(())
-        })?;
-        Ok(())
+        // At most `index_keep_keys` keys, in pages: the RAM and the LISTs of
+        // a round stay bounded however many keys there are.
+        let max = self.o.index_keep_keys;
+        let page_len = self.store.t.page.max(1);
+        let mut after: Option<String> = None;
+        let mut n = 0usize;
+        loop {
+            let want = (max + 1 - n).min(page_len);
+            let page = self.store.again(|| self.store.values.list(Space::Index, store_index::DELTA_PREFIX, after.as_deref(), want))?;
+            let end = page.len() < want;
+            after = page.last().map(|k| k.0.clone());
+            for (key, _) in page {
+                if n == max {
+                    self.out.index_keep_full = true;
+                    return Ok(());
+                }
+                n += 1;
+                kept.index.extend(store_index::parse_delta_key(&key));
+            }
+            if end {
+                return Ok(());
+            }
+        }
     }
 
     /// The store index at the end of a round (D7, D8, research 3.4). With

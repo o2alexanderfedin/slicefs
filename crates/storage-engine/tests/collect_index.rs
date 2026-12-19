@@ -590,3 +590,34 @@ fn index_keys_of_gone_or_other_objects_remove_only_the_keys() {
     assert!(!has_key(&p, &extra));
     assert!(ix.manifest().objects().all(|n| has_snap(&p, n)));
 }
+
+/// Plan 57-09 (57-08 finding): a round keeps the objects of at most
+/// `index_keep_keys` delta keys by name, so a writer that floods keys does
+/// not grow the RAM of a round. Here 8 deltas of a writer with no lease and
+/// a cap of 5: the round says that its keep list was full, the objects of
+/// the first 5 keys (in the order of the keys) stay, and those of the other
+/// 3 follow the floor rule and go. With the default cap nothing more goes.
+#[test]
+fn a_flood_of_delta_keys_keeps_a_bounded_list() {
+    let _dog = watchdog("a_flood_of_delta_keys_keeps_a_bounded_list", LIMIT);
+    let (p, clock) = packed(200);
+    round(&p.store, &clock, &low());
+    let one = entries_of(&p, places(&p)[&p.ids[0]]);
+    let mut names: Vec<SnapName> = (0..8).map(|k| write_delta(&p.store, origin(500 + k), one.clone()).unwrap().unwrap()).collect();
+    names.sort_by_key(|n| delta_key(*n));
+    // No rebuild: the key limit is high, and the deltas hold less bytes
+    // than the base.
+    let keep = CollectOptions { grace: Duration::from_secs(30), index_rebuild_keys: 1000, index_rebuild_part: 1, ..low() };
+    let done = round(&p.store, &clock, &CollectOptions { index_keep_keys: 5, ..keep.clone() });
+    assert_eq!(done.index, IndexBuild::BelowLimit, "{done:?}");
+    assert!(done.index_keep_full, "{done:?}");
+    for n in &names[..5] {
+        assert!(has_snap(&p, *n), "a kept key keeps its object");
+    }
+    for n in &names[5..] {
+        assert!(!has_snap(&p, *n), "past the cap: the floor rule, and its writer has no lease");
+    }
+    let done = round(&p.store, &clock, &keep);
+    assert!(!done.index_keep_full, "{done:?}");
+    assert!(names[..5].iter().all(|n| has_snap(&p, *n)));
+}
