@@ -24,7 +24,7 @@ mod shared;
 mod shared_dir;
 
 pub use error::{ErrorKind, Result, StoreError};
-pub use journal::{try_lock_brief, FileJournal, Gather, JournalClock, SystemJournalClock};
+pub use journal::{try_lock_brief, FileJournal, Gather, JournalClock, JournalWait, SystemJournalClock};
 pub use local::FileSync;
 pub use scratch::TempScratch;
 pub use shared::{

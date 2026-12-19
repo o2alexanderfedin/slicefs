@@ -77,6 +77,16 @@ struct State {
     ended_at: Duration,
     /// The moving mean of the time of a disk sync. `None` before the first.
     mean: Option<Duration>,
+    /// The cohort of the last disk sync is back when its records come by this
+    /// time. `None` when no cohort is watched or it is back.
+    back_by: Option<Duration>,
+    /// True when the cohort of the last disk sync is watched (see `back_by`).
+    watched: bool,
+    /// True when the watched cohort came back by `back_by`.
+    back_soon: bool,
+    /// How many watched cohorts in a row came back in time, at most
+    /// `Gather::arm_after`. A wait is on when it is at `arm_after`.
+    soon: u32,
     /// How many times a `sync` call waited for a cohort (for the tests).
     gathers: u64,
 }
@@ -85,9 +95,25 @@ struct State {
 pub trait JournalClock: Send + Sync {
     fn now(&self) -> Duration;
 
+    /// Starts one wait for a cohort. The journal keeps the value until the
+    /// wait ends, and gets from it the real time of each condvar wait.
+    fn wait(&self) -> Box<dyn JournalWait + '_> {
+        Box::new(WholeWait)
+    }
+}
+
+/// One wait for a cohort (see [`JournalClock::wait`]).
+pub trait JournalWait {
     /// The real time that one condvar wait may block while `left` of the time
-    /// of this clock is left. A clock that a test moves can give a different
-    /// value: the journal reads [`JournalClock::now`] again after each wait.
+    /// of the clock is left. The journal reads [`JournalClock::now`] again
+    /// after each condvar wait, so a clock that a test moves can give less.
+    fn slice(&self, left: Duration) -> Duration;
+}
+
+/// A wait on a clock of real time: one condvar wait for all the time left.
+struct WholeWait;
+
+impl JournalWait for WholeWait {
     fn slice(&self, left: Duration) -> Duration {
         left
     }
@@ -108,7 +134,8 @@ impl JournalClock for SystemJournalClock {
     }
 }
 
-/// The wait before a disk sync (like `commit_delay` of PostgreSQL).
+/// The wait before a disk sync (like an adaptive `commit_delay` of
+/// PostgreSQL).
 ///
 /// When a disk sync ends, the journal keeps how many `sync` calls it let go
 /// (the cohort). The next disk sync waits until that many records came after
@@ -116,22 +143,27 @@ impl JournalClock for SystemJournalClock {
 /// first. `limit` is the mean time of a disk sync divided by `divisor`, but
 /// not more than `cap`. A caller that comes later than that never waits, and
 /// one client never waits: its own record is the whole cohort.
-#[derive(Clone)]
+///
+/// The wait is on only after `arm_after` cohorts in a row came back within
+/// the limit (with or without a wait). A cohort that does not come back in
+/// time (a wait that times out) turns the wait off until that is true again.
+/// So clients that come at random times, which rarely come back together,
+/// rarely wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gather {
     /// The most time of a wait. Zero: no wait.
     pub cap: Duration,
     /// The wait is at most the mean disk sync time divided by this. Zero: no
     /// wait.
     pub divisor: u32,
-    /// The clock of the wait and of the time of a disk sync.
-    pub clock: Arc<dyn JournalClock>,
+    /// How many cohorts in a row must come back in time before a wait. Zero:
+    /// always wait.
+    pub arm_after: u32,
 }
 
 impl Gather {
     /// No wait: a disk sync starts at once.
-    pub fn off() -> Gather {
-        Gather { cap: Duration::ZERO, ..Gather::default() }
-    }
+    pub const OFF: Gather = Gather { cap: Duration::ZERO, divisor: 8, arm_after: 1 };
 
     fn limit(&self, mean: Duration) -> Duration {
         match self.divisor {
@@ -142,13 +174,10 @@ impl Gather {
 }
 
 impl Default for Gather {
-    /// At most 2 ms, and at most 1/8 of the mean disk sync time.
+    /// At most 2 ms and at most 1/8 of the mean disk sync time, after one
+    /// cohort that came back in time.
     fn default() -> Gather {
-        Gather {
-            cap: Duration::from_millis(2),
-            divisor: 8,
-            clock: Arc::new(SystemJournalClock::default()),
-        }
+        Gather { cap: Duration::from_millis(2), divisor: 8, arm_after: 1 }
     }
 }
 
@@ -167,6 +196,8 @@ pub struct FileJournal {
     /// Tells a `sync` call that waits for a cohort that the journal changed.
     gathered: Condvar,
     gather: Gather,
+    /// The clock of the wait and of the time of a disk sync.
+    clock: Arc<dyn JournalClock>,
     /// Held while the journal is open.
     _lock: File,
     state: Mutex<State>,
@@ -282,11 +313,18 @@ impl FileJournal {
     /// [`FileJournal::open`] with the sync `sync` (`FileSync::Skip` only for
     /// a test in a temporary folder).
     pub fn open_with(dir: &Path, sync: FileSync) -> Result<Self> {
-        Self::open_tuned(dir, sync, Gather::default())
+        let clock = Arc::new(SystemJournalClock::default());
+        Self::open_tuned(dir, sync, Gather::default(), clock)
     }
 
-    /// [`FileJournal::open_with`] with the wait before a disk sync `gather`.
-    pub fn open_tuned(dir: &Path, sync: FileSync, gather: Gather) -> Result<Self> {
+    /// [`FileJournal::open_with`] with the wait before a disk sync `gather`
+    /// on the clock `clock`.
+    pub fn open_tuned(
+        dir: &Path,
+        sync: FileSync,
+        gather: Gather,
+        clock: Arc<dyn JournalClock>,
+    ) -> Result<Self> {
         let op = "journal.open";
         make_dir_with(dir, sync.all_fn()).map_err(io_err(op))?;
         let lock = File::create(dir.join("journal.lock")).map_err(io_err(op))?;
@@ -322,6 +360,7 @@ impl FileJournal {
             synced: Condvar::new(),
             gathered: Condvar::new(),
             gather,
+            clock,
             _lock: lock,
             state: Mutex::new(State {
                 file: Arc::new(file),
@@ -338,6 +377,10 @@ impl FileJournal {
                 end_next: next,
                 ended_at: Duration::ZERO,
                 mean: None,
+                back_by: None,
+                watched: false,
+                back_soon: false,
+                soon: 0,
                 gathers: 0,
             }),
         })
@@ -370,14 +413,17 @@ impl FileJournal {
         target: u64,
     ) -> std::sync::MutexGuard<'a, State> {
         let limit = match s.mean {
-            Some(mean) if s.cohort > 0 => self.gather.limit(mean),
+            Some(mean) if s.cohort > 0 && s.soon >= self.gather.arm_after => {
+                self.gather.limit(mean)
+            }
             _ => return s,
         };
         if limit.is_zero() {
             return s;
         }
         let deadline = s.ended_at + limit;
-        let clock = &self.gather.clock;
+        let clock = &self.clock;
+        let wait = clock.wait();
         let mut waited = false;
         loop {
             let done = s.broken
@@ -389,7 +435,7 @@ impl FileJournal {
             }
             waited = true;
             s.gathering = true;
-            let slice = clock.slice(deadline - now);
+            let slice = wait.slice(deadline - now);
             s = self.gathered.wait_timeout(s, slice).unwrap().0;
         }
         s.gathering = false;
@@ -417,6 +463,14 @@ impl Journal for FileJournal {
             }
             s.end = at + rec.len() as u64;
             s.next += 1;
+            if let Some(by) = s.back_by {
+                if s.next - s.end_next >= s.cohort as u64 {
+                    // The cohort of the last disk sync is back.
+                    // In time as in `gather`: before the limit.
+                    s.back_soon = self.clock.now() < by;
+                    s.back_by = None;
+                }
+            }
             Ok(Lsn(s.next - 1))
         })
     }
@@ -458,7 +512,7 @@ impl Journal for FileJournal {
         // A disk sync covers only the records that are in the file now.
         let (file, next, gen) = (s.file.clone(), s.next, s.gen);
         drop(s);
-        let clock = &self.gather.clock;
+        let clock = &self.clock;
         let began = clock.now();
         let guard = PanicGuard(self);
         let done = (self.data_sync)(&file);
@@ -471,6 +525,14 @@ impl Journal for FileJournal {
             None => took,
             Some(m) => m - m / 8 + took / 8,
         });
+        // Did the cohort of the sync before come back in time? A cohort that
+        // is not back yet is late.
+        if s.watched {
+            s.soon = match s.back_soon {
+                true => (s.soon + 1).min(self.gather.arm_after),
+                false => 0,
+            };
+        }
         s.cohort = 0;
         // After a new file came in place, the result is of a file that is
         // not in use. The new file holds all records, and it is durable.
@@ -488,6 +550,11 @@ impl Journal for FileJournal {
         }
         s.end_next = s.next;
         s.ended_at = ended;
+        // Watch the new cohort.
+        let limit = self.gather.limit(s.mean.unwrap_or_default());
+        s.watched = s.cohort > 0 && !limit.is_zero();
+        s.back_by = s.watched.then_some(ended + limit);
+        s.back_soon = false;
         let gen_now = s.gen;
         drop(s);
         self.synced.notify_all();
@@ -659,7 +726,8 @@ mod tests {
     /// A journal with no wait before a disk sync (the tests of the wait use
     /// [`tuned`]).
     fn quick(dir: &Path) -> FileJournal {
-        FileJournal::open_tuned(dir, FileSync::Skip, Gather::off()).unwrap()
+        let clock = Arc::new(SystemJournalClock::default());
+        FileJournal::open_tuned(dir, FileSync::Skip, Gather::OFF, clock).unwrap()
     }
 
     /// A disk sync that only counts.
@@ -1126,10 +1194,19 @@ mod tests {
             Duration::from_nanos(self.nanos.fetch_add(self.step, SeqCst))
         }
 
+        fn wait(&self) -> Box<dyn JournalWait + '_> {
+            Box::new(TestWait(self.step))
+        }
+    }
+
+    /// A wait on a [`TestClock`] with this step.
+    struct TestWait(u64);
+
+    impl JournalWait for TestWait {
         fn slice(&self, _: Duration) -> Duration {
             // A clock with no step moves only by the test, which then wakes
             // the wait (see `wake`).
-            match self.step {
+            match self.0 {
                 0 => BOUND,
                 _ => Duration::ZERO,
             }
@@ -1138,8 +1215,7 @@ mod tests {
 
     /// A journal with the wait `gather` on the clock `clock`.
     fn tuned(dir: &Path, clock: &Arc<TestClock>, gather: Gather) -> FileJournal {
-        let gather = Gather { clock: clock.clone(), ..gather };
-        FileJournal::open_tuned(dir, FileSync::Skip, gather).unwrap()
+        FileJournal::open_tuned(dir, FileSync::Skip, gather, clock.clone()).unwrap()
     }
 
     /// Wakes a wait for a cohort after the test moved the clock. With the
@@ -1161,6 +1237,8 @@ mod tests {
     /// The time of each disk sync in these tests: the limit is 16 / 8 = 2 ms.
     const DISK: Duration = Duration::from_millis(16);
     const LIMIT: Duration = Duration::from_millis(2);
+    /// The wait with no history: a wait each time a cohort is not back.
+    const ALWAYS: Gather = Gather { cap: LIMIT, divisor: 8, arm_after: 0 };
 
     /// One disk sync of 16 ms lets 3 callers go: the caller and 2 waiters.
     fn cohort_of_3(j: &FileJournal, gate: &Gate, clock: &TestClock) {
@@ -1219,7 +1297,7 @@ mod tests {
     #[test]
     fn a_cohort_that_comes_back_shares_one_disk_sync() {
         let dir = tempfile::tempdir().unwrap();
-        let (j, gate, _clock) = after_a_cohort(dir.path(), Gather::default());
+        let (j, gate, _clock) = after_a_cohort(dir.path(), ALWAYS);
         std::thread::scope(|sc| {
             let a = sc.spawn(|| j.append(b"a").and_then(|_| j.sync()));
             gathering(&j);
@@ -1242,7 +1320,7 @@ mod tests {
     #[test]
     fn a_cohort_that_does_not_come_back_waits_until_the_limit() {
         let dir = tempfile::tempdir().unwrap();
-        let (j, gate, clock) = after_a_cohort(dir.path(), Gather::default());
+        let (j, gate, clock) = after_a_cohort(dir.path(), ALWAYS);
         std::thread::scope(|sc| {
             let a = sc.spawn(|| j.append(b"a").and_then(|_| j.sync()));
             gathering(&j);
@@ -1271,7 +1349,7 @@ mod tests {
     #[test]
     fn a_caller_after_the_limit_does_not_wait() {
         let dir = tempfile::tempdir().unwrap();
-        let (j, gate, clock) = after_a_cohort(dir.path(), Gather::default());
+        let (j, gate, clock) = after_a_cohort(dir.path(), ALWAYS);
         // The limit counts from the end of the last sync.
         clock.add(LIMIT);
         std::thread::scope(|sc| {
@@ -1286,8 +1364,8 @@ mod tests {
     #[test]
     fn a_limit_of_zero_starts_the_sync_at_once() {
         let off = [
-            Gather::off(),
-            Gather { divisor: 0, ..Gather::default() },
+            Gather::OFF,
+            Gather { divisor: 0, ..ALWAYS },
         ];
         for gather in off {
             let dir = tempfile::tempdir().unwrap();
@@ -1305,7 +1383,7 @@ mod tests {
     #[test]
     fn a_failed_sync_after_a_wait_fails_each_caller() {
         let dir = tempfile::tempdir().unwrap();
-        let (j, gate, _clock) = after_a_cohort(dir.path(), Gather::default());
+        let (j, gate, _clock) = after_a_cohort(dir.path(), ALWAYS);
         std::thread::scope(|sc| {
             let a = sc.spawn(|| j.append(b"a").and_then(|_| j.sync()));
             gathering(&j);
@@ -1326,7 +1404,7 @@ mod tests {
     #[test]
     fn a_drop_during_a_wait_makes_the_records_durable() {
         let dir = tempfile::tempdir().unwrap();
-        let (j, gate, _clock) = after_a_cohort(dir.path(), Gather::default());
+        let (j, gate, _clock) = after_a_cohort(dir.path(), ALWAYS);
         std::thread::scope(|sc| {
             let a = sc.spawn(|| j.append(b"a").and_then(|_| j.sync()));
             gathering(&j);
@@ -1348,7 +1426,7 @@ mod tests {
     #[test]
     fn a_failed_drop_during_a_wait_fails_each_caller() {
         let dir = tempfile::tempdir().unwrap();
-        let (j, gate, _clock) = after_a_cohort(dir.path(), Gather::default());
+        let (j, gate, _clock) = after_a_cohort(dir.path(), ALWAYS);
         std::thread::scope(|sc| {
             let a = sc.spawn(|| j.append(b"a").and_then(|_| j.sync()));
             gathering(&j);
@@ -1366,10 +1444,68 @@ mod tests {
         assert_eq!(gate.calls(), 1, "no disk sync after the failure");
     }
 
+    /// The default wait turns off after a wait that times out, and on again
+    /// after a cohort that comes back in time.
+    #[test]
+    fn the_wait_is_on_only_after_a_cohort_that_came_back_in_time() {
+        let dir = tempfile::tempdir().unwrap();
+        // A new journal: no cohort came back yet, so no wait.
+        let (j, gate, clock) = after_a_cohort(dir.path(), Gather::default());
+        let soon = || j.state.lock().unwrap().soon;
+        assert_eq!(soon(), 0);
+        let sync = |run: &dyn Fn(), mid: &dyn Fn()| {
+            std::thread::scope(|sc| {
+                let t = sc.spawn(|| j.sync());
+                run();
+                gate.running();
+                mid();
+                clock.add(DISK);
+                gate.end(Ok(()));
+                t.join().unwrap().unwrap();
+            });
+        };
+        // The cohort of 3 comes back within the limit, during a sync that
+        // started at once.
+        j.append(b"a").unwrap();
+        sync(&|| (), &|| {
+            j.append(b"b").unwrap();
+            j.append(b"c").unwrap();
+        });
+        assert_eq!((soon(), gathers(&j), durable(&j)), (1, 0, 2));
+        // Now the wait is on. Its cohort (1) does not come back: it times out.
+        sync(
+            &|| {
+                gathering(&j);
+                clock.add(LIMIT);
+                wake(&j);
+            },
+            &|| {
+                j.append(b"d").unwrap();
+            },
+        );
+        assert_eq!((soon(), gathers(&j), durable(&j)), (0, 1, 4));
+        // (a) After the time-out the next sync starts at once: its record
+        // came before the end of the last sync, so no record of the cohort
+        // came after it. A wait that is on would wait here.
+        sync(&|| (), &|| {
+            j.append(b"e").unwrap();
+        });
+        assert_eq!((soon(), gathers(&j), durable(&j)), (1, 1, 5));
+        // (b) That cohort came back in time, so the wait is on again.
+        sync(
+            &|| {
+                gathering(&j);
+                j.append(b"f").unwrap();
+            },
+            &|| (),
+        );
+        assert_eq!((soon(), gathers(&j), durable(&j), gate.calls()), (1, 2, 7, 5));
+    }
+
     #[test]
     fn the_system_clock_waits_for_the_time_that_is_left() {
         let clock = SystemJournalClock::default();
-        assert_eq!(clock.slice(LIMIT), LIMIT);
+        assert_eq!(clock.wait().slice(LIMIT), LIMIT);
         assert!(clock.now() <= clock.now());
     }
 
