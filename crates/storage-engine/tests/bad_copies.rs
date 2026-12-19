@@ -310,3 +310,66 @@ fn a_snapshot_build_names_the_good_copy() {
     assert!(!s.bad.has(&id, &p.key), "no read of the bad copy");
     r.close().unwrap();
 }
+
+/// #719, option B: scrub writes a record of each bad copy that its process
+/// found; a writer of another process reads the records at its open, so its
+/// put of X stores a new copy with no read before it.
+#[test]
+fn a_record_reaches_a_put_of_another_process() {
+    let c = counting();
+    let x = noise(600, 19);
+    let id = object_id(&x);
+    let p = damaged_x(&c, &x);
+    let scrub = process(&c);
+    assert_eq!(scrub.record_bad_copies().unwrap(), 0, "no bad copy known yet");
+    let r = Reader::open_tag(&scrub, "t", false).unwrap();
+    assert!(r.get(&id).is_err());
+    assert_eq!(scrub.record_bad_copies().unwrap(), 1);
+    assert_eq!(scrub.record_bad_copies().unwrap(), 0, "the record is there already");
+    let s = process(&c);
+    let w = branch(&s);
+    assert!(s.bad.has(&id, &p.key), "the open read the record");
+    let before = packs(&c).len();
+    w.put(&x).unwrap();
+    w.flush().unwrap();
+    assert_eq!(packs(&c).len(), before + 1, "a new copy, with no read before");
+    assert_eq!(w.get(&id).unwrap(), x);
+    w.commit(id, 0, b"").unwrap();
+    w.close().unwrap();
+    // A refresh reads the records that came after the open.
+    let s = process(&c);
+    let w = Writer::open(&s).unwrap();
+    let late = storage::PackKey([9; storage::PACK_KEY]);
+    let late_key = storage_engine::bad_copies::record_key(&id, &late);
+    storage::Values::swap(&*c.m, storage::Space::BadCopy, &late_key, None, b"").unwrap();
+    assert!(!s.bad.has(&id, &late));
+    w.refresh().unwrap();
+    assert!(s.bad.has(&id, &late));
+    w.close().unwrap();
+}
+
+/// #719, option B: the collector removes the record of a pack that is gone,
+/// keeps the record of a pack that is there (and knows that copy as bad), and
+/// leaves a key of another form alone.
+#[test]
+fn the_collector_removes_the_record_of_a_pack_that_is_gone() {
+    use storage::{PackKey, Space, Values};
+    let c = counting();
+    let x = noise(600, 23);
+    let id = object_id(&x);
+    let p = damaged_x(&c, &x);
+    let gone = PackKey([7; storage::PACK_KEY]);
+    let key = |pack: &PackKey| storage_engine::bad_copies::record_key(&id, pack);
+    for k in [key(&p.key), key(&gone), "not-a-record".to_string()] {
+        c.m.swap(Space::BadCopy, &k, None, b"").unwrap();
+    }
+    let s = process(&c);
+    collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
+    let left: Vec<String> = c.m.list(Space::BadCopy, "", None, 10).unwrap().into_iter().map(|(k, _)| k).collect();
+    let mut want = vec![key(&p.key), "not-a-record".to_string()];
+    want.sort();
+    assert_eq!(left, want);
+    assert!(s.bad.has(&id, &p.key), "the round knows the copy as bad");
+    assert_eq!(storage_engine::bad_copies::parse_record(&key(&p.key)), Some((id, p.key)));
+    assert_eq!(storage_engine::bad_copies::parse_record("x-y"), None);
+}

@@ -530,6 +530,8 @@ impl Writer {
     /// a put of a new object does.
     pub fn open_lean(store: &Store, snaps: &[SnapName]) -> Result<Writer> {
         let mut w = Self::open_bare(store)?;
+        // #719: the bad copies that scrub recorded: a hit of the map skips them.
+        store.load_bad_copies()?;
         // Only after the lease is there: the lease, then `gc/state`, then the
         // packs (A7). The snapshot objects name the packs here.
         if let Some((gc, _)) = store.gc_state()? {
@@ -894,6 +896,9 @@ impl Writer {
     /// Lists all packs again and reads their tables. A long writer calls it
     /// from time to time, to find what others stored.
     pub fn refresh(&self) -> Result<()> {
+        // #719: the bad copies that scrub recorded, before the index is built,
+        // so the build and the hits skip them.
+        self.store.load_bad_copies()?;
         let list = {
             let mut st = self.state();
             st.lists += 1;

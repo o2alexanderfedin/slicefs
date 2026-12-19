@@ -235,6 +235,12 @@ pub enum Space {
     Branch,
     /// Where the objects of a deleted pack are now.
     Moved,
+    /// The records of bad copies (#719): one key for each copy of an object
+    /// that scrub found bad, `<pack key>-<object id>` in hex, with an empty
+    /// value. The folder is not made when a store opens: the first key write
+    /// makes it, and a read of a store without it gives nothing and makes
+    /// nothing. Release v2.6.0 and v2.7.0 do not read it.
+    BadCopy,
 }
 
 impl Space {
@@ -246,6 +252,7 @@ impl Space {
             Space::Gc => "gc",
             Space::Branch => "branch",
             Space::Moved => "moved",
+            Space::BadCopy => "badcopy",
         }
     }
 }
