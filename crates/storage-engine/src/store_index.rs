@@ -82,7 +82,7 @@ use crate::snap_file::{SnapFile, SnapRead};
 use crate::snapshot::{FIRST_READ, LOC_ENTRY, Origin, ROLE_INDEX_FILTER, ROLE_INDEX_RUN, SnapshotBuilder, SnapshotCfg, SnapshotReader};
 use crate::store::{Store, Tuning};
 use object_core::ObjectId;
-use object_core::extsort::{SortCfg, Sorter, TmpDir};
+use object_core::extsort::{SortCfg, SortedFile, Sorter, TmpDir};
 use object_core::hash::ObjectHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -1017,35 +1017,39 @@ impl DeltaLog {
         let Some(sorter) = self.sorter else {
             return Ok(None);
         };
-        let sorted = sorter.finish()?;
-        let mut reader = sorted.reader()?;
-        let mut last: Option<ObjectId> = None;
-        // A read error is an entry of the stream: it ends the write with no
-        // object and no key (WR-05).
-        let entries = std::iter::from_fn(|| loop {
-            let r = match reader.next_rec() {
-                Ok(Some(r)) => r,
-                Ok(None) => return None,
-                Err(e) => return Some(Err(e.into())),
-            };
-            let id = ObjectId(r[..ID].try_into().expect("an id"));
-            if last == Some(id) {
-                continue;
-            }
-            last = Some(id);
-            let pack = PackName { key: PackKey(r[ID..ID + PACK_KEY].try_into().expect("a key")), len: u64_be(&r, ID + PACK_KEY, 8) };
-            let at = ID + PACK_KEY + 8;
-            let loc = Loc {
-                pack: 0,
-                off: u64_be(&r, at, 4) as u32,
-                stored: u64_be(&r, at + 4, 4) as u32,
-                raw: u64_be(&r, at + 8, 4) as u32,
-                kind: r[at + 12],
-            };
-            return Some(Ok((id, pack, loc)));
-        });
-        write_delta_from(store, origin, entries)
+        write_sorted(store, origin, &sorter.finish()?)
     }
+}
+
+/// The delta of the sorted records of a [`DeltaLog`] ([`DeltaLog::write`]).
+fn write_sorted(store: &Store, origin: Origin, sorted: &SortedFile<DREC>) -> Result<Option<SnapName>> {
+    let mut reader = sorted.reader()?;
+    let mut last: Option<ObjectId> = None;
+    // A read error is an entry of the stream: it ends the write with no
+    // object and no key (WR-05).
+    let entries = std::iter::from_fn(|| loop {
+        let r = match reader.next_rec() {
+            Ok(Some(r)) => r,
+            Ok(None) => return None,
+            Err(e) => return Some(Err(e.into())),
+        };
+        let id = ObjectId(r[..ID].try_into().expect("an id"));
+        if last == Some(id) {
+            continue;
+        }
+        last = Some(id);
+        let pack = PackName { key: PackKey(r[ID..ID + PACK_KEY].try_into().expect("a key")), len: u64_be(&r, ID + PACK_KEY, 8) };
+        let at = ID + PACK_KEY + 8;
+        let loc = Loc {
+            pack: 0,
+            off: u64_be(&r, at, 4) as u32,
+            stored: u64_be(&r, at + 4, 4) as u32,
+            raw: u64_be(&r, at + 8, 4) as u32,
+            kind: r[at + 12],
+        };
+        return Some(Ok((id, pack, loc)));
+    });
+    write_delta_from(store, origin, entries)
 }
 
 /// The big-endian number of `w` bytes at `at`.
@@ -1639,6 +1643,44 @@ mod tests {
         let h = short_hash(&page[..PART_BYTES]);
         page[PART_BYTES..].copy_from_slice(&h);
         page
+    }
+
+    /// WR-05 of the phase 57 review, at the `DeltaLog`: its records spill to
+    /// a sort file on the local disk; a read error of that file (here the
+    /// file is cut after 3 records) gives an error, and no object and no key
+    /// is written. The old stream ended at the error and wrote a delta of 3
+    /// entries.
+    #[test]
+    fn a_delta_log_whose_sort_file_fails_writes_no_delta() {
+        let (mut s, dir) = store();
+        s.t.snapshot.sort_bytes = 4 * DREC;
+        let mut log = DeltaLog::default();
+        let all: Vec<(ObjectId, Loc)> = (0..20).map(|k| (id(k), loc(k))).collect();
+        log.add(&s, pack(1), &all);
+        assert!(!log.broken);
+        let sorted = log.sorter.take().expect("a sorter").finish().unwrap();
+        assert_eq!(sorted.len(), 20);
+        // The one sort file that is left under the scratch folder.
+        let mut files = Vec::new();
+        let mut todo = vec![dir.path().to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(d).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() { todo.push(path) } else { files.push(path) }
+            }
+        }
+        assert_eq!(files.len(), 1, "{files:?}");
+        std::fs::OpenOptions::new().write(true).open(&files[0]).unwrap().set_len(3 * DREC as u64).unwrap();
+        let origin = Origin { writer: WriterId(9), num: 3 };
+        assert!(matches!(write_sorted(&s, origin, &sorted), Err(Error::Io(_))));
+        assert!(s.values.list(Space::Index, DELTA_PREFIX, None, 10).unwrap().is_empty(), "no key");
+        let mut objects = 0;
+        s.packs.snap_each(&mut |_| {
+            objects += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(objects, 0, "no object");
     }
 
     /// IN-05 of the phase 57 review: a page that does not check frees its
