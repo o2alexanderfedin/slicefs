@@ -477,16 +477,32 @@ rules of the uploads of large chunks and the measured facts.
 - **Class.** A put of an object whose raw size is `Tuning::large_object_min`
   (1 MiB) or more makes a pack of its own, with one entry. A chunk of 1 MiB or
   more is thus one pack and one PUT request.
-- **Slots.** At most `Tuning::large_seals_in_flight` (default 2) of these
-  one-entry packs are sealed and not durable at one time. A put of one more
-  large object waits for a free slot (and gives `Busy` after
-  `Tuning::slot_wait`). One slot holds one buffer of at most
-  `max_object + 102` bytes, so the slots hold at most
-  `large_seals_in_flight x (max_object + 102)` bytes of RAM for each writer.
+- **Slots.** At most `Tuning::large_slots()` of these one-entry packs are
+  sealed and not durable at one time. A put of one more large object waits
+  for a free slot (and gives `Busy` after `Tuning::slot_wait`). One slot
+  holds one buffer of at most `max_object + 102` bytes, so the slots hold at
+  most `large_slots() x (max_object + 102)` bytes of RAM for each writer.
   The packs of many objects have their own slots, `Tuning::seals_in_flight`.
+- **Slot count.** The number of slots comes from a byte budget for each
+  writer, `Tuning::large_seal_bytes_in_flight` (default 32 MiB):
+  `max(2, large_seal_bytes_in_flight / max_object)`. A chunk store sets
+  `max_object` to the max chunk of its profile, and to 1 MiB or more. The
+  budget counts object bytes; each slot adds 102 bytes. A budget below
+  `2 x max_object` still gives 2 slots. When the caller sets
+  `Tuning::large_seals_in_flight` to `Some(n)`, the writer uses `n` slots and
+  does not use the budget. `Some(0)` is refused. This rule is an owner
+  decision of 2026-12-19. Until then, the default was 2 slots.
+
+  | Max chunk of the profile | `max_object` | Slots (default budget) |
+  |---|---|---|
+  | 32 KiB (the default profile 4/8/32) | 1 MiB | 32 (not used: no chunk is 1 MiB or more) |
+  | 1 MiB | 1 MiB | 32 |
+  | 4 MiB | 4 MiB | 8 |
+  | 16 MiB | 16 MiB | 2 |
+
 - **Background uploads.** With `Tuning::background_uploads` on, the put of a
   large object returns when its pack is sealed in RAM. Threads of the writer
-  (at most `large_seals_in_flight`, started on first use, ended when the
+  (at most `large_slots()`, started on first use, ended when the
   writer closes or drops) upload the pack. A get finds the object in RAM until
   the upload ends. `Writer::flush`, and so each commit, returns only when each
   sealed pack is durable, and gives the first error of such an upload. Each
@@ -690,6 +706,45 @@ The ratio:
 | 40 | 4 | 4 | on | 3016 | 7164 | 2.38 |
 | 40 | 4 | 8 | off | 3008 | 28455 | 9.46 |
 | 40 | 4 | 8 | on | 2868 | 4014 | 1.40 |
+
+### Budget
+
+The run after the slot count came from the 32 MiB budget (commit 9b8f7f3b, 3
+rounds, 12 runs, +40 ms only, jobs 1 and 4, no flag for slots or for the
+switch: the defaults of the build). For 256/1024/4096 the max chunk is 4 MiB,
+so the default is 8 slots; the column "max in flight" shows 8. For 4/8/32 no
+chunk is a large object. The 1-minute load was 39.7 to 52.4 during the runs
+(24.6 to 151.3 in the final run above). The binary is a release build of
+9b8f7f3b, copied out before the run.
+
+```text
+BIN=<first_commit_ab> AB_ROUNDS=3 AB_DELAYS=40 AB_JOBS="1 4" \
+  timeout 1800 scripts/upload-slots/ab.sh run <OUT>
+```
+
+| delay ms | jobs | large slots | background uploads | profile | first commit ms: median [min-max] | PUTs | max in flight | put threads | threads while writing | objects | packs | load1 range | runs |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 40 | 1 | default | default | 4/8/32 | 7871 [6722-8985] | 34 | 1 | 2 | 1 | 98398 | 33 | 39.7-52.4 | 3 |
+| 40 | 1 | default | default | 256/1024/4096 | 4658 [4656-4831] | 573 | 8 | 10 | 9 | 842 | 572 | 39.7-46.2 | 3 |
+| 40 | 4 | default | default | 4/8/32 | 3876 [3040-3908] | 35 | 2 | 5 | 4 | 98779 | 34 | 42.1-49.9 | 3 |
+| 40 | 4 | default | default | 256/1024/4096 | 4156 [4141-4208] | 577 | 8 | 11/13 differs | 10/12 differs | 846 | 576 | 41.0-52.4 | 3 |
+
+The ratio. The range is the slowest 256/1024/4096 run over the fastest
+4/8/32 run (the top), and the fastest over the slowest (the bottom):
+
+| delay ms | jobs | median ms 4/8/32 | median ms 256/1024/4096 | ratio | range of the ratio |
+|---|---|---|---|---|---|
+| 40 | 1 | 7871 | 4658 | 0.59 | 0.52-0.72 |
+| 40 | 4 | 3876 | 4156 | 1.07 | 1.06-1.38 |
+
+- With the default values, the ratio at +40 ms is below 1.5 at 1 and at 4
+  threads, and the full range of the ratio is below 1.5 too. So the gap of
+  #709 is closed at the default values in this run.
+- At 4 threads, the time of 256/1024/4096 (4156 ms) is near the time of the
+  final run with 8 slots (4014 ms). The time of 4/8/32 is longer than in the
+  final run (3876 ms against 2868 ms), at a higher load. With the 4/8/32
+  median of the final run, the ratio is 4156 / 2868 = 1.45, below 1.5 but
+  with a small margin.
 
 ## Compression
 
