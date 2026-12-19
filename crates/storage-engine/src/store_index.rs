@@ -209,7 +209,7 @@ impl FilterBuilder {
 
     /// The bytes of the object: the pages with their hashes, and the tail.
     fn bytes(mut self, tag: u8, origin: Origin) -> Vec<u8> {
-        for page in self.pages.chunks_exact_mut(PAGE) {
+        for page in self.pages.as_chunks_mut::<PAGE>().0 {
             let hash = short_hash(&page[..PART_BYTES]);
             page[PART_BYTES..].copy_from_slice(&hash);
         }
@@ -358,7 +358,7 @@ impl Manifest {
             return None;
         }
         let mut shards = Vec::with_capacity(rest.len() / SHARD_BYTES);
-        for s in rest.chunks_exact(SHARD_BYTES) {
+        for s in rest.as_chunks::<SHARD_BYTES>().0 {
             let run = take_name(&s[..NAME_BYTES]).ok()?;
             let filter = take_name(&s[NAME_BYTES..]).ok()?;
             shards.push(Shard { run, filter });
