@@ -159,6 +159,10 @@ pub struct Collected {
     /// local scratch file). The index is advisory: the round went on and
     /// deleted its doomed packs, and the next round tries again.
     pub index_errors: u64,
+    /// The runs of the base that were gone or did not read in the coverage
+    /// check (WR-04 of the phase 57 review). Each makes the round build a new
+    /// base.
+    pub index_lost_runs: u64,
 }
 
 /// What a round did with the store index.
@@ -967,10 +971,18 @@ impl Collector<'_> {
         let rebuild = match keys.base() {
             None => true,
             Some(base) if !doomed.is_empty() || keys.past_limit(self.o, base) => true,
-            Some(base) => {
-                self.out.index_uncovered = self.uncovered(packs, sorted, base, &keys.deltas)?;
-                self.out.index_uncovered > 0
-            }
+            Some(base) => match self.uncovered(packs, sorted, base, &keys.deltas)? {
+                // A base run is gone or damaged (WR-04 of the phase 57
+                // review): rebuild without the coverage count.
+                None => {
+                    self.out.index_lost_runs += 1;
+                    true
+                }
+                Some(n) => {
+                    self.out.index_uncovered = n;
+                    n > 0
+                }
+            },
         };
         if !rebuild {
             self.out.index = match keys.deltas.is_empty() {
@@ -1019,16 +1031,26 @@ impl Collector<'_> {
     /// A build names a place of each object that has a place durable for
     /// sure, so after a build no object counts here and the next round does
     /// not build again for this rule.
-    fn uncovered(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, base: &store_index::Manifest, listed: &[(String, SnapName)]) -> Result<u64> {
+    ///
+    /// `None` when a run of the base does not read to its end (WR-04 of the
+    /// phase 57 review). The count cannot see such a run: with more than one
+    /// shard, a pack of many objects has objects in most shards, so the runs
+    /// of the other shards name it. A delta that does not read names no pack
+    /// and is left to the count.
+    fn uncovered(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, base: &store_index::Manifest, listed: &[(String, SnapName)]) -> Result<Option<u64>> {
         let order = by_name(packs);
         let mut named = vec![false; packs.len()];
-        let objects: Vec<SnapName> = base.shards.iter().filter_map(|s| s.run).chain(listed.iter().map(|d| d.1)).collect();
-        for name in objects {
+        for name in base.shards.iter().filter_map(|s| s.run) {
+            if !self.cover(name, packs, &order, &mut named)? {
+                return Ok(None);
+            }
+        }
+        for name in listed.iter().map(|d| d.1) {
             self.cover(name, packs, &order, &mut named)?;
         }
         let left = self.count_uncovered(packs, sorted, &named)?;
         if left == 0 {
-            return Ok(0);
+            return Ok(Some(0));
         }
         let store = self.store;
         let seen: HashSet<SnapName> = listed.iter().map(|d| d.1).collect();
@@ -1040,20 +1062,21 @@ impl Collector<'_> {
             .filter(|name| !seen.contains(name))
             .collect();
         if fresh.is_empty() {
-            return Ok(left);
+            return Ok(Some(left));
         }
         for name in fresh {
             self.cover(name, packs, &order, &mut named)?;
         }
-        self.count_uncovered(packs, sorted, &named)
+        self.count_uncovered(packs, sorted, &named).map(Some)
     }
 
     /// Marks in `named` the listed packs that the pack dictionary of the
     /// index object `name` names. An object that is gone, that does not
     /// read or that is not a run or a delta (any writer can make a delta
     /// key) names no pack. A dictionary that does not read to its end names
-    /// no pack either: a reader of that object finds no place in it.
-    fn cover(&mut self, name: SnapName, packs: &[Pack], order: &[usize], named: &mut [bool]) -> Result<()> {
+    /// no pack either: a reader of that object finds no place in it. True
+    /// when the object read to its end as a run or a delta.
+    fn cover(&mut self, name: SnapName, packs: &[Pack], order: &[usize], named: &mut [bool]) -> Result<bool> {
         self.beat()?;
         let lost = |e: &Error| match e {
             Error::Store(e) => matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound),
@@ -1062,18 +1085,18 @@ impl Collector<'_> {
         };
         let mut r = match ListReader::open(self.store, name) {
             Ok(r) => r,
-            Err(e) if lost(&e) => return Ok(()),
+            Err(e) if lost(&e) => return Ok(false),
             Err(e) => return Err(e),
         };
         if r.role() != ROLE_INDEX_RUN {
-            return Ok(());
+            return Ok(false);
         }
         let (mut at, mut hit) = (0, Vec::new());
         loop {
             let page = match r.next_page() {
                 Ok(Some(page)) => page,
                 Ok(None) => break,
-                Err(e) if lost(&e) => return Ok(()),
+                Err(e) if lost(&e) => return Ok(false),
                 Err(e) => return Err(e),
             };
             hit.extend(page.iter().filter_map(|p| listed_at(packs, order, &mut at, p)));
@@ -1081,7 +1104,7 @@ impl Collector<'_> {
         for n in hit {
             named[n] = true;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The packs of [`Collector::uncovered`] for the packs `named`: one pass

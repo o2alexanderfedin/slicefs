@@ -14,9 +14,9 @@ use std::time::Duration;
 use storage::{PackName, SharedPacks, SnapName, Space, Values, Version};
 use storage_engine::conformance::counting::{Packed, blob_bytes, store_with_packs};
 use storage_engine::conformance::{TestRefs, node};
-use storage_engine::store_index::{IndexCfg, Probe, StoreIndex, delta_key, manifest_key, write_delta};
+use storage_engine::store_index::{IndexCfg, Probe, StoreIndex, delta_key, manifest_key, shard_of, write_delta};
 use storage_engine::{
-    Clock, CollectOptions, Collected, IndexBuild, Loc, ManualClock, ObjectId, Store, WriterId, Writer, collect, read_table,
+    Clock, CollectOptions, Collected, IndexBuild, Loc, ManualClock, ObjectId, Store, Tuning, WriterId, Writer, collect, read_table,
 };
 use storage_engine::snapshot::Origin;
 
@@ -691,6 +691,51 @@ fn a_failed_index_step_does_not_stop_the_deletes_of_the_round() {
     let c = round(&p.store, &clock, &low());
     assert_eq!(c.index_errors, 0, "{c:?}");
     assert!(number() >= n1);
+}
+
+/// WR-04 of the phase 57 review: with more than one shard, a pack of many
+/// objects has objects in most shards, so the runs of the other shards name
+/// it when the run of one shard is gone. The coverage count is then 0, but
+/// the round must still build. Here 300 blobs in packs of many objects and a
+/// base of 4 or more shards; the run of a shard whose packs all have objects
+/// in other shards too is deleted. The next round builds a new base that
+/// finds every blob of that shard, and the round after it builds nothing.
+#[test]
+fn a_lost_run_of_a_sharded_base_makes_the_next_round_rebuild() {
+    let _dog = watchdog("a_lost_run_of_a_sharded_base_makes_the_next_round_rebuild", LIMIT);
+    let (p, clock) = packed(1);
+    let mut many = p.store.clone();
+    many.t = Tuning::default();
+    let w = Writer::open(&many).unwrap();
+    let ids: Vec<ObjectId> = (61_000..61_300u64).map(|k| w.put(&blob_bytes(k, BLOB)).unwrap()).collect();
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    w.publish("many", root, 1, b"").unwrap();
+    w.close().unwrap();
+    let o = CollectOptions { index_shard_bytes: 2048, ..low() };
+    assert_eq!(round(&p.store, &clock, &o).index, IndexBuild::Built);
+    let m = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap().manifest().clone();
+    assert!(m.bits >= 2, "bits {}", m.bits);
+    // The shards of the objects of each pack.
+    let mut shards: BTreeMap<PackName, BTreeSet<usize>> = BTreeMap::new();
+    for name in packs(&p) {
+        let set = shards.entry(name).or_default();
+        for (id, _) in read_table(&*p.counting, name).unwrap().entries {
+            set.insert(shard_of(&id, m.bits));
+        }
+    }
+    let s = (0..m.shards.len())
+        .find(|s| m.shards[*s].run.is_some() && shards.values().all(|set| !set.contains(s) || set.len() >= 2))
+        .expect("a shard whose packs all have objects in other shards");
+    let lost: Vec<ObjectId> = ids.iter().copied().filter(|id| shard_of(id, m.bits) == s).collect();
+    assert!(!lost.is_empty());
+    p.store.packs.snap_remove(&[m.shards[s].run.unwrap()]).unwrap();
+    let c = round(&p.store, &clock, &o);
+    assert_eq!((c.index, c.index_lost_runs, c.index_uncovered), (IndexBuild::Built, 1, 0), "{c:?}");
+    let ix = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    assert!(lost.iter().all(|id| found(&ix, &p, id)), "the new base finds the blobs of the lost shard");
+    let c = round(&p.store, &clock, &o);
+    assert_eq!((c.index, c.index_lost_runs), (IndexBuild::Current, 0), "{c:?}");
 }
 
 /// WR-08 of the phase 57 review: `usize::MAX` is a natural value for "no
