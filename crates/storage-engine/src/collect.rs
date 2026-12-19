@@ -10,8 +10,8 @@ use crate::record::{
 use crate::store::{GC_KEY, Refs, Store, Tuning};
 use crate::liveness::Verdict;
 use crate::pack_list::{commit_objects, commit_packs, list_of};
-use crate::snapshot::{Origin, ROLE_INDEX_RUN, SnapshotReader};
-use crate::store_index::{self, RunWriter};
+use crate::snapshot::{Origin, ROLE_INDEX_FILTER, ROLE_INDEX_RUN, SnapshotReader};
+use crate::store_index::{self, FilterTail, RunWriter};
 use crate::writer::{Writer, drop_marker, finish_tag};
 use object_core::ObjectId;
 use object_core::extsort::{
@@ -47,8 +47,11 @@ pub struct CollectOptions {
     /// Build the store index at the end of a round: one base of run objects
     /// from the places of all objects, and then its round manifest, last
     /// (see `store_index`). Off by default; the full rules of the build
-    /// (when to rebuild, deltas, filters) come with a later plan.
+    /// (when to rebuild, deltas) come with a later plan.
     pub index_build: bool,
+    /// The target size of one shard run of the store index (D4): the build
+    /// picks the shard bits so that a run is about this size.
+    pub index_shard_bytes: u64,
 }
 
 impl Default for CollectOptions {
@@ -61,6 +64,7 @@ impl Default for CollectOptions {
             tombstone_grace: Duration::from_secs(24 * 60 * 60),
             sort_bytes: SORT_CHUNK_BYTES,
             index_build: false,
+            index_shard_bytes: store_index::SHARD_TARGET,
         }
     }
 }
@@ -646,8 +650,10 @@ impl Collector<'_> {
     }
 
     /// Writes the base of the store index when `CollectOptions::index_build`
-    /// is on: one run object for each shard from the places of `sorted`
-    /// (in the order of the ids, one run in RAM at a time), without the
+    /// is on: one run object and one filter object for each shard from the
+    /// places of `sorted` (in the order of the ids, one run and one filter in
+    /// RAM at a time; the shard bits from the records of `sorted` and
+    /// `CollectOptions::index_shard_bytes`), without the
     /// packs of `doomed` and the packs that are not durable for sure, and
     /// then the round manifest, last. The runs of an older round are not
     /// named by the new manifest any more, so a later round finds them
@@ -658,8 +664,10 @@ impl Collector<'_> {
         if !self.o.index_build || self.index_foreign {
             return Ok(());
         }
-        let bits = 0u8;
-        let origins = self.writer.take_origins(1 << bits);
+        // The records are an upper bound of the entries (an id can have
+        // more than one place): a filter gets 10 bits or more for each id.
+        let bits = store_index::shard_bits(sorted.len(), self.o.index_shard_bytes);
+        let origins = self.writer.take_origins(2 << bits);
         let built = self.write_index(packs, sorted, doomed, bits, &origins);
         self.writer.release_origins(&origins);
         built
@@ -690,7 +698,7 @@ impl Collector<'_> {
         let gone: HashSet<PackName> = doomed.iter().copied().collect();
         let mut next = origins.iter().copied();
         let mut origin = || next.next().ok_or_else(|| corrupt("a store index build has no origin left"));
-        let mut runs = RunWriter::new(store, bits, &mut origin)?;
+        let mut runs = RunWriter::new(store, bits, &mut origin)?.with_filters(sorted.len());
         let mut r = sorted.reader()?;
         let mut last: Option<[u8; ID]> = None;
         let mut seen = 0u64;
@@ -833,7 +841,7 @@ impl Collector<'_> {
             };
             // A manifest of an unknown version names run objects that this
             // build cannot tell from unnamed ones.
-            if self.index_foreign && role == ROLE_INDEX_RUN {
+            if self.index_foreign && matches!(role, ROLE_INDEX_RUN | ROLE_INDEX_FILTER) {
                 continue;
             }
             let floor = match self.floors.get(&origin.writer) {
@@ -853,7 +861,9 @@ impl Collector<'_> {
     }
 
     /// The origin in the tail of a snapshot object, and its role. `None`: it is gone, or
-    /// its tail does not read (counted in `snaps_damaged`).
+    /// its tail does not read (counted in `snaps_damaged`). An object that is
+    /// not of the snapshot form can be a filter of the store index: its own
+    /// tail has the origin.
     fn snap_origin(&mut self, name: SnapName) -> Result<Option<(Origin, u8)>> {
         let store = self.store;
         let read = |off: u64, buf: &mut [u8]| -> Result<()> {
@@ -863,14 +873,26 @@ impl Collector<'_> {
                 false => Err(corrupt(format_args!("the snapshot object {name} is short"))),
             }
         };
-        match SnapshotReader::open(read, name.len, store.hasher) {
-            Ok(object) => Ok(Some((object.origin(), object.role()))),
-            Err(Error::Store(e)) if e.kind == ErrorKind::NotFound => Ok(None),
-            Err(Error::Store(e)) if e.kind == ErrorKind::Corrupt => {
-                self.out.snaps_damaged += 1;
-                Ok(None)
-            }
-            Err(Error::Corrupt(_)) => {
+        let damaged = |e: &Error| match e {
+            Error::Store(e) => e.kind == ErrorKind::Corrupt,
+            Error::Corrupt(_) => true,
+            _ => false,
+        };
+        let gone = |e: &Error| matches!(e, Error::Store(e) if e.kind == ErrorKind::NotFound);
+        let e = match SnapshotReader::open(read, name.len, store.hasher) {
+            Ok(object) => return Ok(Some((object.origin(), object.role()))),
+            Err(e) => e,
+        };
+        if gone(&e) {
+            return Ok(None);
+        }
+        if !damaged(&e) {
+            return Err(e);
+        }
+        match FilterTail::read(read, name.len, store.hasher) {
+            Ok(tail) => Ok(Some((tail.origin, ROLE_INDEX_FILTER))),
+            Err(e) if gone(&e) => Ok(None),
+            Err(e) if damaged(&e) => {
                 self.out.snaps_damaged += 1;
                 Ok(None)
             }

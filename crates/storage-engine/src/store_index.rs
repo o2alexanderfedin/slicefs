@@ -45,17 +45,50 @@
 //!
 //! The shard of an id is the first `bits` bits of its digest, the bytes after
 //! the tag byte ([`shard_of`]). The order of ids is then also the order of
-//! shards.
+//! shards. A build picks `bits` so that a shard run is about a target size
+//! ([`shard_bits`]).
+//!
+//! # Filters
+//!
+//! Each run of a base shard has a *filter* object (role
+//! [`ROLE_INDEX_FILTER`], D5): the bloom filter of Phase 62 (`index.rs`) with
+//! 10 bits and 7 probes for each id, in parts of 4 KiB. It is not a
+//! snapshot-form object. Its bytes:
+//!
+//! ```text
+//! pages     P x 4096 B: 4080 bytes of filter bits, then the short hash (the
+//!           first 16 bytes of BLAKE3) of those bits
+//! tail      68 B: version u8 (FILTER_VERSION, 1), role u8 (4), hash tag u8,
+//!           shard bits u8, writer id u128, number u64, ids u64, pages u64
+//!           (P), the short hash of the tail bytes before it, magic
+//!           "slfsfilt"; numbers are little endian
+//! ```
+//!
+//! The part of an id is `part_of` of `index.rs` over its digest with the
+//! shard bits shifted out (all ids of a shard have the same first bits), and
+//! its 7 bits in the part are `probes` of `index.rs`. The object is stored in
+//! `snap/` under the store hash of all its bytes, with the origin in the
+//! tail, so the collector reads its origin as it reads that of a run. Any
+//! later change of the form needs a read path or a conversion for every older
+//! version (the store rule since v2.6.0). A reader fetches a filter whole (1
+//! GET) on the first lookup in its shard into one scratch file of the index
+//! handle, and reads its pages through a page cache with a byte budget. A
+//! filter that is gone or damaged is no filter: the lookup reads the run.
 
 use crate::error::{Error, Result, bad, corrupt};
-use crate::pack::Loc;
+use crate::index::{BITS, HASH, PAGE, PART_BITS, PageCache, part_of, probes};
+use crate::pack::{Loc, short_hash, u64_at};
 use crate::snap_file::SnapFile;
-use crate::snapshot::{Origin, ROLE_INDEX_RUN, SnapshotBuilder, SnapshotCfg};
+use crate::snapshot::{LOC_ENTRY, Origin, ROLE_INDEX_FILTER, ROLE_INDEX_RUN, SnapshotBuilder, SnapshotCfg};
 use crate::store::Store;
 use object_core::ObjectId;
+use object_core::extsort::TmpDir;
+use object_core::hash::ObjectHasher;
+use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use storage::{ErrorKind, PACK_KEY, PackKey, PackName, SnapName, Space};
+use storage::{ErrorKind, PACK_KEY, PackKey, PackName, Scratch, SnapName, Space, TempScratch, WriterId};
 
 /// The raw bytes of a page of a run (D9): 327 entries of 50 bytes.
 pub const RUN_PAGE_BYTES: usize = 16 << 10;
@@ -71,6 +104,25 @@ const SHARD_BYTES: usize = 2 * NAME_BYTES;
 pub const MANIFEST_PREFIX: &str = "m-";
 /// The prefix of the keys of the commit deltas.
 pub const DELTA_PREFIX: &str = "d-";
+/// The default target size of a shard run (D4): a build picks `bits` so that
+/// a run is about this size.
+pub const SHARD_TARGET: u64 = 32 << 20;
+/// The format version of a filter object (a byte of its tail).
+pub const FILTER_VERSION: u8 = 1;
+/// The magic at the end of a filter object.
+const FILTER_MAGIC: &[u8; 8] = b"slfsfilt";
+/// The bytes of the tail of a filter object.
+pub const FILTER_TAIL: usize = 4 + 16 + 8 + 8 + 8 + HASH + 8;
+/// The bytes of filter bits in a page of a filter object.
+const PART_BYTES: usize = PAGE - HASH;
+/// The tail offsets of a filter object.
+const F_WRITER: usize = 4;
+const F_NUM: usize = F_WRITER + 16;
+const F_IDS: usize = F_NUM + 8;
+const F_PAGES: usize = F_IDS + 8;
+const F_HASH: usize = F_PAGES + 8;
+const F_MAGIC: usize = F_HASH + HASH;
+const _: () = assert!(F_MAGIC + 8 == FILTER_TAIL && PART_BITS == (PART_BYTES * 8) as u64);
 
 /// The key of the round manifest of build `n`: the newest build sorts first.
 pub fn manifest_key(n: u64) -> String {
@@ -107,6 +159,136 @@ pub fn shard_of(id: &ObjectId, bits: u8) -> usize {
     }
     let digest = u64::from_be_bytes(id.0[1..9].try_into().expect("8 bytes"));
     (digest >> (64 - u32::from(bits))) as usize
+}
+
+/// The shard bits of a base of about `entries` entries, so that a run is
+/// about `target` bytes (50 bytes for each entry): 0 for one shard, at most
+/// [`MAX_BITS`].
+pub fn shard_bits(entries: u64, target: u64) -> u8 {
+    let shards = entries.saturating_mul(LOC_ENTRY as u64).div_ceil(target.max(1)).max(1);
+    let bits = 64 - (shards - 1).leading_zeros();
+    bits.min(u32::from(MAX_BITS)) as u8
+}
+
+/// The filter part of `id` in a filter of `parts` parts for a manifest of
+/// `bits` bits: `part_of` over the digest with the shard bits shifted out.
+fn filter_part(id: &ObjectId, bits: u8, parts: u64) -> u64 {
+    let digest = u64::from_be_bytes(id.0[1..9].try_into().expect("8 bytes"));
+    let mut local = *id;
+    local.0[1..9].copy_from_slice(&(digest << bits).to_be_bytes());
+    part_of(&local, parts)
+}
+
+/// The bloom filter of one shard, while a build makes it: all its pages in
+/// RAM (about 1.25 bytes for each id), the page hashes still zero.
+struct FilterBuilder {
+    bits: u8,
+    parts: u64,
+    ids: u64,
+    pages: Vec<u8>,
+}
+
+impl FilterBuilder {
+    /// A filter sized for about `expected` ids (10 bits for each).
+    fn new(bits: u8, expected: u64) -> Self {
+        let parts = expected.saturating_mul(BITS).div_ceil(PART_BITS).max(1);
+        FilterBuilder { bits, parts, ids: 0, pages: vec![0; parts as usize * PAGE] }
+    }
+
+    fn add(&mut self, id: &ObjectId) {
+        let at = filter_part(id, self.bits, self.parts) as usize * PAGE;
+        for (byte, mask) in probes(id) {
+            self.pages[at + byte] |= mask;
+        }
+        self.ids += 1;
+    }
+
+    /// The bytes of the object: the pages with their hashes, and the tail.
+    fn bytes(mut self, tag: u8, origin: Origin) -> Vec<u8> {
+        for page in self.pages.chunks_exact_mut(PAGE) {
+            let hash = short_hash(&page[..PART_BYTES]);
+            page[PART_BYTES..].copy_from_slice(&hash);
+        }
+        let mut tail = [0u8; FILTER_TAIL];
+        tail[..4].copy_from_slice(&[FILTER_VERSION, ROLE_INDEX_FILTER, tag, self.bits]);
+        tail[F_WRITER..F_NUM].copy_from_slice(&origin.writer.0.to_le_bytes());
+        tail[F_NUM..F_IDS].copy_from_slice(&origin.num.to_le_bytes());
+        tail[F_IDS..F_PAGES].copy_from_slice(&self.ids.to_le_bytes());
+        tail[F_PAGES..F_HASH].copy_from_slice(&self.parts.to_le_bytes());
+        let hash = short_hash(&tail[..F_HASH]);
+        tail[F_HASH..F_MAGIC].copy_from_slice(&hash);
+        tail[F_MAGIC..].copy_from_slice(FILTER_MAGIC);
+        self.pages.extend_from_slice(&tail);
+        self.pages
+    }
+
+    /// Stores the object under the store hash of its bytes.
+    fn write(self, store: &Store, origin: Origin) -> Result<SnapName> {
+        let bytes = self.bytes(store.hasher.tag(), origin);
+        let name = SnapName { key: PackKey(store.hasher.id(&bytes).0), len: bytes.len() as u64 };
+        let dir = TmpDir::new(&store.scratch)?;
+        let path = dir.path()?.join("filter");
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+        file.write_all(&bytes)?;
+        drop(bytes);
+        match store.packs.snap_write(name, &file) {
+            Ok(()) => Ok(name),
+            // The tail has the origin in it, and an origin is used one time.
+            Err(e) if e.kind == ErrorKind::AlreadyExists => {
+                Err(corrupt(format_args!("the index filter {name} is there before its write")))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// What the tail of a filter object says: its origin, its shard bits and its
+/// pages. `Corrupt` for a tail that is not the tail of a filter of this
+/// version and hash, or that does not fit the object length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FilterTail {
+    pub(crate) origin: Origin,
+    pub(crate) bits: u8,
+    pub(crate) ids: u64,
+    pub(crate) pages: u64,
+}
+
+impl FilterTail {
+    pub(crate) fn parse(tail: &[u8; FILTER_TAIL], len: u64, hasher: &dyn ObjectHasher) -> Result<FilterTail> {
+        let bad = || corrupt("the tail of an index filter does not read");
+        let pages = u64_at(tail, F_PAGES);
+        let ids = u64_at(tail, F_IDS);
+        let fits = pages
+            .checked_mul(PAGE as u64)
+            .and_then(|b| b.checked_add(FILTER_TAIL as u64))
+            .is_some_and(|b| b == len);
+        if &tail[F_MAGIC..] != FILTER_MAGIC
+            || short_hash(&tail[..F_HASH]) != tail[F_HASH..F_MAGIC]
+            || tail[..3] != [FILTER_VERSION, ROLE_INDEX_FILTER, hasher.tag()]
+            || tail[3] > MAX_BITS
+            || pages == 0
+            || !fits
+            || ids > pages * PART_BITS
+        {
+            return Err(bad());
+        }
+        let origin = Origin {
+            writer: WriterId(u128::from_le_bytes(tail[F_WRITER..F_NUM].try_into().expect("16 bytes"))),
+            num: u64_at(tail, F_NUM),
+        };
+        Ok(FilterTail { origin, bits: tail[3], ids, pages })
+    }
+
+    /// The tail of the filter object `name`, from one ranged read of its
+    /// last bytes. The collector reads the origin of a filter with it.
+    pub(crate) fn read(read: impl Fn(u64, &mut [u8]) -> Result<()>, len: u64, hasher: &dyn ObjectHasher) -> Result<FilterTail> {
+        if len < (PAGE + FILTER_TAIL) as u64 {
+            return Err(corrupt("an index filter is too short"));
+        }
+        let mut tail = [0u8; FILTER_TAIL];
+        read(len - FILTER_TAIL as u64, &mut tail)?;
+        FilterTail::parse(&tail, len, hasher)
+    }
 }
 
 /// The run and the filter of one shard of a manifest. `None`: there is none.
@@ -255,17 +437,20 @@ pub(crate) fn publish(store: &Store, n: u64, manifest: &Manifest) -> Result<()> 
 pub type NextOrigin<'a> = dyn FnMut() -> Result<Origin> + 'a;
 
 /// Writes the runs of a base: the entries come in rising order of the id, and
-/// each shard that has entries gets one run object. One run is built at a
-/// time, so the RAM does not grow with the entries.
+/// each shard that has entries gets one run object, and with
+/// [`RunWriter::with_filters`] one filter object after it. One run and one
+/// filter are built at a time, so the RAM does not grow with the entries.
 pub struct RunWriter<'a> {
     store: &'a Store,
     bits: u8,
     origin: &'a mut NextOrigin<'a>,
     cfg: SnapshotCfg,
     shards: Vec<Shard>,
-    open: Option<(usize, SnapshotBuilder)>,
+    open: Option<(usize, SnapshotBuilder, Option<FilterBuilder>)>,
     last: Option<ObjectId>,
     entries: u64,
+    /// The ids that a filter of one shard is sized for; `None`: no filters.
+    filter_ids: Option<u64>,
 }
 
 impl<'a> RunWriter<'a> {
@@ -284,7 +469,15 @@ impl<'a> RunWriter<'a> {
             open: None,
             last: None,
             entries: 0,
+            filter_ids: None,
         })
+    }
+
+    /// Writes a filter object for each run, sized for `entries` entries in
+    /// all (an upper bound is good: more bits for each id).
+    pub fn with_filters(mut self, entries: u64) -> Self {
+        self.filter_ids = Some(entries.div_ceil(1 << self.bits));
+        self
     }
 
     /// Adds the place of `id`: in `pack`, at `loc`. The ids come in strictly
@@ -295,16 +488,20 @@ impl<'a> RunWriter<'a> {
         }
         self.last = Some(id);
         let shard = shard_of(&id, self.bits);
-        if self.open.as_ref().is_some_and(|(s, _)| *s != shard) {
+        if self.open.as_ref().is_some_and(|(s, _, _)| *s != shard) {
             self.close()?;
         }
         if self.open.is_none() {
             let origin = (self.origin)()?;
             let b = SnapshotBuilder::new(&self.store.scratch, self.store.hasher, self.cfg, origin)?;
-            self.open = Some((shard, b.with_role(ROLE_INDEX_RUN)));
+            let filter = self.filter_ids.map(|n| FilterBuilder::new(self.bits, n));
+            self.open = Some((shard, b.with_role(ROLE_INDEX_RUN), filter));
         }
-        let (_, b) = self.open.as_mut().expect("an open run");
+        let (_, b, filter) = self.open.as_mut().expect("an open run");
         b.add_location(id, ObjectId(pack.key.0), pack.len, loc)?;
+        if let Some(f) = filter {
+            f.add(&id);
+        }
         self.entries += 1;
         Ok(())
     }
@@ -314,9 +511,9 @@ impl<'a> RunWriter<'a> {
         self.entries
     }
 
-    /// Stores the open run object.
+    /// Stores the open run object, and then its filter.
     fn close(&mut self) -> Result<()> {
-        let Some((shard, b)) = self.open.take() else {
+        let Some((shard, b, filter)) = self.open.take() else {
             return Ok(());
         };
         let spool = b.finish()?;
@@ -330,6 +527,10 @@ impl<'a> RunWriter<'a> {
             Err(e) => return Err(e.into()),
         }
         self.shards[shard].run = Some(name);
+        if let Some(f) = filter {
+            let origin = (self.origin)()?;
+            self.shards[shard].filter = Some(f.write(self.store, origin)?);
+        }
         Ok(())
     }
 
@@ -343,19 +544,44 @@ impl<'a> RunWriter<'a> {
 
 /// The sizes of the reader of a store index. The defaults are small and fixed:
 /// the RAM of an index is at most `open_runs * page_cache` bytes of pages,
-/// and the roots of the open runs.
+/// the roots of the open runs, and `filter_cache` bytes of filter pages. The
+/// filters are on the local disk.
 #[derive(Clone, Copy, Debug)]
 pub struct IndexCfg {
     /// The most run objects that are open at one time.
     pub open_runs: usize,
     /// The bytes of the page cache of each open run.
     pub page_cache: usize,
+    /// The bytes of the one page cache of all filters of the handle.
+    pub filter_cache: usize,
 }
 
 impl Default for IndexCfg {
     fn default() -> Self {
-        IndexCfg { open_runs: 8, page_cache: 1 << 20 }
+        IndexCfg { open_runs: 8, page_cache: 1 << 20, filter_cache: 1 << 20 }
     }
+}
+
+/// The name of the one scratch file of the filters of a handle.
+const FILTERS: &str = "filters";
+
+/// The filter of a shard in the scratch file of a handle.
+#[derive(Clone, Copy)]
+enum FilterAt {
+    /// A thread fetches it now; the others read the run.
+    Loading,
+    /// At `base` in the file, with `parts` parts.
+    Ready { base: u64, parts: u64 },
+    /// Gone or damaged: the lookups read the run.
+    Dead,
+}
+
+/// The filters of a handle: one scratch file on the local disk, which grows
+/// by each filter that a lookup fetches.
+struct Filters {
+    scratch: Option<Arc<TempScratch>>,
+    end: u64,
+    at: HashMap<usize, FilterAt>,
 }
 
 /// What a lookup found.
@@ -387,6 +613,15 @@ pub struct StoreIndex {
     /// The shards whose run was found gone or damaged: a lookup there is a
     /// miss with no request. A newer manifest has its own handle.
     dead: Vec<AtomicBool>,
+    filters: Mutex<Filters>,
+    /// The pages of the filters, by (shard, offset in the file).
+    filter_pages: PageCache,
+    /// The fetches of filter objects from the backend.
+    filter_fetches: AtomicU64,
+    /// The lookups that a filter answered with "no".
+    filter_no: AtomicU64,
+    /// The lookups that read a run.
+    run_lookups: AtomicU64,
 }
 
 /// True for an error that says that an object is gone or damaged.
@@ -432,7 +667,34 @@ impl StoreIndex {
             damaged: AtomicU64::new(0),
             reads: Arc::new(AtomicU64::new(0)),
             dead,
+            filters: Mutex::new(Filters { scratch: None, end: 0, at: HashMap::new() }),
+            filter_pages: PageCache::new(cfg.filter_cache),
+            filter_fetches: AtomicU64::new(0),
+            filter_no: AtomicU64::new(0),
+            run_lookups: AtomicU64::new(0),
         }
+    }
+
+    /// The fetches of filter objects from the backend since the open: one
+    /// GET each.
+    pub fn filter_fetches(&self) -> u64 {
+        self.filter_fetches.load(Ordering::Relaxed)
+    }
+
+    /// The lookups that a filter answered with "no" (no run read).
+    pub fn filter_no(&self) -> u64 {
+        self.filter_no.load(Ordering::Relaxed)
+    }
+
+    /// The lookups that read a run (a filter said "maybe", or there was
+    /// none).
+    pub fn run_lookups(&self) -> u64 {
+        self.run_lookups.load(Ordering::Relaxed)
+    }
+
+    /// The bytes of the filter pages in RAM.
+    pub fn filter_cache_bytes(&self) -> usize {
+        self.filter_pages.bytes()
     }
 
     /// The build number of the manifest.
@@ -481,6 +743,13 @@ impl StoreIndex {
         if self.dead[shard].load(Ordering::Relaxed) {
             return Ok(Probe::Miss);
         }
+        if let Some(filter) = self.manifest.shards[shard].filter
+            && !self.maybe(shard, filter, id)?
+        {
+            self.filter_no.fetch_add(1, Ordering::Relaxed);
+            return Ok(Probe::Miss);
+        }
+        self.run_lookups.fetch_add(1, Ordering::Relaxed);
         let run = match self.run(shard, name) {
             Ok(r) => r,
             Err(e) if is_damage(&e) => return Ok(self.lose(shard)),
@@ -520,6 +789,118 @@ impl StoreIndex {
             runs.remove(0);
         }
         Ok(run)
+    }
+
+    /// False when the filter of the shard says that `id` is not in its run.
+    /// A filter that is gone or damaged says "maybe" (and is counted); an
+    /// error of the backend is an error.
+    fn maybe(&self, shard: usize, name: SnapName, id: &ObjectId) -> Result<bool> {
+        let Some((scratch, base, parts)) = self.filter(shard, name)? else {
+            return Ok(true);
+        };
+        let at = base + filter_part(id, self.manifest.bits, parts) * PAGE as u64;
+        let load = || -> storage::Result<Arc<[u8]>> {
+            let mut page = vec![0u8; PAGE];
+            scratch.read(FILTERS, at, &mut page)?;
+            if short_hash(&page[..PART_BYTES]) != page[PART_BYTES..] {
+                return Err(crate::pack::corrupt("a page of an index filter"));
+            }
+            Ok(page.into())
+        };
+        let all = |page: &[u8]| probes(id).all(|(byte, mask)| page[byte] & mask != 0);
+        match self.filter_pages.with((shard as u64, at), load, all) {
+            Ok(maybe) => Ok(maybe),
+            Err(e) => {
+                let e = Error::from(e);
+                if !is_damage(&e) {
+                    return Err(e);
+                }
+                self.filter_dead(shard);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Marks the filter of a shard gone or damaged, and counts it.
+    fn filter_dead(&self, shard: usize) {
+        let mut filters = self.filters.lock().unwrap_or_else(|e| e.into_inner());
+        filters.at.insert(shard, FilterAt::Dead);
+        self.damaged.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The place of the filter of a shard in the scratch file, fetched now
+    /// when it is not there. `None`: it is gone or damaged, or another thread
+    /// fetches it now.
+    fn filter(&self, shard: usize, name: SnapName) -> Result<Option<(Arc<TempScratch>, u64, u64)>> {
+        let (scratch, base) = {
+            let mut filters = self.filters.lock().unwrap_or_else(|e| e.into_inner());
+            match filters.at.get(&shard) {
+                Some(FilterAt::Ready { base, parts }) => {
+                    let scratch = Arc::clone(filters.scratch.as_ref().expect("a filter is in the file"));
+                    return Ok(Some((scratch, *base, *parts)));
+                }
+                Some(FilterAt::Loading | FilterAt::Dead) => return Ok(None),
+                None => {}
+            }
+            // A length that no filter has, or a filter larger than an object
+            // that is read whole: no GET, and no room in the file.
+            let fits = name.len >= (PAGE + FILTER_TAIL) as u64
+                && (name.len - FILTER_TAIL as u64).is_multiple_of(PAGE as u64)
+                && name.len <= self.store.t.snapshot_whole_max;
+            if !fits {
+                drop(filters);
+                self.filter_dead(shard);
+                return Ok(None);
+            }
+            if filters.scratch.is_none() {
+                let scratch = TempScratch::new(&self.store.scratch);
+                scratch.create(FILTERS)?;
+                filters.scratch = Some(Arc::new(scratch));
+            }
+            let base = filters.end;
+            filters.end += name.len;
+            filters.at.insert(shard, FilterAt::Loading);
+            (Arc::clone(filters.scratch.as_ref().expect("the file of the filters")), base)
+        };
+        // No lock during the read of the backend.
+        match self.fetch_filter(&scratch, base, name) {
+            Ok(tail) if tail.bits == self.manifest.bits => {
+                let mut filters = self.filters.lock().unwrap_or_else(|e| e.into_inner());
+                filters.at.insert(shard, FilterAt::Ready { base, parts: tail.pages });
+                Ok(Some((scratch, base, tail.pages)))
+            }
+            // A filter of other shard bits places its ids in other parts.
+            Ok(_) => {
+                self.filter_dead(shard);
+                Ok(None)
+            }
+            Err(e) if is_damage(&e) => {
+                self.filter_dead(shard);
+                Ok(None)
+            }
+            Err(e) => {
+                // A later lookup tries again.
+                self.filters.lock().unwrap_or_else(|e| e.into_inner()).at.remove(&shard);
+                Err(e)
+            }
+        }
+    }
+
+    /// Copies the filter object `name` to `base` in the scratch file (one
+    /// GET), and reads its tail there.
+    fn fetch_filter(&self, scratch: &TempScratch, base: u64, name: SnapName) -> Result<FilterTail> {
+        self.store.again(|| {
+            self.filter_fetches.fetch_add(1, Ordering::Relaxed);
+            self.store.packs.snap_copy(name, &mut |off, piece| {
+                if off.checked_add(piece.len() as u64).is_none_or(|end| end > name.len) {
+                    return Err(crate::pack::corrupt("a piece past the end of an index filter"));
+                }
+                scratch.write(FILTERS, base + off, piece)
+            })
+        })?;
+        let mut tail = [0u8; FILTER_TAIL];
+        scratch.read(FILTERS, base + name.len - FILTER_TAIL as u64, &mut tail)?;
+        FilterTail::parse(&tail, name.len, self.store.hasher)
     }
 
     /// Drops the run of a shard, counts it, and marks the shard: later
@@ -710,7 +1091,7 @@ mod tests {
         assert_eq!(m.shards.len(), 8);
         assert!(m.shards.iter().all(|s| s.run.is_some() && s.filter.is_none()), "{m:?}");
         publish(&store, 1, &m).unwrap();
-        let cfg = IndexCfg { open_runs: 2, page_cache: 64 << 10 };
+        let cfg = IndexCfg { open_runs: 2, page_cache: 64 << 10, ..IndexCfg::default() };
         let ix = StoreIndex::open(&store, cfg).unwrap().unwrap();
         for (i, p, _) in &all {
             assert!(matches!(ix.lookup(i).unwrap(), Probe::Found(got, _) if got == *p));

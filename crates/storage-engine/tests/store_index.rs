@@ -104,7 +104,9 @@ fn gc_builds_the_index_and_a_branch_open_uses_it() {
     show("duplicate-put", &dup);
     assert_eq!(id, p.ids[7]);
     assert_eq!(dup.table_reads, 1, "one table read of the pack that the index names");
-    assert_eq!(dup.snap_gets, 1, "the run opens one time");
+    // The filter of the shard (one GET) said "maybe", and the run opens one
+    // time (one GET).
+    assert_eq!(dup.snap_gets, 2, "the filter and the run open one time each");
     assert_eq!(dup.puts, 0);
     w.flush().unwrap();
     assert_eq!(p.counting.pack_count().unwrap(), packs, "a duplicate stores no pack");

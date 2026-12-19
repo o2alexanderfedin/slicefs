@@ -12,8 +12,9 @@
 //!
 //! ```text
 //! head       64 B   magic "slfssnap", format u32 (11), hash tag u8, role u8
-//!                   (0 here; see below), 2 zero bytes, page size u32, 44
-//!                   zero bytes
+//!                   (0 here; see below), a version u8 (0, but 1 for role
+//!                   3: the version of a store index run), 1 zero byte,
+//!                   page size u32, 44 zero bytes
 //! node pages        sorted by node id; an entry is id 33, kind u8,
 //!                   length u32, the bytes of the node
 //! [node index pages, only when the node pages are above the top limit]
@@ -51,6 +52,11 @@
 //! `pack_list.rs`). The role byte of the head tells the kind: 0 a snapshot
 //! object (this text), 1 the index of a pack list, 2 a page of a pack list,
 //! 3 a run of the store index (`store_index.rs`).
+//! Role 4 ([`ROLE_INDEX_FILTER`]) is the filter of a run of the store index;
+//! it is not in this form (`store_index.rs` has its bytes and its reader).
+//! A run has a version byte in the head ([`INDEX_RUN_VERSION`]). A run of
+//! another version gives no tail hash for any role, so this build reads it as
+//! damage: the index falls back, and the collector keeps it.
 //! The tail has no role byte; the tail hash covers the head, so an open finds
 //! the role as the one whose head gives the hash ([`SnapshotReader::role`]).
 //! A reader of a snapshot commit refuses an object of another role.
@@ -174,8 +180,18 @@ pub const ROLE_LIST_PAGE: u8 = 2;
 /// location part holds the places of the objects of one shard, the
 /// dictionary part the packs that they name, and the node part is empty.
 pub const ROLE_INDEX_RUN: u8 = 3;
+/// The role of a filter object of the store index (`store_index.rs`, D1, D5):
+/// the filter of one base shard. It is not a snapshot-form object: its bytes
+/// are filter pages and a tail of its own, with this role byte in it.
+pub const ROLE_INDEX_FILTER: u8 = 4;
+/// The version of the form of a run of the store index, in the head of each
+/// role-3 object. Any later change of the run form needs a read path or a
+/// conversion for every older version (the store rule since v2.6.0).
+pub const INDEX_RUN_VERSION: u8 = 1;
 /// The place of the role byte in the head.
 const H_ROLE: usize = 13;
+/// The place of the version byte in the head (0 for the roles 0 to 2).
+const H_VERSION: usize = 14;
 
 /// The head of an object: all its bytes follow from the hash tag, the role
 /// and the page size.
@@ -185,6 +201,9 @@ fn head_of(tag: u8, role: u8, page_bytes: usize) -> [u8; HEAD] {
     head[8..12].copy_from_slice(&FORMAT.to_le_bytes());
     head[12] = tag;
     head[H_ROLE] = role;
+    if role == ROLE_INDEX_RUN {
+        head[H_VERSION] = INDEX_RUN_VERSION;
+    }
     head[16..20].copy_from_slice(&(page_bytes as u32).to_le_bytes());
     head
 }
