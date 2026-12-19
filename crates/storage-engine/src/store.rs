@@ -268,7 +268,10 @@ pub struct Tuning {
     /// most `large_seals_in_flight x (max_object + 102)` bytes. Off: the put
     /// uploads the pack itself, as a put that fills a pack of many objects
     /// does. Packs of many objects upload on the thread of the put in both
-    /// cases.
+    /// cases. Default on: in the interleaved A/B of plan 57-07 (1 GiB, one
+    /// putting thread, 40 ms for each request, `large_seals_in_flight` 2) the
+    /// first commit of 256/1024/4096 took 13308 ms [13247-13435] with it on
+    /// and 29608 ms [29459-29822] with it off.
     pub background_uploads: bool,
     /// The size classes (format 11, three classes). An object whose raw size is
     /// below this value goes to a small pack (see `small_pack_bytes`). A chunk
@@ -354,7 +357,7 @@ impl Default for Tuning {
             page: 1000,
             seals_in_flight: 2,
             large_seals_in_flight: 2,
-            background_uploads: false,
+            background_uploads: true,
             small_object_max: 4 << 10,
             large_object_min: 1 << 20,
             small_pack_bytes: 8 << 20,

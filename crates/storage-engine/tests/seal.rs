@@ -739,6 +739,9 @@ fn class_tuning(large_slots: usize) -> Tuning {
         pack_objects: 1,
         seals_in_flight: 2,
         large_seals_in_flight: large_slots,
+        // The thread of the put uploads: the tests of plan 57-02 are of that
+        // path. `background_tuning` turns the upload threads on.
+        background_uploads: false,
         ..Tuning::default()
     }
 }

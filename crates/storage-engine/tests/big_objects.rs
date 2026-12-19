@@ -203,6 +203,7 @@ fn for_chunk_max_follows_the_chunk() {
     assert_eq!((big.max_object, big.pack_bytes), (16 * MIB, 64 * MIB));
     assert_eq!(big.seals_in_flight, 2);
     assert_eq!(big.large_seals_in_flight, 2);
+    assert!(big.background_uploads, "on by default (plan 57-07, #709)");
     assert_eq!(small.large_seals_in_flight, Tuning::default().large_seals_in_flight);
     assert_eq!(Tuning::MAX_OBJECT_LIMIT, 16 * MIB);
     // A chunk above the limit gives a Tuning that the first put refuses.

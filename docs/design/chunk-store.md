@@ -464,6 +464,229 @@ and compaction, is removed.
   the collector at the same time as the front (see
   [Collect](storage-many-writers.md#collect)).
 
+## Uploads of large chunks (#709)
+
+Issue #709 says that a first commit with the chunk profile 256/1024/4096
+(the min, avg and max size of a chunk, in KiB) is about 2x slower than a
+first commit with the profile 4/8/32, on a store whose requests take as long
+as S3 requests. This section gives the
+rules of the uploads of large chunks and the measured facts.
+
+### Rules
+
+- **Class.** A put of an object whose raw size is `Tuning::large_object_min`
+  (1 MiB) or more makes a pack of its own, with one entry. A chunk of 1 MiB or
+  more is thus one pack and one PUT request.
+- **Slots.** At most `Tuning::large_seals_in_flight` (default 2) of these
+  one-entry packs are sealed and not durable at one time. A put of one more
+  large object waits for a free slot (and gives `Busy` after
+  `Tuning::slot_wait`). One slot holds one buffer of at most
+  `max_object + 102` bytes, so the slots hold at most
+  `large_seals_in_flight x (max_object + 102)` bytes of RAM for each writer.
+  The packs of many objects have their own slots, `Tuning::seals_in_flight`.
+- **Background uploads.** With `Tuning::background_uploads` on, the put of a
+  large object returns when its pack is sealed in RAM. Threads of the writer
+  (at most `large_seals_in_flight`, started on first use, ended when the
+  writer closes or drops) upload the pack. A get finds the object in RAM until
+  the upload ends. `Writer::flush`, and so each commit, returns only when each
+  sealed pack is durable, and gives the first error of such an upload. Each
+  put gives that error too, until the flush. A sealed large pack holds its slot
+  until it is durable, so the RAM bound above does not change. With the switch
+  off, the thread of the put uploads the pack. Packs of many objects upload on
+  the thread of the put in both cases. The default is on (see the final run
+  below).
+
+### Threads that put
+
+The number of threads that put during a first commit sets how many uploads
+can run at the same time when the thread of the put uploads.
+
+| Flow | Threads that put |
+|---|---|
+| `slicefs seed` | `--jobs` workers (default: the CPU count, at most 8), one regular file each; plus one thread for the metadata nodes |
+| `slicefs import` | 1 (the thread that scans) |
+| a writable mount | each FUSE (Filesystem in Userspace) request worker that writes a file as a stream; plus 1 flusher thread |
+| `slicefs root commit` on a live mount | 1 thread uploads the open pack |
+
+In the chunk store, `FileWriter::cut` holds one lock of the process
+(`WINDOW` in `crates/chunk-store/src/file.rs`) for each chunk of a profile
+whose max chunk is above 1 MiB, until the end of `store.put` of that chunk.
+With the switch off, that put includes the upload of a large pack. Thus the
+streams of `seed` workers, of `import` and of the FUSE writers of streams
+upload one large chunk at a time in the whole process. With the switch on, the
+put ends when the pack is sealed, and the lock is free before the upload.
+
+### Method
+
+- The generator is [scripts/upload-slots/ab.sh](../../scripts/upload-slots/ab.sh).
+  It runs the bench example `first_commit_ab` of the `chunk-store` crate. Each
+  run writes 1 GiB of random data from 1 or 4 threads (one file each) through
+  the file writer of the chunk store into a new store. Then it makes the first
+  commit (a sync and one tag). The time is from the first write to the end of
+  the tag.
+- The backend is the in-memory backend with a wrapper that waits a fixed time
+  in real time for each request (0 ms or 40 ms), then forwards it. The wrapper
+  counts the PUT requests and the most PUTs in flight at one time.
+- The order is interleaved: in each round, for each delay and job count, the
+  variants run in the listed order in odd rounds and in the reverse order in
+  even rounds. Each folder has `command.txt` and `order.txt`.
+- One machine: macOS x86_64, 32 cores (Intel Xeon W-3245), 192 GiB RAM. The
+  machine had other work during the runs; each row gives the range of the
+  1-minute load. No profile with 16 MiB chunks was run.
+- Ratio = the median time of 256/1024/4096 divided by the median time of
+  4/8/32, at the same delay, jobs, slots and switch value. A ratio of 1.5 or
+  more is a gap.
+
+The command of the final run (the binary is a release build of the commit
+a89c6274, copied out, so the build did not change during the run):
+
+```text
+BIN=<first_commit_ab> AB_ROUNDS=3 AB_LARGE_SLOTS="2 4 8" AB_BACKGROUND="on off" \
+  timeout 5400 scripts/upload-slots/ab.sh run <OUT>
+```
+
+### Before
+
+Before the slots of plan 57-02 (commit b535b229, 3 rounds):
+
+| delay ms | jobs | large slots | profile | first commit ms: median [min-max] | PUTs | max in flight | put threads | threads while writing | objects | packs | load1 range | runs |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | 1 | default | 4/8/32 | 3999 [3422-4169] | 34 | 1 | 2 | 1 | 98398 | 33 | 18.1-19.0 | 3 |
+| 0 | 1 | default | 256/1024/4096 | 3639 [3338-3877] | 573 | 1 | 2 | 1 | 842 | 572 | 18.1-19.0 | 3 |
+| 0 | 4 | default | 4/8/32 | 1957 [1846-2001] | 35 | 1 | 5 | 4 | 98779 | 34 | 18.2-19.0 | 3 |
+| 0 | 4 | default | 256/1024/4096 | 3042 [2622-3066] | 577/579 differs | 1 | 5 | 4 | 846 | 576 | 18.2-19.0 | 3 |
+| 40 | 1 | default | 4/8/32 | 5705 [5153-5882] | 34 | 1 | 2 | 1 | 98398 | 33 | 17.9-18.9 | 3 |
+| 40 | 1 | default | 256/1024/4096 | 30741 [30374-30746] | 573 | 1 | 2 | 1 | 842 | 572 | 17.3-18.9 | 3 |
+| 40 | 4 | default | 4/8/32 | 2380 [2205-2920] | 35 | 2 | 5 | 4 | 98779 | 34 | 17.2-18.4 | 3 |
+| 40 | 4 | default | 256/1024/4096 | 30019 [29845-30282] | 577 | 1 | 5 | 4 | 846 | 576 | 14.8-18.4 | 3 |
+
+The ratio:
+
+| delay ms | jobs | large slots | median ms 4/8/32 | median ms 256/1024/4096 | ratio |
+|---|---|---|---|---|---|
+| 0 | 1 | default | 3999 | 3639 | 0.91 |
+| 0 | 4 | default | 1957 | 3042 | 1.55 |
+| 40 | 1 | default | 5705 | 30741 | 5.39 |
+| 40 | 4 | default | 2380 | 30019 | 12.61 |
+
+### Slots
+
+With `large_seals_in_flight` = 2, 4 and 8 and the thread of the put as the
+uploader (commit 0d772408, 3 rounds). The ratio did not change with the slot
+value:
+
+| delay ms | jobs | large slots | median ms 4/8/32 | median ms 256/1024/4096 | ratio |
+|---|---|---|---|---|---|
+| 0 | 1 | 2 | 3180 | 2852 | 0.90 |
+| 0 | 1 | 4 | 3140 | 3118 | 0.99 |
+| 0 | 1 | 8 | 3165 | 2866 | 0.91 |
+| 0 | 4 | 2 | 1517 | 2505 | 1.65 |
+| 0 | 4 | 4 | 1424 | 2466 | 1.73 |
+| 0 | 4 | 8 | 1487 | 2465 | 1.66 |
+| 40 | 1 | 2 | 5038 | 30220 | 6.00 |
+| 40 | 1 | 4 | 5038 | 30204 | 5.99 |
+| 40 | 1 | 8 | 5063 | 30269 | 5.98 |
+| 40 | 4 | 2 | 2187 | 29852 | 13.65 |
+| 40 | 4 | 4 | 2163 | 29881 | 13.81 |
+| 40 | 4 | 8 | 2116 | 29846 | 14.11 |
+
+### Final
+
+With `Tuning::background_uploads` on and off, and `large_seals_in_flight` = 2,
+4 and 8, as variants of one interleaved order (commit a89c6274, 3 rounds, 144
+runs). The 1-minute load was 24.6 to 151.3 during the runs.
+
+- The default of the switch: at +40 ms, 1 thread and 2 slots, the first commit
+  of 256/1024/4096 took 13308 ms [13247-13435] with the switch on and 29608 ms
+  [29459-29822] with it off. The ranges do not overlap, so the default is on.
+- With the default values (switch on, 2 slots), the ratio at +40 ms is 1.88
+  (1 thread) and 4.30 (4 threads). A gap is still there at both. The gap of
+  #709 is thus smaller at the default values, but not closed.
+- With the switch on and 8 slots, the ratio at +40 ms is 0.70 (1 thread) and
+  1.40 (4 threads): below 1.5 at both. With 4 slots it is 1.03 and 2.38.
+- With the switch off, the slot value does not change the time at +40 ms
+  (29608, 29565 and 29630 ms for 1 thread), as in the run of the slots.
+
+| delay ms | jobs | large slots | background uploads | profile | first commit ms: median [min-max] | PUTs | max in flight | put threads | threads while writing | objects | packs | load1 range | runs |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0 | 1 | 2 | off | 4/8/32 | 4872 [4857-5113] | 34 | 1 | 2 | 1 | 98398 | 33 | 24.6-27.1 | 3 |
+| 0 | 1 | 2 | off | 256/1024/4096 | 4384 [4215-4610] | 573 | 1 | 2 | 1 | 842 | 572 | 24.6-27.1 | 3 |
+| 0 | 1 | 2 | on | 4/8/32 | 4940 [3960-5342] | 34/36 differs | 1 | 2 | 1 | 98398 | 33 | 25.0-26.6 | 3 |
+| 0 | 1 | 2 | on | 256/1024/4096 | 3797 [3733-4245] | 573 | 1/2 differs | 3/4 differs | 2/3 differs | 842 | 572 | 24.6-26.6 | 3 |
+| 0 | 1 | 4 | off | 4/8/32 | 4659 [4193-5013] | 34 | 1 | 2 | 1 | 98398 | 33 | 25.1-28.1 | 3 |
+| 0 | 1 | 4 | off | 256/1024/4096 | 4121 [3859-4618] | 573 | 1 | 2 | 1 | 842 | 572 | 25.1-27.8 | 3 |
+| 0 | 1 | 4 | on | 4/8/32 | 4782 [4189-4941] | 34 | 1 | 2 | 1 | 98398 | 33 | 24.6-28.8 | 3 |
+| 0 | 1 | 4 | on | 256/1024/4096 | 4032 [3389-4226] | 573/575 differs | 1/2 differs | 3/4 differs | 2/3 differs | 842 | 572 | 25.5-28.8 | 3 |
+| 0 | 1 | 8 | off | 4/8/32 | 5192 [4093-5470] | 34 | 1 | 2 | 1 | 98398 | 33 | 26.0-27.4 | 3 |
+| 0 | 1 | 8 | off | 256/1024/4096 | 4566 [3961-4684] | 573/575 differs | 1 | 2 | 1 | 842 | 572 | 26.3-27.4 | 3 |
+| 0 | 1 | 8 | on | 4/8/32 | 5039 [4197-5204] | 34 | 1 | 2 | 1 | 98398 | 33 | 25.5-27.8 | 3 |
+| 0 | 1 | 8 | on | 256/1024/4096 | 3927 [3310-3956] | 573 | 1 | 3/4 differs | 2/3 differs | 842 | 572 | 26.0-27.8 | 3 |
+| 0 | 4 | 2 | off | 4/8/32 | 2240 [2082-2438] | 35 | 1 | 5 | 4 | 98779 | 34 | 26.5-33.9 | 3 |
+| 0 | 4 | 2 | off | 256/1024/4096 | 3448 [3162-3557] | 577/579 differs | 1/2 differs | 5 | 4 | 846 | 576 | 26.4-34.3 | 3 |
+| 0 | 4 | 2 | on | 4/8/32 | 2341 [2096-2502] | 35 | 1 | 5 | 4 | 98779 | 34 | 26.6-33.4 | 3 |
+| 0 | 4 | 2 | on | 256/1024/4096 | 2759 [2476-2801] | 577 | 2 | 5/6 differs | 4/5 differs | 846 | 576 | 26.5-33.9 | 3 |
+| 0 | 4 | 4 | off | 4/8/32 | 2437 [2125-2610] | 35 | 1 | 5 | 4 | 98779 | 34 | 26.0-35.6 | 3 |
+| 0 | 4 | 4 | off | 256/1024/4096 | 3674 [3622-3813] | 577 | 1 | 5 | 4 | 846 | 576 | 27.0-35.9 | 3 |
+| 0 | 4 | 4 | on | 4/8/32 | 2250 [1988-2253] | 35 | 1 | 5 | 4 | 98779 | 34 | 26.4-34.3 | 3 |
+| 0 | 4 | 4 | on | 256/1024/4096 | 2783 [2622-2947] | 577 | 2 | 6 | 5 | 846 | 576 | 26.0-35.2 | 3 |
+| 0 | 4 | 8 | off | 4/8/32 | 2317 [2316-2555] | 35 | 1 | 5 | 4 | 98779 | 34 | 26.9-36.7 | 3 |
+| 0 | 4 | 8 | off | 256/1024/4096 | 3768 [3428-3827] | 577/579 differs | 1/2 differs | 5 | 4 | 846 | 576 | 26.1-36.7 | 3 |
+| 0 | 4 | 8 | on | 4/8/32 | 2322 [2250-2567] | 35 | 1 | 5 | 4 | 98779 | 34 | 26.9-35.9 | 3 |
+| 0 | 4 | 8 | on | 256/1024/4096 | 2831 [2825-3038] | 577 | 2 | 5/6 differs | 4/5 differs | 846 | 576 | 26.9-36.7 | 3 |
+| 40 | 1 | 2 | off | 4/8/32 | 6704 [6553-15221] | 34 | 1 | 2 | 1 | 98398 | 33 | 28.9-110.3 | 3 |
+| 40 | 1 | 2 | off | 256/1024/4096 | 29608 [29459-29822] | 573/575 differs | 1 | 2 | 1 | 842 | 572 | 29.4-110.3 | 3 |
+| 40 | 1 | 2 | on | 4/8/32 | 7096 [6469-8629] | 34 | 1 | 2 | 1 | 98398 | 33 | 27.0-37.6 | 3 |
+| 40 | 1 | 2 | on | 256/1024/4096 | 13308 [13247-13435] | 573 | 3 | 4 | 3 | 842 | 572 | 27.6-86.1 | 3 |
+| 40 | 1 | 4 | off | 4/8/32 | 6734 [6576-13776] | 34 | 1 | 2 | 1 | 98398 | 33 | 29.7-100.5 | 3 |
+| 40 | 1 | 4 | off | 256/1024/4096 | 29565 [29298-29655] | 573 | 1 | 2 | 1 | 842 | 572 | 28.6-151.3 | 3 |
+| 40 | 1 | 4 | on | 4/8/32 | 6924 [6692-7339] | 34 | 1 | 2 | 1 | 98398 | 33 | 29.4-89.9 | 3 |
+| 40 | 1 | 4 | on | 256/1024/4096 | 7146 [7089-7220] | 573 | 4/5 differs | 6 | 5 | 842 | 572 | 29.4-85.4 | 3 |
+| 40 | 1 | 8 | off | 4/8/32 | 6632 [6140-6962] | 34 | 1 | 2 | 1 | 98398 | 33 | 27.8-125.0 | 3 |
+| 40 | 1 | 8 | off | 256/1024/4096 | 29630 [29276-29748] | 573 | 1 | 2 | 1 | 842 | 572 | 28.0-117.0 | 3 |
+| 40 | 1 | 8 | on | 4/8/32 | 6426 [6379-7499] | 34 | 1 | 2 | 1 | 98398 | 33 | 27.9-144.2 | 3 |
+| 40 | 1 | 8 | on | 256/1024/4096 | 4498 [4315-5000] | 573 | 8 | 10 | 9 | 842 | 572 | 27.8-134.2 | 3 |
+| 40 | 4 | 2 | off | 4/8/32 | 3089 [2580-3115] | 35 | 2 | 5 | 4 | 98779 | 34 | 27.2-63.3 | 3 |
+| 40 | 4 | 2 | off | 256/1024/4096 | 28675 [28161-28755] | 577 | 1 | 5 | 4 | 846 | 576 | 26.2-63.3 | 3 |
+| 40 | 4 | 2 | on | 4/8/32 | 3132 [2852-3135] | 35 | 2 | 5 | 4 | 98779 | 34 | 26.4-79.9 | 3 |
+| 40 | 4 | 2 | on | 256/1024/4096 | 13476 [13369-13560] | 577 | 3 | 5/6 differs | 4/5 differs | 846 | 576 | 26.4-76.0 | 3 |
+| 40 | 4 | 4 | off | 4/8/32 | 2937 [2559-3390] | 35 | 2 | 5 | 4 | 98779 | 34 | 26.4-42.3 | 3 |
+| 40 | 4 | 4 | off | 256/1024/4096 | 28378 [28349-28704] | 577/580 differs | 1 | 5 | 4 | 846 | 576 | 26.7-40.5 | 3 |
+| 40 | 4 | 4 | on | 4/8/32 | 3016 [2576-3065] | 35 | 2 | 5 | 4 | 98779 | 34 | 26.0-46.1 | 3 |
+| 40 | 4 | 4 | on | 256/1024/4096 | 7164 [7162-7175] | 577 | 4/5 differs | 8/9 differs | 7/8 differs | 846 | 576 | 26.0-43.9 | 3 |
+| 40 | 4 | 8 | off | 4/8/32 | 3008 [2466-3082] | 35 | 2 | 5 | 4 | 98779 | 34 | 26.1-31.2 | 3 |
+| 40 | 4 | 8 | off | 256/1024/4096 | 28455 [28142-28493] | 577 | 1 | 5 | 4 | 846 | 576 | 24.8-31.2 | 3 |
+| 40 | 4 | 8 | on | 4/8/32 | 2868 [2805-3246] | 35 | 2 | 5 | 4 | 98779 | 34 | 26.6-32.2 | 3 |
+| 40 | 4 | 8 | on | 256/1024/4096 | 4014 [3936-4123] | 577 | 8/9 differs | 11/12 differs | 10/11 differs | 846 | 576 | 26.2-31.2 | 3 |
+
+The ratio:
+
+| delay ms | jobs | large slots | background uploads | median ms 4/8/32 | median ms 256/1024/4096 | ratio |
+|---|---|---|---|---|---|---|
+| 0 | 1 | 2 | off | 4872 | 4384 | 0.90 |
+| 0 | 1 | 2 | on | 4940 | 3797 | 0.77 |
+| 0 | 1 | 4 | off | 4659 | 4121 | 0.88 |
+| 0 | 1 | 4 | on | 4782 | 4032 | 0.84 |
+| 0 | 1 | 8 | off | 5192 | 4566 | 0.88 |
+| 0 | 1 | 8 | on | 5039 | 3927 | 0.78 |
+| 0 | 4 | 2 | off | 2240 | 3448 | 1.54 |
+| 0 | 4 | 2 | on | 2341 | 2759 | 1.18 |
+| 0 | 4 | 4 | off | 2437 | 3674 | 1.51 |
+| 0 | 4 | 4 | on | 2250 | 2783 | 1.24 |
+| 0 | 4 | 8 | off | 2317 | 3768 | 1.63 |
+| 0 | 4 | 8 | on | 2322 | 2831 | 1.22 |
+| 40 | 1 | 2 | off | 6704 | 29608 | 4.42 |
+| 40 | 1 | 2 | on | 7096 | 13308 | 1.88 |
+| 40 | 1 | 4 | off | 6734 | 29565 | 4.39 |
+| 40 | 1 | 4 | on | 6924 | 7146 | 1.03 |
+| 40 | 1 | 8 | off | 6632 | 29630 | 4.47 |
+| 40 | 1 | 8 | on | 6426 | 4498 | 0.70 |
+| 40 | 4 | 2 | off | 3089 | 28675 | 9.28 |
+| 40 | 4 | 2 | on | 3132 | 13476 | 4.30 |
+| 40 | 4 | 4 | off | 2937 | 28378 | 9.66 |
+| 40 | 4 | 4 | on | 3016 | 7164 | 2.38 |
+| 40 | 4 | 8 | off | 3008 | 28455 | 9.46 |
+| 40 | 4 | 8 | on | 2868 | 4014 | 1.40 |
+
 ## Compression
 
 The engine stores each object as it is, or as one zstd frame when that frame
