@@ -131,7 +131,7 @@ Bad objects      : 1
 
 Damaged objects
 ---------------
-1e5ce74d0ddf315f4c  damaged: damaged data: object ObjectId(1e:5ce74d0ddf315f4c)
+1e878cf493ba24e7ae  damaged: damaged data: object 1e878cf493ba24e7aeb7dfb545963ba085600f035934d4f0752a91369562e5f91a in pack 1eddc085c9e8d4c9c68b38911f8158095626ab2fe747492ea3d13bc9d6fa7ea96e
   via live
   live: /d00000/f5
 ```
@@ -151,7 +151,7 @@ Bad objects      : 1
 
 Damaged objects
 ---------------
-1ebf3b7fc3bf6e07c3  damaged: damaged data: object ObjectId(1e:bf3b7fc3bf6e07c3)
+1ea022fa6f397794d0  damaged: damaged data: object 1ea022fa6f397794d08e838a67ac7c4ee4d518c8907ce6e1229d1c993ff86a350a in pack 1e493ac94fe44606e2412b10a3f4c6b41a22e4ea779831dda5a2955e997aa79608
   via ref 018bcf (v1)
   ref 018bcf (v1): /big.bin
 ```
@@ -227,20 +227,85 @@ Exit status:
 
 ## What to do after damage
 
-1. Mount the store. For each `live:` path in the report, delete the file.
-   Then copy the file back from a backup. Do not write over the file in
-   place. A write to a part of the file can read the bad chunk.
-   For each `ref` path, the file is in the tree of that ref:
-   - A branch: mount it with `slicefs mount <mountpoint> --store <store>
-     --root <ref>`. Then delete the file and copy it back as above.
-   - A tag or a pin: its mount is read-only. Thus you cannot delete the file.
-     If you do not need the state of the ref, delete the ref with
-     `slicefs root delete <store> <ref>`. See [Branches, tags and
-     pins](roots.md).
-2. Unmount the store. Run `slicefs scrub <store>` again. Then run `slicefs gc
-   <store>`. A GC round can then delete the bad record.
+> **Warning: a copy from a backup does not repair the file yet
+> ([#719](https://github.com/o2alexanderfedin/slicefs/issues/719)).**
+> When you delete a damaged file and copy it back from a backup, the copy
+> gives no error. But a read of the new file still gives an I/O error, at
+> once and after each new mount. SliceFS finds the ID of the data in the
+> store, so it does not write the good bytes again. The new file uses the
+> same bad object. This occurs for a bad chunk and for a bad metadata node.
+> Keep the backup. Remove it only after step 6 shows that the file is
+> correct.
 
-GC removes a bad object only when no file and no ref uses it:
+The steps below repair the file. They work only when the bad object is no
+longer in the store before you copy the file back.
+
+1. **Keep the report.** Save the output of `slicefs scrub <store>`. For each
+   bad object, write down:
+   - the pack ID: the text after `in pack` in the error line;
+   - each `via` line: the roots that hold the object;
+   - each path.
+
+   After step 2, scrub does not show the object. Thus you need these notes.
+2. **Remove each use of the bad object.** Do not copy files back yet.
+   - For each `live:` path: mount the store, delete the file, then unmount.
+   - For each `ref` path in a branch: mount the branch with `slicefs mount
+     <mountpoint> --store <store> --root <ref>`. Delete the file, then
+     unmount.
+   - For each tag or pin in a `via` line: its mount is read-only, so you
+     cannot delete the file. Delete the ref with `slicefs root delete
+     <store> <ref>`. See [Branches, tags and pins](roots.md). This also
+     removes the other files of the ref.
+
+   A clean scrub now does not show that the bad object is gone. Scrub
+   reads only the objects that a root uses.
+3. **Run GC:** `slicefs gc <store>`.
+4. **Make sure that the pack is gone.** On a directory store, this command
+   must print nothing:
+
+   ```text
+   find <store>/pack -name '<pack ID>'
+   ```
+
+   GC deletes a pack when no root uses an object in it. When at least one
+   fifth of a pack is dead, GC copies the live objects to a new pack and
+   deletes the old pack. GC does not copy the bad object. When most of the
+   pack holds data of other files, the pack stays. Then do step 5.
+   Otherwise go to step 6.
+5. **If the pack stays, copy the store.** `slicefs rehash` writes the live
+   objects into a new store. It does not copy the bad object, because no
+   root uses it after step 2:
+
+   ```text
+   slicefs rehash --to <hash> <store> <new store>
+   ```
+
+   - The new store must have another hash (`--to`) or another chunk
+     profile (`--chunk-profile`). A store records one of the hashes
+     `blake3-256` and `sha256`.
+   - The new store needs disk space for all the live data.
+   - Rehash refuses a branch that a mount holds. Unmount first.
+   - Rehash reads and checks each object. While a root still uses the bad
+     object, rehash stops with exit status 1. Then do step 2 again.
+   - From now on, use the new store.
+6. **Copy the files back and compare them.** Mount the store (or the new
+   store). Copy each file from the backup. Unmount, and mount again. Then
+   compare each file with the backup, for example with `cmp <backup>
+   <mountpoint>/<path>`. Run `slicefs scrub` again. Remove the backup only
+   when the files are equal and scrub is clean.
+
+Another way: make a new store from the backup. Use `slicefs store create`,
+`slicefs seed <new store> <backup folder> --name <tag>` and `slicefs root
+clone <new store> <tag> --name <branch>`. A new store has none of the old
+objects.
+
+What we tested: SliceFS on Linux, a directory store, a damaged chunk and a
+damaged metadata node (the chunk list of a file), and a tag that held the
+file. Each step above gave a file equal to the backup after a new mount. See
+[#719](https://github.com/o2alexanderfedin/slicefs/issues/719). We did not
+test a pin, an S3 store or macOS.
+
+### How GC treats a bad object
 
 - GC keeps a bad object while a file or a ref uses it. To find the live
   objects, GC reads the metadata nodes, but not the chunk data. Thus it does
@@ -249,9 +314,10 @@ GC removes a bad object only when no file and no ref uses it:
   each object that it copies. If an object does not match its ID, GC does not
   copy it, and the pack stays. Thus GC does not copy a bad record, and scrub
   still finds the damage.
-- When you delete the files that use a bad chunk, no live commit uses the
-  chunk. Scrub then does not report it. A later GC round deletes the bad
-  record when it deletes or rewrites the pack of the record.
+- When you delete the files that use a bad object, no live commit uses the
+  object. Scrub then does not report it. The bad record stays until GC
+  deletes or copies its pack. Until then, a new file with the same data uses
+  the bad record again.
 - GC can fail to read a metadata node of a live tag or branch head, for
   example a node of the chunk list of a file. Then GC stops and deletes
   nothing. The error is `object <id> of a live tag or branch cannot be read;
@@ -264,4 +330,4 @@ Metadata:
 
 - An `unreadable metadata` entry with `(listing incomplete below here)`
   tells you that the files below that path are not listed. They can also be
-  damaged. Restore all of them from a backup.
+  damaged. Restore all of them from a backup, with the steps above.
