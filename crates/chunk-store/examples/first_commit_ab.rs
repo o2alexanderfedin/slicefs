@@ -9,7 +9,7 @@
 //! ```text
 //! first_commit_ab --profile MIN/AVG/MAX [--files N] [--jobs N] [--bytes N]
 //!     [--delay-ms D] [--backend dir|mem] [--work DIR] [--json FILE]
-//!     [--large-slots N] [--direct BYTES]
+//!     [--large-slots N] [--background-uploads on|off] [--direct BYTES]
 //! ```
 //!
 //! The profile is in whole KiB. `--jobs N` is the number of putting threads
@@ -17,7 +17,9 @@
 //! file, as in #709). `--bytes` is the total, split in equal files.
 //! `--large-slots N` sets `Tuning::large_seals_in_flight` (the injection
 //! point: the `Store` tuning before the front is made); without it the
-//! default of the build stays. `--direct BYTES` puts objects of that size
+//! default of the build stays. `--background-uploads on|off` sets
+//! `Tuning::background_uploads` (plan 57-07, #709) in the same way; without it
+//! the default of the build stays. `--direct BYTES` puts objects of that size
 //! straight into the chunk store with `ChunkStore::put`, from the same
 //! threads, and does not use the file writer (a diagnosis: the file writer
 //! holds one lock while it puts a chunk of a big-chunk profile, see the
@@ -48,7 +50,7 @@ use storage_engine::Store;
 /// The size of a writer feed.
 const PIECE: usize = 1 << 20;
 
-const USAGE: &str = "usage: first_commit_ab --profile MIN/AVG/MAX [--files N] [--jobs N] [--bytes N] [--delay-ms D] [--backend dir|mem] [--work DIR] [--json FILE] [--large-slots N] [--direct BYTES]
+const USAGE: &str = "usage: first_commit_ab --profile MIN/AVG/MAX [--files N] [--jobs N] [--bytes N] [--delay-ms D] [--backend dir|mem] [--work DIR] [--json FILE] [--large-slots N] [--background-uploads on|off] [--direct BYTES]
 (profile sizes in KiB, bytes in bytes)";
 
 /// Why a run stopped.
@@ -238,7 +240,7 @@ impl Args {
             m.insert(name.to_string(), v.clone());
             i += 2;
         }
-        let known = ["profile", "files", "jobs", "bytes", "delay-ms", "backend", "work", "json", "large-slots", "direct"];
+        let known = ["profile", "files", "jobs", "bytes", "delay-ms", "backend", "work", "json", "large-slots", "background-uploads", "direct"];
         match m.keys().find(|k| !known.contains(&k.as_str())) {
             Some(k) => usage(format!("unknown option --{k}")),
             None => Ok(Args(m)),
@@ -376,11 +378,17 @@ fn run(argv: &[String]) -> Res<()> {
         },
         None => None,
     };
+    let background = match a.0.get("background-uploads").map(String::as_str) {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(v) => return usage(format!("--background-uploads: want on or off, got {v}")),
+    };
     let direct = a.num("direct", Some(0))?;
     if direct > 8 << 20 {
         return usage("--direct: at most 8 MiB");
     }
-    let result = measure(&Run { profile_text, profile, jobs, files, bytes, delay_ms, backend, large_slots, direct }, &dir);
+    let result = measure(&Run { profile_text, profile, jobs, files, bytes, delay_ms, backend, large_slots, background, direct }, &dir);
     let _ = fs::remove_dir_all(&dir);
     let json = result?;
     match a.0.get("json") {
@@ -409,11 +417,12 @@ struct Run<'a> {
     delay_ms: u64,
     backend: &'a str,
     large_slots: Option<usize>,
+    background: Option<bool>,
     direct: u64,
 }
 
 fn measure(run: &Run<'_>, dir: &Path) -> Res<String> {
-    let Run { profile_text, profile, jobs, files, bytes, delay_ms, backend, large_slots, direct } = run;
+    let Run { profile_text, profile, jobs, files, bytes, delay_ms, backend, large_slots, background, direct } = run;
     let (profile, jobs, files, bytes, delay_ms, backend, direct) = (*profile, *jobs, *files, *bytes, *delay_ms, *backend, *direct);
     let counts = Arc::new(Counts::default());
     let delay = Duration::from_millis(delay_ms);
@@ -429,6 +438,9 @@ fn measure(run: &Run<'_>, dir: &Path) -> Res<String> {
     };
     if let Some(n) = large_slots {
         store.t.large_seals_in_flight = *n;
+    }
+    if let Some(b) = background {
+        store.t.background_uploads = *b;
     }
     // The store is open before the clock starts (the lease and the first
     // reads are not the first commit).
@@ -491,7 +503,7 @@ fn measure(run: &Run<'_>, dir: &Path) -> Res<String> {
     let dirty = dirty != "unknown" && !dirty.is_empty();
     Ok(format!(
         "{{\"commit\":{},\"dirty\":{dirty},\"machine\":{},\"load\":{{\"before\":{},\"after\":{}}},\
-\"args\":{{\"profile\":{},\"jobs\":{jobs},\"files\":{files},\"bytes\":{bytes},\"delay_ms\":{delay_ms},\"backend\":{},\"large_slots\":{},\"direct\":{direct}}},\
+\"args\":{{\"profile\":{},\"jobs\":{jobs},\"files\":{files},\"bytes\":{bytes},\"delay_ms\":{delay_ms},\"backend\":{},\"large_slots\":{},\"background_uploads\":{},\"direct\":{direct}}},\
 \"first_commit_ms\":{first_commit_ms:.1},\"write_ms\":{write_ms:.1},\"puts\":{puts},\"gets\":{gets},\"other_requests\":{other},\
 \"max_in_flight\":{},\"put_threads\":{},\"put_threads_writing\":{threads_writing},\"objects\":{},\"packs\":{packs}}}",
         js(&commit),
@@ -501,6 +513,7 @@ fn measure(run: &Run<'_>, dir: &Path) -> Res<String> {
         js(profile_text),
         js(backend),
         large_slots.map_or("null".to_string(), |n| n.to_string()),
+        background.map_or("null".to_string(), |b| b.to_string()),
         counts.max.load(Ordering::SeqCst),
         counts.put_threads(),
         put_counts.puts
