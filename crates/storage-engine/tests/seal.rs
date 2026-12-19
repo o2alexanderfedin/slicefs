@@ -3,11 +3,12 @@
 
 use object_core::hash::{Blake3_256, ObjectHasher, Sha256};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use storage::mem_shared::{MemShared, Switch};
 use storage::{ErrorKind, PackName, SharedPacks, StoreError};
+use storage_engine::conformance::node;
 use storage_engine::{
     Clock, Error, InScope, ManualClock, ObjectId, Reader, Store, Tuning, Writer, key_of,
     read_table,
@@ -758,6 +759,9 @@ struct LargeGate {
     /// The next write of a large pack fails with an error that is not
     /// unclear (so no retry on the store clock), and stores nothing.
     fail: AtomicBool,
+    /// The next this many writes of a large pack on an upload thread of the
+    /// writer panic (before any lock of the gate is taken).
+    panics: AtomicU32,
     /// `(now, peak)`: the bytes of the large pack writes that run now
     /// (parked or not), and the most of them at one time.
     flying: std::sync::Mutex<(u64, u64)>,
@@ -770,6 +774,7 @@ impl LargeGate {
             state: std::sync::Mutex::new((false, 0)),
             cv: std::sync::Condvar::new(),
             fail: AtomicBool::new(false),
+            panics: AtomicU32::new(0),
             flying: std::sync::Mutex::new((0, 0)),
         })
     }
@@ -824,6 +829,10 @@ impl SharedPacks for LargeGate {
     fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
         if name.len <= 1000 {
             return self.m.write(name, data);
+        }
+        let upload_thread = std::thread::current().name() == Some("slicefs-upload");
+        if upload_thread && self.panics.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            panic!("the gate panics in this upload (a test of WR-01)");
         }
         self.fly(name.len, true);
         let r = self.large_write(name, data);
@@ -1093,6 +1102,50 @@ fn a_failed_background_upload_is_given_by_put_and_flush() {
     assert_eq!(w.head().unwrap().mark, c.mark);
     let r = Reader::open_branch(&s, "b", false).unwrap();
     assert_eq!(r.get(&id).unwrap(), large);
+    r.close().unwrap();
+}
+
+/// WR-01 of the phase 57 review: a write that panics on an upload thread
+/// ends its upload as a failed one. The pack is no longer busy, the flush
+/// gives an error (it does not wait for ever), the next flush uploads the
+/// pack again, and later large puts still find an upload thread. The commit
+/// at the end names every pack.
+#[test]
+fn a_panic_in_an_upload_thread_gives_an_error_and_no_hang() {
+    let _dog = watchdog("a_panic_in_an_upload_thread_gives_an_error_and_no_hang", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let threads = w.upload_threads();
+    let large: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 390, LARGE)).collect();
+    gate.panics.store(2, Ordering::SeqCst);
+    let mut ids = Vec::new();
+    for (n, d) in large[..2].iter().enumerate() {
+        ids.push(w.put(d).unwrap());
+        let e = w.flush().unwrap_err();
+        assert!(matches!(&e, Error::Store(se) if se.kind == ErrorKind::Io), "{e:?}");
+        assert_eq!(large_packs(&m), n, "the panicked write stored nothing");
+        assert_eq!(&w.get(&ids[n]).unwrap(), d, "the object stays in the sealed pack");
+        // The error was given once: this flush uploads the pack itself.
+        w.flush().unwrap();
+        assert_eq!(large_packs(&m), n + 1);
+    }
+    assert_eq!(gate.panics.load(Ordering::SeqCst), 0, "both panics ran");
+    // Two uploads panicked; the slots of the upload threads are not lost.
+    for d in &large[2..] {
+        ids.push(w.put(d).unwrap());
+    }
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), 4);
+    assert!(threads() <= 2, "threads: {}", threads());
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    w.commit(root, 1, b"").unwrap();
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    for (id, d) in ids.iter().zip(&large) {
+        assert_eq!(&r.get(id).unwrap(), d);
+    }
     r.close().unwrap();
 }
 

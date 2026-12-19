@@ -369,6 +369,8 @@ impl Uploads {
     fn give(&self, job: Job, fl: &mut Flight) -> Option<Job> {
         fl.queue.push_back(job);
         let mut threads = lock(&self.threads);
+        // A thread that ended is no thread for the queue.
+        threads.retain(|t| !t.is_finished());
         if fl.queue.len() > fl.idle && threads.len() < self.core.store.t.large_slots() {
             let core = self.core.clone();
             let live = self.live.clone();
@@ -409,6 +411,35 @@ impl Uploads {
 impl Drop for Uploads {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Ends an upload whose write panicked (a backend client, an `expect`) as a
+/// failed upload (WR-01 of the phase 57 review): the pack is no longer busy,
+/// an upload thread keeps an error in `Flight::failed`, and the waiters wake.
+/// Without it a flush, a commit and the unmount wait for the pack for ever.
+/// It does nothing when the upload ends with no panic.
+struct Unwound<'a> {
+    core: &'a Core,
+    seq: u64,
+    background: bool,
+}
+
+impl Drop for Unwound<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let mut fl = lock(&self.core.flight);
+        if let Some(s) = fl.packs.iter_mut().find(|s| s.seq == self.seq) {
+            s.busy = false;
+            s.num = None;
+        }
+        if self.background && fl.failed.is_none() {
+            fl.failed = Some(Error::Store(storage::StoreError::with(ErrorKind::Io, "upload", "the upload of a pack panicked")));
+        }
+        drop(fl);
+        self.core.slot.notify_all();
     }
 }
 
@@ -2932,7 +2963,11 @@ impl Core {
                 }
             };
             // The error is in `Flight::failed`: a put and the flush give it.
-            let _ = self.upload(job, true);
+            // A panic of the upload is an error of it too (see `Unwound`),
+            // and the thread lives on for the next job (WR-01 of the phase 57
+            // review): a thread that ended would leave its queued jobs with
+            // no thread.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.upload(job, true)));
         }
     }
 
@@ -2942,6 +2977,7 @@ impl Core {
     /// same lock that marks the pack failed: a flush never sees the failed
     /// pack without the error.
     fn upload(&self, job: Job, background: bool) -> Result<()> {
+        let _unwound = Unwound { core: self, seq: job.seq, background };
         let done = self.write_pack(&job);
         {
             let mut fl = lock(&self.flight);
