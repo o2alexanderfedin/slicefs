@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 
 Phase: 57 (Branch open at scale) — EXECUTING
 Plan: 11 of 11 complete (57-01..11); next: phase verification of 57
-Status: All plans of Phase 57 executed; the coverage gate of 57-11 is open (see Blockers)
+Status: Phase 57 executed and verified (61 of 62 must-haves; the 1 docs gap is fixed); coverage gate passed: 3,113 of 3,113 tests, workspace 95.53
 Last activity: 2026-12-19 — 57-11 done (GC rebuilds the store index for packs that the base and deltas do not name, owner answer of 2026-12-20; v2.6.0 and v2.7.0 on a real index with a delta: 16 of 16 steps ok; store-index.md is the design page as built; macOS and Linux tests pass; coverage gate stopped at the #712 watchdog, no number)
 
 
@@ -250,7 +250,7 @@ None.
 - v2.7 close: READ-01 is partly met and accepted by the owner (73 syscalls per MiB against 24-32); the rest is in #657. The cold-read CPU target of about 1 ms per MiB is not met.
 - v2.7 close: open flakes #683, #659, #665; no v2.7 phase has a VERIFICATION.md.
 - Phase 57 (57-10): owner decisions open. (1) BOPEN-01: the branch open is flat, `root create` is bounded but not equal at about 100 and 5,000 packs (accept, or first make the hit proof read cheaper, F2). (2) F1: the index does not name packs of a writer with no delta (v2.6.0/v2.7.0 or `store_index` off) after a gc that says "up to date"; rebuild in that case, or keep D7.
-- 57-11 coverage gate: scripts/safety/coverage.sh stopped (exit 100) at the 60 s watchdog of slicefs-cli collector_tests a_second_collector_is_skipped_with_a_note (#712, host under load); no coverage number; one run only, by owner rule
+- (resolved) 57-11 coverage gate: #712 fixed by #732; the slot wait of large uploads fixed by e7c9b7b0; the gate passed at 95.53
 
 ### Roadmap Evolution
 

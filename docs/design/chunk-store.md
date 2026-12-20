@@ -748,13 +748,24 @@ The ratio. The range is the slowest 256/1024/4096 run over the fastest
 | 40 | 4 | 3876 | 4156 | 1.07 | 1.06-1.38 |
 
 - With the default values, the ratio at +40 ms is below 1.5 at 1 and at 4
-  threads, and the full range of the ratio is below 1.5 too. So the gap of
-  #709 is closed at the default values in this run.
+  threads, and the full range of the ratio is below 1.5 too. This was true in
+  this run; see the later rounds below.
 - At 4 threads, the time of 256/1024/4096 (4156 ms) is near the time of the
   final run with 8 slots (4014 ms). The time of 4/8/32 is longer than in the
   final run (3876 ms against 2868 ms), at a higher load. With the 4/8/32
   median of the final run, the ratio is 4156 / 2868 = 1.45, below 1.5 but
   with a small margin.
+
+Three more interleaved rounds at 4 threads (plan 57-09) gave a ratio of
+1.60 [1.43-1.64], above 1.5. Over all 6 rounds at 4 threads the ratio is
+1.40 [1.02-1.73]. The time of 256/1024/4096 stays near 4.1 s. The time of
+4/8/32 is shorter when the machine has less load, and then the ratio is
+higher.
+
+Status of BOPEN-05: partial (owner decision). At 1 thread the ratio is
+below 1.5 in all runs. At 4 threads the ratio is sometimes above 1.5 and
+sometimes below it. Thus the gap of #709 is closed at 1 thread, and only
+partly closed at 4 threads.
 
 ## Compression
 
