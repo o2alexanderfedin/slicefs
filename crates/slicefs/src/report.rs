@@ -466,6 +466,10 @@ pub struct StatsNumbers {
     pub contents_shared_3plus: usize,
     /// The store was mounted (text `yes` or `no`).
     pub mounted: bool,
+    /// The lines of the hold lease during the walk (a renew that failed, a
+    /// hold that was lost). Their text names the branch: the report counts
+    /// them and prints no text (review WR-02).
+    pub lease_warnings: usize,
 }
 
 /// One mount of the store on this machine.
@@ -707,7 +711,20 @@ fn stats_part(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, par
     if part.header.as_ref().is_none_or(|h| h.access == "refused") {
         return StatsPart { status: "skipped", ..StatsPart::default() };
     }
-    match crate::stats::store_stats(app, store) {
+    stats_walk(branch_given, |sink| crate::stats::store_stats_with(app, store, sink, &mut || {}))
+}
+
+/// The stats part of one run of `walk`. `walk` gets the lease sink of the
+/// report: a sink that counts the lines and drops their text, so no lease
+/// line reaches stderr (review WR-02).
+fn stats_walk(branch_given: bool, walk: impl FnOnce(crate::lease::Sink) -> Result<crate::stats::StoreStats, Box<dyn std::error::Error>>) -> StatsPart {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&count);
+    let sink: crate::lease::Sink = std::sync::Arc::new(move |_line: &str| {
+        seen.fetch_add(1, Ordering::Relaxed);
+    });
+    match walk(sink) {
         Ok(s) => StatsPart {
             status: "ok",
             error: None,
@@ -725,6 +742,7 @@ fn stats_part(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, par
                 contents_shared_2: s.refcount_distribution.shared_2x,
                 contents_shared_3plus: s.refcount_distribution.shared_3plus,
                 mounted: s.mounted,
+                lease_warnings: count.load(Ordering::Relaxed),
             }),
         },
         Err(e) => StatsPart { status: "error", error: Some(error_word(e.as_ref())), numbers: None },
@@ -870,6 +888,7 @@ fn stats_text(t: &mut Text, s: &StatsPart) {
     t.put("stats.contents_shared_2", n.contents_shared_2);
     t.put("stats.contents_shared_3plus", n.contents_shared_3plus);
     t.put("stats.mounted", yes_no(n.mounted));
+    t.put("stats.lease_warnings", n.lease_warnings);
 }
 
 /// The mounts lines: `mounts`, `mounts.scope`, then `mount.<i>.*` for each
@@ -1134,6 +1153,46 @@ mod tests {
         assert!(json["mounts"][1].get("workers").is_none(), "a field with no value is left out");
         drop(prepared);
         assert!(mounts_part(&app(), tmp.path()).is_some_and(|m| m.is_empty()), "records under a free lock are stale");
+    }
+
+    /// Review WR-02: the hold of the stats walk is lost during the walk (its
+    /// lease record goes away and the renew runs). The line of the lease,
+    /// which names the branch, goes to the sink of the report: it is counted
+    /// in `stats.lease_warnings` and its text is in no output.
+    #[test]
+    fn a_lease_line_of_the_stats_walk_is_counted_not_printed() {
+        let branch = "branch-canary-W2L7";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (src, store) = (tmp.path().join("src"), tmp.path().join("store"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("f.txt"), b"data of the walk").unwrap();
+        let config = || crate::Config::builder().branch(branch).build().unwrap();
+        crate::test_flow::create_seed_clone(&crate::App::new(config()).unwrap(), &store, &src, "t1", None).unwrap();
+        let clock = storage_engine::ManualClock::new();
+        let app = crate::App::builder(config()).clock(clock.clone()).build().unwrap();
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let part = stats_walk(true, |sink| {
+            // The sink of the report, and a copy of each line for the check.
+            let log = std::sync::Arc::clone(&lines);
+            let tee: crate::lease::Sink = std::sync::Arc::new(move |l: &str| {
+                log.lock().unwrap().push(l.to_owned());
+                sink(l);
+            });
+            crate::stats::store_stats_with(&app, &store, tee, &mut || {
+                for e in std::fs::read_dir(store.join("lease")).unwrap() {
+                    std::fs::remove_file(e.unwrap().path()).unwrap();
+                }
+                let every = storage_engine::Tuning::default().hold_renew_every();
+                clock.advance_until(every, every * 4, || !lines.lock().unwrap().is_empty());
+            })
+        });
+        let seen = lines.lock().unwrap().clone();
+        assert_eq!(seen, [crate::lease::hold_lost_text(branch)], "the line names the branch, so it must not reach stderr");
+        assert_eq!(part.status, "ok", "{part:?}");
+        assert_eq!(part.numbers.as_ref().map(|n| n.lease_warnings), Some(1), "{part:?}");
+        let mut t = Text::default();
+        stats_text(&mut t, &part);
+        assert!(t.0.contains("stats.lease_warnings: 1\n") && !t.0.contains(branch), "{}", t.0);
     }
 
     #[test]

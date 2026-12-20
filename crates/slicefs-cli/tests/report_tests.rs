@@ -229,7 +229,7 @@ fn report_keys_are_the_table() {
     expected.extend(["store.status", "store.location", "store.format", "store.hash", "store.chunk_min", "store.chunk_avg", "store.chunk_max"]);
     expected.extend(["store.flags.compat", "store.flags.ro_compat", "store.flags.incompat", "store.flags.unknown", "store.access"]);
     expected.extend(["stats.status", "stats.branch", "stats.branch_commit", "stats.logical_bytes", "stats.unique_content_bytes", "stats.cas_bytes", "stats.packs"]);
-    expected.extend(["stats.file_dedup_ratio", "stats.overall_ratio", "stats.contents_unique", "stats.contents_shared_2", "stats.contents_shared_3plus", "stats.mounted"]);
+    expected.extend(["stats.file_dedup_ratio", "stats.overall_ratio", "stats.contents_unique", "stats.contents_shared_2", "stats.contents_shared_3plus", "stats.mounted", "stats.lease_warnings"]);
     expected.extend(["mounts", "mounts.scope"]);
     assert_eq!(keys(&stdout), expected, "{stdout}");
     assert_eq!(value(&stdout, "store.location"), Some("dir"), "{stdout}");
