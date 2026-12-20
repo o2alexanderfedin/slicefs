@@ -12,6 +12,14 @@
 //! part that fails prints a fixed word, never the error message (the errors
 //! of SliceFS name the store path and the branch).
 //!
+//! The allowlist filters characters, not sources (review IN-01): a token
+//! such as `alice-macbook` passes. So each source must not be private. Most
+//! values are fixed by SliceFS (the FUSE options of a mount, the record
+//! words), but a few come from outside: `uname -r` (a custom kernel name), the
+//! `ID` and `VERSION_ID` of the OS release file, the flag names and the hash
+//! name of the store header, and the `k=v` FUSE option words. A new fact must
+//! come from a source that holds no private name.
+//!
 //! The report only prints: it sends nothing. The stats part holds a hold
 //! lease while it walks, as `slicefs stats` does (lease records only).
 //!
