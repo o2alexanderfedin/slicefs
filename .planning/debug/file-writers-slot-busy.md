@@ -91,9 +91,19 @@ started: after plan 57-07 (background_uploads default on, 2026-12-18/19).
   found: no put runs while the upload threads stop, so a queued background pack always has a thread; an upload ends with Ok or an error (error: the pack is not busy, the waiter claims it and uploads it itself, wait_slot).
   implication: the wait is bounded by the end of an upload (backend request limits), as an inline upload of the put thread is; no new hang path.
 
+- timestamp: 2026-12-20T00:25:00Z
+  checked: why the 57-07 Linux check did not catch it (57-07-SUMMARY line 93; chunk-store/tests/front_bounded_memory.rs:145-155)
+  found: the 57-07 Linux run measured front_16mib_chunks_8_writers_stay_below_512mib (382 MiB). That test calls wait_for_upload_slots() and sets slot_wait = 0 (#541: the real time of a slow disk failed it once), so it never uses the timed wait. file_writers_with_16mib_chunks_stay_below_512mib has no such opt-out and was not in that run.
+  implication: why not caught: the multi-thread memory test that ran opts out of slot_wait; no test had many putting threads with background uploads and a slow upload.
+
+- timestamp: 2026-12-20T00:26:00Z
+  checked: cargo test -q -p slicefs-cli --test store_busy_tests (rig: default profile, small chunks, 4 KiB puts: ordinary packs only)
+  found: 7 passed, exit 0.
+  implication: the #170 Busy contract of the front for packs of many objects is unchanged.
+
 ## Resolution
 
 root_cause: crates/storage-engine/src/writer.rs store_in (the slot wait at HEAD lines 1814-1832): with Tuning::background_uploads on, a large put returns at the seal, so many putting threads of one writer (8 FileWriter threads of one ChunkStore; WINDOW no longer serializes the uploads) fill the 2 large slots. The no-limit rule of 508dd74c covered only a busy pack of the same thread (Sealed.owner == current thread); a put whose slots hold uploads of other threads waited at most Tuning::slot_wait (10 s, real clock in a ChunkStore) and gave Error::Busy -> StoreWaitTimeout. A slow but correct run (coverage + nextest 2*nproc load, or a slow disk) failed a user write.
 fix: with background_uploads on, a large put that finds the large slots full waits until an upload ends with no slot_wait limit, for the packs of any thread (the slots hold uploads of the writer's own upload threads; each ends, well or with an error, and a failed pack is uploaded again by the waiter). The slot bound (RAM) stays. Sealed.owner removed (no reader). slot_wait/Busy unchanged for packs of many objects and for background_uploads off (#170 mount retry design).
-verification: RED test fails 30/30 before, passes 50/50 after; cargo test -q -p chunk-store -p storage-engine 681 passed 0 failed 5 ignored (exit 0); clippy -p storage-engine --all-targets clean; Docker throttled 512 KB/s pre-fix panics with StoreWaitTimeout, post-fix no panic in the same 150 s; Docker unthrottled post-fix file_writers_memory passed, peak_rss_mib=268 grew_mib=263 (limit 512). Mutant (background = false) is the pre-fix code and fails the new test. oracle_type: specified (no Busy, Ok result, no clock slice). guardrail_verdict: accepted
+verification: RED test fails 30/30 before, passes 50/50 after; cargo test -q -p chunk-store -p storage-engine 681 passed 0 failed 5 ignored (exit 0); clippy -p storage-engine --all-targets clean; Docker throttled 512 KB/s pre-fix panics with StoreWaitTimeout, post-fix no panic in the same 150 s; Docker unthrottled post-fix file_writers_memory passed, peak_rss_mib=268 grew_mib=263 (limit 512). No separate mutation run after the fix: the RED evidence is the pre-fix code (own-thread rule), which fails the new test 30/30. Post-fix throttled run: no Busy in 150 s, not run to the end. slicefs-cli store_busy_tests (the one consumer of front Busy): 7 passed. The coverage run was not repeated (owner runs it). oracle_type: specified (no Busy, Ok result, no clock slice). guardrail: the formal fix-acceptance checklist was not run; the signals above are the ones that ran.
 files_changed: [crates/storage-engine/src/writer.rs, crates/storage-engine/src/store.rs, crates/storage-engine/tests/seal.rs, docs/design/chunk-store.md]
