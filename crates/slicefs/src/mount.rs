@@ -1353,9 +1353,14 @@ impl Started {
     ///
     /// The record cannot be written again.
     pub fn record_run_facts(&mut self, workers: usize, workers_set: bool, fuse_t: Option<(u32, u32, u32)>) -> std::io::Result<()> {
-        // RED stub (58-04 Task 2).
-        let _ = (workers, workers_set, fuse_t);
-        Ok(())
+        let Some((path, rec)) = self.mount_record.as_mut() else { return Ok(()) };
+        rec.workers = Some(workers);
+        rec.workers_from = Some(if workers_set { crate::ctl::WorkersFrom::Set } else { crate::ctl::WorkersFrom::Default });
+        if let Some((a, b, c)) = fuse_t {
+            rec.backend = Some(crate::ctl::BackendWord::Fskit);
+            rec.fuse_t_version = Some(format!("{a}.{b}.{c}"));
+        }
+        crate::ctl::rewrite_mount_record(path, rec)
     }
 
     /// The follower of a read-only mount that polls for new commits (`None`:
@@ -1547,6 +1552,14 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         && let Err(e) = crate::ctl::record_pid(lock, std::process::id())
     {
         eprintln!("[{}] WARNING: cannot write the pid into ctl/mounted.lock ({e}); `unmount --store` waits only until the mount has released the lock", ts());
+    }
+    // PD-05: the facts of the run in the record of the mount (slicefs report).
+    #[cfg(target_os = "macos")]
+    let fuse_t = Some(fuse_t_version);
+    #[cfg(not(target_os = "macos"))]
+    let fuse_t = None;
+    if let Err(e) = started.record_run_facts(n_workers, workers.is_some(), fuse_t) {
+        eprintln!("[{}] WARNING: cannot add the workers to the mount record in ctl/ ({}); slicefs report shows them as not known", ts(), e.kind());
     }
 
     // ── Mount + startup log ────────────────────────────────────────────────────

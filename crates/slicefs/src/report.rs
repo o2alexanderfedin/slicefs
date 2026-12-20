@@ -471,7 +471,32 @@ pub struct MountEntry {
 
 /// The option keys of a mount (`mount.<i>.<key>`), in the order of the
 /// output. A key that the record does not have is left out.
-pub const MOUNT_KEYS: &[&str] = &["slicefs_version", "access", "fuse_options"];
+pub const MOUNT_KEYS: &[&str] = &[
+    "slicefs_version",
+    "ref_kind",
+    "access",
+    "fuse_options",
+    "allow_other",
+    "workers",
+    "workers_from",
+    "wal_strategy",
+    "commit_interval_secs",
+    "gc_interval_secs",
+    "zstd_level",
+    "dirty_budget_bytes",
+    "dirty_limit_bytes",
+    "dirty_idle_secs",
+    "dirty_expire_secs",
+    "meta_cache_bytes",
+    "tar",
+    "temp",
+    "force_takeover",
+    "branch",
+    "local_dir",
+    "pools",
+    "backend",
+    "fuse_t_version",
+];
 
 impl MountEntry {
     /// An entry with no record facts.

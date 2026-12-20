@@ -851,9 +851,10 @@ pub(crate) fn write_mount_record(dir: &Path, rec: &MountRecord) -> std::io::Resu
 /// Replace the body of the record file `path` with `rec`: a new temp file
 /// and a rename, so a reader sees the old or the new body, never a part.
 pub(crate) fn rewrite_mount_record(path: &Path, rec: &MountRecord) -> std::io::Result<()> {
-    // RED stub (58-04 Task 2).
-    let _ = (path, rec);
-    Ok(())
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a record path"));
+    };
+    write_file(dir, name, &serde_json::to_vec(rec).map_err(std::io::Error::other)?)
 }
 
 /// Remove the record file `path`. An error is not reported: a record that
@@ -1323,7 +1324,7 @@ mod tests {
         let dir = prepared.dir().to_path_buf();
         let one = MountRecord { workers: Some(1), ..MountRecord::sample() };
         let two = MountRecord { workers: Some(2), ..MountRecord::sample() };
-        let mut pairs = vec![(write_mount_record(&dir, &one).unwrap(), one), (write_mount_record(&dir, &two).unwrap(), two)];
+        let mut pairs = [(write_mount_record(&dir, &one).unwrap(), one), (write_mount_record(&dir, &two).unwrap(), two)];
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(record_names(&dir).len(), 2);
         let want: Vec<RecordRead> = pairs.iter().map(|(_, r)| RecordRead::Recorded(r.clone())).collect();
