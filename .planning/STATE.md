@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 58
 current_phase_name: Bug report command and issue templates
 status: executing
-stopped_at: Completed 57-11-PLAN.md
-last_updated: "2026-12-19T21:53:16.966Z"
-last_activity: 2026-12-19
-last_activity_desc: Phase 57 execution (57-01..11 done)
-state_head: 936948f9db024f405c3f5fca92a4141d75f19eeb
+stopped_at: Completed 58-01-PLAN.md
+last_updated: "2026-12-20T01:52:29.497Z"
+last_activity: 2026-12-20
+last_activity_desc: Phase 58 execution (58-01 done)
+state_head: 4c4a01808c4659b642f7d6777e8fc81b26cb711b
 progress:
   total_phases: 6
   completed_phases: 1
-  total_plans: 17
-  completed_plans: 17
+  total_plans: 21
+  completed_plans: 18
   percent: 17
 ---
 
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-18)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 57 — Branch open at scale
+**Current focus:** Phase 58 — Bug report command and issue templates
 
 ## Current Position
 
-Phase: 57 (Branch open at scale) — EXECUTING
-Plan: 11 of 11 complete (57-01..11); next: phase verification of 57
-Status: Phase 57 merged into develop (PR #735, #709 closed); next: Phase 58
-Last activity: 2026-12-19 — 57-11 done (GC rebuilds the store index for packs that the base and deltas do not name, owner answer of 2026-12-20; v2.6.0 and v2.7.0 on a real index with a delta: 16 of 16 steps ok; store-index.md is the design page as built; macOS and Linux tests pass; coverage gate stopped at the #712 watchdog, no number)
+Phase: 58 (Bug report command and issue templates) — EXECUTING
+Plan: 1 of 4 complete (58-01); next: 58-02 (wave 1), then 58-03 and 58-04
+Status: 58-01 done on branch gsd/phase-58-bug-report (not pushed)
+Last activity: 2026-12-20 — 58-01 done (`slicefs report <store>`: build, OS, kernel, FUSE, variable names, store format, logical bytes, mount count; privacy test passes on macOS and in Linux Docker)
 
 
 ## Performance Metrics
@@ -112,6 +112,7 @@ Last activity: 2026-12-19 — 57-11 done (GC rebuilds the store index for packs 
 | Phase 57 P09 | 3h | 4 tasks | 11 files |
 | Phase 57 P10 | 30min | 3 tasks | 3 files |
 | Phase 57 P11 | 145min | 4 tasks | 12 files |
+| Phase 58 P01 | 10min | 3 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -224,6 +225,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 57]: 57-10 findings: an old writer's packs stay out of the index after a gc ('up to date', full read at each lazy open, F1); a hit proof reads the whole pack table (F2); scrub does not report a damaged index object (F3)
 - [Phase 57]: 57-11: GC also rebuilds the store index when a listed pack has an object that the base and the deltas do not name (owner 2026-12-20); coverage from the pack dictionaries of the runs and deltas, no layout change
 - [Phase 57]: 57-11: an object counts as covered when any durable place is in a named pack; places of a live writer do not count; the delta keys are listed again when packs are left
+- [Phase 58]: 58-01: the report is an allowlist (numbers, fixed words, token() system words); errors map to fixed words; RPT-01/RPT-02 stay open until 58-03 and 58-04
 
 ### Pending Todos
 
@@ -317,8 +319,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-19T21:53:16.750Z
-Stopped at: Completed 57-11-PLAN.md
+Last session: 2026-12-20T01:52:29.155Z
+Stopped at: Completed 58-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
