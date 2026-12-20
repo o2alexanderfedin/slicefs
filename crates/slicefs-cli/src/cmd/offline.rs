@@ -84,7 +84,7 @@ pub fn report(app: &App, config: &Config, store: &std::path::Path, json: bool, c
     };
     // Names only: the report never reads the value of a variable.
     let env = slicefs::report::env_names(&crate::config_file::env_names(), std::env::vars_os().map(|(name, _)| name));
-    let probe = slicefs::report::HostProbe::new(std::env::var_os("FUSERMOUNT_PATH").is_some());
+    let probe = slicefs::report::HostProbe::new(std::env::var_os("FUSERMOUNT_PATH").is_some(), app.clock());
     // Only the fact that a branch was given, never its name.
     let inputs = slicefs::report::Inputs { build: &build, probe: &probe, env: &env, branch_given: config.host.branch.is_some(), config_status: config_status.word(), clock: app.clock(), stats_limit: slicefs::report::STATS_LIMIT };
     if let Err(e) = slicefs::report::run_report(app, store, &inputs, json) {

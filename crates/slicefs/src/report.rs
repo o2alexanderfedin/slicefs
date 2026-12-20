@@ -79,9 +79,10 @@ pub enum FuseFacts {
     Linux {
         /// The fuser version ([`FUSER_VERSION`]).
         version: String,
-        /// The helper that a mount would use: `fusermount3`, `fusermount`,
-        /// `env` (`FUSERMOUNT_PATH` is set; its value is never read into the
-        /// report) or `none`.
+        /// The helper that a mount would use, by its file name:
+        /// `fusermount3`, `fusermount`, `mount_fusefs` (or `other`); `env`
+        /// (`FUSERMOUNT_PATH` is set; its value is never read into the
+        /// report); or `none`.
         helper: &'static str,
         /// The version of the helper, when its `--version` gives one.
         helper_version: Option<String>,
@@ -102,21 +103,64 @@ pub enum FuseFacts {
 /// The version of the vendored fuser crate (`vendor/fuser/Cargo.toml`).
 pub const FUSER_VERSION: &str = "0.19.0";
 
-/// The FUSE helpers that fuser tries first, in its order.
-const HELPERS: [&str; 2] = ["fusermount3", "fusermount"];
+/// The FUSE helpers that fuser tries, in its order: the names through
+/// `PATH`, then in `/sbin` and `/bin` (`detect_fusermount_bin` of
+/// `vendor/fuser/src/mnt/fuse_pure.rs`; a test compares the two lists).
+pub const HELPERS: [&str; 8] = [
+    "fusermount3",
+    "fusermount",
+    "mount_fusefs",
+    "/sbin/fusermount3",
+    "/sbin/fusermount",
+    "/sbin/mount_fusefs",
+    "/bin/fusermount3",
+    "/bin/fusermount",
+];
 
-/// The real [`SystemProbe`]: it runs the system tools.
-#[derive(Clone, Copy, Debug, Default)]
+/// The time limit of each tool that the probe runs (`uname`, `sw_vers`, a
+/// FUSE helper): after it, the probe kills the tool and the fact is
+/// `unknown` (review WR-07).
+pub const TOOL_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The pause between two checks of a tool that runs.
+const TOOL_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The most bytes of each output stream of a tool that the probe keeps.
+const TOOL_OUTPUT: usize = 4 << 10;
+
+/// The real [`SystemProbe`]: it runs the system tools, each with the time
+/// limit `limit` of `clock`.
+#[derive(Clone)]
 pub struct HostProbe {
     /// `FUSERMOUNT_PATH` is set: a mount runs that helper. The probe gets
     /// only this fact, never the value.
     pub fusermount_env: bool,
+    /// The clock of the time limit of a tool (the clock of the `App`).
+    pub clock: std::sync::Arc<dyn crate::Clock>,
+    /// The time limit of each tool ([`TOOL_LIMIT`]).
+    pub limit: std::time::Duration,
+}
+
+impl std::fmt::Debug for HostProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostProbe").field("fusermount_env", &self.fusermount_env).field("limit", &self.limit).finish_non_exhaustive()
+    }
 }
 
 impl HostProbe {
-    /// The probe; `fusermount_env` tells that `FUSERMOUNT_PATH` is set.
-    pub fn new(fusermount_env: bool) -> Self {
-        HostProbe { fusermount_env }
+    /// The probe; `fusermount_env` tells that `FUSERMOUNT_PATH` is set, and
+    /// each tool has [`TOOL_LIMIT`] of `clock`.
+    pub fn new(fusermount_env: bool, clock: std::sync::Arc<dyn crate::Clock>) -> Self {
+        HostProbe { fusermount_env, clock, limit: TOOL_LIMIT }
+    }
+
+    /// The trimmed stdout of `program args` through [`token`]; `unknown`
+    /// when the tool does not start, fails, or passes the time limit.
+    fn tool_token(&self, program: &str, args: &[&str]) -> String {
+        match run_tool(&self.clock, self.limit, program, args) {
+            ToolRun::Ended { ok: true, stdout, .. } => token(stdout.trim()),
+            _ => UNKNOWN.to_owned(),
+        }
     }
 
     /// The text of the Linux OS release file; `None` when it is not there or
@@ -143,16 +187,102 @@ impl HostProbe {
         if self.fusermount_env {
             return ("env", None);
         }
-        for name in HELPERS {
-            if let Ok(out) = Command::new(name).arg("--version").stdin(std::process::Stdio::null()).output() {
-                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-                text.push('\n');
-                text.push_str(&String::from_utf8_lossy(&out.stderr));
-                return (name, parse_helper_version(&text));
+        find_helper(&HELPERS, &self.clock, self.limit)
+    }
+}
+
+/// The first helper of `candidates` that starts, as fuser picks it, and its
+/// version from `--version` (`None` when the helper gives none or passes the
+/// time limit). The helper is its file name (`fusermount3`, `fusermount`,
+/// `mount_fusefs`, else `other`), never its folder; `none` when no
+/// candidate starts.
+pub fn find_helper(candidates: &[&str], clock: &std::sync::Arc<dyn crate::Clock>, limit: std::time::Duration) -> (&'static str, Option<String>) {
+    for candidate in candidates {
+        let word = helper_word(candidate);
+        match run_tool(clock, limit, candidate, &["--version"]) {
+            ToolRun::NotStarted => continue,
+            ToolRun::TimedOut => return (word, None),
+            ToolRun::Ended { stdout, stderr, .. } => return (word, parse_helper_version(&format!("{stdout}\n{stderr}"))),
+        }
+    }
+    ("none", None)
+}
+
+/// The word of a helper path: its file name when fuser knows it, else
+/// `other`.
+fn helper_word(candidate: &str) -> &'static str {
+    match Path::new(candidate).file_name().and_then(|n| n.to_str()) {
+        Some("fusermount3") => "fusermount3",
+        Some("fusermount") => "fusermount",
+        Some("mount_fusefs") => "mount_fusefs",
+        _ => "other",
+    }
+}
+
+/// What [`run_tool`] got from one tool.
+#[derive(Debug, PartialEq, Eq)]
+enum ToolRun {
+    /// The tool did not start (for example it is not there).
+    NotStarted,
+    /// The tool did not end within the limit: it was killed.
+    TimedOut,
+    /// The tool ended; `ok` is its exit status 0. Each stream is at most
+    /// [`TOOL_OUTPUT`] bytes, as text.
+    Ended { ok: bool, stdout: String, stderr: String },
+}
+
+/// The kept output of the streams of a tool, and the signal that both
+/// streams ended.
+struct ToolOutput {
+    bytes: std::sync::Mutex<[Vec<u8>; 2]>,
+    ended: std::sync::Arc<crate::stop::StopSignal>,
+}
+
+/// Run `program args` with no shell and no stdin, and wait at most `limit`
+/// of `clock` (review WR-07). A tool that passes the limit is killed and
+/// reaped, and its output is not used. A thread reads both streams (at most
+/// [`TOOL_OUTPUT`] bytes of each is kept, the rest is read and dropped, so the
+/// tool never blocks on a full pipe).
+fn run_tool(clock: &std::sync::Arc<dyn crate::Clock>, limit: std::time::Duration, program: &str, args: &[&str]) -> ToolRun {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::{Arc, PoisonError};
+    let spawned = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let Ok(mut child) = spawned else { return ToolRun::NotStarted };
+    let output = Arc::new(ToolOutput { bytes: std::sync::Mutex::new([Vec::new(), Vec::new()]), ended: crate::stop::StopSignal::with_clock(Arc::clone(clock)) });
+    let streams: [Option<Box<dyn std::io::Read + Send>>; 2] = [child.stdout.take().map(|p| Box::new(p) as _), child.stderr.take().map(|p| Box::new(p) as _)];
+    let reader = Arc::clone(&output);
+    let read = std::thread::Builder::new().name("report-tool".into()).spawn(move || {
+        for (i, stream) in streams.into_iter().enumerate() {
+            let Some(mut stream) = stream else { continue };
+            let mut buf = [0u8; 1024];
+            while let Ok(n @ 1..) = stream.read(&mut buf) {
+                let mut kept = reader.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+                let room = TOOL_OUTPUT.saturating_sub(kept[i].len());
+                kept[i].extend_from_slice(&buf[..n.min(room)]);
             }
         }
-        ("none", None)
-    }
+        reader.ended.stop();
+    });
+    let deadline = clock.now().saturating_add(limit);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if read.is_ok() && clock.now() < deadline => clock.sleep(TOOL_POLL),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(status) = status else { return ToolRun::TimedOut };
+    // The tool ended: its streams end too, unless a child of it holds them.
+    // Wait for the reader within the rest of the limit, then take what it has.
+    output.ended.wait(deadline.saturating_sub(clock.now()));
+    let kept = output.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    ToolRun::Ended { ok: status.success(), stdout: text(&kept[0]), stderr: text(&kept[1]) }
 }
 
 impl SystemProbe for HostProbe {
@@ -168,7 +298,7 @@ impl SystemProbe for HostProbe {
 
     fn os_version(&self) -> String {
         if cfg!(target_os = "macos") {
-            tool_token("sw_vers", &["-productVersion"])
+            self.tool_token("sw_vers", &["-productVersion"])
         } else if cfg!(target_os = "linux") {
             self.os_release().1
         } else {
@@ -177,7 +307,7 @@ impl SystemProbe for HostProbe {
     }
 
     fn os_build(&self) -> Option<String> {
-        cfg!(target_os = "macos").then(|| tool_token("sw_vers", &["-buildVersion"]))
+        cfg!(target_os = "macos").then(|| self.tool_token("sw_vers", &["-buildVersion"]))
     }
 
     fn os_distro(&self) -> Option<String> {
@@ -185,15 +315,15 @@ impl SystemProbe for HostProbe {
     }
 
     fn kernel_name(&self) -> String {
-        tool_token("uname", &["-s"])
+        self.tool_token("uname", &["-s"])
     }
 
     fn kernel_release(&self) -> String {
-        tool_token("uname", &["-r"])
+        self.tool_token("uname", &["-r"])
     }
 
     fn kernel_arch(&self) -> String {
-        tool_token("uname", &["-m"])
+        self.tool_token("uname", &["-m"])
     }
 
     fn fuse(&self) -> FuseFacts {
@@ -262,15 +392,6 @@ pub fn env_names(known: &[&str], vars: impl Iterator<Item = std::ffi::OsString>)
     facts.set.sort();
     facts.set.dedup();
     facts
-}
-
-/// The trimmed stdout of `program args` through [`token`]; `unknown` when
-/// the tool does not run or fails.
-fn tool_token(program: &str, args: &[&str]) -> String {
-    match Command::new(program).args(args).stdin(std::process::Stdio::null()).output() {
-        Ok(out) if out.status.success() => token(String::from_utf8_lossy(&out.stdout).trim()),
-        _ => UNKNOWN.to_owned(),
-    }
 }
 
 /// The word of a fact that is not known.
@@ -1509,6 +1630,83 @@ mod tests {
         assert_eq!(flag_word(""), "unknown-flag");
         assert_eq!(round2(10.296), 10.3);
         assert_eq!(round2(0.0), 0.0);
+    }
+
+    /// Review WR-07: [`HELPERS`] is the candidate list of fuser, in its
+    /// order (`detect_fusermount_bin` of the vendored fuser).
+    #[test]
+    fn helpers_are_the_candidates_of_fuser() {
+        let src = include_str!("../../../vendor/fuser/src/mnt/fuse_pure.rs");
+        let consts: Vec<(String, String)> = src
+            .lines()
+            .filter_map(|l| {
+                let rest = l.trim().strip_prefix("const ")?;
+                let (name, value) = rest.split_once(": &str = ")?;
+                Some((name.to_owned(), value.trim_end_matches(';').trim_matches('"').to_owned()))
+            })
+            .collect();
+        let block = src.split_once("let candidates = [").expect("the candidate list of fuser").1.split_once("];").unwrap().0;
+        let fuser: Vec<String> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let mut l = l.trim_end_matches(',').replace(".to_string()", "").replace("format!(\"", "").replace("\")", "");
+                for (name, value) in &consts {
+                    l = l.replace(&format!("{{{name}}}"), value);
+                    if l == *name {
+                        l = value.clone();
+                    }
+                }
+                l
+            })
+            .collect();
+        assert_eq!(fuser, HELPERS, "the helper list of the report is the one of fuser");
+        assert_eq!(HELPERS.map(helper_word), ["fusermount3", "fusermount", "mount_fusefs", "fusermount3", "fusermount", "mount_fusefs", "fusermount3", "fusermount"]);
+        assert_eq!(helper_word("/x/evil-canary"), "other");
+    }
+
+    /// A fake tool `name` in `dir` with the shell text `body`. A shell child
+    /// writes it, so no write handle of this process is open when a test
+    /// starts the tool.
+    fn fake_tool(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let made = Command::new("/bin/sh").args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"]).arg(&path).arg(body).status().unwrap();
+        assert!(made.success());
+        path
+    }
+
+    /// Review WR-07: the helper probe takes the first candidate that starts
+    /// (a missing one is skipped), parses its version, keeps at most
+    /// [`TOOL_OUTPUT`] bytes of a stream with no block of the tool, and
+    /// kills a tool that passes the injected limit: the helper then shows
+    /// with no version. The fake helper sleeps; the limit of the test is
+    /// short.
+    #[test]
+    fn the_helper_probe_has_the_order_of_fuser_and_a_time_limit() {
+        let clock: std::sync::Arc<dyn crate::Clock> = std::sync::Arc::new(crate::SystemClock::default());
+        let tmp = tempfile::TempDir::new().unwrap();
+        let missing = tmp.path().join("missing").join("fusermount3");
+        let missing = missing.to_str().unwrap();
+        let quick = tmp.path().join("quick");
+        std::fs::create_dir(&quick).unwrap();
+        let quick = fake_tool(&quick, "fusermount3", "echo 'fusermount3 version: 9.8.7'");
+        let limit = std::time::Duration::from_secs(20);
+        assert_eq!(find_helper(&[missing, quick.to_str().unwrap()], &clock, limit), ("fusermount3", Some("9.8.7".to_owned())));
+        assert_eq!(find_helper(&[missing], &clock, limit), ("none", None));
+        let hang = fake_tool(tmp.path(), "fusermount", "exec sleep 30");
+        let short = std::time::Duration::from_millis(300);
+        assert_eq!(run_tool(&clock, short, hang.to_str().unwrap(), &["--version"]), ToolRun::TimedOut);
+        assert_eq!(find_helper(&[missing, hang.to_str().unwrap(), quick.to_str().unwrap()], &clock, short), ("fusermount", None), "the first that starts, also when it hangs");
+        let loud = fake_tool(tmp.path(), "loud", "head -c 200000 /dev/zero | tr '\\000' a; echo x >&2");
+        match run_tool(&clock, limit, loud.to_str().unwrap(), &[]) {
+            ToolRun::Ended { ok: true, stdout, stderr } => assert_eq!((stdout.len(), stderr.as_str()), (TOOL_OUTPUT, "x\n")),
+            other => panic!("{other:?}"),
+        }
+        let probe = HostProbe { limit: short, ..HostProbe::new(false, clock) };
+        assert_eq!(probe.tool_token(hang.to_str().unwrap(), &[]), "unknown");
+        assert_eq!(probe.tool_token(missing, &[]), "unknown");
+        assert_ne!(probe.tool_token("uname", &["-s"]), "unknown");
     }
 
     #[test]
