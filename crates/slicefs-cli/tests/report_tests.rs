@@ -143,13 +143,31 @@ fn assert_private(out: &str, canaries: &[String]) {
     }
 }
 
-/// Each line that is not empty is `key: value`, the key is `[a-z0-9_.]+`, and
-/// the value has no `/`.
+/// One word of the allowlist (review WR-08): 1 or more of
+/// `A-Z a-z 0-9 . _ + - =` (a token, a number, or a FUSE option `k=v`).
+fn is_word(w: &str) -> bool {
+    !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b'='))
+}
+
+/// Each line that is not empty is `key: value`, the key is `[a-z0-9_.]+`,
+/// and the value is a word or a list of words with `,` (review WR-08: an
+/// allowlist of the characters, not a deny-list of known private texts).
 fn assert_lines(stdout: &str) {
     for line in stdout.lines().filter(|l| !l.is_empty()) {
         let (key, value) = line.split_once(": ").unwrap_or_else(|| panic!("not a key line: {line:?}"));
         assert!(!key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.'), "bad key in {line:?}");
-        assert!(!value.contains('/'), "a value with a / in {line:?}");
+        assert!(value.split(',').all(is_word), "a value out of the allowlist in {line:?}");
+    }
+}
+
+/// The output of a report (text or one JSON object) passes the allowlist
+/// (review WR-08): [`assert_lines`] or [`assert_json_keys`].
+fn assert_allowlisted(stdout: &str) {
+    if stdout.trim_start().starts_with('{') {
+        let v: serde_json::Value = serde_json::from_str(stdout).unwrap_or_else(|e| panic!("not JSON: {e}\n{stdout}"));
+        assert_json_keys(&v, "");
+    } else {
+        assert_lines(stdout);
     }
 }
 
@@ -187,6 +205,7 @@ fn report_has_no_private_data() {
     let canaries = canaries(&fx);
     assert_lines(&stdout);
     assert_private(&stdout, &canaries);
+    assert_allowlisted(&stdout);
     assert_private(&stderr, &canaries);
 }
 
@@ -232,6 +251,7 @@ fn report_keys_are_the_table() {
     expected.extend(["stats.file_dedup_ratio", "stats.overall_ratio", "stats.contents_unique", "stats.contents_shared_2", "stats.contents_shared_3plus", "stats.mounted", "stats.lease_warnings"]);
     expected.extend(["mounts", "mounts.scope"]);
     assert_eq!(keys(&stdout), expected, "{stdout}");
+    assert_allowlisted(&stdout);
     assert_eq!(value(&stdout, "store.location"), Some("dir"), "{stdout}");
     assert_eq!(value(&stdout, "store.access"), Some("read-write"), "{stdout}");
     assert_eq!(value(&stdout, "store.flags.unknown"), Some("none"), "{stdout}");
@@ -251,8 +271,8 @@ fn report_keys_are_the_table() {
     assert_eq!(value(&stdout, "store.format").map(str::to_owned), stats["format"].as_u64().map(|n| n.to_string()), "{stdout}");
 }
 
-/// Every key of the objects in `v` matches `^[a-z0-9_]+$` and no string
-/// value has a `/`.
+/// Every key of the objects in `v` matches `^[a-z0-9_]+$` and each string
+/// value is one word of the allowlist ([`is_word`]).
 fn assert_json_keys(v: &serde_json::Value, path: &str) {
     match v {
         serde_json::Value::Object(map) => {
@@ -262,7 +282,7 @@ fn assert_json_keys(v: &serde_json::Value, path: &str) {
             }
         }
         serde_json::Value::Array(list) => list.iter().for_each(|v| assert_json_keys(v, path)),
-        serde_json::Value::String(s) => assert!(!s.contains('/'), "a value with a / at {path}: {s:?}"),
+        serde_json::Value::String(s) => assert!(is_word(s), "a value out of the allowlist at {path}: {s:?}"),
         _ => {}
     }
 }
@@ -300,6 +320,7 @@ fn report_json_has_no_private_data() {
     assert_eq!(Some(number(&text, "stats.cas_bytes")), v["stats"]["cas_bytes"].as_u64(), "{text}\n{stdout}");
     let canaries = canaries(&fx);
     assert_private(&stdout, &canaries);
+    assert_allowlisted(&stdout);
     assert_private(&stderr, &canaries);
 }
 
@@ -368,6 +389,7 @@ fn report_failure_paths_have_no_private_data() {
             assert_eq!(code, 1, "json={json} {p:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
             assert_eq!(fact(&stdout, "store.status", json).as_deref(), Some("no-store"), "{stdout}");
             assert_private(&stdout, &canaries);
+            assert_allowlisted(&stdout);
             assert_private(&stderr, &canaries);
         }
     }
@@ -391,6 +413,7 @@ fn report_failure_paths_have_no_private_data() {
             assert_eq!(value(&stdout, "mounts.scope"), Some("locked-only"), "{stdout}");
         }
         assert_private(&stdout, &canaries);
+        assert_allowlisted(&stdout);
         assert_private(&stderr, &canaries);
 
         // A store with an unknown incompat flag: refused, but its format
@@ -403,6 +426,7 @@ fn report_failure_paths_have_no_private_data() {
         assert_eq!(fact(&stdout, "stats.status", json).as_deref(), Some("skipped"), "{stdout}");
         assert!(fact(&stdout, "store.format", json).is_some_and(|f| f.parse::<u32>().is_ok()), "{stdout}");
         assert_private(&stdout, &canaries);
+        assert_allowlisted(&stdout);
         assert_private(&stderr, &canaries);
 
         // The fixture with --local-dir and --config: neither path shows.
@@ -411,6 +435,7 @@ fn report_failure_paths_have_no_private_data() {
         assert_eq!(code, 0, "json={json}\nstdout:\n{stdout}\nstderr:\n{stderr}");
         assert_eq!(fact(&stdout, "stats.status", json).as_deref(), Some("ok"), "{stdout}");
         assert_private(&stdout, &canaries);
+        assert_allowlisted(&stdout);
         assert_private(&stderr, &canaries);
 
         // An s3:// path with no --local-dir: the shared start check of every
@@ -470,6 +495,7 @@ fn report_with_a_bad_config_prints_a_word_and_no_value_or_path() {
             assert_eq!(fact(&stdout, "stats.branch", json).as_deref(), Some("named"), "the valid --branch applies:\n{stdout}");
             assert!(stderr.is_empty(), "{stderr}");
             assert_private(&stdout, &canaries);
+            assert_allowlisted(&stdout);
         }
     }
     // The other commands keep the strict load: the error names the value.
@@ -498,6 +524,28 @@ fn report_on_a_path_that_cannot_be_checked_is_unreadable_not_no_store() {
         assert_eq!(fact(&stdout, "stats.status", json).as_deref(), Some("skipped"), "{stdout}");
         assert!(stderr.is_empty(), "{stderr}");
         assert_private(&stdout, &canaries);
+        assert_allowlisted(&stdout);
+    }
+}
+
+/// Review WR-08: a report on a real store with no `--branch` (the stats walk
+/// then reads the branch of this host, whose name is the host name) shows
+/// neither the host name nor the branch name, has nothing on stderr (no
+/// lease line), and passes the allowlist, in text and in JSON.
+#[test]
+fn report_with_no_branch_has_no_host_name_and_no_stderr() {
+    let _watchdog = common::watchdog("report_with_no_branch_has_no_host_name_and_no_stderr", Duration::from_secs(120));
+    let fx = private_store();
+    let canaries = canaries(&fx);
+    for json in [false, true] {
+        let (code, stdout, stderr) = run_report(&fx, &with_json(&["report".as_ref(), fx.store.as_os_str()], json));
+        assert_eq!(code, 0, "json={json}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(fact(&stdout, "stats.status", json).as_deref(), Some("ok"), "{stdout}");
+        assert_eq!(fact(&stdout, "stats.branch", json).as_deref(), Some("host"), "{stdout}");
+        assert_eq!(fact(&stdout, "stats.lease_warnings", json).as_deref(), Some("0"), "{stdout}");
+        assert!(stderr.is_empty(), "nothing on stderr, no lease line: {stderr}");
+        assert_private(&stdout, &canaries);
+        assert_allowlisted(&stdout);
     }
 }
 
@@ -520,9 +568,10 @@ fn report_lists_a_running_mount_without_private_data() {
     let args = slicefs_cli::mount::StartArgs { branch: Some(BRANCH.to_owned()), ..Default::default() };
     let mut started = slicefs_cli::mount::start(&app, &fx.store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
     assert_eq!(record_files(&fx.store).len(), 1, "one record while the mount runs");
-    // What run_mount adds after the start: the workers (and on macOS the
-    // FUSE-T version).
-    started.record_run_facts(3, true, Some((1, 2, 9))).unwrap();
+    // What run_mount adds after the start: the workers, and on macOS the
+    // FUSE-T version (review WR-08: on Linux run_mount gives none).
+    let macos = cfg!(target_os = "macos");
+    started.record_run_facts(3, true, macos.then_some((1, 2, 9))).unwrap();
     assert_eq!(record_files(&fx.store).len(), 1, "the rewrite keeps one record");
     let report = ["report".as_ref(), fx.store.as_os_str(), "--branch".as_ref(), BRANCH.as_ref()];
     for json in [false, true] {
@@ -545,12 +594,16 @@ fn report_lists_a_running_mount_without_private_data() {
             assert_eq!(value(&stdout, "mount.1.access"), Some("read-write"), "{stdout}");
             assert!(value(&stdout, "mount.1.fuse_options").is_some_and(|o| o.split(',').any(|w| w == "fsname=slicefs")), "{stdout}");
             assert_eq!(value(&stdout, "stats.mounted"), Some("yes"), "{stdout}");
-            for (key, want) in [("mount.1.ref_kind", "branch"), ("mount.1.workers", "3"), ("mount.1.workers_from", "set"), ("mount.1.branch", "given"), ("mount.1.local_dir", "default"), ("mount.1.backend", "fskit"), ("mount.1.fuse_t_version", "1.2.9")] {
+            for (key, want) in [("mount.1.ref_kind", "branch"), ("mount.1.workers", "3"), ("mount.1.workers_from", "set"), ("mount.1.branch", "given"), ("mount.1.local_dir", "default")] {
                 assert_eq!(value(&stdout, key), Some(want), "{key}:\n{stdout}");
+            }
+            for (key, want) in [("mount.1.backend", "fskit"), ("mount.1.fuse_t_version", "1.2.9")] {
+                assert_eq!(value(&stdout, key), macos.then_some(want), "{key}: only a macOS mount has it:\n{stdout}");
             }
             assert_lines(&stdout);
         }
         assert_private(&stdout, &canaries);
+        assert_allowlisted(&stdout);
         assert_private(&stderr, &canaries);
     }
     started.stop();
@@ -559,4 +612,5 @@ fn report_lists_a_running_mount_without_private_data() {
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(value(&stdout, "mounts"), Some("0"), "{stdout}");
     assert_private(&stdout, &canaries);
+    assert_allowlisted(&stdout);
 }
