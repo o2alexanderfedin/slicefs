@@ -154,6 +154,7 @@ crates/slicefs/src/fuset_watch[.]rs@*@*@not-storage@the mount table and the path
 crates/slicefs/src/mount[.]rs@run_mount@mountpoint@not-storage@the mount point dir
 crates/slicefs/src/fuset_backend[.]rs@*@*@not-storage@the lookup of the FUSE-T library
 crates/slicefs/src/report[.]rs@os_release_text|fuse_device_present@*@not-storage@the OS release file and the FUSE device of this machine (slicefs report)
+crates/slicefs-cli/build[.]rs@git_commit@*@not-storage@the git files of the checkout that the build script watches (rerun-if-changed)
 crates/slicefs/src/signals[.]rs@*@libc::fcntl@not-storage@fd flags
 crates/chunk-store/src/sync[.]rs|crates/chunk-store/src/lock_stats[.]rs@*@try_lock|TryLockError@not-storage@a std::sync mutex
 crates/metadata/src/store[.]rs@*@apply_lock[.]try_lock@not-storage@a std::sync mutex
