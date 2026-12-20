@@ -87,7 +87,7 @@ Access           : read-write
 ## Notes on the output
 
 - The output on this page is from Linux.
-- The line `...` stands for the lines that the mount prints with times and counts. These lines change on each run.
+- A line `...` stands for the lines that the mount prints with times and counts, for example the lines of the FUSE start. These lines change on each run.
 - The count in `Workers: 4 (default)` is half the CPUs of the machine (1 to 8 on Linux, 1 to 4 on macOS). On a different run, the size in `CAS bytes` and the `Overall ratio` can be a little different.
 - On macOS, the line `SliceFS mounted at ./mnt` also shows the backend and the FUSE-T version. On macOS and on a musl build of Linux, the `Allocator:` line is `Allocator: system default`.
 
