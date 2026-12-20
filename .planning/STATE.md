@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 59
 current_phase_name: User guide
 status: executing
-stopped_at: Completed 59-03-PLAN.md
-last_updated: "2026-12-20T06:10:54.416Z"
+stopped_at: Completed 59-04-PLAN.md
+last_updated: "2026-12-20T06:14:31.455Z"
 last_activity: 2026-12-20
-last_activity_desc: Phase 59 execution (59-01..59-03 done)
-state_head: 193e310f8bee5b7f9cd86478c177788c5054b350
+last_activity_desc: Phase 59 execution (all 4 plans done; phase verification next)
+state_head: a551af761d7a6f0e2f47b98bb709b7d4e8df9618
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 25
-  completed_plans: 24
+  completed_plans: 25
   percent: 17
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 59 (User guide) — EXECUTING
-Plan: 3 of 4 complete (59-01, 59-02, 59-03); next: 59-04
+Plan: 4 of 4 complete (59-01, 59-02, 59-03, 59-04); next: phase verification, then the PR (closes #164 and #160)
 Status: Phase 59 in progress on branch gsd/phase-59-user-guide (not pushed)
-Last activity: 2026-12-20 — 59-03 done (troubleshooting.md with 30 source-proved quotes and a CI-checked fact table, reporting-bugs.md, config.md trace bullet; GUIDE-03, GUIDE-04); 59-02 done (quick-start.md checked on Linux FUSE; GUIDE-01); 59-01 done (commands.md checked against --help in CI; GUIDE-02)
+Last activity: 2026-12-20 — 59-04 done (docs-check index in CI, 13-page guide index, README guide and Report a bug links, bug form link; GUIDE-05); 59-03 done (troubleshooting.md with a CI-checked fact table, reporting-bugs.md, config.md trace bullet; GUIDE-03, GUIDE-04); 59-02 done (quick-start.md checked on Linux FUSE in run.sh quick-start, all and smoke; GUIDE-01); 59-01 done (commands.md checked against --help in CI; GUIDE-02)
 
 
 ## Performance Metrics
@@ -119,6 +119,7 @@ Last activity: 2026-12-20 — 59-03 done (troubleshooting.md with 30 source-prov
 | Phase 59 P01 | 15min | 2 tasks | 3 files |
 | Phase 59 P02 | 25min | 3 tasks | 3 files |
 | Phase 59 P03 | 35min | 3 tasks | 5 files |
+| Phase 59 P04 | 20min | 2 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -240,6 +241,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 59]: commands.md = af:plain intro + block generated from --help of all 27 paths; CI docs step in macos job (59-01)
 - [Phase 59]: quick-start.md is checked by scripts/docs-quick-start.py on Linux FUSE in run.sh quick-start, all and smoke; masks only Workers count, CAS bytes, Overall ratio (59-02)
 - [Phase 59]: troubleshooting.md quotes only source messages; fact table in docs/user/troubleshooting.facts, checked by docs-check facts in the CI docs step (W2) (59-03)
+- [Phase 59]: docs-check index keeps the guide index complete in CI; README links the guide and has a Report a bug section; bug form links reporting-bugs.md (59-04)
 
 ### Pending Todos
 
@@ -333,8 +335,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-20T06:10:54.056Z
-Stopped at: Completed 59-03-PLAN.md
+Last session: 2026-12-20T06:14:30.994Z
+Stopped at: Completed 59-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
