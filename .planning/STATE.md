@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 58
 current_phase_name: Bug report command and issue templates
 status: executing
-stopped_at: Completed 58-03-PLAN.md
-last_updated: "2026-12-20T02:10:36.670Z"
+stopped_at: Completed 58-04-PLAN.md
+last_updated: "2026-12-20T03:17:00.567Z"
 last_activity: 2026-12-20
-last_activity_desc: Phase 58 execution (58-01, 58-02, 58-03 done)
-state_head: b3128b2ce76b2da401960abd9ddae102fc8db6f6
+last_activity_desc: Phase 58 execution (all 4 plans done; phase verification next)
+state_head: cd9051184bdb7fd47bc11134a39bafe77ccb12ab
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 21
-  completed_plans: 20
+  completed_plans: 21
   percent: 17
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 58 (Bug report command and issue templates) — EXECUTING
-Plan: 3 of 4 complete (58-01, 58-02, 58-03); next: 58-04 (wave 3)
-Status: 58-01, 58-02 and 58-03 done on branch gsd/phase-58-bug-report (not pushed)
-Last activity: 2026-12-20 — 58-03 done (full store and stats parts, `--json`, fixed key list, final help text, failure-path privacy test; macOS and Linux Docker); 58-02 done (GitHub issue forms for a bug report and a feature request, RPT-03); 58-01 done (`slicefs report <store>`: build, OS, kernel, FUSE, variable names, store format, logical bytes, mount count; privacy test passes on macOS and in Linux Docker)
+Plan: 4 of 4 complete (58-01, 58-02, 58-03, 58-04); next: phase verification
+Status: all plans of Phase 58 done on branch gsd/phase-58-bug-report (not pushed); RPT-01, RPT-02, RPT-03 complete
+Last activity: 2026-12-20 — 58-04 done (mount record in ctl/, mounts list with 24 option keys, in-process, Linux FUSE and FSKit checks; gates: clippy, macOS workspace tests, run.sh all, coverage 95.55 >= 95.00); 58-03 done (full store and stats parts, `--json`, fixed key list, final help text, failure-path privacy test; macOS and Linux Docker); 58-02 done (GitHub issue forms for a bug report and a feature request, RPT-03); 58-01 done (`slicefs report <store>`: build, OS, kernel, FUSE, variable names, store format, logical bytes, mount count; privacy test passes on macOS and in Linux Docker)
 
 
 ## Performance Metrics
@@ -115,6 +115,7 @@ Last activity: 2026-12-20 — 58-03 done (full store and stats parts, `--json`, 
 | Phase 58 P01 | 10min | 3 tasks | 10 files |
 | Phase 58 P02 | 5min | 2 tasks | 2 files |
 | Phase 58 P03 | 35min | 2 tasks | 5 files |
+| Phase 58 P04 | 95min | 3 tasks | 9 files |
 
 ## Accumulated Context
 
@@ -231,6 +232,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 58]: 58-03: JSON key of mounts.scope is top-level mounts_scope; store.format none is JSON null
 - [Phase 58]: 58-03: unreadable store header gives stats.status skipped; a store with data and no header prints refused/no-header with no settings lines
 - [Phase 58]: 58-03: report takes report::Inputs {build, probe, env, branch_given}; ctl::mount_probe keeps Server::Unknown (mounts: unknown)
+- [Phase 58]: 58-04: mount record ctl/mount-<32 hex>.json (schema 1, typed words) written by start, rewritten by Started::record_run_facts, removed by stop before the lock; report lists records only under a held mounted.lock
+- [Phase 58]: 58-04: StartArgs.pools (record only; MountServices has no config); record enums give recorded: unreadable for an unknown word, unknown fields ignored
 
 ### Pending Todos
 
@@ -324,8 +327,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-20T02:10:36.316Z
-Stopped at: Completed 58-03-PLAN.md
+Last session: 2026-12-20T03:17:00.163Z
+Stopped at: Completed 58-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

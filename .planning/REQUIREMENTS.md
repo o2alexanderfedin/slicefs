@@ -15,8 +15,8 @@
 
 ### Bug report kit (#160)
 
-- [ ] **RPT-01**: `slicefs report <store>` prints the version and git commit, the OS and kernel, the FUSE library and its version (libfuse or FUSE-T), the store format and flags, the `stats` numbers, and the mount options of a running mount.
-- [ ] **RPT-02**: The output of `slicefs report` has no file names, no file data and no user paths. A test checks this.
+- [x] **RPT-01**: `slicefs report <store>` prints the version and git commit, the OS and kernel, the FUSE library and its version (libfuse or FUSE-T), the store format and flags, the `stats` numbers, and the mount options of a running mount.
+- [x] **RPT-02**: The output of `slicefs report` has no file names, no file data and no user paths. A test checks this.
 - [x] **RPT-03**: `.github/ISSUE_TEMPLATE/` has a bug report template (it asks for the `slicefs report` output, the steps, and the expected and actual result) and a feature request template.
 
 ### User guide (#164)
@@ -68,8 +68,8 @@
 | BOPEN-03 | Phase 57 | Complete |
 | BOPEN-04 | Phase 57 | Complete |
 | BOPEN-05 | Phase 57 | Partial (accepted) |
-| RPT-01 | Phase 58 | Pending |
-| RPT-02 | Phase 58 | Pending |
+| RPT-01 | Phase 58 | Complete |
+| RPT-02 | Phase 58 | Complete |
 | RPT-03 | Phase 58 | Complete |
 | GUIDE-01 | Phase 59 | Pending |
 | GUIDE-02 | Phase 59 | Pending |
