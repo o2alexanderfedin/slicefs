@@ -1,21 +1,21 @@
 name: Bug report
-description: Something in SliceFS does not work as it should.
+description: SliceFS does not work correctly.
 labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
         Thank you for this report.
-        Please look for an open issue about the same problem first.
-        Do not paste file names, paths, file data, passwords or keys. This page is public.
+        Before you start, look for an open issue about the same problem.
+        This page is public. Do not paste file names, paths, file data, passwords or keys.
   - type: textarea
     id: report
     attributes:
       label: Output of slicefs report
       description: |
-        Run `slicefs report <store>` on the store that has the problem, and paste all of the output.
+        Run `slicefs report <store>` on the store that has the problem. Paste all of the output.
         The output has no file names, no file data and no paths.
-        If your SliceFS has no `report` command (2.7 and older), give the output of `slicefs --version`, the OS and its version, and the FUSE-T or libfuse version.
+        If your SliceFS has no `report` command (version 2.7 and older), give this data: the output of `slicefs --version`, the OS and its version, and the FUSE-T or libfuse version.
       render: text
     validations:
       required: true
@@ -24,7 +24,7 @@ body:
     attributes:
       label: Steps to reproduce
       description: |
-        The commands, one on each line. Start from a new store, or from the state where the problem starts.
+        Write the commands, one command on each line. Start from a new store, or from the state where the problem starts.
     validations:
       required: true
   - type: textarea
@@ -49,7 +49,7 @@ body:
       label: Logs (optional)
       description: |
         The output of the mount process.
-        With `SLICEFS_FUSE_TRACE=1`, the mount also prints each FUSE request. This trace can have file names, so read it before you paste it.
+        If you set `SLICEFS_FUSE_TRACE=1`, the mount also prints each FUSE request. This trace can show file names. Read the trace before you paste it.
       render: text
     validations:
       required: false
