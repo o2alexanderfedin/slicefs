@@ -33,7 +33,7 @@ SliceFS mounted at ./mnt
 SliceFS unmounted.
 ```
 
-The mount prints the last line after the unmount (two steps later).
+The mount prints the last line after the unmount (see the section [Unmount](#unmount)).
 
 ## Copy files into the mount
 
