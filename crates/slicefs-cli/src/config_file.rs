@@ -113,8 +113,9 @@ pub fn load(matches: &ArgMatches, cli: &Cli, env: impl IntoIterator<Item = (OsSt
 pub enum ConfigStatus {
     /// Each source loaded.
     Ok,
-    /// A key, a variable or a flag has a bad value (or the file has an
-    /// unknown key): the report runs without it.
+    /// A key of the file or a variable has a bad value, or the file has an
+    /// unknown key: the report runs without it. (A flag with a bad value is
+    /// a usage error of clap before the load.)
     Invalid,
     /// The file of `--config` cannot be read or is not TOML: the report runs
     /// without the file.

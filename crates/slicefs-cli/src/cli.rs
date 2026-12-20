@@ -560,11 +560,12 @@ pub enum Cmd {
     ///
     /// SliceFS has no telemetry: this command only prints. It sends no data.
     ///
-    /// A bad value in a variable `SLICEFS_*`, in an option or in the config
-    /// file does not stop the report. A config file that cannot be read does
-    /// not stop it either. The report runs without that value or file, and
-    /// the line `config.status` is `invalid` or `unreadable`. The report does
-    /// not show the value or the path.
+    /// A bad value in a variable `SLICEFS_*` or in the config file does not
+    /// stop the report. A config file that cannot be read does not stop it
+    /// either. The report runs without that value or file, and the line
+    /// `config.status` is `invalid` or `unreadable`. The report does not show
+    /// the value or the path. A bad value of an option on the command line is
+    /// still a usage error before the report runs.
     ///
     /// The stats part has a time limit of 2 minutes. When the limit is
     /// reached, or when the stats part fails, the line `stats.status` is
