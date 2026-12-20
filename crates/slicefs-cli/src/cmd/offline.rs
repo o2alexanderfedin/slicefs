@@ -76,7 +76,10 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
                 profile: env!("SLICEFS_BUILD_PROFILE"),
                 features: if cfg!(feature = "s3") { vec!["s3"] } else { Vec::new() },
             };
-            if let Err(e) = slicefs::report::run_report(app, &store, &build, &slicefs::report::HostProbe) {
+            // Names only: the report never reads the value of a variable.
+            let env = slicefs::report::env_names(&crate::config_file::env_names(), std::env::vars_os().map(|(name, _)| name));
+            let probe = slicefs::report::HostProbe::new(std::env::var_os("FUSERMOUNT_PATH").is_some());
+            if let Err(e) = slicefs::report::run_report(app, &store, &build, &probe, &env) {
                 fail(json, "report", &e, 1);
             }
         }

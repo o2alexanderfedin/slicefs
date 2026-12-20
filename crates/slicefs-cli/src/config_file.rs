@@ -85,6 +85,14 @@ pub static KEYS: &[Key] = &[
     Key { name: "gc.name_grace", env: "SLICEFS_GC_NAME_GRACE", sub: Some("gc"), arg: "name_grace", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::gc_name_grace) },
 ];
 
+/// The variables that SliceFS reads: the variable of each key of [`KEYS`],
+/// `SLICEFS_FUSE_TRACE` (the FUSE trace of a mount) and `FUSERMOUNT_PATH`
+/// (the FUSE helper of a Linux mount). `slicefs report` prints the names of
+/// the ones that are set, never a value.
+pub fn env_names() -> Vec<&'static str> {
+    KEYS.iter().map(|k| k.env).chain(["SLICEFS_FUSE_TRACE", "FUSERMOUNT_PATH"]).collect()
+}
+
 /// The key of `name`.
 fn find(name: &str) -> Option<&'static Key> {
     KEYS.iter().find(|k| k.name == name)
