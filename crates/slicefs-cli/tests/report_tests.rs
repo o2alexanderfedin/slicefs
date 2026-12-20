@@ -478,7 +478,9 @@ fn report_with_a_bad_config_prints_a_word_and_no_value_or_path() {
         a.extend(["--config".into(), p.as_os_str().to_owned()]);
         a
     };
-    let cases: Vec<(Vec<std::ffi::OsString>, Vec<(&str, &std::ffi::OsStr)>, &str)> = vec![
+    // The arguments, the variables, and the word of `config.status`.
+    type Case<'a> = (Vec<std::ffi::OsString>, Vec<(&'a str, &'a std::ffi::OsStr)>, &'a str);
+    let cases: Vec<Case<'_>> = vec![
         (store(&[]), vec![("SLICEFS_POOLS", "envvalue-canary-P5L2".as_ref())], "invalid"),
         (config(&badvalue), vec![], "invalid"),
         (config(&notoml), vec![], "unreadable"),
