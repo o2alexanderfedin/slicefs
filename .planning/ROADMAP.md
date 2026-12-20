@@ -286,7 +286,7 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
 - Not needed: Phase 58, Phase 59 and Phase 62 (Phase 62 adds IDX-03, a model of runs kept as store objects). The issues (#160, #164, #110) give the method.
 
 - [x] **Phase 57: Branch open at scale** - `root create` and `mount --branch` make a number of GETs that does not grow with the pack count, format 11 stays readable, dedup still finds old chunks, `--chunk-profile` docs state the large-chunk rule, and large-chunk packs do not fill the upload slots (#709)
-- [ ] **Phase 58: Bug report command and issue templates** - `slicefs report <store>` prints versions, OS, FUSE library, store format, stats and mount options with no file names, data or user paths; GitHub bug report and feature request templates (#160)
+- [x] **Phase 58: Bug report command and issue templates** - `slicefs report <store>` prints versions, OS, FUSE library, store format, stats and mount options with no file names, data or user paths; GitHub bug report and feature request templates (#160)
 - [ ] **Phase 59: User guide** - quick start, commands checked against `--help` by CI, troubleshooting, reporting bugs, and a README link with a guide index (#164)
 - [ ] **Phase 60: Several mounts: one process, per-root gate, log and lock** - roots A and B of one store are mounted at the same time and served by one process, a commit of one root does not stop the other, a second writable mount of one root is refused, and no GC runs while more than one root is mounted (#92)
 - [ ] **Phase 61: Several mounts: GC cut, crash replay, unmount and root list** - GC over all mounted roots frees nothing in use, each root replays its own log after a crash, one unmount or a signal behaves correctly, and `root list` shows the mounts (#92)
@@ -349,7 +349,13 @@ Plans:
   4. `docs/user/reporting-bugs.md` says how to run `slicefs report`, how to get daemon logs and what not to paste (GUIDE-04).
   5. The README links to the guide. `docs/user/README.md` lists all pages of the guide, and each listed page exists (GUIDE-05).
 **Research**: Not needed. The existing `scripts/docs-check.py` is the first place to look for the CI check. Each page goes through `af:plain`.
-**Plans**: TBD
+**Plans:** 4/4 plans executed
+
+Plans:
+- [x] 59-01-PLAN.md — `docs-check.py commands`: commands.md as an af:plain intro plus a block generated from `--help` of all 27 command paths (scrubbed env, 100-column wrap), check and selftest in the macos CI job (GUIDE-02)
+- [x] 59-02-PLAN.md — `scripts/docs-quick-start.py` runs the console blocks of quick-start.md on Linux FUSE (run.sh mode quick-start, and in the all and smoke chains), the quick-start page (GUIDE-01)
+- [x] 59-03-PLAN.md — troubleshooting.md with messages proved by a fact table, reporting-bugs.md (report, mount messages, FUSE trace, what not to paste), the config.md trace bullet (GUIDE-03, GUIDE-04)
+- [x] 59-04-PLAN.md — `docs-check.py index` in CI, the four new rows of the guide index, README guide and "Report a bug" links, the bug form link, the phase af:plain table (GUIDE-05)
 
 ### Phase 60: Several mounts: one process, per-root gate, log and lock
 
@@ -423,7 +429,7 @@ Plans:
 |-------|----------------|--------|-----------|
 | 57. Branch open at scale | 11/11 | In Progress | - |
 | 58. Bug report command and issue templates | 4/4 | In Progress | - |
-| 59. User guide | 0/TBD | Not started | - |
+| 59. User guide | 4/4 | In Progress | - |
 | 60. Several mounts: one process, per-root gate, log and lock | 0/TBD | Not started | - |
 | 61. Several mounts: GC cut, crash replay, unmount and root list | 0/TBD | Not started | - |
 | 62. Chunk-index layout measurement | 6/6 | In Progress | - |

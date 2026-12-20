@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
-current_phase: 58
-current_phase_name: Bug report command and issue templates
+current_phase: 59
+current_phase_name: User guide
 status: executing
-stopped_at: Completed 58-04-PLAN.md
-last_updated: "2026-12-20T03:17:00.567Z"
+stopped_at: Completed 59-04-PLAN.md
+last_updated: "2026-12-20T06:14:31.455Z"
 last_activity: 2026-12-20
-last_activity_desc: Phase 58 execution (all 4 plans done; phase verification next)
-state_head: cd9051184bdb7fd47bc11134a39bafe77ccb12ab
+last_activity_desc: Phase 59 execution (all 4 plans done; phase verification next)
+state_head: a551af761d7a6f0e2f47b98bb709b7d4e8df9618
 progress:
   total_phases: 6
   completed_phases: 1
-  total_plans: 21
-  completed_plans: 21
+  total_plans: 25
+  completed_plans: 25
   percent: 17
 ---
 
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-18)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 58 — Bug report command and issue templates
+**Current focus:** Phase 59 — User guide
 
 ## Current Position
 
-Phase: 58 (Bug report command and issue templates) — EXECUTING
-Plan: 4 of 4 complete (58-01, 58-02, 58-03, 58-04); next: phase verification
-Status: all plans of Phase 58 done on branch gsd/phase-58-bug-report (not pushed); RPT-01, RPT-02, RPT-03 complete
-Last activity: 2026-12-20 — 58-04 done (mount record in ctl/, mounts list with 24 option keys, in-process, Linux FUSE and FSKit checks; gates: clippy, macOS workspace tests, run.sh all, coverage 95.55 >= 95.00); 58-03 done (full store and stats parts, `--json`, fixed key list, final help text, failure-path privacy test; macOS and Linux Docker); 58-02 done (GitHub issue forms for a bug report and a feature request, RPT-03); 58-01 done (`slicefs report <store>`: build, OS, kernel, FUSE, variable names, store format, logical bytes, mount count; privacy test passes on macOS and in Linux Docker)
+Phase: 59 (User guide) — EXECUTING
+Plan: 4 of 4 complete (59-01, 59-02, 59-03, 59-04); next: phase verification, then the PR (closes #164 and #160)
+Status: Phase 59 in progress on branch gsd/phase-59-user-guide (not pushed)
+Last activity: 2026-12-20 — 59-04 done (docs-check index in CI, 13-page guide index, README guide and Report a bug links, bug form link; GUIDE-05); 59-03 done (troubleshooting.md with a CI-checked fact table, reporting-bugs.md, config.md trace bullet; GUIDE-03, GUIDE-04); 59-02 done (quick-start.md checked on Linux FUSE in run.sh quick-start, all and smoke; GUIDE-01); 59-01 done (commands.md checked against --help in CI; GUIDE-02)
 
 
 ## Performance Metrics
@@ -116,6 +116,10 @@ Last activity: 2026-12-20 — 58-04 done (mount record in ctl/, mounts list with
 | Phase 58 P02 | 5min | 2 tasks | 2 files |
 | Phase 58 P03 | 35min | 2 tasks | 5 files |
 | Phase 58 P04 | 95min | 3 tasks | 9 files |
+| Phase 59 P01 | 15min | 2 tasks | 3 files |
+| Phase 59 P02 | 25min | 3 tasks | 3 files |
+| Phase 59 P03 | 35min | 3 tasks | 5 files |
+| Phase 59 P04 | 20min | 2 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -234,6 +238,10 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 58]: 58-03: report takes report::Inputs {build, probe, env, branch_given}; ctl::mount_probe keeps Server::Unknown (mounts: unknown)
 - [Phase 58]: 58-04: mount record ctl/mount-<32 hex>.json (schema 1, typed words) written by start, rewritten by Started::record_run_facts, removed by stop before the lock; report lists records only under a held mounted.lock
 - [Phase 58]: 58-04: StartArgs.pools (record only; MountServices has no config); record enums give recorded: unreadable for an unknown word, unknown fields ignored
+- [Phase 59]: commands.md = af:plain intro + block generated from --help of all 27 paths; CI docs step in macos job (59-01)
+- [Phase 59]: quick-start.md is checked by scripts/docs-quick-start.py on Linux FUSE in run.sh quick-start, all and smoke; masks only Workers count, CAS bytes, Overall ratio (59-02)
+- [Phase 59]: troubleshooting.md quotes only source messages; fact table in docs/user/troubleshooting.facts, checked by docs-check facts in the CI docs step (W2) (59-03)
+- [Phase 59]: docs-check index keeps the guide index complete in CI; README links the guide and has a Report a bug section; bug form links reporting-bugs.md (59-04)
 
 ### Pending Todos
 
@@ -327,8 +335,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-20T03:17:00.163Z
-Stopped at: Completed 58-04-PLAN.md
+Last session: 2026-12-20T06:14:30.994Z
+Stopped at: Completed 59-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

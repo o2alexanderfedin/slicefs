@@ -4,6 +4,8 @@ SliceFS is a file system in Rust with deduplication: it stores each unique
 piece of data one time. You mount it with FUSE (Filesystem in Userspace) on
 Linux and macOS, and you use it as a normal POSIX file system.
 
+To start, read the [user guide](docs/user/README.md). The [quick start](docs/user/quick-start.md) shows how to make a store, mount it and see the dedup ratio. It uses a small number of commands.
+
 ## What it does
 
 - **Content-defined chunks.** SliceFS cuts file data into chunks with FastCDC (content-defined chunking).
@@ -103,6 +105,8 @@ The binary is `target/release/slicefs`. Cargo features of `slicefs-cli`:
 
 ## Quick start
 
+The page [docs/user/quick-start.md](docs/user/quick-start.md) shows all steps and the real output of each command.
+
 ```sh
 # With no --branch, the branch name is the host name; these examples use "main"
 export SLICEFS_BRANCH=main
@@ -136,6 +140,8 @@ SIGTERM, SIGINT or SIGHUP also stop a mount cleanly. At start, the mount
 prints its worker count, for example `Workers: 4 (default)`.
 
 ## Commands
+
+For each command and each option, see [docs/user/commands.md](docs/user/commands.md). A check in CI keeps that page the same as the `--help` output.
 
 | Command | What it does |
 |---|---|
@@ -298,6 +304,8 @@ User pages:
 
 - [docs/user/README.md](docs/user/README.md): the index of the user pages; store create, seed, mount, unmount, stats, rehash, S3 stores and exit codes
 - [docs/user/install.md](docs/user/install.md): install SliceFS (Homebrew, packages, Docker image, archives)
+- [docs/user/quick-start.md](docs/user/quick-start.md): the first steps: make a store, mount it, copy files, see the dedup ratio, unmount
+- [docs/user/commands.md](docs/user/commands.md): each command and option (the `--help` text)
 - [docs/user/roots.md](docs/user/roots.md): branches, tags and pins
 - [docs/user/refs-overview.md](docs/user/refs-overview.md): refs, leases, holds and journals
 - [docs/user/config.md](docs/user/config.md): flags, variables and the config file
@@ -305,6 +313,8 @@ User pages:
 - [docs/user/scrub.md](docs/user/scrub.md): check a store
 - [docs/user/upgrade.md](docs/user/upgrade.md): upgrade a store
 - [docs/user/machine-id.md](docs/user/machine-id.md): the machine id
+- [docs/user/troubleshooting.md](docs/user/troubleshooting.md): the messages of SliceFS and what to do
+- [docs/user/reporting-bugs.md](docs/user/reporting-bugs.md): how to report a bug: `slicefs report`, the mount messages, what not to paste
 
 Design pages:
 
@@ -320,6 +330,10 @@ Design pages:
 - [docs/design/composition-root.md](docs/design/composition-root.md): the composition root
 
 Research notes are in [docs/research/](docs/research/).
+
+## Report a bug
+
+To report a bug, run `slicefs report <store>`. Then open an issue with the bug report form. [docs/user/reporting-bugs.md](docs/user/reporting-bugs.md) tells you which facts to collect and what not to paste.
 
 ## License
 

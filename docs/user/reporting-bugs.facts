@@ -1,0 +1,33 @@
+# Fact table of docs/user/reporting-bugs.md
+
+Each fact of reporting-bugs.md is a copy of a part of the source code, of the
+help text of `slicefs report`, or of the bug form. Each row gives the source as
+path:line and a token: a literal part of the source. CI runs
+`python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md`
+(the docs step of the macos job). The check looks for the token in all of the
+cited file. The token must occur exactly one time in the file. The line number
+is only a hint for people. When the token is at another line, the check prints
+a note and does not fail. When a fact changes in the source, the check fails.
+Then update the page and this table in the same pull request.
+
+## Fact check
+
+| id | page | claim | source | token |
+|---|---|---|---|---|
+| R1 | docs/user/reporting-bugs.md | the report shows version, commit, OS, kernel, FUSE library and version | crates/slicefs-cli/src/cli.rs:552 | The report shows the SliceFS version and git commit, the OS and the |
+| R2 | docs/user/reporting-bugs.md | the report shows no file names, data, paths, ref names, host or user name, variable values | crates/slicefs-cli/src/cli.rs:557 | The report shows no file names, no file data, and no paths. It shows |
+| R3 | docs/user/reporting-bugs.md | no telemetry; the command only prints | crates/slicefs-cli/src/cli.rs:561 | SliceFS has no telemetry: this command only prints. It sends no data. |
+| R4 | docs/user/reporting-bugs.md | `--read-only` mounts and others are not in the list of mounts | crates/slicefs-cli/src/cli.rs:574 | Some mounts are not in the list of mounts: a mount with `--read-only`, |
+| R5 | docs/user/reporting-bugs.md | the line `mounts.scope: locked-only` | crates/slicefs-cli/src/cli.rs:577 | `mounts.scope: locked-only` tells you this. |
+| R6 | docs/user/reporting-bugs.md | `--json` prints the same facts as one JSON object | crates/slicefs-cli/src/cli.rs:579 | With `--json`, the command prints the same facts as one JSON object. |
+| R7 | docs/user/reporting-bugs.md | `SLICEFS_FUSE_TRACE` turns on the trace; `0` is off | crates/slicefs/src/fuse_callbacks.rs:47 | std::env::var_os("SLICEFS_FUSE_TRACE").is_some_and( |
+| R8 | docs/user/reporting-bugs.md | the variable is read one time, at the first request | crates/slicefs/src/fuse_callbacks.rs:41 | It is read once, at the first request. |
+| R9 | docs/user/reporting-bugs.md | an ENTRY and an EXIT line per request, to stderr under one global lock | crates/slicefs/src/fuse_callbacks.rs:43 | global lock, so with the lines on, every request of every worker writes |
+| R10 | docs/user/reporting-bugs.md | the trace lines are written with eprintln (stderr) | crates/slicefs/src/fuse_callbacks.rs:56 | eprintln!($($arg)*); |
+| R11 | docs/user/reporting-bugs.md | the lookup lines show the file name | crates/slicefs/src/fuse_callbacks.rs:400 | lookup: ENTRY parent={}, name={:?} |
+| R12 | docs/user/reporting-bugs.md | the mount writes its messages to stdout (no log file) | crates/slicefs/src/mount.rs:1503 | println!("Workers: {n_workers} ({how})"); |
+| R13 | docs/user/reporting-bugs.md | the bug form asks for the report output | .github/ISSUE_TEMPLATE/bug_report.yml:14 | label: Output of slicefs report |
+| R14 | docs/user/reporting-bugs.md | for 2.7 and older: version, OS, FUSE-T or libfuse version | .github/ISSUE_TEMPLATE/bug_report.yml:18 | (version 2.7 and older), give this data |
+| R15 | docs/user/reporting-bugs.md | the form fields steps, expected, actual, logs | .github/ISSUE_TEMPLATE/bug_report.yml:25 | label: Steps to reproduce |
+| R16 | docs/user/reporting-bugs.md | the privacy checkbox | .github/ISSUE_TEMPLATE/bug_report.yml:59 | label: Private data |
+| R17 | docs/user/reporting-bugs.md | for 2.7 and older, the output of `slicefs --version` | .github/ISSUE_TEMPLATE/bug_report.yml:18 | the output of `slicefs --version` |
