@@ -63,6 +63,28 @@ impl Error {
             _ => None,
         }
     }
+
+    /// A copy of the error, for each caller that gets it (an error of an
+    /// upload thread, or of a fetch that many lookups share): the kind, the
+    /// call and the text stay.
+    pub(crate) fn copy(&self) -> Error {
+        let store = |s: &StoreError| StoreError::with(s.kind, s.op, s.to_string());
+        match self {
+            Error::Store(s) => Error::Store(store(s)),
+            Error::Unfinished(s) => Error::Unfinished(store(s)),
+            Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), io.to_string())),
+            Error::LeaseLost => Error::LeaseLost,
+            Error::NameTaken => Error::NameTaken,
+            Error::BranchBusy => Error::BranchBusy,
+            Error::CollectorBusy => Error::CollectorBusy,
+            Error::Stopped => Error::Stopped,
+            Error::NotFound => Error::NotFound,
+            Error::Corrupt(t) => Error::Corrupt(t.clone()),
+            Error::Missing(id) => Error::Missing(*id),
+            Error::BadInput(t) => Error::BadInput(t.clone()),
+            Error::Busy(d) => Error::Busy(*d),
+        }
+    }
 }
 
 pub(crate) fn bad(why: &str) -> Error {

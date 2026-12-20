@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use storage_engine::{Collected, CollectOptions, Error, Result, Store};
+use storage_engine::{Collected, CollectOptions, Error, IndexBuild, Result, Store};
 
 use crate::lease::Sink;
 use crate::stop::StopSignal;
@@ -168,6 +168,23 @@ fn worked(c: &Collected) -> bool {
     c.packs > 0 || c.copied > 0 || c.expired > 0 || c.tombstones > 0 || c.skipped > 0
 }
 
+/// Adds what a round did with the store index to the sums of a run: a run
+/// that built once says so; else the last round says why it built nothing.
+/// The damaged index objects are a state: the most that one round counted.
+fn add_index(all: &mut Collected, c: &Collected) {
+    all.index_shards += c.index_shards;
+    all.index_merged += c.index_merged;
+    all.index_deleted += c.index_deleted;
+    all.index_damaged = all.index_damaged.max(c.index_damaged);
+    all.index_keep_full |= c.index_keep_full;
+    all.index_uncovered += c.index_uncovered;
+    all.index_errors += c.index_errors;
+    all.index_lost_runs += c.index_lost_runs;
+    if all.index != IndexBuild::Built {
+        (all.index, all.index_deltas) = (c.index, c.index_deltas);
+    }
+}
+
 /// Runs rounds of `collector` until one does nothing, at most [`MOST_ROUNDS`], and then for
 /// `stay` more (a round that does nothing waits `Tuning::poll` first). Each
 /// round says one line. A busy collector says [`BUSY_NOTE`] and counts as a
@@ -197,6 +214,7 @@ pub fn run_rounds(collector: &dyn Collector, store: &Store, opts: &CollectOption
                 all.tombstones += c.tombstones;
                 all.skipped += c.skipped;
                 (all.damaged, all.missing) = (c.damaged, c.missing);
+                add_index(&mut all, &c);
                 !worked(&c)
             }
         };

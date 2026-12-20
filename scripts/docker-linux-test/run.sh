@@ -12,7 +12,7 @@
 #        scripts/docker-linux-test/run.sh raw-names   (D-4: a tag mount and a branch mount show raw byte names and a raw symlink target (find, ls, cat, readlink, stat); a new raw name on the branch mount is refused; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh tar-view   (OBJ-07: mount --root TAG --tar shows one file whose SHA-256 equals root tar; tar -tf lists it, dd reads at offsets match, a write and a tag with no view are refused; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh fixture-v11   (FMT-01: the format-11 fixture of v2.6.0, each ref mounted read-only from a copy, sha256sum -c and the MANIFEST listing; by hand, and in CI through all and smoke)
-#        scripts/docker-linux-test/run.sh old-binaries [store-dir]   (#719: the release binaries v2.6.0 and v2.7.0 on a copy of a store of this build with a record in badcopy/; the host downloads each tar with gh and checks it against its line of the release SHA256SUMS first; by hand, not in CI; see old-binaries.sh)
+#        [INDEXED=1] scripts/docker-linux-test/run.sh old-binaries [store-dir]   (Phase 57 and #719: the release binaries v2.6.0 and v2.7.0 on a copy of a store of this build with a store index in sindex/ (INDEXED=1: also a delta of a commit of this build) and a record in badcopy/; the host downloads each tar with gh and checks it against its line of the release SHA256SUMS first; by hand, not in CI; see old-binaries.sh)
 #        scripts/docker-linux-test/run.sh seed-root   (D-4: the seed facts tests as root, with the device test (mknod) and the raw-name case that APFS refuses; by hand)
 #        scripts/docker-linux-test/run.sh cli-test <test-file> [test-args ...]   (one test file of slicefs-cli, for example the Linux-only fuse_mount_tests or sigterm_mount_tests; the arguments after the name go to the test binary; by hand)
 #        scripts/docker-linux-test/run.sh bigwrite [size-MiB ...]   (#98 memory check; by hand, not in CI)
@@ -46,7 +46,7 @@ RUN=(docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt appar
   -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry
   -v "$HERE":/dk:ro -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e BW_KEEP -e BW_QUIET_REF -e SLICEFS_WORKERS
   -e POOL_BENCH_QUICK -e POOL_BENCH_N -e POOL_BENCH_ROUNDS -e POOL_BENCH_EXTRA -e POOL_BENCH_SNAP -e POOL_BENCH_WORKERS
-  -e COVERAGE_FLOOR -e COVERAGE_REPORT_ONLY -e CARGO_BUILD_JOBS -e SLICEFS_CRASH_SEEDS -e SLICEFS_CRASH_SEED slicefs-fusetest unshare -m --propagation private)
+  -e COVERAGE_FLOOR -e COVERAGE_REPORT_ONLY -e CARGO_BUILD_JOBS -e SLICEFS_CRASH_SEEDS -e SLICEFS_CRASH_SEED -e INDEXED slicefs-fusetest unshare -m --propagation private)
 case "${1:-all}" in
   smoke) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs && /dk/roots-smoke.sh /target/debug/slicefs && /dk/tag-cache.sh /target/debug/slicefs && /dk/raw-names.sh /target/debug/slicefs && /dk/tar-view.sh /target/debug/slicefs && /dk/fixture-v11.sh /target/debug/slicefs' ;;
   test)  "${RUN[@]}" bash -c 'cargo test -q --workspace && rm -rf /tmp/fuser && cp -r vendor/fuser /tmp/fuser && cd /tmp/fuser && cargo test -q --lib' ;;
@@ -57,7 +57,8 @@ case "${1:-all}" in
   tar-view) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/tar-view.sh /target/debug/slicefs' ;;
   fixture-v11) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/fixture-v11.sh /target/debug/slicefs' ;;
   old-binaries)
-    # The old-binary probe of the records of bad copies (#719): the release binaries
+    # The old-binary probe of the store index (Phase 57) and of the records of
+    # bad copies (#719): the release binaries
     # run only in the container, on a store copy in /tmp. The host step needs gh
     # and shasum. Each tar must have exactly one line in the SHA256SUMS of its
     # release and must match it, else this mode exits 1 before any run. The

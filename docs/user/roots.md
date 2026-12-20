@@ -316,7 +316,8 @@ Run the collector with `slicefs gc <store> [--grace SECS] [--name-grace SECS] [-
 1. It runs the expiry pass.
 2. It ends the lease of each branch whose writer is dead on this machine. Only the proof of the same boot counts. A lease of an earlier boot stays, also when the machine id is the same. The collector ends that lease after `expire` (15 minutes).
 3. It runs rounds of the collector until one round does nothing, at most 16 rounds. With `--for`, it then runs rounds for that number of seconds more.
-4. It prints the size of all packs before and after.
+4. It prints one line about the store index.
+5. It prints the size of all packs before and after.
 
 A round frees the packs that no ref and no lease reaches. It also copies the live part of a pack that is one fifth dead to a new pack, and puts small packs together.
 
@@ -326,6 +327,7 @@ The output looks like this:
 expiry: no ended ref
 gc: freed 1 packs, 540 bytes; copied 0 bytes; expired 0; names freed 3; damaged 0; missing 0; skipped 0
 gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+store index: built 1 shards, merged 0 deltas, deleted 0 old index objects
 store disk usage: before 203556 bytes (3 packs), after 203016 bytes (2 packs)
 ```
 
@@ -340,6 +342,33 @@ The first line is `expiry: removed <n> ended ref(s)` when the expiry pass delete
 | `damaged` | The packs that do not read. |
 | `missing` | The live objects that no pack has. |
 | `skipped` | 1 when a name was made or changed while the round read the names. The round then deleted no pack. The next round tries again. |
+
+The store index is a list of each object and the pack that has it. With an index, a branch open does not read the table of each pack. Only the collector builds the index. The first collector round on a store with no index builds it. A round runs in `slicefs gc`, and in a writable mount with `--gc-interval`. A delta is a small index object for new packs. A later round merges the deltas into a new index.
+
+A round builds a new index in these cases:
+
+- The store has no index that reads.
+- The round deleted packs.
+- The deltas hold one eighth or more of the bytes of the index.
+- There are 64 deltas or more.
+- A pack has objects that the index and the deltas do not name. A writer that writes no delta makes such packs. An example is a v2.6.0 or v2.7.0 binary. Until the new build, each branch open that needs these objects reads the table of each pack.
+
+After all rounds, the command prints one `store index:` line:
+
+| Line | What it means |
+|---|---|
+| `store index: built <n> shards, merged <m> deltas, deleted <k> old index objects` | A round wrote a new index in `<n>` parts (shards). It merged `<m>` deltas. Then it deleted the `<k>` objects of the deltas and of the older index. |
+| `store index: no build, the index is up to date` | The store has an index, and there is no delta. The index names a place of each object in each pack. |
+| `store index: no build, <m> new deltas are below the rebuild limit` | The store has an index. The `<m>` deltas are too few or too small for a new build. |
+| `store index: no build, a newer SliceFS version wrote the index` | This version does not know the form of the index. It does not change or delete it. |
+| `store index: no build, no build number is free` | An index key has the last build number. No new index can get a number. |
+| `store index: no build, the index build is off` | The collector does not build the index. |
+| `store index: no build, no round of the collector ran` | No round got to the index step. For example, another collector ran. |
+| `store index: no build` | The index step of the round failed before it decided if a build was necessary. See the end of the line. |
+
+A round with no build can delete an older index that an earlier round did not delete. Then the line ends with `; deleted <k> old index objects`. When an index object does not read, the line ends with `; <d> damaged index objects kept`. These objects stay in the store.
+
+When the index step of a round fails (for example, a write of an index object or of a local scratch file fails), the line ends with `; the index step failed in <n> rounds, the next round tries again`. The index only helps to find objects. Thus the round still deletes the packs that it chose, and the exit status does not change.
 
 - `--grace SECS` is the time between the choice of a pack and its delete. The default is 0.
 - `--name-grace SECS` is the time that a deleted name stays taken, on the clock of the process. The default is 24 hours. A new process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. The process runs for that time (use `--for SECS`). Or you give a smaller value.

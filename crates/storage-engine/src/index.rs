@@ -31,20 +31,20 @@ use storage::{ErrorKind, Result, Scratch};
 const ENTRY: usize = ID + 21;
 /// The entries of a block.
 const BLOCK: usize = 64;
-const HASH: usize = 16;
+pub(crate) const HASH: usize = 16;
 const FULL: usize = BLOCK * ENTRY + HASH;
 /// The bytes of one write of a run.
 const WRITE: usize = 256 << 10;
 /// The bytes of a fence page: its ids, zeros, and the hash of the bytes
 /// before the hash.
-const PAGE: usize = 4096;
+pub(crate) const PAGE: usize = 4096;
 /// The ids of a fence page.
 const FAN: usize = (PAGE - HASH) / ID;
 /// The bits of the filter for each id that a run can get.
-const BITS: u64 = 10;
-const PROBES: u64 = 7;
+pub(crate) const BITS: u64 = 10;
+pub(crate) const PROBES: u64 = 7;
 /// The bits of a filter part: the bytes of a page before its hash.
-const PART_BITS: u64 = ((PAGE - HASH) * 8) as u64;
+pub(crate) const PART_BITS: u64 = ((PAGE - HASH) * 8) as u64;
 
 /// The RAM margin of #227 (an owner value; Phase 47 research flag): the
 /// structural peak of the index at 10 times the ids is at most this times
@@ -117,7 +117,7 @@ fn parts(most: u64) -> u64 {
 /// The filter part of an id: a range of its first 8 digest bytes, read as a
 /// big-endian number. The ids of a run come in order, so for ids of one tag
 /// the part never goes down.
-fn part_of(id: &ObjectId, parts: u64) -> u64 {
+pub(crate) fn part_of(id: &ObjectId, parts: u64) -> u64 {
     let prefix = u64::from_be_bytes(id.0[1..9].try_into().expect("8 bytes"));
     ((u128::from(prefix) * u128::from(parts)) >> 64) as u64
 }
@@ -125,7 +125,7 @@ fn part_of(id: &ObjectId, parts: u64) -> u64 {
 /// The bits of an id in its filter part: the byte and the mask. Double
 /// hashing on other bytes than those of the part. An id is a hash, so its
 /// own bytes are random.
-fn probes(id: &ObjectId) -> impl Iterator<Item = (usize, u8)> + use<> {
+pub(crate) fn probes(id: &ObjectId) -> impl Iterator<Item = (usize, u8)> + use<> {
     let (a, b) = (u64_at(&id.0, 9), u64_at(&id.0, 17) | 1);
     (0..PROBES).map(move |i| {
         let bit = a.wrapping_add(b.wrapping_mul(i)) % PART_BITS;
@@ -315,7 +315,7 @@ impl PageCache {
     /// the lock. On a miss `load` reads the page with no lock held, and `f`
     /// runs after the page is in the cache. A page that is larger than the
     /// budget is not kept.
-    fn with<R>(&self, key: Key, load: impl FnOnce() -> Result<Arc<[u8]>>, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+    pub(crate) fn with<R>(&self, key: Key, load: impl FnOnce() -> Result<Arc<[u8]>>, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
         let mut p = self.pages.lock().unwrap();
         if let Some(page) = p.get(key) {
             return Ok(f(page));
@@ -354,7 +354,7 @@ impl PageCache {
     }
 
     /// The bytes of the pages that the cache holds.
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.pages.lock().unwrap().bytes
     }
 }

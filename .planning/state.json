@@ -6,7 +6,7 @@
     {
       "number": "57",
       "name": "Branch open at scale",
-      "status": "pending"
+      "status": "in_progress"
     },
     {
       "number": "58",
@@ -36,8 +36,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step (verify)",
-    "reason": "Phase 6 of 6 · 0% · ready to verify"
+    "label": "Advance to the next step",
+    "reason": "Phase 1 of 6 · 17% · executing"
   },
-  "updated_at": "2026-12-18T12:03:28.028Z"
+  "updated_at": "2026-12-19T21:53:13.335Z"
 }

@@ -33,7 +33,7 @@ slicefs store create [OPTIONS] <STORE>
 The store gets three settings. These settings are fixed for the life of the store:
 
 - `--hash NAME` sets the hash of the object IDs: `blake3-256` (the default) or `sha256`.
-- `--chunk-profile MIN/AVG/MAX` sets the FastCDC chunk sizes (the sizes of the content-defined chunks) in KiB. Each value is a power of two, and `MAX` is at most 16384 (16 MiB). The default is `4/8/32`.
+- `--chunk-profile MIN/AVG/MAX` sets the FastCDC chunk sizes (the sizes of the content-defined chunks) in KiB. Each value is a power of two, and `MAX` is at most 16384 (16 MiB). The default is `4/8/32`. Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A profile with a MIN of 1024 or more gives one object for each chunk. Such a store has about one object for each such chunk. Thus it has many more objects than a store with the default profile for the same data.
 - `--boundary-salt random|HEX` sets a salt for the cut points of the metadata trees: `random`, or 64 lowercase hex digits. The default is no salt.
 
 To change the hash or the chunk profile later, copy the store with [`slicefs rehash`](#copy-a-store-slicefs-rehash).

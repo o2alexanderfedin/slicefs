@@ -12,8 +12,9 @@
 //!
 //! ```text
 //! head       64 B   magic "slfssnap", format u32 (11), hash tag u8, role u8
-//!                   (0 here; see below), 2 zero bytes, page size u32, 44
-//!                   zero bytes
+//!                   (0 here; see below), a version u8 (0, but 1 for role
+//!                   3: the version of a store index run), 1 zero byte,
+//!                   page size u32, 44 zero bytes
 //! node pages        sorted by node id; an entry is id 33, kind u8,
 //!                   length u32, the bytes of the node
 //! [node index pages, only when the node pages are above the top limit]
@@ -49,7 +50,13 @@
 //!
 //! The same form holds the pack-list objects of commits (D-10,
 //! `pack_list.rs`). The role byte of the head tells the kind: 0 a snapshot
-//! object (this text), 1 the index of a pack list, 2 a page of a pack list.
+//! object (this text), 1 the index of a pack list, 2 a page of a pack list,
+//! 3 a run of the store index (`store_index.rs`).
+//! Role 4 ([`ROLE_INDEX_FILTER`]) is the filter of a run of the store index;
+//! it is not in this form (`store_index.rs` has its bytes and its reader).
+//! A run has a version byte in the head ([`INDEX_RUN_VERSION`]). A run of
+//! another version gives no tail hash for any role, so this build reads it as
+//! damage: the index falls back, and the collector keeps it.
 //! The tail has no role byte; the tail hash covers the head, so an open finds
 //! the role as the one whose head gives the hash ([`SnapshotReader::role`]).
 //! A reader of a snapshot commit refuses an object of another role.
@@ -169,8 +176,22 @@ pub const ROLE_SNAP: u8 = 0;
 pub const ROLE_LIST_INDEX: u8 = 1;
 /// The role of a page object of a pack list (`pack_list.rs`).
 pub const ROLE_LIST_PAGE: u8 = 2;
+/// The role of a run object of the store index (`store_index.rs`, D1): the
+/// location part holds the places of the objects of one shard, the
+/// dictionary part the packs that they name, and the node part is empty.
+pub const ROLE_INDEX_RUN: u8 = 3;
+/// The role of a filter object of the store index (`store_index.rs`, D1, D5):
+/// the filter of one base shard. It is not a snapshot-form object: its bytes
+/// are filter pages and a tail of its own, with this role byte in it.
+pub const ROLE_INDEX_FILTER: u8 = 4;
+/// The version of the form of a run of the store index, in the head of each
+/// role-3 object. Any later change of the run form needs a read path or a
+/// conversion for every older version (the store rule since v2.6.0).
+pub const INDEX_RUN_VERSION: u8 = 1;
 /// The place of the role byte in the head.
 const H_ROLE: usize = 13;
+/// The place of the version byte in the head (0 for the roles 0 to 2).
+const H_VERSION: usize = 14;
 
 /// The head of an object: all its bytes follow from the hash tag, the role
 /// and the page size.
@@ -180,6 +201,9 @@ fn head_of(tag: u8, role: u8, page_bytes: usize) -> [u8; HEAD] {
     head[8..12].copy_from_slice(&FORMAT.to_le_bytes());
     head[12] = tag;
     head[H_ROLE] = role;
+    if role == ROLE_INDEX_RUN {
+        head[H_VERSION] = INDEX_RUN_VERSION;
+    }
     head[16..20].copy_from_slice(&(page_bytes as u32).to_le_bytes());
     head
 }
@@ -289,6 +313,8 @@ pub struct SnapshotBuilder {
     locs: Sorter<PACK_REC>,
     loc_n: u64,
     peak: usize,
+    /// The role byte of the head ([`ROLE_SNAP`] unless [`SnapshotBuilder::with_role`]).
+    role: u8,
 }
 
 impl SnapshotBuilder {
@@ -313,9 +339,16 @@ impl SnapshotBuilder {
             locs,
             loc_n: 0,
             peak: 0,
+            role: ROLE_SNAP,
         };
         b.note(b.add_ram());
         Ok(b)
+    }
+
+    /// Makes the object one of another role (a run of the store index).
+    pub fn with_role(mut self, role: u8) -> Self {
+        self.role = role;
+        self
     }
 
     fn note(&mut self, bytes: usize) {
@@ -382,7 +415,7 @@ impl SnapshotBuilder {
 
     /// Writes the object to a spool file and gives it with its key.
     pub fn finish(self) -> Result<Spool> {
-        let SnapshotBuilder { hasher, cfg, origin, parent, work, data, data_len, nodes, node_n, locs, loc_n, mut peak } =
+        let SnapshotBuilder { hasher, cfg, origin, parent, work, data, data_len, nodes, node_n, locs, loc_n, mut peak, role } =
             self;
         let mut note = |bytes: usize| peak = peak.max(bytes);
         let node_sort = cfg.sort::<NODE_REC>();
@@ -436,7 +469,7 @@ impl SnapshotBuilder {
         let spool_dir = Arc::new(TmpDir::new(&parent)?);
         let (path, w) = scratch(&spool_dir, "snapshot")?;
         let mut out = Out::new(w, hasher, &cfg)?;
-        let head = head_of(hasher.tag(), ROLE_SNAP, cfg.page_bytes);
+        let head = head_of(hasher.tag(), role, cfg.page_bytes);
         out.put(&head)?;
         let mut roots: Vec<Root> = Vec::with_capacity(3);
 
@@ -989,7 +1022,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
             check.update(&tail[..T_HASH]);
             check.finalize().as_bytes()[..16] == tail[T_HASH..T_MAGIC]
         };
-        let role = [ROLE_SNAP, ROLE_LIST_INDEX, ROLE_LIST_PAGE].into_iter().find(|r| hashes(*r)).ok_or_else(bad)?;
+        let role = [ROLE_SNAP, ROLE_LIST_INDEX, ROLE_LIST_PAGE, ROLE_INDEX_RUN].into_iter().find(|r| hashes(*r)).ok_or_else(bad)?;
         if first == len && buf[..HEAD] != head_of(hasher.tag(), role, page_bytes) {
             return Err(bad());
         }
@@ -1028,8 +1061,8 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
         self.cache.as_ref().map_or(0, crate::snap_file::PageCache::bytes)
     }
 
-    /// The role of the object: [`ROLE_SNAP`], [`ROLE_LIST_INDEX`] or
-    /// [`ROLE_LIST_PAGE`].
+    /// The role of the object: [`ROLE_SNAP`], [`ROLE_LIST_INDEX`],
+    /// [`ROLE_LIST_PAGE`] or [`ROLE_INDEX_RUN`].
     pub fn role(&self) -> u8 {
         self.role
     }
@@ -1427,5 +1460,59 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> NodeIds<'_, R> {
     #[allow(clippy::should_implement_trait, reason = "a fallible cursor: next gives a Result, so it is not an Iterator")]
     pub fn next(&mut self) -> Result<Option<ObjectId>> {
         Ok(self.r.advance(&mut self.c)?.map(|(id, _, _)| id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_core::hash::DEFAULT_HASHER;
+
+    /// The bytes of an object of one location, of `role`.
+    fn object(role: u8) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SnapshotCfg { page_bytes: 4096, ..SnapshotCfg::default() };
+        let origin = Origin { writer: WriterId(1), num: 2 };
+        let mut b = SnapshotBuilder::new(dir.path(), DEFAULT_HASHER, cfg, origin).unwrap().with_role(role);
+        let loc = Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 };
+        b.add_location(DEFAULT_HASHER.id(b"a"), DEFAULT_HASHER.id(b"pack"), 4096, loc).unwrap();
+        let spool = b.finish().unwrap();
+        let mut bytes = vec![0u8; spool.len as usize];
+        spool.read_at(0, &mut bytes).unwrap();
+        bytes
+    }
+
+    fn open(bytes: &[u8]) -> Result<u8> {
+        let read = |off: u64, buf: &mut [u8]| -> Result<()> {
+            buf.copy_from_slice(&bytes[off as usize..off as usize + buf.len()]);
+            Ok(())
+        };
+        Ok(SnapshotReader::open(read, bytes.len() as u64, DEFAULT_HASHER)?.role())
+    }
+
+    /// A run of the store index has the version byte 1 in its head; the other
+    /// roles have 0 there, as before. A run of another version, with a tail
+    /// hash that fits it, does not read: this build does not know its form.
+    #[test]
+    fn a_run_has_a_version_byte_and_another_version_does_not_read() {
+        for role in [ROLE_SNAP, ROLE_LIST_INDEX, ROLE_LIST_PAGE] {
+            let b = object(role);
+            assert_eq!((b[H_ROLE], b[H_VERSION]), (role, 0));
+            assert_eq!(open(&b).unwrap(), role);
+        }
+        let mut run = object(ROLE_INDEX_RUN);
+        assert_eq!((run[H_ROLE], run[H_VERSION]), (ROLE_INDEX_RUN, INDEX_RUN_VERSION));
+        assert_eq!(open(&run).unwrap(), ROLE_INDEX_RUN);
+        // Version 2, with the tail hash of the changed head.
+        run[H_VERSION] = 2;
+        let at = run.len() - TAIL;
+        let roots_start = u64_at(&run[at..], 16) as usize;
+        let mut check = blake3::Hasher::new();
+        check.update(&run[..HEAD]);
+        check.update(&run[roots_start..at]);
+        check.update(&run[at..at + T_HASH]);
+        let hash = check.finalize();
+        run[at + T_HASH..at + T_MAGIC].copy_from_slice(&hash.as_bytes()[..16]);
+        assert!(matches!(open(&run), Err(Error::Store(e)) if e.kind == storage::ErrorKind::Corrupt));
     }
 }

@@ -11,14 +11,16 @@ use std::path::Path;
 use crate::header::FORMAT_FILE;
 
 /// The directories that the engine makes when it opens a directory store,
-/// `local` for its scratch space, and `badcopy` for the records of bad copies
-/// (#719). The engine makes `badcopy` with its first record only, so a store
-/// has it or not, and no open requires it ([`has_engine_spaces`]).
-pub const STORE_DIRS: [&str; 10] = ["pack", "snap", "name", "lease", "gc", "branch", "moved", "temp", "local", "badcopy"];
+/// `local` for its scratch space, `sindex` for the names of the store index,
+/// and `badcopy` for the records of bad copies (#719). The engine makes
+/// `sindex` and `badcopy` with their first key write only, so a store has
+/// them or not, and no open requires them ([`has_engine_spaces`]).
+pub const STORE_DIRS: [&str; 11] = ["pack", "snap", "name", "lease", "gc", "branch", "moved", "temp", "local", "sindex", "badcopy"];
 
 /// The entries of [`STORE_DIRS`] that a store can lack and still be a store:
-/// the scratch space, and the folder of the records of bad copies.
-const OPTIONAL_DIRS: [&str; 2] = ["local", "badcopy"];
+/// the scratch space, the folder of the store index, and the folder of the
+/// records of bad copies.
+const OPTIONAL_DIRS: [&str; 3] = ["local", "sindex", "badcopy"];
 
 /// The first line of the `FORMAT` file in `dir` (the header of an older
 /// SliceFS), from at most 256 bytes of the file. `None` when the file is not
@@ -77,7 +79,7 @@ pub fn only_engine_entries(dir: &Path) -> std::io::Result<bool> {
 }
 
 /// True when `dir` has each space directory that the engine makes when it
-/// opens a store (the [`STORE_DIRS`] but `local` and `badcopy`). An open of
+/// opens a store (the [`STORE_DIRS`] but `local`, `sindex` and `badcopy`). An open of
 /// such a directory makes no new directory in it. For `store create`: a store with
 /// one more entry of its user (for example `.DS_Store` of macOS) is still a
 /// store.
@@ -193,6 +195,9 @@ mod tests {
         std::fs::create_dir(d.path().join("name")).unwrap();
         std::fs::write(d.path().join("lock-name"), b"").unwrap();
         assert!(only_engine_entries(d.path()).unwrap());
+        // The folder of the store index and its lock file are engine entries.
+        std::fs::create_dir(d.path().join("sindex")).unwrap();
+        std::fs::write(d.path().join("lock-sindex"), b"").unwrap();
         // The folder of the records of bad copies and its lock file are
         // engine entries.
         std::fs::create_dir(d.path().join("badcopy")).unwrap();
@@ -210,11 +215,11 @@ mod tests {
         assert!(only_engine_entries(&d.path().join("missing")).is_err());
     }
 
-    /// A store has the engine spaces when it has each one but `local` and
-    /// `badcopy`: a store of an older build has no `badcopy/`, and it stays a
-    /// store.
+    /// A store has the engine spaces when it has each one but `local`,
+    /// `sindex` and `badcopy`: a store of an older build has no `sindex/` and
+    /// no `badcopy/`, and it stays a store.
     #[test]
-    fn a_store_has_the_engine_spaces_with_or_without_the_bad_copy_folder() {
+    fn a_store_has_the_engine_spaces_with_or_without_the_index_and_bad_copy_folders() {
         let d = tempfile::tempdir().unwrap();
         assert!(!has_engine_spaces(d.path()));
         for dir in ["pack", "snap", "name", "lease", "gc", "branch", "moved"] {
@@ -223,7 +228,10 @@ mod tests {
         }
         assert!(!has_engine_spaces(d.path()), "temp is missing");
         std::fs::create_dir(d.path().join("temp")).unwrap();
-        assert!(has_engine_spaces(d.path()), "no badcopy/ and no local/");
+        assert!(has_engine_spaces(d.path()), "no sindex/ and no local/");
+        std::fs::create_dir(d.path().join("sindex")).unwrap();
+        assert!(has_engine_spaces(d.path()), "with sindex/");
+        assert!(STORE_DIRS.contains(&"sindex"));
         std::fs::create_dir(d.path().join("badcopy")).unwrap();
         assert!(has_engine_spaces(d.path()), "with badcopy/");
         assert!(STORE_DIRS.contains(&"badcopy"));

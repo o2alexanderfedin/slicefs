@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
-current_phase: 62
-current_phase_name: Chunk-index layout measurement
-status: verifying
-stopped_at: Completed 62-06-PLAN.md
-last_updated: "2026-12-18T12:03:29.285Z"
-last_activity: 2026-12-18
-last_activity_desc: Phase 62 execution started
-state_head: b8790e7d8c7cedb7c688ab14e6278daf2ff131fb
+current_phase: 57
+current_phase_name: Branch open at scale
+status: executing
+stopped_at: Completed 57-11-PLAN.md
+last_updated: "2026-12-19T21:53:16.966Z"
+last_activity: 2026-12-19
+last_activity_desc: Phase 57 execution (57-01..11 done)
+state_head: 936948f9db024f405c3f5fca92a4141d75f19eeb
 progress:
   total_phases: 6
-  completed_phases: 0
-  total_plans: 6
-  completed_plans: 6
-  percent: 0
+  completed_phases: 1
+  total_plans: 17
+  completed_plans: 17
+  percent: 17
 ---
 
 # Project State
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-18)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 62 — Chunk-index layout measurement
+**Current focus:** Phase 57 — Branch open at scale
 
 ## Current Position
 
-Phase: 62 (Chunk-index layout measurement) — EXECUTING
-Plan: 6 of 6
-Status: Phase complete — ready for verification
-Last activity: 2026-12-18 — Phase 62 execution started
+Phase: 57 (Branch open at scale) — EXECUTING
+Plan: 11 of 11 complete (57-01..11); next: phase verification of 57
+Status: Phase 57 executed and verified (61 of 62 must-haves; the 1 docs gap is fixed); coverage gate passed: 3,113 of 3,113 tests, workspace 95.53
+Last activity: 2026-12-19 — 57-11 done (GC rebuilds the store index for packs that the base and deltas do not name, owner answer of 2026-12-20; v2.6.0 and v2.7.0 on a real index with a delta: 16 of 16 steps ok; store-index.md is the design page as built; macOS and Linux tests pass; coverage gate stopped at the #712 watchdog, no number)
 
 
 ## Performance Metrics
@@ -102,6 +102,16 @@ Last activity: 2026-12-18 — Phase 62 execution started
 | Phase 62 P04 | 11min | 3 tasks | 10 files |
 | Phase 62 P05 | 92 min | 3 tasks | 4 files |
 | Phase 62 P06 | 40 min | 2 tasks | 1 files |
+| Phase 57 P02 | 50min | 3 tasks | 12 files |
+| Phase 57 P03 | 20min | 2 tasks | 3 files |
+| Phase 57 P04 | 60min | 3 tasks | 5 files |
+| Phase 57 P05 | 54min | 3 tasks | 11 files |
+| Phase 57 P06 | 55min | 3 tasks | 12 files |
+| Phase 57 P07 | 90min | 3 tasks | 12 files |
+| Phase 57 P08 | 150min | 3 tasks | 16 files |
+| Phase 57 P09 | 3h | 4 tasks | 11 files |
+| Phase 57 P10 | 30min | 3 tasks | 3 files |
+| Phase 57 P11 | 145min | 4 tasks | 12 files |
 
 ## Accumulated Context
 
@@ -192,6 +202,28 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 62]: IDX-02 not marked complete by 62-02: bench part only; runs (62-05) and doc (62-06) come later
 - [Phase 62]: 62-04: IDX-03 not marked complete; bench part only, runs (62-05) and doc (62-06) come later
 - [Phase 62]: Capped cases of 62-05 run with --shards none; the cap rule is unchanged
+- [Phase 57]: 57-02: large_seals_in_flight default stays 2; the file writer lock WINDOW (chunk-store file.rs:163) keeps one big-chunk upload at a time, so no slot value changes the first commit; D14 input in 57-02-SUMMARY
+- [Phase 57]: 57-03: --chunk-profile help and docs state the large-chunk rule (1 MiB (1024 KiB) or more = own object); no speed claim, BOPEN-05 open
+- [Phase 57]: 57-05: owner answered 2026-12-18: manifest value = version byte 1, bits byte, 2^bits shards of 82 bytes (little endian); an unknown version is no manifest for a reader (full refresh) and the collector keeps it and every run; key number = build number (newest + 1); a later version change needs a read path or conversion for each older version
+- [Phase 57]: 57-05: a lost index run marks its shard dead for its handle; a newer manifest gives a new handle; resolve, pin and relocate list the manifest keys once more before the full refresh; a lazy writer ends lazy mode at its first full refresh
+- [Phase 57]: 57-06: role-3 runs and deltas carry a version byte (head byte 14 = 1); the filter (role 4) is its own form (4 KiB pages with BLAKE3 short hash, 68-byte tail with version 1, magic slfsfilt); owner to confirm these one-way bytes before 57-08 turns the build on
+- [Phase 57]: 57-06: the filter part is part_of over the digest with the shard bits shifted out (measured 0.86% false maybe at 10 bits/id, 0.82% derived)
+- [Phase 57]: 57-06: delta key value is empty; deltas are read newest first by origin number; an indexed open makes 2 value LISTs (manifest and delta keys)
+- [Phase 57]: 57-07: Tuning::background_uploads on by default (A/B: 13308 vs 29608 ms at +40 ms, jobs 1, 2 slots); BOPEN-05 not met at default slots (1.88 / 4.30); 8 slots give 0.70 / 1.40 - slot default is an owner decision
+- [Phase 57]: 57-08: GC rebuilds the store index by D7 (no base, a doomed pack, deltas at 1/8 of base run bytes or 64 keys); index_build on by default (D8)
+- [Phase 57]: 57-08: GC lists index keys before the pack list; manifest last; then removes merged delta keys and older manifest keys, then objects that read as index objects and no live commit names
+- [Phase 57]: 57-08: a round with no build still removes an older base left by an interrupted round
+- [Phase 57]: 57-07 owner answer 2026-12-19: large upload slots = max(2, 32 MiB / max_object) (Tuning::large_seal_bytes_in_flight; large_seals_in_flight is an Option override that wins); 8 slots for 4 MiB chunks, 2 for 16 MiB, 32 for 1 MiB; A/B at +40 ms: 0.59 [0.52-0.72] jobs 1, 1.07 [1.06-1.38] jobs 4; BOPEN-05 met
+- [Phase 57]: 57-09: every commit and tag of a writer that found a manifest writes one delta; tag writers too (D12 read as written)
+- [Phase 57]: 57-09: index_keys_max 640; deltas of a handle share one scratch file (one open file); RAM of deltas at most about 50 MiB
+- [Phase 57]: 57-09: a lookup reads the filter tail once and only its 4 KiB filter page; runs read by ranges; single flight for each page
+- [Phase 57]: 57-09: adopt_older keeps the indexed path (R15); a GC round keeps at most 10,000 delta keys
+- [Phase 57]: 2026-12-19: origin/develop merged into phase 57 (#718/#721 journal shared sync, #722/#726 docs, #719 bad copies #723/#725/#726); sindex/ and badcopy/ are both lazy spaces (made by the first key write)
+- [Phase 57]: 2026-12-19: #719 rule applied to the store index: the index build skips a known bad copy when the id has another copy (with only bad copies it names the first); a lazy branch open reads the badcopy/ records (one LIST), so a put does not dedup to a recorded bad copy that the index names
+- [Phase 57]: 57-10: BOPEN-02 and BOPEN-03 proved through App and the v2.6.0 fixture; BOPEN-01 not marked: branch open flat (6 requests at 103 to 40,007 packs), root create bounded but not equal (19 / 22-24 / 24 / 26); owner decision
+- [Phase 57]: 57-10 findings: an old writer's packs stay out of the index after a gc ('up to date', full read at each lazy open, F1); a hit proof reads the whole pack table (F2); scrub does not report a damaged index object (F3)
+- [Phase 57]: 57-11: GC also rebuilds the store index when a listed pack has an object that the base and the deltas do not name (owner 2026-12-20); coverage from the pack dictionaries of the runs and deltas, no layout change
+- [Phase 57]: 57-11: an object counts as covered when any durable place is in a named pack; places of a live writer do not count; the delta keys are listed again when packs are left
 
 ### Pending Todos
 
@@ -217,6 +249,8 @@ None.
 - v2.6 close: tag ruleset 29175082 is disabled (owner decision 2026-12-14). It stays off until the owner enables it.
 - v2.7 close: READ-01 is partly met and accepted by the owner (73 syscalls per MiB against 24-32); the rest is in #657. The cold-read CPU target of about 1 ms per MiB is not met.
 - v2.7 close: open flakes #683, #659, #665; no v2.7 phase has a VERIFICATION.md.
+- Phase 57 (57-10): owner decisions open. (1) BOPEN-01: the branch open is flat, `root create` is bounded but not equal at about 100 and 5,000 packs (accept, or first make the hit proof read cheaper, F2). (2) F1: the index does not name packs of a writer with no delta (v2.6.0/v2.7.0 or `store_index` off) after a gc that says "up to date"; rebuild in that case, or keep D7.
+- (resolved) 57-11 coverage gate: #712 fixed by #732; the slot wait of large uploads fixed by e7c9b7b0; the gate passed at 95.53
 
 ### Roadmap Evolution
 
@@ -283,8 +317,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-18T12:03:29.237Z
-Stopped at: Completed 62-06-PLAN.md
+Last session: 2026-12-19T21:53:16.750Z
+Stopped at: Completed 57-11-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

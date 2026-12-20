@@ -92,9 +92,10 @@ backends. The store root is the store directory, or `PREFIX/` of a store
 | Name | What it holds |
 |---|---|
 | `pack/<h2>/<hex>` | All packs of the store: small packs, ordinary packs and one-entry packs (see "Object classes" below). |
-| `snap/<h2>/<hex>` | The snapshot metadata objects (#281) and the pack-list objects of commits (#515). |
+| `snap/<h2>/<hex>` | The snapshot metadata objects (#281), the pack-list objects of commits (#515), and the objects of the store index (#709). |
 | `name/`, `lease/`, `gc/`, `branch/`, `moved/` | The values. The names and the key text are the same as in format 10. A `moved/` key is the `<hex>` of a pack (in format 10 it was `<writer>/<num>-<len>`). |
 | `badcopy/<pack hex>-<object hex>` | The records of bad copies (#719). There is one key for each copy that scrub found bad. The key is the key of the pack, `-`, and the ID of the object. Each part has 66 hex characters (133 characters in all). The value is empty. The engine makes the folder and its lock file `lock-badcopy` when it writes the first record, not when it opens a store. Thus a store can have no `badcopy/` folder. A writer reads all records when it opens and at each full refresh. After that, a put gives no hit on such a copy. An index build uses such a copy only when the store has no other copy of the object. The collector removes the record of a pack that is gone. Rehash does not copy the records. Releases v2.6.0 and v2.7.0 do not read the folder, and they do not change it (tested with `scripts/docker-linux-test/old-binaries.sh`). |
+| `sindex/m-<n:016x>`, `sindex/d-<hex>-<len:016x>` | The keys of the store index (#709). There is one manifest key for each build of the collector. There is one delta key for each commit of a writer that found a manifest. The objects that the keys name are in `snap/`. The folder is optional. The first key write makes the folder and its lock file `lock-sindex`. A store with no `sindex/` folder reads each pack table. Releases v2.6.0 and v2.7.0 do not read the folder, and they do not change it (tested with `scripts/docker-linux-test/old-binaries.sh`). See [store-index.md](store-index.md). |
 | the tag `sys/format` in `name/` | The header, as in format 10. The header has no new key. |
 
 - `<hex>` is the lowercase hex of the 33-byte tagged id. It has 66
@@ -527,6 +528,8 @@ The role byte of the head (offset 13) tells its kind:
 | --- | --- | --- | --- |
 | 2 | a page | the dictionary part; the node and the location parts are empty | pack key 33, pack length `u64` (41 bytes), sorted by pack key |
 | 1 | an index | the node part; the location and the dictionary parts are empty | one entry for each page, in the order of the packs: a node entry with id = the first pack key of the page (33), kind 0, length `u32` = 49, and these 49 bytes: the key of the page object 33, its length `u64`, its count of packs `u64` |
+
+Role 3 is a run or a delta of the store index. It has the same form, with version 1 in head byte 14. Role 4 is a filter of the store index. A filter has its own form: a tail of 68 bytes and the magic `slfsfilt`. [store-index.md](store-index.md) gives their bytes.
 
 - A list with one page is that page alone. A list with more pages is its
   index. An empty list has no object.
@@ -1713,6 +1716,7 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
     the test process (with no mount), in `cargo test --workspace` on Linux and on macOS.
   - `scripts/docker-linux-test/fixture-v11.sh` mounts each ref of the
     fixture read-only with Linux FUSE.
+- The objects and keys of the store index (#709) are optional. A store without them reads each pack table. Releases v2.6.0 and v2.7.0 keep them. Each later change of their bytes needs a read path or a conversion, as for each other part of format 11. See [store-index.md](store-index.md).
 
 ## Format policy
 

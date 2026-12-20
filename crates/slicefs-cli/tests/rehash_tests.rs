@@ -2205,14 +2205,21 @@ fn copy_and_compare(store: &Path, paths: &[&str]) -> PathBuf {
     dst
 }
 
+/// A new store (`store create`, no ref at all) at `<dir>/store`.
+fn new_empty_store() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    new_store(dir.path());
+    dir
+}
+
 /// A new store (`store create`, no ref at all): the dry-run and the real run
 /// work. The copy is an empty store with the new hash: done, no ref, and
 /// `root list`, `stats` and `scrub` read it.
 #[test]
 fn a_new_empty_store_copies_to_an_empty_store() {
     let app = common::app(None);
-    let dir = TempDir::new().unwrap();
-    let store = new_store(dir.path());
+    let dir = new_empty_store();
+    let store = dir.path().join("store");
     let dst = copy_path(&store);
     let files = tree(&store);
     let dry = rehash(&store, "sha256", true);
@@ -2233,10 +2240,9 @@ fn a_new_empty_store_copies_to_an_empty_store() {
     assert!(again.contains("is done already"), "{again}");
 }
 
-/// Pins only, and a deleted name in its grace time: the tag `T` is pinned,
-/// then deleted. The copy has the pin only.
-#[test]
-fn a_store_with_pins_only_copies() {
+/// A store of `tag_only_store` whose tag `T` is pinned, then deleted: a pin
+/// only, and a deleted name in its grace time.
+fn pins_only_store() -> TempDir {
     let app = common::app(None);
     let dir = tag_only_store();
     let store = dir.path().join("store");
@@ -2245,14 +2251,22 @@ fn a_store_with_pins_only_copies() {
     refs.pin(t.commit_key(), &t, None, None, fresh(1_700_000_000_000, 7)).unwrap();
     drop(refs);
     slicefs_cli::roots::delete(&app, &store, "T", false, false).unwrap();
+    dir
+}
+
+/// Pins only, and a deleted name in its grace time: the tag `T` is pinned,
+/// then deleted. The copy has the pin only.
+#[test]
+fn a_store_with_pins_only_copies() {
+    let dir = pins_only_store();
+    let store = dir.path().join("store");
     assert_eq!(kept(&store).iter().map(|i| i.kind).collect::<Vec<_>>(), vec![RefKind::Pin], "one pin, and T in its grace time");
     copy_and_compare(&store, &TAG_ONLY_FILES);
 }
 
-/// Branches of another host only (no branch of this host): the copy has the
-/// same branches, and no branch of this host.
-#[test]
-fn a_store_with_branches_of_other_hosts_only_copies() {
+/// A store of `tag_only_store` with two branches of other hosts (clones of
+/// `T`), and `T` deleted: no branch of this host.
+fn other_hosts_store() -> TempDir {
     let app = common::app(None);
     let dir = tag_only_store();
     let store = dir.path().join("store");
@@ -2262,6 +2276,15 @@ fn a_store_with_branches_of_other_hosts_only_copies() {
     refs.clone_ref(&t, RefKind::Branch, Some("other-host-b"), fresh(1_700_000_000_000, 9)).unwrap();
     drop(refs);
     slicefs_cli::roots::delete(&app, &store, "T", false, false).unwrap();
+    dir
+}
+
+/// Branches of another host only (no branch of this host): the copy has the
+/// same branches, and no branch of this host.
+#[test]
+fn a_store_with_branches_of_other_hosts_only_copies() {
+    let dir = other_hosts_store();
+    let store = dir.path().join("store");
     assert_eq!(kept_names(&store).len(), 2);
     assert!(scan_store(&store).head.is_none(), "no branch of this host");
     let dst = copy_and_compare(&store, &TAG_ONLY_FILES);
@@ -2297,13 +2320,11 @@ fn temp_with_data(store: &Path, expires: Option<u64>, n: u8) -> RefInfo {
     kept(store).into_iter().find(|i| i.engine_name == temp.engine_name).unwrap()
 }
 
-/// Tags, pins, branches of other hosts, a deleted name in its grace time, and
-/// two temporary branches with data that no other ref has (one with no end
-/// time, one that is expired), with no branch of this host. Both temporary
-/// branches are copied with their data: an expired one too, so the copy
-/// loses nothing (the expiry pass of the copy removes it, as in the source).
-#[test]
-fn a_store_with_mixed_refs_and_no_host_branch_copies() {
+/// A store of `tag_only_store` with tags, a pin, a branch of another host, a
+/// deleted name in its grace time, and two temporary branches with data that
+/// no other ref has (one with no end time, one that is expired), with no
+/// branch of this host. Gives the two temporary branches too.
+fn mixed_no_host_store() -> (TempDir, RefInfo, RefInfo) {
     let app = common::app(None);
     let dir = tag_only_store();
     let store = dir.path().join("store");
@@ -2318,6 +2339,18 @@ fn a_store_with_mixed_refs_and_no_host_branch_copies() {
     slicefs_cli::roots::delete(&app, &store, "gone", false, false).unwrap();
     let live = temp_with_data(&store, None, 14);
     let expired = temp_with_data(&store, Some(1), 18);
+    (dir, live, expired)
+}
+
+/// Tags, pins, branches of other hosts, a deleted name in its grace time, and
+/// two temporary branches with data that no other ref has (one with no end
+/// time, one that is expired), with no branch of this host. Both temporary
+/// branches are copied with their data: an expired one too, so the copy
+/// loses nothing (the expiry pass of the copy removes it, as in the source).
+#[test]
+fn a_store_with_mixed_refs_and_no_host_branch_copies() {
+    let (dir, live, expired) = mixed_no_host_store();
+    let store = dir.path().join("store");
     assert_eq!(kept_names(&store).len(), 6, "T, T2, a pin, a branch and two temporary branches");
     let dst = copy_and_compare(&store, &TAG_ONLY_FILES);
     for temp in [&live, &expired] {
@@ -2328,15 +2361,23 @@ fn a_store_with_mixed_refs_and_no_host_branch_copies() {
     }
 }
 
-/// A temporary branch with data that no other ref has, kept with `root keep`
-/// (it is a branch now): the copy has the branch and its data.
-#[test]
-fn a_store_with_a_kept_temporary_branch_copies() {
+/// A store of `tag_only_store` with a temporary branch with data that no
+/// other ref has, kept with `root keep` as the branch `kept`.
+fn kept_temp_store() -> TempDir {
     let app = common::app(None);
     let dir = tag_only_store();
     let store = dir.path().join("store");
     let temp = temp_with_data(&store, None, 19);
     slicefs_cli::roots::keep(&app, &store, &temp.id.to_string(), Some("kept"), false).unwrap();
+    dir
+}
+
+/// A temporary branch with data that no other ref has, kept with `root keep`
+/// (it is a branch now): the copy has the branch and its data.
+#[test]
+fn a_store_with_a_kept_temporary_branch_copies() {
+    let dir = kept_temp_store();
+    let store = dir.path().join("store");
     let kept_src = kept(&store).into_iter().find(|i| i.engine_name == "kept").expect("the kept branch");
     assert_eq!(kept_src.kind, RefKind::Branch);
     let dst = copy_and_compare(&store, &TAG_ONLY_FILES);
@@ -2344,11 +2385,9 @@ fn a_store_with_a_kept_temporary_branch_copies() {
     assert_eq!(ref_file_bytes(&dst, &kept_dst, "temp.bin"), ref_file_bytes(&store, &kept_src, "temp.bin"));
 }
 
-/// The branch of this host with another tree than the tag, beside other
-/// branches, tags and pins: the old path (the switch on the branch of this
-/// host) keeps working, and the head of the copy has the new head commit.
-#[test]
-fn a_store_with_mixed_refs_and_a_host_branch_copies() {
+/// A store of `tag_only_store` with the branch of this host (a clone of `T`
+/// with the file `host.bin`), a branch of another host and a pin.
+fn mixed_host_store() -> TempDir {
     let app = common::app(None);
     let dir = tag_only_store();
     let store = dir.path().join("store");
@@ -2361,6 +2400,16 @@ fn a_store_with_mixed_refs_and_a_host_branch_copies() {
     let fs = open_fs(&store);
     write_file(&fs, 1, "host.bin", &data(23, 50 << 10));
     close_fs(fs);
+    dir
+}
+
+/// The branch of this host with another tree than the tag, beside other
+/// branches, tags and pins: the old path (the switch on the branch of this
+/// host) keeps working, and the head of the copy has the new head commit.
+#[test]
+fn a_store_with_mixed_refs_and_a_host_branch_copies() {
+    let dir = mixed_host_store();
+    let store = dir.path().join("store");
     let dst = copy_and_compare(&store, &TAG_ONLY_FILES);
     let old = scan_store(&store).head.expect("a head");
     let new = scan_store(&dst).head.expect("a head in the copy");
@@ -2845,4 +2894,189 @@ mod rehash_crash {
         assert!(report.contains("is done already"), "{report}");
         assert!(copy_writer(&dst, &common::branch()).is_none(), "the rerun ends the dead lease");
     }
+}
+
+/// The keys of the store index of `store`: (manifest keys, delta keys). The
+/// folder `sindex/` is made by the first key write.
+fn index_keys(store: &Path) -> (usize, usize) {
+    let Ok(dir) = std::fs::read_dir(store.join("sindex")) else { return (0, 0) };
+    let names: Vec<String> = dir.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    (names.iter().filter(|n| n.starts_with("m-")).count(), names.iter().filter(|n| n.starts_with("d-")).count())
+}
+
+/// The files under `snap/` and `pack/` of `store`.
+fn object_files(store: &Path) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
+    let list = |d: &str| -> BTreeSet<PathBuf> {
+        let mut out = BTreeSet::new();
+        let mut todo = vec![store.join(d)];
+        while let Some(dir) = todo.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for e in entries {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    todo.push(p);
+                } else {
+                    out.insert(p);
+                }
+            }
+        }
+        out
+    };
+    (list("snap"), list("pack"))
+}
+
+/// The index states of a store for the rule "rehash always works". `None`
+/// is the state of the other tests of this file.
+#[derive(Clone, Copy, Debug)]
+enum IndexState {
+    /// One collector round built the index.
+    Complete,
+    /// A complete index, then a commit by a writer with `store_index` off
+    /// (as a writer of v2.6.0 or v2.7.0): packs that no delta names.
+    Partial,
+    /// A complete index, then some bytes of its run object changed.
+    Damaged,
+}
+
+/// The kept refs and the head of `store`: what a store state is made of.
+fn shape(store: &Path) -> (Vec<(RefKind, String)>, bool) {
+    (kept_names(store), scan_store(store).head.is_some())
+}
+
+/// Puts `store` into the index state `state`. The index is built by one
+/// round of the collector as `slicefs gc` runs it ([`collect_now`]), not by
+/// the whole command: the expiry pass of `slicefs gc` would remove the
+/// expired temporary branch of one store state. The refs and the head of the
+/// store stay as they were.
+fn with_index(store: &Path, state: IndexState) {
+    let refs = shape(store);
+    let (snaps, _) = object_files(store);
+    let c = collect_now(store);
+    assert_eq!(c.index, storage_engine::IndexBuild::Built, "the round builds the index: {c:?}");
+    assert_eq!(index_keys(store), (1, 0), "one manifest key and no delta key");
+    let (after, _) = object_files(store);
+    let made: Vec<PathBuf> = after.difference(&snaps).cloned().collect();
+    assert_eq!(made.len(), 2, "one shard: a run and a filter: {made:?}");
+    match state {
+        IndexState::Complete => {}
+        IndexState::Partial => {
+            let (_, packs) = object_files(store);
+            let app = common::app_with(storage_engine::Tuning { store_index: false, ..storage_engine::Tuning::default() });
+            let (io, log) = slicefs_cli::open::store_io_on_branch(&app, store, &common::branch(), None, None).unwrap();
+            let io = Arc::new(Mutex::new(io));
+            let mut meta = common::load_attached_with(store, io.clone(), &log);
+            meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
+            let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+            write_file(&fs, 1, "partial.bin", &data(57, 60 << 10));
+            close_fs(fs);
+            assert_eq!(index_keys(store), (1, 0), "the writer with the index off writes no delta");
+            assert!(object_files(store).1.len() > packs.len(), "the writer added packs that the index does not name");
+        }
+        IndexState::Damaged => {
+            // The run is the object of the two with no filter tail
+            // (`slfsfilt`).
+            let run = made
+                .iter()
+                .find(|p| {
+                    let b = std::fs::read(p).unwrap();
+                    !b.windows(8).any(|w| w == b"slfsfilt")
+                })
+                .expect("the run object");
+            let mut bytes = std::fs::read(run).unwrap();
+            let mid = bytes.len() / 2;
+            for b in &mut bytes[mid..mid + 8] {
+                *b ^= 0xFF;
+            }
+            std::fs::write(run, &bytes).unwrap();
+        }
+    }
+    assert_eq!(shape(store), refs, "the index state keeps the refs and the head");
+}
+
+/// The rule "rehash always works", on `store` with an index: around the
+/// dry run, `record` and `same_store` (with scrub of the source) and the tree
+/// of the files show no change, and the dry run makes no new store and no
+/// index folder; the real run copies (`copy_and_compare` with no path: every
+/// kept ref keeps its files); the copy has no store index until its first gc.
+fn rehash_with_index(store: &Path) {
+    let before = record(store);
+    let files = tree(store);
+    rehash(store, "sha256", true);
+    same_store(&before, store);
+    assert_eq!(tree(store), files, "the dry run changes no file");
+    let dst = copy_and_compare(store, &[]);
+    assert!(!dst.join("sindex").exists(), "the copy has no store index until its first gc");
+}
+
+/// A store state of the rule "rehash always works": its name and its
+/// builder.
+type State = (&'static str, fn() -> TempDir);
+
+/// Runs `check` on each `(name, build)` in its own thread, and fails with the
+/// names of the states that fail.
+fn each_state(states: Vec<State>, check: &(dyn Fn(&Path) + Sync)) {
+    std::thread::scope(|s| {
+        let runs: Vec<_> = states
+            .into_iter()
+            .map(|(name, build)| {
+                let h = std::thread::Builder::new()
+                    .name(name.to_owned())
+                    .spawn_scoped(s, move || {
+                        let dir = build();
+                        check(&dir.path().join("store"));
+                    })
+                    .unwrap();
+                (name, h)
+            })
+            .collect();
+        let failed: Vec<&str> = runs.into_iter().filter_map(|(name, h)| h.join().is_err().then_some(name)).collect();
+        assert!(failed.is_empty(), "the store states that failed: {failed:?}");
+    });
+}
+
+/// The owner rule "rehash always works", with a complete store index: on each
+/// store state of the tests above (a new empty store, tags only, pins only
+/// with a name in its grace time, branches of other hosts only, mixed refs
+/// with no branch of this host and with an expired temporary branch, a kept
+/// temporary branch, mixed refs with the branch of this host, every kind of
+/// ref, and the rich store of edits), one round of the collector builds the
+/// index, and then `rehash --dry-run` and `rehash` work (see
+/// [`rehash_with_index`]).
+#[test]
+fn rehash_works_with_a_complete_index_on_each_store_state() {
+    let states: Vec<State> = vec![
+        ("new-empty", new_empty_store),
+        ("tags-only", tag_only_store),
+        ("pins-only", pins_only_store),
+        ("other-hosts", other_hosts_store),
+        ("mixed-no-host", || mixed_no_host_store().0),
+        ("kept-temp", kept_temp_store),
+        ("mixed-host", mixed_host_store),
+        ("many-refs", many_refs_store),
+        ("rich", || rich_store(None, None)),
+    ];
+    each_state(states, &|store| {
+        with_index(store, IndexState::Complete);
+        rehash_with_index(store);
+    });
+}
+
+/// The owner rule "rehash always works", with a partial and with a damaged
+/// store index (see [`IndexState`]), on the rich store of edits and on the
+/// store with every kind of ref: `rehash --dry-run` and `rehash` work, the
+/// dry run changes nothing, and the copy reads back.
+#[test]
+fn rehash_works_with_a_partial_or_damaged_index() {
+    let states: Vec<State> = vec![
+        ("rich-partial", || rich_store(None, None)),
+        ("many-refs-partial", many_refs_store),
+        ("rich-damaged", || rich_store(None, None)),
+        ("many-refs-damaged", many_refs_store),
+    ];
+    each_state(states, &|store| {
+        let name = std::thread::current().name().unwrap_or_default().to_owned();
+        let state = if name.ends_with("-partial") { IndexState::Partial } else { IndexState::Damaged };
+        with_index(store, state);
+        rehash_with_index(store);
+    });
 }

@@ -5,14 +5,20 @@
 //!   answers a round of the collector.
 //! - A full pack is uploaded by the thread that filled it, with no lock held.
 //!   Until it is durable, its objects are read from RAM. At most
-//!   [`crate::Tuning::seals_in_flight`] packs are in this state.
+//!   [`crate::Tuning::seals_in_flight`] packs of many objects are in this state,
+//!   and at most [`crate::Tuning::large_slots`] one-entry packs of
+//!   large objects (two separate counts). With
+//!   [`crate::Tuning::background_uploads`] a one-entry pack is uploaded by a
+//!   thread of the writer, and the put returns when the pack is sealed (#709).
 //! - A pack name is sent one time. After an unclear answer the pack gets a new
 //!   number.
 //! - Each put belongs to a generation. A commit starts a new one, and when it
 //!   worked, the older ones need no protection of their own any more.
 //!
 //! The caller calls [`Writer::renew`] each [`crate::Tuning::renew`], also while
-//! other calls run. No thread is made here.
+//! other calls run. The only threads made here are the upload threads of
+//! [`crate::Tuning::background_uploads`]: at most `large_slots()`,
+//! ended when the writer closes or drops.
 
 use crate::bad_copies::BadCopies;
 use crate::dedup::{BaseLookup, DedupMap};
@@ -25,13 +31,14 @@ use crate::fetch::{Fetched, Fetching};
 use crate::reader::{Decode, Gaps, Places, Reader, read_located_into};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
+use crate::store_index::{DeltaLog, IndexCfg, Opened, Probe, StoreIndex};
 use crate::store::{Refs, SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
 use pools::PooledBuf;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
@@ -42,6 +49,17 @@ enum Place {
     Lease,
     /// The record of a branch without its lease.
     Branch(Branch),
+}
+
+/// What [`Writer::load_pack`] did with a pack.
+enum Loaded {
+    /// The pack gives no hit: it is gone or damaged, or the collector named it
+    /// and this writer did not note it.
+    No,
+    /// Its table was read before.
+    Known,
+    /// Its table was read now and its entries are in the index of places.
+    Fresh,
 }
 
 struct Held {
@@ -157,6 +175,9 @@ struct Sealed {
     at: Arc<HashMap<ObjectId, u32>>,
     /// A thread uploads it now. When it is false, the last upload failed.
     busy: bool,
+    /// A one-entry pack of a large object: it counts against
+    /// [`Tuning::large_slots`], not against `seals_in_flight`.
+    large: bool,
 }
 
 /// The full packs that are not durable yet.
@@ -167,14 +188,27 @@ struct Flight {
     packs: Vec<Sealed>,
     /// The buffer of the last pack that went out, empty. The next open pack
     /// uses it, so the memory of a pack is made once and not for each pack.
-    /// Packs in flight and the spare are at most `seals_in_flight`, so with
-    /// the two open packs (small and ordinary) they are at most
-    /// `2 + seals_in_flight` buffers. A new try
-    /// of a pack writes a copy with a new origin (see `Writer::write_pack`):
+    /// Packs of many objects in flight and the spare are at most
+    /// `seals_in_flight`, so with the two open packs (small and ordinary) they
+    /// are at most `2 + seals_in_flight` buffers, and the one-entry packs of
+    /// large objects are at most `large_slots()` buffers more, each of
+    /// at most `max_object + ENTRY + TAIL` bytes. A new try
+    /// of a pack writes a copy with a new origin (see `Core::write_pack`):
     /// one more buffer for each such try while it runs. Each open pack and each
     /// sealed pack also have their map of places (`at`), of at most
     /// `pack_objects` ids each.
     spare: Vec<u8>,
+    /// The sealed large packs that wait for an upload thread
+    /// ([`Tuning::background_uploads`]). Each one is in `packs` too, busy.
+    queue: VecDeque<Job>,
+    /// The upload threads that wait for a job.
+    idle: usize,
+    /// The upload threads end: the writer closes or drops.
+    stop: bool,
+    /// The first error of an upload thread since the last `flush`. Each put
+    /// gives it (a copy), and the next `flush` gives it and clears it. The
+    /// pack of that upload stays sealed: a later flush uploads it again.
+    failed: Option<Error>,
 }
 
 /// A sealed pack that one thread uploads.
@@ -228,8 +262,9 @@ pub struct Writer {
     id: WriterId,
     /// The key of the lease or of the branch.
     key: String,
-    /// Lock order: `tag`, then `listing`, then `open`, then `flight`, then
-    /// `held`, then `state`. A backend call runs with none of `open`,
+    /// Lock order: `tag`, then `listing`, then `open`, then `flight` (of
+    /// `core`), then the thread list of `uploads`, then `held`, then `state`
+    /// (of `core`). A backend call runs with none of `open`,
     /// `flight` and `state` held. `held` is held only across the calls on the lease record itself
     /// (its swap, and its read after a swap with an unknown result): the record
     /// has one chain of versions. No other backend call (the tag of a publish)
@@ -243,16 +278,16 @@ pub struct Writer {
     /// T-49-21), and no other commit of this writer moves the head between.
     listing: Mutex<()>,
     open: Mutex<Opens>,
-    flight: Mutex<Flight>,
-    /// Tells that a sealed pack ended its upload, or failed.
-    slot: Condvar,
+    /// `flight`, `state` and the condvars, which the upload threads share.
+    core: Arc<Core>,
+    /// The upload threads of large packs ([`Tuning::background_uploads`]).
+    uploads: Uploads,
     /// A put waits for a free upload slot with no time limit (see
     /// [`Writer::wait_for_slots`]).
     slot_backpressure: AtomicBool,
     /// The turns in which a put waited for a free upload slot.
     slot_waits: AtomicU64,
     held: Mutex<Held>,
-    state: Mutex<State>,
     /// The journal lock of a branch writer (see [`crate::BranchLog`]). Row 1 of
     /// the liveness proof holds only while a live lease keeps its flock, so the
     /// writer keeps it as long as it lives.
@@ -267,17 +302,173 @@ pub struct Writer {
     /// The base snapshots of a lean writer (D-9 of Phase 49): a put that the
     /// map does not find looks there. It holds no lock over a read.
     bases: Option<BaseLookup>,
+    /// True while this writer is lazy: a branch open found a store index and
+    /// read no pack table (`open_marked`). Its index of places then has what
+    /// the writer put and loaded, and a miss is not proof that an object is
+    /// absent: a read, a pin and a relocate go on to the store index and then
+    /// to the full [`Writer::refresh`], which ends the lazy mode.
+    lazy: AtomicBool,
+    /// The store index of a lazy writer. The lock covers the handle only, and
+    /// a lookup runs with no lock held. A newer manifest replaces the handle;
+    /// the full refresh takes it away.
+    sindex: Mutex<Option<Arc<StoreIndex>>>,
+    /// The lookups that found a run of the store index gone or damaged.
+    index_lost: AtomicU64,
+    /// The deltas of the store index that commits and tags wrote.
+    delta_writes: AtomicU64,
+    /// The deltas that failed (counted; the commit went on).
+    delta_errors: AtomicU64,
+    /// The branch opens that found more delta keys than
+    /// `Tuning::index_keys_max` and read all pack tables.
+    index_full_opens: AtomicU64,
+}
+
+/// The parts of a writer that an upload uses. The upload threads of large
+/// packs ([`Tuning::background_uploads`], #709) share it with the writer, so
+/// they need no `Writer`.
+struct Core {
+    store: Store,
+    id: WriterId,
+    flight: Mutex<Flight>,
+    /// Tells that a sealed pack ended its upload, or failed.
+    slot: Condvar,
+    /// Wakes an idle upload thread: a job is queued, or the threads stop. It
+    /// is not on the store clock: an idle thread waits for work, not for time.
+    work: Condvar,
+    state: Mutex<State>,
+    /// True when this writer writes a delta of the store index at each commit
+    /// and tag (D12: the store had a manifest at the open, and
+    /// `Tuning::store_index` is on). It does not change after the open.
+    delta_on: AtomicBool,
+    /// The entries of the packs that this writer stored since its last
+    /// commit, for its next delta. Its lock is taken with no other lock held.
+    delta: Mutex<DeltaLog>,
+}
+
+/// The upload threads of the one-entry packs of large objects
+/// ([`Tuning::background_uploads`]): at most `large_slots()`, each
+/// started when a queued pack finds no idle thread. Dropped (or
+/// [`Uploads::stop`]): no thread takes a new job, each one ends its upload,
+/// and all are joined.
+struct Uploads {
+    core: Arc<Core>,
+    threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// The upload threads that live now.
+    live: Arc<AtomicUsize>,
+}
+
+impl Uploads {
+    /// Queues a sealed large pack for the threads. The caller holds the lock
+    /// of `fl`. Starts a thread when no idle thread is there and fewer than
+    /// `large_slots()` live. Gives the job back when no thread can
+    /// start and none lives: the caller uploads it itself.
+    fn give(&self, job: Job, fl: &mut Flight) -> Option<Job> {
+        fl.queue.push_back(job);
+        let mut threads = lock(&self.threads);
+        // A thread that ended is no thread for the queue.
+        threads.retain(|t| !t.is_finished());
+        if fl.queue.len() > fl.idle && threads.len() < self.core.store.t.large_slots() {
+            let core = self.core.clone();
+            let live = self.live.clone();
+            live.fetch_add(1, Ordering::SeqCst);
+            let started = std::thread::Builder::new().name("slicefs-upload".into()).spawn(move || {
+                let _gone = Gone(&live);
+                core.serve();
+            });
+            match started {
+                Ok(h) => threads.push(h),
+                Err(_) => {
+                    self.live.fetch_sub(1, Ordering::SeqCst);
+                    if threads.is_empty() {
+                        return fl.queue.pop_back();
+                    }
+                }
+            }
+        }
+        drop(threads);
+        self.core.work.notify_all();
+        None
+    }
+
+    /// Ends the threads: each one ends the upload that it runs, and takes no
+    /// new job. A queued pack stays sealed; what no commit has goes with the
+    /// writer.
+    fn stop(&self) {
+        lock(&self.core.flight).stop = true;
+        self.core.work.notify_all();
+        let threads = std::mem::take(&mut *lock(&self.threads));
+        for t in threads {
+            // A thread that panicked has ended too.
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for Uploads {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Ends an upload whose write panicked (a backend client, an `expect`) as a
+/// failed upload (WR-01 of the phase 57 review): the pack is no longer busy,
+/// an upload thread keeps an error in `Flight::failed`, and the waiters wake.
+/// Without it a flush, a commit and the unmount wait for the pack for ever.
+/// It does nothing when the upload ends with no panic.
+struct Unwound<'a> {
+    core: &'a Core,
+    seq: u64,
+    background: bool,
+}
+
+impl Drop for Unwound<'_> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let mut fl = lock(&self.core.flight);
+        if let Some(s) = fl.packs.iter_mut().find(|s| s.seq == self.seq) {
+            s.busy = false;
+            s.num = None;
+        }
+        if self.background && fl.failed.is_none() {
+            fl.failed = Some(Error::Store(storage::StoreError::with(ErrorKind::Io, "upload", "the upload of a pack panicked")));
+        }
+        drop(fl);
+        self.core.slot.notify_all();
+    }
+}
+
+/// Counts an upload thread down when it ends, on each path.
+struct Gone<'a>(&'a AtomicUsize);
+
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Places for Writer {
     fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
-        let st = self.state();
-        let found = st.index.find(id)?;
-        Ok(found.map(|l| (st.packs[l.pack as usize], l)))
+        match self.local_place(id)? {
+            Some(found) => Ok(Some(found)),
+            None if self.lazy.load(Ordering::Relaxed) => self.resolve(id),
+            None => Ok(None),
+        }
     }
 
-    fn relocate(&self, _gone: &[PackName]) -> Result<bool> {
-        // The collector may have moved them: the list shows the new packs.
+    fn relocate(&self, gone: &[PackName]) -> Result<bool> {
+        // The collector may have moved them. A lazy writer follows the
+        // moved/ records to the packs that have the objects now, and reads
+        // their tables. When no record answers, the list shows the new packs.
+        if self.lazy.load(Ordering::Relaxed) {
+            if self.follow_moved(gone)? {
+                return Ok(true);
+            }
+            // No record answers: a round after the open can have a new index
+            // (one LIST of its keys). Then the list of all packs.
+            self.newer_index()?;
+        }
         self.refresh()?;
         Ok(true)
     }
@@ -487,6 +678,11 @@ impl Writer {
         w.own = own;
         // Only after the lease is there: see A7 of the protocol.
         w.refresh()?;
+        // D12: a store with a manifest gets the deltas of the tags of this
+        // writer too (one LIST of the manifest key).
+        if store.t.store_index && crate::store_index::has_manifest(store)? {
+            w.core.delta_on.store(true, Ordering::Relaxed);
+        }
         Ok(w)
     }
 
@@ -530,6 +726,13 @@ impl Writer {
     /// a put of a new object does.
     pub fn open_lean(store: &Store, snaps: &[SnapName]) -> Result<Writer> {
         let mut w = Self::open_bare(store)?;
+        // D12, as `Writer::open` (WR-02 of the phase 57 review): `slicefs
+        // seed` writes its tag with this writer, and a store with a manifest
+        // gets the delta of that tag (one LIST of the manifest key), so a
+        // branch of the tag opens lazy and finds the seeded objects.
+        if store.t.store_index && crate::store_index::has_manifest(store)? {
+            w.core.delta_on.store(true, Ordering::Relaxed);
+        }
         // #719: the bad copies that scrub recorded: a hit of the map skips them.
         store.load_bad_copies()?;
         // Only after the lease is there: the lease, then `gc/state`, then the
@@ -674,8 +877,41 @@ impl Writer {
         let place = Place::Branch(record);
         let mut w = Self::new(store, id, key, lease, place, version);
         w.own = own;
-        w.refresh()?;
+        w.open_state()?;
         Ok(w)
+    }
+
+    /// The first state of a branch writer, after its lease is there (A7): with
+    /// a store index, `gc/state` and no pack table (a lazy writer); without
+    /// one, the full [`Writer::refresh`] as always. A manifest that does not
+    /// read is no manifest. With `Tuning::store_index` off the index is not
+    /// read (no LIST). A store with more delta keys than
+    /// `Tuning::index_keys_max` gets the full refresh too (counted). A writer
+    /// that found a manifest writes its deltas (D12), also after a full
+    /// refresh.
+    fn open_state(&self) -> Result<()> {
+        if !self.store.t.store_index {
+            return self.refresh();
+        }
+        let index = match StoreIndex::open_capped(&self.store, IndexCfg::of(&self.store.t))? {
+            Opened::Absent => return self.refresh(),
+            Opened::TooManyDeltas => {
+                self.core.delta_on.store(true, Ordering::Relaxed);
+                self.index_full_opens.fetch_add(1, Ordering::Relaxed);
+                return self.refresh();
+            }
+            Opened::Index(index) => *index,
+        };
+        self.core.delta_on.store(true, Ordering::Relaxed);
+        // #719: the bad copies that scrub recorded (one LIST), so a copy that
+        // the index names and that is known bad gives no hit to a put.
+        self.store.load_bad_copies()?;
+        if let Some((gc, _)) = self.store.gc_state()? {
+            self.state().see(&gc);
+        }
+        *lock(&self.sindex) = Some(Arc::new(index));
+        self.lazy.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The commit of a fork or an adopt: the one that the held reader has, with
@@ -822,25 +1058,12 @@ impl Writer {
         place: Place,
         version: Version,
     ) -> Writer {
-        Writer {
+        let core = Arc::new(Core {
             store: store.clone(),
             id,
-            key,
-            tag: Mutex::default(),
-            listing: Mutex::default(),
-            open: Mutex::default(),
             flight: Mutex::default(),
             slot: Condvar::new(),
-            slot_backpressure: AtomicBool::new(false),
-            slot_waits: AtomicU64::new(0),
-            held: Mutex::new(Held {
-                lease,
-                place,
-                version,
-                lost: false,
-                unsure: false,
-                pending: None,
-            }),
+            work: Condvar::new(),
             state: Mutex::new(State {
                 bad: store.bad.clone(),
                 index: new_index(store),
@@ -864,10 +1087,43 @@ impl Writer {
                 mapped: HashMap::new(),
                 adopted: BTreeSet::new(),
             }),
+            delta_on: AtomicBool::new(false),
+            delta: Mutex::default(),
+        });
+        let uploads = Uploads {
+            core: core.clone(),
+            threads: Mutex::default(),
+            live: Arc::default(),
+        };
+        Writer {
+            store: store.clone(),
+            id,
+            key,
+            tag: Mutex::default(),
+            listing: Mutex::default(),
+            open: Mutex::default(),
+            core,
+            uploads,
+            slot_backpressure: AtomicBool::new(false),
+            slot_waits: AtomicU64::new(0),
+            held: Mutex::new(Held {
+                lease,
+                place,
+                version,
+                lost: false,
+                unsure: false,
+                pending: None,
+            }),
             lock: None,
             own: None,
             map: None,
             bases: None,
+            lazy: AtomicBool::new(false),
+            sindex: Mutex::new(None),
+            index_lost: AtomicU64::new(0),
+            delta_writes: AtomicU64::new(0),
+            delta_errors: AtomicU64::new(0),
+            index_full_opens: AtomicU64::new(0),
         }
     }
 
@@ -877,7 +1133,7 @@ impl Writer {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        lock(&self.state)
+        lock(&self.core.state)
     }
 
     /// The id of this writer.
@@ -893,8 +1149,17 @@ impl Writer {
         }
     }
 
-    /// Lists all packs again and reads their tables. A long writer calls it
-    /// from time to time, to find what others stored.
+    /// Lists all packs again and reads their tables: a cost that grows with
+    /// the packs of the store. It ends the lazy mode of a branch writer.
+    /// Its callers: [`Writer::open`] (a writer of tags reads all tables at
+    /// its open), the open of a branch writer when the store has no index
+    /// that it can use (no manifest, `Tuning::store_index` off, or more
+    /// delta keys than `Tuning::index_keys_max`), and the last step of the
+    /// resolve of a lazy writer, after the store index and a newer manifest
+    /// did not answer: in [`Writer::pin`] (and so in each commit, which pins
+    /// its root, and in `put_node`, which pins each link), in a read of an
+    /// object that this writer has no place for, and in `relocate` (after
+    /// the `moved/` records). No code calls it from time to time.
     pub fn refresh(&self) -> Result<()> {
         // #719: the bad copies that scrub recorded, before the index is built,
         // so the build and the hits skip them.
@@ -963,6 +1228,9 @@ impl Writer {
         st.packs = packs;
         // The index has no table that the map added.
         st.mapped.clear();
+        // The index of places has all packs now: the writer is not lazy.
+        self.lazy.store(false, Ordering::Relaxed);
+        *lock(&self.sindex) = None;
         Ok(())
     }
 
@@ -999,6 +1267,14 @@ impl Writer {
         self.slot_waits.load(Ordering::Relaxed)
     }
 
+    /// Reads the number of upload threads of this writer that live now
+    /// ([`Tuning::background_uploads`]). The reader works also after the
+    /// writer closed or dropped: then it gives 0 (for tests and counts).
+    pub fn upload_threads(&self) -> impl Fn() -> usize + Send + Sync + 'static {
+        let live = self.uploads.live.clone();
+        move || live.load(Ordering::SeqCst)
+    }
+
     /// Stores an object. It is durable after a publish or a commit. Its raw
     /// size sets the kind of pack that it goes to (see
     /// [`Tuning::small_object_max`] and [`Tuning::large_object_min`]).
@@ -1010,6 +1286,12 @@ impl Writer {
     /// commit of a branch keeps its nodes there.
     fn put_as(&self, data: &[u8], node: bool) -> Result<ObjectId> {
         self.check_tuning()?;
+        // An upload thread failed: each put gives that error until a flush.
+        if self.store.t.background_uploads
+            && let Some(e) = &lock(&self.core.flight).failed
+        {
+            return Err(again(e));
+        }
         if data.len() > self.store.t.max_object {
             return Err(bad("the object is too long"));
         }
@@ -1037,11 +1319,26 @@ impl Writer {
         Ok(id)
     }
 
-    /// The object is in a pack of the dedup map or of a base snapshot, and
-    /// that pack gives a hit (see [`Writer::open_lean`]). False with no map.
-    /// The lookup holds no lock; the read of the table of a pack runs with no
-    /// lock held, one time for each pack. `any`: see [`State::hit`].
+    /// The object is in a pack of the dedup map, of a base snapshot or of the
+    /// store index, and that pack gives a hit (see [`Writer::open_lean`]).
+    /// False with none of them. The lookup holds no lock; the read of the table
+    /// of a pack runs with no lock held, one time for each pack. `any`: see
+    /// [`State::hit`] (#719: a known bad copy that the index names gives no
+    /// hit to a put).
     fn map_hit(&self, id: &ObjectId, any: bool) -> Result<bool> {
+        let Some(pack) = self.locate(id)? else {
+            return Ok(false);
+        };
+        match self.load_pack(pack)? {
+            Loaded::No => Ok(false),
+            _ => self.state().hit(id, any),
+        }
+    }
+
+    /// The pack that the advisory maps name for the object: the dedup map and
+    /// the base snapshots of a lean writer, then the store index of a lazy
+    /// writer. A pack to look at, not proof.
+    fn locate(&self, id: &ObjectId) -> Result<Option<PackName>> {
         let found = match self.map.as_ref().and_then(|m| m.find(id)) {
             Some(pack) => Some(pack),
             // D-9: the base snapshots have objects of every size.
@@ -1050,16 +1347,143 @@ impl Writer {
                 None => None,
             },
         };
-        let Some(pack) = found else {
+        match found {
+            Some(pack) => Ok(Some(pack)),
+            None => self.index_find(id),
+        }
+    }
+
+    /// The pack that the store index names for the object. A run that is gone
+    /// or damaged is counted, and its shard is dead for this handle. The keys
+    /// are then listed again one time: a newer manifest (a round after the
+    /// open) replaces the handle, and the lookup is made again on it. With no
+    /// newer manifest the answer is a miss.
+    fn index_find(&self, id: &ObjectId) -> Result<Option<PackName>> {
+        let Some(index) = lock(&self.sindex).clone() else {
+            return Ok(None);
+        };
+        match index.lookup(id)? {
+            Probe::Found(pack, _) => Ok(Some(pack)),
+            Probe::Miss => Ok(None),
+            Probe::Lost => {
+                self.index_lost.fetch_add(1, Ordering::Relaxed);
+                if !self.newer_index()? {
+                    return Ok(None);
+                }
+                let Some(index) = lock(&self.sindex).clone() else {
+                    return Ok(None);
+                };
+                match index.lookup(id)? {
+                    Probe::Found(pack, _) => Ok(Some(pack)),
+                    Probe::Miss => Ok(None),
+                    Probe::Lost => {
+                        self.index_lost.fetch_add(1, Ordering::Relaxed);
+                        Ok(None)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lists the manifest keys again (one LIST). A manifest that is newer than
+    /// the one of this writer is read (one GET) and replaces it, with its own
+    /// runs and no dead shard. True when it did.
+    fn newer_index(&self) -> Result<bool> {
+        let Some(old) = lock(&self.sindex).clone() else {
             return Ok(false);
         };
+        match StoreIndex::open_newer(&self.store, IndexCfg::of(&self.store.t), old.number())? {
+            Some(new) => {
+                *lock(&self.sindex) = Some(Arc::new(new));
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// The runs of the store index that were found gone or damaged.
+    pub fn index_losses(&self) -> u64 {
+        self.index_lost.load(Ordering::Relaxed)
+    }
+
+    /// The deltas of the store index that the commits and tags of this
+    /// writer wrote.
+    pub fn delta_writes(&self) -> u64 {
+        self.delta_writes.load(Ordering::Relaxed)
+    }
+
+    /// The deltas that failed: each was counted, and its commit went on.
+    pub fn delta_errors(&self) -> u64 {
+        self.delta_errors.load(Ordering::Relaxed)
+    }
+
+    /// 1 when the open of this branch writer found more delta keys than
+    /// `Tuning::index_keys_max` and read all pack tables, else 0.
+    pub fn index_full_opens(&self) -> u64 {
+        self.index_full_opens.load(Ordering::Relaxed)
+    }
+
+    /// True when the commits and tags of this writer write deltas of the
+    /// store index (D12).
+    pub fn writes_deltas(&self) -> bool {
+        self.core.delta_on.load(Ordering::Relaxed)
+    }
+
+    /// Writes the delta of the store index for the packs that this writer
+    /// stored since its last delta (D6, D11): after the pack-list object and
+    /// before the swap that names the commit or the tag. Its origin number
+    /// stays in the in-flight set until the key is written, so the floor rule
+    /// of the collector keeps the object while no key names it. A writer that
+    /// writes no deltas, or whose lease is lost, writes none. An error is
+    /// counted and the commit goes on (the index is advisory): the entries of
+    /// that delta are not written again.
+    fn write_delta(&self) {
+        if !self.core.delta_on.load(Ordering::Relaxed) {
+            return;
+        }
+        let log = std::mem::take(&mut *lock(&self.core.delta));
+        if log.is_empty() || lock(&self.held).lost {
+            return;
+        }
+        let origin = self.take_origins(1);
+        let done = log.write(&self.store, origin[0]);
+        self.release_origins(&origin);
+        match done {
+            Ok(Some(_)) => {
+                self.delta_writes.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.delta_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The store index of a lazy writer: `None` for a writer that read all
+    /// tables (a store with no manifest, or a writer that ran a full refresh).
+    pub fn store_index(&self) -> Option<Arc<StoreIndex>> {
+        lock(&self.sindex).clone()
+    }
+
+    /// True while the writer read no pack table at its open and has not run a
+    /// full refresh since (see the field `lazy`).
+    pub fn is_lazy(&self) -> bool {
+        self.lazy.load(Ordering::Relaxed)
+    }
+
+    /// Reads the table of `pack` one time and adds its entries to the index of
+    /// places, as the table of a hit pack is read (A7: the lease and `gc/state`
+    /// come first). A pack that the collector condemned or doomed gives no
+    /// entry unless this writer noted it, and a pack that is gone or damaged
+    /// gives none either.
+    fn load_pack(&self, pack: PackName) -> Result<Loaded> {
         {
-            let mut st = self.state();
+            let st = self.state();
             match st.mapped.get(&pack) {
-                Some(true) => return st.hit(id, any),
-                Some(false) => return Ok(false),
+                Some(true) => return Ok(Loaded::Known),
+                Some(false) => return Ok(Loaded::No),
                 // No read of a pack that gives no hit.
-                None if st.excluded.contains_key(&pack) && !st.noted(&pack) => return Ok(false),
+                None if st.excluded.contains_key(&pack) && !st.noted(&pack) => return Ok(Loaded::No),
                 None => {}
             }
         }
@@ -1072,21 +1496,86 @@ impl Writer {
         let mut st = self.state();
         // Another thread can have read it in the meantime.
         let entries = table.map(|t| t.entries);
-        let known = match st.mapped.entry(pack) {
-            std::collections::hash_map::Entry::Occupied(o) => *o.get(),
+        Ok(match st.mapped.entry(pack) {
+            std::collections::hash_map::Entry::Occupied(o) => match *o.get() {
+                true => Loaded::Known,
+                false => Loaded::No,
+            },
             std::collections::hash_map::Entry::Vacant(v) => {
                 let known = entries.is_some();
                 v.insert(known);
-                if let Some(entries) = &entries {
-                    st.add(pack, entries)?;
+                match &entries {
+                    Some(entries) => {
+                        st.add(pack, entries)?;
+                        Loaded::Fresh
+                    }
+                    None => Loaded::No,
                 }
-                known
             }
-        };
-        if known {
-            return st.hit(id, any);
+        })
+    }
+
+    /// The place of an object in the index of places of this writer.
+    fn local_place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        let st = self.state();
+        let found = st.index.find(id)?;
+        Ok(found.map(|l| (st.packs[l.pack as usize], l)))
+    }
+
+    /// The place of an object for a lazy writer that does not have it: the
+    /// store index names a pack and its table is read; when that does not
+    /// give the object, the keys are listed once more (a round after the open
+    /// can have a newer manifest), and then one full refresh answers (a miss
+    /// is no proof). No hit is noted: this is for a read.
+    fn resolve(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        if let Some(found) = self.via_index(id)? {
+            return Ok(Some(found));
         }
-        Ok(false)
+        if self.newer_index()?
+            && let Some(found) = self.via_index(id)?
+        {
+            return Ok(Some(found));
+        }
+        self.refresh()?;
+        self.local_place(id)
+    }
+
+    /// The place of an object through the store index: the pack that it names,
+    /// and the table of that pack.
+    fn via_index(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        if let Some(pack) = self.index_find(id)?
+            && !matches!(self.load_pack(pack)?, Loaded::No)
+        {
+            return self.local_place(id);
+        }
+        Ok(None)
+    }
+
+    /// Reads the tables of the packs that the moved/ records of `gone` name,
+    /// and of those that their records name when a pack is gone too. True when
+    /// a table was new: the objects of `gone` can be in it. False: the writer
+    /// knows no new place, and the caller lists the packs.
+    fn follow_moved(&self, gone: &[PackName]) -> Result<bool> {
+        let mut seen: HashSet<PackName> = gone.iter().copied().collect();
+        let mut names = gone.to_vec();
+        let mut fresh = false;
+        while !names.is_empty() {
+            let mut next = Vec::new();
+            for p in &names {
+                for to in self.store.moved(*p)?.unwrap_or_default() {
+                    if !seen.insert(to) {
+                        continue;
+                    }
+                    match self.load_pack(to)? {
+                        Loaded::Fresh => fresh = true,
+                        Loaded::Known => {}
+                        Loaded::No => next.push(to),
+                    }
+                }
+            }
+            names = next;
+        }
+        Ok(fresh)
     }
 
     /// Refuses a `Tuning` that cannot hold its largest object, or that is
@@ -1094,6 +1583,12 @@ impl Writer {
     fn check_tuning(&self) -> Result<()> {
         let t = &self.store.t;
         let max_pack = self.store.packs.max_pack();
+        if t.large_slots() == 0 {
+            return Err(Error::BadInput("large_seals_in_flight is 0: a large object could never upload".into()));
+        }
+        if t.index_keys_max == 0 {
+            return Err(Error::BadInput("index_keys_max is 0: a branch open could read no delta of the store index".into()));
+        }
         if t.max_object > Tuning::MAX_OBJECT_LIMIT {
             return Err(Error::BadInput(format!(
                 "max_object {} is above the limit {}",
@@ -1149,14 +1644,17 @@ impl Writer {
     /// references must be a part of the head that the next commit replaces, or
     /// of a commit that a hold keeps: this looks at the object only.
     pub fn pin(&self, id: &ObjectId) -> Result<()> {
-        for again in [true, false] {
-            if self.state().hit(id, true)? || self.map_hit(id, true)? {
-                return Ok(());
-            }
-            if again {
-                // The collector may have moved it.
-                self.refresh()?;
-            }
+        if self.state().hit(id, true)? || self.map_hit(id, true)? {
+            return Ok(());
+        }
+        // A lazy writer looks at a newer manifest first (one LIST).
+        if self.lazy.load(Ordering::Relaxed) && self.newer_index()? && self.map_hit(id, true)? {
+            return Ok(());
+        }
+        // The collector may have moved it.
+        self.refresh()?;
+        if self.state().hit(id, true)? || self.map_hit(id, true)? {
+            return Ok(());
         }
         Err(Error::Missing(*id))
     }
@@ -1205,7 +1703,7 @@ impl Writer {
         // because an upload adds to the index before it leaves the list.
         if !out.missing().is_empty() {
             let sealed: Vec<_> = {
-                let fl = lock(&self.flight);
+                let fl = lock(&self.core.flight);
                 fl.packs
                     .iter()
                     .map(|s| (s.data.clone(), s.entries.clone(), s.at.clone()))
@@ -1223,11 +1721,29 @@ impl Writer {
         Ok(out.done().expect("each id has its bytes"))
     }
 
-    /// The object is in the open pack or in a pack of the index. No read of
-    /// the backend, and no note of a hit.
+    /// The object is in the open pack or in a pack of the index of places of
+    /// this writer. No note of a hit. A writer that is not lazy answers from
+    /// its local index only, with no read of the backend. A lazy writer
+    /// ([`Writer::is_lazy`]) has only the tables that it read, so a local
+    /// miss is no proof: it asks the store index, a newer manifest and then
+    /// the full refresh, so its "false" is true for the store, at the cost of
+    /// reads that can grow with the packs. No decision of the engine rests
+    /// on this call (research F20); its callers are the `contains` calls of
+    /// a chunk store front and the walk of a closure.
     pub fn contains(&self, id: &ObjectId) -> Result<bool> {
-        let st = self.state();
-        Ok(st.fresh.contains(id) || st.index.find(id)?.is_some())
+        {
+            let st = self.state();
+            if st.fresh.contains(id) || st.index.find(id)?.is_some() {
+                return Ok(true);
+            }
+        }
+        // A lazy writer does not have each table: its answer comes from the
+        // store index and then, when that has no entry, from a full refresh.
+        // So this one call can read the backend.
+        if self.lazy.load(Ordering::Relaxed) {
+            return Ok(self.resolve(id)?.is_some());
+        }
+        Ok(false)
     }
 
     /// Adds stored bytes to the open ordinary pack: the copies of the
@@ -1284,12 +1800,27 @@ impl Writer {
             let mut job = None;
             // A large object is a full pack of its own: it needs a slot too.
             if full || large {
-                let mut fl = lock(&self.flight);
-                if fl.packs.len() >= t.seals_in_flight.max(1) {
+                let mut fl = lock(&self.core.flight);
+                // A large pack counts against the large slots, any other
+                // full pack against the slots of the packs of many objects.
+                let slots = if large { t.large_slots() } else { t.seals_in_flight };
+                if fl.packs.iter().filter(|s| s.large == large).count() >= slots.max(1) {
                     drop(opens);
                     self.slot_waits.fetch_add(1, Ordering::Relaxed);
-                    if self.slot_backpressure.load(Ordering::Relaxed) {
-                        self.wait_slot(fl, None)?;
+                    // With background uploads, the large slots are held by
+                    // uploads that the threads of this writer run. Each one
+                    // ends, well or with an error, with no call of a putting
+                    // thread (as the uploads that `flush` waits for), and a
+                    // failed pack is uploaded again by this wait. So the wait
+                    // has no limit, for the packs of each putting thread: no
+                    // put gets `Busy` from them, also with many putting
+                    // threads (#709). The slot bound stays. With the upload
+                    // on the thread of the put, the file writers of a chunk
+                    // store did not get here: one put at a time held
+                    // `WINDOW` of `chunk-store` across its own upload.
+                    let background = large && t.background_uploads;
+                    if background || self.slot_backpressure.load(Ordering::Relaxed) {
+                        self.wait_slot(fl, large, None)?;
                         continue;
                     }
                     // One read of the clock for each turn: the slice counts
@@ -1300,7 +1831,7 @@ impl Writer {
                     if left.is_zero() {
                         return Err(Error::Busy(t.slot_wait));
                     }
-                    self.wait_slot(fl, Some((&mut waiting, left)))?;
+                    self.wait_slot(fl, large, Some((&mut waiting, left)))?;
                     continue;
                 }
                 // A slot is free: the wait has ended.
@@ -1318,11 +1849,17 @@ impl Writer {
                         kind,
                     };
                     let at = HashMap::from([(id, 0)]);
-                    let job = self.seal(data, vec![(id, loc)], at, &mut fl);
+                    let job = self.seal(data, vec![(id, loc)], at, true, &mut fl);
                     self.state().fresh.insert(id);
+                    // An upload thread takes it: the put returns now, and the
+                    // pack holds its slot until it is durable (#709).
+                    let job = match t.background_uploads {
+                        true => self.uploads.give(job, &mut fl),
+                        false => Some(job),
+                    };
                     drop(fl);
                     drop(opens);
-                    return self.upload(job);
+                    return job.map_or(Ok(()), |j| self.upload(j));
                 }
                 job = Some(self.detach(open, &mut fl));
             }
@@ -1352,7 +1889,7 @@ impl Writer {
         let data = std::mem::replace(&mut open.data, std::mem::take(&mut fl.spare));
         let entries = std::mem::take(&mut open.entries);
         let at = std::mem::take(&mut open.at);
-        self.seal(data, entries, at, fl)
+        self.seal(data, entries, at, false, fl)
     }
 
     /// Seals the bytes and the table of a pack, and adds it to the list of
@@ -1363,6 +1900,7 @@ impl Writer {
         mut data: Vec<u8>,
         entries: Vec<(ObjectId, Loc)>,
         at: HashMap<ObjectId, u32>,
+        large: bool,
         fl: &mut Flight,
     ) -> Job {
         // The tail holds the number, so the number is taken now. It is in
@@ -1391,6 +1929,7 @@ impl Writer {
             entries: job.entries.clone(),
             at: Arc::new(at),
             busy: true,
+            large,
         });
         job
     }
@@ -1408,8 +1947,9 @@ impl Writer {
         })
     }
 
-    /// All slots are taken. Uploads again a pack that failed, or waits until
-    /// an upload ends. The caller tests the slots again after it.
+    /// All slots of one kind (`large`: those of the large packs) are taken.
+    /// Uploads again a pack of that kind that failed, or waits until an upload
+    /// ends. The caller tests the slots again after it.
     ///
     /// `limit` has the scope of the wait of the caller and the time on the
     /// store clock that the caller still waits (`None`: until an upload
@@ -1422,9 +1962,10 @@ impl Writer {
     fn wait_slot<'s>(
         &'s self,
         mut fl: MutexGuard<'_, Flight>,
+        large: bool,
         limit: Option<(&mut Option<SliceScope<'s>>, Duration)>,
     ) -> Result<()> {
-        if let Some(job) = Self::claim(&mut fl, |_| true) {
+        if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
             drop(fl);
             if let Some((scope, _)) = limit {
                 drop(scope.take());
@@ -1432,50 +1973,39 @@ impl Writer {
             return self.upload(job);
         }
         match limit {
-            None => drop(self.slot.wait(fl).unwrap_or_else(|e| e.into_inner())),
+            None => drop(self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner())),
             Some((scope, d)) => {
                 let scope = scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock));
-                drop(self.slot.wait_timeout(fl, scope.slice(d)).unwrap_or_else(|e| e.into_inner()));
+                drop(self.core.slot.wait_timeout(fl, scope.slice(d)).unwrap_or_else(|e| e.into_inner()));
             }
         }
         Ok(())
     }
 
-    /// Uploads a sealed pack, with no lock held. After an error the pack stays
-    /// in the list, with its objects, for the next try.
+    /// Uploads a sealed pack on this thread (see [`Core::upload`]).
     fn upload(&self, job: Job) -> Result<()> {
-        let done = self.write_pack(&job);
-        {
-            let mut fl = lock(&self.flight);
-            match &done {
-                Ok(()) => {
-                    fl.packs.retain(|s| s.seq != job.seq);
-                    // Nobody else reads this buffer now: it serves the next pack.
-                    if let Ok(mut buf) = Arc::try_unwrap(job.data) {
-                        buf.clear();
-                        fl.spare = buf;
-                    }
-                }
-                Err(_) => {
-                    if let Some(s) = fl.packs.iter_mut().find(|s| s.seq == job.seq) {
-                        s.busy = false;
-                        // A try used the number of the seal.
-                        s.num = None;
-                    }
-                }
-            }
-        }
-        self.slot.notify_all();
-        done
+        self.core.upload(job, false)
     }
 
-    /// A new pack number, held in `writing` until the caller's write ends.
+    /// A new pack number (see [`Core::take_num`]).
     fn take_num(&self) -> u64 {
+        self.core.take_num()
+    }
+
+    /// `n` new origins for objects that this writer stores outside its packs
+    /// (the runs of a store index). Each number stays in the in-flight set
+    /// until [`Writer::release_origins`], so the floor rule of the collector
+    /// keeps the objects that carry them while no key names them.
+    pub(crate) fn take_origins(&self, n: usize) -> Vec<crate::snapshot::Origin> {
+        (0..n).map(|_| crate::snapshot::Origin { writer: self.id, num: self.take_num() }).collect()
+    }
+
+    /// Takes the origins of [`Writer::take_origins`] out of the in-flight set.
+    pub(crate) fn release_origins(&self, origins: &[crate::snapshot::Origin]) {
         let mut st = self.state();
-        let num = st.next;
-        st.next += 1;
-        st.writing.insert(num);
-        num
+        for o in origins {
+            st.writing.remove(&o.num);
+        }
     }
 
     /// A new number for a later object of a pack list. It is not in
@@ -1573,77 +2103,32 @@ impl Writer {
         Ok((self.make_tag(&key, commit, None)?, peak))
     }
 
-    /// Writes the bytes of a sealed pack. The pack is the own one of this
-    /// writer only after the backend said Ok.
-    fn write_pack(&self, job: &Job) -> Result<()> {
-        let len = job.data.len() as u64;
-        let mut done = Err(Error::LeaseLost);
-        // The number of the seal goes out with the first try only. Each later
-        // try (after an unclear answer, or a new upload of a pack that
-        // failed) takes a new number and writes a copy with that origin in
-        // its tail: other bytes under another name, so a name and a key are
-        // sent one time only.
-        let mut first = job.num;
-        for _ in 0..4 {
-            let (num, data) = match first.take() {
-                Some(num) => (num, Arc::clone(&job.data)),
-                None => {
-                    let num = self.take_num();
-                    let mut copy = job.data.to_vec();
-                    pack::set_origin(&mut copy, Origin { writer: self.id, num });
-                    (num, Arc::new(copy))
-                }
-            };
-            let key = PackKey(pack::key_of(self.store.hasher, &data).0);
-            let name = PackName { key, len };
-            let wrote = self.store.packs.write_shared(name, data);
-            let mut st = self.state();
-            st.writing.remove(&num);
-            match wrote {
-                Ok(()) => {
-                    let generation = st.generation;
-                    st.own.insert(num, (generation, name));
-                    st.own_nums.insert(key, num);
-                    st.add(name, &job.entries)?;
-                    for (id, _) in job.entries.iter() {
-                        st.fresh.remove(id);
-                    }
-                    return Ok(());
-                }
-                Err(e) if unclear(e.kind) => done = Err(e.into()),
-                Err(e) => {
-                    done = Err(e.into());
-                    break;
-                }
-            }
-            drop(st);
-            self.store.clock.sleep(Duration::from_millis(20));
-        }
-        done
-    }
-
     /// The packs that were written and that no commit covers.
     pub(crate) fn own_packs(&self) -> Vec<PackName> {
         self.state().own.values().map(|o| o.1).collect()
     }
 
     /// After Ok each earlier put is in a durable pack. It seals the open pack
-    /// of each class, waits for uploads of other threads, and makes again an
-    /// upload that failed.
+    /// of each class, waits for uploads of other threads and of the upload
+    /// threads, and makes again an upload that failed. After an upload thread
+    /// failed, it gives that first error (once), when the other uploads of its
+    /// packs have ended; the failed pack stays sealed for the next flush.
     pub fn flush(&self) -> Result<()> {
         let limit = self.store.t.seals_in_flight.max(1);
         let mut upto = 0;
         for class in [Class::Small, Class::Ordinary] {
             upto = loop {
                 let mut opens = lock(&self.open);
-                let mut fl = lock(&self.flight);
+                let mut fl = lock(&self.core.flight);
                 let open = opens.of(class);
                 if open.entries.is_empty() {
                     break fl.next;
                 }
-                if fl.packs.len() >= limit {
+                // The open packs of many objects wait for the slots of such
+                // packs only: a large pack in flight does not hold them.
+                if fl.packs.iter().filter(|s| !s.large).count() >= limit {
                     drop(opens);
-                    self.wait_slot(fl, None)?;
+                    self.wait_slot(fl, false, None)?;
                     continue;
                 }
                 let job = self.detach(open, &mut fl);
@@ -1654,17 +2139,27 @@ impl Writer {
                 break upto;
             };
         }
-        let mut fl = lock(&self.flight);
+        let mut fl = lock(&self.core.flight);
         while fl.packs.iter().any(|s| s.seq < upto) {
-            if let Some(job) = Self::claim(&mut fl, |s| s.seq < upto) {
+            // An upload thread failed: the flush gives its error when no
+            // upload of its packs runs any more, and does not upload the
+            // failed pack again (the next flush does).
+            if fl.failed.is_some() {
+                if !fl.packs.iter().any(|s| s.seq < upto && s.busy) {
+                    break;
+                }
+            } else if let Some(job) = Self::claim(&mut fl, |s| s.seq < upto) {
                 drop(fl);
                 self.upload(job)?;
-                fl = lock(&self.flight);
-            } else {
-                fl = self.slot.wait(fl).unwrap_or_else(|e| e.into_inner());
+                fl = lock(&self.core.flight);
+                continue;
             }
+            fl = self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner());
         }
-        Ok(())
+        match fl.failed.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// Renews the lease, and answers the collector.
@@ -2139,6 +2634,8 @@ impl Writer {
     /// the tag call is slow. The lease is read again before the last swap when
     /// a swap between had an unknown result.
     fn make_tag(&self, key: &str, commit: Commit, cut: Option<u64>) -> Result<Commit> {
+        // As for a commit: the delta before the swap that names the tag.
+        self.write_delta();
         {
             let mut held = lock(&self.held);
             self.sync(&mut held)?;
@@ -2308,6 +2805,9 @@ impl Writer {
                 (Some(built.name), None, flight)
             }
         };
+        // D11: the packs are durable and the list object is there; the delta
+        // comes before the swap that names the commit.
+        self.write_delta();
         let mut held = lock(&self.held);
         if let Some(h) = self.landed_before(&mut held, root, kind, note, cover)? {
             drop(held);
@@ -2404,6 +2904,9 @@ impl Writer {
 
     /// Ends the writer. What it did not publish goes.
     pub fn close(mut self) -> Result<()> {
+        // No upload runs after the lease ends: the threads end their uploads
+        // first.
+        self.uploads.stop();
         if self.finish_pending()?.is_some() {
             lock(&self.held).lease.committing = None;
         }
@@ -2441,6 +2944,139 @@ impl Writer {
         }
         Ok(())
     }
+}
+
+impl Core {
+    /// The loop of an upload thread: it takes a queued large pack, uploads
+    /// it, and waits for the next one, until the writer stops the threads.
+    fn serve(&self) {
+        loop {
+            let job = {
+                let mut fl = lock(&self.flight);
+                loop {
+                    if fl.stop {
+                        return;
+                    }
+                    if let Some(job) = fl.queue.pop_front() {
+                        break job;
+                    }
+                    fl.idle += 1;
+                    fl = self.work.wait(fl).unwrap_or_else(|e| e.into_inner());
+                    fl.idle -= 1;
+                }
+            };
+            // The error is in `Flight::failed`: a put and the flush give it.
+            // A panic of the upload is an error of it too (see `Unwound`),
+            // and the thread lives on for the next job (WR-01 of the phase 57
+            // review): a thread that ended would leave its queued jobs with
+            // no thread.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.upload(job, true)));
+        }
+    }
+
+    /// Uploads a sealed pack, with no lock held. After an error the pack stays
+    /// in the list, with its objects, for the next try. An upload thread
+    /// (`background`) keeps the first error in `Flight::failed`, under the
+    /// same lock that marks the pack failed: a flush never sees the failed
+    /// pack without the error.
+    fn upload(&self, job: Job, background: bool) -> Result<()> {
+        let _unwound = Unwound { core: self, seq: job.seq, background };
+        let done = self.write_pack(&job);
+        {
+            let mut fl = lock(&self.flight);
+            match &done {
+                Ok(()) => {
+                    fl.packs.retain(|s| s.seq != job.seq);
+                    // Nobody else reads this buffer now: it serves the next pack.
+                    if let Ok(mut buf) = Arc::try_unwrap(job.data) {
+                        buf.clear();
+                        fl.spare = buf;
+                    }
+                }
+                Err(e) => {
+                    if let Some(s) = fl.packs.iter_mut().find(|s| s.seq == job.seq) {
+                        s.busy = false;
+                        // A try used the number of the seal.
+                        s.num = None;
+                    }
+                    if background && fl.failed.is_none() {
+                        fl.failed = Some(again(e));
+                    }
+                }
+            }
+        }
+        self.slot.notify_all();
+        done
+    }
+
+    /// A new pack number, held in `writing` until the caller's write ends.
+    fn take_num(&self) -> u64 {
+        let mut st = lock(&self.state);
+        let num = st.next;
+        st.next += 1;
+        st.writing.insert(num);
+        num
+    }
+
+    /// Writes the bytes of a sealed pack. The pack is the own one of this
+    /// writer only after the backend said Ok.
+    fn write_pack(&self, job: &Job) -> Result<()> {
+        let len = job.data.len() as u64;
+        let mut done = Err(Error::LeaseLost);
+        // The number of the seal goes out with the first try only. Each later
+        // try (after an unclear answer, or a new upload of a pack that
+        // failed) takes a new number and writes a copy with that origin in
+        // its tail: other bytes under another name, so a name and a key are
+        // sent one time only.
+        let mut first = job.num;
+        for _ in 0..4 {
+            let (num, data) = match first.take() {
+                Some(num) => (num, Arc::clone(&job.data)),
+                None => {
+                    let num = self.take_num();
+                    let mut copy = job.data.to_vec();
+                    pack::set_origin(&mut copy, Origin { writer: self.id, num });
+                    (num, Arc::new(copy))
+                }
+            };
+            let key = PackKey(pack::key_of(self.store.hasher, &data).0);
+            let name = PackName { key, len };
+            let wrote = self.store.packs.write_shared(name, data);
+            let mut st = lock(&self.state);
+            st.writing.remove(&num);
+            match wrote {
+                Ok(()) => {
+                    let generation = st.generation;
+                    st.own.insert(num, (generation, name));
+                    st.own_nums.insert(key, num);
+                    st.add(name, &job.entries)?;
+                    for (id, _) in job.entries.iter() {
+                        st.fresh.remove(id);
+                    }
+                    drop(st);
+                    // The entries of the next delta (D6), with no other lock.
+                    if self.delta_on.load(Ordering::Relaxed) {
+                        lock(&self.delta).add(&self.store, name, &job.entries);
+                    }
+                    return Ok(());
+                }
+                Err(e) if unclear(e.kind) => done = Err(e.into()),
+                Err(e) => {
+                    done = Err(e.into());
+                    break;
+                }
+            }
+            drop(st);
+            self.store.clock.sleep(Duration::from_millis(20));
+        }
+        done
+    }
+}
+
+/// A copy of an error of an upload thread, for each call that gives it
+/// (`Flight::failed`): the kind, the call and the text stay.
+fn again(e: &Error) -> Error {
+    e.copy()
 }
 
 fn held_key(held: &Held) -> &str {

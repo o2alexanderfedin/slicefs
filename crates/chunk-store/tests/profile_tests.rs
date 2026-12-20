@@ -258,3 +258,42 @@ fn an_old_reader_reads_a_store_of_another_profile() {
     // Its write of the same bytes gives another key: it must not write.
     assert_ne!(write(&s, &a), key);
 }
+
+/// The large upload slots of a front follow the max chunk of its profile
+/// (owner answer of 2026-12-19, #709): `max(2, 32 MiB / max_object)`, and
+/// `max_object` is the max chunk, at least 1 MiB. So the RAM of the large
+/// packs in flight stays at about 32 MiB for each writer. An explicit
+/// `large_seals_in_flight` of the caller wins, also when it is 2.
+#[test]
+fn the_large_slots_follow_the_max_chunk_of_the_profile() {
+    let front = |profile: ChunkProfile, tune: Option<usize>| {
+        ChunkStore::on_mem_tuned(Arc::new(MemShared::new()), Options { profile, ..Options::default() }, |t| {
+            t.large_seals_in_flight = tune;
+        })
+        .unwrap()
+    };
+    let cases = [
+        (ChunkProfile::new(256 * KIB, 512 * KIB, MIB).unwrap(), 32),
+        (kib(256, 1024, 4096), 8),
+        (ChunkProfile::new(MIB, 4 * MIB, 16 * MIB).unwrap(), 2),
+    ];
+    for (profile, slots) in cases {
+        let s = front(profile, None);
+        let t = s.tuning();
+        assert_eq!(t.max_object, profile.max() as usize, "{profile}");
+        assert_eq!(t.large_slots(), slots, "{profile}");
+        assert!(t.large_slots() * t.max_object <= 32 << 20, "{profile}");
+        assert!(profile.max() as usize >= t.large_object_min, "{profile}: its big chunks are large packs");
+    }
+    // The default profile: max_object stays 1 MiB, so the rule gives 32
+    // slots, but no chunk of 32 KiB or less is a large object: these slots
+    // are not used by chunks.
+    let s = front(ChunkProfile::DEFAULT, None);
+    let t = s.tuning();
+    assert_eq!((t.max_object, t.large_slots()), (MIB as usize, 32));
+    assert!((ChunkProfile::DEFAULT.max() as usize) < t.large_object_min, "no large chunk");
+    // The override wins.
+    for n in [1, 2, 3] {
+        assert_eq!(front(kib(256, 1024, 4096), Some(n)).tuning().large_slots(), n);
+    }
+}

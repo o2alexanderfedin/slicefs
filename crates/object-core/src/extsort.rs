@@ -281,9 +281,13 @@ pub struct SortedFile<const N: usize> {
 
 impl<const N: usize> SortedFile<N> {
     /// The records.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> u64 {
+    pub fn len(&self) -> u64 {
         self.len
+    }
+
+    /// True when the file has no record.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// The merge passes that made the file.

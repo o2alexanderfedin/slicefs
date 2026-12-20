@@ -155,6 +155,18 @@ fn test_gc_report_has_the_expiry_line_the_round_lines_and_the_store_size() {
     assert_eq!(nums.len(), 4, "{line}");
     assert!(nums[2] < nums[0] && nums[1] > 0 && nums[3] > 0, "the bytes went down: {line}");
     assert!(!report.contains("collection is off"), "{report}");
+    // One line about the store index, after the rounds and before the size,
+    // with no path in it.
+    let index: Vec<&str> = report.lines().filter(|l| l.starts_with("store index: ")).collect();
+    assert_eq!(index.len(), 1, "{report}");
+    assert!(!index[0].contains('/'), "{report}");
+    let at = |p: &str| report.lines().position(|l| l.starts_with(p)).unwrap();
+    assert!(at("gc: ") < at("store index: ") && at("store index: ") < at("store disk usage: "), "{report}");
+    // D8: the first gc of this build gives the store its index (the store is
+    // small: one shard); the next gc has nothing to build.
+    assert_eq!(index[0], "store index: built 1 shards, merged 0 deltas, deleted 0 old index objects", "{report}");
+    let again = slicefs_cli::gc::gc_report(&app, store_dir.path(), &GcOptions::default()).unwrap();
+    assert!(again.lines().any(|l| l == "store index: no build, the index is up to date"), "{again}");
 }
 
 // ── Test 6: gc frees the space of deleted files and keeps every ref ─────────

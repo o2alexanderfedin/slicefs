@@ -127,7 +127,7 @@ For the details, see "Crash tests" in
 | Item | Limit |
 |---|---|
 | Size of one file | 1 TiB for a write or a truncate in a mount: past it, the request fails with `EFBIG`. `slicefs seed` copies a larger file without this check. In a mount, a write or a truncate past 1 TiB of such a file also fails. |
-| Chunk sizes (FastCDC) | 4/8/32 KiB (minimum, average, maximum) by default. `slicefs store create --chunk-profile` sets other sizes for a new store. A store keeps its sizes for its life. |
+| Chunk sizes (FastCDC) | 4/8/32 KiB (minimum, average, maximum) by default. `slicefs store create --chunk-profile` sets other sizes for a new store. A store keeps its sizes for its life. Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A profile with a MIN of 1024 or more gives one object for each chunk. |
 | Length of one name | 1 to 255 bytes. A name is bytes: it can be UTF-8 or not. It has no 0 byte and no `/`. |
 | New names on a writable mount | UTF-8 only. A name that is not UTF-8 gives `EINVAL` in create, mkdir, mknod, symlink (name and target), link, rename (both names), unlink and rmdir ([#555](https://github.com/o2alexanderfedin/slicefs/issues/555)). Thus a writable mount cannot remove or rename such a name from a seed. A read of such a name works. |
 | Metadata of one member of a tar archive (`slicefs import`) | 1 MiB (pax records, GNU long names) |

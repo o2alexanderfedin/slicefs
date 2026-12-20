@@ -264,14 +264,20 @@ fn the_collector_reads_no_node_of_a_snapshot_tag() {
     assert!(read_tag(&s, "t") == files(src.path()), "a reader of the tag reads every file");
 }
 
-/// The snapshot objects of the store.
-fn snaps(p: &dyn SharedPacks) -> Vec<SnapName> {
+/// The snapshot objects of the store, but for those of the store index.
+fn snaps(s: &Store) -> Vec<SnapName> {
     let mut out = Vec::new();
-    p.snap_each(&mut |n| {
-        out.push(n);
-        Ok(())
-    })
-    .unwrap();
+    s.packs
+        .snap_each(&mut |n| {
+            out.push(n);
+            Ok(())
+        })
+        .unwrap();
+    // The store index is on by default (D8): the runs and filters of its base
+    // are in snap/ too. They are no objects of commits.
+    let ix = storage_engine::store_index::StoreIndex::open(s, storage_engine::store_index::IndexCfg::default()).unwrap();
+    let index: Vec<SnapName> = ix.iter().flat_map(|ix| ix.manifest().objects()).collect();
+    out.retain(|n| !index.contains(n));
     out.sort();
     out
 }
@@ -308,7 +314,7 @@ fn a_deleted_snapshot_tag_frees_its_object_and_packs() {
 
     let o = CollectOptions { grace: Duration::from_secs(30), ..CollectOptions::default() };
     let done = round(&s, &clock, &o);
-    assert_eq!(snaps(&*m), { let mut both = vec![t_snap, u_snap]; both.sort(); both }, "both objects stay");
+    assert_eq!(snaps(&s), { let mut both = vec![t_snap, u_snap]; both.sort(); both }, "both objects stay");
     assert_eq!((done.snaps, done.packs), (0, 0), "{done:?}");
 
     s.delete_tag("t").unwrap();
@@ -317,7 +323,7 @@ fn a_deleted_snapshot_tag_frees_its_object_and_packs() {
         all.push(round(&s, &clock, &o));
     }
     eprintln!("rounds: {all:?}");
-    assert_eq!(snaps(&*m), vec![u_snap], "the object of the deleted tag is gone");
+    assert_eq!(snaps(&s), vec![u_snap], "the object of the deleted tag is gone");
     assert_eq!(all.iter().map(|c| c.snaps).sum::<u64>(), 1, "one round deletes it");
     assert_eq!(all.iter().map(|c| c.snap_bytes).sum::<u64>(), t_snap.len);
     let there = listed(&*m);
@@ -386,12 +392,12 @@ fn an_object_of_a_live_writer_is_kept() {
             done
         });
         assert_eq!(done.snaps, 0, "{done:?}");
-        assert_eq!(snaps(&*m), vec![name], "the object of a live writer stays");
+        assert_eq!(snaps(&s), vec![name], "the object of a live writer stays");
     }
     w.close().unwrap();
     let done = round(&s, &clock, &o);
     assert_eq!((done.snaps, done.snap_bytes), (1, name.len), "{done:?}");
-    assert!(snaps(&*m).is_empty(), "the object goes when its writer has ended");
+    assert!(snaps(&s).is_empty(), "the object goes when its writer has ended");
 }
 
 /// D-16: an object under a valid key whose tail does not read has no known
@@ -413,6 +419,6 @@ fn an_unreadable_snapshot_object_is_kept_and_counted() {
     for _ in 0..3 {
         let done = round(&s, &clock, &o);
         assert_eq!((done.snaps_damaged, done.snaps), (1, 0), "{done:?}");
-        assert_eq!(snaps(&*m), vec![name], "the object stays");
+        assert_eq!(snaps(&s), vec![name], "the object stays");
     }
 }

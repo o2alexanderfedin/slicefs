@@ -3,7 +3,7 @@
 //! `MODEL_SEED=n` runs one seed and prints its calls. `MODEL_RUNS=n` sets how
 //! many seeds run.
 
-use storage_engine::conformance::model::{random_run, rates_of};
+use storage_engine::conformance::model::{index_run, random_run, rates_of};
 
 fn var(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
@@ -55,4 +55,31 @@ fn nothing_published_is_lost_and_nothing_dead_stays() {
     assert!(runs < 100 || copied > 0, "no snapshot tag from a held commit copied objects");
     // D-10: a branch writer died between its list write and its swap.
     assert!(runs < 100 || list_crashes > 0, "no branch writer died after a list write");
+}
+
+/// The store index (#709, R11): a small run with deltas after each commit and
+/// a collector with low rebuild limits, with the faults of each seed. Nothing
+/// published is lost, no index object keeps a dead pack, and each entry of
+/// the index names a pack that has its object.
+#[test]
+fn the_store_index_loses_nothing_and_pins_nothing() {
+    let runs = var("MODEL_INDEX_RUNS").unwrap_or(8);
+    let (mut deltas, mut builds, mut merged) = (0, 0, 0);
+    let mut bad = Vec::new();
+    for seed in 0..runs {
+        let (wrong, sim, log) = index_run(seed, rates_of(seed));
+        if !wrong.is_empty() {
+            if std::env::var_os("MODEL_TRACE").is_some() {
+                sim.trace().iter().for_each(|l| println!("{l}"));
+            }
+            println!("index seed {seed}: {wrong:#?}");
+            bad.push(seed);
+        }
+        deltas += log.deltas;
+        builds += log.index_builds;
+        merged += log.index_merged;
+    }
+    println!("index seeds 0..{runs}: {deltas} deltas, {builds} builds, {merged} deltas merged");
+    assert!(bad.is_empty(), "seeds {bad:?}");
+    assert!(deltas > 0 && builds > 0 && merged > 0, "{deltas} deltas, {builds} builds, {merged} merged");
 }
