@@ -18,10 +18,10 @@ affects: [59, 60, 61]
 actuals:
   tokens: 14200
   tasks: 3
-  commits: 4
+  commits: 6
 
 plan_head_before: 24005ef6cbbc666a1511fdb663563307e2bfc305
-plan_head_after: cd9051184bdb7fd47bc11134a39bafe77ccb12ab
+plan_head_after: d614036f8c8e46feffbdef5188a08f2deb4a3c55
 
 tech-stack:
   added: []
@@ -79,7 +79,7 @@ coverage:
         status: pass
     human_judgment: false
   - id: D4
-    description: "List form: two records give mounts: 2; stale records give 0; bad, oversize, unknown-schema, symlink and wrong-name files"
+    description: "List form: two records give mounts: 2; stale records give 0; an unreadable lock with a record gives mounts: unknown; bad, oversize, unknown-schema, symlink and wrong-name files"
     verification:
       - kind: unit
         ref: "cargo test -p slicefs --lib -- ctl:: report::"
@@ -102,12 +102,12 @@ status: complete
 
 ## Sample report of a live mount, macOS (FSKit)
 
-From `report-check.sh` on this host (debug build; `SLICEFS_BRANCH=main` is set by the script):
+From `report-check.sh` on this host at commit d614036f (debug build; `SLICEFS_BRANCH=main` is set by the script):
 
 ```text
 report: 1
 slicefs.version: 2.7.0
-slicefs.commit: df64e1e8ef2a
+slicefs.commit: d614036f8c8e
 slicefs.target: x86_64-apple-darwin
 slicefs.profile: debug
 slicefs.features: none
@@ -180,7 +180,7 @@ mount.1.fuse_t_version: 1.2.9
 ## FSKit check output
 
 ```text
-run dir: <scratch>/fskit-work/rpt-1373-17493683
+run dir: <scratch>/fskit-work/rpt-56467-939812097
   mounted
   report with the mount: rc=0
   (the report above)
@@ -244,6 +244,8 @@ mount.1.pools: default
 | `scripts/macos-mount-test/report-check.sh` (debug build) | 0 | < 1 min | `RESULT report-check: PASS` |
 | `git diff --quiet HEAD -- scripts/safety/coverage-floor.txt` | 0 | - | the floor is 95.00, no diff |
 
+The long gates (macOS workspace tests, `run.sh all`, coverage) ran at cd905118. The later code commit d614036f changes only test code (`#[cfg(test)]` in report.rs and `report_tests.rs`); after it, `scripts/safety/clippy.sh` (result=ok), `cargo test -p slicefs --lib -- report::` (13 passed), `report_tests` on macOS and through `run.sh cli-test report_tests` (5 passed each), both inventories (exit 0) and the FSKit check (PASS, the sample above) ran again.
+
 ## TDD (Task 2)
 
 - RED (commit df64e1e8): the record got all fields; `rewrite_mount_record` and `Started::record_run_facts` were stubs that did nothing, and `MOUNT_KEYS` had 3 keys. `cargo test -p slicefs --lib -- ctl:: report:: mount::tests::the_` exited 101: `a_record_is_rewritten_whole_and_removed` failed (`left: ... workers: None ...`, `right: ... workers: Some(4) ...`) and `two_records_render_as_two_mounts_and_stale_ones_as_none` failed (`the mount key list of the plan`, `left: 3`, `right: 24`). `report_lists_a_running_mount_without_private_data` failed on `mount.1.ref_kind`. The tests of the list reader (two records in name order, the bad files, the symlink, the wrong names) passed already in RED: Task 1 built the reader, as the plan orders. The classifier was not run (it refused the cargo format in 58-01).
@@ -257,8 +259,8 @@ mount.1.pools: default
 **1. [Checker fix W1] The mounts part uses `ctl::mount_probe`, not `mount_live`**
 - **Found during:** Task 1
 - **Issue:** The key_links of the plan name `ctl::mount_live`, which turns an unreadable lock into "no mount".
-- **Fix:** `mount_probe` (from 58-03); `Unknown` and a `ctl/` folder that cannot be listed give `mounts: unknown`. Tested with the records in `two_records_render_as_two_mounts_and_stale_ones_as_none` and `the_mounts_part_keeps_an_unreadable_lock_apart`.
-- **Commit:** df7aa32d
+- **Fix:** `mount_probe` (from 58-03); `Unknown` and a `ctl/` folder that cannot be listed give `mounts: unknown`. `the_mounts_part_keeps_an_unreadable_lock_apart` tests it with no record and with a record (a `mounted.lock` that is a symlink to itself); `mounts.scope: locked-only` is asserted with records in `two_records_render_as_two_mounts_and_stale_ones_as_none`.
+- **Commit:** df7aa32d, d614036f
 
 **2. [Rule 3 - Blocking] `StartArgs.pools`**
 - **Found during:** Task 2
@@ -283,6 +285,20 @@ mount.1.pools: default
 - **Fix:** an array.
 - **Commit:** 50b86450
 
+**6. [Rule 2 - Missing] Typo paths in the failure-path test**
+- **Found during:** the final check
+- **Issue:** the failure-path test used only an existing empty folder.
+- **Fix:** it also runs the report on a path that does not exist and on a regular file (text and JSON): exit 1, `store.status: no-store`, no path in stdout or stderr.
+- **Commit:** d614036f
+
+### Not done as the rules ask
+
+- The two new warning lines of the mount (`cannot write the mount record into ctl/ ...`, `cannot add the workers to the mount record in ctl/ ...`) did not go through af:plain.
+
+### Not proven by a test
+
+These report values come from the code paths that the tests above do not reach; they are behavior by construction: `store.access: read-only` (an unknown ro_compat flag), `store.refused: no-header` and `rehash-copy`, and `store.format: none` (JSON `null`, a store with no header yet).
+
 ### Notes
 
 - The record is written just before the request thread starts, not right after the FUSE config: both are after `prepare`, and this place has the `Started` value for the path.
@@ -299,5 +315,5 @@ None beyond the threat register of the plan: the new files are the record files 
 ## Self-Check: PASSED
 
 - FOUND: crates/slicefs/src/ctl.rs (`fn write_mount_record`, `fn rewrite_mount_record`, `fn remove_mount_record`, `fn mount_records`), scripts/macos-mount-test/report-check.sh, `report-check.sh` in .github/workflows/macos-mounts.yml (1 match)
-- FOUND commits: df7aa32d, df64e1e8, 50b86450, cd905118
+- FOUND commits: df7aa32d, df64e1e8, 50b86450, cd905118, d614036f
 
