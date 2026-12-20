@@ -1,5 +1,5 @@
 ---
-status: awaiting_human_verify
+status: resolved
 trigger: "chunk-store::file_writers_memory file_writers_with_16mib_chunks_stay_below_512mib FAIL 56 s (Linux Docker coverage run, seen once 2026-12-20): Io(TimedOut, StoreWaitTimeout(\"the chunk store waited 10 s for a free upload slot of a pack\")) at file_writers_memory.rs:36:47"
 created: 2026-12-19T00:00:00Z
 updated: 2026-12-20T00:20:00Z
@@ -107,3 +107,7 @@ root_cause: crates/storage-engine/src/writer.rs store_in (the slot wait at HEAD 
 fix: with background_uploads on, a large put that finds the large slots full waits until an upload ends with no slot_wait limit, for the packs of any thread (the slots hold uploads of the writer's own upload threads; each ends, well or with an error, and a failed pack is uploaded again by the waiter). The slot bound (RAM) stays. Sealed.owner removed (no reader). slot_wait/Busy unchanged for packs of many objects and for background_uploads off (#170 mount retry design).
 verification: RED test fails 30/30 before, passes 50/50 after; cargo test -q -p chunk-store -p storage-engine 681 passed 0 failed 5 ignored (exit 0); clippy -p storage-engine --all-targets clean; Docker throttled 512 KB/s pre-fix panics with StoreWaitTimeout, post-fix no panic in the same 150 s; Docker unthrottled post-fix file_writers_memory passed, peak_rss_mib=268 grew_mib=263 (limit 512). No separate mutation run after the fix: the RED evidence is the pre-fix code (own-thread rule), which fails the new test 30/30. Post-fix throttled run: no Busy in 150 s, not run to the end. slicefs-cli store_busy_tests (the one consumer of front Busy): 7 passed. The coverage run was not repeated (owner runs it). oracle_type: specified (no Busy, Ok result, no clock slice). guardrail: the formal fix-acceptance checklist was not run; the signals above are the ones that ran.
 files_changed: [crates/storage-engine/src/writer.rs, crates/storage-engine/src/store.rs, crates/storage-engine/tests/seal.rs, docs/design/chunk-store.md]
+
+## Resolution (2026-12-20)
+
+Confirmed fixed: the coverage gate passed on the fixed code: 3,113 of 3,113 tests, workspace 95.53 against the 95.00 floor. Follow-up for packs of many objects: #734.
