@@ -433,15 +433,118 @@ def fact_rows(summary):
     m = re.search(r"^## Fact check\s*$(.*?)(?=^## |\Z)", text, re.S | re.M)
     rows = []
     for line in (m.group(1) if m else "").split("\n"):
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if len(cells) == 5 and not set(cells[0]) <= set("-: ") and cells[0] != "id":
-            rows.append(cells)
+        # A cell can hold `\|` (a literal |); split only at the other |.
+        cells = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+        if len(cells) in (5, 6) and not set(cells[0]) <= set("-: ") and cells[0] != "id":
+            rows.append(cells + [""] * (6 - len(cells)))
     return rows
+
+
+# A placeholder of a format! literal: `{}`, `{name}`, `{:?}`. Placeholders
+# joined by dots (`{}.{}.{}`, a version) are one value.
+PLACEHOLDER = re.compile(r"\{[^{}]*\}(?:\.\{[^{}]*\})*")
+# A placeholder on the page: a word in angle brackets, also in [ ] (a list).
+PAGE_HOLE = r"\[?<[^<>\n]+>\]?"
+QUOTE_INFO = ("text",)
+OTHER_INFO = ("sh", "console")
+
+
+def quote_values(cell, by_id):
+    """The values of the quote cell `quoted: V (ROW), ...`, or an error text."""
+    rest = cell[len("quoted"):].strip()
+    if not rest:
+        return [], None
+    if not rest.startswith(":"):
+        return None, "the quote cell %r is not `quoted` or `quoted: VALUE (ROW), ...`" % cell
+    values = []
+    for item in rest[1:].split(", "):
+        m = re.match(r"^(.+) \((\w+)\)$", item.strip())
+        if not m:
+            return None, "the value %r is not `VALUE (ROW)`" % item
+        value, rid = m.group(1), m.group(2)
+        src = by_id.get(rid)
+        if src is None:
+            return None, "the value %r names the row %s, which is not in the table" % (value, rid)
+        if not re.search(r"(?<![\w.])%s(?![\w.])" % re.escape(value), src[4].strip("`")):
+            return None, "the value %r is not in the token of row %s" % (value, rid)
+        values.append(value)
+    return values, None
+
+
+def quote_regex(token, values):
+    """A regex for the page text of a message: each placeholder is a page
+    placeholder (`<store>`) or one of `values`; the rest is literal. The Rust
+    escapes `\\n` and `\\"` of the literal become a newline and a quote mark."""
+    literal = token.strip("`").replace("\\n", "\n").replace('\\"', '"')
+    hole = "(?:%s)" % "|".join([PAGE_HOLE] + [re.escape(v) for v in values])
+    return re.compile(hole.join(re.escape(part) for part in PLACEHOLDER.split(literal)))
+
+
+def fences(text):
+    """The fenced blocks of a page: (line number, info word, lines).
+
+    A fence opens with 3 or more backticks or tildes and any info text; it
+    closes only with the same character, at least as many of them, and
+    nothing else on the line.
+    """
+    out, cur = [], None
+    for n, line in enumerate(text.split("\n"), 1):
+        if cur is None:
+            m = re.match(r"^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)", line)
+            if m:
+                cur = (n, m.group(2), m.group(1), [])
+        elif re.match(r"^ {0,3}(%s+)\s*$" % re.escape(cur[2][0]), line) and \
+                len(line.strip()) >= len(cur[2]):
+            out.append((cur[0], cur[1], cur[3]))
+            cur = None
+        else:
+            cur[3].append(line.rstrip())
+    if cur is not None:
+        raise ValueError("line %d: the fence does not close" % cur[0])
+    return out
+
+
+def check_quotes(page, text, mine, by_id):
+    """Each `text` block of the page is a quoted row, word for word, and each
+    quoted row has a block on the page."""
+    errs, quoted = [], []
+    if not any(row[5].startswith("quoted") for row in mine):
+        return errs  # a page with no quoted message (only facts in prose)
+    for row in mine:
+        if not row[5].startswith("quoted"):
+            continue
+        values, err = quote_values(row[5], by_id)
+        if err:
+            errs.append("row %s: %s" % (row[0], err))
+        else:
+            quoted.append((row[0], quote_regex(row[4], values)))
+    try:
+        blocks = fences(text)
+    except ValueError as e:
+        return errs + ["%s: %s" % (page, e)]
+    seen = set()
+    for n, info, lines in blocks:
+        if info in OTHER_INFO:
+            continue
+        if info not in QUOTE_INFO:
+            errs.append("%s:%d: the fence info %r is not known to the facts check (%s)" % (
+                page, n, info, ", ".join(QUOTE_INFO + OTHER_INFO)))
+            continue
+        block = "\n".join(lines).strip("\n")
+        hits = [rid for rid, rx in quoted if rx.fullmatch(block)]
+        if not hits:
+            errs.append("%s:%d: the quoted message %r matches no quoted row" % (page, n, block[:80]))
+        seen.update(hits)
+    for rid, _ in quoted:
+        if rid not in seen:
+            errs.append("row %s: the page has no `text` block with this message" % rid)
+    return errs
 
 
 def check_facts(summary, pages, root):
     errs, rows = [], fact_rows(summary)
-    for rid, page, claim, source, token in rows:
+    by_id = {r[0]: r for r in rows}
+    for rid, page, claim, source, token, _ in rows:
         m = re.match(r"^(.+?):(\d+)$", source.strip("`"))
         if not m:
             errs.append("row %s: the source %s is not path:line" % (rid, source))
@@ -472,6 +575,7 @@ def check_facts(summary, pages, root):
         if len(mine) < 3:
             errs.append("%s: fewer than 3 fact rows" % page)
         cells = "\n".join(" ".join(r[2:]) for r in mine)
+        errs += check_quotes(page, read(os.path.join(root, page)), mine, by_id)
         for n, line, fenced in split(read(os.path.join(root, page))):
             if fenced:
                 continue
@@ -652,6 +756,37 @@ def selftest():
         write("S.md", good_rows + "| 4 | docs/a.md | c | crates/slicefs-cli/src/m.rs:2 | first part, second part {} |\n")
         expect("a token across a string continuation", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), False)
         write("S.md", good_rows)
+        # Quoted messages (CR-01): each `text` block equals a quoted row.
+        with open(os.path.join(root, "crates/slicefs-cli/src/q.rs"), "w") as f:
+            f.write('const N: u32 = 11;\nfn q() {\n    format!("{store}: format {n} is old; this reads format {known}. \\\n'
+                    '             Copy the files out.")\n}\nfn r() { format!("Try: umount -l {mp}") }\n')
+        quote_rows = good_rows.replace("| id | page | claim | source | token |\n|---|---|---|---|---|\n",
+                                       "| id | page | claim | source | token | quote |\n|---|---|---|---|---|---|\n") + (
+            "| Q1 | docs/a.md | c | crates/slicefs-cli/src/q.rs:3 | {store}: format {n} is old; this reads format {known}. "
+            "Copy the files out. | quoted: 11 (Q2) |\n"
+            "| Q2 | docs/a.md | c | crates/slicefs-cli/src/q.rs:1 | const N: u32 = 11; | |\n"
+            "| Q3 | docs/a.md | c | crates/slicefs-cli/src/q.rs:6 | Try: umount -l {mp} | quoted |\n")
+        write("S.md", quote_rows)
+        quote_page = good + ("\n```text\n<store>: format <n> is old; this reads format 11. Copy the files out.\n```\n"
+                             "\n```text\nTry: umount -l <mountpoint>\n```\n\n```sh\nls\n```\n")
+        facts = lambda: check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root)  # noqa: E731
+        write("docs/a.md", quote_page)
+        expect("quoted messages that match", facts(), False)
+        write("docs/a.md", quote_page.replace("umount -l", "rm -rf"))
+        expect("a changed word in a quoted message", facts(), True)
+        write("docs/a.md", quote_page.replace("reads format 11", "reads format 9"))
+        expect("a value that no row gives", facts(), True)
+        write("docs/a.md", quote_page.replace("```text\nTry", "```sh\nTry"))
+        expect("a quoted row with no block on the page", facts(), True)
+        write("docs/a.md", quote_page.replace("```text\nTry", "```txt\nTry"))
+        expect("a fence info that the check does not know", facts(), True)
+        write("docs/a.md", quote_page + "\n```text\nsome other message\n```\n")
+        expect("a block that matches no row", facts(), True)
+        write("S.md", quote_rows.replace("quoted: 11 (Q2)", "quoted: 12 (Q2)"))
+        write("docs/a.md", quote_page.replace("reads format 11", "reads format 12"))
+        expect("a value that is not in the token of its row", facts(), True)
+        write("S.md", good_rows)
+        write("docs/a.md", good)
         write("S.md", "## Fact check\n\n| id | page | claim | source | token |\n|---|---|---|---|---|\n"
               "| 1 | docs/a.md | c | crates/slicefs-cli/src/cli.rs:7 | TOKEN |\n")
         expect("too few rows", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), True)

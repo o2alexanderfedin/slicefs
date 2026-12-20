@@ -68,9 +68,11 @@ For all options of the mount, see [`slicefs mount`](commands.md#slicefs-mount).
 
 ```text
 mountpoint <mountpoint> is already in use:
+  <line of the mount table>
+Run `slicefs unmount <mountpoint>` or `umount <mountpoint>` first.
 ```
 
-A file system is already mounted at `<mountpoint>`. The message also shows the line of the mount table and the commands that unmount it. Unmount that file system first, or use another mount point.
+A file system is already mounted at `<mountpoint>`. The second line of the message is the line of the mount table for that file system. Unmount that file system first with one of the two commands of the message, or use another mount point.
 
 ### Another mount of the store runs on this machine
 

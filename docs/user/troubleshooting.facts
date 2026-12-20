@@ -1,46 +1,58 @@
 # Fact table of docs/user/troubleshooting.md
 
 Each message that troubleshooting.md quotes is a copy of a message in the
-source code. Each row gives the source as path:line and a token: a literal
-part of the source. CI runs
+source code. Each row gives the source as path:line and a token. For a
+message, the token is the full message as it is in the source: a `format!`
+literal with its `{...}` placeholders. For a row that is not a message, the
+token is a literal part of the source. CI runs
 `python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md`
 (the docs step of the macos job). The check looks for the token in all of the
 cited file, not at one line. The token must occur exactly one time in the
 file. The line number is only a hint for people. When the token is at another
-line, the check prints a note and does not fail. When a message changes, the
-check fails. Then update the page and this table in the same pull request.
+line, the check prints a note and does not fail. A row with `quoted` in the
+column quote is a message that the page quotes in a `text` block. Each `text`
+block of the page must match one quoted row, word for word. Each quoted row
+must have a block. In the block, a placeholder of the message is a word in
+angle brackets, for example `<store>`. Where the page gives a real value in
+place of a placeholder, the column quote gives the value and the row that has
+the value in its token, for example `quoted: 11 (F2)`. When a message
+changes, the check fails. Then update the page and this table in the same
+pull request.
 
 ## Fact check
 
-| id | page | claim | source | token |
-|---|---|---|---|---|
-| F1 | docs/user/troubleshooting.md | the refusal of an older store format | crates/slicefs/src/header.rs:443 | store format {n} is not supported: this SliceFS reads format {known}, and no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md). |
-| F2 | docs/user/troubleshooting.md | this release reads format 11 | crates/slicefs/src/header.rs:52 | pub const FORMAT_NUMBER: u32 = 11; |
-| F3 | docs/user/troubleshooting.md | the refusal of a store with a FORMAT file | crates/slicefs/src/header.rs:418 | store format {n} in a FORMAT file is not supported: this SliceFS keeps the format in the store engine; no migration tool exists. |
-| F4 | docs/user/troubleshooting.md | the refusal of a newer store format | crates/slicefs/src/header.rs:455 | {store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only. |
-| F5 | docs/user/troubleshooting.md | the refusal of an unknown incompat feature | crates/slicefs/src/header.rs:465 | {store} uses the feature {name}, which needs SliceFS {release} or later. This SliceFS cannot open it. |
-| F6 | docs/user/troubleshooting.md | the line of a read-only mount of a ro_compat store | crates/slicefs/src/header.rs:471 | Mounting read-only: {store} uses the feature {name}, which needs SliceFS {release} or later to write. |
-| F7 | docs/user/troubleshooting.md | the refusal of a write on a ro_compat store | crates/slicefs/src/header.rs:478 | {store} uses the feature {name}, which needs SliceFS {release} or later to write. This SliceFS can only read it. |
-| F8 | docs/user/troubleshooting.md | `--hash` refused on a ro_compat mount | crates/slicefs/src/header.rs:484 | so the option --hash is refused. A store has one hash for all its life. |
-| F9 | docs/user/troubleshooting.md | a write log that needs a newer release | crates/slicefs/src/header.rs:490 | {store} has {n} request(s) in its write log. They must be replayed, but this SliceFS can only mount the store read-only (feature {name} needs SliceFS {release} or later). Mount it once with SliceFS {release} or later. |
-| F10 | docs/user/troubleshooting.md | the mount point is in use | crates/slicefs/src/mount.rs:663 | mountpoint {} is already in use: |
-| F11 | docs/user/troubleshooting.md | another mount of the store on this machine holds ctl/mounted.lock | crates/slicefs/src/ctl.rs:295 | is held by another process: another mount of this store runs on this machine |
-| F12 | docs/user/troubleshooting.md | a live writer holds the branch; `--branch` mounts another branch | crates/slicefs/src/lease.rs:151 | is held by a live writer; use --branch to mount another branch, or stop that mount |
-| F13 | docs/user/troubleshooting.md | the mount waits for a renew; `--force-takeover` if the writer is dead | crates/slicefs/src/lease.rs:157 | waiting up to {} for it to renew (waited {}); if that process is dead, use --force-takeover |
-| F14 | docs/user/troubleshooting.md | a takeover loses the data that no commit has | crates/slicefs/src/lease.rs:167 | that writer loses the data that no commit has |
-| F15 | docs/user/troubleshooting.md | a mount of a store with no header | crates/slicefs/src/mount.rs:186 | store not found at {}: it has no header (the tag sys/format); make one with: slicefs store create |
-| F16 | docs/user/troubleshooting.md | a store with data and no header | crates/slicefs/src/header.rs:410 | has data but no store header (the tag sys/format is missing). This SliceFS does not open a store with no header. |
-| F17 | docs/user/troubleshooting.md | another command holds the store lock | crates/slicefs/src/header.rs:1104 | is in use: a command that holds the store lock runs now. Run the command again when it ends. |
-| F18 | docs/user/troubleshooting.md | Linux: no FUSE mount helper | vendor/fuser/src/mnt/fuse_pure.rs:169 | no FUSE mount helper found, tried {} (set FUSERMOUNT_PATH to override) |
-| F19 | docs/user/troubleshooting.md | the unmount failed (macOS) | crates/slicefs/src/unmount.rs:79 | Failed to unmount {mp}. Try: sudo diskutil unmount force {mp} |
-| F20 | docs/user/troubleshooting.md | the unmount failed (Linux) | crates/slicefs/src/unmount.rs:81 | Failed to unmount {mp}. Try: sudo umount -l {mp} |
-| F21 | docs/user/troubleshooting.md | the path is not mounted | crates/slicefs/src/unmount.rs:87 | is not mounted; no process was stopped. |
-| F22 | docs/user/troubleshooting.md | the daemon did not exit in time | crates/slicefs/src/unmount.rs:454 | is still in use {} s later: the SliceFS daemon has not exited. |
-| F23 | docs/user/troubleshooting.md | the daemon wait is 30 s | crates/slicefs/src/unmount.rs:312 | const EXIT_WAIT: Duration = Duration::from_secs(30); |
-| F24 | docs/user/troubleshooting.md | `--store`: the unmount waits until the mount does not use the store | crates/slicefs/src/unmount.rs:13 | with `--store`, until the lock of |
-| F25 | docs/user/troubleshooting.md | FUSE-T too old; minimum 1.2.0 | crates/slicefs/src/fuset_backend.rs:147 | is too old. Minimum required: 1.2.0 (for the FSKit backend). |
-| F26 | docs/user/troubleshooting.md | FSKit not available | crates/slicefs/src/fuset_backend.rs:154 | FSKit backend not available. It requires macOS 26+ and fuse-t.app installed at |
-| F27 | docs/user/troubleshooting.md | the System Settings path | crates/slicefs/src/fuset_backend.rs:41 | Login Items & Extensions > File System Extensions |
-| F28 | docs/user/troubleshooting.md | FUSE-T not found | crates/slicefs/src/fuset_backend.rs:173 | FUSE-T not found. Install from https://github.com/macos-fuse-t/fuse-t/releases |
-| F29 | docs/user/troubleshooting.md | `--backend nfs` and `--backend smb` are refused; `--backend fskit` is the only backend | crates/slicefs/src/fuset_backend.rs:52 | backend was removed; SliceFS uses fskit (the default and only backend) |
-| F30 | docs/user/troubleshooting.md | the FUSE-T install command (`brew install --cask`) | docs/user/install.md:24 | brew install --cask macos-fuse-t/cask/fuse-t |
+| id | page | claim | source | token | quote |
+|---|---|---|---|---|---|
+| F1 | docs/user/troubleshooting.md | the refusal of an older store format | crates/slicefs/src/header.rs:443 | {store}: store format {n} is not supported: this SliceFS reads format {known}, and no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md). | quoted: 11 (F2) |
+| F2 | docs/user/troubleshooting.md | this release reads format 11 | crates/slicefs/src/header.rs:52 | pub const FORMAT_NUMBER: u32 = 11; |  |
+| F3 | docs/user/troubleshooting.md | the refusal of a store with a FORMAT file | crates/slicefs/src/header.rs:418 | {store}: store format {n} in a FORMAT file is not supported: this SliceFS keeps the format in the store engine; no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md). | quoted |
+| F4 | docs/user/troubleshooting.md | the refusal of a newer store format | crates/slicefs/src/header.rs:455 | {store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only. | quoted: 11 (F2) |
+| F5 | docs/user/troubleshooting.md | the refusal of an unknown incompat feature | crates/slicefs/src/header.rs:465 | {store} uses the feature {name}, which needs SliceFS {release} or later. This SliceFS cannot open it. | quoted |
+| F6 | docs/user/troubleshooting.md | the line of a read-only mount of a ro_compat store | crates/slicefs/src/header.rs:471 | Mounting read-only: {store} uses the feature {name}, which needs SliceFS {release} or later to write. | quoted |
+| F7 | docs/user/troubleshooting.md | the refusal of a write on a ro_compat store | crates/slicefs/src/header.rs:478 | {store} uses the feature {name}, which needs SliceFS {release} or later to write. This SliceFS can only read it. | quoted |
+| F8 | docs/user/troubleshooting.md | `--hash` refused on a ro_compat mount | crates/slicefs/src/header.rs:484 | {store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so the option --hash is refused. A store has one hash for all its life. | quoted |
+| F9 | docs/user/troubleshooting.md | a write log that needs a newer release | crates/slicefs/src/header.rs:490 | {store} has {n} request(s) in its write log. They must be replayed, but this SliceFS can only mount the store read-only (feature {name} needs SliceFS {release} or later). Mount it once with SliceFS {release} or later. | quoted |
+| F10 | docs/user/troubleshooting.md | the mount point is in use; the message shows the mount table line and two unmount commands | crates/slicefs/src/mount.rs:663 | mountpoint {} is already in use:\n  {}\nRun `slicefs unmount {}` or `umount {}` first. | quoted |
+| F11 | docs/user/troubleshooting.md | another mount of the store on this machine holds ctl/mounted.lock | crates/slicefs/src/ctl.rs:295 | {}/{CTL_DIR}/{MOUNTED_LOCK} is held by another process: another mount of this store runs on this machine | quoted: ctl (F32), mounted.lock (F33) |
+| F12 | docs/user/troubleshooting.md | a live writer holds the branch; `--branch` mounts another branch | crates/slicefs/src/lease.rs:151 | branch {branch} is held by a live writer; use --branch to mount another branch, or stop that mount | quoted |
+| F13 | docs/user/troubleshooting.md | the mount waits for a renew; `--force-takeover` if the writer is dead | crates/slicefs/src/lease.rs:157 | branch {} is held by writer {}; waiting up to {} for it to renew (waited {}); if that process is dead, use --force-takeover | quoted |
+| F14 | docs/user/troubleshooting.md | a takeover loses the data that no commit has | crates/slicefs/src/lease.rs:167 | --force-takeover: taking branch {branch} from writer {holder}; that writer loses the data that no commit has |  |
+| F15 | docs/user/troubleshooting.md | a mount of a store with no header | crates/slicefs/src/mount.rs:186 | store not found at {}: it has no header (the tag sys/format); make one with: slicefs store create | quoted |
+| F16 | docs/user/troubleshooting.md | a store with data and no header | crates/slicefs/src/header.rs:410 | {store} has data but no store header (the tag sys/format is missing). This SliceFS does not open a store with no header. | quoted |
+| F17 | docs/user/troubleshooting.md | another command holds the store lock | crates/slicefs/src/header.rs:1104 | {} is in use: a command that holds the store lock runs now. Run the command again when it ends. | quoted |
+| F18 | docs/user/troubleshooting.md | Linux: no FUSE mount helper | vendor/fuser/src/mnt/fuse_pure.rs:169 | no FUSE mount helper found, tried {} (set FUSERMOUNT_PATH to override) | quoted |
+| F19 | docs/user/troubleshooting.md | the unmount failed (macOS) | crates/slicefs/src/unmount.rs:79 | Failed to unmount {mp}. Try: sudo diskutil unmount force {mp} | quoted |
+| F20 | docs/user/troubleshooting.md | the unmount failed (Linux) | crates/slicefs/src/unmount.rs:81 | Failed to unmount {mp}. Try: sudo umount -l {mp} | quoted |
+| F21 | docs/user/troubleshooting.md | the path is not mounted | crates/slicefs/src/unmount.rs:87 | {} is not mounted; no process was stopped. | quoted |
+| F22 | docs/user/troubleshooting.md | the daemon did not exit in time | crates/slicefs/src/unmount.rs:454 | {} is unmounted, but {} is still in use {} s later: the SliceFS daemon has not exited. Wait for the daemon, or end it. | quoted: 30 (F23) |
+| F23 | docs/user/troubleshooting.md | the daemon wait is 30 s | crates/slicefs/src/unmount.rs:312 | const EXIT_WAIT: Duration = Duration::from_secs(30); |  |
+| F24 | docs/user/troubleshooting.md | `--store`: the unmount waits until the mount does not use the store | crates/slicefs/src/unmount.rs:13 | with `--store`, until the lock of |  |
+| F25 | docs/user/troubleshooting.md | FUSE-T too old; minimum 1.2.0 | crates/slicefs/src/fuset_backend.rs:147 | FUSE-T {}.{}.{} is too old. Minimum required: 1.2.0 (for the FSKit backend). Please update FUSE-T from https://github.com/macos-fuse-t/fuse-t/releases | quoted |
+| F26 | docs/user/troubleshooting.md | FSKit not available | crates/slicefs/src/fuset_backend.rs:154 | FSKit backend not available. It requires macOS 26+ and fuse-t.app installed at /Applications/fuse-t.app; then {ENABLE_FSKIT_HINT}. | quoted: enable FUSE-T in System Settings > General > Login Items & Extensions > File System Extensions (F27) |
+| F27 | docs/user/troubleshooting.md | the System Settings path | crates/slicefs/src/fuset_backend.rs:40 | enable FUSE-T in System Settings > General > Login Items & Extensions > File System Extensions |  |
+| F28 | docs/user/troubleshooting.md | FUSE-T not found | crates/slicefs/src/fuset_backend.rs:173 | FUSE-T not found. Install from https://github.com/macos-fuse-t/fuse-t/releases | quoted |
+| F29 | docs/user/troubleshooting.md | `--backend nfs` and `--backend smb` are refused; `--backend fskit` is the only backend | crates/slicefs/src/fuset_backend.rs:52 | the {s} backend was removed; SliceFS uses fskit (the default and only backend) | quoted: nfs (F31) |
+| F30 | docs/user/troubleshooting.md | the FUSE-T install command (`brew install --cask`) | docs/user/install.md:24 | brew install --cask macos-fuse-t/cask/fuse-t |  |
+| F31 | docs/user/troubleshooting.md | the backend names nfs and smb get the refusal of F29 | crates/slicefs/src/fuset_backend.rs:51 | "nfs" \| "smb" => Err(format!( |  |
+| F32 | docs/user/troubleshooting.md | the folder ctl of the store | crates/slicefs/src/ctl.rs:80 | pub(crate) const CTL_DIR: &str = "ctl"; |  |
+| F33 | docs/user/troubleshooting.md | the lock file mounted.lock in ctl | crates/slicefs/src/ctl.rs:84 | pub(crate) const MOUNTED_LOCK: &str = "mounted.lock"; |  |
