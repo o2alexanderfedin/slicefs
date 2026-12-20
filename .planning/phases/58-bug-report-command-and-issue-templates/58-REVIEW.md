@@ -216,6 +216,63 @@ Also, `report_lists_a_running_mount_without_private_data` calls `record_run_fact
 **Issue:** `take_lock` takes `mounted.lock` exclusive (`ctl.rs:263-280`), and `prepare` removes every record before it takes the lock (`ctl.rs:202-218`). So at most one live record can exist today. The sorted list, the `mount.<i>` numbers and `mounts: 2` occur only when a test writes the files by hand. ROADMAP v2.8 ("several mounts", Phase 60) plans more than one mount, so this is judgment, not proof.
 **Fix:** Keep it if Phase 60 is firm. Else, use one optional mount until a second one can exist.
 
+## Fixes
+
+Fixed on 2026-12-20 on the branch `gsd/phase-58-bug-report`. Each finding has its own commit. Each WARNING has a test that fails without the fix.
+
+| Finding | State | Commits | Test |
+|---|---|---|---|
+| WR-01 | fixed | 9df8acd0, b11f95e2, 0ebb9620, 4b64fe20 | `config_file::tests::the_report_load_leaves_a_bad_source_out_and_keeps_the_rest`; `report_tests::report_with_a_bad_config_prints_a_word_and_no_value_or_path` |
+| WR-02 | fixed | b60eb80b | `report::tests::a_lease_line_of_the_stats_walk_is_counted_not_printed` |
+| WR-03 | fixed | 78ed3837, 70eba707 | `report::tests::a_stats_walk_that_panics_or_hangs_gives_a_word` |
+| WR-04 | fixed | 5fe9a6eb | `backend::dir::tests::probe_store_keeps_an_access_failure_apart`; `report::tests::a_store_that_cannot_be_checked_is_not_no_store`; `report_tests::report_on_a_path_that_cannot_be_checked_is_unreadable_not_no_store` |
+| WR-05 | fixed | bebab212 | `report::tests::an_older_and_a_newer_record_read_field_by_field`; `ctl::tests::a_bad_record_file_is_named_not_an_error` |
+| WR-06 | fixed | c82532b0, 4b64fe20 | `report::tests::a_mount_that_ends_during_the_listing_is_no_mount` |
+| WR-07 | fixed | ab72a507 | `report::tests::helpers_are_the_candidates_of_fuser`; `report::tests::the_helper_probe_has_the_order_of_fuser_and_a_time_limit` |
+| WR-08 | fixed | a3538f64 | every test of `report_tests.rs` (`assert_allowlisted`); `report_tests::report_with_no_branch_has_no_host_name_and_no_stderr` |
+| IN-01 | fixed (doc) | 0bd0940c | - |
+| IN-02 | fixed in part | ab1c891a, 4e6f38d9 | - |
+| IN-03 | not fixed | - | - |
+| IN-04 | fixed | b69e62ac | - |
+| IN-05 | not fixed | - | - |
+| IN-06 | fixed (doc) | caee8fcd | - |
+| IN-07 | fixed | d49dfa8f | - |
+| IN-08 | not fixed | - | - |
+
+What changed:
+
+- WR-01: `slicefs report` uses `config_file::load_report`. A bad `SLICEFS_*` value, a bad key or value in the `--config` file, or a `--config` file that cannot be read does not stop the report. The bad source is left out, and the keys that load keep their values (a valid `--branch` still applies). The new line `config.status: ok | invalid | unreadable` tells the state. The report prints no value, no path and no error text for it, and exits 0. The other commands keep the strict load and its error texts. The `--help` of `report` and the PD-02 notes of the 58-01 and 58-03 SUMMARY files say this. A bad value of an option on the command line (for example `--pools bad`) is still a clap usage error before any command runs. The user typed that value, so it is not a hidden value.
+- WR-02: `stats::store_stats_with` takes the lease sink. `slicefs stats` keeps stderr. The report gives a sink that only counts the lines, and prints `stats.lease_warnings: N`.
+- WR-03: the stats walk runs on the thread `report-stats`. The report waits at most `STATS_LIMIT` (2 minutes) on the clock of the `App`, then prints `stats.status: timeout` and the other parts. A panic in the walk is caught: `stats.status: error`, `stats.error: panic`. A panic hook keeps the panic text of that thread off stderr. After a time-out, the walk thread ends with the process, and its hold lease expires as after a crash. The store part and the header read still have no time limit (the user decision named the stats part only).
+- WR-04: `backend::dir::probe_store` keeps the error of a check that is not "not there". The store part uses it, and `header::has_data` for S3. Only a clean "not there" gives `store.status: no-store` and exit 1. No permission gives `access-denied`. Another failure (S3 network or credentials, a symlink loop) gives `unreadable`. In both cases the exit is 0.
+- WR-05: `read_record` reads the record as a JSON object and checks only `schema`. The report keeps the keys of `MOUNT_KEYS` and checks each value against its own type: the words of its enum, a token for a version, a number, a flag, or the FUSE option words. A new word or a wrong type gives `unknown` for that field only. A missing or unknown field is left out.
+- WR-06: the mounts part probes `mounted.lock`, lists the records, then probes again. A mount that ended in between is no mount. The word for a held lock with no record is now `none`, with the doc "a mount that is starting or ending, a release before the record, or a record write that failed". The mount writes its record as soon as its options are known, before the expiry sweep and the collector open.
+- WR-07: `HELPERS` is the list of 8 candidates of fuser, and a test compares it with `vendor/fuser/src/mnt/fuse_pure.rs`. The report prints the file name of the helper, never its folder. Each probe tool runs through `run_tool`: no shell, a time limit of `TOOL_LIMIT` (2 s) on the injected clock, a kill and a reap at the limit, and at most 4 KiB of each output stream.
+- WR-08: `assert_allowlisted` checks that each text value is a word or a list of words of `A-Z a-z 0-9 . _ + - =`, and that each JSON string is one such word. Every report test calls it. New cases: a bad config, and a run with no `--branch` (nothing on stderr). The running-mount test gives the FUSE-T facts only on macOS. On Linux it checks that the mount has no `backend` and no `fuse_t_version`.
+
+INFO items that were not fixed, or fixed in part:
+
+- IN-02 (in part): `build.sh` now gives 12 digits and prints a warning when git fails, and `build.rs` writes `rerun-if-changed` only for a git file that is there. Not done: a dirty mark (a format choice for the owner), and a new git found after a first build with no git (rare, and a `cargo clean` fixes it).
+- IN-03: not trivial. `store_stats` and `decide` need their error kinds kept through many `format!` calls. The words are not wrong, only coarse.
+- IN-05: a refactor of the composition root (the env names into `Config`). It does not change the output, so it waits for a later change in that area.
+- IN-08: kept on purpose. ROADMAP v2.8 Phase 60 plans more than one mount of a store, and the list form is part of the key table (PD-01, PD-05).
+
+Changes to the output (`REPORT_FORMAT` stays 1, because no release has the report yet): the new keys `config.status` and `stats.lease_warnings`; the new words `timeout` and `panic` (stats), `access-denied` (store) and `mount_fusefs` (helper); and `mount.<i>.recorded: no` is now `none`. `store.status: unreadable` and `access-denied` exit 0.
+
+Owner calls:
+
+- A bad option value on the command line (for example `--pools bad`) is still a clap usage error that repeats the value, before `report` runs. The user typed that value. The help of `report` says this.
+- The store part and the header read still have no time limit. Only the stats walk has one.
+- Some findings have a follow-up commit (WR-01, WR-03, WR-06, IN-02). The history was not rewritten.
+
+Checks (all in the main checkout; Linux in Docker through `scripts/docker-linux-test/run.sh`):
+
+- macOS: `cargo test -p slicefs --lib` 594 passed; `cargo test -p slicefs-cli --lib` 80 passed; `report_tests` 8 passed; `ctl_spool_tests` 12 passed.
+- Linux: `run.sh cli-test report_tests` 8 passed; `run.sh cli-test fuse_mount_tests report_lists_the_live_mount_without_its_path` passed with a real FUSE mount (`fuse.helper: fusermount`, `mount.1.recorded: yes`, no `backend` line).
+- `scripts/safety/clippy.sh`: ok (unsafe count ok).
+- `scripts/storage-inventory.sh --gate` and `scripts/time-inventory.sh --gate`: exit 0.
+- `scripts/safety/coverage.sh`: tests workspace 95.55 (floor 95.00, result ok); merged 95.56; slicefs 94.47, slicefs-cli 93.35.
+
 ---
 
 _Reviewed: 2026-12-20_
