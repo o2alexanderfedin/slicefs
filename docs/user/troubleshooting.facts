@@ -21,3 +21,24 @@ in the same pull request.
 | F7 | docs/user/troubleshooting.md | the refusal of a write on a ro_compat store | crates/slicefs/src/header.rs:478 | {store} uses the feature {name}, which needs SliceFS {release} or later to write. This SliceFS can only read it. |
 | F8 | docs/user/troubleshooting.md | `--hash` refused on a ro_compat mount | crates/slicefs/src/header.rs:484 | so the option --hash is refused. A store has one hash for all its life. |
 | F9 | docs/user/troubleshooting.md | a write log that needs a newer release | crates/slicefs/src/header.rs:490 | {store} has {n} request(s) in its write log. They must be replayed, but this SliceFS can only mount the store read-only (feature {name} needs SliceFS {release} or later). Mount it once with SliceFS {release} or later. |
+| F10 | docs/user/troubleshooting.md | the mount point is in use | crates/slicefs/src/mount.rs:663 | mountpoint {} is already in use: |
+| F11 | docs/user/troubleshooting.md | another mount of the store on this machine holds ctl/mounted.lock | crates/slicefs/src/ctl.rs:295 | is held by another process: another mount of this store runs on this machine |
+| F12 | docs/user/troubleshooting.md | a live writer holds the branch; `--branch` mounts another branch | crates/slicefs/src/lease.rs:151 | is held by a live writer; use --branch to mount another branch, or stop that mount |
+| F13 | docs/user/troubleshooting.md | the mount waits for a renew; `--force-takeover` if the writer is dead | crates/slicefs/src/lease.rs:157 | waiting up to {} for it to renew (waited {}); if that process is dead, use --force-takeover |
+| F14 | docs/user/troubleshooting.md | a takeover loses the data that no commit has | crates/slicefs/src/lease.rs:167 | that writer loses the data that no commit has |
+| F15 | docs/user/troubleshooting.md | a mount of a store with no header | crates/slicefs/src/mount.rs:186 | store not found at {}: it has no header (the tag sys/format); make one with: slicefs store create |
+| F16 | docs/user/troubleshooting.md | a store with data and no header | crates/slicefs/src/header.rs:410 | has data but no store header (the tag sys/format is missing). This SliceFS does not open a store with no header. |
+| F17 | docs/user/troubleshooting.md | another command holds the store lock | crates/slicefs/src/header.rs:1104 | is in use: a command that holds the store lock runs now. Run the command again when it ends. |
+| F18 | docs/user/troubleshooting.md | Linux: no FUSE mount helper | vendor/fuser/src/mnt/fuse_pure.rs:169 | no FUSE mount helper found, tried {} (set FUSERMOUNT_PATH to override) |
+| F19 | docs/user/troubleshooting.md | the unmount failed (macOS) | crates/slicefs/src/unmount.rs:79 | Failed to unmount {mp}. Try: sudo diskutil unmount force {mp} |
+| F20 | docs/user/troubleshooting.md | the unmount failed (Linux) | crates/slicefs/src/unmount.rs:81 | Failed to unmount {mp}. Try: sudo umount -l {mp} |
+| F21 | docs/user/troubleshooting.md | the path is not mounted | crates/slicefs/src/unmount.rs:87 | is not mounted; no process was stopped. |
+| F22 | docs/user/troubleshooting.md | the daemon did not exit in time | crates/slicefs/src/unmount.rs:454 | is still in use {} s later: the SliceFS daemon has not exited. |
+| F23 | docs/user/troubleshooting.md | the daemon wait is 30 s | crates/slicefs/src/unmount.rs:312 | const EXIT_WAIT: Duration = Duration::from_secs(30); |
+| F24 | docs/user/troubleshooting.md | `--store`: the unmount waits until the mount does not use the store | crates/slicefs/src/unmount.rs:13 | with `--store`, until the lock of |
+| F25 | docs/user/troubleshooting.md | FUSE-T too old; minimum 1.2.0 | crates/slicefs/src/fuset_backend.rs:147 | is too old. Minimum required: 1.2.0 (for the FSKit backend). |
+| F26 | docs/user/troubleshooting.md | FSKit not available | crates/slicefs/src/fuset_backend.rs:154 | FSKit backend not available. It requires macOS 26+ and fuse-t.app installed at |
+| F27 | docs/user/troubleshooting.md | the System Settings path | crates/slicefs/src/fuset_backend.rs:41 | Login Items & Extensions > File System Extensions |
+| F28 | docs/user/troubleshooting.md | FUSE-T not found | crates/slicefs/src/fuset_backend.rs:173 | FUSE-T not found. Install from https://github.com/macos-fuse-t/fuse-t/releases |
+| F29 | docs/user/troubleshooting.md | `--backend nfs` and `--backend smb` are refused; `--backend fskit` is the only backend | crates/slicefs/src/fuset_backend.rs:52 | backend was removed; SliceFS uses fskit (the default and only backend) |
+| F30 | docs/user/troubleshooting.md | the FUSE-T install command (`brew install --cask`) | docs/user/install.md:24 | brew install --cask macos-fuse-t/cask/fuse-t |

@@ -59,3 +59,121 @@ On such a store, the option `--hash` of a mount is refused:
 ```
 
 A crash of a mount left requests in the write log of the store. This release cannot replay the requests, because it can only read the store. Mount the store one time with SliceFS `<release>` or later. That mount replays the requests and commits them.
+
+## A mount that does not start
+
+For all options of the mount, see [`slicefs mount`](commands.md#slicefs-mount).
+
+### The mount point is in use
+
+```text
+mountpoint <mountpoint> is already in use:
+```
+
+A file system is already mounted at `<mountpoint>`. The message also shows the line of the mount table and the commands that unmount it. Unmount that file system first, or use another mount point.
+
+### Another mount of the store runs on this machine
+
+```text
+<store>/ctl/mounted.lock is held by another process: another mount of this store runs on this machine
+```
+
+This release mounts a store only one time on one machine. Unmount the other mount first. To find the other mount, look for a `slicefs mount` process with this store.
+
+### The branch is held by a live writer
+
+```text
+branch <branch> is held by a live writer; use --branch to mount another branch, or stop that mount
+```
+
+Another mount (on this machine or on another machine) writes the branch now. A branch has one writer at a time. Stop that mount, or mount another branch with `--branch`.
+
+```text
+branch <branch> is held by writer <writer>; waiting up to <time> for it to renew (waited <time>); if that process is dead, use --force-takeover
+```
+
+The writer of the branch did not renew its lease in time, and the mount waits for the renew. If you know that the process of the writer is dead, `--force-takeover` takes the branch at once. That writer loses the data that no commit has. See [Writer leases](refs-overview.md#writer-leases).
+
+### The store has no header
+
+```text
+store not found at <store>: it has no header (the tag sys/format); make one with: slicefs store create
+```
+
+```text
+<store> has data but no store header (the tag sys/format is missing). This SliceFS does not open a store with no header.
+```
+
+The path is not a store that `slicefs store create` made. Check the path. For a new store, run `slicefs store create <store>` one time.
+
+### A command holds the store lock
+
+```text
+<store> is in use: a command that holds the store lock runs now. Run the command again when it ends.
+```
+
+A read-only mount of a store that this release can only read shares the store lock with other readers. Another SliceFS command holds the lock alone now. Wait until that command ends, then mount again.
+
+### Linux: no FUSE
+
+The mount needs the device `/dev/fuse` and the helper `fusermount3` (or `fusermount`). If no helper is found, the error contains:
+
+```text
+no FUSE mount helper found, tried <list> (set FUSERMOUNT_PATH to override)
+```
+
+Install the FUSE package of your Linux distribution. This package has `fusermount3`. If `/dev/fuse` is not there, the error names `/dev/fuse`: the kernel needs FUSE (the module `fuse`). In a container, give the container the device `/dev/fuse` and the capability `SYS_ADMIN` (see [Docker image](install.md#docker-image)).
+
+## A busy unmount
+
+For all options, see [`slicefs unmount`](commands.md#slicefs-unmount). The steps of the command are in [Unmount](README.md#unmount-slicefs-unmount): first a soft unmount, then it stops the processes that use the mount, then a force unmount.
+
+```text
+Failed to unmount <mountpoint>. Try: sudo umount -l <mountpoint>
+```
+
+```text
+Failed to unmount <mountpoint>. Try: sudo diskutil unmount force <mountpoint>
+```
+
+No unmount step worked. The first message is from Linux, and the second message is from macOS. A program still uses the mount. Close the programs that have files open in the mount, and leave the directory in each terminal. To find the programs, run `lsof +D <mountpoint>`. Then run the unmount again, or run the command of the message.
+
+```text
+<mountpoint> is not mounted; no process was stopped.
+```
+
+The soft unmount failed, and the mount table does not have the path. Check the path: use the same path as at the mount.
+
+```text
+<mountpoint> is unmounted, but <store> is still in use 30 s later: the SliceFS daemon has not exited. Wait for the daemon, or end it.
+```
+
+The mount point is free, but the mount process did not stop in 30 s. The process makes its last commit before it stops. Wait for the process. Use `--store` with the unmount: then the command waits until no mount of this machine uses the store.
+
+## FUSE-T problems (macOS)
+
+On macOS, SliceFS needs FUSE-T 1.2 or later with its FSKit backend. See [Install SliceFS on macOS](install.md#macos).
+
+```text
+FUSE-T not found. Install from https://github.com/macos-fuse-t/fuse-t/releases
+```
+
+FUSE-T is not installed. Install it, for example with `brew install --cask macos-fuse-t/cask/fuse-t`.
+
+```text
+FUSE-T <version> is too old. Minimum required: 1.2.0 (for the FSKit backend). Please update FUSE-T from https://github.com/macos-fuse-t/fuse-t/releases
+```
+
+Update FUSE-T to 1.2.0 or later.
+
+```text
+FSKit backend not available. It requires macOS 26+ and fuse-t.app installed at /Applications/fuse-t.app; then enable FUSE-T in System Settings > General > Login Items & Extensions > File System Extensions.
+```
+
+FSKit needs macOS 26 or later, and the FUSE-T app must be in `/Applications`. Enable FUSE-T in System Settings > General > Login Items & Extensions > File System Extensions, then mount again.
+
+```text
+the nfs backend was removed; SliceFS uses fskit (the default and only backend)
+```
+
+The options `--backend nfs` and `--backend smb` are refused. Remove the option, or use `--backend fskit`.
