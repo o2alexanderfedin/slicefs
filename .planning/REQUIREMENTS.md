@@ -23,8 +23,8 @@
 
 - [x] **GUIDE-01**: `docs/user/quick-start.md`: create a store, mount, copy files, see the dedup ratio, unmount. Each command was run.
 - [x] **GUIDE-02**: `docs/user/commands.md` lists every command and option. A CI check compares it with `--help`.
-- [ ] **GUIDE-03**: `docs/user/troubleshooting.md`: a mount that does not start, a busy unmount, FUSE-T version problems, a refused store format.
-- [ ] **GUIDE-04**: `docs/user/reporting-bugs.md`: how to run `slicefs report`, how to get daemon logs, and what not to paste.
+- [x] **GUIDE-03**: `docs/user/troubleshooting.md`: a mount that does not start, a busy unmount, FUSE-T version problems, a refused store format.
+- [x] **GUIDE-04**: `docs/user/reporting-bugs.md`: how to run `slicefs report`, how to get daemon logs, and what not to paste.
 - [ ] **GUIDE-05**: The README links to the guide, and the guide index (`docs/user/README.md`) lists all pages.
 
 ### Several mounts of one store (#92)
@@ -73,8 +73,8 @@
 | RPT-03 | Phase 58 | Complete |
 | GUIDE-01 | Phase 59 | Complete |
 | GUIDE-02 | Phase 59 | Complete |
-| GUIDE-03 | Phase 59 | Pending |
-| GUIDE-04 | Phase 59 | Pending |
+| GUIDE-03 | Phase 59 | Complete |
+| GUIDE-04 | Phase 59 | Complete |
 | GUIDE-05 | Phase 59 | Pending |
 | MULTI-01 | Phase 60 | Pending |
 | MULTI-02 | Phase 60 | Pending |
