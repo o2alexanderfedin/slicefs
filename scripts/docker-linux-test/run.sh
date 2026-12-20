@@ -11,6 +11,7 @@
 #        scripts/docker-linux-test/run.sh tag-cache   (OBJ-05: a tag mount keeps pages, attributes and listings in the kernel, and gc runs beside it; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh raw-names   (D-4: a tag mount and a branch mount show raw byte names and a raw symlink target (find, ls, cat, readlink, stat); a new raw name on the branch mount is refused; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh tar-view   (OBJ-07: mount --root TAG --tar shows one file whose SHA-256 equals root tar; tar -tf lists it, dd reads at offsets match, a write and a tag with no view are refused; by hand, and in CI through all and smoke)
+#        scripts/docker-linux-test/run.sh quick-start   (GUIDE-01: the commands of docs/user/quick-start.md on Linux FUSE, output compared; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh fixture-v11   (FMT-01: the format-11 fixture of v2.6.0, each ref mounted read-only from a copy, sha256sum -c and the MANIFEST listing; by hand, and in CI through all and smoke)
 #        [INDEXED=1] scripts/docker-linux-test/run.sh old-binaries [store-dir]   (Phase 57 and #719: the release binaries v2.6.0 and v2.7.0 on a copy of a store of this build with a store index in sindex/ (INDEXED=1: also a delta of a commit of this build) and a record in badcopy/; the host downloads each tar with gh and checks it against its line of the release SHA256SUMS first; by hand, not in CI; see old-binaries.sh)
 #        scripts/docker-linux-test/run.sh seed-root   (D-4: the seed facts tests as root, with the device test (mknod) and the raw-name case that APFS refuses; by hand)
@@ -56,6 +57,7 @@ case "${1:-all}" in
   raw-names) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/raw-names.sh /target/debug/slicefs' ;;
   tar-view) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/tar-view.sh /target/debug/slicefs' ;;
   fixture-v11) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/fixture-v11.sh /target/debug/slicefs' ;;
+  quick-start) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && timeout 300 python3 -I /src/scripts/docs-quick-start.py /target/debug/slicefs /src/docs/user/quick-start.md' ;;
   old-binaries)
     # The old-binary probe of the store index (Phase 57) and of the records of
     # bad copies (#719): the release binaries
