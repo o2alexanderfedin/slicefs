@@ -277,21 +277,6 @@ def subcommands(text):
     return out
 
 
-def subcommands(text):
-    """The names of the `Commands:` section of a raw help text, without `help`."""
-    out, inside = [], False
-    for line in text.split("\n"):
-        if line.rstrip() == "Commands:":
-            inside = True
-        elif inside and not line.strip():
-            break
-        elif inside:
-            name = line.split()[0]
-            if name != "help":
-                out.append(name)
-    return out
-
-
 def command_paths(binary):
     """Every command path in pre-order: the top level (""), then the listed order.
 
