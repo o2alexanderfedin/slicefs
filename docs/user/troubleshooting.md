@@ -118,7 +118,7 @@ A read-only mount of a store that this release can only read shares the store lo
 
 ### Linux: no FUSE
 
-The mount needs the device `/dev/fuse` and the helper `fusermount3` (or `fusermount`). If no helper is found, the error contains:
+The mount needs the device `/dev/fuse`. As a normal user, the mount also needs the helper `fusermount3` (or `fusermount`). If no helper is found, the error contains:
 
 ```text
 no FUSE mount helper found, tried <list> (set FUSERMOUNT_PATH to override)
