@@ -13,7 +13,8 @@ step; else the runner fails before it runs anything. In a console
 fence, a line that starts with `$ ` is a command (one line; a trailing
 backslash is an error). The lines under it, up to the next `$ ` line or the
 end of the fence, are its expected output. A line that is exactly `...`
-stands for zero or more lines. Both sides go through the same mask table
+stands for zero or more lines, but never for a line with WARNING, ERROR,
+panicked or error:. Both sides go through the same mask table
 before the compare. A number of the TOLERANT table (CAS bytes, Overall
 ratio) must be within 1% of the number on the page.
 
@@ -75,6 +76,11 @@ TOLERANT = [
     (r"^Overall ratio\s*: (?P<n>\d+\.\d+)x", 0.01,
      "page 16.86x; local runs 16.86x (logical bytes / CAS bytes, so it follows the CAS bytes)"),
 ]
+
+
+# A line that `...` does not stand for: the mount output must not hide a
+# warning, an error or a panic (for example `[ts] WARNING: no signal handlers`).
+NOT_IN_DOTS = r"WARNING|ERROR|panicked|\b[Ee]rror:"
 
 
 class PageError(Exception):
@@ -162,7 +168,14 @@ def match_lines(expected, actual):
         if i == len(exp):
             return j == len(act)
         if exp[i] == "...":
-            return any(at(i + 1, k) for k in range(j, len(act) + 1))
+            # `...` stands for lines with times and counts, never for a
+            # warning, an error or a panic.
+            for k in range(j, len(act) + 1):
+                if at(i + 1, k):
+                    return True
+                if k < len(act) and re.search(NOT_IN_DOTS, act[k]):
+                    return False
+            return False
         return j < len(act) and same_line(exp[i], act[j]) and at(i + 1, j + 1)
 
     return at(0, 0)
@@ -319,6 +332,10 @@ def self_test():
     expect("... for three lines", match_lines(["a", "...", "b"], ["a", "1", "2", "3", "b"]), True)
     expect("two ... in one block", match_lines(["...", "a", "...", "b", "..."], ["x", "a", "y", "z", "b"]), True)
     expect("a missing line", match_lines(["a", "b", "c"], ["a", "c"]), False)
+    expect("... does not stand for a WARNING line", match_lines(["a", "...", "b"], ["a", "[t] WARNING: no signal handlers", "b"]), False)
+    expect("... does not stand for a panic", match_lines(["a", "...", "b"], ["a", "thread 'w' panicked at x", "b"]), False)
+    expect("... does not stand for an error", match_lines(["...", "b"], ["Error: commit failed", "b"]), False)
+    expect("... stands for pack lines", match_lines(["a", "...", "b"], ["a", "[t=1.002][pack] sync 3 packs", "b"]), True)
     expect("a missing line after ...", match_lines(["a", "...", "c"], ["a", "b"]), False)
     cas = "CAS bytes        : %s (%d bytes) (3 packs)"
     expect("CAS bytes, a few bytes apart", same_line(cas % ("68.23 KiB", 69872), cas % ("68.22 KiB", 69866)), True)
