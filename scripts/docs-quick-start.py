@@ -4,7 +4,12 @@
 Usage: python3 -I scripts/docs-quick-start.py BIN PAGE
        python3 -I scripts/docs-quick-start.py --self-test
 
-The page format: only fences with the info string `console` run. In such a
+The page format: only fences whose info text starts with the word `console`
+run. A fence opens with 3 or more backticks or tildes; only a line of the
+same character, at least as many, closes it. The page must have commands,
+each line of the page that starts with `$ ` must be a command of a console
+fence, and the page must have a `slicefs mount` and a `slicefs unmount`
+step; else the runner fails before it runs anything. In a console
 fence, a line that starts with `$ ` is a command (one line; a trailing
 backslash is an error). The lines under it, up to the next `$ ` line or the
 end of the fence, are its expected output. A line that is exactly `...`
@@ -69,11 +74,15 @@ def parse_page(text):
     steps, fence, step = [], None, None
     for n, line in enumerate(text.split("\n"), 1):
         if fence is None:
-            m = re.match(r"^(```|~~~)\s*(\S*)\s*$", line)
+            # 3 or more backticks or tildes; the first word of the info text
+            # is the language (```console title is a console fence).
+            m = re.match(r"^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)", line)
             if m:
                 fence = (m.group(1), m.group(2) == "console")
+                step = None
             continue
-        if line.strip() == fence[0]:
+        # Only the same character, at least as many, and nothing else closes.
+        if re.match(r"^ {0,3}%s{%d,}\s*$" % (re.escape(fence[0][0]), len(fence[0])), line):
             fence = None
             continue
         if not fence[1]:
@@ -90,6 +99,20 @@ def parse_page(text):
     if fence is not None:
         raise PageError("the page ends inside a fence")
     return [(c, trim(e), n) for c, e, n in steps]
+
+
+def check_steps(text, steps):
+    """The page has commands, every `$ ` line of the page is one of them, and
+    the page mounts and unmounts. A fence that the parser does not read as
+    console (a changed info text) must not drop commands without an error."""
+    if not steps:
+        raise PageError("no `console` fence with a `$ ` command")
+    dollar = sum(1 for line in text.split("\n") if line.startswith("$ "))
+    if dollar != len(steps):
+        raise PageError("%d `$ ` lines on the page, but %d commands in console fences" % (dollar, len(steps)))
+    for word in ("slicefs mount ", "slicefs unmount "):
+        if not any(c.startswith(word) for c, _, _ in steps):
+            raise PageError("the page has no `%s` step" % word.strip())
 
 
 def trim(lines):
@@ -133,7 +156,9 @@ def lines_of(raw):
 
 def run_page(binary, page):
     """Run each step of the page; a list of errors (empty: all matched)."""
-    steps = parse_page(open(page, encoding="utf-8").read())
+    text = open(page, encoding="utf-8").read()
+    steps = parse_page(text)
+    check_steps(text, steps)
     errs = []
     tmp = tempfile.mkdtemp(prefix="quick-start-")
     mount = None  # (process, output file, command, expected lines, line number)
@@ -250,6 +275,22 @@ def self_test():
             failed.append("parse: %s is no error" % name)
         except PageError:
             pass
+    # CR-02: a page that the runner cannot read must fail, not run 0 commands.
+    def page_error(text):
+        try:
+            check_steps(text, parse_page(text))
+        except PageError as e:
+            return str(e)
+        return None
+    good_page = "```console\n$ slicefs mount --store ./s ./m\nok\n```\n\n```console\n$ slicefs unmount ./m\n```\n"
+    expect("a good page", page_error(good_page), None)
+    expect("repro 1: console fences changed to sh", page_error(good_page.replace("```console", "```sh")) is not None, True)
+    title = "```console title\n$ echo a\na\n```\n\n```console\n$ false\n```\n"
+    expect("repro 2: a console fence with info text", [s[0] for s in parse_page(title)], ["echo a", "false"])
+    four = "````text\nx\n```\ny\n````\n\n```console\n$ false\n```\n"
+    expect("repro 3: a 4-backtick fence closes only with 4 or more", [s[0] for s in parse_page(four)], ["false"])
+    expect("a $ line outside a console fence", page_error(good_page + "\n```sh\n$ rm -rf x\n```\n") is not None, True)
+    expect("no unmount step", page_error("```console\n$ slicefs mount --store ./s ./m\n```\n") is not None, True)
     expect("... for zero lines", match_lines(["a", "...", "b"], ["a", "b"]), True)
     expect("... for three lines", match_lines(["a", "...", "b"], ["a", "1", "2", "3", "b"]), True)
     expect("two ... in one block", match_lines(["...", "a", "...", "b", "..."], ["x", "a", "y", "z", "b"]), True)
