@@ -162,10 +162,12 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace
 
-      # The user guide matches the program: docs/user/commands.md is equal to
-      # the --help text of target/debug/slicefs (a difference prints a diff and
-      # the command that makes the block of the page again), and each message
-      # that troubleshooting.md quotes is still in the cited source line.
+      # The user guide agrees with the program. docs/user/commands.md is equal
+      # to the --help text of target/debug/slicefs. A difference prints a diff
+      # and the command that makes the block of the page again. Each message
+      # that troubleshooting.md quotes is equal to a message in the source.
+      # Each fact of troubleshooting.md and reporting-bugs.md is still in its
+      # cited source file.
       - name: Docs check (GUIDE-02, GUIDE-05)
         run: |
           cargo build -q -p slicefs-cli
@@ -173,6 +175,7 @@ jobs:
           python3 -I scripts/docs-check.py pages docs/user/*.md README.md
           python3 -I scripts/docs-check.py index
           python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md
+          python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md
           python3 -I scripts/docs-check.py commands target/debug/slicefs
 
       # VT-04: the seeded rounds of the in-process crash suite with the round
