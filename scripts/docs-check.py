@@ -196,10 +196,19 @@ def check_page(page, root, stale=True):
     lines = split(text)
     known = cli_flags(root)
     generated = False
+    # The marker lines belong only to the commands page, as one begin line
+    # and one end line after it: a marker elsewhere must not turn off the
+    # stale-term rule for the rest of a page.
+    begins = [n for n, line, _ in lines if line == COMMANDS_BEGIN]
+    ends = [n for n, line, _ in lines if line == COMMANDS_END]
+    if (begins or ends) and page != COMMANDS_PAGE:
+        errs.append("%s: a commands marker line; only %s has the generated block" % (page, COMMANDS_PAGE))
+    elif (begins or ends) and not (len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]):
+        errs.append("%s: needs one begin marker line and one end marker line after it" % page)
     for n, line, fenced in lines:
         # The generated block of commands.md is program output: the program
         # itself prints `root set` (a refused command). No stale-term rule there.
-        if line == COMMANDS_BEGIN:
+        if line == COMMANDS_BEGIN and page == COMMANDS_PAGE:
             generated = True
         if re.search(r"/Users/|/home/[A-Za-z0-9_.-]+", line) or (not fenced and re.search(r"(?<![\w.])~/", line)):
             errs.append("%s:%d: a home path" % (page, n))
@@ -711,10 +720,16 @@ def selftest():
         expect("a stale term, no-stale", check_page("docs/a.md", root, stale=False), False)
         write("docs/a.md", good + "There is no default branch.\n`root set` is refused.\n")
         expect("an allowed stale line", check_page("docs/a.md", root), False)
+        os.makedirs(os.path.join(root, "docs/user"), exist_ok=True)
+        write(COMMANDS_PAGE, good.replace("b.md", "../b.md") + "%s\n```text\n  slicefs root set NAME KEY\n```\n%s\n" % (COMMANDS_BEGIN, COMMANDS_END))
+        expect("a stale term in the generated block", check_page(COMMANDS_PAGE, root), False)
+        write(COMMANDS_PAGE, good.replace("b.md", "../b.md") + "%s\n%s\nUse root set here.\n" % (COMMANDS_BEGIN, COMMANDS_END))
+        expect("a stale term after the generated block", check_page(COMMANDS_PAGE, root), True)
+        write(COMMANDS_PAGE, good.replace("b.md", "../b.md") + "%s\nUse root set here.\n" % COMMANDS_BEGIN)
+        expect("a begin marker with no end marker", check_page(COMMANDS_PAGE, root), True)
+        os.unlink(os.path.join(root, COMMANDS_PAGE))
         write("docs/a.md", good + "%s\n```text\n  slicefs root set NAME KEY\n```\n%s\n" % (COMMANDS_BEGIN, COMMANDS_END))
-        expect("a stale term in the generated block", check_page("docs/a.md", root), False)
-        write("docs/a.md", good + "%s\n%s\nUse root set here.\n" % (COMMANDS_BEGIN, COMMANDS_END))
-        expect("a stale term after the generated block", check_page("docs/a.md", root), True)
+        expect("a marker on a page that is not the commands page", check_page("docs/a.md", root), True)
         write("docs/a.md", good + "`--nonsense` is wrong\n")
         expect("an unknown flag", check_page("docs/a.md", root), True)
         write("docs/a.md", good + "```sh\n# --nonsense\n```\n")
