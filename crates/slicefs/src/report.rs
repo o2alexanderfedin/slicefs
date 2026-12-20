@@ -296,6 +296,7 @@ pub struct Report {
     pub kernel: KernelPart,
     pub fuse: FusePart,
     pub env: EnvPart,
+    pub config: ConfigPart,
     pub store: StorePart,
     pub stats: StatsPart,
     /// The mounts of the store on this machine that hold `ctl/mounted.lock`;
@@ -367,6 +368,16 @@ pub struct FusePart {
 pub struct EnvPart {
     pub set: Vec<String>,
     pub other: usize,
+}
+
+/// The `config.*` facts: the state of the config load, never a value or a
+/// path (review WR-01).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ConfigPart {
+    /// `ok`; `invalid` (a key, a variable or a flag has a bad value, and the
+    /// report ran without it); or `unreadable` (the file of `--config` cannot
+    /// be read or parsed, and the report ran without it).
+    pub status: &'static str,
 }
 
 /// The `store.*` facts.
@@ -548,6 +559,8 @@ pub struct Inputs<'a> {
     /// The user gave a branch (`--branch`, the variable or the config file):
     /// `stats.branch` is then `named`, else `host`. Never the name.
     pub branch_given: bool,
+    /// The word of the config load: `ok`, `invalid` or `unreadable`.
+    pub config_status: &'static str,
 }
 
 /// The report of `store`: the build, the machine, the store and its stats,
@@ -568,11 +581,17 @@ pub fn build_report(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Pat
         ..Report::default()
     };
     system_parts(&mut r, inputs.probe, inputs.env);
+    r.config = ConfigPart { status: config_word(inputs.config_status) };
     r.store = store_part(app, store);
     r.no_store = r.store.status == "no-store";
     r.stats = stats_part(app, store, &r.store, inputs.branch_given);
     r.mounts = if r.no_store { Some(Vec::new()) } else { mounts_part(app, store) };
     r
+}
+
+/// `word` when it is a word of `config.status`, else `unknown`.
+fn config_word(word: &str) -> &'static str {
+    ["ok", "invalid", "unreadable"].into_iter().find(|w| *w == word).unwrap_or(UNKNOWN)
 }
 
 /// The OS, kernel, FUSE and variable parts.
@@ -811,6 +830,7 @@ fn system_text(t: &mut Text, r: &Report) {
     t.opt("fuse.fskit", f.fskit);
     t.put("env.set", word_list(&r.env.set));
     t.put("env.other", r.env.other);
+    t.put("config.status", r.config.status);
 }
 
 /// The store lines.

@@ -67,11 +67,17 @@ fn private_store() -> Fixture {
 /// The exit code, stdout and stderr of `slicefs ARGS`, with `HOME` and
 /// `TMPDIR` in the fixture and a canary value in `SLICEFS_FUSE_TRACE`.
 fn run_report(fx: &Fixture, args: &[&std::ffi::OsStr]) -> (i32, String, String) {
+    run_report_env(fx, args, &[])
+}
+
+/// [`run_report`] with the variables `env` too.
+fn run_report_env(fx: &Fixture, args: &[&std::ffi::OsStr], env: &[(&str, &std::ffi::OsStr)]) -> (i32, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_slicefs"))
         .args(args)
         .env("HOME", &fx.home)
         .env("TMPDIR", &fx.tmpdir)
         .env("SLICEFS_FUSE_TRACE", ENV_VALUE)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .output()
         .expect("run slicefs");
@@ -219,7 +225,7 @@ fn report_keys_are_the_table() {
         }
         expected.push("fuse.device");
     }
-    expected.extend(["env.set", "env.other"]);
+    expected.extend(["env.set", "env.other", "config.status"]);
     expected.extend(["store.status", "store.location", "store.format", "store.hash", "store.chunk_min", "store.chunk_avg", "store.chunk_max"]);
     expected.extend(["store.flags.compat", "store.flags.ro_compat", "store.flags.incompat", "store.flags.unknown", "store.access"]);
     expected.extend(["stats.status", "stats.branch", "stats.branch_commit", "stats.logical_bytes", "stats.unique_content_bytes", "stats.cas_bytes", "stats.packs"]);
@@ -280,7 +286,7 @@ fn report_json_has_no_private_data() {
     assert_eq!(stdout.lines().count(), 1, "one JSON line:\n{stdout}");
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("not JSON: {e}\n{stdout}"));
     let obj = v.as_object().expect("one JSON object");
-    for section in ["report", "slicefs", "os", "kernel", "fuse", "env", "store", "stats", "mounts", "mounts_scope"] {
+    for section in ["report", "slicefs", "os", "kernel", "fuse", "env", "config", "store", "stats", "mounts", "mounts_scope"] {
         assert!(obj.contains_key(section), "no {section} in:\n{stdout}");
     }
     assert_eq!(v["report"], 1, "{stdout}");
@@ -416,6 +422,60 @@ fn report_failure_paths_have_no_private_data() {
         assert!(!stderr.is_empty());
         assert_private(&stderr, &canaries);
     }
+}
+
+/// Review WR-01: a bad `SLICEFS_*` value, a `--config` file that is not
+/// TOML or has a bad value, and a `--config` file that is not there do not
+/// stop the report. It prints every part with `config.status: invalid` or
+/// `unreadable`, exits 0, and shows neither the value nor the path, in text
+/// and in JSON. The valid `--branch` still applies.
+#[test]
+fn report_with_a_bad_config_prints_a_word_and_no_value_or_path() {
+    let _watchdog = common::watchdog("report_with_a_bad_config_prints_a_word_and_no_value_or_path", Duration::from_secs(180));
+    let fx = private_store();
+    let mut canaries = canaries(&fx);
+    let notoml = fx.tmp.path().join("config-canary-C2Z5.toml");
+    std::fs::write(&notoml, "pools = [\n").unwrap();
+    let badvalue = fx.tmp.path().join("config-canary-V8K2.toml");
+    std::fs::write(&badvalue, "pools = \"fileval-canary-F4J9\"\n").unwrap();
+    let missing = fx.tmp.path().join("config-canary-M3X6.toml");
+    for p in [&notoml, &badvalue, &missing] {
+        canaries.extend(path_forms(p));
+    }
+    canaries.extend(["config-canary-", "envvalue-canary-P5L2", "fileval-canary-F4J9"].map(str::to_owned));
+    let store = |extra: &[&'static str]| -> Vec<std::ffi::OsString> {
+        let mut a: Vec<std::ffi::OsString> = vec!["report".into(), fx.store.clone().into_os_string(), "--branch".into(), BRANCH.into()];
+        a.extend(extra.iter().map(std::ffi::OsString::from));
+        a
+    };
+    let config = |p: &Path| -> Vec<std::ffi::OsString> {
+        let mut a = store(&[]);
+        a.extend(["--config".into(), p.as_os_str().to_owned()]);
+        a
+    };
+    let cases: Vec<(Vec<std::ffi::OsString>, Vec<(&str, &std::ffi::OsStr)>, &str)> = vec![
+        (store(&[]), vec![("SLICEFS_POOLS", "envvalue-canary-P5L2".as_ref())], "invalid"),
+        (config(&badvalue), vec![], "invalid"),
+        (config(&notoml), vec![], "unreadable"),
+        (config(&missing), vec![], "unreadable"),
+    ];
+    for (args, env, want) in &cases {
+        for json in [false, true] {
+            let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+            let (code, stdout, stderr) = run_report_env(&fx, &with_json(&args, json), env);
+            assert_eq!(code, 0, "json={json} {want}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            assert_eq!(fact(&stdout, "config.status", json).as_deref(), Some(*want), "{stdout}");
+            assert_eq!(fact(&stdout, "store.status", json).as_deref(), Some("ok"), "{stdout}");
+            assert_eq!(fact(&stdout, "stats.status", json).as_deref(), Some("ok"), "{stdout}");
+            assert_eq!(fact(&stdout, "stats.branch", json).as_deref(), Some("named"), "the valid --branch applies:\n{stdout}");
+            assert!(stderr.is_empty(), "{stderr}");
+            assert_private(&stdout, &canaries);
+        }
+    }
+    // The other commands keep the strict load: the error names the value.
+    let (code, _, stderr) = run_report_env(&fx, &["stats".as_ref(), fx.store.as_os_str()], &[("SLICEFS_POOLS", "envvalue-canary-P5L2".as_ref())]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("envvalue-canary-P5L2"), "{stderr}");
 }
 
 /// The names of the mount record files (`mount-*.json`) in `ctl/` of `store`.

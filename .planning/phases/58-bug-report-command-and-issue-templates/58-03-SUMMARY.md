@@ -189,7 +189,7 @@ mounts.scope: locked-only
 slicefs report error: no SliceFS store at the given path
 ```
 
-Exit status 1. `slicefs report s3://b/p` in this build prints only `slicefs error: s3:// stores need the s3 feature: build slicefs with --features s3` (exit 1): the shared start check of `run_main` runs before every command (the PD-02 boundary).
+Exit status 1. `slicefs report s3://b/p` in this build prints only `slicefs error: s3:// stores need the s3 feature: build slicefs with --features s3` (exit 1): the shared start check of `run_main` runs before every command (the PD-02 boundary). After review WR-01, a config error no longer stops `report`: it prints `config.status: invalid` or `unreadable` (see the 58-01 SUMMARY).
 
 ## Final help text
 

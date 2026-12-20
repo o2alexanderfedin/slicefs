@@ -560,6 +560,12 @@ pub enum Cmd {
     ///
     /// SliceFS has no telemetry: this command only prints. It sends no data.
     ///
+    /// A bad value in a variable `SLICEFS_*`, in an option or in the config
+    /// file does not stop the report. A config file that cannot be read does
+    /// not stop it either. The report runs without that value or file, and
+    /// the line `config.status` is `invalid` or `unreadable`. The report does
+    /// not show the value or the path.
+    ///
     /// Some mounts are not in the list of mounts: a mount with `--read-only`,
     /// a follow mount, and a mount of a store that this release can only
     /// read. The line `mounts.scope: locked-only` tells you this.

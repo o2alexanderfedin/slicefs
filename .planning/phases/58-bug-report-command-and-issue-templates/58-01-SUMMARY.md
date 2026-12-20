@@ -220,6 +220,10 @@ Note on `env.other: 3` in both samples: cargo puts the three `cargo:rustc-env` n
 - **Fix:** None possible without a cargo adapter in the classifier. The RED evidence is the by-hand record in the TDD section: 7 target tests failed on their planned assertions.
 - **Commit:** none
 
+### Changed by the code review (58-REVIEW WR-01)
+
+The PD-02 boundary changed for the config load. `slicefs report` no longer stops on a bad `SLICEFS_*` value, a bad key or value in the `--config` file, or a `--config` file that cannot be read. `run_main` uses `config_file::load_report` for `report`: it leaves the bad source out, keeps the keys that load, and gives the line `config.status: ok | invalid | unreadable`. The report prints no value, no path and no error text for it. The other commands keep the strict load and its error texts. The `store_spec::check_stores` boundary stays: its texts are fixed and name no path.
+
 ## Known Stubs
 
 None. The `mounts` line is `0` or `1` from `ctl::mount_live`. Plan 58-04 replaces it with the mount records, as the plan says.

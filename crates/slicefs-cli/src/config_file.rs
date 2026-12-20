@@ -104,18 +104,95 @@ fn find(name: &str) -> Option<&'static Key> {
 /// reason; it never repeats an S3 endpoint with user info. A variable with an
 /// empty value is no value. Other `SLICEFS_*` variables are not read.
 pub fn load(matches: &ArgMatches, cli: &Cli, env: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Config, String> {
+    load_with(matches, cli, env, false).map(|(config, _)| config)
+}
+
+/// The state of the config of `slicefs report`: a fixed word, never a value
+/// or a path. The order is the order of badness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConfigStatus {
+    /// Each source loaded.
+    Ok,
+    /// A key, a variable or a flag has a bad value (or the file has an
+    /// unknown key): the report runs without it.
+    Invalid,
+    /// The file of `--config` cannot be read or is not TOML: the report runs
+    /// without the file.
+    Unreadable,
+}
+
+impl ConfigStatus {
+    /// The word of `config.status`.
+    pub fn word(self) -> &'static str {
+        match self {
+            ConfigStatus::Ok => "ok",
+            ConfigStatus::Invalid => "invalid",
+            ConfigStatus::Unreadable => "unreadable",
+        }
+    }
+}
+
+/// The `Config` of `slicefs report` (review WR-01): [`load`], but a source
+/// that fails is left out, not an error, so a bad variable or a broken
+/// `--config` file still gives a report. The status tells that a source was
+/// left out; the text of the error (which names the value or the file) is
+/// dropped. The keys that load keep their values, so a valid `--branch` or
+/// `--local-dir` still applies.
+pub fn load_report(matches: &ArgMatches, cli: &Cli, env: impl IntoIterator<Item = (OsString, OsString)>) -> (Config, ConfigStatus) {
+    // The lenient load gives no error; the default is a guard only.
+    load_with(matches, cli, env, true).unwrap_or((Config::default(), ConfigStatus::Invalid))
+}
+
+/// Sets `key` to `value`. A lenient load also checks the whole config with
+/// the new value, and keeps the builder as it was when the check fails.
+fn set_key(b: &mut ConfigBuilder, key: &Key, value: &OsStr, lenient: bool) -> Result<(), String> {
+    if !lenient {
+        return (key.set)(b, value);
+    }
+    let mut next = b.clone();
+    (key.set)(&mut next, value)?;
+    next.clone().build().map_err(|e| e.to_string())?;
+    *b = next;
+    Ok(())
+}
+
+/// [`load`] (`lenient` false: the first failure is the error) or
+/// [`load_report`] (`lenient`: a failure leaves its source out and sets the
+/// status).
+fn load_with(matches: &ArgMatches, cli: &Cli, env: impl IntoIterator<Item = (OsString, OsString)>, lenient: bool) -> Result<(Config, ConfigStatus), String> {
     let mut b = Config::builder();
+    let mut status = ConfigStatus::Ok;
+    let mut fault = |kind: ConfigStatus, why: String| -> Result<(), String> {
+        if lenient {
+            status = status.max(kind);
+            Ok(())
+        } else {
+            Err(why)
+        }
+    };
     if let Some(path) = &cli.config {
-        for (name, value) in read_file(path)? {
-            let in_file = |why: String| format!("the config file {}: {why}", path.display());
-            let key = find(&name).ok_or_else(|| in_file(format!("unknown key {name}")))?;
-            (key.set)(&mut b, OsStr::new(&value)).map_err(|why| in_file(format!("the key {name}: {why}")))?;
+        let in_file = |why: String| format!("the config file {}: {why}", path.display());
+        match read_file(path) {
+            Err(why) => fault(ConfigStatus::Unreadable, why)?,
+            Ok(entries) => {
+                for (name, value) in entries {
+                    let Some(key) = find(&name) else {
+                        fault(ConfigStatus::Invalid, in_file(format!("unknown key {name}")))?;
+                        continue;
+                    };
+                    if let Err(why) = set_key(&mut b, key, OsStr::new(&value), lenient) {
+                        fault(ConfigStatus::Invalid, in_file(format!("the key {name}: {why}")))?;
+                    }
+                }
+            }
         }
     }
     let vars: HashMap<OsString, OsString> = env.into_iter().filter(|(name, _)| KEYS.iter().any(|k| name == k.env)).collect();
     for key in KEYS {
-        if let Some(value) = vars.get(OsStr::new(key.env)).filter(|v| !v.is_empty()) {
-            (key.set)(&mut b, value).map_err(|why| format!("the variable {}: {why}", key.env))?;
+        if let Some(value) = vars.get(OsStr::new(key.env)).filter(|v| !v.is_empty())
+            && let Err(why) = set_key(&mut b, key, value, lenient)
+        {
+            fault(ConfigStatus::Invalid, format!("the variable {}: {why}", key.env))?;
         }
     }
     for key in KEYS {
@@ -127,11 +204,20 @@ pub fn load(matches: &ArgMatches, cli: &Cli, env: impl IntoIterator<Item = (OsSt
         if m.value_source(key.arg) != Some(ValueSource::CommandLine) {
             continue;
         }
-        if let Some(value) = m.get_raw(key.arg).and_then(|mut values| values.next()) {
-            (key.set)(&mut b, value).map_err(|why| format!("the option of the key {}: {why}", key.name))?;
+        if let Some(value) = m.get_raw(key.arg).and_then(|mut values| values.next())
+            && let Err(why) = set_key(&mut b, key, value, lenient)
+        {
+            fault(ConfigStatus::Invalid, format!("the option of the key {}: {why}", key.name))?;
         }
     }
-    b.build().map_err(|e| e.to_string())
+    let config = match b.build() {
+        Ok(c) => c,
+        Err(e) => {
+            fault(ConfigStatus::Invalid, e.to_string())?;
+            Config::default()
+        }
+    };
+    Ok((config, status))
 }
 
 /// The keys and values of the TOML file `path`, each value as text. A table
@@ -312,6 +398,42 @@ mod tests {
         let f = dir.path().join("missing.toml");
         let e = run(&["--config", f.to_str().unwrap(), "stats", "/s"], &[]).unwrap_err();
         assert!(e.contains("missing.toml"), "{e}");
+    }
+
+    /// The lenient load of `slicefs report` (review WR-01).
+    fn report_load(args: &[&str], env: &[(&str, &str)]) -> (Config, ConfigStatus) {
+        let argv: Vec<&str> = std::iter::once("slicefs").chain(args.iter().copied()).collect();
+        let matches = Cli::command().try_get_matches_from(argv).unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        load_report(&matches, &cli, env.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect::<Vec<_>>())
+    }
+
+    /// Review WR-01: a bad variable, a bad key of the file, a file that is not
+    /// TOML and a missing file leave their source out and give a fixed word;
+    /// the keys that load keep their values; the strict load still fails.
+    #[test]
+    fn the_report_load_leaves_a_bad_source_out_and_keeps_the_rest() {
+        let ok = report_load(&["report", "/s", "--branch", "b1"], &[]);
+        assert_eq!((ok.0.host.branch.as_deref(), ok.1), (Some("b1"), ConfigStatus::Ok));
+        let bad_var = [("SLICEFS_POOLS", "envvalue-canary"), ("SLICEFS_MOUNT_WORKERS", "4")];
+        let (c, s) = report_load(&["report", "/s", "--branch", "b1", "--local-dir", "/l"], &bad_var);
+        assert_eq!(s, ConfigStatus::Invalid);
+        assert_eq!(c.host.branch.as_deref(), Some("b1"), "a flag that loads stays");
+        assert_eq!(c.host.local_dir, Some(PathBuf::from("/l")));
+        assert_eq!(c.mount.workers, Some(4), "a variable that loads stays");
+        assert_eq!(c.host.pools, None, "the bad variable is left out");
+        assert!(run(&["report", "/s"], &bad_var).is_err(), "the strict load of the other commands still fails");
+        let (_d, f) = file("branch = \"fb\"\nnot_a_key = 1\ns3.endpoint = \"http://u:p@h\"\n");
+        let (c, s) = report_load(&["--config", &f, "report", "/s"], &[]);
+        assert_eq!((c.host.branch.as_deref(), c.s3.endpoint.as_deref(), s), (Some("fb"), None, ConfigStatus::Invalid));
+        let (_d, f) = file("pools = [\n");
+        let (c, s) = report_load(&["--config", &f, "report", "/s", "--branch", "b2"], &[]);
+        assert_eq!((c.host.branch.as_deref(), s), (Some("b2"), ConfigStatus::Unreadable));
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing.toml");
+        let (_, s) = report_load(&["--config", missing.to_str().unwrap(), "report", "/s"], &[("SLICEFS_POOLS", "x")]);
+        assert_eq!(s, ConfigStatus::Unreadable, "the worst fault wins");
+        assert_eq!([ConfigStatus::Ok, ConfigStatus::Invalid, ConfigStatus::Unreadable].map(ConfigStatus::word), ["ok", "invalid", "unreadable"]);
     }
 
     #[test]

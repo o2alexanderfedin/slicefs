@@ -68,23 +68,26 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
                 fail(json, "scrub", &e, code);
             }
         }
-        Cmd::Report { store } => {
-            let build = slicefs::report::BuildInfo {
-                version: env!("CARGO_PKG_VERSION"),
-                commit: env!("SLICEFS_GIT_COMMIT"),
-                target: env!("SLICEFS_BUILD_TARGET"),
-                profile: env!("SLICEFS_BUILD_PROFILE"),
-                features: if cfg!(feature = "s3") { vec!["s3"] } else { Vec::new() },
-            };
-            // Names only: the report never reads the value of a variable.
-            let env = slicefs::report::env_names(&crate::config_file::env_names(), std::env::vars_os().map(|(name, _)| name));
-            let probe = slicefs::report::HostProbe::new(std::env::var_os("FUSERMOUNT_PATH").is_some());
-            // Only the fact that a branch was given, never its name.
-            let inputs = slicefs::report::Inputs { build: &build, probe: &probe, env: &env, branch_given: config.host.branch.is_some() };
-            if let Err(e) = slicefs::report::run_report(app, &store, &inputs, json) {
-                fail(json, "report", &e, 1);
-            }
-        }
+        Cmd::Report { store } => report(app, config, &store, json, crate::config_file::ConfigStatus::Ok),
         other => unreachable!("not an offline command: {other:?}"),
+    }
+}
+
+/// `slicefs report <store>`; `config_status` is the state of the config load.
+pub fn report(app: &App, config: &Config, store: &std::path::Path, json: bool, config_status: crate::config_file::ConfigStatus) {
+    let build = slicefs::report::BuildInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        commit: env!("SLICEFS_GIT_COMMIT"),
+        target: env!("SLICEFS_BUILD_TARGET"),
+        profile: env!("SLICEFS_BUILD_PROFILE"),
+        features: if cfg!(feature = "s3") { vec!["s3"] } else { Vec::new() },
+    };
+    // Names only: the report never reads the value of a variable.
+    let env = slicefs::report::env_names(&crate::config_file::env_names(), std::env::vars_os().map(|(name, _)| name));
+    let probe = slicefs::report::HostProbe::new(std::env::var_os("FUSERMOUNT_PATH").is_some());
+    // Only the fact that a branch was given, never its name.
+    let inputs = slicefs::report::Inputs { build: &build, probe: &probe, env: &env, branch_given: config.host.branch.is_some(), config_status: config_status.word() };
+    if let Err(e) = slicefs::report::run_report(app, store, &inputs, json) {
+        fail(json, "report", &e, 1);
     }
 }
