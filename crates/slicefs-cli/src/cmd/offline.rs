@@ -80,7 +80,8 @@ pub fn report(app: &App, config: &Config, store: &std::path::Path, json: bool, c
         commit: env!("SLICEFS_GIT_COMMIT"),
         target: env!("SLICEFS_BUILD_TARGET"),
         profile: env!("SLICEFS_BUILD_PROFILE"),
-        features: if cfg!(feature = "s3") { vec!["s3"] } else { Vec::new() },
+        // The features that change what the binary does (review IN-04).
+        features: [("s3", cfg!(feature = "s3")), ("lock-stats", cfg!(feature = "lock-stats")), ("deadlock-detect", cfg!(feature = "deadlock-detect"))].into_iter().filter_map(|(f, on)| on.then_some(f)).collect(),
     };
     // Names only: the report never reads the value of a variable.
     let env = slicefs::report::env_names(&crate::config_file::env_names(), std::env::vars_os().map(|(name, _)| name));
