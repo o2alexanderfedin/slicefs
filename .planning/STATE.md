@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 58
 current_phase_name: Bug report command and issue templates
 status: executing
-stopped_at: Completed 58-01-PLAN.md
-last_updated: "2026-12-20T01:52:29.497Z"
+stopped_at: Completed 58-02-PLAN.md
+last_updated: "2026-12-20T01:53:53.539Z"
 last_activity: 2026-12-20
-last_activity_desc: Phase 58 execution (58-01 done)
-state_head: 4c4a01808c4659b642f7d6777e8fc81b26cb711b
+last_activity_desc: Phase 58 execution (58-01, 58-02 done)
+state_head: 586e6eca415ea79edc704adab3e4c36d3cb7c9c8
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 21
-  completed_plans: 18
+  completed_plans: 19
   percent: 17
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 58 (Bug report command and issue templates) — EXECUTING
-Plan: 1 of 4 complete (58-01); next: 58-02 (wave 1), then 58-03 and 58-04
-Status: 58-01 done on branch gsd/phase-58-bug-report (not pushed)
-Last activity: 2026-12-20 — 58-01 done (`slicefs report <store>`: build, OS, kernel, FUSE, variable names, store format, logical bytes, mount count; privacy test passes on macOS and in Linux Docker)
+Plan: 2 of 4 complete (58-01, 58-02; wave 1 done); next: 58-03 (wave 2), then 58-04
+Status: 58-01 and 58-02 done on branch gsd/phase-58-bug-report (not pushed)
+Last activity: 2026-12-20 — 58-02 done (GitHub issue forms for a bug report and a feature request, RPT-03); 58-01 done (`slicefs report <store>`: build, OS, kernel, FUSE, variable names, store format, logical bytes, mount count; privacy test passes on macOS and in Linux Docker)
 
 
 ## Performance Metrics
@@ -113,6 +113,7 @@ Last activity: 2026-12-20 — 58-01 done (`slicefs report <store>`: build, OS, k
 | Phase 57 P10 | 30min | 3 tasks | 3 files |
 | Phase 57 P11 | 145min | 4 tasks | 12 files |
 | Phase 58 P01 | 10min | 3 tasks | 10 files |
+| Phase 58 P02 | 5min | 2 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -319,8 +320,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-20T01:52:29.155Z
-Stopped at: Completed 58-01-PLAN.md
+Last session: 2026-12-20T01:53:53.207Z
+Stopped at: Completed 58-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
