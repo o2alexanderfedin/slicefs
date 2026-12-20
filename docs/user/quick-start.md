@@ -28,6 +28,7 @@ $ slicefs mount --store ./store ./mnt
 Workers: 4 (default)
 Allocator: mmap threshold 131072 bytes (fixed)
 Compression of new data: zstd level 3.
+...
 SliceFS mounted at ./mnt
 ...
 SliceFS unmounted.

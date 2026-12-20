@@ -1584,8 +1584,12 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         fuse_t_version.2,
     );
 
+    // Linux: `serve` prints this after `Session::new` returns, when the
+    // kernel mount exists; a command that runs after the line sees the mount.
     #[cfg(not(target_os = "macos"))]
-    println!("SliceFS mounted at {}", mountpoint.display());
+    let ready_line = Some(format!("SliceFS mounted at {}", mountpoint.display()));
+    #[cfg(target_os = "macos")]
+    let ready_line: Option<String> = None;
 
     // serve blocks until the FUSE session ends. SIGTERM, SIGINT and SIGHUP
     // unmount the mount point, then set the stop of the session, so the
@@ -1633,7 +1637,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // no retry thread are started.
     #[allow(unused_mut, reason = "only the macOS code changes mounted")]
     let mut mounted = match started.tar.take() {
-        Some(tar) => serve(tar, mountpoint, &started.config, &session_stop),
+        Some(tar) => serve(tar, mountpoint, &started.config, &session_stop, ready_line.as_deref()),
         None => {
             // The request pool: only for 2 or more workers (1 runs each
             // request on the reader thread). The retry thread for the requests
@@ -1657,6 +1661,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
                     mountpoint,
                     &started.config,
                     &session_stop,
+                    ready_line.as_deref(),
                 ),
                 Err(e) => Err(e),
             }
@@ -1700,8 +1705,14 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
 /// Mount `fs` at `mountpoint` and serve its requests until the session ends:
 /// the kernel ends the FUSE connection (the last reference to the mount is
 /// gone), or `stop` is set (#606). Then `destroy()` of `fs` has run. Blocks.
-fn serve<FS: fuser::Filesystem>(fs: FS, mountpoint: &Path, config: &Config, stop: &SessionStop) -> std::io::Result<()> {
+/// `ready` is printed after the mount is made (`Session::new` returned) and
+/// before the session serves; `None` on macOS, where the unmount watcher
+/// prints the line when the volume appears.
+fn serve<FS: fuser::Filesystem>(fs: FS, mountpoint: &Path, config: &Config, stop: &SessionStop, ready: Option<&str>) -> std::io::Result<()> {
     let mut session = fuser::Session::new(fs, mountpoint, config)?;
+    if let Some(line) = ready {
+        println!("{line}");
+    }
     session.set_stop(stop.clone());
     session.run()
 }
