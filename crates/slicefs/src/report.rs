@@ -523,28 +523,60 @@ impl MountEntry {
         MountEntry { recorded, options: serde_json::Map::new() }
     }
 
-    /// The entry of what the reader found in one record file.
+    /// The entry of what the reader found in one record file. Only the keys
+    /// of [`MOUNT_KEYS`] are kept; a key that the record does not have (an
+    /// older release) or that the report does not know (a newer release) is
+    /// left out; each value is checked by [`record_value`] (review WR-05).
     fn of(read: crate::ctl::RecordRead) -> Self {
         use crate::ctl::RecordRead;
-        let rec = match read {
-            RecordRead::Recorded(rec) => rec,
+        let mut all = match read {
+            RecordRead::Recorded(record) => record,
             RecordRead::Unreadable => return MountEntry::bare("unreadable"),
             RecordRead::UnknownSchema => return MountEntry::bare("unknown-schema"),
         };
-        let Ok(serde_json::Value::Object(mut all)) = serde_json::to_value(&rec) else { return MountEntry::bare("unreadable") };
         let mut options = serde_json::Map::new();
         for key in MOUNT_KEYS {
-            let Some(v) = all.remove(*key) else { continue };
-            let v = match v {
-                serde_json::Value::String(w) => serde_json::Value::String(token(&w)),
-                serde_json::Value::Array(list) => list.iter().map(|w| serde_json::Value::String(fuse_word(w.as_str().unwrap_or_default()))).collect(),
-                serde_json::Value::Null => continue,
-                other => other,
-            };
-            options.insert((*key).to_owned(), v);
+            match all.remove(*key) {
+                None | Some(serde_json::Value::Null) => {}
+                Some(v) => {
+                    options.insert((*key).to_owned(), record_value(key, v));
+                }
+            }
         }
         MountEntry { recorded: "yes", options }
     }
+}
+
+/// The value of the key `key` of a mount record for the report: a word of
+/// the closed list of the key (the serde words of its enum), a token for a
+/// version, a number, a flag, or the FUSE option words ([`fuse_word`]). A
+/// value that does not fit, for example a word of a newer release, is
+/// `unknown` (review WR-05).
+fn record_value(key: &str, v: serde_json::Value) -> serde_json::Value {
+    use crate::ctl::{AccessWord, BackendWord, BranchFrom, LocalDirFrom, PoolsWord, RefKindWord, WalWord, WorkersFrom};
+    use serde_json::Value;
+    /// `v` when it is a word of the enum `T`.
+    fn word<T: serde::de::DeserializeOwned>(v: Value) -> Option<Value> {
+        (v.is_string() && serde_json::from_value::<T>(v.clone()).is_ok()).then_some(v)
+    }
+    let kept = match key {
+        "ref_kind" => word::<RefKindWord>(v),
+        "access" => word::<AccessWord>(v),
+        "workers_from" => word::<WorkersFrom>(v),
+        "wal_strategy" => word::<WalWord>(v),
+        "branch" => word::<BranchFrom>(v),
+        "local_dir" => word::<LocalDirFrom>(v),
+        "pools" => word::<PoolsWord>(v),
+        "backend" => word::<BackendWord>(v),
+        "slicefs_version" | "fuse_t_version" => v.as_str().map(|w| Value::String(token(w))),
+        "fuse_options" => v.as_array().map(|list| list.iter().map(|w| Value::String(w.as_str().map_or_else(|| "custom".to_owned(), fuse_word))).collect()),
+        "allow_other" | "tar" | "temp" | "force_takeover" => v.is_boolean().then_some(v),
+        "workers" | "commit_interval_secs" | "gc_interval_secs" | "zstd_level" | "dirty_budget_bytes" | "dirty_limit_bytes" | "dirty_idle_secs" | "dirty_expire_secs" | "meta_cache_bytes" => {
+            (v.is_u64() || v.is_i64()).then_some(v)
+        }
+        _ => None,
+    };
+    kept.unwrap_or_else(|| Value::String(UNKNOWN.to_owned()))
 }
 
 /// A FUSE option word for the report and the mount record: the word when it
@@ -1359,6 +1391,51 @@ mod tests {
         assert_eq!(t.0, "store.status: unreadable\nstore.location: dir\n");
     }
 
+    /// A record as the reader gives it.
+    fn recorded(v: serde_json::Value) -> crate::ctl::RecordRead {
+        match v {
+            serde_json::Value::Object(m) => crate::ctl::RecordRead::Recorded(m),
+            other => panic!("not an object: {other}"),
+        }
+    }
+
+    /// Review WR-05: a record of an older release (fewer fields) and of a
+    /// newer release (more fields, a new word, a value of another type) with
+    /// the same schema reads: `recorded: yes`, the known values, `unknown`
+    /// for each value that does not fit, and no unknown field.
+    #[test]
+    fn an_older_and_a_newer_record_read_field_by_field() {
+        // Older: the fields of a first release only.
+        let older = serde_json::json!({ "schema": 1, "slicefs_version": "2.7.0", "ref_kind": "branch", "access": "read-write", "allow_other": false });
+        let e = MountEntry::of(recorded(older));
+        assert_eq!(e.recorded, "yes");
+        assert_eq!(serde_json::Value::Object(e.options), serde_json::json!({ "slicefs_version": "2.7.0", "ref_kind": "branch", "access": "read-write", "allow_other": false }));
+        // Newer: an unknown field, new words, a value of another type.
+        let mut newer = serde_json::to_value(crate::ctl::MountRecord::sample()).unwrap();
+        newer["wal_strategy"] = "group-commit".into();
+        newer["ref_kind"] = "snapshot".into();
+        newer["workers"] = "many".into();
+        newer["allow_other"] = 1.into();
+        newer["fuse_options"] = serde_json::json!(["ro", 7]);
+        newer["a_field_of_a_newer_release"] = "/private/path-canary".into();
+        let e = MountEntry::of(recorded(newer));
+        assert_eq!(e.recorded, "yes");
+        for (key, want) in [("wal_strategy", "unknown"), ("ref_kind", "unknown"), ("workers", "unknown"), ("allow_other", "unknown"), ("access", "read-write"), ("pools", "default"), ("branch", "given")] {
+            assert_eq!(e.options[key], want, "{key}");
+        }
+        assert_eq!(e.options["fuse_options"], serde_json::json!(["ro", "custom"]));
+        assert_eq!(e.options["zstd_level"], 3);
+        assert!(!e.options.contains_key("a_field_of_a_newer_release"));
+        let mut t = Text::default();
+        mounts_text(&mut t, &Report { mounts: Some(vec![e]), mounts_scope: MOUNTS_SCOPE, ..Report::default() });
+        assert!(t.0.contains("mount.1.wal_strategy: unknown\n") && !t.0.contains("canary"), "{}", t.0);
+        // Every word of each enum reads as itself.
+        for (key, w) in [("wal_strategy", "flush-on-fsync"), ("ref_kind", "temp"), ("workers_from", "set"), ("local_dir", "given"), ("pools", "off"), ("backend", "fskit"), ("branch", "host"), ("access", "read-only")] {
+            assert_eq!(record_value(key, w.into()), w, "{key}");
+        }
+        assert_eq!(record_value("not_a_key", 1.into()), "unknown");
+    }
+
     #[test]
     fn a_fuse_word_keeps_tokens_and_key_values_only() {
         assert_eq!(fuse_word("fsname=slicefs"), "fsname=slicefs");
@@ -1368,7 +1445,7 @@ mod tests {
         assert_eq!(fuse_word("a b"), "custom");
         assert_eq!(fuse_word("a=b=c"), "custom");
         let rec = crate::ctl::MountRecord { slicefs_version: "x/y".to_owned(), fuse_options: vec!["k=/v".to_owned()], ..crate::ctl::MountRecord::sample() };
-        let e = MountEntry::of(crate::ctl::RecordRead::Recorded(rec));
+        let e = MountEntry::of(recorded(serde_json::to_value(rec).unwrap()));
         assert_eq!(e.options["slicefs_version"], "unknown", "a hostile record value is filtered at read");
         assert_eq!(e.options["fuse_options"], serde_json::json!(["custom"]));
         assert_eq!(MountEntry::of(crate::ctl::RecordRead::UnknownSchema).recorded, "unknown-schema");

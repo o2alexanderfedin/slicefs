@@ -744,8 +744,12 @@ pub(crate) enum BackendWord {
 /// The options of a running mount, in `ctl/mount-<32 hex>.json` (PD-05).
 /// Typed values only: numbers, flags and fixed words; the FUSE option words
 /// went through [`crate::report::fuse_word`]. No path, no ref name, no host or
-/// user name. A reader ignores the fields that it does not know, so a newer
-/// record with more fields still reads.
+/// user name. The typed struct is for the write side only: the reader takes
+/// the record as a JSON object ([`RecordRead::Recorded`]), so a record of an
+/// older or a newer release with the same `schema` still reads. A field that
+/// the reader does not know is left out, a field that the record does not
+/// have is left out, and a value that the reader does not know (a new word, a
+/// wrong type) is `unknown` for that field only (review WR-05).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MountRecord {
     /// [`RECORD_SCHEMA`].
@@ -822,9 +826,12 @@ impl MountRecord {
 /// What [`mount_records`] found in one record file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RecordRead {
-    /// The record parsed.
-    Recorded(MountRecord),
-    /// The file cannot be opened or read, is over 64 KiB, or does not parse.
+    /// The record parsed: its JSON object, with `schema`
+    /// [`RECORD_SCHEMA`]. The report keeps the keys of
+    /// [`crate::report::MOUNT_KEYS`] and checks each value.
+    Recorded(serde_json::Map<String, serde_json::Value>),
+    /// The file cannot be opened or read, is over 64 KiB, is not a JSON
+    /// object, or has no number `schema`.
     Unreadable,
     /// The record has a `schema` that this build does not know.
     UnknownSchema,
@@ -889,19 +896,16 @@ pub(crate) fn mount_records(places: &impl HostPlaces, store: &Path) -> std::io::
 /// Read and parse the record file `path`: at most [`MAX_RECORD`] bytes,
 /// opened with `O_NOFOLLOW`.
 fn read_record(path: &Path) -> RecordRead {
-    #[derive(Deserialize)]
-    struct Schema {
-        schema: u32,
-    }
     let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) else { return RecordRead::Unreadable };
     let mut body = Vec::new();
     if file.take(MAX_RECORD + 1).read_to_end(&mut body).is_err() || body.len() as u64 > MAX_RECORD {
         return RecordRead::Unreadable;
     }
-    match serde_json::from_slice::<Schema>(&body) {
-        Ok(s) if s.schema != RECORD_SCHEMA => RecordRead::UnknownSchema,
-        Ok(_) => serde_json::from_slice(&body).map_or(RecordRead::Unreadable, RecordRead::Recorded),
-        Err(_) => RecordRead::Unreadable,
+    let Ok(serde_json::Value::Object(record)) = serde_json::from_slice(&body) else { return RecordRead::Unreadable };
+    match record.get("schema").and_then(serde_json::Value::as_u64) {
+        Some(s) if s == u64::from(RECORD_SCHEMA) => RecordRead::Recorded(record),
+        Some(_) => RecordRead::UnknownSchema,
+        None => RecordRead::Unreadable,
     }
 }
 
@@ -1327,7 +1331,7 @@ mod tests {
         let mut pairs = [(write_mount_record(&dir, &one).unwrap(), one), (write_mount_record(&dir, &two).unwrap(), two)];
         pairs.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(record_names(&dir).len(), 2);
-        let want: Vec<RecordRead> = pairs.iter().map(|(_, r)| RecordRead::Recorded(r.clone())).collect();
+        let want: Vec<RecordRead> = pairs.iter().map(|(_, r)| RecordRead::Recorded(object(r))).collect();
         assert_eq!(mount_records(&app(), tmp.path()).unwrap(), want);
         // Names and entries that are not records are skipped.
         std::fs::write(dir.join("mount-xyz.json"), b"{}").unwrap();
@@ -1338,9 +1342,18 @@ mod tests {
         drop(prepared);
     }
 
-    /// PD-05, T-58-14: a record over 64 KiB and a record that does not parse
-    /// are unreadable; a record of another schema is unknown-schema; a record
-    /// with a field that this build does not know still reads.
+    /// The JSON object of `rec`, as the reader gives it.
+    fn object(rec: &MountRecord) -> serde_json::Map<String, serde_json::Value> {
+        match serde_json::to_value(rec).unwrap() {
+            serde_json::Value::Object(m) => m,
+            other => panic!("not an object: {other}"),
+        }
+    }
+
+    /// PD-05, T-58-14: a record over 64 KiB, a record that does not parse
+    /// and a record with no number `schema` are unreadable; a record of
+    /// another schema is unknown-schema; a record with a field that this
+    /// build does not know, or with fewer fields (review WR-05), still reads.
     #[test]
     fn a_bad_record_file_is_named_not_an_error() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1354,8 +1367,15 @@ mod tests {
         std::fs::write(name('3'), serde_json::to_vec(&newer).unwrap()).unwrap();
         std::fs::write(name('4'), b"{").unwrap();
         std::fs::write(name('5'), br#"{"schema":1}"#).unwrap();
+        std::fs::write(name('6'), br#"{"schema":"1","access":"read-write"}"#).unwrap();
+        std::fs::write(name('7'), br#"[1]"#).unwrap();
         let got = mount_records(&app(), tmp.path()).unwrap();
-        assert_eq!(got, [RecordRead::Unreadable, RecordRead::UnknownSchema, RecordRead::Recorded(MountRecord::sample()), RecordRead::Unreadable, RecordRead::Unreadable]);
+        let only_schema = object(&MountRecord::sample()).into_iter().filter(|(k, _)| k == "schema").collect();
+        let newer = match newer {
+            serde_json::Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        assert_eq!(got, [RecordRead::Unreadable, RecordRead::UnknownSchema, RecordRead::Recorded(newer), RecordRead::Unreadable, RecordRead::Recorded(only_schema), RecordRead::Unreadable, RecordRead::Unreadable]);
         drop(prepared);
     }
 
@@ -1369,7 +1389,7 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o777, 0o600, "the record is private");
         let run = MountRecord { workers: Some(4), workers_from: Some(WorkersFrom::Set), backend: Some(BackendWord::Fskit), fuse_t_version: Some("1.2.9".to_owned()), ..MountRecord::sample() };
         rewrite_mount_record(&path, &run).unwrap();
-        assert_eq!(read_record(&path), RecordRead::Recorded(run));
+        assert_eq!(read_record(&path), RecordRead::Recorded(object(&run)));
         assert_eq!(listing(tmp.path()).len(), 1, "no temp file stays");
         remove_mount_record(&path);
         remove_mount_record(&path);
