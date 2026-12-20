@@ -296,3 +296,107 @@ fn report_json_has_no_private_data() {
     assert_private(&stdout, &canaries);
     assert_private(&stderr, &canaries);
 }
+
+/// `args` with `--json` at the end when `json` is set.
+fn with_json<'a>(args: &[&'a std::ffi::OsStr], json: bool) -> Vec<&'a std::ffi::OsStr> {
+    let mut a = args.to_vec();
+    if json {
+        a.push("--json".as_ref());
+    }
+    a
+}
+
+/// The value of `key` (`section.field` or `section.flags.field`) in the
+/// text, or in the JSON object of `stdout` with `--json` (a string, a
+/// number, or `none` for an empty list).
+fn fact(stdout: &str, key: &str, json: bool) -> Option<String> {
+    if !json {
+        return value(stdout, key).map(str::to_owned);
+    }
+    let v: serde_json::Value = serde_json::from_str(stdout).unwrap_or_else(|e| panic!("not JSON: {e}\n{stdout}"));
+    let mut at = &v;
+    for part in key.split('.') {
+        at = at.get(part)?;
+    }
+    match at {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(list) if list.is_empty() => Some("none".to_owned()),
+        serde_json::Value::Array(list) => Some(list.iter().map(|w| w.as_str().unwrap_or("?").to_owned()).collect::<Vec<_>>().join(",")),
+        other => Some(other.to_string()),
+    }
+}
+
+/// The failure paths (PD-02, PD-08): a path that is not a store, a store
+/// that this build refuses, a store with `--local-dir` and `--config`, and an
+/// `s3://` path that the start check refuses. In text and in JSON, stdout
+/// and stderr have no private text.
+#[test]
+fn report_failure_paths_have_no_private_data() {
+    let _watchdog = common::watchdog("report_failure_paths_have_no_private_data", Duration::from_secs(180));
+    let fx = private_store();
+    let mut canaries = canaries(&fx);
+    let notastore = fx.tmp.path().join("notastore-canary-R7G2");
+    std::fs::create_dir_all(&notastore).unwrap();
+    let refused = fx.tmp.path().join("refused-canary-U3M5");
+    let localdir = fx.tmp.path().join("localdir-canary-D8S4");
+    let config = fx.tmp.path().join("config-canary-C2Z5.toml");
+    std::fs::write(&config, "pools = true\n").unwrap();
+    // The name of the unknown flag is not a canary: the report prints it on purpose.
+    let (code, stdout, stderr) = run_report(&fx, &["store".as_ref(), "create".as_ref(), refused.as_os_str(), "--format-line".as_ref(), "incompat future-canaryflag r-test".as_ref()]);
+    assert_eq!(code, 0, "store create:\n{stdout}\n{stderr}");
+    for p in [&notastore, &refused, &localdir, &config] {
+        canaries.extend(path_forms(p));
+    }
+    canaries.extend(["notastore-canary-R7G2", "refused-canary-U3M5", "localdir-canary-D8S4", "config-canary-C2Z5", "bucket-canary-B6Y1", "prefix-canary-E2U9"].map(str::to_owned));
+
+    for json in [false, true] {
+        // A folder that is not a store: the other parts print, then exit 1.
+        let (code, stdout, stderr) = run_report(&fx, &with_json(&["report".as_ref(), notastore.as_os_str()], json));
+        assert_eq!(code, 1, "json={json}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(fact(&stdout, "store.status", json).as_deref(), Some("no-store"), "{stdout}");
+        assert_eq!(fact(&stdout, "stats.status", json).as_deref(), Some("skipped"), "{stdout}");
+        assert!(fact(&stdout, "kernel.release", json).is_some(), "{stdout}");
+        if json {
+            let e: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap_or_else(|e| panic!("stderr is not one JSON object: {e}\n{stderr}"));
+            assert!(e.get("error").is_some(), "{stderr}");
+            let out: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(out["mounts"], serde_json::json!([]), "{stdout}");
+            assert_eq!(out["mounts_scope"], "locked-only", "{stdout}");
+        } else {
+            assert_eq!(stderr, "slicefs report error: no SliceFS store at the given path\n");
+            assert_eq!(value(&stdout, "mounts"), Some("0"), "{stdout}");
+            assert_eq!(value(&stdout, "mounts.scope"), Some("locked-only"), "{stdout}");
+        }
+        assert_private(&stdout, &canaries);
+        assert_private(&stderr, &canaries);
+
+        // A store with an unknown incompat flag: refused, but its format
+        // and flags show; no stats.
+        let (code, stdout, stderr) = run_report(&fx, &with_json(&["report".as_ref(), refused.as_os_str()], json));
+        assert_eq!(code, 0, "json={json}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(fact(&stdout, "store.access", json).as_deref(), Some("refused"), "{stdout}");
+        assert_eq!(fact(&stdout, "store.refused", json).as_deref(), Some("incompat-flag"), "{stdout}");
+        assert_eq!(fact(&stdout, "store.flags.unknown", json).as_deref(), Some("future-canaryflag"), "{stdout}");
+        assert_eq!(fact(&stdout, "stats.status", json).as_deref(), Some("skipped"), "{stdout}");
+        assert!(fact(&stdout, "store.format", json).is_some_and(|f| f.parse::<u32>().is_ok()), "{stdout}");
+        assert_private(&stdout, &canaries);
+        assert_private(&stderr, &canaries);
+
+        // The fixture with --local-dir and --config: neither path shows.
+        let args = ["report".as_ref(), fx.store.as_os_str(), "--branch".as_ref(), BRANCH.as_ref(), "--local-dir".as_ref(), localdir.as_os_str(), "--config".as_ref(), config.as_os_str()];
+        let (code, stdout, stderr) = run_report(&fx, &with_json(&args, json));
+        assert_eq!(code, 0, "json={json}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(fact(&stdout, "stats.status", json).as_deref(), Some("ok"), "{stdout}");
+        assert_private(&stdout, &canaries);
+        assert_private(&stderr, &canaries);
+
+        // An s3:// path with no --local-dir: the shared start check of every
+        // command refuses it (with or without the s3 feature) before the
+        // report runs; its text names neither the bucket nor the prefix.
+        let (code, stdout, stderr) = run_report(&fx, &with_json(&["report".as_ref(), "s3://bucket-canary-B6Y1/prefix-canary-E2U9".as_ref()], json));
+        assert_eq!(code, 1, "json={json}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(!stderr.is_empty());
+        assert_private(&stderr, &canaries);
+    }
+}
