@@ -329,7 +329,13 @@ Plans:
   2. The output has no file names, no file data and no user paths. A test makes a store with distinctive file names, file data and paths, and shows that none of them is in the output (RPT-02).
   3. `.github/ISSUE_TEMPLATE/` has a bug report template and a feature request template. The bug report template asks for the `slicefs report` output, the steps, and the expected and actual result (RPT-03).
 **Research**: Not needed. The plan step finds how to read the libfuse and FUSE-T versions on each platform. The part that reads mount options must be able to list more than one mount (Phases 60 and 61).
-**Plans**: TBD
+**Plans:** 4 plans
+
+Plans:
+- [ ] 58-01-PLAN.md — `slicefs report <store>` end to end with the RPT-02 privacy test, the git commit from the build script, and the OS, kernel, FUSE and variable facts (RPT-01, RPT-02)
+- [ ] 58-02-PLAN.md — GitHub issue forms: bug report (report output, steps, expected and actual result) and feature request (RPT-03)
+- [ ] 58-03-PLAN.md — full store and stats sections, `--json`, the fixed key table, the final help text and the failure paths (RPT-01, RPT-02)
+- [ ] 58-04-PLAN.md — a record of each running mount in `ctl/`, the mounts list in the report, the Linux FUSE and FSKit checks, and the phase gates (RPT-01, RPT-02)
 
 ### Phase 59: User guide
 
