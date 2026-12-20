@@ -170,6 +170,10 @@ fn report_has_no_private_data() {
     let commit = value(&stdout, "slicefs.commit").unwrap_or_else(|| panic!("no slicefs.commit line:\n{stdout}"));
     assert!(commit == "unknown" || ((7..=40).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))), "{stdout}");
     assert!(value(&stdout, "slicefs.target").is_some_and(|t| !t.is_empty()), "{stdout}");
+    for key in ["os.name", "kernel.release", "fuse.library", "env.set"] {
+        assert!(value(&stdout, key).is_some(), "no {key} line:\n{stdout}");
+    }
+    assert!(value(&stdout, "env.set").is_some_and(|v| v.split(',').any(|n| n == "SLICEFS_FUSE_TRACE")), "{stdout}");
     assert_eq!(value(&stdout, "store.status"), Some("ok"), "{stdout}");
     number(&stdout, "store.format");
     assert!(number(&stdout, "stats.logical_bytes") > 0, "{stdout}");

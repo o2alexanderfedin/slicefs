@@ -98,7 +98,7 @@ pub enum FuseFacts {
 }
 
 /// The version of the vendored fuser crate (`vendor/fuser/Cargo.toml`).
-pub const FUSER_VERSION: &str = "";
+pub const FUSER_VERSION: &str = "0.19.0";
 
 /// The FUSE helpers that fuser tries first, in its order.
 const HELPERS: [&str; 2] = ["fusermount3", "fusermount"];
@@ -195,18 +195,13 @@ impl SystemProbe for HostProbe {
     }
 
     fn fuse(&self) -> FuseFacts {
-        #[cfg(target_os = "macos")]
-        {
+        if cfg!(target_os = "macos") {
             let version = crate::fuset_backend::detect_fuse_t_version().map(|(a, b, c)| format!("{a}.{b}.{c}"));
             FuseFacts::Macos { version, fskit: crate::fuset_backend::is_fskit_available() }
-        }
-        #[cfg(target_os = "linux")]
-        {
+        } else if cfg!(target_os = "linux") {
             let (helper, helper_version) = self.helper();
             FuseFacts::Linux { version: FUSER_VERSION.to_owned(), helper, helper_version, device: self.fuse_device_present() }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
+        } else {
             FuseFacts::Other
         }
     }
@@ -215,15 +210,24 @@ impl SystemProbe for HostProbe {
 /// The version of a FUSE helper from the text of its `--version`, for example
 /// `3.14.0` from `fusermount3 version: 3.14.0`. Only digits and dots, with a
 /// digit first; else `None`.
-pub fn parse_helper_version(_text: &str) -> Option<String> {
-    None
+pub fn parse_helper_version(text: &str) -> Option<String> {
+    let rest = text.lines().find_map(|l| l.split_once("version:").map(|(_, v)| v))?;
+    let word = rest.split_whitespace().next()?;
+    let ok = word.len() <= MAX_TOKEN && word.starts_with(|c: char| c.is_ascii_digit()) && word.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    ok.then(|| word.to_owned())
 }
 
 /// The `ID` and the `VERSION_ID` of the text of an OS release file, each
 /// through [`token`] with its quotes removed; `unknown` when a line is not
 /// there. `PRETTY_NAME` and the other lines are never used.
-pub fn parse_os_release(_text: &str) -> (String, String) {
-    (UNKNOWN.to_owned(), UNKNOWN.to_owned())
+pub fn parse_os_release(text: &str) -> (String, String) {
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+            .map(|v| token(v.trim().trim_matches(|c| c == '"' || c == '\'')))
+            .unwrap_or_else(|| UNKNOWN.to_owned())
+    };
+    (field("ID"), field("VERSION_ID"))
 }
 
 /// The names of the `SLICEFS_*` variables (and the other variables that
@@ -239,8 +243,23 @@ pub struct EnvFacts {
 /// The [`EnvFacts`] of the variable names `vars`: the names of `known` that
 /// are set, and the count of the other `SLICEFS_*` names. It takes names
 /// only, never a value.
-pub fn env_names(_known: &[&str], _vars: impl Iterator<Item = std::ffi::OsString>) -> EnvFacts {
-    EnvFacts::default()
+pub fn env_names(known: &[&str], vars: impl Iterator<Item = std::ffi::OsString>) -> EnvFacts {
+    let mut facts = EnvFacts::default();
+    for name in vars {
+        let Some(name) = name.to_str() else {
+            // A name that is not UTF-8 is not one that SliceFS reads.
+            facts.other += usize::from(name.as_encoded_bytes().starts_with(b"SLICEFS_"));
+            continue;
+        };
+        if known.contains(&name) {
+            facts.set.push(name.to_owned());
+        } else if name.starts_with("SLICEFS_") {
+            facts.other += 1;
+        }
+    }
+    facts.set.sort();
+    facts.set.dedup();
+    facts
 }
 
 /// The trimmed stdout of `program args` through [`token`]; `unknown` when
@@ -299,7 +318,42 @@ pub fn build_report(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Pat
 }
 
 /// The lines of the OS, the kernel, FUSE and the variables.
-fn system_lines(_r: &mut Report, _probe: &dyn SystemProbe, _env: &EnvFacts) {}
+fn system_lines(r: &mut Report, probe: &dyn SystemProbe, env: &EnvFacts) {
+    r.put("os.name", probe.os_name());
+    if let Some(distro) = probe.os_distro() {
+        r.put("os.distro", distro);
+    }
+    r.put("os.version", probe.os_version());
+    if let Some(build) = probe.os_build() {
+        r.put("os.build", build);
+    }
+    r.put("kernel.name", probe.kernel_name());
+    r.put("kernel.release", probe.kernel_release());
+    r.put("kernel.arch", probe.kernel_arch());
+    match probe.fuse() {
+        FuseFacts::Linux { version, helper, helper_version, device } => {
+            r.put("fuse.library", "fuser");
+            r.put("fuse.version", token(&version));
+            r.put("fuse.helper", helper);
+            if let Some(v) = helper_version {
+                r.put("fuse.helper_version", token(&v));
+            }
+            r.put("fuse.device", if device { "present" } else { "absent" });
+        }
+        FuseFacts::Macos { version, fskit } => {
+            r.put("fuse.library", "fuse-t");
+            r.put("fuse.version", version.as_deref().map_or_else(|| "none".to_owned(), token));
+            r.put("fuse.backend", "fskit");
+            r.put("fuse.fskit", if fskit { "available" } else { "not-available" });
+        }
+        FuseFacts::Other => {
+            r.put("fuse.library", UNKNOWN);
+            r.put("fuse.version", UNKNOWN);
+        }
+    }
+    r.put("env.set", word_list(env.set.iter().map(|n| token(n))));
+    r.put("env.other", env.other.to_string());
+}
 
 /// The store and stats lines. The errors here name the store path or the
 /// branch, so each one maps to a fixed word.
