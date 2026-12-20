@@ -504,9 +504,9 @@ pub struct EnvPart {
 /// path (review WR-01).
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ConfigPart {
-    /// `ok`; `invalid` (a key, a variable or a flag has a bad value, and the
-    /// report ran without it); or `unreadable` (the file of `--config` cannot
-    /// be read or parsed, and the report ran without it).
+    /// `ok`; `invalid` (a key of the config file or a variable has a bad
+    /// value, and the report ran without it); or `unreadable` (the file of
+    /// `--config` cannot be read or parsed, and the report ran without it).
     pub status: &'static str,
 }
 
@@ -610,8 +610,8 @@ pub struct StatsNumbers {
 #[derive(Clone, Debug, Serialize)]
 pub struct MountEntry {
     /// `yes`; `none` (a mount holds the lock and has no record: a mount that
-    /// is starting, a release before the record, or a record write that
-    /// failed); `unreadable`; or `unknown-schema`.
+    /// is starting or ending, a release before the record, or a record write
+    /// that failed); `unreadable`; or `unknown-schema`.
     pub recorded: &'static str,
     /// The options of the record (only with `yes`), by the names of
     /// [`MOUNT_KEYS`]; each value is a number, a flag, or a checked word.
@@ -1026,7 +1026,8 @@ fn round2(x: f64) -> f64 {
 /// The mounts part: the probe of `ctl/mounted.lock` (one shared try, no
 /// wait), the records of `ctl/`, then the probe again. `None` when the lock
 /// or the folder cannot be read. A held lock with no record is one mount
-/// with `recorded: none`. The report never waits on a mount.
+/// with `recorded: none` (starting, ending, an older release, or a failed
+/// record write). The report never waits on a mount.
 fn mounts_part(places: &impl HostPlaces, store: &Path) -> Option<Vec<MountEntry>> {
     mounts_part_with(places, store, &mut || {})
 }
