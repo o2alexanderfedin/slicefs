@@ -1,6 +1,6 @@
 # SliceFS commands
 
-This page shows the help text of each `slicefs` command. The text is the same as the text that `slicefs <command> --help` prints. Lines that are longer than 100 characters go on to the next line. On each push and on each pull request, a check in CI (continuous integration) compares this page with the program. The check fails when the page and the program are different. Thus the page always agrees with the program of the same commit.
+This page shows the help text of each `slicefs` command. The text is the same as the text that `slicefs <command> --help` prints. Lines that are longer than 100 characters go on to the next line. On each pull request into develop or main, and on each push to them, a check in CI (continuous integration) compares this page with the program. The check fails when the page and the program are different. Thus the page always agrees with the program of the same commit.
 
 The first section, `slicefs`, gives the commands and the global options. Each command accepts the global options. The help text of each command shows these options again.
 
