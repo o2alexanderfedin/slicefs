@@ -71,7 +71,11 @@ fn git_commit() -> Option<String> {
         if let Some(path) = git(&dir, &["rev-parse", "--git-path", file]) {
             let path = std::path::Path::new(&path);
             let path = if path.is_absolute() { path.to_path_buf() } else { std::path::Path::new(&dir).join(path) };
-            println!("cargo:rerun-if-changed={}", path.display());
+            // A path that is not there (no reflog) would make cargo run the
+            // script at each build (review IN-02).
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
         }
     }
     Some(head[..COMMIT_DIGITS.min(head.len())].to_ascii_lowercase())

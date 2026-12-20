@@ -38,9 +38,12 @@ cd "$REPO_ROOT"
 # here from the checkout, so the build records it also where the build script
 # cannot read the git folder. When git fails here, the variable stays unset and
 # the build script records what it finds itself (or `unknown`).
+# 12 digits, as the build script gives (review IN-02).
 if commit=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null); then
-  export SLICEFS_GIT_COMMIT="$commit"
+  export SLICEFS_GIT_COMMIT="${commit:0:12}"
   echo "build.sh: SLICEFS_GIT_COMMIT=$SLICEFS_GIT_COMMIT" >&2
+else
+  echo "build.sh: WARNING: git rev-parse HEAD failed; the build script finds the commit itself, or records unknown" >&2
 fi
 cargo +"$RUST_STABLE" build --release --locked -p slicefs-cli --bin slicefs \
   --target "$target" --features "$features" </dev/null >&2
