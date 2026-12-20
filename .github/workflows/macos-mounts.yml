@@ -79,6 +79,15 @@ jobs:
           SLICEFS_MOUNT_WORKERS: "2"
         run: scripts/macos-mount-test/large-copy.sh ${{ matrix.backend }}
 
+      # Phase 58: slicefs report lists a live FSKit mount and prints no path.
+      - name: Report check (fskit)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          SLICEFS: target/release/slicefs
+          WORK: ${{ runner.temp }}/work
+        run: scripts/macos-mount-test/report-check.sh
+
       - name: Boost round trip (${{ matrix.backend }})
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
