@@ -48,7 +48,7 @@ SliceFS reads the file only when you give `--config`. It does not look for a fil
 
 The name of a variable is `SLICEFS_` and the name of the key in upper case, with `_` in place of `.`. For example, the key `mount.commit_interval` has the variable `SLICEFS_MOUNT_COMMIT_INTERVAL`.
 
-- SliceFS reads only the variables in the table below. It ignores all other `SLICEFS_*` variables, for example `SLICEFS_FUSE_TRACE`.
+- As configuration, SliceFS reads only the variables of the keys in the table below. It ignores all other `SLICEFS_*` variables as configuration. `SLICEFS_FUSE_TRACE` is not a key: this variable turns on the FUSE trace of a mount (see [The FUSE trace](reporting-bugs.md#the-fuse-trace)).
 - A variable with an empty value has no effect.
 - A variable of an on/off key takes `true` or `false`.
 

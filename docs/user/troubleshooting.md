@@ -177,3 +177,7 @@ the nfs backend was removed; SliceFS uses fskit (the default and only backend)
 ```
 
 The options `--backend nfs` and `--backend smb` are refused. Remove the option, or use `--backend fskit`.
+
+## If the problem stays
+
+If this page does not solve the problem, report a bug. The page [Report a bug](reporting-bugs.md) tells you how to run `slicefs report`, how to keep the messages of the mount, and what not to paste.
