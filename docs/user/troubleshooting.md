@@ -154,7 +154,7 @@ The soft unmount failed, and the mount table does not have the path. Check the p
 <mountpoint> is unmounted, but the SliceFS daemon (pid [<pid>]) still runs 30 s later. Wait for it, or end it.
 ```
 
-The mount point is free, but the mount process did not stop in 30 s. Before the process stops, it makes its last commit. A large commit can take more time. You get the first message when you gave `--store` to the unmount. You get the second message when you did not give `--store`. Wait until the process stops. To end the process, you need its pid. The second message shows the pid. With `--store`, the pid is in the file `ctl/mounted.lock` of the store. Without `--store`, the command finds the mount process by the text of its command line. Thus the command does not find a mount whose mount point was written in another form (for example, as a relative path). With `--store`, the command finds the mount by the lock of the store. This is more reliable.
+The mount point is free, but the mount process did not stop in 30 s. Before the process stops, it makes its last commit. A large commit can take more time. You get the first message only when you gave `--store` to the unmount. You can get the second message with or without `--store`. Wait until the process stops. To end the process, you need its pid. The second message shows the pid. The mount also writes its pid into the file `ctl/mounted.lock` of the store. Without `--store`, the command finds the mount process only by the text of its command line. Thus the command does not find a mount whose mount point was written in another form (for example, as a relative path). With `--store`, the command also uses the pid in the lock of the store. This is more reliable.
 
 ## FUSE-T problems (macOS)
 
