@@ -28,9 +28,13 @@ calls it the first terminal). The runner waits until its output has a line
 that starts with `SliceFS mounted at` (limit 60 s), goes on with the next
 commands, and compares the output of the mount after the process ended
 (limit 60 s after the `slicefs unmount` command returned). One mount at a
-time; a mount that still runs at the end of the page is an error. On a
-failure, the runner unmounts (`slicefs unmount --store ./store ./mnt`, 30 s),
-kills the process group of the mount and removes the temporary directory.
+time; a mount that still runs at the end of the page is an error. All steps
+together have a limit of 240 s; each wait is also cut to the time that is
+left. On SIGTERM (the outer `timeout -k 30 300` of run.sh) the runner stops
+the step, prints a FAIL line for it with the mount output so far, and cleans
+up. On a failure, the runner unmounts (`slicefs unmount --store ./store
+./mnt`, 15 s), kills the process group of the mount (then waits 10 s) and
+removes the temporary directory.
 On success it prints one line and no mount output.
 
 Exit 0: every command ran and matched. Exit 1: a failure (the command, the
@@ -52,8 +56,24 @@ import time
 CMD_LIMIT = 120
 MOUNT_READY_LIMIT = 60
 MOUNT_EXIT_LIMIT = 60
-CLEANUP_UNMOUNT_LIMIT = 30
+# All steps of the page together; each wait above is also cut to the time
+# that is left. The cleanup after a failure has its own 15 s + 10 s. So the
+# whole run ends in TOTAL_LIMIT + 25 s; the outer `timeout -k 30 300` of
+# run.sh is longer, and its SIGTERM leaves 30 s for the cleanup.
+TOTAL_LIMIT = 240
+CLEANUP_UNMOUNT_LIMIT = 15
+CLEANUP_WAIT_LIMIT = 10
 POLL = 0.1
+
+
+class Stopped(Exception):
+    """SIGTERM arrived (for example from the outer `timeout`)."""
+
+
+def on_sigterm(signum, frame):
+    # Only once: the cleanup after it must not be stopped again.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise Stopped()
 
 # The mask table: (regex, replacement, reason). Change a row only from what a
 # run shows, and give each row its reason.
@@ -202,11 +222,22 @@ def run_page(binary, page):
     bindir = os.path.join(tmp, ".bin")
     work = os.path.join(tmp, "work")
     env = {"PATH": bindir + ":/usr/bin:/bin", "HOME": work, "LC_ALL": "C"}
+    deadline = time.monotonic() + TOTAL_LIMIT
+    cur = None  # (line number, command) of the step that runs now
+
+    def limit(each):
+        """The wait of one step: its own limit, cut to the time left."""
+        return max(0.0, min(each, deadline - time.monotonic()))
+
     try:
         os.makedirs(bindir)
         os.makedirs(work)
         os.symlink(os.path.abspath(binary), os.path.join(bindir, "slicefs"))
         for cmd, expected, n in steps:
+            cur = (n, cmd)
+            if time.monotonic() >= deadline:
+                errs.append("line %d: %s: the total limit of %d s ran out before this step" % (n, cmd, TOTAL_LIMIT))
+                break
             if cmd.startswith("slicefs mount "):
                 if mount is not None:
                     errs.append("line %d: a second mount while the mount of line %d runs" % (n, mount[4]))
@@ -216,7 +247,8 @@ def run_page(binary, page):
                     proc = subprocess.Popen(["bash", "-c", cmd], cwd=work, env=env, stdin=subprocess.DEVNULL,
                                             stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
                 mount = (proc, out, cmd, expected, n)
-                end = time.monotonic() + MOUNT_READY_LIMIT
+                wait = limit(MOUNT_READY_LIMIT)
+                end = time.monotonic() + wait
                 ready = False
                 while time.monotonic() < end:
                     with open(out, "rb") as f:
@@ -230,16 +262,17 @@ def run_page(binary, page):
                     with open(out, "rb") as f:
                         actual = lines_of(f.read())
                     why = "ended (exit %d)" % proc.returncode if proc.poll() is not None else \
-                        "printed no `SliceFS mounted at` line in %d s" % MOUNT_READY_LIMIT
+                        "printed no `SliceFS mounted at` line in %d s" % wait
                     errs.append("line %d: %s: the mount %s" % (n, cmd, why))
                     show(errs, cmd, expected, actual)
                     break
                 continue
+            wait = limit(CMD_LIMIT)
             try:
                 p = subprocess.run(["bash", "-c", cmd], cwd=work, env=env, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CMD_LIMIT)
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=wait)
             except subprocess.TimeoutExpired:
-                errs.append("line %d: %s: no end after %d s" % (n, cmd, CMD_LIMIT))
+                errs.append("line %d: %s: no end after %d s" % (n, cmd, wait))
                 break
             actual = lines_of(p.stdout)
             if p.returncode != 0:
@@ -251,10 +284,11 @@ def run_page(binary, page):
                 break
             if cmd.startswith("slicefs unmount ") and mount is not None:
                 proc, out, mcmd, mexp, mn = mount
+                wait = limit(MOUNT_EXIT_LIMIT)
                 try:
-                    proc.wait(timeout=MOUNT_EXIT_LIMIT)
+                    proc.wait(timeout=wait)
                 except subprocess.TimeoutExpired:
-                    errs.append("line %d: %s: the mount did not end %d s after the unmount" % (mn, mcmd, MOUNT_EXIT_LIMIT))
+                    errs.append("line %d: %s: the mount did not end %d s after the unmount" % (mn, mcmd, wait))
                     break
                 mount = None
                 with open(out, "rb") as f:
@@ -270,7 +304,13 @@ def run_page(binary, page):
             errs.append("line %d: %s: the mount still runs at the end of the page" % (mount[4], mount[2]))
         if not errs:
             print("quick-start: %d commands run and compared, ok" % len(steps))
+    except Stopped:
+        errs.append("line %d: %s: stopped by SIGTERM" % cur if cur else "stopped by SIGTERM before the first step")
+        if mount is not None:
+            with open(mount[1], "rb") as f:
+                show(errs, mount[2] + " (the output so far)", mount[3], lines_of(f.read()))
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if mount is not None and mount[0].poll() is None:
             try:
                 subprocess.run(["bash", "-c", "slicefs unmount --store ./store ./mnt"], cwd=work, env=env,
@@ -283,7 +323,7 @@ def run_page(binary, page):
             except ProcessLookupError:
                 pass
             try:
-                mount[0].wait(timeout=CLEANUP_UNMOUNT_LIMIT)
+                mount[0].wait(timeout=CLEANUP_WAIT_LIMIT)
             except subprocess.TimeoutExpired:
                 pass
         shutil.rmtree(tmp, ignore_errors=True)
@@ -365,6 +405,7 @@ def main(argv):
     if len(argv) != 3:
         print(__doc__)
         return 2
+    signal.signal(signal.SIGTERM, on_sigterm)
     try:
         errs = run_page(argv[1], argv[2])
     except PageError as e:
