@@ -14,7 +14,8 @@ fence, a line that starts with `$ ` is a command (one line; a trailing
 backslash is an error). The lines under it, up to the next `$ ` line or the
 end of the fence, are its expected output. A line that is exactly `...`
 stands for zero or more lines. Both sides go through the same mask table
-before the compare.
+before the compare. A number of the TOLERANT table (CAS bytes, Overall
+ratio) must be within 1% of the number on the page.
 
 Each command runs with `bash -c` in one new temporary directory, with stdin
 /dev/null, stdout and stderr in one pipe, a 120 s limit, and an environment
@@ -58,10 +59,21 @@ POLL = 0.1
 MASKS = [
     (r"^Workers: \d+ \((default|set)\)$", r"Workers: N (\1)",
      "the default count is half the CPUs (pool::default_workers); the word default or set stays exact"),
-    (r"^(CAS bytes\s*: )\d+(?:\.\d+)? [KMGT]?i?B \(\d+ bytes\)", r"\1SIZE (N bytes)",
-     "the packed size differs by one byte between two runs (69867 and 69866 bytes in the probe); the pack count stays exact"),
-    (r"^(Overall ratio\s*: )\d+\.\d+x", r"\1R.RRx",
-     "the overall ratio is logical bytes / CAS bytes, so it follows the CAS bytes"),
+    (r"^(CAS bytes\s*: )\d+(?:\.\d+)? [KMGT]?i?B \(", r"\1SIZE (",
+     "the size in KiB follows the byte count, which a TOLERANT row compares"),
+]
+
+# The numbers that can differ a little between runs: (regex, relative
+# tolerance, reason with the values seen). The group `n` is the number; it
+# must be within the tolerance of the number on the page. All other text of
+# the line must be equal (after the masks). A large change fails: if
+# compression or chunk dedup breaks, CAS bytes goes to about 589000 and the
+# ratio to about 2.00x.
+TOLERANT = [
+    (r"^CAS bytes\s*: .*\((?P<n>\d+) bytes\)", 0.01,
+     "page 69872 bytes; local runs 69867 and 69866 bytes (the packed size differs by a few bytes); the pack count stays exact"),
+    (r"^Overall ratio\s*: (?P<n>\d+\.\d+)x", 0.01,
+     "page 16.86x; local runs 16.86x (logical bytes / CAS bytes, so it follows the CAS bytes)"),
 ]
 
 
@@ -129,17 +141,29 @@ def mask(line):
     return line
 
 
+def same_line(expected, actual):
+    """One expected line and one actual line: equal after the masks, and a
+    TOLERANT number within its tolerance."""
+    for regex, tol, _ in TOLERANT:
+        me, ma = re.match(regex, expected), re.match(regex, actual)
+        if me and ma:
+            blank = lambda line, m: line[:m.start("n")] + "#" + line[m.end("n"):]  # noqa: E731
+            x, y = float(me.group("n")), float(ma.group("n"))
+            return mask(blank(expected, me)) == mask(blank(actual, ma)) and abs(y - x) <= tol * abs(x)
+    return mask(expected) == mask(actual)
+
+
 def match_lines(expected, actual):
     """True when the actual lines match; an expected line `...` is zero or more lines."""
-    exp = [mask(x) for x in expected]
-    act = [mask(x) for x in actual]
+    exp = [x.rstrip() for x in expected]
+    act = [x.rstrip() for x in actual]
 
     def at(i, j):
         if i == len(exp):
             return j == len(act)
         if exp[i] == "...":
             return any(at(i + 1, k) for k in range(j, len(act) + 1))
-        return j < len(act) and exp[i] == act[j] and at(i + 1, j + 1)
+        return j < len(act) and same_line(exp[i], act[j]) and at(i + 1, j + 1)
 
     return at(0, 0)
 
@@ -296,15 +320,20 @@ def self_test():
     expect("two ... in one block", match_lines(["...", "a", "...", "b", "..."], ["x", "a", "y", "z", "b"]), True)
     expect("a missing line", match_lines(["a", "b", "c"], ["a", "c"]), False)
     expect("a missing line after ...", match_lines(["a", "...", "c"], ["a", "b"]), False)
-    cas = "CAS bytes        : 68.23 KiB (%d bytes) (3 packs)"
-    expect("CAS bytes, one byte apart", mask(cas % 69867) == mask(cas % 69866), True)
-    expect("CAS bytes, another pack count", mask(cas % 69867) == mask((cas % 69867).replace("3 packs", "4 packs")), False)
+    cas = "CAS bytes        : %s (%d bytes) (3 packs)"
+    expect("CAS bytes, a few bytes apart", same_line(cas % ("68.23 KiB", 69872), cas % ("68.22 KiB", 69866)), True)
+    expect("CAS bytes, another pack count",
+           same_line(cas % ("68.23 KiB", 69872), (cas % ("68.23 KiB", 69872)).replace("3 packs", "4 packs")), False)
+    expect("CAS bytes, a large rise (compression broken)", same_line(cas % ("68.23 KiB", 69872), cas % ("575.09 KiB", 588895)), False)
+    expect("CAS bytes, 2% apart", same_line(cas % ("68.23 KiB", 69872), cas % ("69.60 KiB", 71270)), False)
     logical = "Logical bytes    : 1.12 MiB (%d bytes)"
-    expect("Logical bytes that differ", mask(logical % 1177790) == mask(logical % 1177791), False)
+    expect("Logical bytes that differ", same_line(logical % 1177790, logical % 1177791), False)
     expect("Workers 2 and 4 (default)", mask("Workers: 2 (default)") == mask("Workers: 4 (default)"), True)
     expect("Workers 4 (set) and 4 (default)", mask("Workers: 4 (set)") == mask("Workers: 4 (default)"), False)
     ratio = "Overall ratio    : %sx (logical / CAS bytes; block dedup and format cost included)"
-    expect("Overall ratio", mask(ratio % "16.86") == mask(ratio % "16.87"), True)
+    expect("Overall ratio, 16.86x and 16.87x", same_line(ratio % "16.86", ratio % "16.87"), True)
+    expect("Overall ratio, a large drop (dedup broken)", same_line(ratio % "16.86", ratio % "2.00"), False)
+    expect("Overall ratio, other text", same_line(ratio % "16.86", (ratio % "16.86").replace("block dedup", "dedup")), False)
     if failed:
         print("SELFTEST FAILED")
         print("\n".join(failed))
