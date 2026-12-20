@@ -583,3 +583,47 @@ fn a_tar_mount_serves_the_view_through_the_kernel() {
     mounted.unmount();
     assert!(!is_mounted(&mp));
 }
+
+/// The exit code, stdout and stderr of `slicefs report <store>`.
+fn report_of(store: &Path) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_slicefs")).arg("report").arg(store).stdin(std::process::Stdio::null()).output().expect("run slicefs report");
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (out.status.code().unwrap_or(-1), text(&out.stdout), text(&out.stderr))
+}
+
+/// RPT-01, RPT-02, PD-05 with a real FUSE mount through `run_mount`: the
+/// report lists the mount with the workers that run_mount added to its
+/// record, and has neither the mount point nor the store path; after the
+/// unmount the report has no mount.
+#[test]
+fn report_lists_the_live_mount_without_its_path() {
+    let _one = ONE_MOUNT.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available("report_lists_the_live_mount_without_its_path") {
+        return;
+    }
+    let (dir, store, _) = setup();
+    let mp = dir.path().join("mnt-canary-F4J8");
+    let start = StartArgs { commit_interval_secs: slicefs_cli::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS, meta_cache_size: Some(64 << 20), ..StartArgs::default() };
+    let mounted = mount_with(&store, &mp, 4, start);
+    let (code, stdout, stderr) = report_of(&store);
+    println!("{stdout}");
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let value = |key: &str| stdout.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(": ")).map(str::to_owned);
+    for (key, want) in [("mounts", "1"), ("mounts.scope", "locked-only"), ("mount.1.recorded", "yes"), ("mount.1.workers", "4"), ("mount.1.workers_from", "set"), ("mount.1.access", "read-write"), ("fuse.library", "fuser"), ("stats.mounted", "yes")] {
+        assert_eq!(value(key).as_deref(), Some(want), "{key}:\n{stdout}");
+    }
+    assert!(value("fuse.helper").is_some_and(|h| h != "none"), "{stdout}");
+    let mut canaries = vec!["mnt-canary-F4J8".to_owned(), mp.to_string_lossy().into_owned(), store.to_string_lossy().into_owned(), dir.path().to_string_lossy().into_owned()];
+    if let Ok(branch) = slicefs_cli::host::default_branch()
+        && branch.len() >= 4
+    {
+        canaries.push(branch);
+    }
+    for c in &canaries {
+        assert!(!stdout.contains(c.as_str()) && !stderr.contains(c.as_str()), "the report has {c:?}:\n{stdout}\n{stderr}");
+    }
+    mounted.unmount();
+    let (code, stdout, stderr) = report_of(&store);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.lines().any(|l| l == "mounts: 0"), "{stdout}");
+}

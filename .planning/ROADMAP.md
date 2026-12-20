@@ -285,12 +285,12 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
 - Likely needed: Phase 57 (how a branch open reads a pack table only when a lookup needs it, or reads one index object; how dedup finds a chunk in an old pack; the read path for a store with no new object; the upload slots). Phase 60 (several FUSE sessions in one process on the vendored `fuser`, on libfuse and on FSKit; how a later `mount` joins the running process, for example through the `ctl/` spool; the commit gate for each root). Phase 61 (the GC cut over all mounted roots; crash replay and the signal path for several mounts).
 - Not needed: Phase 58, Phase 59 and Phase 62 (Phase 62 adds IDX-03, a model of runs kept as store objects). The issues (#160, #164, #110) give the method.
 
-- [ ] **Phase 57: Branch open at scale** - `root create` and `mount --branch` make a number of GETs that does not grow with the pack count, format 11 stays readable, dedup still finds old chunks, `--chunk-profile` docs state the large-chunk rule, and large-chunk packs do not fill the upload slots (#709)
+- [x] **Phase 57: Branch open at scale** - `root create` and `mount --branch` make a number of GETs that does not grow with the pack count, format 11 stays readable, dedup still finds old chunks, `--chunk-profile` docs state the large-chunk rule, and large-chunk packs do not fill the upload slots (#709)
 - [ ] **Phase 58: Bug report command and issue templates** - `slicefs report <store>` prints versions, OS, FUSE library, store format, stats and mount options with no file names, data or user paths; GitHub bug report and feature request templates (#160)
 - [ ] **Phase 59: User guide** - quick start, commands checked against `--help` by CI, troubleshooting, reporting bugs, and a README link with a guide index (#164)
 - [ ] **Phase 60: Several mounts: one process, per-root gate, log and lock** - roots A and B of one store are mounted at the same time and served by one process, a commit of one root does not stop the other, a second writable mount of one root is refused, and no GC runs while more than one root is mounted (#92)
 - [ ] **Phase 61: Several mounts: GC cut, crash replay, unmount and root list** - GC over all mounted roots frees nothing in use, each root replays its own log after a crash, one unmount or a signal behaves correctly, and `root list` shows the mounts (#92)
-- [ ] **Phase 62: Chunk-index layout measurement** - a script measures the current layout, filters and fences from mapped runs, and shards by ID range at 10M and 100M objects, and the results go in `docs/design/chunk-store.md` (#110)
+- [x] **Phase 62: Chunk-index layout measurement** - a script measures the current layout, filters and fences from mapped runs, and shards by ID range at 10M and 100M objects, and the results go in `docs/design/chunk-store.md` (#110)
 
 ### Phase 57: Branch open at scale
 
@@ -329,7 +329,13 @@ Plans:
   2. The output has no file names, no file data and no user paths. A test makes a store with distinctive file names, file data and paths, and shows that none of them is in the output (RPT-02).
   3. `.github/ISSUE_TEMPLATE/` has a bug report template and a feature request template. The bug report template asks for the `slicefs report` output, the steps, and the expected and actual result (RPT-03).
 **Research**: Not needed. The plan step finds how to read the libfuse and FUSE-T versions on each platform. The part that reads mount options must be able to list more than one mount (Phases 60 and 61).
-**Plans**: TBD
+**Plans:** 4/4 plans executed
+
+Plans:
+- [x] 58-01-PLAN.md — `slicefs report <store>` end to end with the RPT-02 privacy test, the git commit from the build script, and the OS, kernel, FUSE and variable facts (RPT-01, RPT-02)
+- [x] 58-02-PLAN.md — GitHub issue forms: bug report (report output, steps, expected and actual result) and feature request (RPT-03)
+- [x] 58-03-PLAN.md — full store and stats sections, `--json`, the fixed key table, the final help text and the failure paths (RPT-01, RPT-02)
+- [x] 58-04-PLAN.md — a record of each running mount in `ctl/`, the mounts list in the report, the Linux FUSE and FSKit checks, and the phase gates (RPT-01, RPT-02)
 
 ### Phase 59: User guide
 
@@ -416,7 +422,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 57. Branch open at scale | 11/11 | In Progress | - |
-| 58. Bug report command and issue templates | 0/TBD | Not started | - |
+| 58. Bug report command and issue templates | 4/4 | In Progress | - |
 | 59. User guide | 0/TBD | Not started | - |
 | 60. Several mounts: one process, per-root gate, log and lock | 0/TBD | Not started | - |
 | 61. Several mounts: GC cut, crash replay, unmount and root list | 0/TBD | Not started | - |

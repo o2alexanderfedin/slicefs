@@ -11,7 +11,7 @@
     {
       "number": "58",
       "name": "Bug report command and issue templates",
-      "status": "pending"
+      "status": "in_progress"
     },
     {
       "number": "59",
@@ -37,7 +37,7 @@
   "next": {
     "command": "/gsd-progress --next",
     "label": "Advance to the next step",
-    "reason": "Phase 1 of 6 · 17% · executing"
+    "reason": "Phase 2 of 6 · 17% · executing"
   },
-  "updated_at": "2026-12-19T21:53:13.335Z"
+  "updated_at": "2026-12-20T03:16:56.246Z"
 }

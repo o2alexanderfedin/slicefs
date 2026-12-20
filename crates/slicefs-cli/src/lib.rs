@@ -30,15 +30,25 @@ pub fn run_main(make_app: impl FnOnce(Config) -> std::io::Result<App>) {
     let cli = cli::Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let json = cli.json;
     // The one `Config`: flag > variable > file > default. A bad key or value
-    // is an error that names it.
-    let config = config_file::load(&matches, &cli, std::env::vars_os()).unwrap_or_else(|why| cmd::fail(json, "", &why, 1));
+    // is an error that names it. `report` is the exception (review WR-01):
+    // it leaves a bad source out and prints only the word of
+    // `config.status`, because its output goes into a public issue.
+    let (config, config_status) = if matches!(cli.command, cli::Cmd::Report { .. }) {
+        config_file::load_report(&matches, &cli, std::env::vars_os())
+    } else {
+        let config = config_file::load(&matches, &cli, std::env::vars_os()).unwrap_or_else(|why| cmd::fail(json, "", &why, 1));
+        (config, config_file::ConfigStatus::Ok)
+    };
     // The stores of the command, before it makes a file or a network call: an
     // `s3://` store needs the s3 feature and `--local-dir`.
     if let Err(why) = store_spec::check_stores(&cli.command.stores(), config.host.local_dir.as_deref(), &config.s3) {
         cmd::fail(json, "", &why, 1);
     }
     let app = make_app(config.clone()).unwrap_or_else(|why| cmd::fail(json, "", &why, 1));
-    cmd::run(&app, &config, cli.command, json);
+    match cli.command {
+        cli::Cmd::Report { store } => cmd::report(&app, &config, &store, json, config_status),
+        command => cmd::run(&app, &config, command, json),
+    }
 }
 
 /// The `App` of the `slicefs` binary for `config`: the default services, and

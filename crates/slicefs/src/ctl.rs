@@ -43,6 +43,16 @@
 //! release can only read writes no data, so it makes no `ctl/` and starts no
 //! server (F7).
 //!
+//! A mount that holds `mounted.lock` also writes one record file
+//! `ctl/mount-<32 hex>.json` (PD-05, [`MountRecord`]): its options as typed
+//! values (numbers, flags, fixed words), with no path, no ref name and no host
+//! or user name. `slicefs report` lists the records ([`mount_records`]), and
+//! only while `mounted.lock` is held. The mount start writes the record after
+//! [`prepare`] ([`write_mount_record`]); `Started::stop` removes it before it
+//! frees the lock ([`remove_mount_record`]); [`prepare`] removes a stale one
+//! of a crashed mount with the other files. [`serve_once`] takes only
+//! `<id>.req` names, so it never reads a record.
+//!
 //! On a file system with no `flock`, the server takes no lock, so no client
 //! sees the server and every command runs offline (F4; see
 //! `docs/user/limits.md`).
@@ -155,9 +165,14 @@ pub(crate) struct Prepared {
     mounted: Option<header::Flock>,
 }
 
-#[cfg(test)]
 impl Prepared {
+    /// The `ctl/` folder (the mount writes its record there).
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// `ctl/mounted.lock`, held (`None` on a file system with no `flock`).
+    #[cfg(test)]
     pub(crate) fn mounted_lock(&self) -> Option<&header::Flock> {
         self.mounted.as_ref()
     }
@@ -292,7 +307,7 @@ fn check_owner(store: &Path, owner: u32, euid: u32) -> Result<(), Box<dyn Error>
 }
 
 /// The effective user ID of the process.
-fn euid() -> u32 {
+pub(crate) fn euid() -> u32 {
     // SAFETY: `geteuid` takes no argument, touches no memory of the caller
     // and always succeeds (POSIX).
     unsafe { libc::geteuid() }
@@ -631,7 +646,267 @@ pub(crate) fn server_live(places: &impl HostPlaces, store: &Path) -> bool {
 /// The `ctl/` folder is the one of `places`. A store path that does not parse
 /// has no mount.
 pub(crate) fn mount_live(places: &impl HostPlaces, store: &Path) -> bool {
-    ctl_dir_in(places, store).is_ok_and(|dir| probe_file(&dir.join(MOUNTED_LOCK)).is_live())
+    mount_probe(places, store).is_live()
+}
+
+/// Probe `ctl/mounted.lock` of `store` now, as [`mount_live`] does, but keep
+/// the case where the lock cannot be read ([`Server::Unknown`]; also a store
+/// path that does not parse). `slicefs report` prints that case as
+/// `mounts: unknown`, not as no mount.
+pub(crate) fn mount_probe(places: &impl HostPlaces, store: &Path) -> Server {
+    match ctl_dir_in(places, store) {
+        Ok(dir) => probe_file(&dir.join(MOUNTED_LOCK)),
+        Err(e) => Server::Unknown(e),
+    }
+}
+
+// ── Mount records ─────────────────────────────────────────────────────────────
+
+/// The start of the name of a mount record file in `ctl/`.
+const RECORD_PREFIX: &str = "mount-";
+/// The end of the name of a mount record file.
+const RECORD_SUFFIX: &str = ".json";
+/// The version of the record JSON.
+pub(crate) const RECORD_SCHEMA: u32 = 1;
+/// The largest record body that the reader reads.
+const MAX_RECORD: u64 = 64 << 10;
+
+/// The access of a mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum AccessWord {
+    ReadWrite,
+    ReadOnly,
+}
+
+/// The kind of the ref that a mount opened (never its name or its id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum RefKindWord {
+    Branch,
+    Tag,
+    Pin,
+    Temp,
+}
+
+/// The write-log strategy of a mount (`--wal-strategy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum WalWord {
+    PerOp,
+    FlushOnFsync,
+    Periodic,
+    NoWal,
+}
+
+/// Where the branch of a mount came from: `--branch` (or its key), or the
+/// host name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum BranchFrom {
+    Given,
+    Host,
+}
+
+/// Where the journal folder of a mount came from: `--local-dir` (or its
+/// key), or the default `local` in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum LocalDirFrom {
+    Given,
+    Default,
+}
+
+/// The `pools` key: `true`, `false`, or not set (on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum PoolsWord {
+    On,
+    Off,
+    Default,
+}
+
+/// Where the worker count of a mount came from: `--workers`, or the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum WorkersFrom {
+    Set,
+    Default,
+}
+
+/// The FUSE-T backend of a macOS mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum BackendWord {
+    Fskit,
+}
+
+/// The options of a running mount, in `ctl/mount-<32 hex>.json` (PD-05).
+/// Typed values only: numbers, flags and fixed words; the FUSE option words
+/// went through [`crate::report::fuse_word`]. No path, no ref name, no host or
+/// user name. The typed struct is for the write side only: the reader takes
+/// the record as a JSON object ([`RecordRead::Recorded`]), so a record of an
+/// older or a newer release with the same `schema` still reads. A field that
+/// the reader does not know is left out, a field that the record does not
+/// have is left out, and a value that the reader does not know (a new word, a
+/// wrong type) is `unknown` for that field only (review WR-05).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MountRecord {
+    /// [`RECORD_SCHEMA`].
+    pub schema: u32,
+    /// The version of the SliceFS that runs the mount.
+    pub slicefs_version: String,
+    pub ref_kind: RefKindWord,
+    pub access: AccessWord,
+    /// The FUSE mount options, as words (`fsname=slicefs`, `ro`).
+    pub fuse_options: Vec<String>,
+    pub allow_other: bool,
+    /// The request workers (`run_mount` fills it; `None`: not filled).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workers: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workers_from: Option<WorkersFrom>,
+    pub wal_strategy: WalWord,
+    pub commit_interval_secs: u64,
+    pub gc_interval_secs: u64,
+    pub zstd_level: i32,
+    pub dirty_budget_bytes: u64,
+    pub dirty_limit_bytes: u64,
+    pub dirty_idle_secs: u64,
+    pub dirty_expire_secs: u64,
+    pub meta_cache_bytes: u64,
+    pub tar: bool,
+    pub temp: bool,
+    pub force_takeover: bool,
+    pub branch: BranchFrom,
+    pub local_dir: LocalDirFrom,
+    pub pools: PoolsWord,
+    /// macOS: the FUSE-T backend (`run_mount` fills it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendWord>,
+    /// macOS: the FUSE-T version `a.b.c` (`run_mount` fills it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fuse_t_version: Option<String>,
+}
+
+#[cfg(test)]
+impl MountRecord {
+    /// A record with every field set, for the tests.
+    pub(crate) fn sample() -> Self {
+        MountRecord {
+            schema: RECORD_SCHEMA,
+            slicefs_version: "2.7.0".to_owned(),
+            ref_kind: RefKindWord::Branch,
+            access: AccessWord::ReadWrite,
+            fuse_options: vec!["fsname=slicefs".to_owned(), "default_permissions".to_owned()],
+            allow_other: false,
+            workers: None,
+            workers_from: None,
+            wal_strategy: WalWord::PerOp,
+            commit_interval_secs: 30,
+            gc_interval_secs: 0,
+            zstd_level: 3,
+            dirty_budget_bytes: 1 << 30,
+            dirty_limit_bytes: 256 << 20,
+            dirty_idle_secs: 5,
+            dirty_expire_secs: 30,
+            meta_cache_bytes: 64 << 20,
+            tar: false,
+            temp: false,
+            force_takeover: false,
+            branch: BranchFrom::Given,
+            local_dir: LocalDirFrom::Default,
+            pools: PoolsWord::Default,
+            backend: None,
+            fuse_t_version: None,
+        }
+    }
+}
+
+/// What [`mount_records`] found in one record file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RecordRead {
+    /// The record parsed: its JSON object, with `schema`
+    /// [`RECORD_SCHEMA`]. The report keeps the keys of
+    /// [`crate::report::MOUNT_KEYS`] and checks each value.
+    Recorded(serde_json::Map<String, serde_json::Value>),
+    /// The file cannot be opened or read, is over 64 KiB, is not a JSON
+    /// object, or has no number `schema`.
+    Unreadable,
+    /// The record has a `schema` that this build does not know.
+    UnknownSchema,
+}
+
+/// True for a name `mount-<32 lowercase hex>.json`.
+fn is_record_name(name: &str) -> bool {
+    name.strip_prefix(RECORD_PREFIX)
+        .and_then(|r| r.strip_suffix(RECORD_SUFFIX))
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// Write `rec` into a new record file of the `ctl/` folder `dir`, named
+/// `mount-<32 hex>.json` from 16 random bytes ([`write_file`]: a temp file
+/// with mode 0600 and `create_new`, then a rename). Returns its path.
+pub(crate) fn write_mount_record(dir: &Path, rec: &MountRecord) -> std::io::Result<PathBuf> {
+    let id = crate::content::random_bytes::<16>()?;
+    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    let name = format!("{RECORD_PREFIX}{hex}{RECORD_SUFFIX}");
+    write_file(dir, &name, &serde_json::to_vec(rec).map_err(std::io::Error::other)?)?;
+    Ok(dir.join(name))
+}
+
+/// Replace the body of the record file `path` with `rec`: a new temp file
+/// and a rename, so a reader sees the old or the new body, never a part.
+pub(crate) fn rewrite_mount_record(path: &Path, rec: &MountRecord) -> std::io::Result<()> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a record path"));
+    };
+    write_file(dir, name, &serde_json::to_vec(rec).map_err(std::io::Error::other)?)
+}
+
+/// Remove the record file `path`. An error is not reported: a record that
+/// stays is read only while `mounted.lock` is held, and the next mount start
+/// removes it ([`prepare`]).
+pub(crate) fn remove_mount_record(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// The records of the `ctl/` folder of `store`: the regular files named
+/// `mount-<32 hex>.json` (no symlink), in the order of their names. Read
+/// them only while [`mount_live`] is true: else they are stale.
+///
+/// # Errors
+///
+/// The `ctl/` folder cannot be listed.
+pub(crate) fn mount_records(places: &impl HostPlaces, store: &Path) -> std::io::Result<Vec<RecordRead>> {
+    let dir = ctl_dir_in(places, store)?;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        // `file_type` does not follow a symlink.
+        if is_record_name(&name) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names.iter().map(|n| read_record(&dir.join(n))).collect())
+}
+
+/// Read and parse the record file `path`: at most [`MAX_RECORD`] bytes,
+/// opened with `O_NOFOLLOW`.
+fn read_record(path: &Path) -> RecordRead {
+    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) else { return RecordRead::Unreadable };
+    let mut body = Vec::new();
+    if file.take(MAX_RECORD + 1).read_to_end(&mut body).is_err() || body.len() as u64 > MAX_RECORD {
+        return RecordRead::Unreadable;
+    }
+    let Ok(serde_json::Value::Object(record)) = serde_json::from_slice(&body) else { return RecordRead::Unreadable };
+    match record.get("schema").and_then(serde_json::Value::as_u64) {
+        Some(s) if s == u64::from(RECORD_SCHEMA) => RecordRead::Recorded(record),
+        Some(_) => RecordRead::UnknownSchema,
+        None => RecordRead::Unreadable,
+    }
 }
 
 /// The error of [`send`] when the mount ended, or the files of the request
@@ -1037,6 +1312,89 @@ mod tests {
         std::fs::create_dir_all(dir.join(format!("{a}.res.tmp")).join("x")).unwrap();
         serve_once(dir, || false, |_| (Ok(ok_reply()), Vec::new()));
         assert_eq!(listing(dir), vec![(format!("{a}.res.tmp"), false)], "no reply, no claim");
+    }
+
+    /// The names of the record files in `dir`.
+    fn record_names(dir: &Path) -> Vec<String> {
+        listing(dir).into_iter().map(|(n, _)| n).filter(|n| is_record_name(n)).collect()
+    }
+
+    /// PD-05: two record files give two entries in the order of their
+    /// names; the reader takes only regular files with a record name.
+    #[test]
+    fn mount_records_lists_every_record_in_name_order() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prepared = prepare(&app(), tmp.path()).unwrap();
+        let dir = prepared.dir().to_path_buf();
+        let one = MountRecord { workers: Some(1), ..MountRecord::sample() };
+        let two = MountRecord { workers: Some(2), ..MountRecord::sample() };
+        let mut pairs = [(write_mount_record(&dir, &one).unwrap(), one), (write_mount_record(&dir, &two).unwrap(), two)];
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(record_names(&dir).len(), 2);
+        let want: Vec<RecordRead> = pairs.iter().map(|(_, r)| RecordRead::Recorded(object(r))).collect();
+        assert_eq!(mount_records(&app(), tmp.path()).unwrap(), want);
+        // Names and entries that are not records are skipped.
+        std::fs::write(dir.join("mount-xyz.json"), b"{}").unwrap();
+        std::fs::write(dir.join(format!("mount-{}.json", "A".repeat(32))), b"{}").unwrap();
+        symlink(&pairs[0].0, dir.join(format!("mount-{}.json", "f".repeat(32)))).unwrap();
+        std::fs::create_dir(dir.join(format!("mount-{}.json", "e".repeat(32)))).unwrap();
+        assert_eq!(mount_records(&app(), tmp.path()).unwrap().len(), 2, "only the two regular record files");
+        drop(prepared);
+    }
+
+    /// The JSON object of `rec`, as the reader gives it.
+    fn object(rec: &MountRecord) -> serde_json::Map<String, serde_json::Value> {
+        match serde_json::to_value(rec).unwrap() {
+            serde_json::Value::Object(m) => m,
+            other => panic!("not an object: {other}"),
+        }
+    }
+
+    /// PD-05, T-58-14: a record over 64 KiB, a record that does not parse
+    /// and a record with no number `schema` are unreadable; a record of
+    /// another schema is unknown-schema; a record with a field that this
+    /// build does not know, or with fewer fields (review WR-05), still reads.
+    #[test]
+    fn a_bad_record_file_is_named_not_an_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prepared = prepare(&app(), tmp.path()).unwrap();
+        let dir = prepared.dir().to_path_buf();
+        let name = |c: char| dir.join(format!("mount-{}.json", c.to_string().repeat(32)));
+        std::fs::write(name('1'), vec![b' '; 70 << 10]).unwrap();
+        std::fs::write(name('2'), br#"{"schema":2}"#).unwrap();
+        let mut newer = serde_json::to_value(MountRecord::sample()).unwrap();
+        newer["a_field_of_a_newer_release"] = serde_json::json!(7);
+        std::fs::write(name('3'), serde_json::to_vec(&newer).unwrap()).unwrap();
+        std::fs::write(name('4'), b"{").unwrap();
+        std::fs::write(name('5'), br#"{"schema":1}"#).unwrap();
+        std::fs::write(name('6'), br#"{"schema":"1","access":"read-write"}"#).unwrap();
+        std::fs::write(name('7'), br#"[1]"#).unwrap();
+        let got = mount_records(&app(), tmp.path()).unwrap();
+        let only_schema = object(&MountRecord::sample()).into_iter().filter(|(k, _)| k == "schema").collect();
+        let newer = match newer {
+            serde_json::Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        assert_eq!(got, [RecordRead::Unreadable, RecordRead::UnknownSchema, RecordRead::Recorded(newer), RecordRead::Unreadable, RecordRead::Recorded(only_schema), RecordRead::Unreadable, RecordRead::Unreadable]);
+        drop(prepared);
+    }
+
+    /// The rewrite replaces the whole body through a temp file and a rename;
+    /// the remove takes the file away, and a second remove is no error.
+    #[test]
+    fn a_record_is_rewritten_whole_and_removed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = write_mount_record(tmp.path(), &MountRecord::sample()).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "the record is private");
+        let run = MountRecord { workers: Some(4), workers_from: Some(WorkersFrom::Set), backend: Some(BackendWord::Fskit), fuse_t_version: Some("1.2.9".to_owned()), ..MountRecord::sample() };
+        rewrite_mount_record(&path, &run).unwrap();
+        assert_eq!(read_record(&path), RecordRead::Recorded(object(&run)));
+        assert_eq!(listing(tmp.path()).len(), 1, "no temp file stays");
+        remove_mount_record(&path);
+        remove_mount_record(&path);
+        assert!(listing(tmp.path()).is_empty());
+        assert!(mount_records(&app(), Path::new("s3://")).is_err(), "a store path that does not parse");
     }
 
     /// #433: `unmount` gets the recorded pid only while the mount holds

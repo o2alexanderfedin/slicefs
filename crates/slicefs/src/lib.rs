@@ -79,6 +79,7 @@ pub mod fuset_watch;
 pub mod mount;
 pub(crate) mod mount_target;
 pub mod rehash;
+pub mod report;
 pub mod request;
 pub mod retry;
 pub mod roots;

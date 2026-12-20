@@ -10,6 +10,8 @@
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
 //! - `scrub`    — check every stored object and list the files that a bad
 //!   object damages
+//! - `report`   — print facts for a bug report, with no file names, file
+//!   data or paths
 //! - `root`     — `root list` shows the refs of a store (branches, tags,
 //!   pins); `root create` makes a branch at an empty commit
 //! - `pin`      — `pin add`, `pin list` and `pin rm` keep a commit alive
@@ -25,6 +27,13 @@ use clap::{Parser, Subcommand};
 /// The default of `--compression`. A replay outside a mount (`root commit`)
 /// writes new data with it too.
 pub const DEFAULT_COMPRESSION: &str = "zstd:3";
+
+/// The exit status block of `slicefs report --help` (clap prints it as is,
+/// after the options).
+pub const REPORT_EXIT_HELP: &str = "\
+Exit status:
+  0    the report was printed
+  1    the path is not a SliceFS store; the other parts were printed";
 
 /// The exit status block of `slicefs scrub --help` (clap prints it as is,
 /// after the options). `docs/user/scrub.md` has the same block.
@@ -538,6 +547,42 @@ pub enum Cmd {
         store: PathBuf,
     },
 
+    /// Print facts for a bug report, with no private data.
+    ///
+    /// The report shows the SliceFS version and git commit, the OS and the
+    /// kernel, and the FUSE library and its version. It also shows the store
+    /// format and flags, the numbers of `slicefs stats`, and the options of
+    /// each mount of the store on this machine.
+    ///
+    /// The report shows no file names, no file data, and no paths. It shows
+    /// no branch, tag or pin names, no host name, no user name, and no values
+    /// of variables. Thus you can paste the output into an issue.
+    ///
+    /// SliceFS has no telemetry: this command only prints. It sends no data.
+    ///
+    /// A bad value in a variable `SLICEFS_*` or in the config file does not
+    /// stop the report. A config file that cannot be read does not stop it
+    /// either. The report runs without that value or file, and the line
+    /// `config.status` is `invalid` or `unreadable`. The report does not show
+    /// the value or the path. A bad value of an option on the command line is
+    /// still a usage error before the report runs.
+    ///
+    /// The stats part has a time limit of 2 minutes. When the limit is
+    /// reached, or when the stats part fails, the line `stats.status` is
+    /// `timeout` or `error`, and the report shows the other facts.
+    ///
+    /// Some mounts are not in the list of mounts: a mount with `--read-only`,
+    /// a follow mount, a mount of a store that this release can only read,
+    /// and a mount of a store on a file system with no file locks. The line
+    /// `mounts.scope: locked-only` tells you this.
+    ///
+    /// With `--json`, the command prints the same facts as one JSON object.
+    #[command(after_help = REPORT_EXIT_HELP)]
+    Report {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+    },
+
     /// Branches, tags and pins of a store.
     ///
     /// The commands read and change the refs in the store, also while the
@@ -940,7 +985,7 @@ impl Cmd {
             }
         }
         match self {
-            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Import { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } => vec![store.as_path()],
+            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Import { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } | Cmd::Report { store } => vec![store.as_path()],
             Cmd::Unmount { store, .. } => store.iter().map(PathBuf::as_path).collect(),
             Cmd::Rehash { src, dst, .. } => std::iter::once(src.as_path()).chain(dst.iter().map(PathBuf::as_path)).collect(),
             Cmd::Store { cmd: StoreCmd::Create { store, .. } } => vec![store.as_path()],
@@ -1432,6 +1477,29 @@ mod tests {
                 assert_eq!(store, PathBuf::from("/data"));
             }
             _ => panic!("expected Stats"),
+        }
+    }
+
+    #[test]
+    fn test_report_subcommand() {
+        let cli = Cli::try_parse_from(["slicefs", "report", "/data"]).unwrap();
+        match cli.command {
+            Cmd::Report { store } => {
+                assert_eq!(store, PathBuf::from("/data"));
+            }
+            _ => panic!("expected Report"),
+        }
+    }
+
+    /// The help of `report` says what it never prints, that there is no
+    /// telemetry, which mounts the list cannot show, and the exit status.
+    #[test]
+    fn report_help_says_what_is_never_printed() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd.find_subcommand_mut("report").expect("a report command").render_long_help().to_string();
+        for text in ["no file names", "no paths", "no telemetry", "mounts.scope: locked-only", "--read-only", "Exit status:", "1    the path is not a SliceFS store"] {
+            assert!(help.contains(text), "no {text:?} in:\n{help}");
         }
     }
 
