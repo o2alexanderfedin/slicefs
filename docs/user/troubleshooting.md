@@ -122,7 +122,7 @@ The mount needs the device `/dev/fuse` and the helper `fusermount3` (or `fusermo
 no FUSE mount helper found, tried <list> (set FUSERMOUNT_PATH to override)
 ```
 
-Install the FUSE package of your Linux distribution. This package has `fusermount3`. If `/dev/fuse` is not there, the error names `/dev/fuse`: the kernel needs FUSE (the module `fuse`). In a container, give the container the device `/dev/fuse` and the capability `SYS_ADMIN` (see [Docker image](install.md#docker-image)).
+Install the FUSE package of your Linux distribution. This package has `fusermount3`. If there is no device `/dev/fuse`, the kernel needs FUSE (the module `fuse`). In a container, give the container the device `/dev/fuse` and the capability `SYS_ADMIN` (see [Docker image](install.md#docker-image)).
 
 ## A busy unmount
 

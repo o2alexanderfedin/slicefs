@@ -126,7 +126,8 @@ The phase PR closes #164 (the user guide) and #160 (its docs part: reporting-bug
 ## Deviations from Plan
 
 - **Tokens:** the plan estimated 60000; the realized diff is about 12800 characters (about 3200 tokens).
-- The README.md had to be restored once from HEAD with `git checkout -- README.md` during the edit (a scratch script ran with an empty path variable and truncated the file before its first assertion). The final edit was made from the HEAD text; `git diff` showed only the planned 14 added lines.
+- The README.md had to be restored once from HEAD with `git checkout -- README.md` during the edit: a scratch script opened README.md for write before it read the file, so the file was empty when the script read it and the first assertion stopped it. The final edit was made from the HEAD text; `git diff` showed only the planned 14 added lines.
+- Release scripts: `bash scripts/release/selftest.sh` (it reads ci.yml and README.md) passed after the plan: `SELFTEST ok files=28`.
 
 ## Known Stubs
 

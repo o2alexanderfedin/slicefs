@@ -43,7 +43,7 @@ For a problem with the calls to the file system, turn on the FUSE trace. Set `SL
 SLICEFS_FUSE_TRACE=1 slicefs mount --store ./store ./mnt > mount.log 2>&1
 ```
 
-- The mount then prints one line for each FUSE request, on stderr.
+- For each FUSE request, the mount then prints an ENTRY line and an EXIT line on stderr.
 - The mount reads the variable one time, at the first request. A value of `0` turns the trace off.
 - The trace makes the mount slower, because each request writes to stderr under one global lock.
 - The trace shows file names, for example in the `lookup` lines.
