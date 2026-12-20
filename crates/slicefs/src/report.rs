@@ -1333,14 +1333,10 @@ mod tests {
         while manual.next_deadline().is_none() {
             std::thread::yield_now();
         }
-        let got = std::cell::RefCell::new(None);
-        manual.advance_until(std::time::Duration::from_secs(1), std::time::Duration::from_secs(120), || {
-            if got.borrow().is_none() {
-                *got.borrow_mut() = rx.try_recv().ok();
-            }
-            got.borrow().is_some()
-        });
-        assert_eq!(got.into_inner(), Some("timeout"));
+        // Past the limit: the wait of the report sees the clock when its
+        // slice of real time ends, and gives up.
+        manual.advance(std::time::Duration::from_secs(31));
+        assert_eq!(rx.recv().unwrap(), "timeout");
         runner.join().unwrap();
         drop(go);
     }
