@@ -1,5 +1,5 @@
 //! The commands that work on a store with no mount: `seed`, `import`, `gc`,
-//! `rehash`, `stats` and `scrub`.
+//! `rehash`, `stats`, `scrub` and `report`.
 
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use super::fail;
 /// blocks.
 const IMPORT_READ_BUF: usize = 64 << 10;
 
-/// Runs `seed`, `import`, `gc`, `rehash`, `stats` or `scrub`. `gc` takes the keys of
+/// Runs `seed`, `import`, `gc`, `rehash`, `stats`, `scrub` or `report`. `gc` takes the keys of
 /// `config.gc` for the flags that the user did not give.
 pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
     match command {
@@ -66,6 +66,12 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
                 // temp file error of a sorter).
                 let code = if e.downcast_ref::<scrub::DamageFound>().is_some() { 1 } else { 2 };
                 fail(json, "scrub", &e, code);
+            }
+        }
+        Cmd::Report { store } => {
+            let build = slicefs::report::BuildInfo { version: env!("CARGO_PKG_VERSION") };
+            if let Err(e) = slicefs::report::run_report(app, &store, &build, &slicefs::report::HostProbe) {
+                fail(json, "report", &e, 1);
             }
         }
         other => unreachable!("not an offline command: {other:?}"),

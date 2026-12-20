@@ -3,7 +3,7 @@
 //! [`crate::run_main`] builds the one `Config` ([`crate::config_file::load`]) and the one
 //! `App`, and [`run`] gives the command to the function of its group:
 //! [`mount`] (mount, unmount), [`store`] (store create), [`offline`] (seed,
-//! import, gc, rehash, stats, scrub)
+//! import, gc, rehash, stats, scrub, report)
 //! and [`refs`] (root, pin). Each function gets the `App` and the `Config` as
 //! arguments.
 

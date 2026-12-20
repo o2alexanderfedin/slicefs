@@ -10,6 +10,8 @@
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
 //! - `scrub`    — check every stored object and list the files that a bad
 //!   object damages
+//! - `report`   — print facts for a bug report, with no file names, file
+//!   data or paths
 //! - `root`     — `root list` shows the refs of a store (branches, tags,
 //!   pins); `root create` makes a branch at an empty commit
 //! - `pin`      — `pin add`, `pin list` and `pin rm` keep a commit alive
@@ -538,6 +540,12 @@ pub enum Cmd {
         store: PathBuf,
     },
 
+    /// Print facts for a bug report, with no file names, file data or paths.
+    Report {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+    },
+
     /// Branches, tags and pins of a store.
     ///
     /// The commands read and change the refs in the store, also while the
@@ -940,7 +948,7 @@ impl Cmd {
             }
         }
         match self {
-            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Import { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } => vec![store.as_path()],
+            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Import { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } | Cmd::Report { store } => vec![store.as_path()],
             Cmd::Unmount { store, .. } => store.iter().map(PathBuf::as_path).collect(),
             Cmd::Rehash { src, dst, .. } => std::iter::once(src.as_path()).chain(dst.iter().map(PathBuf::as_path)).collect(),
             Cmd::Store { cmd: StoreCmd::Create { store, .. } } => vec![store.as_path()],
@@ -1432,6 +1440,17 @@ mod tests {
                 assert_eq!(store, PathBuf::from("/data"));
             }
             _ => panic!("expected Stats"),
+        }
+    }
+
+    #[test]
+    fn test_report_subcommand() {
+        let cli = Cli::try_parse_from(["slicefs", "report", "/data"]).unwrap();
+        match cli.command {
+            Cmd::Report { store } => {
+                assert_eq!(store, PathBuf::from("/data"));
+            }
+            _ => panic!("expected Report"),
         }
     }
 
