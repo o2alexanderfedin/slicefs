@@ -631,7 +631,18 @@ pub(crate) fn server_live(places: &impl HostPlaces, store: &Path) -> bool {
 /// The `ctl/` folder is the one of `places`. A store path that does not parse
 /// has no mount.
 pub(crate) fn mount_live(places: &impl HostPlaces, store: &Path) -> bool {
-    ctl_dir_in(places, store).is_ok_and(|dir| probe_file(&dir.join(MOUNTED_LOCK)).is_live())
+    mount_probe(places, store).is_live()
+}
+
+/// Probe `ctl/mounted.lock` of `store` now, as [`mount_live`] does, but keep
+/// the case where the lock cannot be read ([`Server::Unknown`]; also a store
+/// path that does not parse). `slicefs report` prints that case as
+/// `mounts: unknown`, not as no mount.
+pub(crate) fn mount_probe(places: &impl HostPlaces, store: &Path) -> Server {
+    match ctl_dir_in(places, store) {
+        Ok(dir) => probe_file(&dir.join(MOUNTED_LOCK)),
+        Err(e) => Server::Unknown(e),
+    }
 }
 
 /// The error of [`send`] when the mount ended, or the files of the request

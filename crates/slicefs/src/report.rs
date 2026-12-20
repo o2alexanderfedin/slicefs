@@ -22,6 +22,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use serde::Serialize;
+
 use crate::{Hashers, HostPlaces, StoreOpener};
 
 /// The format number of the report: the first line, `report: 1`.
@@ -281,126 +283,513 @@ pub fn token(s: &str) -> String {
     if ok { s.to_owned() } else { UNKNOWN.to_owned() }
 }
 
-/// The report: its lines `key: value` in the order of the output.
-#[derive(Clone, Debug, Default)]
+/// The report: the facts of each part. [`render_text`] writes them as
+/// `key: value` lines in the fixed order of the key table; [`render_json`]
+/// writes the same facts as one JSON object. A fact that does not apply is
+/// `None` and is left out of both forms.
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
-    lines: Vec<(&'static str, String)>,
+    /// The format number of the report ([`REPORT_FORMAT`]).
+    pub report: u32,
+    pub slicefs: SlicefsPart,
+    pub os: OsPart,
+    pub kernel: KernelPart,
+    pub fuse: FusePart,
+    pub env: EnvPart,
+    pub store: StorePart,
+    pub stats: StatsPart,
+    /// The mounts of the store on this machine that hold `ctl/mounted.lock`;
+    /// `None` when that lock cannot be read (text `mounts: unknown`, JSON
+    /// `null`).
+    pub mounts: Option<Vec<MountEntry>>,
+    /// Which mounts the list can show: always [`MOUNTS_SCOPE`] (text
+    /// `mounts.scope`).
+    pub mounts_scope: &'static str,
     /// `true` when the path is not a store ([`ReportError::NoStore`]).
+    #[serde(skip)]
     no_store: bool,
 }
 
-impl Report {
-    fn put(&mut self, key: &'static str, value: impl Into<String>) {
-        self.lines.push((key, value.into()));
-    }
+/// The value of `mounts.scope`: the list has only the mounts that hold the
+/// `ctl/` lock of the store. A `--read-only` mount, a follow mount and a
+/// mount of a store that this release can only read take no lock, so the
+/// list cannot show them.
+pub const MOUNTS_SCOPE: &str = "locked-only";
 
-    /// The lines `(key, value)` in the order of the output.
-    pub fn lines(&self) -> &[(&'static str, String)] {
-        &self.lines
-    }
+/// The `slicefs.*` facts: the build of the binary.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SlicefsPart {
+    pub version: String,
+    pub commit: String,
+    pub target: String,
+    pub profile: String,
+    pub features: Vec<String>,
+}
+
+/// The `os.*` facts.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct OsPart {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distro: Option<String>,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+}
+
+/// The `kernel.*` facts.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct KernelPart {
+    pub name: String,
+    pub release: String,
+    pub arch: String,
+}
+
+/// The `fuse.*` facts: the Linux keys or the macOS keys.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FusePart {
+    pub library: &'static str,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub helper_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fskit: Option<&'static str>,
+}
+
+/// The `env.*` facts: names and a count, never a value.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct EnvPart {
+    pub set: Vec<String>,
+    pub other: usize,
+}
+
+/// The `store.*` facts.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct StorePart {
+    /// `ok`, `no-store` or `unreadable`.
+    pub status: &'static str,
+    /// `dir` or `s3`; left out when the path is not a store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<&'static str>,
+    /// The facts of the header; left out when the header cannot be read.
+    #[serde(flatten)]
+    pub header: Option<HeaderFacts>,
+}
+
+/// The facts of the store header and of the open decision.
+#[derive(Clone, Debug, Serialize)]
+pub struct HeaderFacts {
+    /// The format number; `None` when the store has no header yet (text
+    /// `none`, JSON `null`).
+    pub format: Option<u32>,
+    /// The settings; left out for a store that has data and no header.
+    #[serde(flatten)]
+    pub settings: Option<Settings>,
+    /// `read-write`, `read-only` or `refused`.
+    pub access: &'static str,
+    /// Why the store is refused: `incompat-flag`, `rehash-copy`,
+    /// `no-header` or `other`; only when `access` is `refused`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<&'static str>,
+}
+
+/// The settings of the header: the write hash, the chunk sizes and the flags.
+#[derive(Clone, Debug, Serialize)]
+pub struct Settings {
+    pub hash: String,
+    pub chunk_min: u32,
+    pub chunk_avg: u32,
+    pub chunk_max: u32,
+    pub flags: Flags,
+}
+
+/// The flag names of the header by class, and the names that this build
+/// does not know. A name that is not a token is `unknown-flag`.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Flags {
+    pub compat: Vec<String>,
+    pub ro_compat: Vec<String>,
+    pub incompat: Vec<String>,
+    pub unknown: Vec<String>,
+}
+
+/// The `stats.*` facts.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct StatsPart {
+    /// `ok`, `skipped` or `error`.
+    pub status: &'static str,
+    /// The kind of the error in kebab case (for example `not-found`), or
+    /// `other`; only with `error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The numbers; only with `ok`.
+    #[serde(flatten)]
+    pub numbers: Option<StatsNumbers>,
+}
+
+/// The numbers of `slicefs stats`, and which branch was read (never its
+/// name).
+#[derive(Clone, Debug, Serialize)]
+pub struct StatsNumbers {
+    /// `host` (the branch of this machine) or `named` (a branch that the
+    /// user gave).
+    pub branch: &'static str,
+    /// The branch has a commit (text `yes` or `no`).
+    pub branch_commit: bool,
+    pub logical_bytes: u64,
+    pub unique_content_bytes: u64,
+    pub cas_bytes: u64,
+    pub packs: u64,
+    /// Rounded to 2 decimals.
+    pub file_dedup_ratio: f64,
+    /// Rounded to 2 decimals.
+    pub overall_ratio: f64,
+    pub contents_unique: usize,
+    pub contents_shared_2: usize,
+    pub contents_shared_3plus: usize,
+    /// The store was mounted (text `yes` or `no`).
+    pub mounted: bool,
+}
+
+/// One mount of the store on this machine.
+#[derive(Clone, Debug, Serialize)]
+pub struct MountEntry {
+    /// `no`: the mount holds the lock and wrote no record (a release before
+    /// the record).
+    pub recorded: &'static str,
+}
+
+/// The inputs of a report that do not come from the store: the build, the
+/// machine, the variable names, and whether the user named a branch.
+pub struct Inputs<'a> {
+    pub build: &'a BuildInfo,
+    pub probe: &'a dyn SystemProbe,
+    pub env: &'a EnvFacts,
+    /// The user gave a branch (`--branch`, the variable or the config file):
+    /// `stats.branch` is then `named`, else `host`. Never the name.
+    pub branch_given: bool,
 }
 
 /// The report of `store`: the build, the machine, the store and its stats,
 /// and the mounts. A part that fails gives a fixed word; it never stops the
 /// other parts.
-pub fn build_report(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, build: &BuildInfo, probe: &dyn SystemProbe, env: &EnvFacts) -> Report {
-    let mut r = Report::default();
-    r.put("report", REPORT_FORMAT.to_string());
-    r.put("slicefs.version", token(build.version));
-    r.put("slicefs.commit", token(build.commit));
-    r.put("slicefs.target", token(build.target));
-    r.put("slicefs.profile", token(build.profile));
-    r.put("slicefs.features", word_list(build.features.iter().map(|f| token(f))));
-    system_lines(&mut r, probe, env);
-    store_lines(app, store, &mut r);
-    r.put("mounts", if crate::ctl::mount_live(app, store) { "1" } else { "0" });
+pub fn build_report(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, inputs: &Inputs<'_>) -> Report {
+    let b = inputs.build;
+    let mut r = Report {
+        report: REPORT_FORMAT,
+        slicefs: SlicefsPart {
+            version: token(b.version),
+            commit: token(b.commit),
+            target: token(b.target),
+            profile: token(b.profile),
+            features: b.features.iter().map(|f| token(f)).collect(),
+        },
+        mounts_scope: MOUNTS_SCOPE,
+        ..Report::default()
+    };
+    system_parts(&mut r, inputs.probe, inputs.env);
+    r.store = store_part(app, store);
+    r.no_store = r.store.status == "no-store";
+    r.stats = stats_part(app, store, &r.store, inputs.branch_given);
+    r.mounts = if r.no_store { Some(Vec::new()) } else { mounts_part(app, store) };
     r
 }
 
-/// The lines of the OS, the kernel, FUSE and the variables.
-fn system_lines(r: &mut Report, probe: &dyn SystemProbe, env: &EnvFacts) {
-    r.put("os.name", probe.os_name());
-    if let Some(distro) = probe.os_distro() {
-        r.put("os.distro", distro);
-    }
-    r.put("os.version", probe.os_version());
-    if let Some(build) = probe.os_build() {
-        r.put("os.build", build);
-    }
-    r.put("kernel.name", probe.kernel_name());
-    r.put("kernel.release", probe.kernel_release());
-    r.put("kernel.arch", probe.kernel_arch());
-    match probe.fuse() {
-        FuseFacts::Linux { version, helper, helper_version, device } => {
-            r.put("fuse.library", "fuser");
-            r.put("fuse.version", token(&version));
-            r.put("fuse.helper", helper);
-            if let Some(v) = helper_version {
-                r.put("fuse.helper_version", token(&v));
-            }
-            r.put("fuse.device", if device { "present" } else { "absent" });
-        }
-        FuseFacts::Macos { version, fskit } => {
-            r.put("fuse.library", "fuse-t");
-            r.put("fuse.version", version.as_deref().map_or_else(|| "none".to_owned(), token));
-            r.put("fuse.backend", "fskit");
-            r.put("fuse.fskit", if fskit { "available" } else { "not-available" });
-        }
-        FuseFacts::Other => {
-            r.put("fuse.library", UNKNOWN);
-            r.put("fuse.version", UNKNOWN);
-        }
-    }
-    r.put("env.set", word_list(env.set.iter().map(|n| token(n))));
-    r.put("env.other", env.other.to_string());
+/// The OS, kernel, FUSE and variable parts.
+fn system_parts(r: &mut Report, probe: &dyn SystemProbe, env: &EnvFacts) {
+    r.os = OsPart { name: probe.os_name(), distro: probe.os_distro(), version: probe.os_version(), build: probe.os_build() };
+    r.kernel = KernelPart { name: probe.kernel_name(), release: probe.kernel_release(), arch: probe.kernel_arch() };
+    r.fuse = match probe.fuse() {
+        FuseFacts::Linux { version, helper, helper_version, device } => FusePart {
+            library: "fuser",
+            version: token(&version),
+            helper: Some(helper),
+            helper_version: helper_version.map(|v| token(&v)),
+            device: Some(if device { "present" } else { "absent" }),
+            ..FusePart::default()
+        },
+        FuseFacts::Macos { version, fskit } => FusePart {
+            library: "fuse-t",
+            version: version.as_deref().map_or_else(|| "none".to_owned(), token),
+            backend: Some("fskit"),
+            fskit: Some(if fskit { "available" } else { "not-available" }),
+            ..FusePart::default()
+        },
+        FuseFacts::Other => FusePart { library: UNKNOWN, version: UNKNOWN.to_owned(), ..FusePart::default() },
+    };
+    r.env = EnvPart { set: env.set.iter().map(|n| token(n)).collect(), other: env.other };
 }
 
-/// The store and stats lines. The errors here name the store path or the
-/// branch, so each one maps to a fixed word.
-fn store_lines(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, r: &mut Report) {
+/// The store part. It reads and parses the header itself, so a store that
+/// this build refuses still shows its format and flags; the open decision
+/// gives only the access word. The errors here name the store path, so each
+/// one maps to a fixed word.
+fn store_part(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path) -> StorePart {
     if crate::content::require_store(app, store).is_err() {
-        r.no_store = true;
-        r.put("store.status", "no-store");
-        r.put("stats.status", "skipped");
-        return;
+        return StorePart { status: "no-store", ..StorePart::default() };
     }
-    let format = match crate::header::read(app, store) {
-        Ok(None) => Ok("none".to_owned()),
-        Ok(Some(text)) => crate::header::parse(store, &text).map(|h| h.format.to_string()),
-        Err(e) => Err(e),
+    let location = Some(if crate::store_spec::StoreSpec::is_s3(store) { "s3" } else { "dir" });
+    let unreadable = StorePart { status: "unreadable", location, header: None };
+    let header = match crate::header::read(app, store) {
+        Ok(None) => None,
+        Ok(Some(text)) => match crate::header::parse(store, &text) {
+            Ok(h) => Some(h),
+            Err(_) => return unreadable,
+        },
+        Err(_) => return unreadable,
     };
-    match format {
-        Ok(format) => {
-            r.put("store.status", "ok");
-            r.put("store.format", format);
+    let facts = match header {
+        Some(h) => {
+            let (access, refused) = match crate::header::decide(app, store, &h, crate::header::Want::Read) {
+                Ok(a) if a.is_read_write() => ("read-write", None),
+                Ok(_) => ("read-only", None),
+                Err(_) => ("refused", Some(refused_word(app, &h))),
+            };
+            HeaderFacts { format: Some(h.format), settings: Some(settings(app, Some(&h))), access, refused }
         }
-        Err(_) => r.put("store.status", "unreadable"),
+        None => match crate::header::has_data(app, store) {
+            Ok(true) => HeaderFacts { format: None, settings: None, access: "refused", refused: Some("no-header") },
+            Ok(false) => HeaderFacts { format: None, settings: Some(settings(app, None)), access: "read-write", refused: None },
+            Err(_) => return unreadable,
+        },
+    };
+    StorePart { status: "ok", location, header: Some(facts) }
+}
+
+/// A flag of the header that this build does not know: not in
+/// [`crate::header::KNOWN_FLAGS`] and not known to `app`.
+fn flag_unknown(app: &impl StoreOpener, f: &crate::header::Flag) -> bool {
+    !crate::header::KNOWN_FLAGS.contains(&f.name.as_str()) && !app.knows_flag(&f.name)
+}
+
+/// Why the store with the header `h` is refused, from the facts and never
+/// from the text of the error: an unknown incompat flag, else a rehash copy,
+/// else `other`.
+fn refused_word(app: &impl StoreOpener, h: &crate::header::Header) -> &'static str {
+    if h.flags().any(|f| f.class == crate::header::Class::Incompat && flag_unknown(app, f)) {
+        "incompat-flag"
+    } else if h.rehash_of().is_some() {
+        "rehash-copy"
+    } else {
+        "other"
+    }
+}
+
+/// The name of a flag for the report: the name when it is a token, else
+/// `unknown-flag`.
+fn flag_word(name: &str) -> String {
+    if token(name) == name { name.to_owned() } else { "unknown-flag".to_owned() }
+}
+
+/// The settings of the header `h` (`None`: no header yet, the defaults of a
+/// new store).
+fn settings(app: &impl StoreOpener, h: Option<&crate::header::Header>) -> Settings {
+    use crate::header::Class;
+    let profile = crate::content::profile_of(h);
+    let mut flags = Flags::default();
+    for f in h.into_iter().flat_map(|h| h.flags()) {
+        let word = flag_word(&f.name);
+        if flag_unknown(app, f) {
+            flags.unknown.push(word.clone());
+        }
+        match f.class {
+            Class::Compat => flags.compat.push(word),
+            Class::RoCompat => flags.ro_compat.push(word),
+            Class::Incompat => flags.incompat.push(word),
+        }
+    }
+    let hash = h.and_then(crate::header::Header::hash).unwrap_or(chunk_store::DEFAULT_HASHER.name());
+    Settings { hash: token(hash), chunk_min: profile.min(), chunk_avg: profile.avg(), chunk_max: profile.max(), flags }
+}
+
+/// The stats part: the numbers of `slicefs stats`, only when the store
+/// opens (not refused, not unreadable, a store).
+fn stats_part(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, part: &StorePart, branch_given: bool) -> StatsPart {
+    if part.header.as_ref().is_none_or(|h| h.access == "refused") {
+        return StatsPart { status: "skipped", ..StatsPart::default() };
     }
     match crate::stats::store_stats(app, store) {
-        Ok(stats) => {
-            r.put("stats.status", "ok");
-            r.put("stats.logical_bytes", stats.logical_bytes.to_string());
-        }
-        Err(_) => r.put("stats.status", "error"),
+        Ok(s) => StatsPart {
+            status: "ok",
+            error: None,
+            numbers: Some(StatsNumbers {
+                branch: if branch_given { "named" } else { "host" },
+                // `no_commit` holds the branch name: only the fact is used.
+                branch_commit: s.no_commit.is_none(),
+                logical_bytes: s.logical_bytes,
+                unique_content_bytes: s.unique_content_bytes,
+                cas_bytes: s.physical_bytes,
+                packs: s.packs,
+                file_dedup_ratio: round2(s.file_dedup_ratio),
+                overall_ratio: round2(s.overall_ratio),
+                contents_unique: s.refcount_distribution.unique,
+                contents_shared_2: s.refcount_distribution.shared_2x,
+                contents_shared_3plus: s.refcount_distribution.shared_3plus,
+                mounted: s.mounted,
+            }),
+        },
+        Err(e) => StatsPart { status: "error", error: Some(error_word(e.as_ref())), numbers: None },
     }
+}
+
+/// The kind of an error in kebab case (`NotFound` gives `not-found`) when it
+/// is an io error, else `other`. Never the text of the error.
+fn error_word(e: &(dyn std::error::Error + 'static)) -> String {
+    let Some(io) = e.downcast_ref::<std::io::Error>() else { return "other".to_owned() };
+    let mut word = String::new();
+    for (i, c) in format!("{:?}", io.kind()).chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            word.push('-');
+        }
+        word.push(c.to_ascii_lowercase());
+    }
+    token(&word)
+}
+
+/// `x` rounded to 2 decimals.
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+/// The mounts part: the probe of `ctl/mounted.lock` (one shared try, no
+/// wait). `None` when the lock cannot be read.
+fn mounts_part(places: &impl HostPlaces, store: &Path) -> Option<Vec<MountEntry>> {
+    match crate::ctl::mount_probe(places, store) {
+        crate::ctl::Server::Absent => Some(Vec::new()),
+        crate::ctl::Server::Live => Some(vec![MountEntry { recorded: "no" }]),
+        crate::ctl::Server::Unknown(_) => None,
+    }
+}
+
+/// The text lines of a report.
+#[derive(Default)]
+struct Text(String);
+
+impl Text {
+    fn put(&mut self, key: &str, value: impl std::fmt::Display) {
+        use std::fmt::Write;
+        let _ = writeln!(self.0, "{key}: {value}");
+    }
+
+    fn opt(&mut self, key: &str, value: Option<impl std::fmt::Display>) {
+        if let Some(v) = value {
+            self.put(key, v);
+        }
+    }
+}
+
+/// `yes` or `no`.
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
 }
 
 /// The words of `words` joined with `,`, or `none` when there is none.
-fn word_list(words: impl Iterator<Item = String>) -> String {
-    let words: Vec<String> = words.collect();
+fn word_list(words: &[String]) -> String {
     if words.is_empty() { "none".to_owned() } else { words.join(",") }
 }
 
-/// The text of `report`: one `key: value` line for each fact.
+/// The text of `report`: one `key: value` line for each fact, in the order
+/// of the key table.
 pub fn render_text(report: &Report) -> String {
-    let mut out = String::new();
-    for (key, value) in &report.lines {
-        out.push_str(key);
-        out.push_str(": ");
-        out.push_str(value);
-        out.push('\n');
+    let mut t = Text::default();
+    t.put("report", report.report);
+    let s = &report.slicefs;
+    t.put("slicefs.version", &s.version);
+    t.put("slicefs.commit", &s.commit);
+    t.put("slicefs.target", &s.target);
+    t.put("slicefs.profile", &s.profile);
+    t.put("slicefs.features", word_list(&s.features));
+    system_text(&mut t, report);
+    store_text(&mut t, &report.store);
+    stats_text(&mut t, &report.stats);
+    mounts_text(&mut t, report);
+    t.0
+}
+
+/// The OS, kernel, FUSE and variable lines.
+fn system_text(t: &mut Text, r: &Report) {
+    t.put("os.name", &r.os.name);
+    t.opt("os.distro", r.os.distro.as_ref());
+    t.put("os.version", &r.os.version);
+    t.opt("os.build", r.os.build.as_ref());
+    t.put("kernel.name", &r.kernel.name);
+    t.put("kernel.release", &r.kernel.release);
+    t.put("kernel.arch", &r.kernel.arch);
+    let f = &r.fuse;
+    t.put("fuse.library", f.library);
+    t.put("fuse.version", &f.version);
+    t.opt("fuse.helper", f.helper);
+    t.opt("fuse.helper_version", f.helper_version.as_ref());
+    t.opt("fuse.device", f.device);
+    t.opt("fuse.backend", f.backend);
+    t.opt("fuse.fskit", f.fskit);
+    t.put("env.set", word_list(&r.env.set));
+    t.put("env.other", r.env.other);
+}
+
+/// The store lines.
+fn store_text(t: &mut Text, s: &StorePart) {
+    t.put("store.status", s.status);
+    t.opt("store.location", s.location);
+    let Some(h) = &s.header else { return };
+    t.put("store.format", h.format.map_or_else(|| "none".to_owned(), |n| n.to_string()));
+    if let Some(set) = &h.settings {
+        t.put("store.hash", &set.hash);
+        t.put("store.chunk_min", set.chunk_min);
+        t.put("store.chunk_avg", set.chunk_avg);
+        t.put("store.chunk_max", set.chunk_max);
+        t.put("store.flags.compat", word_list(&set.flags.compat));
+        t.put("store.flags.ro_compat", word_list(&set.flags.ro_compat));
+        t.put("store.flags.incompat", word_list(&set.flags.incompat));
+        t.put("store.flags.unknown", word_list(&set.flags.unknown));
     }
-    out
+    t.put("store.access", h.access);
+    t.opt("store.refused", h.refused);
+}
+
+/// The stats lines.
+fn stats_text(t: &mut Text, s: &StatsPart) {
+    t.put("stats.status", s.status);
+    t.opt("stats.error", s.error.as_ref());
+    let Some(n) = &s.numbers else { return };
+    t.put("stats.branch", n.branch);
+    t.put("stats.branch_commit", yes_no(n.branch_commit));
+    t.put("stats.logical_bytes", n.logical_bytes);
+    t.put("stats.unique_content_bytes", n.unique_content_bytes);
+    t.put("stats.cas_bytes", n.cas_bytes);
+    t.put("stats.packs", n.packs);
+    t.put("stats.file_dedup_ratio", format!("{:.2}", n.file_dedup_ratio));
+    t.put("stats.overall_ratio", format!("{:.2}", n.overall_ratio));
+    t.put("stats.contents_unique", n.contents_unique);
+    t.put("stats.contents_shared_2", n.contents_shared_2);
+    t.put("stats.contents_shared_3plus", n.contents_shared_3plus);
+    t.put("stats.mounted", yes_no(n.mounted));
+}
+
+/// The mounts lines: `mounts`, `mounts.scope`, then `mount.<i>.*` for each
+/// mount (`<i>` counts from 1).
+fn mounts_text(t: &mut Text, r: &Report) {
+    match &r.mounts {
+        None => t.put("mounts", UNKNOWN),
+        Some(list) => t.put("mounts", list.len()),
+    }
+    t.put("mounts.scope", r.mounts_scope);
+    for (i, m) in r.mounts.iter().flatten().enumerate() {
+        t.put(&format!("mount.{}.recorded", i + 1), m.recorded);
+    }
+}
+
+/// The JSON of `report`: one object with the same facts as the text.
+pub fn render_json(report: &Report) -> String {
+    // The parts are plain structs of strings, numbers and lists: the
+    // serialization cannot fail.
+    serde_json::to_string(report).unwrap_or_default()
 }
 
 /// The error of [`run_report`]. Its text names no path.
@@ -420,15 +809,20 @@ impl std::fmt::Display for ReportError {
 
 impl std::error::Error for ReportError {}
 
-/// Prints the report of `store` to stdout. The parts that work are printed
-/// first; a path that is not a store then gives [`ReportError::NoStore`].
+/// Prints the report of `store` to stdout, as text or (`json`) as one JSON
+/// object. The parts that work are printed first; a path that is not a store
+/// then gives [`ReportError::NoStore`].
 ///
 /// # Errors
 ///
 /// [`ReportError::NoStore`] when `store` is not a SliceFS store.
-pub fn run_report(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, build: &BuildInfo, probe: &dyn SystemProbe, env: &EnvFacts) -> Result<(), ReportError> {
-    let report = build_report(app, store, build, probe, env);
-    print!("{}", render_text(&report));
+pub fn run_report(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, inputs: &Inputs<'_>, json: bool) -> Result<(), ReportError> {
+    let report = build_report(app, store, inputs);
+    if json {
+        println!("{}", render_json(&report));
+    } else {
+        print!("{}", render_text(&report));
+    }
     if report.no_store { Err(ReportError::NoStore) } else { Ok(()) }
 }
 
@@ -469,10 +863,12 @@ mod tests {
     }
 
     /// The text of the system lines of `probe` and `env`.
-    fn system_text(probe: &dyn SystemProbe, env: &EnvFacts) -> String {
+    fn sys_text(probe: &dyn SystemProbe, env: &EnvFacts) -> String {
         let mut r = Report::default();
-        system_lines(&mut r, probe, env);
-        render_text(&r)
+        system_parts(&mut r, probe, env);
+        let mut t = Text::default();
+        system_text(&mut t, &r);
+        t.0
     }
 
     fn linux(helper: &'static str, helper_version: Option<&str>) -> FakeProbe {
@@ -507,7 +903,7 @@ mod tests {
 
     #[test]
     fn no_helper_renders_none_and_no_helper_version() {
-        let text = system_text(&linux("none", None), &EnvFacts::default());
+        let text = sys_text(&linux("none", None), &EnvFacts::default());
         assert!(text.contains("fuse.library: fuser\n"), "{text}");
         assert!(text.contains("fuse.helper: none\n"), "{text}");
         assert!(!text.contains("fuse.helper_version"), "{text}");
@@ -518,16 +914,16 @@ mod tests {
 
     #[test]
     fn fusermount_path_renders_env() {
-        let text = system_text(&linux("env", None), &EnvFacts::default());
+        let text = sys_text(&linux("env", None), &EnvFacts::default());
         assert!(text.contains("fuse.helper: env\n"), "{text}");
-        let text = system_text(&linux("fusermount3", Some("3.14.0")), &EnvFacts::default());
+        let text = sys_text(&linux("fusermount3", Some("3.14.0")), &EnvFacts::default());
         assert!(text.contains("fuse.helper: fusermount3\nfuse.helper_version: 3.14.0\n"), "{text}");
     }
 
     #[test]
     fn macos_renders_fuse_t_and_fskit() {
         let probe = FakeProbe { fuse: FuseFacts::Macos { version: Some("1.2.0".to_owned()), fskit: false } };
-        let text = system_text(&probe, &EnvFacts::default());
+        let text = sys_text(&probe, &EnvFacts::default());
         assert!(text.contains("fuse.library: fuse-t\nfuse.version: 1.2.0\nfuse.backend: fskit\nfuse.fskit: not-available\n"), "{text}");
     }
 
@@ -537,9 +933,66 @@ mod tests {
         let env = env_names(&["SLICEFS_MOUNT_WORKERS", "SLICEFS_FUSE_TRACE", "FUSERMOUNT_PATH"], vars.into_iter());
         assert_eq!(env.set, ["SLICEFS_FUSE_TRACE", "SLICEFS_MOUNT_WORKERS"]);
         assert_eq!(env.other, 1);
-        let text = system_text(&linux("none", None), &env);
+        let text = sys_text(&linux("none", None), &env);
         assert!(text.contains("env.set: SLICEFS_FUSE_TRACE,SLICEFS_MOUNT_WORKERS\nenv.other: 1\n"), "{text}");
         assert!(!text.contains("SECRET") && !text.contains("HOME"), "{text}");
+    }
+
+    /// The services of a test: the defaults.
+    fn app() -> crate::App {
+        crate::App::new(crate::Config::default()).unwrap()
+    }
+
+    /// The text and the JSON of the mounts part of `mounts`.
+    fn mounts_forms(mounts: Option<Vec<MountEntry>>) -> (String, serde_json::Value) {
+        let r = Report { mounts, mounts_scope: MOUNTS_SCOPE, ..Report::default() };
+        let mut t = Text::default();
+        mounts_text(&mut t, &r);
+        let json: serde_json::Value = serde_json::from_str(&render_json(&r)).unwrap();
+        (t.0, json)
+    }
+
+    /// Checker fix W1: the mounts part probes `ctl/mounted.lock`. No lock
+    /// file: no mount; a held lock: one mount with no record; a lock that
+    /// cannot be read (here `ctl` is a file, so the open fails for every
+    /// user, also root): `mounts: unknown` and JSON `null`, never `0`.
+    #[test]
+    fn the_mounts_part_keeps_an_unreadable_lock_apart() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        assert!(mounts_part(&app(), tmp.path()).is_some_and(|m| m.is_empty()), "no ctl folder: no mount");
+        let prepared = crate::ctl::prepare(&app(), tmp.path()).unwrap();
+        let live = mounts_part(&app(), tmp.path()).expect("a held lock reads");
+        assert_eq!(live.iter().map(|m| m.recorded).collect::<Vec<_>>(), ["no"]);
+        drop(prepared);
+        assert!(mounts_part(&app(), tmp.path()).is_some_and(|m| m.is_empty()), "a free lock: no mount");
+        let bad = tempfile::TempDir::new().unwrap();
+        std::fs::write(bad.path().join("ctl"), b"not a folder").unwrap();
+        assert!(mounts_part(&app(), bad.path()).is_none(), "an unreadable lock is unknown");
+        let (text, json) = mounts_forms(None);
+        assert_eq!(text, "mounts: unknown\nmounts.scope: locked-only\n");
+        assert_eq!(json["mounts"], serde_json::Value::Null);
+        assert_eq!(json["mounts_scope"], "locked-only");
+        let (text, json) = mounts_forms(Some(vec![MountEntry { recorded: "no" }]));
+        assert_eq!(text, "mounts: 1\nmounts.scope: locked-only\nmount.1.recorded: no\n");
+        assert_eq!(json["mounts"], serde_json::json!([{ "recorded": "no" }]));
+    }
+
+    #[test]
+    fn an_error_maps_to_its_kind_never_its_text() {
+        let io = std::io::Error::new(std::io::ErrorKind::NotFound, "/private/path-canary");
+        assert_eq!(error_word(&io), "not-found");
+        assert_eq!(error_word(&std::io::Error::other("x")), "other");
+        let text: Box<dyn std::error::Error> = "/private/path-canary failed".into();
+        assert_eq!(error_word(text.as_ref()), "other");
+    }
+
+    #[test]
+    fn a_flag_name_that_is_not_a_token_is_unknown_flag() {
+        assert_eq!(flag_word("future-canaryflag"), "future-canaryflag");
+        assert_eq!(flag_word("a/b"), "unknown-flag");
+        assert_eq!(flag_word(""), "unknown-flag");
+        assert_eq!(round2(10.296), 10.3);
+        assert_eq!(round2(0.0), 0.0);
     }
 
     #[test]

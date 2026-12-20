@@ -183,3 +183,116 @@ fn report_has_no_private_data() {
     assert_private(&stdout, &canaries);
     assert_private(&stderr, &canaries);
 }
+
+/// The keys of the lines of `stdout`, in their order.
+fn keys(stdout: &str) -> Vec<&str> {
+    stdout.lines().filter(|l| !l.is_empty()).map(|l| l.split_once(": ").map_or(l, |(k, _)| k)).collect()
+}
+
+/// The JSON of `slicefs stats <store> --json --branch BRANCH`.
+fn stats_json(fx: &Fixture) -> serde_json::Value {
+    let (code, stdout, stderr) = run_report(fx, &["stats".as_ref(), fx.store.as_os_str(), "--json".as_ref(), "--branch".as_ref(), BRANCH.as_ref()]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("stats --json does not parse: {e}\n{stdout}"))
+}
+
+/// The key table of the report (PD-01) for a store that opens, has stats and
+/// has no mount, on this OS. A test fails when a key is added, removed or
+/// renamed: the docs and the `--help` check rely on this list.
+#[test]
+fn report_keys_are_the_table() {
+    let _watchdog = common::watchdog("report_keys_are_the_table", Duration::from_secs(120));
+    let fx = private_store();
+    let (code, stdout, stderr) = run_report(&fx, &["report".as_ref(), fx.store.as_os_str(), "--branch".as_ref(), BRANCH.as_ref()]);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let mut expected: Vec<&str> = vec!["report", "slicefs.version", "slicefs.commit", "slicefs.target", "slicefs.profile", "slicefs.features"];
+    if cfg!(target_os = "macos") {
+        expected.extend(["os.name", "os.version", "os.build", "kernel.name", "kernel.release", "kernel.arch"]);
+        expected.extend(["fuse.library", "fuse.version", "fuse.backend", "fuse.fskit"]);
+    } else {
+        expected.extend(["os.name", "os.distro", "os.version", "kernel.name", "kernel.release", "kernel.arch"]);
+        expected.extend(["fuse.library", "fuse.version", "fuse.helper"]);
+        // The one key that depends on the machine: the helper prints no
+        // version, or there is no helper.
+        if value(&stdout, "fuse.helper_version").is_some() {
+            expected.push("fuse.helper_version");
+        }
+        expected.push("fuse.device");
+    }
+    expected.extend(["env.set", "env.other"]);
+    expected.extend(["store.status", "store.location", "store.format", "store.hash", "store.chunk_min", "store.chunk_avg", "store.chunk_max"]);
+    expected.extend(["store.flags.compat", "store.flags.ro_compat", "store.flags.incompat", "store.flags.unknown", "store.access"]);
+    expected.extend(["stats.status", "stats.branch", "stats.branch_commit", "stats.logical_bytes", "stats.unique_content_bytes", "stats.cas_bytes", "stats.packs"]);
+    expected.extend(["stats.file_dedup_ratio", "stats.overall_ratio", "stats.contents_unique", "stats.contents_shared_2", "stats.contents_shared_3plus", "stats.mounted"]);
+    expected.extend(["mounts", "mounts.scope"]);
+    assert_eq!(keys(&stdout), expected, "{stdout}");
+    assert_eq!(value(&stdout, "store.location"), Some("dir"), "{stdout}");
+    assert_eq!(value(&stdout, "store.access"), Some("read-write"), "{stdout}");
+    assert_eq!(value(&stdout, "store.flags.unknown"), Some("none"), "{stdout}");
+    assert_eq!(value(&stdout, "stats.branch"), Some("named"), "{stdout}");
+    assert_eq!(value(&stdout, "stats.branch_commit"), Some("yes"), "{stdout}");
+    assert_eq!(value(&stdout, "stats.mounted"), Some("no"), "{stdout}");
+    assert_eq!(value(&stdout, "mounts.scope"), Some("locked-only"), "{stdout}");
+    // The numbers are those of `slicefs stats` on the same store and branch.
+    let stats = stats_json(&fx);
+    for (key, field) in [("stats.logical_bytes", "logical_bytes"), ("stats.unique_content_bytes", "unique_content_bytes"), ("stats.cas_bytes", "physical_bytes"), ("stats.packs", "packs")] {
+        assert_eq!(Some(number(&stdout, key)), stats[field].as_u64(), "{key} against stats {field}:\n{stdout}\n{stats}");
+    }
+    let dist = &stats["refcount_distribution"];
+    for (key, field) in [("stats.contents_unique", "unique"), ("stats.contents_shared_2", "shared_2x"), ("stats.contents_shared_3plus", "shared_3plus")] {
+        assert_eq!(Some(number(&stdout, key)), dist[field].as_u64(), "{key}:\n{stdout}\n{stats}");
+    }
+    assert_eq!(value(&stdout, "store.format").map(str::to_owned), stats["format"].as_u64().map(|n| n.to_string()), "{stdout}");
+}
+
+/// Every key of the objects in `v` matches `^[a-z0-9_]+$` and no string
+/// value has a `/`.
+fn assert_json_keys(v: &serde_json::Value, path: &str) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                assert!(!k.is_empty() && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'), "bad key {k:?} at {path}");
+                assert_json_keys(v, &format!("{path}.{k}"));
+            }
+        }
+        serde_json::Value::Array(list) => list.iter().for_each(|v| assert_json_keys(v, path)),
+        serde_json::Value::String(s) => assert!(!s.contains('/'), "a value with a / at {path}: {s:?}"),
+        _ => {}
+    }
+}
+
+/// `slicefs report --json`: one object with the sections of the text form;
+/// no key or string value has a `/` or a private text.
+#[test]
+fn report_json_has_no_private_data() {
+    let _watchdog = common::watchdog("report_json_has_no_private_data", Duration::from_secs(120));
+    let fx = private_store();
+    let args = |json: bool| {
+        let mut a: Vec<&std::ffi::OsStr> = vec!["report".as_ref(), fx.store.as_os_str(), "--branch".as_ref(), BRANCH.as_ref()];
+        if json {
+            a.push("--json".as_ref());
+        }
+        a
+    };
+    let (code, stdout, stderr) = run_report(&fx, &args(true));
+    println!("{stdout}");
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.lines().count(), 1, "one JSON line:\n{stdout}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("not JSON: {e}\n{stdout}"));
+    let obj = v.as_object().expect("one JSON object");
+    for section in ["report", "slicefs", "os", "kernel", "fuse", "env", "store", "stats", "mounts", "mounts_scope"] {
+        assert!(obj.contains_key(section), "no {section} in:\n{stdout}");
+    }
+    assert_eq!(v["report"], 1, "{stdout}");
+    assert_eq!(v["mounts"], serde_json::json!([]), "{stdout}");
+    assert_eq!(v["mounts_scope"], "locked-only", "{stdout}");
+    assert_eq!(v["stats"]["mounted"], false, "a yes/no fact is a JSON boolean:\n{stdout}");
+    assert!(v["store"]["flags"]["incompat"].is_array(), "a list is a JSON array:\n{stdout}");
+    assert_json_keys(&v, "");
+    let (_, text, _) = run_report(&fx, &args(false));
+    assert_eq!(value(&text, "store.format").map(str::to_owned), v["store"]["format"].as_u64().map(|n| n.to_string()), "{text}\n{stdout}");
+    assert_eq!(Some(number(&text, "stats.cas_bytes")), v["stats"]["cas_bytes"].as_u64(), "{text}\n{stdout}");
+    let canaries = canaries(&fx);
+    assert_private(&stdout, &canaries);
+    assert_private(&stderr, &canaries);
+}
