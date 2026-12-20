@@ -251,8 +251,10 @@ pub struct Tuning {
     /// same time. `None` (the default): the number comes from
     /// `large_seal_bytes_in_flight` (see [`Tuning::large_slots`]). `Some(n)`:
     /// `n` slots, whatever the budget is; `Some(0)` is refused at the open of
-    /// a writer. A put of one more large object waits (it gives `Busy` after
-    /// `slot_wait`, as for `seals_in_flight`). One slot holds one buffer of
+    /// a writer. A put of one more large object waits. With
+    /// `background_uploads` off, it gives `Busy` after `slot_wait`, as for
+    /// `seals_in_flight`; with it on, it waits with no limit (see
+    /// `background_uploads`). One slot holds one buffer of
     /// at most `max_object + ENTRY + TAIL` bytes (`max_object + 102`), so the
     /// slots hold at most `large_slots() x (max_object + 102)` bytes of RAM.
     /// With `background_uploads` off, an upload runs on the thread of the put,
@@ -277,10 +279,13 @@ pub struct Tuning {
     /// `flush`, and so each commit, returns only when each sealed pack is
     /// durable, and gives the first error of such an upload; each put gives
     /// that error too until the flush. A put that finds the large slots full
-    /// while a pack of its own thread uploads waits until an upload ends, with
-    /// no `slot_wait` limit (as it would wait for its own upload with the
-    /// switch off), so one putting thread never gets `Busy` from its own
-    /// uploads. The RAM bound does not change: a sealed
+    /// waits until an upload ends, with no `slot_wait` limit: the upload
+    /// threads of the writer hold these slots, and each upload ends, well or
+    /// with an error (the put then uploads the failed pack again itself). So
+    /// no putting thread gets `Busy` from these uploads, also when many
+    /// threads put (the file writers of one chunk store). With the switch
+    /// off, a put also waits with no limit, for the upload that it runs
+    /// itself. The RAM bound does not change: a sealed
     /// large pack holds its slot until it is durable, so these packs hold at
     /// most `large_slots() x (max_object + 102)` bytes. Off: the put
     /// uploads the pack itself, as a put that fills a pack of many objects
@@ -310,7 +315,8 @@ pub struct Tuning {
     /// small too. It must hold an object of `small_object_max` with its table.
     pub small_pack_bytes: usize,
     /// The most time that a put waits for a free upload slot (all
-    /// `seals_in_flight` slots are taken). After it the put gives
+    /// `seals_in_flight` slots are taken, or all large slots with
+    /// `background_uploads` off). After it the put gives
     /// [`crate::Error::Busy`]; nothing is lost, and the caller can call again.
     /// `flush` does not use it: it waits until its packs are durable.
     pub slot_wait: Duration,

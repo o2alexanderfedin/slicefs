@@ -989,8 +989,10 @@ fn flush_waits_for_large_and_ordinary_packs() {
     assert_eq!(packs_of(&m).len(), 3, "two large packs and one ordinary pack");
 }
 
-/// A large put that finds the large slots full gives `Busy` after
-/// `slot_wait`, as a put of an ordinary pack does (T-57-06).
+/// With background uploads off, a large put that finds the large slots full
+/// gives `Busy` after `slot_wait`, as a put of an ordinary pack does
+/// (T-57-06). With them on, the wait has no limit (see
+/// `a_put_does_not_get_busy_from_the_background_uploads_of_other_threads`).
 #[test]
 fn a_large_put_gives_busy_after_slot_wait() {
     let _dog = watchdog("a_large_put_gives_busy_after_slot_wait", LIMIT);
@@ -1157,7 +1159,7 @@ fn a_panic_in_an_upload_thread_gives_an_error_and_no_hang() {
 
 /// With `large_seals_in_flight` = 2, five large puts of one thread: at most
 /// two uploads are in the gate at once, the third put waits for a slot (with
-/// no time limit: the two packs in flight are its own), at most two upload
+/// no time limit: background uploads hold the slots), at most two upload
 /// threads live, and all five packs are durable after the flush.
 #[test]
 fn background_uploads_keep_the_large_slot_bound() {
@@ -1179,7 +1181,7 @@ fn background_uploads_keep_the_large_slot_bound() {
         });
         gate.wait_parked(2);
         until(&|| "the third large put does not wait".to_string(), || w.slot_waits() >= 1);
-        assert!(manual.next_deadline().is_none(), "a wait for own packs is not on the clock");
+        assert!(manual.next_deadline().is_none(), "a wait for background uploads is not on the clock");
         assert!(!done.load(Ordering::SeqCst), "no large slot was free");
         assert_eq!(gate.parked(), 2, "only two large uploads run");
         assert_eq!(w.upload_threads()(), 2, "two upload threads");
@@ -1212,7 +1214,8 @@ fn budget_tuning(max_object: usize, budget: usize) -> Tuning {
 /// each large write. Gives the large writes parked when the putting thread
 /// waits for a slot, and the upload threads at that time. All packs are
 /// durable after the flush, and the putting thread waited (no slot was
-/// free). The wait is not on the store clock (the packs are its own).
+/// free). The wait is not on the store clock (background uploads hold the
+/// slots).
 fn held_puts(t: Tuning, count: u64, len: usize, slots: usize) -> (Arc<LargeGate>, usize, usize) {
     let m = Arc::new(MemShared::new());
     let gate = LargeGate::new(&m);
@@ -1232,7 +1235,7 @@ fn held_puts(t: Tuning, count: u64, len: usize, slots: usize) -> (Arc<LargeGate>
         });
         gate.wait_parked(slots);
         until(&|| "the next large put does not wait".to_string(), || w.slot_waits() >= 1);
-        assert!(manual.next_deadline().is_none(), "a wait for own packs is not on the clock");
+        assert!(manual.next_deadline().is_none(), "a wait for background uploads is not on the clock");
         assert!(!done.load(Ordering::SeqCst), "no large slot was free");
         (parked, threads) = (gate.parked(), w.upload_threads()());
         gate.hold(false);
@@ -1380,4 +1383,49 @@ fn one_putting_thread_does_not_get_busy_from_its_own_uploads() {
     assert!(done.load(Ordering::SeqCst));
     w.flush().unwrap();
     assert_eq!(large_packs(&m), 2);
+}
+
+/// Many threads that put large objects on one writer (the file writers of one
+/// chunk store) share its large slots. A put that finds the slots full of the
+/// background uploads of other threads waits until an upload ends, also past
+/// `slot_wait`, and does not give `Busy`: the upload threads of the writer run
+/// these uploads, and each one ends, well or with an error. The wait is not
+/// on the store clock. The slot bound stays: only two uploads run.
+#[test]
+fn a_put_does_not_get_busy_from_the_background_uploads_of_other_threads() {
+    let _dog = watchdog("a_put_does_not_get_busy_from_the_background_uploads_of_other_threads", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let wait = Duration::from_millis(100);
+    let (mut s, manual) = gated_store(&gate, &m, Tuning { slot_wait: wait, ..background_tuning(2) });
+    let spy = Spy::new(manual.clone());
+    s.clock = spy.clone();
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..3).map(|n| noise(n + 380, LARGE)).collect();
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        // Two threads put one large object each. Their packs fill the two
+        // slots, the uploads park in the gate, and both puts return.
+        for d in &large[..2] {
+            let w = &w;
+            sc.spawn(move || w.put(d).unwrap()).join().unwrap();
+        }
+        gate.wait_parked(2);
+        // A third thread finds the slots full of packs of other threads.
+        let c = sc.spawn(|| w.put(&large[2]));
+        let id = c.thread().id();
+        until(&|| "the third large put does not wait".to_string(), || w.slot_waits() >= 1);
+        // The store clock goes far past `slot_wait`: the put still waits.
+        for _ in 0..10 {
+            manual.advance(wait);
+        }
+        assert_eq!(gate.parked(), 2, "only two large uploads run");
+        gate.hold(false);
+        let got = c.join().unwrap().expect("a wait for background uploads gives no Busy");
+        assert!(!spy.has_sliced(id), "the put waited on the store clock");
+        assert_eq!(w.get(&got).unwrap(), large[2]);
+    });
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), 3, "three large packs are durable");
 }

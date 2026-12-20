@@ -178,10 +178,6 @@ struct Sealed {
     /// A one-entry pack of a large object: it counts against
     /// [`Tuning::large_slots`], not against `seals_in_flight`.
     large: bool,
-    /// The thread whose put gave the pack to the upload threads
-    /// ([`Tuning::background_uploads`]); `None` when the thread of a put
-    /// uploads it.
-    owner: Option<std::thread::ThreadId>,
 }
 
 /// The full packs that are not durable yet.
@@ -1811,13 +1807,19 @@ impl Writer {
                 if fl.packs.iter().filter(|s| s.large == large).count() >= slots.max(1) {
                     drop(opens);
                     self.slot_waits.fetch_add(1, Ordering::Relaxed);
-                    // A pack of this thread uploads on an upload thread: with
-                    // the upload on this thread the put would wait for it
-                    // with no limit, so the wait has no limit here too, and
-                    // one putting thread never gets `Busy` (#709).
-                    let me = std::thread::current().id();
-                    let own = fl.packs.iter().any(|s| s.large == large && s.busy && s.owner == Some(me));
-                    if own || self.slot_backpressure.load(Ordering::Relaxed) {
+                    // With background uploads, the large slots are held by
+                    // uploads that the threads of this writer run. Each one
+                    // ends, well or with an error, with no call of a putting
+                    // thread (as the uploads that `flush` waits for), and a
+                    // failed pack is uploaded again by this wait. So the wait
+                    // has no limit, for the packs of each putting thread: no
+                    // put gets `Busy` from them, also with many putting
+                    // threads (#709). The slot bound stays. With the upload
+                    // on the thread of the put, the file writers of a chunk
+                    // store did not get here: one put at a time held
+                    // `WINDOW` of `chunk-store` across its own upload.
+                    let background = large && t.background_uploads;
+                    if background || self.slot_backpressure.load(Ordering::Relaxed) {
                         self.wait_slot(fl, large, None)?;
                         continue;
                     }
@@ -1852,12 +1854,7 @@ impl Writer {
                     // An upload thread takes it: the put returns now, and the
                     // pack holds its slot until it is durable (#709).
                     let job = match t.background_uploads {
-                        true => {
-                            if let Some(s) = fl.packs.last_mut() {
-                                s.owner = Some(std::thread::current().id());
-                            }
-                            self.uploads.give(job, &mut fl)
-                        }
+                        true => self.uploads.give(job, &mut fl),
                         false => Some(job),
                     };
                     drop(fl);
@@ -1933,7 +1930,6 @@ impl Writer {
             at: Arc::new(at),
             busy: true,
             large,
-            owner: None,
         });
         job
     }
