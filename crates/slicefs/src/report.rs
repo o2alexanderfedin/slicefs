@@ -383,7 +383,10 @@ pub struct ConfigPart {
 /// The `store.*` facts.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StorePart {
-    /// `ok`, `no-store` or `unreadable`.
+    /// `ok`; `no-store` (the path is not there or has no store); `unreadable`
+    /// (the store or its header cannot be read: for example a network error
+    /// of S3 or a symlink loop); or `access-denied` (no permission). Never
+    /// the text of the error.
     pub status: &'static str,
     /// `dir` or `s3`; left out when the path is not a store.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -641,10 +644,17 @@ fn system_parts(r: &mut Report, probe: &dyn SystemProbe, env: &EnvFacts) {
 /// gives only the access word. The errors here name the store path, so each
 /// one maps to a fixed word.
 fn store_part(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path) -> StorePart {
-    if crate::content::require_store(app, store).is_err() {
-        return StorePart { status: "no-store", ..StorePart::default() };
+    let s3 = crate::store_spec::StoreSpec::is_s3(store);
+    let location = Some(if s3 { "s3" } else { "dir" });
+    // Review WR-04: only a clean "not there" is `no-store`. A check that
+    // fails (no permission, a network or credential error of S3, a symlink
+    // loop) gives a fixed word, never the error text.
+    let found = if s3 { crate::header::has_data(app, store) } else { crate::backend::dir::probe_store(store) };
+    match found {
+        Ok(true) => {}
+        Ok(false) => return StorePart { status: "no-store", ..StorePart::default() },
+        Err(e) => return StorePart { status: access_word(&e), location, header: None },
     }
-    let location = Some(if crate::store_spec::StoreSpec::is_s3(store) { "s3" } else { "dir" });
     let unreadable = StorePart { status: "unreadable", location, header: None };
     let header = match crate::header::read(app, store) {
         Ok(None) => None,
@@ -670,6 +680,12 @@ fn store_part(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path) -> 
         },
     };
     StorePart { status: "ok", location, header: Some(facts) }
+}
+
+/// The `store.status` word of a store check that failed: `access-denied`
+/// for a permission error, else `unreadable`.
+fn access_word(e: &std::io::Error) -> &'static str {
+    if e.kind() == std::io::ErrorKind::PermissionDenied { "access-denied" } else { "unreadable" }
 }
 
 /// A flag of the header that this build does not know: not in
@@ -1327,6 +1343,24 @@ mod tests {
         assert_eq!(got.into_inner(), Some("timeout"));
         runner.join().unwrap();
         drop(go);
+    }
+
+    /// Review WR-04: a check of the store that fails is not `no-store`: a
+    /// symlink loop gives `unreadable`, a permission error `access-denied`,
+    /// with the location and no stats.
+    #[test]
+    fn a_store_that_cannot_be_checked_is_not_no_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let looped = tmp.path().join("loop");
+        std::os::unix::fs::symlink("loop", &looped).unwrap();
+        let part = store_part(&app(), &looped);
+        assert_eq!((part.status, part.location), ("unreadable", Some("dir")));
+        assert_eq!(store_part(&app(), &tmp.path().join("missing")).status, "no-store");
+        assert_eq!(access_word(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)), "access-denied");
+        assert_eq!(access_word(&std::io::Error::other("/private/path-canary")), "unreadable");
+        let mut t = Text::default();
+        store_text(&mut t, &part);
+        assert_eq!(t.0, "store.status: unreadable\nstore.location: dir\n");
     }
 
     #[test]

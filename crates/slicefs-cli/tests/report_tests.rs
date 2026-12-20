@@ -478,6 +478,29 @@ fn report_with_a_bad_config_prints_a_word_and_no_value_or_path() {
     assert!(stderr.contains("envvalue-canary-P5L2"), "{stderr}");
 }
 
+/// Review WR-04: a store path that cannot be checked (here a symlink loop,
+/// which fails for root too) is not "no store": the report prints
+/// `store.status: unreadable` with the location, skips the stats, exits 0,
+/// and shows no path or error text.
+#[test]
+fn report_on_a_path_that_cannot_be_checked_is_unreadable_not_no_store() {
+    let _watchdog = common::watchdog("report_on_a_path_that_cannot_be_checked_is_unreadable_not_no_store", Duration::from_secs(120));
+    let fx = private_store();
+    let looped = fx.tmp.path().join("loop-canary-S6D1");
+    std::os::unix::fs::symlink("loop-canary-S6D1", &looped).unwrap();
+    let mut canaries = canaries(&fx);
+    canaries.push("loop-canary-S6D1".to_owned());
+    for json in [false, true] {
+        let (code, stdout, stderr) = run_report(&fx, &with_json(&["report".as_ref(), looped.as_os_str()], json));
+        assert_eq!(code, 0, "json={json}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert_eq!(fact(&stdout, "store.status", json).as_deref(), Some("unreadable"), "{stdout}");
+        assert_eq!(fact(&stdout, "store.location", json).as_deref(), Some("dir"), "{stdout}");
+        assert_eq!(fact(&stdout, "stats.status", json).as_deref(), Some("skipped"), "{stdout}");
+        assert!(stderr.is_empty(), "{stderr}");
+        assert_private(&stdout, &canaries);
+    }
+}
+
 /// The names of the mount record files (`mount-*.json`) in `ctl/` of `store`.
 fn record_files(store: &Path) -> Vec<String> {
     std::fs::read_dir(store.join("ctl"))

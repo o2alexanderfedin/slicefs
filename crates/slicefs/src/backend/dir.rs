@@ -56,7 +56,32 @@ pub fn has_name_or_branch(dir: &Path) -> bool {
 /// or the `FORMAT` file of an older store (the header check then refuses
 /// it). For `content::require_store`, before gc, rehash, stats and scrub.
 pub fn looks_like_store(dir: &Path) -> bool {
-    ["pack", "name", "branch"].iter().any(|d| dir.join(d).is_dir()) || dir.join(FORMAT_FILE).is_file()
+    matches!(probe_store(dir), Ok(true))
+}
+
+/// [`looks_like_store`] that keeps an access failure apart from "not a
+/// store" (review WR-04): `Ok(true)` when `dir` looks like a store, `Ok(false)`
+/// when each entry is not there (or a part of the path is not a directory),
+/// and the error when an entry cannot be checked, for example with no
+/// permission or a symlink loop. For `slicefs report`.
+///
+/// # Errors
+///
+/// The first error of a check that is not "not there".
+pub fn probe_store(dir: &Path) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    let mut failed = None;
+    for (name, want_dir) in [("pack", true), ("name", true), ("branch", true), (FORMAT_FILE, false)] {
+        match std::fs::metadata(dir.join(name)) {
+            Ok(m) if m.is_dir() == want_dir && (want_dir || m.is_file()) => return Ok(true),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    failed.map_or(Ok(false), Err)
 }
 
 /// True when each entry of `dir` is one of the [`STORE_DIRS`] (a directory)
@@ -138,6 +163,37 @@ pub fn space(path: &Path) -> Option<(u64, u64, u64, u32)> {
 mod tests {
     use super::*;
     use crate::header::FORMAT_FILE;
+
+    /// Review WR-04: a store, a folder that is not one, a path that is not
+    /// there or that is a file give `Ok`; a symlink loop and (for a user that
+    /// is not root) a folder with no permission give the error.
+    #[test]
+    fn probe_store_keeps_an_access_failure_apart() {
+        let d = tempfile::TempDir::new().unwrap();
+        assert!(!probe_store(d.path()).unwrap(), "an empty folder");
+        assert!(!probe_store(&d.path().join("missing").join("x")).unwrap(), "not there");
+        std::fs::write(d.path().join("afile"), b"x").unwrap();
+        assert!(!probe_store(&d.path().join("afile")).unwrap(), "a file");
+        std::fs::create_dir(d.path().join("name")).unwrap();
+        assert!(probe_store(d.path()).unwrap() && looks_like_store(d.path()));
+        let old = tempfile::TempDir::new().unwrap();
+        std::fs::write(old.path().join(FORMAT_FILE), b"x").unwrap();
+        assert!(probe_store(old.path()).unwrap(), "the FORMAT file of an old store");
+        let looped = d.path().join("loop");
+        std::os::unix::fs::symlink("loop", &looped).unwrap();
+        assert!(probe_store(&looped).is_err(), "a symlink loop is not 'no store'");
+        assert!(!looks_like_store(&looped));
+        // Root passes a mode check, so only another user sees the denial.
+        if crate::ctl::euid() != 0 {
+            let shut = d.path().join("shut");
+            std::fs::create_dir(&shut).unwrap();
+            std::fs::create_dir(shut.join("pack")).unwrap();
+            std::fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+            let got = probe_store(&shut).map_err(|e| e.kind());
+            std::fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+            assert_eq!(got, Err(std::io::ErrorKind::PermissionDenied));
+        }
+    }
 
     /// The old format line: the first line of the FORMAT file (at most 256
     /// bytes), `None` with no file; another read error is an error.

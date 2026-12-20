@@ -307,7 +307,7 @@ fn check_owner(store: &Path, owner: u32, euid: u32) -> Result<(), Box<dyn Error>
 }
 
 /// The effective user ID of the process.
-fn euid() -> u32 {
+pub(crate) fn euid() -> u32 {
     // SAFETY: `geteuid` takes no argument, touches no memory of the caller
     // and always succeeds (POSIX).
     unsafe { libc::geteuid() }
