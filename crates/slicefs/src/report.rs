@@ -460,9 +460,58 @@ pub struct StatsNumbers {
 /// One mount of the store on this machine.
 #[derive(Clone, Debug, Serialize)]
 pub struct MountEntry {
-    /// `no`: the mount holds the lock and wrote no record (a release before
-    /// the record).
+    /// `yes`; `no` (the mount holds the lock and wrote no record: a release
+    /// before the record); `unreadable`; or `unknown-schema`.
     pub recorded: &'static str,
+    /// The options of the record (only with `yes`), by the names of
+    /// [`MOUNT_KEYS`]; each value is a number, a flag, or a checked word.
+    #[serde(flatten)]
+    pub options: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The option keys of a mount (`mount.<i>.<key>`), in the order of the
+/// output. A key that the record does not have is left out.
+pub const MOUNT_KEYS: &[&str] = &["slicefs_version", "access", "fuse_options"];
+
+impl MountEntry {
+    /// An entry with no record facts.
+    fn bare(recorded: &'static str) -> Self {
+        MountEntry { recorded, options: serde_json::Map::new() }
+    }
+
+    /// The entry of what the reader found in one record file.
+    fn of(read: crate::ctl::RecordRead) -> Self {
+        use crate::ctl::RecordRead;
+        let rec = match read {
+            RecordRead::Recorded(rec) => rec,
+            RecordRead::Unreadable => return MountEntry::bare("unreadable"),
+            RecordRead::UnknownSchema => return MountEntry::bare("unknown-schema"),
+        };
+        let Ok(serde_json::Value::Object(mut all)) = serde_json::to_value(&rec) else { return MountEntry::bare("unreadable") };
+        let mut options = serde_json::Map::new();
+        for key in MOUNT_KEYS {
+            let Some(v) = all.remove(*key) else { continue };
+            let v = match v {
+                serde_json::Value::String(w) => serde_json::Value::String(token(&w)),
+                serde_json::Value::Array(list) => list.iter().map(|w| serde_json::Value::String(fuse_word(w.as_str().unwrap_or_default()))).collect(),
+                serde_json::Value::Null => continue,
+                other => other,
+            };
+            options.insert((*key).to_owned(), v);
+        }
+        MountEntry { recorded: "yes", options }
+    }
+}
+
+/// A FUSE option word for the report and the mount record: the word when it
+/// is a token ([`token`]), `k=v` when each side is a token, else `custom`.
+pub fn fuse_word(w: &str) -> String {
+    let ok = |s: &str| token(s) == s;
+    let keep = match w.split_once('=') {
+        Some((k, v)) => ok(k) && ok(v),
+        None => ok(w),
+    };
+    if keep { w.to_owned() } else { "custom".to_owned() }
 }
 
 /// The inputs of a report that do not come from the store: the build, the
@@ -658,11 +707,17 @@ fn round2(x: f64) -> f64 {
 }
 
 /// The mounts part: the probe of `ctl/mounted.lock` (one shared try, no
-/// wait). `None` when the lock cannot be read.
+/// wait), then the records of `ctl/` while the lock is held. `None` when the
+/// lock or the folder cannot be read. A held lock with no record is one mount
+/// of an older release (`recorded: no`). The report never waits on a mount.
 fn mounts_part(places: &impl HostPlaces, store: &Path) -> Option<Vec<MountEntry>> {
     match crate::ctl::mount_probe(places, store) {
         crate::ctl::Server::Absent => Some(Vec::new()),
-        crate::ctl::Server::Live => Some(vec![MountEntry { recorded: "no" }]),
+        crate::ctl::Server::Live => match crate::ctl::mount_records(places, store) {
+            Ok(records) if records.is_empty() => Some(vec![MountEntry::bare("no")]),
+            Ok(records) => Some(records.into_iter().map(MountEntry::of).collect()),
+            Err(_) => None,
+        },
         crate::ctl::Server::Unknown(_) => None,
     }
 }
@@ -782,6 +837,15 @@ fn mounts_text(t: &mut Text, r: &Report) {
     t.put("mounts.scope", r.mounts_scope);
     for (i, m) in r.mounts.iter().flatten().enumerate() {
         t.put(&format!("mount.{}.recorded", i + 1), m.recorded);
+        for (key, v) in MOUNT_KEYS.iter().filter_map(|k| Some((k, m.options.get(*k)?))) {
+            let text = match v {
+                serde_json::Value::Bool(b) => yes_no(*b).to_owned(),
+                serde_json::Value::String(w) => w.clone(),
+                serde_json::Value::Array(list) => word_list(&list.iter().map(|w| w.as_str().unwrap_or_default().to_owned()).collect::<Vec<_>>()),
+                other => other.to_string(),
+            };
+            t.put(&format!("mount.{}.{key}", i + 1), text);
+        }
     }
 }
 
@@ -962,7 +1026,7 @@ mod tests {
         assert!(mounts_part(&app(), tmp.path()).is_some_and(|m| m.is_empty()), "no ctl folder: no mount");
         let prepared = crate::ctl::prepare(&app(), tmp.path()).unwrap();
         let live = mounts_part(&app(), tmp.path()).expect("a held lock reads");
-        assert_eq!(live.iter().map(|m| m.recorded).collect::<Vec<_>>(), ["no"]);
+        assert_eq!(live.iter().map(|m| m.recorded).collect::<Vec<_>>(), ["no"], "a held lock with no record");
         drop(prepared);
         assert!(mounts_part(&app(), tmp.path()).is_some_and(|m| m.is_empty()), "a free lock: no mount");
         let bad = tempfile::TempDir::new().unwrap();
@@ -972,7 +1036,7 @@ mod tests {
         assert_eq!(text, "mounts: unknown\nmounts.scope: locked-only\n");
         assert_eq!(json["mounts"], serde_json::Value::Null);
         assert_eq!(json["mounts_scope"], "locked-only");
-        let (text, json) = mounts_forms(Some(vec![MountEntry { recorded: "no" }]));
+        let (text, json) = mounts_forms(Some(vec![MountEntry::bare("no")]));
         assert_eq!(text, "mounts: 1\nmounts.scope: locked-only\nmount.1.recorded: no\n");
         assert_eq!(json["mounts"], serde_json::json!([{ "recorded": "no" }]));
     }

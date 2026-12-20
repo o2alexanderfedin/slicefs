@@ -43,6 +43,16 @@
 //! release can only read writes no data, so it makes no `ctl/` and starts no
 //! server (F7).
 //!
+//! A mount that holds `mounted.lock` also writes one record file
+//! `ctl/mount-<32 hex>.json` (PD-05, [`MountRecord`]): its options as typed
+//! values (numbers, flags, fixed words), with no path, no ref name and no host
+//! or user name. `slicefs report` lists the records ([`mount_records`]), and
+//! only while `mounted.lock` is held. The mount start writes the record after
+//! [`prepare`] ([`write_mount_record`]); `Started::stop` removes it before it
+//! frees the lock ([`remove_mount_record`]); [`prepare`] removes a stale one
+//! of a crashed mount with the other files. [`serve_once`] takes only
+//! `<id>.req` names, so it never reads a record.
+//!
 //! On a file system with no `flock`, the server takes no lock, so no client
 //! sees the server and every command runs offline (F4; see
 //! `docs/user/limits.md`).
@@ -155,9 +165,14 @@ pub(crate) struct Prepared {
     mounted: Option<header::Flock>,
 }
 
-#[cfg(test)]
 impl Prepared {
+    /// The `ctl/` folder (the mount writes its record there).
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// `ctl/mounted.lock`, held (`None` on a file system with no `flock`).
+    #[cfg(test)]
     pub(crate) fn mounted_lock(&self) -> Option<&header::Flock> {
         self.mounted.as_ref()
     }
@@ -642,6 +657,118 @@ pub(crate) fn mount_probe(places: &impl HostPlaces, store: &Path) -> Server {
     match ctl_dir_in(places, store) {
         Ok(dir) => probe_file(&dir.join(MOUNTED_LOCK)),
         Err(e) => Server::Unknown(e),
+    }
+}
+
+// ── Mount records ─────────────────────────────────────────────────────────────
+
+/// The start of the name of a mount record file in `ctl/`.
+const RECORD_PREFIX: &str = "mount-";
+/// The end of the name of a mount record file.
+const RECORD_SUFFIX: &str = ".json";
+/// The version of the record JSON.
+pub(crate) const RECORD_SCHEMA: u32 = 1;
+/// The largest record body that the reader reads.
+const MAX_RECORD: u64 = 64 << 10;
+
+/// The access of a mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum AccessWord {
+    ReadWrite,
+    ReadOnly,
+}
+
+/// The options of a running mount, in `ctl/mount-<32 hex>.json` (PD-05).
+/// Typed values only: numbers, flags and fixed words; the FUSE option words
+/// went through [`crate::report::fuse_word`]. No path, no ref name, no host or
+/// user name. A reader ignores the fields that it does not know, so a newer
+/// record with more fields still reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MountRecord {
+    /// [`RECORD_SCHEMA`].
+    pub schema: u32,
+    /// The version of the SliceFS that runs the mount.
+    pub slicefs_version: String,
+    pub access: AccessWord,
+    /// The FUSE mount options, as words (`fsname=slicefs`, `ro`).
+    pub fuse_options: Vec<String>,
+}
+
+/// What [`mount_records`] found in one record file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RecordRead {
+    /// The record parsed.
+    Recorded(MountRecord),
+    /// The file cannot be opened or read, is over 64 KiB, or does not parse.
+    Unreadable,
+    /// The record has a `schema` that this build does not know.
+    UnknownSchema,
+}
+
+/// True for a name `mount-<32 lowercase hex>.json`.
+fn is_record_name(name: &str) -> bool {
+    name.strip_prefix(RECORD_PREFIX)
+        .and_then(|r| r.strip_suffix(RECORD_SUFFIX))
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// Write `rec` into a new record file of the `ctl/` folder `dir`, named
+/// `mount-<32 hex>.json` from 16 random bytes ([`write_file`]: a temp file
+/// with mode 0600 and `create_new`, then a rename). Returns its path.
+pub(crate) fn write_mount_record(dir: &Path, rec: &MountRecord) -> std::io::Result<PathBuf> {
+    let id = crate::content::random_bytes::<16>()?;
+    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    let name = format!("{RECORD_PREFIX}{hex}{RECORD_SUFFIX}");
+    write_file(dir, &name, &serde_json::to_vec(rec).map_err(std::io::Error::other)?)?;
+    Ok(dir.join(name))
+}
+
+/// Remove the record file `path`. An error is not reported: a record that
+/// stays is read only while `mounted.lock` is held, and the next mount start
+/// removes it ([`prepare`]).
+pub(crate) fn remove_mount_record(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// The records of the `ctl/` folder of `store`: the regular files named
+/// `mount-<32 hex>.json` (no symlink), in the order of their names. Read
+/// them only while [`mount_live`] is true: else they are stale.
+///
+/// # Errors
+///
+/// The `ctl/` folder cannot be listed.
+pub(crate) fn mount_records(places: &impl HostPlaces, store: &Path) -> std::io::Result<Vec<RecordRead>> {
+    let dir = ctl_dir_in(places, store)?;
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        // `file_type` does not follow a symlink.
+        if is_record_name(&name) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names.iter().map(|n| read_record(&dir.join(n))).collect())
+}
+
+/// Read and parse the record file `path`: at most [`MAX_RECORD`] bytes,
+/// opened with `O_NOFOLLOW`.
+fn read_record(path: &Path) -> RecordRead {
+    #[derive(Deserialize)]
+    struct Schema {
+        schema: u32,
+    }
+    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) else { return RecordRead::Unreadable };
+    let mut body = Vec::new();
+    if file.take(MAX_RECORD + 1).read_to_end(&mut body).is_err() || body.len() as u64 > MAX_RECORD {
+        return RecordRead::Unreadable;
+    }
+    match serde_json::from_slice::<Schema>(&body) {
+        Ok(s) if s.schema != RECORD_SCHEMA => RecordRead::UnknownSchema,
+        Ok(_) => serde_json::from_slice(&body).map_or(RecordRead::Unreadable, RecordRead::Recorded),
+        Err(_) => RecordRead::Unreadable,
     }
 }
 

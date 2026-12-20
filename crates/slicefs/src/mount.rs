@@ -540,6 +540,58 @@ pub fn build_mount_options(
     cfg
 }
 
+// ── Mount record ──────────────────────────────────────────────────────────────
+
+/// The record of the options of a mount (PD-05): typed values only.
+fn mount_record(writable: bool, config: &Config) -> crate::ctl::MountRecord {
+    use crate::ctl::AccessWord;
+    crate::ctl::MountRecord {
+        schema: crate::ctl::RECORD_SCHEMA,
+        slicefs_version: env!("CARGO_PKG_VERSION").to_owned(),
+        access: if writable { AccessWord::ReadWrite } else { AccessWord::ReadOnly },
+        fuse_options: fuse_option_words(config),
+    }
+}
+
+/// The FUSE options of `config` as words: the fuser name of each option
+/// (`fsname=slicefs`, `default_permissions`, `ro`), then `allow_other` or
+/// `allow_root` from the ACL. A value that is not a token gives `custom`
+/// ([`crate::report::fuse_word`]).
+fn fuse_option_words(config: &Config) -> Vec<String> {
+    let mut words: Vec<String> = config.mount_options.iter().map(|o| crate::report::fuse_word(&option_word(o))).collect();
+    match config.acl {
+        SessionACL::All => words.push("allow_other".to_owned()),
+        SessionACL::RootAndOwner => words.push("allow_root".to_owned()),
+        SessionACL::Owner => {}
+    }
+    words
+}
+
+/// The fuser name of the mount option `o`.
+fn option_word(o: &MountOption) -> String {
+    let word = match o {
+        MountOption::FSName(v) => return format!("fsname={v}"),
+        MountOption::Subtype(v) => return format!("subtype={v}"),
+        MountOption::CUSTOM(v) => return v.clone(),
+        MountOption::AutoUnmount => "auto_unmount",
+        MountOption::DefaultPermissions => "default_permissions",
+        MountOption::Dev => "dev",
+        MountOption::NoDev => "nodev",
+        MountOption::Suid => "suid",
+        MountOption::NoSuid => "nosuid",
+        MountOption::RO => "ro",
+        MountOption::RW => "rw",
+        MountOption::Exec => "exec",
+        MountOption::NoExec => "noexec",
+        MountOption::Atime => "atime",
+        MountOption::NoAtime => "noatime",
+        MountOption::DirSync => "dirsync",
+        MountOption::Sync => "sync",
+        MountOption::Async => "async",
+    };
+    word.to_owned()
+}
+
 // ── WAL config parsing ────────────────────────────────────────────────────────
 
 /// Parse a WAL strategy string to a `WalConfig`.
@@ -765,6 +817,11 @@ pub struct Started {
     /// read it to see a mount that is still ending. `None` for a mount of a
     /// store that this release can only read.
     ctl_lock: Option<crate::header::Flock>,
+    /// The record of the options of the mount, `ctl/mount-<32 hex>.json`
+    /// (PD-05; `slicefs report` lists it). `None` when the mount took no
+    /// `ctl/` lock or the write failed. [`Started::stop`] removes it before it
+    /// frees `ctl_lock`.
+    mount_record: Option<std::path::PathBuf>,
 }
 
 /// What [`Started::stop`] did. The caller may ignore it: a mount that is not
@@ -1218,10 +1275,17 @@ pub fn start<A: MountServices>(
         }),
         reader_lock,
         ctl_lock: None,
+        mount_record: None,
     };
     // The request thread of the root and pin commands, last. A failed spawn
-    // stops the threads above, so a failed start leaves no thread.
+    // stops the threads above, so a failed start leaves no thread. The
+    // record of the mount options goes into `ctl/` first (PD-05).
     if let Some(prepared) = ctl {
+        let rec = mount_record(mount_writable, &started.config);
+        match crate::ctl::write_mount_record(prepared.dir(), &rec) {
+            Ok(path) => started.mount_record = Some(path),
+            Err(e) => eprintln!("[{}] WARNING: cannot write the mount record into ctl/ ({}); slicefs report shows this mount with no options", ts(), e.kind()),
+        }
         match crate::ctl::start_server(app, &started.fs, store_path, prepared) {
             Ok(lock) => started.ctl_lock = lock,
             Err(e) => {
@@ -1262,6 +1326,7 @@ impl Started {
             temp_end,
             reader_lock,
             ctl_lock,
+            mount_record,
         } = self;
         // A stop with no shutdown (a crash) joins the request thread here;
         // after a clean unmount destroy() did it already. Then the flusher:
@@ -1305,6 +1370,11 @@ impl Started {
         let temp = temp_end.map(|end| end(shut_down, committed, final_commit));
         // The locks of the mount go last.
         drop(reader_lock);
+        // The record goes while the lock is still held: a report never sees
+        // the record of a mount that ended.
+        if let Some(path) = mount_record {
+            crate::ctl::remove_mount_record(&path);
+        }
         drop(ctl_lock);
         StopReport { temp, final_commit_failed: shut_down && !committed }
     }

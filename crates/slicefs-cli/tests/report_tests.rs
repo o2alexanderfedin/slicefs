@@ -400,3 +400,56 @@ fn report_failure_paths_have_no_private_data() {
         assert_private(&stderr, &canaries);
     }
 }
+
+/// The names of the mount record files (`mount-*.json`) in `ctl/` of `store`.
+fn record_files(store: &Path) -> Vec<String> {
+    std::fs::read_dir(store.join("ctl"))
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("mount-") && n.ends_with(".json")).collect())
+        .unwrap_or_default()
+}
+
+/// PD-05: a running mount (in this process, through `start`) writes its
+/// record; the report lists it with its options and no private text; the
+/// stop removes the record, and the report then has no mount.
+#[test]
+fn report_lists_a_running_mount_without_private_data() {
+    let _watchdog = common::watchdog("report_lists_a_running_mount_without_private_data", Duration::from_secs(180));
+    let fx = private_store();
+    let canaries = canaries(&fx);
+    let app = common::builder(slicefs::Config::builder().branch(BRANCH).build().unwrap()).build().unwrap();
+    let args = slicefs_cli::mount::StartArgs { branch: Some(BRANCH.to_owned()), ..Default::default() };
+    let started = slicefs_cli::mount::start(&app, &fx.store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
+    assert_eq!(record_files(&fx.store).len(), 1, "one record while the mount runs");
+    let report = ["report".as_ref(), fx.store.as_os_str(), "--branch".as_ref(), BRANCH.as_ref()];
+    for json in [false, true] {
+        let (code, stdout, stderr) = run_report(&fx, &with_json(&report, json));
+        println!("{stdout}");
+        assert_eq!(code, 0, "json={json}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        if json {
+            let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            let m = &v["mounts"][0];
+            assert_eq!(v["mounts"].as_array().map(Vec::len), Some(1), "{stdout}");
+            assert_eq!(m["recorded"], "yes", "{stdout}");
+            assert_eq!(m["access"], "read-write", "{stdout}");
+            assert!(m["fuse_options"].as_array().is_some_and(|o| o.iter().any(|w| w == "fsname=slicefs")), "{stdout}");
+            assert_eq!(v["stats"]["mounted"], true, "{stdout}");
+            assert_json_keys(&v, "");
+        } else {
+            assert_eq!(value(&stdout, "mounts"), Some("1"), "{stdout}");
+            assert_eq!(value(&stdout, "mounts.scope"), Some("locked-only"), "{stdout}");
+            assert_eq!(value(&stdout, "mount.1.recorded"), Some("yes"), "{stdout}");
+            assert_eq!(value(&stdout, "mount.1.access"), Some("read-write"), "{stdout}");
+            assert!(value(&stdout, "mount.1.fuse_options").is_some_and(|o| o.split(',').any(|w| w == "fsname=slicefs")), "{stdout}");
+            assert_eq!(value(&stdout, "stats.mounted"), Some("yes"), "{stdout}");
+            assert_lines(&stdout);
+        }
+        assert_private(&stdout, &canaries);
+        assert_private(&stderr, &canaries);
+    }
+    started.stop();
+    assert_eq!(record_files(&fx.store), Vec::<String>::new(), "the stop removes the record");
+    let (code, stdout, stderr) = run_report(&fx, &report);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(value(&stdout, "mounts"), Some("0"), "{stdout}");
+    assert_private(&stdout, &canaries);
+}
