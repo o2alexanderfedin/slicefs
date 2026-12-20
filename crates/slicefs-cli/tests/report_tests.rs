@@ -349,6 +349,23 @@ fn report_failure_paths_have_no_private_data() {
     }
     canaries.extend(["notastore-canary-R7G2", "refused-canary-U3M5", "localdir-canary-D8S4", "config-canary-C2Z5", "bucket-canary-B6Y1", "prefix-canary-E2U9"].map(str::to_owned));
 
+    // A path that does not exist and a regular file (a typo of the user):
+    // exit 1, and the path is in neither stdout nor stderr.
+    let nopath = fx.tmp.path().join("nopath-canary-Y4K1").join("x");
+    let afile = fx.tmp.path().join("afile-canary-G7P3");
+    std::fs::write(&afile, b"x").unwrap();
+    canaries.extend(["nopath-canary-Y4K1", "afile-canary-G7P3"].map(str::to_owned));
+    canaries.extend(path_forms(&afile));
+    for json in [false, true] {
+        for p in [&nopath, &afile] {
+            let (code, stdout, stderr) = run_report(&fx, &with_json(&["report".as_ref(), p.as_os_str()], json));
+            assert_eq!(code, 1, "json={json} {p:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+            assert_eq!(fact(&stdout, "store.status", json).as_deref(), Some("no-store"), "{stdout}");
+            assert_private(&stdout, &canaries);
+            assert_private(&stderr, &canaries);
+        }
+    }
+
     for json in [false, true] {
         // A folder that is not a store: the other parts print, then exit 1.
         let (code, stdout, stderr) = run_report(&fx, &with_json(&["report".as_ref(), notastore.as_os_str()], json));

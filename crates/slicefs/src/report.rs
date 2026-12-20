@@ -1057,6 +1057,14 @@ mod tests {
         let bad = tempfile::TempDir::new().unwrap();
         std::fs::write(bad.path().join("ctl"), b"not a folder").unwrap();
         assert!(mounts_part(&app(), bad.path()).is_none(), "an unreadable lock is unknown");
+        // Checker fix W1 with a record: a `mounted.lock` that cannot be
+        // opened (a symlink to itself) is unknown, also when a record is there.
+        let looped = tempfile::TempDir::new().unwrap();
+        let ctl = looped.path().join("ctl");
+        std::fs::create_dir(&ctl).unwrap();
+        std::fs::write(ctl.join(format!("mount-{}.json", "1".repeat(32))), serde_json::to_vec(&crate::ctl::MountRecord::sample()).unwrap()).unwrap();
+        std::os::unix::fs::symlink("mounted.lock", ctl.join("mounted.lock")).unwrap();
+        assert!(mounts_part(&app(), looped.path()).is_none(), "an unreadable lock with a record is unknown");
         let (text, json) = mounts_forms(None);
         assert_eq!(text, "mounts: unknown\nmounts.scope: locked-only\n");
         assert_eq!(json["mounts"], serde_json::Value::Null);
@@ -1079,6 +1087,11 @@ mod tests {
         let full = MountRecord { workers: Some(4), workers_from: Some(WorkersFrom::Set), backend: Some(BackendWord::Fskit), fuse_t_version: Some("1.2.9".to_owned()), ..MountRecord::sample() };
         std::fs::write(dir.join(format!("mount-{}.json", "1".repeat(32))), serde_json::to_vec(&full).unwrap()).unwrap();
         std::fs::write(dir.join(format!("mount-{}.json", "2".repeat(32))), serde_json::to_vec(&MountRecord::sample()).unwrap()).unwrap();
+        let two = Report { mounts: mounts_part(&app(), tmp.path()), mounts_scope: MOUNTS_SCOPE, ..Report::default() };
+        let mut t = Text::default();
+        mounts_text(&mut t, &two);
+        assert!(t.0.starts_with("mounts: 2\nmounts.scope: locked-only\nmount.1.recorded: yes\n"), "{}", t.0);
+        assert!(t.0.lines().any(|l| l == "mount.2.recorded: yes"), "{}", t.0);
         std::fs::write(dir.join(format!("mount-{}.json", "3".repeat(32))), b"not json").unwrap();
         let r = Report { mounts: mounts_part(&app(), tmp.path()), mounts_scope: MOUNTS_SCOPE, ..Report::default() };
         let mut t = Text::default();
