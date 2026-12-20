@@ -7,6 +7,9 @@ The first section, `slicefs`, gives the commands and the global options. Each co
 For an explanation of the commands, with examples, read these pages:
 
 - [The user guide](README.md): the list of all pages.
+- [Quick start](quick-start.md): the first steps, with the real output of each command.
+- [Troubleshooting](troubleshooting.md): the messages of SliceFS, what they mean and what to do.
+- [Report a bug](reporting-bugs.md): how to report a bug, and what not to paste.
 - [Make a store](README.md#make-a-store-slicefs-store-create), [copy a directory tree into a store](README.md#copy-a-directory-tree-into-a-store-slicefs-seed), [store a tar archive](README.md#store-a-tar-archive-slicefs-import), [mount a store](README.md#mount-a-store-slicefs-mount), [unmount](README.md#unmount-slicefs-unmount), [look at a store](README.md#look-at-a-store-slicefs-stats) and [copy a store with another hash](README.md#copy-a-store-slicefs-rehash).
 - [Branches, tags and pins](roots.md): `slicefs root` and `slicefs pin`.
 - [Refs, leases, holds and journals](refs-overview.md).

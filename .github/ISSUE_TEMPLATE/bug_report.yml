@@ -8,6 +8,7 @@ body:
         Thank you for this report.
         Before you start, look for an open issue about the same problem.
         This page is public. Do not paste file names, paths, file data, passwords or keys.
+        Before you write the report, read the page Report a bug (https://github.com/o2alexanderfedin/slicefs/blob/main/docs/user/reporting-bugs.md). It gives the steps and tells you what not to paste.
   - type: textarea
     id: report
     attributes:
