@@ -32,9 +32,11 @@ time; a mount that still runs at the end of the page is an error. All steps
 together have a limit of 240 s; each wait is also cut to the time that is
 left. On SIGTERM (the outer `timeout -k 30 300` of run.sh) the runner stops
 the step, prints a FAIL line for it with the mount output so far, and cleans
-up. On a failure, the runner unmounts (`slicefs unmount --store ./store
-./mnt`, 15 s), kills the process group of the mount (then waits 10 s) and
-removes the temporary directory.
+up. On a failure, the runner unmounts with the store and the mount point of
+the page's mount command (`slicefs unmount --store STORE MNT`, 15 s; an
+error of it is a FAIL line), kills the process group of the mount (then
+waits 10 s) and removes the temporary directory (a path it cannot remove is
+a FAIL line).
 On success it prints one line and no mount output.
 
 Exit 0: every command ran and matched. Exit 1: a failure (the command, the
@@ -46,6 +48,7 @@ chains): it runs the commands of the page.
 """
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -151,6 +154,19 @@ def check_steps(text, steps):
     for word in ("slicefs mount ", "slicefs unmount "):
         if not any(c.startswith(word) for c, _, _ in steps):
             raise PageError("the page has no `%s` step" % word.strip())
+
+
+def unmount_args(mount_cmd):
+    """The `slicefs unmount` arguments for a `slicefs mount` command of the
+    page: its `--store` (when given) and its mount point (the last word)."""
+    words = shlex.split(mount_cmd)[2:]
+    store = None
+    for i, w in enumerate(words):
+        if w == "--store" and i + 1 < len(words):
+            store = words[i + 1]
+        elif w.startswith("--store="):
+            store = w[len("--store="):]
+    return ["unmount"] + (["--store", store] if store else []) + words[-1:]
 
 
 def trim(lines):
@@ -312,12 +328,17 @@ def run_page(binary, page):
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if mount is not None and mount[0].poll() is None:
+            # The paths of the page's own mount command, not fixed ones.
+            ucmd = unmount_args(mount[2])
             try:
-                subprocess.run(["bash", "-c", "slicefs unmount --store ./store ./mnt"], cwd=work, env=env,
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=CLEANUP_UNMOUNT_LIMIT)
+                u = subprocess.run([os.path.join(bindir, "slicefs")] + ucmd, cwd=work, env=env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   timeout=CLEANUP_UNMOUNT_LIMIT)
+                if u.returncode != 0:
+                    errs.append("cleanup: slicefs %s: exit %d: %s" % (
+                        " ".join(ucmd), u.returncode, " | ".join(lines_of(u.stdout))[:300]))
             except subprocess.TimeoutExpired:
-                pass
+                errs.append("cleanup: slicefs %s: no end after %d s" % (" ".join(ucmd), CLEANUP_UNMOUNT_LIMIT))
             try:
                 os.killpg(mount[0].pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -326,7 +347,13 @@ def run_page(binary, page):
                 mount[0].wait(timeout=CLEANUP_WAIT_LIMIT)
             except subprocess.TimeoutExpired:
                 pass
-        shutil.rmtree(tmp, ignore_errors=True)
+        left = []
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(tmp, onexc=lambda func, path, exc: left.append("%s (%s)" % (path, exc)))
+        else:
+            shutil.rmtree(tmp, onerror=lambda func, path, exc: left.append("%s (%s)" % (path, exc[1])))
+        if left:
+            errs.append("cleanup: cannot remove %d paths of the temporary directory, the first: %s" % (len(left), left[0]))
     return errs
 
 
@@ -361,6 +388,9 @@ def self_test():
         return None
     good_page = "```console\n$ slicefs mount --store ./s ./m\nok\n```\n\n```console\n$ slicefs unmount ./m\n```\n"
     expect("a good page", page_error(good_page), None)
+    expect("the cleanup unmount of a mount command", unmount_args("slicefs mount --workers 2 --store ./s ./m"),
+           ["unmount", "--store", "./s", "./m"])
+    expect("the cleanup unmount, --store=", unmount_args("slicefs mount --store=a/b mnt"), ["unmount", "--store", "a/b", "mnt"])
     expect("repro 1: console fences changed to sh", page_error(good_page.replace("```console", "```sh")) is not None, True)
     title = "```console title\n$ echo a\na\n```\n\n```console\n$ false\n```\n"
     expect("repro 2: a console fence with info text", [s[0] for s in parse_page(title)], ["echo a", "false"])
