@@ -1,12 +1,14 @@
 # Fact table of docs/user/troubleshooting.md
 
-Each message that troubleshooting.md quotes is copied from source code. Each
-row gives the source as path:line and a token: a literal part of the message
-within 2 lines of that line. CI runs
+Each message that troubleshooting.md quotes is a copy of a message in the
+source code. Each row gives the source as path:line and a token: a literal
+part of the source. CI runs
 `python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md`
-(the docs step of the macos job). When a message changes, or a cited line
-moves by more than 2 lines, the check fails: update the page and this table
-in the same pull request.
+(the docs step of the macos job). The check looks for the token in all of the
+cited file, not at one line. The token must occur exactly one time in the
+file. The line number is only a hint for people. When the token is at another
+line, the check prints a note and does not fail. When a message changes, the
+check fails. Then update the page and this table in the same pull request.
 
 ## Fact check
 

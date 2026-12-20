@@ -403,6 +403,31 @@ def check_index(root):
     return errs
 
 
+CONTINUATION = re.compile(r"\\\n[ \t]*")
+
+
+def source_text(path):
+    """The text of a source file with each string continuation joined, and the cut offsets.
+
+    A Rust string literal goes on to the next line after a `\\` at the end of
+    a line; the spaces at the start of the next line are not in the string.
+    So `\\`, the newline and those spaces are removed. `cuts` holds the offset
+    of each removal in the joined text (for the line number of a match).
+    """
+    raw, out, cuts, last = read(path), [], [], 0
+    for m in CONTINUATION.finditer(raw):
+        out.append(raw[last:m.start()])
+        cuts.append(sum(len(x) for x in out))
+        last = m.end()
+    out.append(raw[last:])
+    return "".join(out), cuts
+
+
+def line_at(text, cuts, offset):
+    """The line number in the file of an offset in the joined text."""
+    return text.count("\n", 0, offset) + 1 + sum(1 for c in cuts if c <= offset)
+
+
 def fact_rows(summary):
     text = read(summary)
     m = re.search(r"^## Fact check\s*$(.*?)(?=^## |\Z)", text, re.S | re.M)
@@ -426,13 +451,21 @@ def check_facts(summary, pages, root):
         if not os.path.isfile(disk):
             errs.append("row %s: %s is not a file" % (rid, path))
             continue
-        code = read(disk).split("\n")
-        if not 1 <= line <= len(code):
-            errs.append("row %s: line %d is out of range in %s" % (rid, line, path))
-            continue
-        near = "\n".join(code[max(0, line - 3):line + 2])
-        if token.strip("`") not in near:
-            errs.append("row %s: %s:%d does not hold the token %s" % (rid, path, line, token))
+        # The token is found by its text in the whole file, not at the cited
+        # line: an unrelated change above the line must not fail the check.
+        # It must occur once, so that a second copy of the text elsewhere
+        # cannot pass. The line number is a hint for people only.
+        text, cuts = source_text(disk)
+        tok = token.strip("`")
+        count = text.count(tok)
+        if count == 0:
+            errs.append("row %s: %s does not hold the token %s" % (rid, path, token))
+        elif count > 1:
+            errs.append("row %s: the token occurs %d times in %s; make it longer, so that it occurs once" % (rid, count, path))
+        else:
+            at = line_at(text, cuts, text.index(tok))
+            if abs(at - line) > 2:
+                print("NOTE row %s: the token is at %s:%d, the table says line %d" % (rid, path, at, line))
     for page in pages:
         mine = [r for r in rows if page.endswith(r[1].strip("`")) or r[1].strip("`").endswith(page)]
         print("%s: %d fact rows" % (page, len(mine)))
@@ -604,10 +637,21 @@ def selftest():
               "| 2 | docs/a.md | `--local-dir` | crates/slicefs-cli/src/cli.rs:1 | arg(long) |\n"
               "| 3 | docs/a.md | `--force` | crates/slicefs-cli/src/cli.rs:3 | --force |\n")
         expect("good facts", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), False)
-        write("S.md", read(os.path.join(root, "S.md")).replace("cli.rs:7", "cli.rs:20"))
-        expect("a cited line out of range", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), True)
-        write("S.md", read(os.path.join(root, "S.md")).replace("cli.rs:20", "cli.rs:1"))
-        expect("a token far from the line", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), True)
+        good_rows = read(os.path.join(root, "S.md"))
+        # The line number is a hint: a moved token only prints a note.
+        write("S.md", good_rows.replace("cli.rs:7", "cli.rs:20"))
+        expect("a cited line out of range (a note only)", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), False)
+        write("S.md", good_rows.replace("cli.rs:7", "cli.rs:1"))
+        expect("a token far from the line (a note only)", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), False)
+        write("S.md", good_rows.replace("| TOKEN |", "| TOKEN there |"))
+        expect("a token that is not in the file", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), True)
+        write("S.md", good_rows.replace("| TOKEN |", "| line |"))
+        expect("a token that occurs two or more times", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), True)
+        with open(os.path.join(root, "crates/slicefs-cli/src/m.rs"), "w") as f:
+            f.write('fn m() {\n    format!("first part, \\\n             second part {}")\n}\n')
+        write("S.md", good_rows + "| 4 | docs/a.md | c | crates/slicefs-cli/src/m.rs:2 | first part, second part {} |\n")
+        expect("a token across a string continuation", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), False)
+        write("S.md", good_rows)
         write("S.md", "## Fact check\n\n| id | page | claim | source | token |\n|---|---|---|---|---|\n"
               "| 1 | docs/a.md | c | crates/slicefs-cli/src/cli.rs:7 | TOKEN |\n")
         expect("too few rows", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), True)
