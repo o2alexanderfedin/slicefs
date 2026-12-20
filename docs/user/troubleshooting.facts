@@ -1,0 +1,23 @@
+# Fact table of docs/user/troubleshooting.md
+
+Each message that troubleshooting.md quotes is copied from source code. Each
+row gives the source as path:line and a token: a literal part of the message
+within 2 lines of that line. CI runs
+`python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md`
+(the docs step of the macos job). When a message changes, or a cited line
+moves by more than 2 lines, the check fails: update the page and this table
+in the same pull request.
+
+## Fact check
+
+| id | page | claim | source | token |
+|---|---|---|---|---|
+| F1 | docs/user/troubleshooting.md | the refusal of an older store format | crates/slicefs/src/header.rs:443 | store format {n} is not supported: this SliceFS reads format {known}, and no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md). |
+| F2 | docs/user/troubleshooting.md | this release reads format 11 | crates/slicefs/src/header.rs:52 | pub const FORMAT_NUMBER: u32 = 11; |
+| F3 | docs/user/troubleshooting.md | the refusal of a store with a FORMAT file | crates/slicefs/src/header.rs:418 | store format {n} in a FORMAT file is not supported: this SliceFS keeps the format in the store engine; no migration tool exists. |
+| F4 | docs/user/troubleshooting.md | the refusal of a newer store format | crates/slicefs/src/header.rs:455 | {store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only. |
+| F5 | docs/user/troubleshooting.md | the refusal of an unknown incompat feature | crates/slicefs/src/header.rs:465 | {store} uses the feature {name}, which needs SliceFS {release} or later. This SliceFS cannot open it. |
+| F6 | docs/user/troubleshooting.md | the line of a read-only mount of a ro_compat store | crates/slicefs/src/header.rs:471 | Mounting read-only: {store} uses the feature {name}, which needs SliceFS {release} or later to write. |
+| F7 | docs/user/troubleshooting.md | the refusal of a write on a ro_compat store | crates/slicefs/src/header.rs:478 | {store} uses the feature {name}, which needs SliceFS {release} or later to write. This SliceFS can only read it. |
+| F8 | docs/user/troubleshooting.md | `--hash` refused on a ro_compat mount | crates/slicefs/src/header.rs:484 | so the option --hash is refused. A store has one hash for all its life. |
+| F9 | docs/user/troubleshooting.md | a write log that needs a newer release | crates/slicefs/src/header.rs:490 | {store} has {n} request(s) in its write log. They must be replayed, but this SliceFS can only mount the store read-only (feature {name} needs SliceFS {release} or later). Mount it once with SliceFS {release} or later. |
