@@ -171,6 +171,7 @@ jobs:
           cargo build -q -p slicefs-cli
           python3 -I scripts/docs-check.py selftest
           python3 -I scripts/docs-check.py pages docs/user/*.md README.md
+          python3 -I scripts/docs-check.py index
           python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md
           python3 -I scripts/docs-check.py commands target/debug/slicefs
 

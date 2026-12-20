@@ -7,7 +7,9 @@ This page lists the pages of the user guide. It also tells you how to make a sto
 | Page | What it tells you |
 |---|---|
 | [Install SliceFS](install.md) | Install SliceFS with Homebrew, a `.deb` or `.rpm` package, the Docker image or an archive, and verify the release files. |
+| [Quick start](quick-start.md) | Make a store, mount it, copy files into it, see the dedup ratio, and unmount it. A check in CI (continuous integration) runs each command again and compares the output. |
 | This page | Make a store (`store create`), copy a directory tree into it (`seed`), store a tar archive (`import`), `mount`, `unmount`, `stats`, `rehash`, and S3 stores. |
+| [SliceFS commands](commands.md) | The help text of each command and each option. The text is the same as the output of `slicefs <command> --help`. |
 | [Branches, tags and pins](roots.md) | The `slicefs root` and `slicefs pin` commands, `slicefs root tar`, a mount of a ref, `slicefs gc` and the expiry of refs. |
 | [Refs, leases, holds and journals](refs-overview.md) | How writer leases, reader holds and local journals keep data safe. |
 | [Check a store with scrub](scrub.md) | `slicefs scrub` and what to do after it finds damage. |
@@ -15,6 +17,8 @@ This page lists the pages of the user guide. It also tells you how to make a sto
 | [The machine id](machine-id.md) | When a mount needs a machine id, and how to set one. |
 | [Status, crash guarantees and limits](limits.md) | What SliceFS promises, the limits, the platforms and the known issues. |
 | [Upgrade a store](upgrade.md) | The store format that this release reads, and what to do with an older store. |
+| [Troubleshooting](troubleshooting.md) | The messages for a mount that does not start, a busy unmount, FUSE-T problems and a refused store format. For each message: what it means and what to do. |
+| [Report a bug](reporting-bugs.md) | How to run `slicefs report`, how to keep the messages of a mount, and what not to paste into an issue. |
 
 ## Words on these pages
 

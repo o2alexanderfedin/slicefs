@@ -13,6 +13,9 @@ Run from the repository root: python3 -I scripts/docs-check.py MODE ARGS...
   stale PAGE...                   report only: the stale and the later terms (exit 0)
   commands [--write] BIN          docs/user/commands.md equals the --help text of BIN
                                   (with --write: make the block of the page again)
+  index                           the pages table of docs/user/README.md lists every
+                                  page of docs/user, each listed page exists, and
+                                  README.md links docs/user/README.md
 
 Python 3 standard library only. It reads files and runs `git` (and BIN for
 `commands`); no network.
@@ -377,6 +380,44 @@ def check_commands(root, binary, write):
     return ["%s is not equal to the --help text of %s" % (COMMANDS_PAGE, binary)]
 
 
+def check_index(root):
+    """The guide index: the pages table of docs/user/README.md is complete (GUIDE-05).
+
+    (1) each relative .md link of the section `## The pages` resolves to a file;
+    (2) each docs/user/*.md other than README.md is linked from that section;
+    (3) README.md has a link that resolves to docs/user/README.md.
+    """
+    index = "docs/user/README.md"
+    if not os.path.isfile(os.path.join(root, index)):
+        return ["%s is not there" % index]
+    errs, section, inside = [], [], False
+    for n, line, fenced in split(read(os.path.join(root, index))):
+        if not fenced and re.match(r"^## ", line):
+            inside = line.strip() == "## The pages"
+        elif inside:
+            section.append(line)
+    if not section:
+        errs.append("%s: no section `## The pages`" % index)
+    listed = set()
+    for _, target in links("\n".join(section)):
+        r = resolve(index, target, root)
+        if r is None or not r[0].endswith(".md"):
+            continue
+        if not os.path.isfile(os.path.join(root, r[0])):
+            errs.append("%s: the pages table links %s, which is not there" % (index, target))
+        listed.add(r[0])
+    pages = os.path.join(root, "docs", "user")
+    for name in sorted(os.listdir(pages)):
+        page = "docs/user/" + name
+        if name.endswith(".md") and name != "README.md" and page not in listed:
+            errs.append("%s is not in the pages table of %s" % (page, index))
+    readme = os.path.join(root, "README.md")
+    if not os.path.isfile(readme) or not any(
+            (r := resolve("README.md", t, root)) and r[0] == index for _, t in links(read(readme))):
+        errs.append("README.md has no link to %s" % index)
+    return errs
+
+
 def fact_rows(summary):
     text = read(summary)
     m = re.search(r"^## Fact check\s*$(.*?)(?=^## |\Z)", text, re.S | re.M)
@@ -664,6 +705,27 @@ def selftest():
         if not (len(dash) > 1 and dash[1].startswith(" " * 6 + "text") and not dash[1].startswith(" " * 7)):
             failed.append("wrap of a list line: %r" % dash)
         expect("a binary not named slicefs", check_commands(root, os.path.join(root, "bin"), False), True)
+    # index: the pages table of the guide.
+    with tempfile.TemporaryDirectory() as root:
+        os.makedirs(os.path.join(root, "docs/user"))
+
+        def put(name, text):
+            with open(os.path.join(root, name), "w") as f:
+                f.write(text)
+
+        table = "# G\n\n## The pages\n\n| Page | What |\n|---|---|\n| [A](a.md) | a |\n| This page | x |\n\n## Words\n\n[B](b.md)\n"
+        put("docs/user/README.md", table + "")
+        put("docs/user/a.md", "# A\n")
+        put("README.md", "# R\n\n[guide](docs/user/README.md)\n")
+        expect("a good index", check_index(root), False)
+        put("docs/user/README.md", table.replace("| [A](a.md) | a |", "| [A](a.md) | a |\n| [C](c.md) | c |"))
+        expect("a listed page that is not there", check_index(root), True)
+        put("docs/user/README.md", table)
+        put("docs/user/b.md", "# B\n")
+        expect("a page that is not listed (a link outside the table does not count)", check_index(root), True)
+        os.unlink(os.path.join(root, "docs/user/b.md"))
+        put("README.md", "# R\n\n[guide](docs/user/)\n")
+        expect("a README with no link to the guide index", check_index(root), True)
     # Too few arguments: the usage and exit 2, not a traceback.
     with open(os.devnull, "w") as null, contextlib.redirect_stdout(null):
         for argv in (["summary"], ["facts"], ["same-facts"], ["same-facts", "draft.md"],
@@ -706,6 +768,8 @@ def main(argv):
     elif mode == "stale":
         report_stale(rest, root)
         return 0
+    elif mode == "index":
+        errs = check_index(root)
     elif mode == "commands":
         write = "--write" in rest
         errs = check_commands(root, [a for a in rest if a != "--write"][0], write)
