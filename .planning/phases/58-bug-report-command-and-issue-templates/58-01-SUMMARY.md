@@ -160,6 +160,8 @@ stats.logical_bytes: 21510
 mounts: 0
 ```
 
+Note on `env.other: 3` in both samples: cargo puts the three `cargo:rustc-env` names of build.rs (`SLICEFS_GIT_COMMIT`, `SLICEFS_BUILD_TARGET`, `SLICEFS_BUILD_PROFILE`) into the environment of `cargo test` and `cargo run`. The binary that the test runs gets them from that environment. The same binary started outside cargo (`target/debug/slicefs report <store>`, no `SLICEFS_*` variable set) prints `env.set: none` and `env.other: 0`. An installed binary is not started by cargo, so it does not show these 3. The code does not change; plans 58-03 and 58-04 must not expect `env.other: 0` in a test that runs under cargo.
+
 ## Checks and gates
 
 | Check | Result |
@@ -180,7 +182,7 @@ mounts: 0
 
 ## TDD (Task 3)
 
-- RED (commit d5b12259): 8 unit tests in `report::tests`, with stub parsers. `cargo test -p slicefs --lib -- report::` exited 101: 7 failed on their assertions (for example `left: None, right: Some("3.14.0")` for `parse_helper_version`, `left: ("unknown", "unknown"), right: ("debian", "12")` for `parse_os_release`, and the FUSER_VERSION line `version = "0.19.0"` against `""`). `token_keeps_a_system_word_and_refuses_the_rest` passed, because `token` was already in Task 1. Semantic assessment: each target test ran and failed on its planned assertion, not on a build or a fixture fault. The GSD classifier (`check tdd-red-evidence`) has no adapter for the cargo test text format, so this record is by hand.
+- RED (commit d5b12259): 8 unit tests in `report::tests`, with stub parsers. `cargo test -p slicefs --lib -- report::` exited 101: 7 failed on their assertions (for example `left: None, right: Some("3.14.0")` for `parse_helper_version`, `left: ("unknown", "unknown"), right: ("debian", "12")` for `parse_os_release`, and the FUSER_VERSION line `version = "0.19.0"` against `""`). `token_keeps_a_system_word_and_refuses_the_rest` passed, because `token` was already in Task 1. Semantic assessment: each target test ran and failed on its planned assertion, not on a build or a fixture fault. `gsd_run check tdd-red-evidence` was run once on this RED output, after GREEN: it gave `INVALID_RED`, reason `invalid_record`, `report_errors: ["Unsupported report format"]`. The classifier has no adapter for the cargo test text format, so the RED record above is by hand.
 - GREEN (commit 4c4a0180): 8 passed.
 - REFACTOR: none.
 
@@ -211,6 +213,12 @@ mounts: 0
 - **Issue:** When the build script prints any `rerun-if-changed` line, cargo stops its default rerun on a change of the package. The script must still rerun when it changes itself.
 - **Fix:** The script prints `cargo:rerun-if-changed=build.rs` too.
 - **Commit:** 3cdc629f
+
+**5. [Process] TDD classifier not run before GREEN**
+- **Found during:** Task 3
+- **Issue:** `tdd.md` step 4 asks for a persisted RED record and a `check tdd-red-evidence` pass before GREEN. The check was run only after GREEN, and it refuses the cargo test format (`invalid_record`).
+- **Fix:** None possible without a cargo adapter in the classifier. The RED evidence is the by-hand record in the TDD section: 7 target tests failed on their planned assertions.
+- **Commit:** none
 
 ## Known Stubs
 

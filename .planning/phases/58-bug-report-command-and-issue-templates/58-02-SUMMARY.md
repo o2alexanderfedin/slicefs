@@ -97,6 +97,8 @@ The af:plain skill rewrote the human text of both forms. Keys, ids and commands 
 | feature_request.yml | proposal: "What SliceFS should do." | "What you want SliceFS to do." |
 | feature_request.yml | alternatives: "What you tried, or other ways that you thought of." | "What you tried, and other solutions that you thought of." |
 
+After the rewrite, the text was checked again against the af:writing-plainly rules (ASD-STE100: no "-ing" verb forms, no perfect tenses, no more than three nouns in a row). No sentence changed.
+
 ## Check outputs
 
 | Check | Output |
