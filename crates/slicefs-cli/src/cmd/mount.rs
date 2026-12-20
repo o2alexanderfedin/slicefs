@@ -54,6 +54,7 @@ pub fn options(command: Cmd, host: &HostConfig, json: bool) -> MountOptions {
         temp,
         branch: host.branch.clone(),
         local_dir: host.local_dir.clone(),
+        pools: host.pools,
         force_takeover,
         read_only,
         follow_interval_secs: follow_interval,

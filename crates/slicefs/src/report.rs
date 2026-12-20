@@ -1041,6 +1041,58 @@ mod tests {
         assert_eq!(json["mounts"], serde_json::json!([{ "recorded": "no" }]));
     }
 
+    /// PD-05 list form (Phases 60 and 61): two records under a held lock
+    /// give `mounts: 2` with every key of each, in the order of
+    /// [`MOUNT_KEYS`]; the same files with a free lock are stale and give
+    /// `mounts: 0`; a bad record keeps its place as `unreadable`.
+    #[test]
+    fn two_records_render_as_two_mounts_and_stale_ones_as_none() {
+        use crate::ctl::{BackendWord, MountRecord, WorkersFrom};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prepared = crate::ctl::prepare(&app(), tmp.path()).unwrap();
+        let dir = prepared.dir().to_path_buf();
+        let full = MountRecord { workers: Some(4), workers_from: Some(WorkersFrom::Set), backend: Some(BackendWord::Fskit), fuse_t_version: Some("1.2.9".to_owned()), ..MountRecord::sample() };
+        std::fs::write(dir.join(format!("mount-{}.json", "1".repeat(32))), serde_json::to_vec(&full).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("mount-{}.json", "2".repeat(32))), serde_json::to_vec(&MountRecord::sample()).unwrap()).unwrap();
+        std::fs::write(dir.join(format!("mount-{}.json", "3".repeat(32))), b"not json").unwrap();
+        let r = Report { mounts: mounts_part(&app(), tmp.path()), mounts_scope: MOUNTS_SCOPE, ..Report::default() };
+        let mut t = Text::default();
+        mounts_text(&mut t, &r);
+        let keys: Vec<&str> = t.0.lines().map(|l| l.split_once(": ").unwrap().0).collect();
+        let mut want = vec!["mounts".to_owned(), "mounts.scope".to_owned(), "mount.1.recorded".to_owned()];
+        want.extend(MOUNT_KEYS.iter().map(|k| format!("mount.1.{k}")));
+        want.push("mount.2.recorded".to_owned());
+        want.extend(MOUNT_KEYS.iter().filter(|k| !matches!(**k, "workers" | "workers_from" | "backend" | "fuse_t_version")).map(|k| format!("mount.2.{k}")));
+        want.push("mount.3.recorded".to_owned());
+        assert_eq!(keys, want, "{}", t.0);
+        assert_eq!(MOUNT_KEYS.len(), 24, "the mount key list of the plan");
+        for line in ["mounts: 3", "mount.1.workers: 4", "mount.1.workers_from: set", "mount.1.backend: fskit", "mount.1.fuse_t_version: 1.2.9", "mount.1.ref_kind: branch", "mount.1.access: read-write", "mount.1.fuse_options: fsname=slicefs,default_permissions", "mount.1.allow_other: no", "mount.1.wal_strategy: per-op", "mount.1.zstd_level: 3", "mount.1.branch: given", "mount.1.local_dir: default", "mount.1.pools: default", "mount.3.recorded: unreadable"] {
+            assert!(t.0.lines().any(|l| l == line), "no {line:?} in:\n{}", t.0);
+        }
+        let json: serde_json::Value = serde_json::from_str(&render_json(&r)).unwrap();
+        assert_eq!(json["mounts"][0]["workers"], 4);
+        assert_eq!(json["mounts"][0]["allow_other"], false);
+        assert_eq!(json["mounts"][0]["fuse_options"], serde_json::json!(["fsname=slicefs", "default_permissions"]));
+        assert!(json["mounts"][1].get("workers").is_none(), "a field with no value is left out");
+        drop(prepared);
+        assert!(mounts_part(&app(), tmp.path()).is_some_and(|m| m.is_empty()), "records under a free lock are stale");
+    }
+
+    #[test]
+    fn a_fuse_word_keeps_tokens_and_key_values_only() {
+        assert_eq!(fuse_word("fsname=slicefs"), "fsname=slicefs");
+        assert_eq!(fuse_word("backend=fskit"), "backend=fskit");
+        assert_eq!(fuse_word("ro"), "ro");
+        assert_eq!(fuse_word("fsname=/private/path"), "custom");
+        assert_eq!(fuse_word("a b"), "custom");
+        assert_eq!(fuse_word("a=b=c"), "custom");
+        let rec = crate::ctl::MountRecord { slicefs_version: "x/y".to_owned(), fuse_options: vec!["k=/v".to_owned()], ..crate::ctl::MountRecord::sample() };
+        let e = MountEntry::of(crate::ctl::RecordRead::Recorded(rec));
+        assert_eq!(e.options["slicefs_version"], "unknown", "a hostile record value is filtered at read");
+        assert_eq!(e.options["fuse_options"], serde_json::json!(["custom"]));
+        assert_eq!(MountEntry::of(crate::ctl::RecordRead::UnknownSchema).recorded, "unknown-schema");
+    }
+
     #[test]
     fn an_error_maps_to_its_kind_never_its_text() {
         let io = std::io::Error::new(std::io::ErrorKind::NotFound, "/private/path-canary");

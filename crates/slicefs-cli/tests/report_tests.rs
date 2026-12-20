@@ -418,8 +418,12 @@ fn report_lists_a_running_mount_without_private_data() {
     let canaries = canaries(&fx);
     let app = common::builder(slicefs::Config::builder().branch(BRANCH).build().unwrap()).build().unwrap();
     let args = slicefs_cli::mount::StartArgs { branch: Some(BRANCH.to_owned()), ..Default::default() };
-    let started = slicefs_cli::mount::start(&app, &fx.store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
+    let mut started = slicefs_cli::mount::start(&app, &fx.store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
     assert_eq!(record_files(&fx.store).len(), 1, "one record while the mount runs");
+    // What run_mount adds after the start: the workers (and on macOS the
+    // FUSE-T version).
+    started.record_run_facts(3, true, Some((1, 2, 9))).unwrap();
+    assert_eq!(record_files(&fx.store).len(), 1, "the rewrite keeps one record");
     let report = ["report".as_ref(), fx.store.as_os_str(), "--branch".as_ref(), BRANCH.as_ref()];
     for json in [false, true] {
         let (code, stdout, stderr) = run_report(&fx, &with_json(&report, json));
@@ -441,6 +445,9 @@ fn report_lists_a_running_mount_without_private_data() {
             assert_eq!(value(&stdout, "mount.1.access"), Some("read-write"), "{stdout}");
             assert!(value(&stdout, "mount.1.fuse_options").is_some_and(|o| o.split(',').any(|w| w == "fsname=slicefs")), "{stdout}");
             assert_eq!(value(&stdout, "stats.mounted"), Some("yes"), "{stdout}");
+            for (key, want) in [("mount.1.ref_kind", "branch"), ("mount.1.workers", "3"), ("mount.1.workers_from", "set"), ("mount.1.branch", "given"), ("mount.1.local_dir", "default"), ("mount.1.backend", "fskit"), ("mount.1.fuse_t_version", "1.2.9")] {
+                assert_eq!(value(&stdout, key), Some(want), "{key}:\n{stdout}");
+            }
             assert_lines(&stdout);
         }
         assert_private(&stdout, &canaries);

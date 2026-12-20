@@ -542,14 +542,47 @@ pub fn build_mount_options(
 
 // ── Mount record ──────────────────────────────────────────────────────────────
 
-/// The record of the options of a mount (PD-05): typed values only.
-fn mount_record(writable: bool, config: &Config) -> crate::ctl::MountRecord {
-    use crate::ctl::AccessWord;
+/// The record of the options of a mount (PD-05): typed values only. The
+/// run fields (`workers`, `backend`, `fuse_t_version`) are `None`:
+/// [`Started::record_run_facts`] fills them.
+fn mount_record(args: &StartArgs, writable: bool, ref_kind: crate::ctl::RefKindWord, config: &Config) -> crate::ctl::MountRecord {
+    use crate::ctl::{AccessWord, BranchFrom, LocalDirFrom, PoolsWord, WalWord};
+    let wal_strategy = match parse_wal_config(args.wal_strategy.as_deref()) {
+        WalConfig::PerOp => WalWord::PerOp,
+        WalConfig::FlushOnFsync => WalWord::FlushOnFsync,
+        WalConfig::Periodic { .. } => WalWord::Periodic,
+        WalConfig::NoWal => WalWord::NoWal,
+    };
     crate::ctl::MountRecord {
         schema: crate::ctl::RECORD_SCHEMA,
         slicefs_version: env!("CARGO_PKG_VERSION").to_owned(),
+        ref_kind,
         access: if writable { AccessWord::ReadWrite } else { AccessWord::ReadOnly },
         fuse_options: fuse_option_words(config),
+        allow_other: args.allow_other,
+        workers: None,
+        workers_from: None,
+        wal_strategy,
+        commit_interval_secs: args.commit_interval_secs,
+        gc_interval_secs: args.gc_interval_secs,
+        zstd_level: args.zstd_level,
+        dirty_budget_bytes: args.dirty.budget as u64,
+        dirty_limit_bytes: args.dirty.limit as u64,
+        dirty_idle_secs: args.dirty.idle_secs,
+        dirty_expire_secs: args.dirty.expire_secs,
+        meta_cache_bytes: args.meta_cache_size.unwrap_or(NODE_CACHE_BYTES) as u64,
+        tar: args.tar,
+        temp: args.temp,
+        force_takeover: args.force_takeover,
+        branch: if args.branch.is_some() { BranchFrom::Given } else { BranchFrom::Host },
+        local_dir: if args.local_dir.is_some() { LocalDirFrom::Given } else { LocalDirFrom::Default },
+        pools: match args.pools {
+            Some(true) => PoolsWord::On,
+            Some(false) => PoolsWord::Off,
+            None => PoolsWord::Default,
+        },
+        backend: None,
+        fuse_t_version: None,
     }
 }
 
@@ -705,6 +738,10 @@ pub struct StartArgs {
     /// `--local-dir`: the directory that holds the write log of the branch
     /// (`None`: `local` in the store directory).
     pub local_dir: Option<std::path::PathBuf>,
+    /// The `pools` key of the config (`None`: not set, on). Only the record
+    /// of the mount uses it ([`crate::ctl::MountRecord`]); the services of
+    /// the `App` apply the key.
+    pub pools: Option<bool>,
     /// `--force-takeover`: take the branch at once from the writer that has
     /// its lease. That writer loses the data that no commit has.
     pub force_takeover: bool,
@@ -821,7 +858,7 @@ pub struct Started {
     /// (PD-05; `slicefs report` lists it). `None` when the mount took no
     /// `ctl/` lock or the write failed. [`Started::stop`] removes it before it
     /// frees `ctl_lock`.
-    mount_record: Option<std::path::PathBuf>,
+    mount_record: Option<(std::path::PathBuf, crate::ctl::MountRecord)>,
 }
 
 /// What [`Started::stop`] did. The caller may ignore it: a mount that is not
@@ -977,6 +1014,8 @@ pub fn start<A: MountServices>(
     // A mount of one fixed commit (a tag or a pin): the kernel may keep all
     // that it read (OBJ-05, `SliceFsFilesystem::set_fixed`).
     let mut fixed = false;
+    // The kind of the ref that the mount opens, for its record (PD-05).
+    let mut ref_kind = crate::ctl::RefKindWord::Branch;
     // `--tar`: the file system of the tar view (no tree file system is served).
     let mut tar: Option<crate::tar::mount::TarViewFs> = None;
     let mut temp: Option<metadata::names::RefInfo> = None;
@@ -1005,6 +1044,12 @@ pub fn start<A: MountServices>(
             if let Some(line) = target.line() {
                 println!("{line}");
             }
+            ref_kind = match &target {
+                crate::mount_target::Target::Held(info) if info.kind == metadata::names::RefKind::Pin => crate::ctl::RefKindWord::Pin,
+                crate::mount_target::Target::Held(_) => crate::ctl::RefKindWord::Tag,
+                crate::mount_target::Target::Temp(_) => crate::ctl::RefKindWord::Temp,
+                crate::mount_target::Target::Host | crate::mount_target::Target::Branch(_) => crate::ctl::RefKindWord::Branch,
+            };
             // A tag or a pin: a reader of its commit (`Reader::open_tag` with a
             // hold, in `store_io_read_tag`) that the renew thread keeps. No
             // writer, no journal and no write log.
@@ -1281,9 +1326,9 @@ pub fn start<A: MountServices>(
     // stops the threads above, so a failed start leaves no thread. The
     // record of the mount options goes into `ctl/` first (PD-05).
     if let Some(prepared) = ctl {
-        let rec = mount_record(mount_writable, &started.config);
+        let rec = mount_record(args, mount_writable, ref_kind, &started.config);
         match crate::ctl::write_mount_record(prepared.dir(), &rec) {
-            Ok(path) => started.mount_record = Some(path),
+            Ok(path) => started.mount_record = Some((path, rec)),
             Err(e) => eprintln!("[{}] WARNING: cannot write the mount record into ctl/ ({}); slicefs report shows this mount with no options", ts(), e.kind()),
         }
         match crate::ctl::start_server(app, &started.fs, store_path, prepared) {
@@ -1298,6 +1343,21 @@ pub fn start<A: MountServices>(
 }
 
 impl Started {
+    /// Add the facts of the run to the record of the mount (PD-05): the
+    /// worker count and whether `--workers` set it, and on macOS the FUSE-T
+    /// version `(a, b, c)` with the backend `fskit`. `run_mount` calls it after
+    /// [`start`]; a program that embeds SliceFS and serves the session itself
+    /// may call it too. A mount with no record does nothing.
+    ///
+    /// # Errors
+    ///
+    /// The record cannot be written again.
+    pub fn record_run_facts(&mut self, workers: usize, workers_set: bool, fuse_t: Option<(u32, u32, u32)>) -> std::io::Result<()> {
+        // RED stub (58-04 Task 2).
+        let _ = (workers, workers_set, fuse_t);
+        Ok(())
+    }
+
     /// The follower of a read-only mount that polls for new commits (`None`:
     /// every other mount). A test calls [`crate::follow::Follower::poll_now`].
     pub fn follower(&self) -> Option<&crate::follow::Follower> {
@@ -1372,7 +1432,7 @@ impl Started {
         drop(reader_lock);
         // The record goes while the lock is still held: a report never sees
         // the record of a mount that ended.
-        if let Some(path) = mount_record {
+        if let Some((path, _)) = mount_record {
             crate::ctl::remove_mount_record(&path);
         }
         drop(ctl_lock);
@@ -2054,6 +2114,75 @@ mod tests {
     /// [`start`] on the services of [`knowing`]: the flag does not count.
     fn start_known(store: &Path, args: &StartArgs) -> Result<Started, Box<dyn std::error::Error>> {
         start(&knowing(), store, args, None)
+    }
+
+    /// PD-05: the FUSE options of a mount as words. FSName and a CUSTOM
+    /// `k=v` keep their values when they are tokens; another value gives
+    /// `custom`; the ACL adds `allow_other` or `allow_root`.
+    #[test]
+    fn the_fuse_options_of_a_record_are_words() {
+        let mut cfg = Config::default();
+        cfg.mount_options = vec![
+            MountOption::FSName("slicefs".to_owned()),
+            MountOption::CUSTOM("backend=fskit".to_owned()),
+            MountOption::CUSTOM("a value with spaces".to_owned()),
+            MountOption::Subtype("x/y".to_owned()),
+        ];
+        cfg.acl = SessionACL::All;
+        assert_eq!(fuse_option_words(&cfg), ["fsname=slicefs", "backend=fskit", "custom", "custom", "allow_other"]);
+        cfg.mount_options.clear();
+        cfg.acl = SessionACL::RootAndOwner;
+        assert_eq!(fuse_option_words(&cfg), ["allow_root"]);
+        let all = [
+            (MountOption::AutoUnmount, "auto_unmount"),
+            (MountOption::DefaultPermissions, "default_permissions"),
+            (MountOption::Dev, "dev"),
+            (MountOption::NoDev, "nodev"),
+            (MountOption::Suid, "suid"),
+            (MountOption::NoSuid, "nosuid"),
+            (MountOption::RO, "ro"),
+            (MountOption::RW, "rw"),
+            (MountOption::Exec, "exec"),
+            (MountOption::NoExec, "noexec"),
+            (MountOption::Atime, "atime"),
+            (MountOption::NoAtime, "noatime"),
+            (MountOption::DirSync, "dirsync"),
+            (MountOption::Sync, "sync"),
+            (MountOption::Async, "async"),
+        ];
+        for (o, w) in all {
+            assert_eq!(option_word(&o), w);
+        }
+    }
+
+    /// PD-05: the record takes the setup values of the mount and never a
+    /// name: the branch and the journal folder as given or not.
+    #[test]
+    fn the_record_has_the_setup_values_and_no_names() {
+        use crate::ctl::{AccessWord, BranchFrom, LocalDirFrom, PoolsWord, RefKindWord, WalWord};
+        let args = StartArgs {
+            allow_other: true,
+            wal_strategy: Some("no-wal".to_owned()),
+            commit_interval_secs: 7,
+            gc_interval_secs: 9,
+            zstd_level: 5,
+            meta_cache_size: Some(1 << 20),
+            branch: Some("branch-canary-Z1".to_owned()),
+            local_dir: Some(std::path::PathBuf::from("/tmp/localdir-canary")),
+            pools: Some(false),
+            temp: true,
+            ..StartArgs::default()
+        };
+        let rec = mount_record(&args, false, RefKindWord::Temp, &build_mount_options(false, true, None));
+        assert_eq!((rec.access, rec.ref_kind, rec.wal_strategy), (AccessWord::ReadOnly, RefKindWord::Temp, WalWord::NoWal));
+        assert_eq!((rec.branch, rec.local_dir, rec.pools), (BranchFrom::Given, LocalDirFrom::Given, PoolsWord::Off));
+        assert_eq!((rec.commit_interval_secs, rec.gc_interval_secs, rec.zstd_level, rec.meta_cache_bytes), (7, 9, 5, 1 << 20));
+        assert!(rec.allow_other && rec.temp && !rec.tar);
+        let text = String::from_utf8(serde_json::to_vec(&rec).unwrap()).unwrap();
+        assert!(!text.contains("canary") && !text.contains('/'), "{text}");
+        let rec = mount_record(&StartArgs { wal_strategy: Some("periodic".to_owned()), pools: Some(true), ..StartArgs::default() }, true, RefKindWord::Branch, &Config::default());
+        assert_eq!((rec.wal_strategy, rec.pools, rec.branch, rec.local_dir), (WalWord::Periodic, PoolsWord::On, BranchFrom::Host, LocalDirFrom::Default));
+        assert_eq!(mount_record(&StartArgs { wal_strategy: Some("flush-on-fsync".to_owned()), ..StartArgs::default() }, true, RefKindWord::Pin, &Config::default()).wal_strategy, WalWord::FlushOnFsync);
     }
 
     /// The start values of these tests: the commit timer with a short
