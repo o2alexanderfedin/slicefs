@@ -167,6 +167,9 @@ fn report_has_no_private_data() {
     println!("{stdout}");
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(stdout.lines().next(), Some("report: 1"), "{stdout}");
+    let commit = value(&stdout, "slicefs.commit").unwrap_or_else(|| panic!("no slicefs.commit line:\n{stdout}"));
+    assert!(commit == "unknown" || ((7..=40).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))), "{stdout}");
+    assert!(value(&stdout, "slicefs.target").is_some_and(|t| !t.is_empty()), "{stdout}");
     assert_eq!(value(&stdout, "store.status"), Some("ok"), "{stdout}");
     number(&stdout, "store.format");
     assert!(number(&stdout, "stats.logical_bytes") > 0, "{stdout}");

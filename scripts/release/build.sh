@@ -34,6 +34,14 @@ features=$(release_features)
 [ -n "$features" ] || die "no feature list in scripts/release/features.txt"
 
 cd "$REPO_ROOT"
+# The commit that `slicefs report` prints (crates/slicefs-cli/build.rs): set
+# here from the checkout, so the build records it also where the build script
+# cannot read the git folder. When git fails here, the variable stays unset and
+# the build script records what it finds itself (or `unknown`).
+if commit=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null); then
+  export SLICEFS_GIT_COMMIT="$commit"
+  echo "build.sh: SLICEFS_GIT_COMMIT=$SLICEFS_GIT_COMMIT" >&2
+fi
 cargo +"$RUST_STABLE" build --release --locked -p slicefs-cli --bin slicefs \
   --target "$target" --features "$features" </dev/null >&2
 

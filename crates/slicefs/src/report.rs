@@ -36,6 +36,15 @@ const MAX_TOKEN: usize = 64;
 pub struct BuildInfo {
     /// The version of the package, for example `2.7.0`.
     pub version: &'static str,
+    /// The git commit of the build (hex digits), or `unknown`.
+    pub commit: &'static str,
+    /// The Rust target of the build, for example `aarch64-apple-darwin`.
+    pub target: &'static str,
+    /// The cargo profile of the build: `debug` or `release`.
+    pub profile: &'static str,
+    /// The cargo features of the build that change what it can do, for
+    /// example `s3`.
+    pub features: Vec<&'static str>,
 }
 
 /// The facts of the machine that the report prints. Each value is already a
@@ -100,6 +109,10 @@ pub fn build_report(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Pat
     let mut r = Report::default();
     r.put("report", REPORT_FORMAT.to_string());
     r.put("slicefs.version", token(build.version));
+    r.put("slicefs.commit", token(build.commit));
+    r.put("slicefs.target", token(build.target));
+    r.put("slicefs.profile", token(build.profile));
+    r.put("slicefs.features", word_list(build.features.iter().map(|f| token(f))));
     r.put("kernel.release", probe.kernel_release());
     store_lines(app, store, &mut r);
     r.put("mounts", if crate::ctl::mount_live(app, store) { "1" } else { "0" });
@@ -134,6 +147,12 @@ fn store_lines(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, r:
         }
         Err(_) => r.put("stats.status", "error"),
     }
+}
+
+/// The words of `words` joined with `,`, or `none` when there is none.
+fn word_list(words: impl Iterator<Item = String>) -> String {
+    let words: Vec<String> = words.collect();
+    if words.is_empty() { "none".to_owned() } else { words.join(",") }
 }
 
 /// The text of `report`: one `key: value` line for each fact.

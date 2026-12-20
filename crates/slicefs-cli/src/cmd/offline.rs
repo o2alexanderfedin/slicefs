@@ -69,7 +69,13 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             }
         }
         Cmd::Report { store } => {
-            let build = slicefs::report::BuildInfo { version: env!("CARGO_PKG_VERSION") };
+            let build = slicefs::report::BuildInfo {
+                version: env!("CARGO_PKG_VERSION"),
+                commit: env!("SLICEFS_GIT_COMMIT"),
+                target: env!("SLICEFS_BUILD_TARGET"),
+                profile: env!("SLICEFS_BUILD_PROFILE"),
+                features: if cfg!(feature = "s3") { vec!["s3"] } else { Vec::new() },
+            };
             if let Err(e) = slicefs::report::run_report(app, &store, &build, &slicefs::report::HostProbe) {
                 fail(json, "report", &e, 1);
             }
