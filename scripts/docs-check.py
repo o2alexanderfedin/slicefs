@@ -518,7 +518,15 @@ def check_quotes(page, text, mine, by_id):
     quoted row has a block on the page."""
     errs, quoted = [], []
     if not any(row[5].startswith("quoted") for row in mine):
-        return errs  # a page with no quoted message (only facts in prose)
+        # A page with facts in prose only. A `text` block there would be a
+        # quote that nothing compares: a table with no column quote must not
+        # turn the comparison off.
+        try:
+            texts = [n for n, info, _ in fences(text) if info in QUOTE_INFO]
+        except ValueError as e:
+            return ["%s: %s" % (page, e)]
+        return ["%s:%d: a `text` block (a quoted message), but the fact table has no quoted row" % (page, n)
+                for n in texts]
     for row in mine:
         if not row[5].startswith("quoted"):
             continue
@@ -797,6 +805,9 @@ def selftest():
         expect("a fence info that the check does not know", facts(), True)
         write("docs/a.md", quote_page + "\n```text\nsome other message\n```\n")
         expect("a block that matches no row", facts(), True)
+        write("S.md", good_rows)  # five columns: no quoted row
+        write("docs/a.md", quote_page)
+        expect("text blocks with a table that has no quoted row", facts(), True)
         write("S.md", quote_rows.replace("quoted: 11 (Q2)", "quoted: 12 (Q2)"))
         write("docs/a.md", quote_page.replace("reads format 11", "reads format 12"))
         expect("a value that is not in the token of its row", facts(), True)
