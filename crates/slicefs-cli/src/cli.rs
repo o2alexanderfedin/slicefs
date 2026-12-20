@@ -566,6 +566,10 @@ pub enum Cmd {
     /// the line `config.status` is `invalid` or `unreadable`. The report does
     /// not show the value or the path.
     ///
+    /// The stats part has a time limit of 2 minutes. When the limit is
+    /// reached, or when the stats part fails, the line `stats.status` is
+    /// `timeout` or `error`, and the report shows the other facts.
+    ///
     /// Some mounts are not in the list of mounts: a mount with `--read-only`,
     /// a follow mount, and a mount of a store that this release can only
     /// read. The line `mounts.scope: locked-only` tells you this.

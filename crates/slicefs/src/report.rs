@@ -433,10 +433,11 @@ pub struct Flags {
 /// The `stats.*` facts.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StatsPart {
-    /// `ok`, `skipped` or `error`.
+    /// `ok`, `skipped`, `error`, or `timeout` (the walk did not end within
+    /// [`STATS_LIMIT`]).
     pub status: &'static str,
-    /// The kind of the error in kebab case (for example `not-found`), or
-    /// `other`; only with `error`.
+    /// The kind of the error in kebab case (for example `not-found`),
+    /// `panic`, or `other`; only with `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// The numbers; only with `ok`.
@@ -565,12 +566,24 @@ pub struct Inputs<'a> {
     pub branch_given: bool,
     /// The word of the config load: `ok`, `invalid` or `unreadable`.
     pub config_status: &'static str,
+    /// The clock of the time limit of the stats walk (the clock of the
+    /// `App`; a test gives one that it moves).
+    pub clock: std::sync::Arc<dyn crate::Clock>,
+    /// The time limit of the stats walk ([`STATS_LIMIT`]).
+    pub stats_limit: std::time::Duration,
 }
+
+/// The time limit of the stats walk of a report: after it, the report
+/// prints `stats.status: timeout` and the other parts.
+pub const STATS_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The report of `store`: the build, the machine, the store and its stats,
 /// and the mounts. A part that fails gives a fixed word; it never stops the
 /// other parts.
-pub fn build_report(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, inputs: &Inputs<'_>) -> Report {
+pub fn build_report<A>(app: &A, store: &Path, inputs: &Inputs<'_>) -> Report
+where
+    A: StoreOpener + HostPlaces + Hashers + Clone + Send + 'static,
+{
     let b = inputs.build;
     let mut r = Report {
         report: REPORT_FORMAT,
@@ -588,7 +601,7 @@ pub fn build_report(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Pat
     r.config = ConfigPart { status: config_word(inputs.config_status) };
     r.store = store_part(app, store);
     r.no_store = r.store.status == "no-store";
-    r.stats = stats_part(app, store, &r.store, inputs.branch_given);
+    r.stats = stats_part(app, store, &r.store, inputs.branch_given, &inputs.clock, inputs.stats_limit);
     r.mounts = if r.no_store { Some(Vec::new()) } else { mounts_part(app, store) };
     r
 }
@@ -706,26 +719,88 @@ fn settings(app: &impl StoreOpener, h: Option<&crate::header::Header>) -> Settin
 }
 
 /// The stats part: the numbers of `slicefs stats`, only when the store
-/// opens (not refused, not unreadable, a store).
-fn stats_part(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, part: &StorePart, branch_given: bool) -> StatsPart {
+/// opens (not refused, not unreadable, a store). The walk runs on its own
+/// thread with the time limit `limit` of `clock` (review WR-03).
+fn stats_part<A>(app: &A, store: &Path, part: &StorePart, branch_given: bool, clock: &std::sync::Arc<dyn crate::Clock>, limit: std::time::Duration) -> StatsPart
+where
+    A: StoreOpener + HostPlaces + Hashers + Clone + Send + 'static,
+{
     if part.header.as_ref().is_none_or(|h| h.access == "refused") {
         return StatsPart { status: "skipped", ..StatsPart::default() };
     }
-    stats_walk(branch_given, |sink| crate::stats::store_stats_with(app, store, sink, &mut || {}))
+    let (app, store) = (app.clone(), store.to_path_buf());
+    stats_walk(branch_given, clock, limit, move |sink| crate::stats::store_stats_with(&app, &store, sink, &mut || {}))
+}
+
+/// The end of the stats walk, from its thread.
+enum WalkEnd {
+    Done(crate::stats::StoreStats),
+    /// The word of the error ([`error_word`]).
+    Failed(String),
+    Panicked,
+}
+
+thread_local! {
+    /// True on the thread of the stats walk: the panic hook of the report
+    /// prints nothing there (the text of a panic can name a path).
+    static QUIET_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Install, once, a panic hook that prints nothing on a thread with
+/// [`QUIET_PANIC`] and calls the hook before it on every other thread.
+fn quiet_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !QUIET_PANIC.with(std::cell::Cell::get) {
+                before(info);
+            }
+        }));
+    });
 }
 
 /// The stats part of one run of `walk`. `walk` gets the lease sink of the
 /// report: a sink that counts the lines and drops their text, so no lease
-/// line reaches stderr (review WR-02).
-fn stats_walk(branch_given: bool, walk: impl FnOnce(crate::lease::Sink) -> Result<crate::stats::StoreStats, Box<dyn std::error::Error>>) -> StatsPart {
+/// line reaches stderr (review WR-02). It runs on the thread `report-stats`
+/// (review WR-03): a panic there gives `stats.status: error` and
+/// `stats.error: panic`, with no panic text; a walk that has not ended after
+/// `limit` of `clock` gives `stats.status: timeout`, and the report goes on
+/// (the walk thread ends with the process).
+fn stats_walk<W>(branch_given: bool, clock: &std::sync::Arc<dyn crate::Clock>, limit: std::time::Duration, walk: W) -> StatsPart
+where
+    W: FnOnce(crate::lease::Sink) -> Result<crate::stats::StoreStats, Box<dyn std::error::Error>> + Send + 'static,
+{
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let count = std::sync::Arc::new(AtomicUsize::new(0));
-    let seen = std::sync::Arc::clone(&count);
-    let sink: crate::lease::Sink = std::sync::Arc::new(move |_line: &str| {
+    use std::sync::{Arc, Mutex, PoisonError};
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&count);
+    let sink: crate::lease::Sink = Arc::new(move |_line: &str| {
         seen.fetch_add(1, Ordering::Relaxed);
     });
-    match walk(sink) {
-        Ok(s) => StatsPart {
+    quiet_panic_hook();
+    let ended = crate::stop::StopSignal::with_clock(Arc::clone(clock));
+    let slot = Arc::new(Mutex::new(None::<WalkEnd>));
+    let (signal, out) = (Arc::clone(&ended), Arc::clone(&slot));
+    let spawned = std::thread::Builder::new().name("report-stats".into()).spawn(move || {
+        QUIET_PANIC.with(|q| q.set(true));
+        let end = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| walk(sink))) {
+            Ok(Ok(s)) => WalkEnd::Done(s),
+            Ok(Err(e)) => WalkEnd::Failed(error_word(e.as_ref())),
+            Err(_) => WalkEnd::Panicked,
+        };
+        *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(end);
+        signal.stop();
+    });
+    if spawned.is_err() {
+        return StatsPart { status: "error", error: Some("other".to_owned()), numbers: None };
+    }
+    if !ended.wait(limit) {
+        return StatsPart { status: "timeout", ..StatsPart::default() };
+    }
+    let end = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    match end {
+        Some(WalkEnd::Done(s)) => StatsPart {
             status: "ok",
             error: None,
             numbers: Some(StatsNumbers {
@@ -745,7 +820,8 @@ fn stats_walk(branch_given: bool, walk: impl FnOnce(crate::lease::Sink) -> Resul
                 lease_warnings: count.load(Ordering::Relaxed),
             }),
         },
-        Err(e) => StatsPart { status: "error", error: Some(error_word(e.as_ref())), numbers: None },
+        Some(WalkEnd::Failed(word)) => StatsPart { status: "error", error: Some(word), numbers: None },
+        Some(WalkEnd::Panicked) | None => StatsPart { status: "error", error: Some("panic".to_owned()), numbers: None },
     }
 }
 
@@ -944,7 +1020,10 @@ impl std::error::Error for ReportError {}
 /// # Errors
 ///
 /// [`ReportError::NoStore`] when `store` is not a SliceFS store.
-pub fn run_report(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, inputs: &Inputs<'_>, json: bool) -> Result<(), ReportError> {
+pub fn run_report<A>(app: &A, store: &Path, inputs: &Inputs<'_>, json: bool) -> Result<(), ReportError>
+where
+    A: StoreOpener + HostPlaces + Hashers + Clone + Send + 'static,
+{
     let report = build_report(app, store, inputs);
     if json {
         println!("{}", render_json(&report));
@@ -1171,7 +1250,10 @@ mod tests {
         let clock = storage_engine::ManualClock::new();
         let app = crate::App::builder(config()).clock(clock.clone()).build().unwrap();
         let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let part = stats_walk(true, |sink| {
+        let walk_clock: std::sync::Arc<dyn crate::Clock> = clock.clone();
+        let (walk_lines, walk_store) = (std::sync::Arc::clone(&lines), store.clone());
+        let part = stats_walk(true, &walk_clock, std::time::Duration::MAX, move |sink| {
+            let (lines, store) = (walk_lines, walk_store);
             // The sink of the report, and a copy of each line for the check.
             let log = std::sync::Arc::clone(&lines);
             let tee: crate::lease::Sink = std::sync::Arc::new(move |l: &str| {
@@ -1193,6 +1275,58 @@ mod tests {
         let mut t = Text::default();
         stats_text(&mut t, &part);
         assert!(t.0.contains("stats.lease_warnings: 1\n") && !t.0.contains(branch), "{}", t.0);
+    }
+
+    /// Review WR-03: a walk that panics gives `stats.status: error` and
+    /// `stats.error: panic`; a walk that does not end within the limit of
+    /// the injected clock gives `stats.status: timeout`, and the report goes
+    /// on. No real time passes: the limit is zero, or a `ManualClock` moves.
+    #[test]
+    fn a_stats_walk_that_panics_or_hangs_gives_a_word() {
+        let system: std::sync::Arc<dyn crate::Clock> = std::sync::Arc::new(crate::SystemClock::default());
+        let part = stats_walk(false, &system, std::time::Duration::MAX, |_| panic!("/private/path-canary"));
+        assert_eq!((part.status, part.error.as_deref()), ("error", Some("panic")), "{part:?}");
+        let mut t = Text::default();
+        stats_text(&mut t, &part);
+        assert_eq!(t.0, "stats.status: error\nstats.error: panic\n");
+        let part = stats_walk(false, &system, std::time::Duration::MAX, |_| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "/private/path-canary").into()));
+        assert_eq!((part.status, part.error.as_deref()), ("error", Some("not-found")), "{part:?}");
+        // A walk that hangs until the test lets it go.
+        let hang = || {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let walk = move |_: crate::lease::Sink| -> Result<crate::stats::StoreStats, Box<dyn std::error::Error>> {
+                let _ = wait.recv();
+                Err("let go".into())
+            };
+            (go, walk)
+        };
+        let (go, walk) = hang();
+        let part = stats_walk(false, &system, std::time::Duration::ZERO, walk);
+        assert_eq!((part.status, part.error.as_deref(), part.numbers.is_none()), ("timeout", None, true), "{part:?}");
+        let mut t = Text::default();
+        stats_text(&mut t, &part);
+        assert_eq!(t.0, "stats.status: timeout\n");
+        drop(go);
+        // The limit is on the injected clock: 30 s of a ManualClock pass.
+        let manual = storage_engine::ManualClock::new();
+        let clock: std::sync::Arc<dyn crate::Clock> = manual.clone();
+        let (go, walk) = hang();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || tx.send(stats_walk(false, &clock, std::time::Duration::from_secs(30), walk).status).unwrap());
+        // Move the clock only once the report waits on it (its deadline shows).
+        while manual.next_deadline().is_none() {
+            std::thread::yield_now();
+        }
+        let got = std::cell::RefCell::new(None);
+        manual.advance_until(std::time::Duration::from_secs(1), std::time::Duration::from_secs(120), || {
+            if got.borrow().is_none() {
+                *got.borrow_mut() = rx.try_recv().ok();
+            }
+            got.borrow().is_some()
+        });
+        assert_eq!(got.into_inner(), Some("timeout"));
+        runner.join().unwrap();
+        drop(go);
     }
 
     #[test]
