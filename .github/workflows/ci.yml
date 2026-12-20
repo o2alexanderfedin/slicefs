@@ -169,6 +169,7 @@ jobs:
         run: |
           cargo build -q -p slicefs-cli
           python3 -I scripts/docs-check.py selftest
+          python3 -I scripts/docs-check.py pages docs/user/*.md README.md
           python3 -I scripts/docs-check.py commands target/debug/slicefs
 
       # VT-04: the seeded rounds of the in-process crash suite with the round

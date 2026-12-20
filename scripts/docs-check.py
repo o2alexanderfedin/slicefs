@@ -192,16 +192,23 @@ def check_page(page, root, stale=True):
     errs, text = [], read(os.path.join(root, page))
     lines = split(text)
     known = cli_flags(root)
+    generated = False
     for n, line, fenced in lines:
+        # The generated block of commands.md is program output: the program
+        # itself prints `root set` (a refused command). No stale-term rule there.
+        if line == COMMANDS_BEGIN:
+            generated = True
         if re.search(r"/Users/|/home/[A-Za-z0-9_.-]+", line) or (not fenced and re.search(r"(?<![\w.])~/", line)):
             errs.append("%s:%d: a home path" % (page, n))
-        if stale:
+        if stale and not generated:
             window = line + "\n" + (lines[n][1] if n < len(lines) else "")
             for term, allow in STALE:
                 if re.search(term, line) and not (allow and re.search(allow, window)):
                     errs.append("%s:%d: the stale term %s" % (page, n, term))
         for scan in [line] if fenced else SPAN.findall(line):
             errs += check_flags(page, n, scan, known)
+        if line == COMMANDS_END:
+            generated = False
     return errs + check_links(page, root)
 
 
@@ -267,9 +274,39 @@ def subcommands(text):
     return out
 
 
+def subcommands(text):
+    """The names of the `Commands:` section of a raw help text, without `help`."""
+    out, inside = [], False
+    for line in text.split("\n"):
+        if line.rstrip() == "Commands:":
+            inside = True
+        elif inside and not line.strip():
+            break
+        elif inside:
+            name = line.split()[0]
+            if name != "help":
+                out.append(name)
+    return out
+
+
 def command_paths(binary):
-    """The command paths of the block: the top level ("") and `report`."""
-    return ["", "report"]
+    """Every command path in pre-order: the top level (""), then the listed order.
+
+    Discovery reads the raw help text (not the wrapped one).
+    """
+    paths = []
+
+    def walk(path):
+        if len(paths) >= 200:
+            raise CommandsError("more than 200 command paths")
+        if len(path.split()) > 4:
+            raise CommandsError("slicefs %s: more than 4 command words" % path)
+        paths.append(path)
+        for name in subcommands(run_help(binary, path)):
+            walk((path + " " + name).strip())
+
+    walk("")
+    return paths
 
 
 def wrap_help_line(line, in_commands=False):
@@ -511,6 +548,10 @@ def selftest():
         expect("a stale term, no-stale", check_page("docs/a.md", root, stale=False), False)
         write("docs/a.md", good + "There is no default branch.\n`root set` is refused.\n")
         expect("an allowed stale line", check_page("docs/a.md", root), False)
+        write("docs/a.md", good + "%s\n```text\n  slicefs root set NAME KEY\n```\n%s\n" % (COMMANDS_BEGIN, COMMANDS_END))
+        expect("a stale term in the generated block", check_page("docs/a.md", root), False)
+        write("docs/a.md", good + "%s\n%s\nUse root set here.\n" % (COMMANDS_BEGIN, COMMANDS_END))
+        expect("a stale term after the generated block", check_page("docs/a.md", root), True)
         write("docs/a.md", good + "`--nonsense` is wrong\n")
         expect("an unknown flag", check_page("docs/a.md", root), True)
         write("docs/a.md", good + "```sh\n# --nonsense\n```\n")
