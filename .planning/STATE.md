@@ -5,16 +5,16 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 59
 current_phase_name: User guide
 status: executing
-stopped_at: Completed 59-01-PLAN.md
-last_updated: "2026-12-20T05:52:42.428Z"
+stopped_at: Completed 59-02-PLAN.md
+last_updated: "2026-12-20T06:04:42.032Z"
 last_activity: 2026-12-20
-last_activity_desc: Phase 59 execution (59-01 done)
-state_head: f9f4dfd23644ae401727bf4f4a2a67114de9a6dd
+last_activity_desc: Phase 59 execution (59-01, 59-02 done)
+state_head: 37878bbac95a47c37a4576a31e54ab491228b161
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 25
-  completed_plans: 22
+  completed_plans: 23
   percent: 17
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 59 (User guide) — EXECUTING
-Plan: 1 of 4 complete (59-01); next: 59-02
+Plan: 2 of 4 complete (59-01, 59-02); next: 59-03
 Status: Phase 59 in progress on branch gsd/phase-59-user-guide (not pushed)
-Last activity: 2026-12-20 — 59-01 done (docs-check commands mode, commands.md with the help of 27 command paths, CI docs step in the macos job; GUIDE-02)
+Last activity: 2026-12-20 — 59-02 done (quick-start.md with real Linux output, checked by scripts/docs-quick-start.py in run.sh quick-start, all and smoke; GUIDE-01); 59-01 done (commands.md checked against --help in CI; GUIDE-02)
 
 
 ## Performance Metrics
@@ -117,6 +117,7 @@ Last activity: 2026-12-20 — 59-01 done (docs-check commands mode, commands.md 
 | Phase 58 P03 | 35min | 2 tasks | 5 files |
 | Phase 58 P04 | 95min | 3 tasks | 9 files |
 | Phase 59 P01 | 15min | 2 tasks | 3 files |
+| Phase 59 P02 | 25min | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -236,6 +237,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 58]: 58-04: mount record ctl/mount-<32 hex>.json (schema 1, typed words) written by start, rewritten by Started::record_run_facts, removed by stop before the lock; report lists records only under a held mounted.lock
 - [Phase 58]: 58-04: StartArgs.pools (record only; MountServices has no config); record enums give recorded: unreadable for an unknown word, unknown fields ignored
 - [Phase 59]: commands.md = af:plain intro + block generated from --help of all 27 paths; CI docs step in macos job (59-01)
+- [Phase 59]: quick-start.md is checked by scripts/docs-quick-start.py on Linux FUSE in run.sh quick-start, all and smoke; masks only Workers count, CAS bytes, Overall ratio (59-02)
 
 ### Pending Todos
 
@@ -329,8 +331,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-20T05:52:42.018Z
-Stopped at: Completed 59-01-PLAN.md
+Last session: 2026-12-20T06:04:41.598Z
+Stopped at: Completed 59-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
