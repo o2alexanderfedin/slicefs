@@ -329,12 +329,12 @@ Plans:
   2. The output has no file names, no file data and no user paths. A test makes a store with distinctive file names, file data and paths, and shows that none of them is in the output (RPT-02).
   3. `.github/ISSUE_TEMPLATE/` has a bug report template and a feature request template. The bug report template asks for the `slicefs report` output, the steps, and the expected and actual result (RPT-03).
 **Research**: Not needed. The plan step finds how to read the libfuse and FUSE-T versions on each platform. The part that reads mount options must be able to list more than one mount (Phases 60 and 61).
-**Plans:** 2/4 plans executed
+**Plans:** 3/4 plans executed
 
 Plans:
 - [x] 58-01-PLAN.md — `slicefs report <store>` end to end with the RPT-02 privacy test, the git commit from the build script, and the OS, kernel, FUSE and variable facts (RPT-01, RPT-02)
 - [x] 58-02-PLAN.md — GitHub issue forms: bug report (report output, steps, expected and actual result) and feature request (RPT-03)
-- [ ] 58-03-PLAN.md — full store and stats sections, `--json`, the fixed key table, the final help text and the failure paths (RPT-01, RPT-02)
+- [x] 58-03-PLAN.md — full store and stats sections, `--json`, the fixed key table, the final help text and the failure paths (RPT-01, RPT-02)
 - [ ] 58-04-PLAN.md — a record of each running mount in `ctl/`, the mounts list in the report, the Linux FUSE and FSKit checks, and the phase gates (RPT-01, RPT-02)
 
 ### Phase 59: User guide
@@ -422,7 +422,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 57. Branch open at scale | 11/11 | In Progress | - |
-| 58. Bug report command and issue templates | 2/4 | In Progress | - |
+| 58. Bug report command and issue templates | 3/4 | In Progress | - |
 | 59. User guide | 0/TBD | Not started | - |
 | 60. Several mounts: one process, per-root gate, log and lock | 0/TBD | Not started | - |
 | 61. Several mounts: GC cut, crash replay, unmount and root list | 0/TBD | Not started | - |
