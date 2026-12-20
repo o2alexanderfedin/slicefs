@@ -162,6 +162,15 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace
 
+      # The user guide matches the program: docs/user/commands.md is equal to
+      # the --help text of target/debug/slicefs. A difference prints a diff and
+      # the command that makes the block of the page again.
+      - name: Docs check (GUIDE-02, GUIDE-05)
+        run: |
+          cargo build -q -p slicefs-cli
+          python3 -I scripts/docs-check.py selftest
+          python3 -I scripts/docs-check.py commands target/debug/slicefs
+
       # VT-04: the seeded rounds of the in-process crash suite with the round
       # count of the linux job (see the comment there).
       - name: In-process crash suite (VT-04)
