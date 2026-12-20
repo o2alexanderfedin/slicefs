@@ -435,7 +435,8 @@ pub struct Report {
 /// The value of `mounts.scope`: the list has only the mounts that hold the
 /// `ctl/` lock of the store. A `--read-only` mount, a follow mount and a
 /// mount of a store that this release can only read take no lock, so the
-/// list cannot show them.
+/// list cannot show them. On a file system with no `flock` the lock probe
+/// finds no mount either (review IN-06).
 pub const MOUNTS_SCOPE: &str = "locked-only";
 
 /// The `slicefs.*` facts: the build of the binary.

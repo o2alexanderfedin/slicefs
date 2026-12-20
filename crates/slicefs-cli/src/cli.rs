@@ -571,8 +571,9 @@ pub enum Cmd {
     /// `timeout` or `error`, and the report shows the other facts.
     ///
     /// Some mounts are not in the list of mounts: a mount with `--read-only`,
-    /// a follow mount, and a mount of a store that this release can only
-    /// read. The line `mounts.scope: locked-only` tells you this.
+    /// a follow mount, a mount of a store that this release can only read,
+    /// and a mount of a store on a file system with no file locks. The line
+    /// `mounts.scope: locked-only` tells you this.
     ///
     /// With `--json`, the command prints the same facts as one JSON object.
     #[command(after_help = REPORT_EXIT_HELP)]
