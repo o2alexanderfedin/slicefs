@@ -263,13 +263,13 @@ All 16 findings are fixed. Each fix has its own commit on gsd/phase-59-user-guid
 
 | Finding | Commit | Fix |
 |---|---|---|
-| CR-01 | 978d46a6 | Each `text` block of troubleshooting.md must match a whole-message token word for word. A placeholder matches only `<word>` or a declared value that another checked row holds. Each quoted row must have a block. An unknown fence info fails. The two reviewer edits fail, and so does `format 9` alone. The unchanged page passes. |
+| CR-01 | 978d46a6, be323ad8 | Each `text` block of troubleshooting.md must match a whole-message token word for word. A placeholder matches only `<word>` or a declared value that another checked row holds. Each quoted row must have a block. An unknown fence info fails. The two reviewer edits fail, and so does `format 9` alone. The unchanged page passes. Follow-up: a `text` block on a page whose table has no quoted row fails. |
 | CR-02 | fc9df90e | A fence opens with 3 or more backticks or tildes and any info text. Only the same marker, at least as long, closes it. The runner fails before it runs anything when the page has 0 commands, when the `$ ` line count is not the console command count, or when there is no mount or unmount step. There is a self-test for each of the three repros. |
-| WR-01 | 87941a3b | Product fix: on Linux, `serve()` prints the ready line after `fuser::Session::new` returns (kernel mount and INIT handshake done). macOS does not change. quick-start.md now has a `...` line before the ready line, because the FUSE init lines come first. No issue was filed. |
-| WR-02 | 4f482772 | `CAS bytes` and `Overall ratio` must be within 1% of the page. The table records the page and local values. |
+| WR-01 | 87941a3b, a26e63d6 | Product fix: on Linux, `serve()` prints the ready line after `fuser::Session::new` returns (kernel mount and INIT handshake done). macOS does not change. quick-start.md now has a `...` line before the ready line, because the FUSE init lines come first. The note about `...` now covers both lines. No issue was filed. |
+| WR-02 | 4f482772, 2d4730af | `CAS bytes` and `Overall ratio` must be within 1% of the page. The table records the page value and the values of the planning probe. |
 | WR-03 | bd722f9f | `...` does not stand for a line with WARNING, ERROR, panicked or error:. |
 | WR-04 | 2ba9753c | All steps share a total limit of 240 s. The cleanup is at most 15 s + 10 s. run.sh uses `timeout -k 30 300`. On SIGTERM, the runner prints a FAIL line with the mount output so far and cleans up. |
-| WR-05 | 7da1cc21 | The page quotes both messages, the one with `--store` and the one without. The advice about `--store` is no longer circular. The page tells where the pid is. Rows F34-F37 are new. |
+| WR-05 | 7da1cc21, 7f6c2afb | The page quotes both messages, the one with `--store` and the one without. The advice about `--store` is no longer circular. The page tells where the pid is. Follow-up: the second message can also come with `--store`, and the page now says so. Rows F34-F38 are new. |
 | WR-06 | 1f8f2183, 00f8086f | The check finds a token by its text in the cited file, and the token must occur exactly one time. The line number is a hint (a NOTE line, no failure). The facts of reporting-bugs.md moved to docs/user/reporting-bugs.facts, and the CI docs step checks them. |
 | IN-01 | 3ff1f7e9 | The second `subcommands()` is removed. |
 | IN-02 | 8be32813 | Marker lines are allowed only on commands.md, and a begin marker needs an end marker. |
@@ -284,3 +284,10 @@ Checks after the fixes:
 
 - On macOS: `docs-check.py` selftest, pages, index, both facts files and commands passed. `docs-quick-start.py --self-test` passed. `cargo clippy -p slicefs --all-targets -- -D warnings` passed. `cargo test -p slicefs --lib` passed (594 tests).
 - On Linux through run.sh: `quick-start` passed (9 commands run and compared), `cli-test fuse_mount_tests` passed (5 tests) and `cli-test sigterm_mount_tests` passed (1 test).
+
+Notes:
+
+- CR-01, CR-02 and WR-01 to WR-04 change check logic or product logic. Their status is "fixed: requires human verification".
+- Clippy ran on macOS only, for `-p slicefs`. The Docker build compiled the Linux branch of WR-01 but did not lint it.
+- On Linux, only `quick-start` and the two `cli-test` files ran. The `smoke` and `all` chains of CI did not run.
+- All checks ran in the main checkout, not in a worktree.
