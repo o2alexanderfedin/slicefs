@@ -2,8 +2,8 @@
 gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
-current_phase: 58
-current_phase_name: Bug report command and issue templates
+current_phase: 59
+current_phase_name: User guide
 status: executing
 stopped_at: Completed 58-04-PLAN.md
 last_updated: "2026-12-20T03:17:00.567Z"
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 
 Phase: 58 (Bug report command and issue templates) — EXECUTING
 Plan: 4 of 4 complete (58-01, 58-02, 58-03, 58-04); next: phase verification
-Status: all plans of Phase 58 done on branch gsd/phase-58-bug-report (not pushed); RPT-01, RPT-02, RPT-03 complete
+Status: Phase 58 merged into develop (PR #736); next: Phase 59 (user guide)
 Last activity: 2026-12-20 — 58-04 done (mount record in ctl/, mounts list with 24 option keys, in-process, Linux FUSE and FSKit checks; gates: clippy, macOS workspace tests, run.sh all, coverage 95.55 >= 95.00); 58-03 done (full store and stats parts, `--json`, fixed key list, final help text, failure-path privacy test; macOS and Linux Docker); 58-02 done (GitHub issue forms for a bug report and a feature request, RPT-03); 58-01 done (`slicefs report <store>`: build, OS, kernel, FUSE, variable names, store format, logical bytes, mount count; privacy test passes on macOS and in Linux Docker)
 
 
