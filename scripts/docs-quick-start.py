@@ -16,6 +16,16 @@ Each command runs with `bash -c` in one new temporary directory, with stdin
 of only PATH (a directory with a link `slicefs` to BIN, then /usr/bin:/bin),
 HOME (the temporary directory) and LC_ALL=C. Every command must exit 0.
 
+A command that starts with `slicefs mount ` runs in the background (the page
+calls it the first terminal). The runner waits until its output has a line
+that starts with `SliceFS mounted at` (limit 60 s), goes on with the next
+commands, and compares the output of the mount after the process ended
+(limit 60 s after the `slicefs unmount` command returned). One mount at a
+time; a mount that still runs at the end of the page is an error. On a
+failure, the runner unmounts (`slicefs unmount --store ./store ./mnt`, 30 s),
+kills the process group of the mount and removes the temporary directory.
+On success it prints one line and no mount output.
+
 Exit 0: every command ran and matched. Exit 1: a failure (the command, the
 expected lines and the actual lines are printed). Exit 2: a usage error.
 
@@ -26,11 +36,28 @@ chains): it runs the commands of the page.
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 CMD_LIMIT = 120
+MOUNT_READY_LIMIT = 60
+MOUNT_EXIT_LIMIT = 60
+CLEANUP_UNMOUNT_LIMIT = 30
+POLL = 0.1
+
+# The mask table: (regex, replacement, reason). Change a row only from what a
+# run shows, and give each row its reason.
+MASKS = [
+    (r"^Workers: \d+ \((default|set)\)$", r"Workers: N (\1)",
+     "the default count is half the CPUs (pool::default_workers); the word default or set stays exact"),
+    (r"^(CAS bytes\s*: )\d+(?:\.\d+)? [KMGT]?i?B \(\d+ bytes\)", r"\1SIZE (N bytes)",
+     "the packed size differs by one byte between two runs (69867 and 69866 bytes in the probe); the pack count stays exact"),
+    (r"^(Overall ratio\s*: )\d+\.\d+x", r"\1R.RRx",
+     "the overall ratio is logical bytes / CAS bytes, so it follows the CAS bytes"),
+]
 
 
 class PageError(Exception):
@@ -73,14 +100,25 @@ def trim(lines):
 
 
 def mask(line):
-    return line.rstrip()
+    line = line.rstrip()
+    for regex, repl, _ in MASKS:
+        line = re.sub(regex, repl, line)
+    return line
 
 
 def match_lines(expected, actual):
     """True when the actual lines match; an expected line `...` is zero or more lines."""
     exp = [mask(x) for x in expected]
     act = [mask(x) for x in actual]
-    return exp == act
+
+    def at(i, j):
+        if i == len(exp):
+            return j == len(act)
+        if exp[i] == "...":
+            return any(at(i + 1, k) for k in range(j, len(act) + 1))
+        return j < len(act) and exp[i] == act[j] and at(i + 1, j + 1)
+
+    return at(0, 0)
 
 
 def show(errs, cmd, expected, actual):
@@ -89,29 +127,59 @@ def show(errs, cmd, expected, actual):
         "\n".join("  | " + mask(x) for x in actual)))
 
 
+def lines_of(raw):
+    return trim(raw.decode("utf-8", "replace").split("\n"))
+
+
 def run_page(binary, page):
     """Run each step of the page; a list of errors (empty: all matched)."""
     steps = parse_page(open(page, encoding="utf-8").read())
     errs = []
     tmp = tempfile.mkdtemp(prefix="quick-start-")
+    mount = None  # (process, output file, command, expected lines, line number)
+    bindir = os.path.join(tmp, ".bin")
+    work = os.path.join(tmp, "work")
+    env = {"PATH": bindir + ":/usr/bin:/bin", "HOME": work, "LC_ALL": "C"}
     try:
-        bindir = os.path.join(tmp, ".bin")
-        work = os.path.join(tmp, "work")
         os.makedirs(bindir)
         os.makedirs(work)
         os.symlink(os.path.abspath(binary), os.path.join(bindir, "slicefs"))
-        env = {"PATH": bindir + ":/usr/bin:/bin", "HOME": work, "LC_ALL": "C"}
         for cmd, expected, n in steps:
             if cmd.startswith("slicefs mount "):
-                errs.append("line %d: a mount command is not supported yet" % n)
-                break
+                if mount is not None:
+                    errs.append("line %d: a second mount while the mount of line %d runs" % (n, mount[4]))
+                    break
+                out = os.path.join(tmp, "mount-%d.out" % n)
+                with open(out, "wb") as f:
+                    proc = subprocess.Popen(["bash", "-c", cmd], cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                            stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+                mount = (proc, out, cmd, expected, n)
+                end = time.monotonic() + MOUNT_READY_LIMIT
+                ready = False
+                while time.monotonic() < end:
+                    with open(out, "rb") as f:
+                        if any(x.startswith("SliceFS mounted at") for x in lines_of(f.read())):
+                            ready = True
+                            break
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(POLL)
+                if not ready:
+                    with open(out, "rb") as f:
+                        actual = lines_of(f.read())
+                    why = "ended (exit %d)" % proc.returncode if proc.poll() is not None else \
+                        "printed no `SliceFS mounted at` line in %d s" % MOUNT_READY_LIMIT
+                    errs.append("line %d: %s: the mount %s" % (n, cmd, why))
+                    show(errs, cmd, expected, actual)
+                    break
+                continue
             try:
                 p = subprocess.run(["bash", "-c", cmd], cwd=work, env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=CMD_LIMIT)
             except subprocess.TimeoutExpired:
                 errs.append("line %d: %s: no end after %d s" % (n, cmd, CMD_LIMIT))
                 break
-            actual = trim(p.stdout.decode("utf-8", "replace").split("\n"))
+            actual = lines_of(p.stdout)
             if p.returncode != 0:
                 errs.append("line %d: %s: exit %d" % (n, cmd, p.returncode))
                 show(errs, cmd, expected, actual)
@@ -119,14 +187,94 @@ def run_page(binary, page):
             if not match_lines(expected, actual):
                 show(errs, cmd, expected, actual)
                 break
+            if cmd.startswith("slicefs unmount ") and mount is not None:
+                proc, out, mcmd, mexp, mn = mount
+                try:
+                    proc.wait(timeout=MOUNT_EXIT_LIMIT)
+                except subprocess.TimeoutExpired:
+                    errs.append("line %d: %s: the mount did not end %d s after the unmount" % (mn, mcmd, MOUNT_EXIT_LIMIT))
+                    break
+                mount = None
+                with open(out, "rb") as f:
+                    mact = lines_of(f.read())
+                if proc.returncode != 0:
+                    errs.append("line %d: %s: exit %d" % (mn, mcmd, proc.returncode))
+                    show(errs, mcmd, mexp, mact)
+                    break
+                if not match_lines(mexp, mact):
+                    show(errs, mcmd, mexp, mact)
+                    break
+        if not errs and mount is not None:
+            errs.append("line %d: %s: the mount still runs at the end of the page" % (mount[4], mount[2]))
         if not errs:
             print("quick-start: %d commands run and compared, ok" % len(steps))
     finally:
+        if mount is not None and mount[0].poll() is None:
+            try:
+                subprocess.run(["bash", "-c", "slicefs unmount --store ./store ./mnt"], cwd=work, env=env,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=CLEANUP_UNMOUNT_LIMIT)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(mount[0].pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                mount[0].wait(timeout=CLEANUP_UNMOUNT_LIMIT)
+            except subprocess.TimeoutExpired:
+                pass
         shutil.rmtree(tmp, ignore_errors=True)
     return errs
 
 
+def self_test():
+    failed = []
+
+    def expect(name, got, want):
+        if got != want:
+            failed.append("%s: got %r, want %r" % (name, got, want))
+
+    page = ("# P\n\n```console\n$ slicefs store create ./store\ncreated\n\n$ slicefs mount --store ./store ./mnt\n"
+            "Workers: 4 (default)\n...\nSliceFS unmounted.\n```\n\n```text\n$ not run\n```\n\n"
+            "```console\n$ ls\na\n```\n")
+    steps = parse_page(page)
+    expect("parse: the commands", [s[0] for s in steps],
+           ["slicefs store create ./store", "slicefs mount --store ./store ./mnt", "ls"])
+    expect("parse: the expected lines", [s[1] for s in steps],
+           [["created"], ["Workers: 4 (default)", "...", "SliceFS unmounted."], ["a"]])
+    for name, text in (("a trailing backslash", "```console\n$ ls \\\n```\n"),
+                       ("output before a command", "```console\nx\n$ ls\n```\n")):
+        try:
+            parse_page(text)
+            failed.append("parse: %s is no error" % name)
+        except PageError:
+            pass
+    expect("... for zero lines", match_lines(["a", "...", "b"], ["a", "b"]), True)
+    expect("... for three lines", match_lines(["a", "...", "b"], ["a", "1", "2", "3", "b"]), True)
+    expect("two ... in one block", match_lines(["...", "a", "...", "b", "..."], ["x", "a", "y", "z", "b"]), True)
+    expect("a missing line", match_lines(["a", "b", "c"], ["a", "c"]), False)
+    expect("a missing line after ...", match_lines(["a", "...", "c"], ["a", "b"]), False)
+    cas = "CAS bytes        : 68.23 KiB (%d bytes) (3 packs)"
+    expect("CAS bytes, one byte apart", mask(cas % 69867) == mask(cas % 69866), True)
+    expect("CAS bytes, another pack count", mask(cas % 69867) == mask((cas % 69867).replace("3 packs", "4 packs")), False)
+    logical = "Logical bytes    : 1.12 MiB (%d bytes)"
+    expect("Logical bytes that differ", mask(logical % 1177790) == mask(logical % 1177791), False)
+    expect("Workers 2 and 4 (default)", mask("Workers: 2 (default)") == mask("Workers: 4 (default)"), True)
+    expect("Workers 4 (set) and 4 (default)", mask("Workers: 4 (set)") == mask("Workers: 4 (default)"), False)
+    ratio = "Overall ratio    : %sx (logical / CAS bytes; block dedup and format cost included)"
+    expect("Overall ratio", mask(ratio % "16.86") == mask(ratio % "16.87"), True)
+    if failed:
+        print("SELFTEST FAILED")
+        print("\n".join(failed))
+        return 1
+    print("SELFTEST ok")
+    return 0
+
+
 def main(argv):
+    if argv[1:] == ["--self-test"]:
+        return self_test()
     if len(argv) != 3:
         print(__doc__)
         return 2
