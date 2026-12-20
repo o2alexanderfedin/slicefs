@@ -288,7 +288,7 @@ fn load() -> String {
     if let Ok(s) = fs::read_to_string("/proc/loadavg") {
         return s.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
     }
-    cmd("sysctl", &["-n", "vm.loadavg"]).trim_matches(|c| c == '{' || c == '}' || c == ' ').to_string()
+    cmd("sysctl", &["-n", "vm.loadavg"]).trim_matches(['\u{7b}', '\u{7d}', ' ']).to_string()
 }
 
 /// The machine: os, arch, cores, model, RAM. No host name, no user, no path.
@@ -504,10 +504,7 @@ fn measure(run: &Run<'_>, dir: &Path) -> Res<String> {
     let dirty = cmd("git", &["status", "--porcelain", "--untracked-files=no"]);
     let dirty = dirty != "unknown" && !dirty.is_empty();
     Ok(format!(
-        "{{\"commit\":{},\"dirty\":{dirty},\"machine\":{},\"load\":{{\"before\":{},\"after\":{}}},\
-\"args\":{{\"profile\":{},\"jobs\":{jobs},\"files\":{files},\"bytes\":{bytes},\"delay_ms\":{delay_ms},\"backend\":{},\"large_slots\":{},\"background_uploads\":{},\"direct\":{direct}}},\
-\"first_commit_ms\":{first_commit_ms:.1},\"write_ms\":{write_ms:.1},\"puts\":{puts},\"gets\":{gets},\"other_requests\":{other},\
-\"max_in_flight\":{},\"put_threads\":{},\"put_threads_writing\":{threads_writing},\"objects\":{},\"packs\":{packs}}}",
+        "{{\"commit\":{},\"dirty\":{dirty},\"machine\":{},\"load\":{{\"before\":{},\"after\":{}}},\"args\":{{\"profile\":{},\"jobs\":{jobs},\"files\":{files},\"bytes\":{bytes},\"delay_ms\":{delay_ms},\"backend\":{},\"large_slots\":{},\"background_uploads\":{},\"direct\":{direct}}},\"first_commit_ms\":{first_commit_ms:.1},\"write_ms\":{write_ms:.1},\"puts\":{puts},\"gets\":{gets},\"other_requests\":{other},\"max_in_flight\":{},\"put_threads\":{},\"put_threads_writing\":{threads_writing},\"objects\":{},\"packs\":{packs}}}",
         js(&commit),
         machine(),
         js(&load_before),
