@@ -479,8 +479,9 @@ pub struct StatsNumbers {
 /// One mount of the store on this machine.
 #[derive(Clone, Debug, Serialize)]
 pub struct MountEntry {
-    /// `yes`; `no` (the mount holds the lock and wrote no record: a release
-    /// before the record); `unreadable`; or `unknown-schema`.
+    /// `yes`; `none` (a mount holds the lock and has no record: a mount that
+    /// is starting, a release before the record, or a record write that
+    /// failed); `unreadable`; or `unknown-schema`.
     pub recorded: &'static str,
     /// The options of the record (only with `yes`), by the names of
     /// [`MOUNT_KEYS`]; each value is a number, a flag, or a checked word.
@@ -893,19 +894,36 @@ fn round2(x: f64) -> f64 {
 }
 
 /// The mounts part: the probe of `ctl/mounted.lock` (one shared try, no
-/// wait), then the records of `ctl/` while the lock is held. `None` when the
-/// lock or the folder cannot be read. A held lock with no record is one mount
-/// of an older release (`recorded: no`). The report never waits on a mount.
+/// wait), the records of `ctl/`, then the probe again. `None` when the lock
+/// or the folder cannot be read. A held lock with no record is one mount
+/// with `recorded: none`. The report never waits on a mount.
 fn mounts_part(places: &impl HostPlaces, store: &Path) -> Option<Vec<MountEntry>> {
-    match crate::ctl::mount_probe(places, store) {
-        crate::ctl::Server::Absent => Some(Vec::new()),
-        crate::ctl::Server::Live => match crate::ctl::mount_records(places, store) {
-            Ok(records) if records.is_empty() => Some(vec![MountEntry::bare("no")]),
-            Ok(records) => Some(records.into_iter().map(MountEntry::of).collect()),
-            Err(_) => None,
-        },
-        crate::ctl::Server::Unknown(_) => None,
+    mounts_part_with(places, store, &mut || {})
+}
+
+/// [`mounts_part`] with `between` called after the first probe, before the
+/// listing (a test ends a mount there).
+fn mounts_part_with(places: &impl HostPlaces, store: &Path, between: &mut dyn FnMut()) -> Option<Vec<MountEntry>> {
+    use crate::ctl::Server;
+    // A probe: `Some(true)` live, `Some(false)` no mount, `None` unknown.
+    let live = || match crate::ctl::mount_probe(places, store) {
+        Server::Live => Some(true),
+        Server::Absent => Some(false),
+        Server::Unknown(_) => None,
+    };
+    if !live()? {
+        return Some(Vec::new());
     }
+    between();
+    let records = crate::ctl::mount_records(places, store).ok()?;
+    // Review WR-06: nothing holds the lock between the probe and the
+    // listing. A stop removes its record, then frees the lock: a mount that
+    // ended in between shows no record and a free lock now, so it is no
+    // mount, not a mount with no record.
+    if !live()? {
+        return Some(Vec::new());
+    }
+    Some(if records.is_empty() { vec![MountEntry::bare("none")] } else { records.into_iter().map(MountEntry::of).collect() })
 }
 
 /// The text lines of a report.
@@ -1217,7 +1235,7 @@ mod tests {
         assert!(mounts_part(&app(), tmp.path()).is_some_and(|m| m.is_empty()), "no ctl folder: no mount");
         let prepared = crate::ctl::prepare(&app(), tmp.path()).unwrap();
         let live = mounts_part(&app(), tmp.path()).expect("a held lock reads");
-        assert_eq!(live.iter().map(|m| m.recorded).collect::<Vec<_>>(), ["no"], "a held lock with no record");
+        assert_eq!(live.iter().map(|m| m.recorded).collect::<Vec<_>>(), ["none"], "a held lock with no record");
         drop(prepared);
         assert!(mounts_part(&app(), tmp.path()).is_some_and(|m| m.is_empty()), "a free lock: no mount");
         let bad = tempfile::TempDir::new().unwrap();
@@ -1235,9 +1253,33 @@ mod tests {
         assert_eq!(text, "mounts: unknown\nmounts.scope: locked-only\n");
         assert_eq!(json["mounts"], serde_json::Value::Null);
         assert_eq!(json["mounts_scope"], "locked-only");
-        let (text, json) = mounts_forms(Some(vec![MountEntry::bare("no")]));
-        assert_eq!(text, "mounts: 1\nmounts.scope: locked-only\nmount.1.recorded: no\n");
-        assert_eq!(json["mounts"], serde_json::json!([{ "recorded": "no" }]));
+        let (text, json) = mounts_forms(Some(vec![MountEntry::bare("none")]));
+        assert_eq!(text, "mounts: 1\nmounts.scope: locked-only\nmount.1.recorded: none\n");
+        assert_eq!(json["mounts"], serde_json::json!([{ "recorded": "none" }]));
+    }
+
+    /// Review WR-06: a mount that ends between the probe and the listing
+    /// (its stop removes the record, then frees the lock; or it had no
+    /// record) is no mount, not `recorded: none`.
+    #[test]
+    fn a_mount_that_ends_during_the_listing_is_no_mount() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut held = Some(crate::ctl::prepare(&app(), tmp.path()).unwrap());
+        assert!(mounts_part_with(&app(), tmp.path(), &mut || drop(held.take())).is_some_and(|m| m.is_empty()), "the lock went free with no record");
+        let prepared = crate::ctl::prepare(&app(), tmp.path()).unwrap();
+        let record = crate::ctl::write_mount_record(prepared.dir(), &crate::ctl::MountRecord::sample()).unwrap();
+        let mut held = Some(prepared);
+        let mut stop = || {
+            crate::ctl::remove_mount_record(&record);
+            drop(held.take());
+        };
+        assert!(mounts_part_with(&app(), tmp.path(), &mut stop).is_some_and(|m| m.is_empty()), "the stop order of a mount");
+        // A mount that still runs keeps its entry.
+        let prepared = crate::ctl::prepare(&app(), tmp.path()).unwrap();
+        crate::ctl::write_mount_record(prepared.dir(), &crate::ctl::MountRecord::sample()).unwrap();
+        let live = mounts_part_with(&app(), tmp.path(), &mut || {}).expect("a held lock reads");
+        assert_eq!(live.iter().map(|m| m.recorded).collect::<Vec<_>>(), ["yes"]);
+        drop(prepared);
     }
 
     /// PD-05 list form (Phases 60 and 61): two records under a held lock

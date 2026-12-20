@@ -1199,6 +1199,21 @@ pub fn start<A: MountServices>(
     if !mount_writable {
         config.mount_options.push(MountOption::RO);
     }
+    // The record of the mount options goes into `ctl/` as soon as the
+    // options are known (PD-05, review WR-06): the time in which a report
+    // sees the lock of this mount and no record stays short. A start that
+    // fails after this leaves the record with a free lock: a report does not
+    // read it, and the next start removes it.
+    let record = ctl.as_ref().and_then(|prepared| {
+        let rec = mount_record(args, mount_writable, ref_kind, &config);
+        match crate::ctl::write_mount_record(prepared.dir(), &rec) {
+            Ok(path) => Some((path, rec)),
+            Err(e) => {
+                eprintln!("[{}] WARNING: cannot write the mount record into ctl/ ({}); slicefs report shows this mount with no options", ts(), e.kind());
+                None
+            }
+        }
+    });
 
     let mut fs = SliceFsFilesystem::new(
         meta,
@@ -1320,17 +1335,11 @@ pub fn start<A: MountServices>(
         }),
         reader_lock,
         ctl_lock: None,
-        mount_record: None,
+        mount_record: record,
     };
     // The request thread of the root and pin commands, last. A failed spawn
-    // stops the threads above, so a failed start leaves no thread. The
-    // record of the mount options goes into `ctl/` first (PD-05).
+    // stops the threads above, so a failed start leaves no thread.
     if let Some(prepared) = ctl {
-        let rec = mount_record(args, mount_writable, ref_kind, &started.config);
-        match crate::ctl::write_mount_record(prepared.dir(), &rec) {
-            Ok(path) => started.mount_record = Some((path, rec)),
-            Err(e) => eprintln!("[{}] WARNING: cannot write the mount record into ctl/ ({}); slicefs report shows this mount with no options", ts(), e.kind()),
-        }
         match crate::ctl::start_server(app, &started.fs, store_path, prepared) {
             Ok(lock) => started.ctl_lock = lock,
             Err(e) => {
