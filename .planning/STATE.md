@@ -2,8 +2,8 @@
 gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
-current_phase: 57
-current_phase_name: Branch open at scale
+current_phase: 58
+current_phase_name: Bug report command and issue templates
 status: executing
 stopped_at: Completed 57-11-PLAN.md
 last_updated: "2026-12-19T21:53:16.966Z"
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 
 Phase: 57 (Branch open at scale) — EXECUTING
 Plan: 11 of 11 complete (57-01..11); next: phase verification of 57
-Status: Phase 57 executed and verified (61 of 62 must-haves; the 1 docs gap is fixed); coverage gate passed: 3,113 of 3,113 tests, workspace 95.53
+Status: Phase 57 merged into develop (PR #735, #709 closed); next: Phase 58
 Last activity: 2026-12-19 — 57-11 done (GC rebuilds the store index for packs that the base and deltas do not name, owner answer of 2026-12-20; v2.6.0 and v2.7.0 on a real index with a delta: 16 of 16 steps ok; store-index.md is the design page as built; macOS and Linux tests pass; coverage gate stopped at the #712 watchdog, no number)
 
 

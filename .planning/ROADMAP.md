@@ -285,12 +285,12 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
 - Likely needed: Phase 57 (how a branch open reads a pack table only when a lookup needs it, or reads one index object; how dedup finds a chunk in an old pack; the read path for a store with no new object; the upload slots). Phase 60 (several FUSE sessions in one process on the vendored `fuser`, on libfuse and on FSKit; how a later `mount` joins the running process, for example through the `ctl/` spool; the commit gate for each root). Phase 61 (the GC cut over all mounted roots; crash replay and the signal path for several mounts).
 - Not needed: Phase 58, Phase 59 and Phase 62 (Phase 62 adds IDX-03, a model of runs kept as store objects). The issues (#160, #164, #110) give the method.
 
-- [ ] **Phase 57: Branch open at scale** - `root create` and `mount --branch` make a number of GETs that does not grow with the pack count, format 11 stays readable, dedup still finds old chunks, `--chunk-profile` docs state the large-chunk rule, and large-chunk packs do not fill the upload slots (#709)
+- [x] **Phase 57: Branch open at scale** - `root create` and `mount --branch` make a number of GETs that does not grow with the pack count, format 11 stays readable, dedup still finds old chunks, `--chunk-profile` docs state the large-chunk rule, and large-chunk packs do not fill the upload slots (#709)
 - [ ] **Phase 58: Bug report command and issue templates** - `slicefs report <store>` prints versions, OS, FUSE library, store format, stats and mount options with no file names, data or user paths; GitHub bug report and feature request templates (#160)
 - [ ] **Phase 59: User guide** - quick start, commands checked against `--help` by CI, troubleshooting, reporting bugs, and a README link with a guide index (#164)
 - [ ] **Phase 60: Several mounts: one process, per-root gate, log and lock** - roots A and B of one store are mounted at the same time and served by one process, a commit of one root does not stop the other, a second writable mount of one root is refused, and no GC runs while more than one root is mounted (#92)
 - [ ] **Phase 61: Several mounts: GC cut, crash replay, unmount and root list** - GC over all mounted roots frees nothing in use, each root replays its own log after a crash, one unmount or a signal behaves correctly, and `root list` shows the mounts (#92)
-- [ ] **Phase 62: Chunk-index layout measurement** - a script measures the current layout, filters and fences from mapped runs, and shards by ID range at 10M and 100M objects, and the results go in `docs/design/chunk-store.md` (#110)
+- [x] **Phase 62: Chunk-index layout measurement** - a script measures the current layout, filters and fences from mapped runs, and shards by ID range at 10M and 100M objects, and the results go in `docs/design/chunk-store.md` (#110)
 
 ### Phase 57: Branch open at scale
 
