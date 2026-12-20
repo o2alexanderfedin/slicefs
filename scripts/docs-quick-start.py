@@ -95,9 +95,9 @@ MASKS = [
 # ratio to about 2.00x.
 TOLERANT = [
     (r"^CAS bytes\s*: .*\((?P<n>\d+) bytes\)", 0.01,
-     "page 69872 bytes; local runs 69867 and 69866 bytes (the packed size differs by a few bytes); the pack count stays exact"),
+     "page 69872 bytes (the run of plan 59-02); the planning probe gave 69867 and 69866 bytes (the packed size differs by a few bytes); the pack count stays exact"),
     (r"^Overall ratio\s*: (?P<n>\d+\.\d+)x", 0.01,
-     "page 16.86x; local runs 16.86x (logical bytes / CAS bytes, so it follows the CAS bytes)"),
+     "page 16.86x; 1177790 / 69866 bytes of the probe is 16.86x too (logical bytes / CAS bytes, so it follows the CAS bytes)"),
 ]
 
 
