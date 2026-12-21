@@ -121,6 +121,51 @@ mod tests {
         assert!(!is_mounted(&p));
     }
 
+    /// Pitfall 1b: of the `go-nfsv4` servers in `ps` output, only the
+    /// children of this process whose command line ends with the mount
+    /// point are chosen: the server of another root of the same process,
+    /// and a server of another process at the same path, are kept.
+    #[test]
+    fn only_the_own_server_of_the_mount_point_is_chosen() {
+        let ps = "  101    50 /usr/local/bin/go-nfsv4 -r --backend fskit /private/tmp/x/a\n\
+                  102    50 /usr/local/bin/go-nfsv4 -r --backend fskit /private/tmp/x/b\n\
+                  103    77 /usr/local/bin/go-nfsv4 -r --backend fskit /private/tmp/x/a\n\
+                  104    50 /bin/sleep 100 /private/tmp/x/a\n";
+        assert_eq!(own_servers(ps, 50, &["/private/tmp/x/a".to_owned()]), vec![101]);
+        assert_eq!(own_servers(ps, 50, &["/private/tmp/x/b".to_owned()]), vec![102]);
+        assert_eq!(own_servers(ps, 77, &["/private/tmp/x/a".to_owned()]), vec![103]);
+        assert!(own_servers(ps, 50, &["/private/tmp/x/c".to_owned()]).is_empty());
+        assert!(own_servers("garbage\n  12\n", 50, &["/private/tmp/x/a".to_owned()]).is_empty());
+    }
+
+    /// A volume that never appears: with a bound, the watcher gives up when
+    /// the clock passes it, calls no `on_mounted`, and says that no volume
+    /// was seen. The clock is a manual clock: only the test moves it.
+    #[test]
+    fn a_volume_that_never_appears_ends_the_watch_at_the_bound() {
+        let manual = storage_engine::ManualClock::new();
+        let stop = StopSignal::with_clock(manual.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let h = spawn_unmount_watcher(
+            dir.path(),
+            move || flag.store(true, std::sync::atomic::Ordering::SeqCst),
+            Some(Duration::from_secs(30)),
+            Arc::clone(&stop),
+        );
+        manual.advance(Duration::from_secs(30));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(h.join().unwrap());
+        });
+        // real time: watchdog: the real-time bound of a watcher that must end at its bound
+        let seen = rx.recv_timeout(Duration::from_secs(10)).expect("the watcher ends at its bound");
+        assert!(!seen, "no volume was seen");
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst), "no on_mounted");
+        assert!(!stop.is_stopped(), "the bound ended the watch, not the stop");
+    }
+
     /// The watcher of a mounted path ends at once on its stop, not after
     /// its poll. The watcher runs on a manual clock that nobody moves, so
     /// only the stop can end its wait.
@@ -128,7 +173,7 @@ mod tests {
     fn the_watcher_ends_at_once_on_stop() {
         let manual = storage_engine::ManualClock::new();
         let stop = StopSignal::with_clock(manual.clone());
-        let h = spawn_unmount_watcher(Path::new("/"), String::new(), Arc::clone(&stop));
+        let h = spawn_unmount_watcher(Path::new("/"), || {}, None, Arc::clone(&stop));
         // The watcher is in its wait for the next poll of a mounted path.
         let hang_guard = std::time::Instant::now() + Duration::from_secs(5);
         while manual.next_deadline() != Some(POLL_MOUNTED) {

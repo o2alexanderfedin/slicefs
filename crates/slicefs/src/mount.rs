@@ -3461,6 +3461,23 @@ mod join_tests {
     use crate::ctl::{self, MountRoot};
     use std::path::PathBuf;
 
+    /// Pitfall 1: each FUSE session gets the canonical mount point (a path
+    /// through a link gives its target, as /tmp gives /private/tmp); the
+    /// mounted line keeps the path as it was given.
+    #[test]
+    fn the_session_gets_the_canonical_mount_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let given = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &given).unwrap();
+        assert_eq!(session_point(&given), std::fs::canonicalize(&real).unwrap());
+        assert_eq!(mounted_line(&given), format!("SliceFS mounted at {}", given.display()));
+        // A path that does not resolve stays as it was given.
+        let gone = dir.path().join("gone");
+        assert_eq!(session_point(&gone), gone);
+    }
+
     /// The text of a failed final commit ([`StopReport::result`]).
     const FINAL_COMMIT_FAILED: &str = "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left";
 
