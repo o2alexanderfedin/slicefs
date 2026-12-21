@@ -4,18 +4,18 @@ milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 60
 current_phase_name: "Several mounts: one process, per-root gate, log and lock"
-current_plan: 7
+current_plan: 8
 status: executing
-stopped_at: Completed 60-06-PLAN.md
-last_updated: "2026-12-21T07:08:40.245Z"
+stopped_at: Completed 60-07-PLAN.md
+last_updated: "2026-12-21T07:19:54.790Z"
 last_activity: 2026-12-21
-last_activity_desc: "60-06 done (stored once: engine sibling lookup, App knob share_dedup; run.sh multi-mount PASS; flake #741 filed)"
-state_head: d3667ebae9611fe395e86cc94417e80aa4cb5546
+last_activity_desc: "60-07 done (macOS FSKit: own FUSE-T server per mount point, canonical session path, join answers at the volume; FSKit multi-mount script PASS on this host)"
+state_head: b6271b7c4006f76008d7aa75a6be36cc831fcfd1
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 33
-  completed_plans: 31
+  completed_plans: 32
   percent: 67
 ---
 
@@ -31,10 +31,10 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 60 (Several mounts, part 1) — EXECUTING
-Current Plan: 7
+Current Plan: 8
 Total Plans in Phase: 8
-Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0); 60-03 done (join contract: start/end lines, D3 store options, --read-only joins, races, older release, host checks, unmount --store of one mount; run.sh multi-mount PASS); 60-04 done (MULTI-05 registry check, D4(a) commit routing; run.sh multi-mount PASS); 60-05 done (MULTI-02 tests, GC guard, read-only mount alone counted; run.sh multi-mount PASS); 60-06 done (stored once: sibling lookup, share_dedup; run.sh multi-mount PASS)
-Last activity: 2026-12-21 — 60-06 done; 60-07 (macOS FSKit) next
+Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0); 60-03 done (join contract: start/end lines, D3 store options, --read-only joins, races, older release, host checks, unmount --store of one mount; run.sh multi-mount PASS); 60-04 done (MULTI-05 registry check, D4(a) commit routing; run.sh multi-mount PASS); 60-05 done (MULTI-02 tests, GC guard, read-only mount alone counted; run.sh multi-mount PASS); 60-06 done (stored once: sibling lookup, share_dedup; run.sh multi-mount PASS); 60-07 done (macOS FSKit two roots; FSKit multi-mount script PASS on this host)
+Last activity: 2026-12-21 — 60-07 done; 60-08 (docs, help, gates) next
 
 
 ## Performance Metrics
@@ -128,6 +128,7 @@ Last activity: 2026-12-21 — 60-06 done; 60-07 (macOS FSKit) next
 | Phase 60 P04 | 45min | 2 tasks | 5 files |
 | Phase 60 P05 | 75min | 3 tasks | 9 files |
 | Phase 60 P06 | 70min | 2 tasks | 9 files |
+| Phase 60 P07 | 45min | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -265,6 +266,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 60]: 60-05: a --read-only mount beside the private host of an embedding program runs alone (typed NoMoreMounts)
 - [Phase 60]: 60-06: Siblings set holds weak handles to the writers of one store location; locate asks them after the map, bases and store index; only written packs answer; load_pack proves the hit (A21)
 - [Phase 60]: 60-06: AppBuilder::share_dedup (default on) keys one sibling set per store home key
+- [Phase 60]: 60-07: the watcher of a mount ends only the go-nfsv4 child of this pid whose command line names its canonical mount point (own_servers over unmount::fuse_t_servers_of)
+- [Phase 60]: 60-07: a joined root on macOS answers its client when its watcher sees the volume (MountJoiner.appear_within = 30 s; None in test hosts)
 
 ### Pending Todos
 
@@ -358,8 +361,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-21T07:08:39.316Z
-Stopped at: Completed 60-06-PLAN.md
+Last session: 2026-12-21T07:19:53.730Z
+Stopped at: Completed 60-07-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
