@@ -1033,11 +1033,11 @@ does not change.
   that is not a directory, or whose owner is not the user of the mount,
   refuses the mount.
 - When a live mount of the store holds `ctl/mounted.lock`, a later
-  `slicefs mount` starts no second store process: it sends the request
+  `slicefs mount` starts no second store process. It sends the request
   `mount`. The first mount (the store process) removes every file in `ctl/`
   except the regular files `server.lock` and `mounted.lock` and the lock
-  files of live mounts. Then it takes both locks exclusive. The open of a
-  lock file follows no symlink.
+  files of live mounts. Then it takes the two locks as exclusive locks. The
+  open of a lock file follows no symlink.
 - The store process holds `ctl/mounted.lock` from its start to the end of
   the stop of its last mount, after the writers gave back the leases of
   their branches. The lock fences no writer: the lease does that. It tells
@@ -1052,7 +1052,7 @@ does not change.
   `slicefs_cli::run_main` also does this. A program that runs on after its
   mount (a test, a host of mounts) writes no pid.
 - `unmount --store` first finds the lock `ctl/mount-<id>.lock` of the
-  mount point. After the unmount, it waits until that lock is free. When
+  mount point. After the unmount, it waits until that lock is free. If
   `ctl/mounted.lock` is still held after that (the store process serves
   other mounts), it does not wait for the store process. With one mount,
   `mounted.lock` is free then, and the steps below apply.

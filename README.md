@@ -48,8 +48,9 @@ To start, read the [user guide](docs/user/README.md). The [quick start](docs/use
 - To install a release, see [docs/user/install.md](docs/user/install.md).
 - A write or a truncate in a mount cannot make a file larger than 1 TiB.
   `slicefs seed` has no such limit.
-- On one machine, all mounts of one store run in one store process (at
-  most 64 mounts). A branch has one writable mount.
+- On one machine, the mounts of one store run in one store process (at
+  most 64 mounts). A branch has one writable mount. A `--read-only` mount
+  with no store process runs alone in its own process.
 - SliceFS runs in user space, so each request costs more than in a kernel
   file system.
 - For all guarantees and limits, see [docs/user/limits.md](docs/user/limits.md).

@@ -101,10 +101,12 @@ same() {
   echo "  $3: ok"
 }
 
-[ -x /usr/local/bin/go-nfsv4 ] || fail "FUSE-T is not installed (no /usr/local/bin/go-nfsv4)"
+{ command -v go-nfsv4 >/dev/null 2>&1 || [ -x /usr/local/bin/go-nfsv4 ]; } || fail "FUSE-T is not installed (no go-nfsv4 on PATH or in /usr/local/bin)"
 [ -x "$B" ] || fail "no slicefs binary at $B"
 
 limited 30 "$W/seed.log" seed_flow "$B" "$W/store" "$W/seed" base main || { cat "$W/seed.log"; fail "seed"; }
+# b2 is a clone of the tag, so it is a ref before the mount: a branch that a
+# mount makes is not a ref until its first commit (#740).
 limited 15 "$W/clone.log" "$B" root clone "$W/store" base --name b2 || { cat "$W/clone.log"; fail "clone of b2"; }
 
 # 1. A, then B through the store process of A.

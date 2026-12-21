@@ -162,9 +162,12 @@ and `slicefs mount --help`.
   branch has one writable mount. On all machines, the lease of the branch is
   the only fence of a writer. A second writer of the same branch is refused
   with the busy text of the lease.
-- The first mount sets the options of the whole store: all options except
-  the root, `--read-only` and the mount point. A later mount with another
-  value for one of these options is refused.
+- The first mount sets the options of the whole store: the options that set
+  how the store process runs (for example `--local-dir`, `--workers`,
+  `--commit-interval` and `--gc-interval`). A later mount with another value
+  for one of these options is refused. Each mount has its own root, its own
+  mount point, and its own values of `--read-only`, `--follow-interval`,
+  `--tar`, `--force-takeover`, `--hash` and `--chunk-profile`.
 - While more than one root of a store is mounted on this machine, no GC
   runs: not by the timer and not by `slicefs gc`. This stays until a later
   release. The count is only for this machine. A collector on another

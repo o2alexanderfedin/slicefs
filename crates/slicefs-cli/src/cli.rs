@@ -194,14 +194,18 @@ pub enum Cmd {
     /// later `slicefs mount` stays in the foreground until its own mount
     /// ends. The store process ends after the last mount of the store ends.
     ///
-    /// Each mount has its own root (the branch, `--root` or `--commit`), its
-    /// own `--read-only` choice and its own mount point. All other options
-    /// are options of the whole store, and the first mount sets them. A later
-    /// mount can give an option of the whole store as a flag, as an
-    /// environment variable or as a key of the configuration file. If that
-    /// value is not the value of the store process, the mount is refused. The
-    /// message names the option and the two values. An option that the later
-    /// mount does not give takes the value of the store process.
+    /// Each mount has its own root (`--branch`, `--root`, `--commit` or
+    /// `--temp`), its own mount point, and its own values of `--read-only`,
+    /// `--follow-interval`, `--tar`, `--force-takeover`, `--hash` and
+    /// `--chunk-profile`. The options that set how the store process runs are
+    /// options of the whole store (for example `--local-dir`, `--workers`,
+    /// `--commit-interval`, `--gc-interval`, `--compression` and
+    /// `--dirty-limit`). The first mount sets them. A later mount can give an
+    /// option of the whole store as a flag, as an environment variable or as a
+    /// key of the configuration file. If that value is not the value of the store
+    /// process, the mount is refused. The message names the option and the two
+    /// values. An option that the later mount does not give takes the value of
+    /// the store process.
     ///
     /// A branch has one writable mount. When no store process of the store
     /// runs on this machine, a `--read-only` mount runs alone in its own

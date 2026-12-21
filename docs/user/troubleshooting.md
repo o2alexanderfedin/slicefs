@@ -90,7 +90,7 @@ Each line of `<lines>` names one option:
 <option>: the store process has <value>, this mount has <value>
 ```
 
-Only the root (the branch, `--root` or `--commit`), `--read-only` and the mount point are options of one mount. All other options are options of the whole store, and the first mount sets them. The check compares only the values that the later mount gives: as a flag, as a `SLICEFS_*` variable or as a key of the configuration file. An option that the later mount does not give takes the value of the store process. Give the same value, remove the option, or unmount the other mounts of the store first.
+Each mount has its own root (`--branch`, `--root`, `--commit` or `--temp`), its own mount point, and its own values of `--read-only`, `--follow-interval`, `--tar`, `--force-takeover`, `--hash` and `--chunk-profile`. The options that set how the store process runs are options of the whole store. The first mount sets them. The check compares only the values that the later mount gives: as a flag, as a `SLICEFS_*` variable or as a key of the configuration file. An option that the later mount does not give takes the value of the store process. Give the same value, remove the option, or unmount the other mounts of the store first.
 
 ```text
 root <branch> is already mounted writable at <mountpoint> by the store process of this store; a root has one writable mount. Unmount it first, or mount a tag of it, or mount it with --read-only
@@ -207,6 +207,8 @@ several roots of <store> are mounted; give the ref: slicefs root commit <store> 
 ```
 
 `root commit` with no ref commits the mounted branch. When several roots are mounted, the command does not know which branch to commit. Give the ref.
+
+A branch that a mount made, and that has no commit yet, is not a ref until its first commit. Until then, `root commit` cannot name the branch ([#740](https://github.com/o2alexanderfedin/slicefs/issues/740)). The branch gets its first commit from the commit timer of its mount, or at the unmount.
 
 ```text
 <store> has more than one root mounted on this machine; slicefs gc waits until one root is left (#92)
