@@ -2,7 +2,8 @@
 # Check of several mounts of one store through the Linux kernel (Phase 60,
 # MULTI-01), inside the container only. Usage: multi-mount.sh <slicefs-binary>
 # 1. Mount A (branch main) is the first mount of the store: its process is the
-#    store process. Mount B (a new branch b2) is a later `slicefs mount` of the
+#    store process. Mount B (branch b2, a clone of the tag base, so it is a
+#    ref that `root commit` can name) is a later `slicefs mount` of the
 #    same store: it joins the store process. Process A holds at least two
 #    /dev/fuse descriptors, process B holds none and still runs.
 # 2. A small file and an 8 MiB file of random bytes go into each mount. Each
@@ -13,6 +14,11 @@
 #    names the option; after a root commit of main, a --read-only mount of
 #    main joins process A (A holds at least three /dev/fuse links) and shows
 #    the files of that commit; `unmount --store` of it ends its process.
+# 2c. While A and B run writable (plan 60-04, MULTI-05): a writable mount
+#    of main at a third mount point is refused and names the mount point of
+#    A; a mount of the tag base joins, reads the seed file and refuses a
+#    write; `root commit` with no ref is refused and asks for the ref, and
+#    `root commit <store> b2 -m <msg>` commits b2 (root log shows it).
 # 3. `unmount --store` of B returns while A runs, and ends process B with
 #    status 0; A still reads its files and takes a new file. The unmount of
 #    A ends process A with status 0.
@@ -24,10 +30,10 @@
 . "$(dirname "$0")/seed-flow.sh"
 export SLICEFS_BRANCH=main
 B=$1; R=/tmp/multi-mount; rm -rf $R; mkdir -p $R/src $R/a $R/b; echo seed-file > $R/src/seed.txt
-F=0; PA=; PB=; PR=
+F=0; PA=; PB=; PR=; PT=
 # On each exit (also after a failed step), stop a process that still runs and
 # remove its mount.
-trap '[ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
+trap '[ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; [ -n "$PT" ] && kill -9 $PT 2>/dev/null; umount -l $R/tag 2>/dev/null; umount -l $R/c2 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >/dev/null 2>&1; then echo "  $n: ok"; else echo "  $n: FAIL"; F=1; fi; }
 fail(){ echo "  $1: FAIL"; F=1; }
@@ -55,6 +61,7 @@ seed_flow "$B" $R/store $R/src base main >/dev/null 2>&1 || { echo "  seed: FAIL
 $B mount --store $R/store $R/a </dev/null > $R/a.log 2>&1 &
 PA=$!
 wait_mounted $R/a $R/a.log
+step clone-b2 15 $B root clone $R/store base --name b2
 SLICEFS_BRANCH=b2 $B mount --store $R/store $R/b </dev/null > $R/b.log 2>&1 &
 PB=$!
 wait_mounted $R/b $R/b.log
@@ -102,6 +109,24 @@ step ro-no-write 5 bash -c "! touch $R/ro/new.txt 2>/dev/null"
 step ro-unmount-store 15 $B unmount --store $R/store $R/ro
 wait_exit $PR 10 ro; PR=
 wait_gone $R/ro
+
+# 2c. MULTI-05 and the commit routing (plan 60-04).
+mkdir -p $R/c2 $R/tag
+SLICEFS_BRANCH=main timeout -s KILL 30 $B mount --store $R/store $R/c2 </dev/null > $R/c2.log 2>&1; rc=$?
+if [ $rc = 1 ] && grep -q "root main is already mounted writable at $R/a by the store process of this store" $R/c2.log; then echo "  second-writable-main-refused: ok"; else fail "second-writable-main-refused (status $rc)"; cat $R/c2.log; fi
+step c2-not-mounted 5 bash -c "! mountpoint -q $R/c2"
+$B mount --store $R/store --root base $R/tag </dev/null > $R/tag.log 2>&1 &
+PT=$!
+wait_mounted $R/tag $R/tag.log
+step tag-reads-seed 10 bash -c "[ \"\$(cat $R/tag/seed.txt)\" = seed-file ]"
+if touch $R/tag/new.txt 2> $R/tag-write.err; then fail "tag-write-refused (the write worked)"; elif grep -q "Read-only file system" $R/tag-write.err; then echo "  tag-write-refused: ok"; else fail "tag-write-refused ($(cat $R/tag-write.err))"; fi
+step tag-unmount-store 15 $B unmount --store $R/store $R/tag
+wait_exit $PT 10 tag; PT=
+wait_gone $R/tag
+timeout -s KILL 20 $B root commit $R/store -m no-ref </dev/null > $R/commit-noref.log 2>&1; rc=$?
+if [ $rc = 1 ] && grep -q "several roots of $R/store are mounted; give the ref: slicefs root commit $R/store REF" $R/commit-noref.log; then echo "  commit-no-ref-refused: ok"; else fail "commit-no-ref-refused (status $rc)"; cat $R/commit-noref.log; fi
+if timeout -s KILL 20 $B root commit $R/store b2 -m commit-of-b2 </dev/null > $R/commit-b2.log 2>&1; then echo "  commit-b2: ok"; else fail commit-b2; cat $R/commit-b2.log; fi
+if timeout -s KILL 20 $B root log $R/store b2 </dev/null 2>&1 | grep -q commit-of-b2; then echo "  log-b2: ok"; else fail log-b2; fi
 
 # 3. Unmount B first, with --store: it returns while A runs; A lives on.
 step b-unmount-store 15 $B unmount --store $R/store $R/b
