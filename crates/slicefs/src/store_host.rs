@@ -23,8 +23,11 @@
 //! last root has left the registry, the host frees `mounted.lock`. With one
 //! root this is the order of a mount before Phase 60.
 //!
-//! Lock rule (PD-10): the registry lock is a leaf. It is never held across a
-//! start, a FUSE callback, a commit, a lease call or any I/O. The request
+//! Lock rule (PD-10): the registry lock is held across no start, FUSE
+//! callback, commit, lease call or I/O. It is a leaf but for one order:
+//! `maybe_close` takes the lock of the request thread handle while it holds
+//! the registry lock (`reg -> thread`); no code takes them in the other
+//! order (IN-04 of the Phase 60 review). The request
 //! lock of a root is not a ranked lock; the request thread takes it with no
 //! ranked lock held, and takes the lock of one root at a time.
 

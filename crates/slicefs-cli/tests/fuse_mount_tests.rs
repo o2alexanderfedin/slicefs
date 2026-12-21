@@ -38,7 +38,8 @@ use slicefs_cli::mount::{MountOptions, StartArgs};
 use tempfile::TempDir;
 
 /// One test at a time in this test binary: `run_mount` installs the signal
-/// handlers of the process once (a second install only warns), and the env
+/// handlers of the process (a second install replaces the first: the
+/// signals then reach only the handler of the second call), and the env
 /// value below is read once per process. So each test runs one `run_mount`
 /// at a time, as one `slicefs mount` command does. The one case of two
 /// `run_mount` calls at a time is `two_roots_of_one_store_share_one_process`:
