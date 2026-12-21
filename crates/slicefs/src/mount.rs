@@ -1874,7 +1874,13 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         let stop = session_stop.clone();
         let host = started.host().cloned();
         let on_stop = move |_| {
-            for (mp, stop) in host.as_ref().map(StoreHost::sessions).unwrap_or_default() {
+            // WR-04: no root joins after the signal; a join that is still in
+            // its start ends when its start ends.
+            let (sessions, starting) = host.as_ref().map(StoreHost::begin_stop).unwrap_or_default();
+            if starting > 0 {
+                eprintln!("[{}] the store process stops; {starting} mount(s) that are still starting end when their start ends", ts());
+            }
+            for (mp, stop) in sessions {
                 if crate::unmount::try_soft_unmount(&mp) {
                     stop.stop();
                 }
@@ -2312,7 +2318,13 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
                 return failed(responder, format!("cannot make the stop of the FUSE session: {e}"));
             }
         };
-        host.set_session(key, mountpoint.clone(), stop.clone());
+        // A signal stops the store process (WR-04): this root ends before its
+        // session is made; its final commit runs in the stop.
+        if !host.set_session(key, mountpoint.clone(), stop.clone()) {
+            started.stop();
+            lock.release();
+            return failed(responder, crate::store_host::ending_text(&self.store));
+        }
         // One answer for the client: when the mount is made (Linux: the
         // session exists; macOS: the volume appeared), or the error after
         // the session. The slot makes sure that only one of them answers.

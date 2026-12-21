@@ -154,6 +154,9 @@ struct Registry {
     closing: bool,
     /// The host freed its locks.
     ended: bool,
+    /// A signal stops the store process ([`StoreHost::begin_stop`]): no root
+    /// joins any more, and a join that is still in its start ends.
+    stopping: bool,
     next_key: u64,
     joins: u64,
     /// The engine names of the branches that a join opens writable now, from
@@ -249,7 +252,7 @@ impl StoreHost {
         let gate = Arc::new(RootGate::new(Arc::downgrade(&self.inner)));
         let key = {
             let mut r = self.reg();
-            if r.closing {
+            if r.closing || r.stopping {
                 return Err(ending_text(&self.inner.store));
             }
             r.next_key += 1;
@@ -262,12 +265,22 @@ impl StoreHost {
     }
 
     /// Keep the mount point and the session stop of the root `key`, for the
-    /// signal stop of the host ([`Self::sessions`]).
-    pub(crate) fn set_session(&self, key: u64, mountpoint: PathBuf, stop: SessionStop) {
-        if let Some(e) = self.reg().roots.iter_mut().find(|e| e.key == key) {
+    /// signal stop of the host ([`Self::begin_stop`]). False when a signal
+    /// stops the host: nothing is kept, and the caller ends its root before
+    /// it makes the session (WR-04 of the Phase 60 review). The check and the
+    /// keep are under one lock, so each session is either in the list of the
+    /// signal stop or sees the stop here.
+    #[must_use]
+    pub(crate) fn set_session(&self, key: u64, mountpoint: PathBuf, stop: SessionStop) -> bool {
+        let mut r = self.reg();
+        if r.stopping {
+            return false;
+        }
+        if let Some(e) = r.roots.iter_mut().find(|e| e.key == key) {
             e.mountpoint = Some(mountpoint.clone());
             e.session = Some((mountpoint, stop));
         }
+        true
     }
 
     /// Keep the mount point of the root `key` (the first root; a joined root
@@ -316,9 +329,18 @@ impl StoreHost {
         Ok(Reservation { host: self.clone(), name: name.to_owned() })
     }
 
-    /// The mount points and session stops of the joined roots.
-    pub(crate) fn sessions(&self) -> Vec<(PathBuf, SessionStop)> {
-        self.reg().roots.iter().filter_map(|e| e.session.clone()).collect()
+    /// The signal stop of the store process (WR-04 of the Phase 60 review):
+    /// from now on the host takes no join ([`Self::accept`] and
+    /// [`Self::register`] refuse with [`ending_text`]), and a join that has no
+    /// session yet ends at [`Self::set_session`]. Returns the mount points and
+    /// session stops of the joined roots that serve now, and the count of
+    /// joins that are still in their start (they end when their start ends).
+    pub(crate) fn begin_stop(&self) -> (Vec<(PathBuf, SessionStop)>, usize) {
+        let mut r = self.reg();
+        r.stopping = true;
+        let sessions: Vec<(PathBuf, SessionStop)> = r.roots.iter().filter_map(|e| e.session.clone()).collect();
+        let starting = r.pending.saturating_sub(r.roots.iter().filter(|e| e.joined && e.session.is_some()).count());
+        (sessions, starting)
     }
 
     /// The count of roots in the registry.
@@ -459,12 +481,12 @@ impl StoreHost {
         Ok(roots.into_iter().next().map(|(_, _, g, f)| (g, f)))
     }
 
-    /// Accept a join: refused when the host is ending, and when it serves
+    /// Accept a join: refused when the host is ending or a signal stops it, and when it serves
     /// [`MAX_ROOTS`] roots (each join that runs counts, also in its start).
     /// Returns the number of the join; the caller holds a [`Busy`] for it.
     fn accept(&self) -> Result<u64, String> {
         let mut r = self.reg();
-        if r.closing {
+        if r.closing || r.stopping {
             return Err(ending_text(&self.inner.store));
         }
         let count = r.pending + r.roots.iter().filter(|e| !e.joined).count();
@@ -954,6 +976,28 @@ mod tests {
         assert_eq!(host.roots(), 1);
         write_file(&a.fs, "still.txt", b"a writes");
         assert_eq!(read_file(&a.fs, "still.txt").as_deref(), Some(&b"a writes"[..]));
+        end(a);
+    }
+
+    /// WR-04 of the Phase 60 review: after the signal stop of the store
+    /// process begins, the host accepts no join, a join that comes to its
+    /// registry entry is refused, and a root that has no session yet gets
+    /// `false` from `set_session` (it ends before its session).
+    #[test]
+    fn a_signal_stop_takes_no_join_and_ends_a_join_in_its_start() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        let (sessions, starting) = host.begin_stop();
+        assert!(sessions.is_empty(), "the first root has no joined session");
+        assert_eq!(starting, 0);
+        assert_eq!(host.accept().err(), Some(ending_text(&store)), "no join is accepted");
+        let err = start_in(&app, &store, &branch("b"), None, HostRole::Joined(&host), &crate::mount::print_sink()).err().expect("refused").to_string();
+        assert_eq!(err, ending_text(&store), "a join in its start is refused at its registry entry");
+        assert_eq!(writer_of(&app, &store, "b"), None, "the refused root gave its lease back");
+        assert!(!host.set_session(a.host_key().unwrap(), PathBuf::from("/m/a"), SessionStop::new().unwrap()), "no session is kept after the stop");
+        assert_eq!(host.roots(), 1);
         end(a);
     }
 
