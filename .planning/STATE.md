@@ -3,20 +3,20 @@ gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 61
-current_phase_name: "Several mounts, part 2"
-current_plan: 0
-status: planning
-stopped_at: Phase 60 merged (#742)
-last_updated: "2026-12-21T08:26:40.170Z"
+current_phase_name: Several mounts, part 2
+current_plan: 1
+status: executing
+stopped_at: Completed 61-01-PLAN.md
+last_updated: "2026-12-21T21:33:31.163Z"
 last_activity: 2026-12-21
-last_activity_desc: "Phase 60 merged into develop (#742, 392f8fd6); #741 closed"
-state_head: 82d7548a2e996ebffd4f25bfedc1be10cef3193f
+last_activity_desc: "61-01 done: GC beside several mounted roots, the Phase 60 guard removed (E1)"
+state_head: ad4351ad14443af6f96981b76a446545087c7456
 progress:
   total_phases: 6
   completed_phases: 5
-  total_plans: 33
-  completed_plans: 33
-  percent: 83
+  total_plans: 46
+  completed_plans: 34
+  percent: 74
 ---
 
 # Project State
@@ -30,11 +30,11 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 
 ## Current Position
 
-Phase: 60 (Several mounts, part 1) — EXECUTING
-Current Plan: 8
-Total Plans in Phase: 8
-Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0); 60-03 done (join contract: start/end lines, D3 store options, --read-only joins, races, older release, host checks, unmount --store of one mount; run.sh multi-mount PASS); 60-04 done (MULTI-05 registry check, D4(a) commit routing; run.sh multi-mount PASS); 60-05 done (MULTI-02 tests, GC guard, read-only mount alone counted; run.sh multi-mount PASS); 60-06 done (stored once: sibling lookup, share_dedup; run.sh multi-mount PASS); 60-07 done (macOS FSKit two roots; FSKit multi-mount script PASS on this host); 60-08 done (docs, help, gates; all 8 plans of Phase 60 executed)
-Last activity: 2026-12-21 — 60-08 done; Phase 60 plans all executed (verification next)
+Phase: 61 (Several mounts, part 2) — EXECUTING
+Current Plan: 2
+Total Plans in Phase: 13
+Status: 61-01 done (tracer: gc beside two written roots on Linux, the Phase 60 guard removed, FSKit CI steps pass on a GitHub runner)
+Last activity: 2026-12-21 — 61-01 done
 
 
 ## Performance Metrics
@@ -130,6 +130,7 @@ Last activity: 2026-12-21 — 60-08 done; Phase 60 plans all executed (verificat
 | Phase 60 P06 | 70min | 2 tasks | 9 files |
 | Phase 60 P07 | 45min | 2 tasks | 5 files |
 | Phase 60 P08 | 70min | 4 tasks | 15 files |
+| Phase 61 P01 | 24 min | 3 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -271,6 +272,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 60]: 60-07: a joined root on macOS answers its client when its watcher sees the volume (MountJoiner.appear_within = 30 s; None in test hosts)
 - [Phase 60]: 60-08: F11 now documents a program that embeds SliceFS (start()) beside another mount; slicefs mount beside such a program gets F44 (does not add mounts)
 - [Phase 60]: 60-08: tests compare messages on the path /s so each format! literal occurs once (facts check)
+- [Phase 61]: 61-01: E1 applied, the engine round is the GC cut; the Phase 60 guard is removed everywhere; gc checks only readers each round
 
 ### Pending Todos
 
@@ -364,8 +366,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-21T08:26:39.234Z
-Stopped at: Completed 60-08-PLAN.md
+Last session: 2026-12-21T21:33:29.789Z
+Stopped at: Completed 61-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
