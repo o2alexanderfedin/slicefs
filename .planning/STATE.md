@@ -6,16 +6,16 @@ current_phase: 60
 current_phase_name: "Several mounts: one process, per-root gate, log and lock"
 current_plan: 8
 status: executing
-stopped_at: Completed 60-07-PLAN.md
-last_updated: "2026-12-21T07:19:54.790Z"
+stopped_at: Completed 60-08-PLAN.md
+last_updated: "2026-12-21T08:26:40.170Z"
 last_activity: 2026-12-21
-last_activity_desc: "60-07 done (macOS FSKit: own FUSE-T server per mount point, canonical session path, join answers at the volume; FSKit multi-mount script PASS on this host)"
-state_head: b6271b7c4006f76008d7aa75a6be36cc831fcfd1
+last_activity_desc: "60-08 done (two-root FUSE test, help and docs via af:plain, phase gates pass: run.sh all, pjdfstest, FSKit PASS, coverage 95.51)"
+state_head: 82d7548a2e996ebffd4f25bfedc1be10cef3193f
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 33
-  completed_plans: 32
+  completed_plans: 33
   percent: 67
 ---
 
@@ -33,8 +33,8 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 Phase: 60 (Several mounts, part 1) — EXECUTING
 Current Plan: 8
 Total Plans in Phase: 8
-Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0); 60-03 done (join contract: start/end lines, D3 store options, --read-only joins, races, older release, host checks, unmount --store of one mount; run.sh multi-mount PASS); 60-04 done (MULTI-05 registry check, D4(a) commit routing; run.sh multi-mount PASS); 60-05 done (MULTI-02 tests, GC guard, read-only mount alone counted; run.sh multi-mount PASS); 60-06 done (stored once: sibling lookup, share_dedup; run.sh multi-mount PASS); 60-07 done (macOS FSKit two roots; FSKit multi-mount script PASS on this host)
-Last activity: 2026-12-21 — 60-07 done; 60-08 (docs, help, gates) next
+Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0); 60-03 done (join contract: start/end lines, D3 store options, --read-only joins, races, older release, host checks, unmount --store of one mount; run.sh multi-mount PASS); 60-04 done (MULTI-05 registry check, D4(a) commit routing; run.sh multi-mount PASS); 60-05 done (MULTI-02 tests, GC guard, read-only mount alone counted; run.sh multi-mount PASS); 60-06 done (stored once: sibling lookup, share_dedup; run.sh multi-mount PASS); 60-07 done (macOS FSKit two roots; FSKit multi-mount script PASS on this host); 60-08 done (docs, help, gates; all 8 plans of Phase 60 executed)
+Last activity: 2026-12-21 — 60-08 done; Phase 60 plans all executed (verification next)
 
 
 ## Performance Metrics
@@ -129,6 +129,7 @@ Last activity: 2026-12-21 — 60-07 done; 60-08 (docs, help, gates) next
 | Phase 60 P05 | 75min | 3 tasks | 9 files |
 | Phase 60 P06 | 70min | 2 tasks | 9 files |
 | Phase 60 P07 | 45min | 2 tasks | 5 files |
+| Phase 60 P08 | 70min | 4 tasks | 15 files |
 
 ## Accumulated Context
 
@@ -268,6 +269,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 60]: 60-06: AppBuilder::share_dedup (default on) keys one sibling set per store home key
 - [Phase 60]: 60-07: the watcher of a mount ends only the go-nfsv4 child of this pid whose command line names its canonical mount point (own_servers over unmount::fuse_t_servers_of)
 - [Phase 60]: 60-07: a joined root on macOS answers its client when its watcher sees the volume (MountJoiner.appear_within = 30 s; None in test hosts)
+- [Phase 60]: 60-08: F11 now documents a program that embeds SliceFS (start()) beside another mount; slicefs mount beside such a program gets F44 (does not add mounts)
+- [Phase 60]: 60-08: tests compare messages on the path /s so each format! literal occurs once (facts check)
 
 ### Pending Todos
 
@@ -361,8 +364,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-21T07:19:53.730Z
-Stopped at: Completed 60-07-PLAN.md
+Last session: 2026-12-21T08:26:39.234Z
+Stopped at: Completed 60-08-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
