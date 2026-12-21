@@ -2193,6 +2193,15 @@ impl Writer {
         }
     }
 
+    /// True when a collector round runs now: `gc/state` names an owner (step 1
+    /// sets it, the end of the round clears it). One read of `gc/state`, no
+    /// lock of this writer. A caller that renews at a fixed time can renew at
+    /// once while a round runs: steps 2 and 7 of the round wait for a change
+    /// of this lease, so they end at that renewal, not at the next fixed one.
+    pub fn collector_runs(&self) -> Result<bool> {
+        Ok(self.store.gc_state()?.is_some_and(|(gc, _)| gc.owner != 0))
+    }
+
     /// Renews the lease, and answers the collector.
     pub fn renew(&self) -> Result<()> {
         let gc = self.store.gc_state()?.map(|(g, _)| g);

@@ -812,6 +812,18 @@ impl ChunkStore {
         self.with_writer(|w| w.renew())
     }
 
+    /// True when a collector round of the engine runs now on the store of
+    /// this writer ([`storage_engine::Writer::collector_runs`]). False for a
+    /// front over a reader or a hash-only front: they have no writer lease
+    /// that a round waits for.
+    pub fn collector_runs(&self) -> Result<bool> {
+        assert_none_at_least(Rank::Store);
+        match &self.engine {
+            Engine::Write(_) => self.with_writer(|w| w.collector_runs()),
+            Engine::Read(_) | Engine::HashOnly(_) => Ok(false),
+        }
+    }
+
     /// Makes the objects durable and gives the lease back. Calls again are
     /// Ok. After this the front gives an error for each call that needs the
     /// writer.

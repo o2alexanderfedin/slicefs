@@ -222,7 +222,19 @@ impl RenewThread {
         // Half of `renew`: the record changes in each watch of `renew + poll`
         // also when a renewal is slow (`Tuning::renew_every`).
         let every = cs.tuning().renew_every();
-        Self::spawn(cs, branch, sink, lost_text, every)
+        Self::spawn(cs, branch, sink, lost_text, every, None)
+    }
+
+    /// [`start`](Self::start), and the thread also answers a collector round
+    /// that runs (#741): each `cs.tuning().poll` it reads `gc/state`, and
+    /// while a round runs it renews at once. Steps 2 and 7 of a round wait for
+    /// a change of this lease, so a round beside this mount then takes about
+    /// two `poll`, not two renew times (up to 15 s each). The read costs one
+    /// call of the backend each `poll`: a mount of a store in a folder uses
+    /// it, a mount of a store at a URL (paid requests) does not.
+    pub fn start_answering(cs: Arc<ChunkStore>, branch: String, sink: Sink) -> RenewThread {
+        let (every, poll) = (cs.tuning().renew_every(), cs.tuning().poll);
+        Self::spawn(cs, branch, sink, lost_text, every, Some(poll))
     }
 
     /// The same for the writer of a seed (R-2 of Phase 49): `target` is the
@@ -230,7 +242,7 @@ impl RenewThread {
     /// [`seed_lost_text`].
     pub fn start_seed(cs: Arc<ChunkStore>, target: String, sink: Sink) -> RenewThread {
         let every = cs.tuning().renew_every();
-        Self::spawn(cs, target, sink, seed_lost_text, every)
+        Self::spawn(cs, target, sink, seed_lost_text, every, None)
     }
 
     /// The same for the front of a tag or a pin mount (`ChunkStore::on_reader`):
@@ -238,7 +250,7 @@ impl RenewThread {
     /// every `Tuning::hold_renew_every` (5 minutes), not as fast as a writer.
     pub fn start_hold(cs: Arc<ChunkStore>, name: String, sink: Sink) -> RenewThread {
         let every = cs.tuning().hold_renew_every();
-        Self::spawn(cs, name, sink, hold_lost_text, every)
+        Self::spawn(cs, name, sink, hold_lost_text, every, None)
     }
 
     /// The same for a following mount: each tick renews the hold of every
@@ -255,12 +267,12 @@ impl RenewThread {
         RenewThread { stop, handle: Some(handle) }
     }
 
-    fn spawn(cs: Arc<ChunkStore>, branch: String, sink: Sink, lost: fn(&str) -> String, every: Duration) -> RenewThread {
+    fn spawn(cs: Arc<ChunkStore>, branch: String, sink: Sink, lost: fn(&str) -> String, every: Duration, answer: Option<Duration>) -> RenewThread {
         // The clock of the store: a test that moves it moves this loop.
         let stop = StopSignal::with_clock(cs.clock());
         // The thread has its track before the start returns; an early return
         // on a lost lease ends the track.
-        let handle = stop.spawn_loop("lease-renew", move |flag| renew_loop(&cs, &branch, every, flag, &*sink, lost)).expect("the renew thread starts");
+        let handle = stop.spawn_loop("lease-renew", move |flag| renew_loop(&cs, &branch, every, answer, flag, &*sink, lost)).expect("the renew thread starts");
         RenewThread { stop, handle: Some(handle) }
     }
 
@@ -283,9 +295,22 @@ impl Drop for RenewThread {
     }
 }
 
-fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, stop: &StopSignal, sink: &dyn Fn(&str), lost: fn(&str) -> String) {
+/// Renews every `every`. With `answer`, it also looks each `answer` whether a
+/// collector round runs, and then renews at once ([`RenewThread::start_answering`]).
+/// An error of that look is no reason to renew: the next fixed renewal comes.
+fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, answer: Option<Duration>, stop: &StopSignal, sink: &dyn Fn(&str), lost: fn(&str) -> String) {
+    let clock = cs.clock();
     let mut failing = false;
-    while !stop.wait(every) {
+    let mut renewed = clock.now();
+    loop {
+        let left = every.saturating_sub(clock.now().saturating_sub(renewed));
+        if stop.wait(answer.map_or(left, |a| left.min(a))) {
+            return;
+        }
+        if clock.now().saturating_sub(renewed) < every && !(answer.is_some() && cs.collector_runs().unwrap_or(false)) {
+            continue;
+        }
+        renewed = clock.now();
         match cs.renew() {
             Ok(()) => failing = false,
             // Only a lost lease sets the flag. A backend that fails, or a

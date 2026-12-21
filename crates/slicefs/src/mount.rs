@@ -1456,6 +1456,12 @@ pub(crate) fn start_in<A: MountServices>(
     // The engine name of the ref of the root, for its entry in the host.
     let root_name = lease_branch.clone().or_else(|| held_ref.clone());
     let renew = match (lease_branch, held_ref, &follow_setup) {
+        // A store in a folder: the thread also answers a collector round at
+        // once (#741), so `slicefs gc` beside this mount does not wait for
+        // its renew time; a look at `gc/state` there costs no paid request.
+        (Some(branch), _, _) if matches!(location(store_path), Ok(crate::Location::Dir(_))) => {
+            Some(RenewThread::start_answering(Arc::clone(fs.content()), branch, args.lease.sink.clone()))
+        }
         (Some(branch), _, _) => Some(RenewThread::start(Arc::clone(fs.content()), branch, args.lease.sink.clone())),
         (None, Some(tag), _) => Some(RenewThread::start_hold(Arc::clone(fs.content()), tag, args.lease.sink.clone())),
         // Each live view of a following mount has its own hold.
