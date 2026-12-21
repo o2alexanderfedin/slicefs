@@ -320,6 +320,28 @@ binary and has no `unsafe` in `src`.
   `test_kill_processes_at_mountpoint_*` tests, in the CI jobs `linux` and
   `macos`.
 
+### unmount.rs: `kill`, `proc_pidinfo` and `waitid` in `runs`
+
+- **File and item**: `crates/slicefs/src/unmount.rs`, `runs` and the macOS
+  `zombie` (three `unsafe` blocks), and the test
+  `runs_tells_live_zombie_and_gone_from_the_kernel` (one `unsafe` block).
+  `wait_exit` of `unmount` calls `runs` (CR-01 of the Phase 60 review).
+- **What it does**: `runs` sends signal 0 to one process. Signal 0 sends
+  nothing. It only checks that the process is there. On macOS, `zombie`
+  reads the state of the process with `proc_pidinfo(PROC_PIDTBSDINFO)`.
+  The test uses `waitid(WNOWAIT)` to wait until a child has exited. The
+  test does not reap the child.
+- **Safety argument**: `kill` takes two integers and touches no memory.
+  For a pid of 0 or less, `runs` gives false before the call. Thus it never
+  names a process group. `proc_pidinfo` gets a zeroed `proc_bsdinfo`
+  buffer and its size. The kernel writes at most that many bytes.
+  `assume_init` runs only when the call filled the whole struct. A zeroed
+  `proc_bsdinfo` (plain integers and byte arrays) is also valid.
+  `waitid` gets a zeroed `siginfo_t` buffer, and fills it.
+- **How it is tested**: `unmount::tests::runs_tells_live_zombie_and_gone_from_the_kernel`
+  (a live process, a zombie, a reaped child), in the CI jobs `linux` and
+  `macos`.
+
 ### backend/dir.rs: `statvfs` in `space`
 
 - **File and item**: `crates/slicefs/src/backend/dir.rs`, `space` (two
@@ -676,7 +698,7 @@ compares these lines with the code.
 - count: crates/slicefs/src/fuset_watch.rs 1
 - count: crates/slicefs/src/host.rs 1
 - count: crates/slicefs/src/signals.rs 16
-- count: crates/slicefs/src/unmount.rs 1
+- count: crates/slicefs/src/unmount.rs 5
 - count: crates/storage-engine/src/liveness.rs 2
 - count: vendor/fuser/examples/passthrough_fork.rs 3
 - count: vendor/fuser/examples/simple.rs 3
