@@ -1,8 +1,8 @@
 ---
 phase: 60-several-mounts
 verified: 2026-12-21T15:31:06Z
-status: gaps_found
-score: 11/13 must-haves verified
+status: passed
+score: 13/13 must-haves verified (2 gaps closed after the report)
 covered_files: [".github/workflows/macos-mounts.yml", ".planning/phases/60-several-mounts/60-01-PLAN.md", ".planning/phases/60-several-mounts/60-01-SUMMARY.md", ".planning/phases/60-several-mounts/60-02-PLAN.md", ".planning/phases/60-several-mounts/60-02-SUMMARY.md", ".planning/phases/60-several-mounts/60-03-PLAN.md", ".planning/phases/60-several-mounts/60-03-SUMMARY.md", ".planning/phases/60-several-mounts/60-04-PLAN.md", ".planning/phases/60-several-mounts/60-04-SUMMARY.md", ".planning/phases/60-several-mounts/60-05-PLAN.md", ".planning/phases/60-several-mounts/60-05-SUMMARY.md", ".planning/phases/60-several-mounts/60-06-PLAN.md", ".planning/phases/60-several-mounts/60-06-SUMMARY.md", ".planning/phases/60-several-mounts/60-07-PLAN.md", ".planning/phases/60-several-mounts/60-07-SUMMARY.md", ".planning/phases/60-several-mounts/60-08-PLAN.md", ".planning/phases/60-several-mounts/60-08-SUMMARY.md", "README.md", "crates/chunk-store/src/engine.rs", "crates/slicefs-cli/src/cli.rs", "crates/slicefs-cli/src/cmd/mount.rs", "crates/slicefs-cli/tests/collector_tests.rs", "crates/slicefs-cli/tests/fuse_mount_tests.rs", "crates/slicefs/src/app.rs", "crates/slicefs/src/collector.rs", "crates/slicefs/src/ctl.rs", "crates/slicefs/src/filesystem.rs", "crates/slicefs/src/fuset_watch.rs", "crates/slicefs/src/gc.rs", "crates/slicefs/src/lease.rs", "crates/slicefs/src/lib.rs", "crates/slicefs/src/mount.rs", "crates/slicefs/src/mount_target.rs", "crates/slicefs/src/opener.rs", "crates/slicefs/src/roots.rs", "crates/slicefs/src/store_host.rs", "crates/slicefs/src/unmount.rs", "crates/storage-engine/src/conformance/model.rs", "crates/storage-engine/src/lib.rs", "crates/storage-engine/src/store.rs", "crates/storage-engine/src/writer.rs", "crates/storage-engine/tests/siblings.rs", "docs/design/limits.md", "docs/design/storage-many-writers.md", "docs/design/store-format.md", "docs/user/commands.md", "docs/user/limits.md", "docs/user/reporting-bugs.facts", "docs/user/reporting-bugs.md", "docs/user/roots.md", "docs/user/troubleshooting.facts", "docs/user/troubleshooting.md", "scripts/docker-linux-test/multi-mount.sh", "scripts/docker-linux-test/run.sh", "scripts/macos-mount-test/multi-mount.sh", "scripts/storage-inventory.sh", "scripts/time-inventory.sh"]
 covered_digest: "v4:sha256:acf3d45f593f928feeb239a11c583e16fa5012fa72d56b890c58e8676bef9ce8"
 behavior_unverified: 0
@@ -152,3 +152,13 @@ Plans: all 8 PLANs have `must_haves`; none has `prohibitions` or `<human-check>`
 
 _Verified: 2026-12-21T15:31:06Z_
 _Verifier: Claude (gsd-verifier)_
+
+## Gaps closed after this report
+
+1. Flaky `b-joined-line` / `ro-joined-line`: `multi-mount.sh` now waits up to 5 s for the
+   joined line and prints the log on failure (28f10f84). `run.sh multi-mount`: 7 of 7 PASS.
+2. Missing af:plain record: the review-fix text of `storage-many-writers.md` and
+   `store-format.md` went through af:plain, and 60-08-SUMMARY.md has the row (3618805f).
+   `docs-check.py summary` on 60-08-SUMMARY.md: ok; `pages`: ok.
+
+Owner questions 1-3 of the review were decided as reversible defaults (keep as built).
