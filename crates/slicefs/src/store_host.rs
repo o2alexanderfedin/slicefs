@@ -1106,6 +1106,59 @@ mod tests {
         end(a);
     }
 
+    /// Bytes that do not compress.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// A commit of the root of `fs` now, on the branch `name`.
+    fn commit_root(fs: &SliceFsFilesystem, name: &str) {
+        let head = fs.hold_head();
+        let out = crate::commit_timer::commit_now(fs, &fs.commit_gate(), Some(name.into()), &head).expect("the commit");
+        assert!(out.is_some_and(|o| o.new), "{name} made a new commit");
+    }
+
+    /// MULTI-01 "stored once" (D4(c)): root a writes 4 MiB and commits, so
+    /// its data is durable; then root b writes the same bytes and commits.
+    /// The growth of the pack bytes at the commit of b. With the sibling
+    /// lookup each chunk of b is a hit on a pack of a; with it off, b stores
+    /// a second copy.
+    fn growth_of_b(share: bool) -> (u64, u64) {
+        let app = crate::App::builder(crate::Config::default()).clock(storage_engine::ManualClock::new()).share_dedup(share).build().unwrap();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        let b = joined(&app, &store, &host, "b");
+        let data = noise(606, 4 << 20);
+        write_file(&a.fs, "same.bin", &data);
+        commit_root(&a.fs, "a");
+        let after_a = crate::gc::store_usage(&app, &store).unwrap().bytes;
+        write_file(&b.fs, "same.bin", &data);
+        commit_root(&b.fs, "b");
+        let after_b = crate::gc::store_usage(&app, &store).unwrap().bytes;
+        assert_eq!(read_file(&b.fs, "same.bin").as_deref(), Some(&data[..]));
+        end(b);
+        end(a);
+        (after_a, after_b - after_a)
+    }
+
+    #[test]
+    fn stored_once() {
+        let (after_a, shared) = growth_of_b(true);
+        let (_, apart) = growth_of_b(false);
+        eprintln!("stored_once: pack bytes after a {after_a}; growth at b: {shared} with the sibling lookup, {apart} with it off");
+        assert!(shared < (4 << 20) / 20, "b stored more than its tree nodes: {shared} bytes");
+        assert!(apart > (4 << 20) * 9 / 10, "with the sharing off, b stores its own copy: {apart} bytes");
+    }
+
     /// The lock of the mount of `s` at `mp`, as `run_mount` and a join take it.
     fn mount_lock(app: &crate::App, store: &Path, s: &Started, mp: &str) -> ctl::MountLock {
         ctl::take_mount_lock(app, store, s.mount_id().expect("a mount ID"), Path::new(mp)).expect("the lock of the mount")

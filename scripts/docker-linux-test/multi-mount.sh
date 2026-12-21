@@ -19,6 +19,8 @@
 #    A; a mount of the tag base joins, reads the seed file and refuses a
 #    write; `root commit` with no ref is refused and asks for the ref, and
 #    `root commit <store> b2 -m <msg>` commits b2 (root log shows it).
+# 2d. Stored once (plan 60-06): after A commits a 16 MiB file, B writes the
+#    same bytes and commits; the pack bytes grow by less than 1 MiB.
 # 3. `unmount --store` of B returns while A runs, and ends process B with
 #    status 0; A still reads its files and takes a new file. The unmount of
 #    A ends process A with status 0.
@@ -134,6 +136,27 @@ if [ $rc = 1 ] && grep -q "several roots of $R/store are mounted; give the ref: 
 if timeout -s KILL 20 $B root commit $R/store b2 -m commit-of-b2 </dev/null > $R/commit-b2.log 2>&1; then echo "  commit-b2: ok"; else fail commit-b2; cat $R/commit-b2.log; fi
 if timeout -s KILL 20 $B root log $R/store b2 </dev/null 2>&1 | grep -q commit-of-b2; then echo "  log-b2: ok"; else fail log-b2; fi
 
+# 2d. Stored once (plan 60-06, MULTI-01, D4(c)): A writes a 16 MiB file of
+# random bytes and commits it, so its data is durable; B then writes the same
+# bytes and commits. The pack bytes of the store grow by less than 1 MiB at B
+# (B's tree nodes only): each chunk of B is a hit on a pack of A. A file that
+# is only in the memory of A (no commit, no fsync) can still be stored two
+# times; a later GC drops the copy. The bytes come from `slicefs stats --json`
+# (the exact field physical_bytes); one call first shows that stats runs
+# while the mounts run.
+bytes(){ timeout -s KILL 60 $B stats --json $R/store </dev/null 2>/dev/null | grep -o '"physical_bytes": *[0-9]*' | grep -o '[0-9]*$'; }
+step stats-while-mounted 60 $B stats --json $R/store
+step same-a 30 bash -c "dd if=/dev/urandom of=$R/same.src bs=1M count=16 status=none && cp $R/same.src $R/a/same.bin"
+step same-a-commit 30 bash -c "$B root commit $R/store main -m same-in-a > /dev/null"
+N1=$(bytes)
+step same-b 30 cp $R/same.src $R/b/same.bin
+step same-b-commit 30 bash -c "$B root commit $R/store b2 -m same-in-b > /dev/null"
+N2=$(bytes)
+echo "  stored-once bytes: after A $N1, after B $N2"
+if [ -n "$N1" ] && [ -n "$N2" ] && [ $((N2 - N1)) -lt 1048576 ]; then echo "  stored-once: ok (growth $((N2 - N1)) bytes)"; else fail "stored-once (after A '$N1', after B '$N2')"; fi
+want=$(sum $R/same.src); got=$(timeout -s KILL 20 sha256sum < $R/b/same.bin | cut -d' ' -f1)
+if [ "$want" = "$got" ]; then echo "  same-b-sha: ok"; else fail "same-b-sha"; fi
+
 # gc_refused NAME: `slicefs gc` exits 1 and names more than one root.
 gc_refused(){ timeout -s KILL 60 $B gc $R/store </dev/null > $R/gc-$1.log 2>&1; local rc=$?
   if [ $rc = 1 ] && grep -q "has more than one root mounted on this machine" $R/gc-$1.log; then echo "  $1: ok"; else fail "$1 (status $rc)"; cat $R/gc-$1.log; fi; }
@@ -147,7 +170,8 @@ wait_exit $PB 10 b; PB=
 wait_gone $R/b
 check_files a $R/a
 step a-new-file 10 bash -c "echo after > $R/a/after.txt && [ \"\$(cat $R/a/after.txt)\" = after ]"
-step gc-runs-one-root 60 $B gc $R/store
+timeout -s KILL 60 $B gc $R/store </dev/null > $R/gc-one-root.log 2>&1; rc=$?
+if [ $rc = 0 ]; then echo "  gc-runs-one-root: ok"; else fail "gc-runs-one-root (status $rc)"; cat $R/gc-one-root.log; fi
 if kill -0 $PA 2>/dev/null; then echo "  a-runs: ok"; else fail a-runs; fi
 step a-unmount 15 $B unmount $R/a
 wait_exit $PA 30 a; PA=
