@@ -1197,8 +1197,12 @@ mod tests {
             assert!(matches!(handlers::handle_release(&fs, ino, fh), EmptyResult::Ok), "release in b");
             if commit {
                 let head = fs.hold_head();
-                let out = crate::commit_timer::commit_now(&fs, &fs.commit_gate(), Some("b".into()), &head).expect("the commit of b");
-                assert!(out.is_some_and(|o| o.new), "b made a new commit");
+                // The timer of b runs on the same manual clock as the timer of
+                // a, so it can commit these writes first; then this commit
+                // finds nothing new. Either way the writes of b are committed
+                // while a is held.
+                crate::commit_timer::commit_now(&fs, &fs.commit_gate(), Some("b".into()), &head).expect("the commit of b");
+                assert!(!fs.meta().has_uncommitted_changes(), "the writes of b are committed");
             }
             let _ = tx.send(());
         });
