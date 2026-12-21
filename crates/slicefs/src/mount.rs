@@ -3382,12 +3382,13 @@ mod tests {
         let app = crate::App::builder(crate::Config::default()).known_flag("test-ro-feature").clock(manual.clone()).build().unwrap();
         let s = start(&app, &store, &args, None).expect("start");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
-        // The commit timer is in its wait for the tick at 10 s (the least
-        // deadline: the lease renew waits for 15 s).
+        // The threads are in their waits: the least deadline is the look of
+        // the lease renew thread at `gc/state` after one poll (2 s; #741), then
+        // the tick of the commit timer at 10 s and the renewal at 15 s.
         let hang_guard = std::time::Instant::now() + Duration::from_secs(10);
-        while manual.next_deadline() != Some(Duration::from_secs(10)) {
-            assert!(std::time::Instant::now() < hang_guard, "the commit timer is not in its wait: {:?}", manual.next_deadline());
-            // real time: event poll: the commit timer thread reaches its wait on the clock
+        while manual.next_deadline() != Some(storage_engine::Tuning::default().poll) {
+            assert!(std::time::Instant::now() < hang_guard, "the renew thread is not in its wait: {:?}", manual.next_deadline());
+            // real time: event poll: the renew thread reaches its wait on the clock
             std::thread::yield_now();
         }
         // An advance of zero moves no time: it returns when each tracked
