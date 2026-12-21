@@ -24,16 +24,22 @@
 #    A ends process A with status 0.
 #    Then ctl/ holds only server.lock and mounted.lock.
 # 4. Each root, mounted alone again, has the same files (sha256).
+# 5. The interim GC guard (plan 60-05): `slicefs gc` exits 1 and names "more
+#    than one root" while A and B run (step 3 before the unmount of B), and
+#    exits 0 with A alone. A --read-only mount of main alone, then a writable
+#    mount of b2 (it becomes the store process): ctl/ still holds the lock
+#    of the read-only mount, and `slicefs gc` exits 1. Two --read-only
+#    mounts of main alone: `slicefs gc` exits 1.
 # Both mounts start in this shell, so they are in one mount namespace. Every
 # wait has a bound; no step waits longer than 60 s. The last line is
 # "RESULT multi-mount: PASS" or "RESULT multi-mount: FAIL".
 . "$(dirname "$0")/seed-flow.sh"
 export SLICEFS_BRANCH=main
 B=$1; R=/tmp/multi-mount; rm -rf $R; mkdir -p $R/src $R/a $R/b; echo seed-file > $R/src/seed.txt
-F=0; PA=; PB=; PR=; PT=
+F=0; PA=; PB=; PR=; PT=; PR2=
 # On each exit (also after a failed step), stop a process that still runs and
 # remove its mount.
-trap '[ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; [ -n "$PT" ] && kill -9 $PT 2>/dev/null; umount -l $R/tag 2>/dev/null; umount -l $R/c2 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
+trap '[ -n "$PR2" ] && kill -9 $PR2 2>/dev/null; umount -l $R/ro2 2>/dev/null; [ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; [ -n "$PT" ] && kill -9 $PT 2>/dev/null; umount -l $R/tag 2>/dev/null; umount -l $R/c2 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >/dev/null 2>&1; then echo "  $n: ok"; else echo "  $n: FAIL"; F=1; fi; }
 fail(){ echo "  $1: FAIL"; F=1; }
@@ -128,12 +134,20 @@ if [ $rc = 1 ] && grep -q "several roots of $R/store are mounted; give the ref: 
 if timeout -s KILL 20 $B root commit $R/store b2 -m commit-of-b2 </dev/null > $R/commit-b2.log 2>&1; then echo "  commit-b2: ok"; else fail commit-b2; cat $R/commit-b2.log; fi
 if timeout -s KILL 20 $B root log $R/store b2 </dev/null 2>&1 | grep -q commit-of-b2; then echo "  log-b2: ok"; else fail log-b2; fi
 
+# gc_refused NAME: `slicefs gc` exits 1 and names more than one root.
+gc_refused(){ timeout -s KILL 60 $B gc $R/store </dev/null > $R/gc-$1.log 2>&1; local rc=$?
+  if [ $rc = 1 ] && grep -q "has more than one root mounted on this machine" $R/gc-$1.log; then echo "  $1: ok"; else fail "$1 (status $rc)"; cat $R/gc-$1.log; fi; }
+
+# 5 (a). The GC guard while A and B run (plan 60-05).
+gc_refused gc-refused-two-roots
+
 # 3. Unmount B first, with --store: it returns while A runs; A lives on.
 step b-unmount-store 15 $B unmount --store $R/store $R/b
 wait_exit $PB 10 b; PB=
 wait_gone $R/b
 check_files a $R/a
 step a-new-file 10 bash -c "echo after > $R/a/after.txt && [ \"\$(cat $R/a/after.txt)\" = after ]"
+step gc-runs-one-root 60 $B gc $R/store
 if kill -0 $PA 2>/dev/null; then echo "  a-runs: ok"; else fail a-runs; fi
 step a-unmount 15 $B unmount $R/a
 wait_exit $PA 30 a; PA=
@@ -154,4 +168,38 @@ for m in a b; do
   [ $m = a ] && PA= || PB=
   wait_gone $R/$m
 done
+
+# 5 (b). A read-only mount alone first, then a writable mount of b2.
+mkdir -p $R/ro $R/ro2
+$B mount --store $R/store --read-only --follow-interval 0 $R/ro </dev/null > $R/ro-alone.log 2>&1 &
+PR=$!
+wait_mounted $R/ro $R/ro-alone.log
+SLICEFS_BRANCH=b2 $B mount --store $R/store $R/b </dev/null > $R/b-after-ro.log 2>&1 &
+PB=$!
+wait_mounted $R/b $R/b-after-ro.log
+step ro-alone-lock-kept 5 bash -c "grep -lx '$R/ro' $R/store/ctl/mount-*.lock"
+echo "  ctl: $(ls -A $R/store/ctl | tr '\n' ' ')"
+gc_refused gc-refused-ro-then-writable
+step b-after-ro-unmount 15 $B unmount --store $R/store $R/b
+wait_exit $PB 30 b-after-ro; PB=
+wait_gone $R/b
+step ro-alone-unmount 15 $B unmount --store $R/store $R/ro
+wait_exit $PR 30 ro-alone; PR=
+wait_gone $R/ro
+
+# 5 (c). Two read-only mounts of main alone.
+$B mount --store $R/store --read-only --follow-interval 0 $R/ro </dev/null > $R/ro-1.log 2>&1 &
+PR=$!
+wait_mounted $R/ro $R/ro-1.log
+$B mount --store $R/store --read-only --follow-interval 0 $R/ro2 </dev/null > $R/ro-2.log 2>&1 &
+PR2=$!
+wait_mounted $R/ro2 $R/ro-2.log
+gc_refused gc-refused-two-read-only
+step ro-1-unmount 15 $B unmount --store $R/store $R/ro
+wait_exit $PR 30 ro-1; PR=
+wait_gone $R/ro
+step ro-2-unmount 15 $B unmount --store $R/store $R/ro2
+wait_exit $PR2 30 ro-2; PR2=
+wait_gone $R/ro2
+step gc-runs-no-mount 60 $B gc $R/store
 finish

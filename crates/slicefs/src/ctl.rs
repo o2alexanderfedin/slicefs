@@ -1298,6 +1298,47 @@ pub(crate) fn roots_here(places: &impl HostPlaces, store: &Path) -> std::io::Res
     Ok(live.max(records))
 }
 
+/// The ID of each `ctl/mount-<id>.lock` of `store` that a live mount holds.
+pub(crate) fn live_mount_locks(places: &impl HostPlaces, store: &Path) -> std::io::Result<Vec<String>> {
+    let dir = ctl_dir_in(places, store)?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e.collect::<std::io::Result<Vec<_>>>()?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(entries
+        .iter()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|n| mount_file_id(&n, MOUNT_LOCK_SUFFIX).map(str::to_owned))
+        .filter(|id| probe_file(&dir.join(format!("{RECORD_PREFIX}{id}{MOUNT_LOCK_SUFFIX}"))).is_live())
+        .collect())
+}
+
+/// Make the `ctl/` folder of `store` with mode 0700 when it is not there,
+/// and check it: a directory of the user of this process. No cleanup and no
+/// lock (a read-only mount alone, PD-19c: it is no store process). Returns
+/// the folder.
+///
+/// # Errors
+///
+/// `ctl` is not a directory, belongs to another user, or cannot be made.
+pub(crate) fn ensure_dir(places: &impl HostPlaces, store: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let dir = ctl_dir_in(places, store)?;
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => check_owner(store, m.uid(), euid())?,
+        Ok(_) => return Err(format!("{}/{CTL_DIR} is not a directory", store.display()).into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            // Another mount made it in the meantime.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return ensure_dir(places, store),
+            Err(e) => return Err(format!("cannot make {}: {e}", dir.display()).into()),
+        },
+        Err(e) => return Err(e.into()),
+    }
+    Ok(dir)
+}
+
 /// The refusal of a GC (by timer or by request) while more than one root of
 /// a store is mounted on this machine (`slicefs gc`: PD-20).
 pub(crate) fn more_roots_text(store: &Path) -> String {
