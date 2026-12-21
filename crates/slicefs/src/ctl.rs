@@ -1255,9 +1255,10 @@ pub(crate) fn join(places: &impl HostPlaces, store: &Path, mountpoint: &Path, ro
     loop {
         match probe_file(&lock) {
             Server::Live if server_live(places, store) => {}
-            // The store process ended while this mount still held its lock.
-            Server::Live => return Err(ended()),
-            Server::Absent => break,
+            // The server lock is free: the store process ended, maybe just
+            // after the end of this mount (its `.end` is there), maybe while
+            // this mount still ran (no `.end`: the error below).
+            Server::Live | Server::Absent => break,
             Server::Unknown(e) => return Err(format!("{} cannot be read ({e})", lock.display()).into()),
         }
         // real time: the store process is another process; its mount ends on the time of the user
@@ -1826,6 +1827,35 @@ mod tests {
         assert_eq!(joined, Joined { mount_id: mid('c'), lines: end, error: Some("the final commit failed".into()) });
         assert_eq!(listing(&ctl), vec![(SERVER_LOCK.to_owned(), false)], "join removed .end");
         drop(server);
+    }
+
+    /// The store process writes `.end` and ends between the two probes of
+    /// `join` (the mount lock still looks held, the server lock is free):
+    /// `join` returns the end, not the error of an early end.
+    #[test]
+    fn join_reads_the_end_when_the_store_process_ends_after_it() {
+        let (tmp, ctl, server) = held_server();
+        let store = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = store.clone();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(join(&app(), &s, Path::new("/m/b"), MountRoot::default(), |_, _| {
+                let _ = seen_tx.send(());
+            }).map_err(|e| e.to_string()));
+        });
+        wait_for_request(&ctl);
+        let mut lock = None;
+        serve_once(&ctl, || false, |_, r| {
+            lock = Some(take_mount_lock(&app(), &store, &mid('e'), Path::new("/m/b")).unwrap());
+            r.answer(Ok(Reply::Mounted { mount_id: mid('e'), lines: Vec::new() }), Vec::new());
+        });
+        seen_rx.recv_timeout(Duration::from_secs(10)).expect("the mount started");
+        write_mount_end(&app(), &store, &mid('e'), &MountEnd::new(None, Vec::new())).unwrap();
+        drop(server);
+        let joined = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap();
+        assert_eq!(joined, Joined { mount_id: mid('e'), lines: Vec::new(), error: None });
+        drop(lock);
     }
 
     /// PD-05: when the server lock goes free while the mount lock is still
