@@ -37,8 +37,14 @@ use slicefs_cli::filesystem::DirtyConfig;
 use slicefs_cli::mount::{MountOptions, StartArgs};
 use tempfile::TempDir;
 
-/// One mount at a time in this test binary: `run_mount` installs process-wide
-/// signal handlers, and the env value below is read once per process.
+/// One test at a time in this test binary: `run_mount` installs the signal
+/// handlers of the process once (a second install only warns), and the env
+/// value below is read once per process. So each test runs one `run_mount`
+/// at a time, as one `slicefs mount` command does. The one case of two
+/// `run_mount` calls at a time is `two_roots_of_one_store_share_one_process`:
+/// the second call finds the store process of the first (Phase 60) and joins
+/// it through the request spool of `ctl/`, so one store process serves both
+/// mounts, as two `slicefs mount` commands of one store do.
 static ONE_MOUNT: Mutex<()> = Mutex::new(());
 
 /// The bound of each wait: for the mount to appear and for `run_mount` to return.
@@ -626,4 +632,48 @@ fn report_lists_the_live_mount_without_its_path() {
     let (code, stdout, stderr) = report_of(&store);
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(stdout.lines().any(|l| l == "mounts: 0"), "{stdout}");
+}
+
+/// MULTI-01 in the test binary (Phase 60): the first `run_mount` (the branch
+/// of this host) becomes the store process of the store; a second
+/// `run_mount` of the same store (branch `b2`), on its own thread, joins it
+/// through the spool of `ctl/` and returns when its own mount ends. Each
+/// mount reads back its own files and does not show the files of the other.
+/// The unmount of the joined mount leaves the first one working; then both
+/// `run_mount` calls returned Ok.
+#[test]
+fn two_roots_of_one_store_share_one_process() {
+    let _one = ONE_MOUNT.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available("two_roots_of_one_store_share_one_process") {
+        return;
+    }
+    let (dir, store, mp) = setup();
+    slicefs_cli::roots::clone(&app(), &store, "base", Some("b2"), metadata::names::RefKind::Branch, false).unwrap();
+    let a = mount(&store, &mp, 1);
+    let mp_b = dir.path().join("mnt-b");
+    let start_b = StartArgs {
+        branch: Some("b2".into()),
+        commit_interval_secs: slicefs_cli::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS,
+        dirty: DirtyConfig::default(),
+        meta_cache_size: Some(64 << 20),
+        ..StartArgs::default()
+    };
+    let b = mount_with(&store, &mp_b, 1, start_b);
+    fs::write(mp.join("in-a.txt"), b"bytes of a").unwrap();
+    fs::write(mp_b.join("in-b.txt"), b"bytes of b").unwrap();
+    write_big(&mp_b.join("big-b.bin"));
+    assert_eq!(fs::read(mp.join("in-a.txt")).unwrap(), b"bytes of a");
+    assert_eq!(fs::read(mp_b.join("in-b.txt")).unwrap(), b"bytes of b");
+    check_big(&mp_b.join("big-b.bin"));
+    assert!(!mp.join("in-b.txt").exists() && !mp.join("big-b.bin").exists(), "a does not show the files of b");
+    assert!(!mp_b.join("in-a.txt").exists(), "b does not show the files of a");
+    assert_eq!(fs::read(mp_b.join("seed.txt")).unwrap(), b"seed-file\n", "b has the seed of its tag");
+    b.unmount();
+    assert!(!is_mounted(&mp_b));
+    // The first mount still serves.
+    assert_eq!(fs::read(mp.join("in-a.txt")).unwrap(), b"bytes of a");
+    fs::write(mp.join("after-b.txt"), b"after").unwrap();
+    assert_eq!(fs::read(mp.join("after-b.txt")).unwrap(), b"after");
+    a.unmount();
+    assert!(!is_mounted(&mp));
 }
