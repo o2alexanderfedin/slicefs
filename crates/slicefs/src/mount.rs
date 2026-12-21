@@ -861,8 +861,8 @@ pub struct Started {
     mount_id: Option<String>,
     /// The record of the options of the mount, `ctl/mount-<32 hex>.json`
     /// (PD-05; `slicefs report` lists it). `None` when the mount took no
-    /// `ctl/` lock or the write failed. [`Started::stop`] removes it before it
-    /// frees `ctl_lock`.
+    /// `ctl/` lock or the write failed. [`Started::stop`] removes it before the
+    /// root leaves its host.
     mount_record: Option<(std::path::PathBuf, crate::ctl::MountRecord)>,
 }
 
@@ -1464,11 +1464,14 @@ impl Started {
         self.follower.as_ref()
     }
 
-    /// Stop what [`start`] started, in this order: the request thread, the
-    /// flusher, the commit timer; then drop the file system (it gives the
-    /// lease of the branch back); for a temp mount, end the temporary branch
-    /// ([`crate::mount_target::finish_temp`]); then the locks of the mount, so
-    /// `unmount` and `stats` see the mount until all of this ended. Run it
+    /// Stop what [`start`] started, in this order: the requests of the root
+    /// (and the request thread, when no other root of its store process is
+    /// open), the flusher, the commit timer; then drop the file system (it
+    /// gives the lease of the branch back); for a temp mount, end the
+    /// temporary branch ([`crate::mount_target::finish_temp`]); then the
+    /// record and the entry of the root in its store process, whose last root
+    /// frees the locks of the mount, so `unmount` and `stats` see the mount
+    /// until all of this ended. Run it
     /// after the FUSE session ended (`destroy` ran), also when the mount
     /// failed. A stop with no shutdown of the file system before it is a crash.
     pub fn stop(self) -> StopReport {

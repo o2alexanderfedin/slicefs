@@ -32,8 +32,8 @@
 //! start to the very end of its stop (after the writer gave back the lease of
 //! its branch). It is host-local and it fences no writer: the engine lease does
 //! that. It tells `unmount` and `stats` that a mount of this store still runs
-//! on this machine, and it keeps a second mount of another branch off the
-//! store on this machine. The mount clears the content of `mounted.lock` when
+//! on this machine, and it keeps a second store process of the store off this
+//! machine (a later `slicefs mount` joins the first). It clears `mounted.lock` when
 //! it takes the lock. A process that ends when its mount ends (the `slicefs
 //! mount` command) then writes its pid and a line end into the file
 //! ([`record_pid`]). `unmount --store` reads the pid while the lock is held
@@ -387,8 +387,8 @@ fn retry_lock(file: &header::Flock) -> std::io::Result<Option<bool>> {
 
 /// Refuse when a mount of `store` on this machine holds `mounted.lock` of
 /// the `ctl/` folder `dir` ([`mount_live`]). The engine lease fences only the
-/// writers of one branch, so this host-local lock is what keeps a second mount
-/// of another branch off the store on this machine. [`prepare`] looks before it
+/// writers of one branch, so this host-local lock is what keeps a second store
+/// process of the store off this machine. [`prepare`] looks before it
 /// cleans `ctl/`.
 fn refuse_live_mount(dir: &Path, store: &Path) -> Result<(), Box<dyn Error>> {
     if probe_file(&dir.join(MOUNTED_LOCK)).is_live() {

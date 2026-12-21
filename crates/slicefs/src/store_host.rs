@@ -181,6 +181,12 @@ impl StoreHost {
         self.reg().roots.len()
     }
 
+    /// True when the host freed its locks.
+    #[cfg(test)]
+    pub(crate) fn has_ended(&self) -> bool {
+        self.reg().ended
+    }
+
     /// Remove the root `key` from the registry (`Started::stop`, after the
     /// record of the root is gone). The last root of a host that no join
     /// holds ends the host.
@@ -412,3 +418,192 @@ impl RootGate {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::{self, CreateResult, DataResult, EmptyResult, EntryResult, OpenResult, WriteResult};
+    use crate::mount::{start, start_in, HostRole, StartArgs, Started};
+    use std::time::Duration;
+
+    /// A joiner that a test never calls: a host of `run_mount` with no joins.
+    struct NoJoin;
+
+    impl Joiner for NoJoin {
+        fn join(&self, _host: &StoreHost, _mountpoint: PathBuf, _root: MountRoot, responder: Responder) {
+            responder.answer(Err("no join in this test".into()), Vec::new());
+        }
+    }
+
+    /// The services on a manual clock that nobody moves.
+    fn app() -> crate::App {
+        crate::App::builder(crate::Config::default()).clock(storage_engine::ManualClock::new()).build().unwrap()
+    }
+
+    /// A seeded store (tag `base`, branch of the host, branches `a` and `b`)
+    /// in a new folder.
+    fn seeded(app: &crate::App) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+        crate::test_flow::create_seed_clone(app, &store, &src, "base", None).unwrap();
+        for name in ["a", "b"] {
+            crate::roots::clone(app, &store, "base", Some(name), metadata::names::RefKind::Branch, false).unwrap();
+        }
+        (dir, store)
+    }
+
+    /// The root of the branch `branch` (new when it is not there).
+    fn branch(name: &str) -> StartArgs {
+        StartArgs { branch: Some(name.into()), ..StartArgs::default() }
+    }
+
+    /// The host of `run_mount` with its first root, the branch `a`.
+    fn host_with(app: &crate::App, store: &Path, first: &str) -> Started {
+        start_in(app, store, &branch(first), None, HostRole::Own(Some(Arc::new(NoJoin)))).expect("the first root")
+    }
+
+    /// A root of `branch` that joins `host`.
+    fn joined(app: &crate::App, store: &Path, host: &StoreHost, name: &str) -> Started {
+        start_in(app, store, &branch(name), None, HostRole::Joined(host)).expect("the joined root")
+    }
+
+    fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
+        let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+            CreateResult::Ok(ino, fh, _) => (ino, fh),
+            _ => panic!("create {name}"),
+        };
+        assert!(matches!(handlers::handle_write(fs, fh, 0, bytes), WriteResult::Ok(_)), "write {name}");
+        assert!(matches!(handlers::handle_release(fs, ino, fh), EmptyResult::Ok), "release {name}");
+    }
+
+    /// The bytes of `name` in the root directory; `None` when it is not there.
+    fn read_file(fs: &SliceFsFilesystem, name: &str) -> Option<Vec<u8>> {
+        let EntryResult::Ok(ino, _) = handlers::handle_lookup(fs, 1, name) else { return None };
+        let OpenResult::Ok(fh, _) = handlers::handle_open(fs, ino, libc::O_RDONLY) else { panic!("open {name}") };
+        let mut data = Vec::new();
+        loop {
+            let DataResult::Ok(piece) = handlers::handle_read(fs, ino, data.len() as u64, 64 << 10) else { panic!("read {name}") };
+            if piece.is_empty() {
+                break;
+            }
+            data.extend_from_slice(&piece);
+        }
+        assert!(matches!(handlers::handle_release(fs, ino, fh), EmptyResult::Ok), "release {name}");
+        Some(data)
+    }
+
+    /// The end of a session: `destroy` (the final commit), then the stop.
+    fn end(s: Started) {
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
+        assert!(s.fs.final_commit_ok(), "the final commit works");
+        s.stop();
+    }
+
+    /// `send` of `op` with a bound that fails the test.
+    fn send(app: &crate::App, store: &Path, op: Op) -> Result<ctl::Reply, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (app, store) = (app.clone(), store.to_path_buf());
+        std::thread::spawn(move || {
+            let _ = tx.send(ctl::send(&app, &store, op).map(|(r, _)| r).map_err(|e| e.to_string()));
+        });
+        rx.recv_timeout(Duration::from_secs(30)).expect("the request got an answer")
+    }
+
+    fn commit(sel: &str) -> Op {
+        Op::Commit { sel: Some(sel.into()), message: None, snapshot: false, name: None }
+    }
+
+    /// MULTI-01 in one process: two roots of one store in one host. Each
+    /// root reads its own file and not the file of the other; after the end
+    /// of both and a new start of each alone, each root still has its file.
+    #[test]
+    fn two_roots_in_one_host_keep_their_own_files() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().expect("a host");
+        let b = joined(&app, &store, &host, "b");
+        write_file(&a.fs, "in-a.txt", b"bytes of a");
+        write_file(&b.fs, "in-b.txt", b"bytes of b");
+        assert_eq!(read_file(&a.fs, "in-a.txt").as_deref(), Some(&b"bytes of a"[..]));
+        assert_eq!(read_file(&b.fs, "in-b.txt").as_deref(), Some(&b"bytes of b"[..]));
+        assert_eq!(read_file(&a.fs, "in-b.txt"), None, "root a does not have the file of b");
+        assert_eq!(read_file(&b.fs, "in-a.txt"), None, "root b does not have the file of a");
+        assert_eq!(ctl::mount_records(&app, &store).unwrap().len(), 2, "one record for each root");
+        end(b);
+        end(a);
+        for (name, file, bytes, other) in [("a", "in-a.txt", &b"bytes of a"[..], "in-b.txt"), ("b", "in-b.txt", &b"bytes of b"[..], "in-a.txt")] {
+            let alone = start(&app, &store, &branch(name), None).expect("the root alone");
+            assert_eq!(read_file(&alone.fs, file).as_deref(), Some(bytes), "root {name} keeps its file");
+            assert_eq!(read_file(&alone.fs, other), None, "root {name} has no file of the other root");
+            end(alone);
+        }
+    }
+
+    /// The registry has an entry for each root; the host ends after the last
+    /// root, and `mounted.lock` is free after the end and not before. The
+    /// request thread lives while a root is open.
+    #[test]
+    fn the_host_ends_after_its_last_root() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        let b = joined(&app, &store, &host, "b");
+        assert_eq!(host.roots(), 2);
+        end(a);
+        assert_eq!(host.roots(), 1, "the first root left");
+        assert!(ctl::mount_live(&app, &store), "mounted.lock is held while root b runs");
+        assert!(ctl::server_live(&app, &store), "the request thread serves root b");
+        assert!(!host.has_ended());
+        end(b);
+        assert_eq!(host.roots(), 0);
+        assert!(host.has_ended(), "the host ended after its last root");
+        assert!(!ctl::mount_live(&app, &store), "mounted.lock is free after the end");
+        assert!(!ctl::server_live(&app, &store), "server.lock is free after the end");
+        host.wait_end();
+    }
+
+    /// F2 for each root (PD-03, T-60-04): a commit request routed to root a
+    /// after the shutdown of a (its final commit) gets the `ENDING` reply; a
+    /// commit request of root b is served, also after the end of a.
+    #[test]
+    fn a_request_of_an_ending_root_gets_ending_and_the_other_root_is_served() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        let b = joined(&app, &store, &host, "b");
+        write_file(&b.fs, "in-b.txt", b"b");
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&a.fs), None));
+        assert_eq!(a.fs.ctl_state(), Some(CtlState::Stopped), "root a is closed for requests");
+        assert_eq!(b.fs.ctl_state(), Some(CtlState::Running), "root b is open");
+        assert_eq!(send(&app, &store, commit("a")).unwrap_err(), ctl::ENDING);
+        let r = send(&app, &store, commit("b"));
+        assert!(matches!(r, Ok(ctl::Reply::Committed { new: true, .. })), "root b commits its change: {r:?}");
+        a.stop();
+        write_file(&b.fs, "more-b.txt", b"b2");
+        assert!(matches!(send(&app, &store, commit("b")), Ok(ctl::Reply::Committed { new: true, .. })), "root b is served after the end of a");
+        end(b);
+    }
+
+    /// A bare `start()` makes a private host: a request `mount` gets an
+    /// error reply and adds no root; its stop frees `mounted.lock` as before.
+    #[test]
+    fn a_bare_start_makes_a_private_host() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let s = start(&app, &store, &StartArgs::default(), None).expect("start");
+        let host = s.host().cloned().expect("a private host");
+        let op = Op::Mount { mountpoint: PathBuf::from("/m/x"), root: MountRoot::default(), client_pid: 1 };
+        assert_eq!(send(&app, &store, op).unwrap_err(), ctl::no_more_mounts(&store));
+        assert_eq!(host.roots(), 1, "no new root");
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
+        assert!(!ctl::server_live(&app, &store), "the request thread ended at the shutdown, as before");
+        assert!(ctl::mount_live(&app, &store), "mounted.lock is held until the stop");
+        s.stop();
+        assert!(!ctl::mount_live(&app, &store), "mounted.lock is free after the stop");
+        assert!(host.has_ended());
+    }
+}
