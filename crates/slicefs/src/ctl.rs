@@ -47,7 +47,7 @@
 //! refuses the mount), refuse when a live mount holds `mounted.lock` (so the
 //! cleanup never touches a live server), remove every file in it except the
 //! regular files `server.lock` and `mounted.lock`, then take both locks. The
-//! thread starts last ([`start_server`]). The cleanup comes before the locks,
+//! thread starts last (`crate::store_host::StoreHost::start_server`). The cleanup comes before the locks,
 //! so it never removes the request of a client that saw the lock (Pitfall 5); a
 //! stale request of a crashed mount never runs. A mount of a store that this
 //! release can only read writes no data, so it makes no `ctl/` and starts no
@@ -84,17 +84,16 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metadata::names::RefId;
 use serde::{Deserialize, Serialize};
-use crate::{Hashers, HostPlaces, MountServices, StoreOpener};
+use crate::{Hashers, HostPlaces, StoreOpener};
 
 use crate::commit_timer;
 use crate::filesystem::SliceFsFilesystem;
 use crate::header::{self, Want};
-use crate::stop::StopSignal;
 
 /// The spool folder in the store.
 pub(crate) const CTL_DIR: &str = "ctl";
@@ -242,6 +241,7 @@ pub(crate) struct Prepared {
 
 impl Prepared {
     /// The `ctl/` folder (the mount writes its record there).
+    #[cfg(test)]
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
@@ -251,6 +251,12 @@ impl Prepared {
     pub(crate) fn mounted_lock(&self) -> Option<&header::Flock> {
         self.mounted.as_ref()
     }
+
+    /// The folder, `ctl/server.lock` and `ctl/mounted.lock` (the store
+    /// process keeps them, `crate::store_host`).
+    pub(crate) fn into_parts(self) -> (PathBuf, Option<header::Flock>, Option<header::Flock>) {
+        (self.dir, self.lock, self.mounted)
+    }
 }
 
 /// The first part of a server start: `ctl/` with mode 0700, every file in
@@ -259,7 +265,7 @@ impl Prepared {
 /// belongs to another user than the user of the mount, refuses the mount (the
 /// spool is private: review WR-03). The open of a lock file follows no symlink.
 /// The folder is the `ctl/` folder of `places` for the store (the folder that
-/// [`send`] and [`mount_live`] find); [`start_server`] serves the same one.
+/// [`send`] and [`mount_live`] find); the store process serves the same one.
 pub(crate) fn prepare(places: &impl HostPlaces, store: &Path) -> Result<Prepared, Box<dyn Error>> {
     let dir = ctl_dir_in(places, store)?;
     // A live mount of this store on this machine: refuse before the cleanup
@@ -407,43 +413,9 @@ pub(crate) fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// The last part of a server start: spawn the thread `slicefs-ctl`. The
-/// handle and the stop signal go to the file system
-/// ([`SliceFsFilesystem::stop_ctl`]). The thread owns the server lock, as
-/// before: the lock ends with the thread. The lock `mounted.lock` is returned
-/// (`None` on a file system with no `flock`): the caller keeps it until the
-/// mount has ended, also after the thread. A failed spawn drops the locks.
-pub(crate) fn start_server<A: MountServices>(app: &A, fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<Option<header::Flock>> {
-    let Prepared { dir, lock, mounted } = prepared;
-    let weak: Weak<SliceFsFilesystem> = Arc::downgrade(fs);
-    let store = store.to_path_buf();
-    let app = app.clone();
-    // real time: real client processes (slicefs root ...) write this spool; a manual clock would never serve them
-    let stop = StopSignal::new();
-    let signal = Arc::clone(&stop);
-    let h = std::thread::Builder::new().name("slicefs-ctl".into()).spawn(move || {
-        // The thread owns the server lock: it ends with the thread.
-        let _lock = lock;
-        loop {
-            if signal.wait(POLL) {
-                break;
-            }
-            let Some(fs) = weak.upgrade() else { break };
-            if fs.is_shut_down() {
-                continue;
-            }
-            // A stop with no shutdown first (a crash, `Started::stop`) also
-            // ends the claims: the stop waits for at most one request.
-            serve_once(&dir, || fs.is_shut_down() || signal.is_stopped(), at_once(|op| handle(&app, &fs, &store, op)));
-        }
-    })?;
-    fs.set_ctl_thread(h, stop);
-    Ok(mounted)
-}
-
 /// Run one request on the mount `fs` of `store`, with the services of `app`.
 /// The notes go with the reply and with an error.
-fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String>, Vec<String>) {
+pub(crate) fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String>, Vec<String>) {
     match op {
         Op::Commit { sel, message, snapshot, name } => {
             let mut notes = Vec::new();
@@ -457,13 +429,13 @@ fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &SliceFsFilesyste
 }
 
 /// The refusal of an [`Op::Mount`] by a server that adds no mount.
-fn no_more_mounts(store: &Path) -> String {
+pub(crate) fn no_more_mounts(store: &Path) -> String {
     format!("this mount of {} does not add mounts", store.display())
 }
 
 /// The reply of a commit request that meets a mount after the start of its
 /// shutdown (F2): the final commit of the unmount holds the writes.
-const ENDING: &str = "the mount is ending; its final commit holds the writes; run root list after the unmount to see the commit";
+pub(crate) const ENDING: &str = "the mount is ending; its final commit holds the writes; run root list after the unmount to see the commit";
 
 /// `root commit` on the mount (ROOT-06, CONTEXT [Online commit]). A
 /// refusal in steps 1 to 3 comes before any write. A refusal of the tag in
@@ -580,7 +552,7 @@ pub(crate) struct Responder {
 
 impl Responder {
     /// The ID of the request.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the store process of plan 60-02 uses it"))]
+    #[cfg(test)]
     pub(crate) fn id(&self) -> &RefId {
         &self.id
     }
@@ -633,6 +605,7 @@ fn write_reply(dir: &Path, id: &RefId, result: Outcome, notes: Vec<String>) {
 
 /// A handler for [`serve_once`] that answers each request at once with the
 /// result of `handle`.
+#[cfg(test)]
 pub(crate) fn at_once(mut handle: impl FnMut(Op) -> (Result<Reply, String>, Vec<String>)) -> impl FnMut(Op, Responder) {
     move |op, responder| {
         let (result, notes) = handle(op);
@@ -760,11 +733,19 @@ pub(crate) fn mode(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path
         )
         .into()),
         Server::Absent => Ok(Mode::Offline),
-        Server::Unknown(e) => Err(format!(
+        Server::Unknown(e) => Err(server_unknown(app, store, &e)),
+    }
+}
+
+/// The error when `ctl/server.lock` of `store` cannot be read (`e`).
+pub(crate) fn server_unknown(places: &impl HostPlaces, store: &Path, e: &std::io::Error) -> Box<dyn Error> {
+    match server_lock_path(places, store) {
+        Ok(path) => format!(
             "{} cannot be read ({e}), so the command cannot tell whether a mount runs on this store; run it as the user of the mount",
-            server_lock_path(app, store)?.display()
+            path.display()
         )
-        .into()),
+        .into(),
+        Err(e) => e.into(),
     }
 }
 
@@ -1038,10 +1019,22 @@ pub(crate) fn is_mount_id(id: &str) -> bool {
 /// Write `rec` into a new record file of the `ctl/` folder `dir`, named
 /// `mount-<32 hex>.json` from 16 random bytes ([`write_file`]: a temp file
 /// with mode 0600 and `create_new`, then a rename). Returns its path.
+#[cfg(test)]
 pub(crate) fn write_mount_record(dir: &Path, rec: &MountRecord) -> std::io::Result<PathBuf> {
-    let id = crate::content::random_bytes::<16>()?;
-    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
-    let name = format!("{RECORD_PREFIX}{hex}{RECORD_SUFFIX}");
+    write_mount_record_as(dir, &new_mount_id()?, rec)
+}
+
+/// A new mount ID: 32 hex digits of 16 random bytes ([`is_mount_id`]).
+pub(crate) fn new_mount_id() -> std::io::Result<String> {
+    Ok(crate::content::random_bytes::<16>()?.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// [`write_mount_record`] with the mount ID `id`.
+pub(crate) fn write_mount_record_as(dir: &Path, id: &str, rec: &MountRecord) -> std::io::Result<PathBuf> {
+    if !is_mount_id(id) {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a mount ID"));
+    }
+    let name = format!("{RECORD_PREFIX}{id}{RECORD_SUFFIX}");
     write_file(dir, &name, &serde_json::to_vec(rec).map_err(std::io::Error::other)?)?;
     Ok(dir.join(name))
 }
@@ -1128,7 +1121,6 @@ pub(crate) struct MountLock {
 impl MountLock {
     /// Remove the lock file, then free the lock: a client that waits sees a
     /// free lock or no file.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the store process of plan 60-02 uses it"))]
     pub(crate) fn release(self) {
         let _ = std::fs::remove_file(&self.path);
     }
@@ -1142,7 +1134,6 @@ impl MountLock {
 /// store process can remove a free file between the create and the lock;
 /// then it makes the file again (each turn makes a new file, and `prepare`
 /// runs once for each store start, so the loop ends).
-#[cfg_attr(not(test), expect(dead_code, reason = "the store process of plan 60-02 uses it"))]
 pub(crate) fn take_mount_lock(places: &impl HostPlaces, store: &Path, id: &str, mountpoint: &Path) -> Result<MountLock, Box<dyn Error>> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::FileExt;
@@ -1197,7 +1188,6 @@ pub(crate) struct MountEnd {
 
 impl MountEnd {
     /// An end with `error` and `lines`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the store process of plan 60-02 uses it"))]
     pub(crate) fn new(error: Option<String>, lines: Vec<Line>) -> Self {
         MountEnd { schema: END_SCHEMA, error, lines }
     }
@@ -1205,7 +1195,6 @@ impl MountEnd {
 
 /// Write `ctl/mount-<id>.end` of `store` with `end` ([`write_file`]: a temp
 /// file with mode 0600 and `create_new`, then a rename).
-#[cfg_attr(not(test), expect(dead_code, reason = "the store process of plan 60-02 uses it"))]
 pub(crate) fn write_mount_end(places: &impl HostPlaces, store: &Path, id: &str, end: &MountEnd) -> std::io::Result<()> {
     if !is_mount_id(id) {
         return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a mount ID"));
@@ -1234,7 +1223,6 @@ pub(crate) struct Joined {
 /// the mount lock is free or gone, read `ctl/mount-<id>.end` (no symlink is
 /// followed), remove it and return what it holds. When the store process
 /// ended first, the error says so.
-#[cfg_attr(not(test), expect(dead_code, reason = "the later mount of plan 60-02 uses it"))]
 pub(crate) fn join(places: &impl HostPlaces, store: &Path, mountpoint: &Path, root: MountRoot, on_mounted: impl FnOnce(&str, &[Line])) -> Result<Joined, Box<dyn Error>> {
     let op = Op::Mount { mountpoint: mountpoint.to_path_buf(), root, client_pid: std::process::id() };
     let (reply, notes) = send(places, store, op)?;

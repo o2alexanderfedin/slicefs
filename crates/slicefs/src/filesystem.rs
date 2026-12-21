@@ -1350,18 +1350,18 @@ pub struct CommitCut<'a> {
     prepared: metadata::store::PreparedCommit<'a>,
 }
 
-/// The state of the request thread of a mount (the `ctl/` server of
-/// `ctl::start_server`), from [`SliceFsFilesystem::ctl_state`]. A later
+/// The state of the requests of a mount (the `ctl/` server of the store
+/// process, `crate::store_host`), from [`SliceFsFilesystem::ctl_state`]. A later
 /// version can add a state, so a `match` outside this crate needs a `_` arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CtlState {
     /// The request thread serves `ctl/` requests.
     Running,
-    /// The stop is set: the thread claims no new request. It can still
-    /// finish the one request in flight.
+    /// The stop is set: no new request of this root is claimed. The one
+    /// request in flight can still finish.
     Stopping,
-    /// [`SliceFsFilesystem::stop_ctl`] joined the thread: no request runs.
+    /// [`SliceFsFilesystem::stop_ctl`] ended: no request of this root runs.
     Stopped,
 }
 
@@ -1495,14 +1495,11 @@ pub struct SliceFsFilesystem {
     /// The flusher thread of a mount (`start_flusher`); `stop_flusher`
     /// takes it and joins it. `Rank::Short`.
     flusher_thread: sync::Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// The request thread of a mount (`ctl::start_server`) and its stop
-    /// signal; `stop_ctl` takes them and joins the thread. `Rank::Short`.
-    ctl_thread: sync::Mutex<Option<(std::thread::JoinHandle<()>, Arc<crate::stop::StopSignal>)>>,
-    /// The stop signal of the request thread, kept after `stop_ctl` takes
-    /// the handle, for `ctl_state`. No ranked lock.
-    ctl_signal: std::sync::OnceLock<Arc<crate::stop::StopSignal>>,
-    /// True after `stop_ctl` joined the request thread (`ctl_state`).
-    ctl_joined: AtomicBool,
+    /// The request lock of this root in the store process
+    /// (`crate::store_host`): the request thread holds it while it runs a
+    /// request on this root, and `stop_ctl` closes it. Not set: no request
+    /// thread serves this file system. No ranked lock.
+    ctl_gate: std::sync::OnceLock<Arc<crate::store_host::RootGate>>,
     /// Test hook (see `test_set_request_hook`). `Rank::Short`.
     request_hook: sync::Mutex<Option<RebaseHook>>,
     /// The head lock (see `hold_head`). `Rank::Head`, before the gate.
@@ -1618,9 +1615,7 @@ impl SliceFsFilesystem {
             final_commit_ok: AtomicBool::new(false),
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
             flusher_thread: sync::Mutex::new(Rank::Short, None),
-            ctl_thread: sync::Mutex::new(Rank::Short, None),
-            ctl_signal: std::sync::OnceLock::new(),
-            ctl_joined: AtomicBool::new(false),
+            ctl_gate: std::sync::OnceLock::new(),
             request_hook: sync::Mutex::new(Rank::Short, None),
             head_lock: sync::Mutex::new(Rank::Head, ()),
             follow: None,
@@ -4154,59 +4149,46 @@ impl SliceFsFilesystem {
         }
     }
 
-    /// Keep the request thread of a mount and its stop signal
-    /// (`ctl::start_server`), for [`Self::stop_ctl`].
-    pub(crate) fn set_ctl_thread(&self, h: std::thread::JoinHandle<()>, stop: Arc<crate::stop::StopSignal>) {
-        let first = self.ctl_signal.set(Arc::clone(&stop)).is_ok();
-        let old = self.ctl_thread.lock().replace((h, stop));
-        debug_assert!(first && old.is_none(), "one request thread per file system");
+    /// Keep the request lock of this root in the store process
+    /// (`crate::store_host::StoreHost::register`), for [`Self::stop_ctl`].
+    pub(crate) fn set_ctl_gate(&self, gate: Arc<crate::store_host::RootGate>) {
+        let first = self.ctl_gate.set(gate).is_ok();
+        debug_assert!(first, "one request lock per file system");
     }
 
-    /// The state of the request thread of this mount (the `ctl/` server).
-    /// `None` when this file system never started a request thread
-    /// (`ctl::start_server` was not called: a read-only mount, a file
-    /// system of a test or a tool). Else [`CtlState::Running`] until the
-    /// stop of [`Self::stop_ctl`] is set, [`CtlState::Stopping`] from the
-    /// stop until the join has ended, and [`CtlState::Stopped`] after the
-    /// join. When `stop_ctl` runs on the request thread itself it does not
-    /// join, so the state stays `Stopping`. A program that embeds SliceFS
-    /// can read it to see that a request still runs during an unmount. The
-    /// read takes no lock (an atomic flag), so it can be called with any
-    /// lock held, the commit gate too.
+    /// The state of the requests of this root (the `ctl/` server). `None`
+    /// when no request thread serves this file system (a read-only mount, a
+    /// file system of a test or a tool). Else [`CtlState::Running`] until
+    /// [`Self::stop_ctl`] starts, [`CtlState::Stopping`] while it waits for
+    /// the request in flight on this root (and, for the last root of the
+    /// store process, for the end of the request thread), and
+    /// [`CtlState::Stopped`] after. When `stop_ctl` runs on the request
+    /// thread itself it does not wait, so the state stays `Stopping`. A
+    /// program that embeds SliceFS can read it to see that a request still
+    /// runs during an unmount. The read takes no lock (atomic flags), so it
+    /// can be called with any lock held, the commit gate too.
     pub fn ctl_state(&self) -> Option<CtlState> {
-        let signal = self.ctl_signal.get()?;
-        Some(if self.ctl_joined.load(Ordering::SeqCst) {
-            CtlState::Stopped
-        } else if signal.is_stopped() {
-            CtlState::Stopping
-        } else {
-            CtlState::Running
-        })
+        Some(self.ctl_gate.get()?.state())
     }
 
-    /// Stop the request thread of `ctl::start_server`, if any, and join it.
-    /// The thread claims no request after the stop, and the join waits for
-    /// at most the one request in flight. The thread holds the server lock
-    /// (`ctl/server.lock`) to its end, so after the join no client sees a
-    /// server. Calling it again does nothing. It does not join when it runs
-    /// on the request thread. In a debug build it panics when the thread
-    /// holds any ranked lock (the gate too), as [`Self::stop_flusher`].
+    /// Close this root for requests, if a request thread serves it: no
+    /// request of this root is claimed or run after the close, and the close
+    /// waits for the one request in flight on this root. When no other root
+    /// of the store process is open, the request thread ends too, and with it
+    /// the server lock (`ctl/server.lock`), so after the return no client
+    /// sees a server (one mount: as before Phase 60). Calling it again does
+    /// nothing. It does not wait when it runs on the request thread. In a
+    /// debug build it panics when the thread holds any ranked lock (the gate
+    /// too), as [`Self::stop_flusher`].
     pub fn stop_ctl(&self) {
         debug_assert!(
             sync::rank::held().is_empty(),
             "stop_ctl with a lock held: {:?}",
             sync::rank::held()
         );
-        // Take the handle, then stop and join with no lock held.
-        let Some((h, stop)) = self.ctl_thread.lock().take() else { return };
-        stop.stop();
-        if h.thread().id() == std::thread::current().id() {
-            return;
+        if let Some(gate) = self.ctl_gate.get() {
+            gate.close();
         }
-        if h.join().is_err() {
-            eprintln!("[{}][CTL] the request thread ended with a panic", ts());
-        }
-        self.ctl_joined.store(true, Ordering::SeqCst);
     }
 
     /// The end of a mount (the FUSE `destroy` callback): stop and join the

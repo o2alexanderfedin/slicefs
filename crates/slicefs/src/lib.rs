@@ -55,6 +55,7 @@ pub mod collector;
 pub mod commit_timer;
 pub mod content;
 pub(crate) mod ctl;
+pub(crate) mod store_host;
 pub mod filesystem;
 pub mod expiry;
 pub mod flusher;
