@@ -414,15 +414,77 @@ fn waits(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>) -> W
 }
 
 /// True while `pid` runs. A zombie (exited, not reaped yet) does not run.
+///
+/// The check needs no external tool (CR-01 of the Phase 60 review): a
+/// minimal image can have no `ps`, or a BusyBox `ps` with no `-p`. First
+/// `kill(pid, 0)`: `ESRCH` proves that no such process is there. For a process
+/// that is there, the state of the kernel tells a zombie (Linux:
+/// `/proc/<pid>/stat`; macOS: `proc_pidinfo`). Only when that state cannot be
+/// read is `ps` asked. When `ps` cannot tell either, the process counts as
+/// running: the kernel said that it is there.
 pub(crate) fn runs(pid: i32) -> bool {
-    match Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output() {
-        Ok(out) => {
-            let stat = String::from_utf8_lossy(&out.stdout);
-            let stat = stat.trim();
-            !stat.is_empty() && !stat.starts_with('Z')
-        }
-        Err(_) => false,
+    if pid <= 0 {
+        return false;
     }
+    // SAFETY: kill(2) takes no pointer; signal 0 sends nothing, it only
+    // checks that the process is there (and the permission). `pid` > 0 names
+    // one process, never a process group.
+    if unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return false;
+    }
+    match zombie(pid).or_else(|| zombie_by_ps(pid)) {
+        Some(z) => !z,
+        None => true,
+    }
+}
+
+/// True when `pid` is a zombie, from `/proc/<pid>/stat` (the state is the
+/// first field after the last `)`, which ends the name). `None` when the
+/// file cannot be read or parsed.
+#[cfg(target_os = "linux")]
+fn zombie(pid: i32) -> Option<bool> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let end = stat.iter().rposition(|&b| b == b')')?;
+    let state = stat.get(end + 1..)?.iter().find(|b| !b.is_ascii_whitespace())?;
+    Some(matches!(state, b'Z' | b'X' | b'x'))
+}
+
+/// True when `pid` is a zombie, from `proc_pidinfo(PROC_PIDTBSDINFO)`. The
+/// call gives `ESRCH` for a zombie (it has no task any more), and the caller
+/// has seen with `kill(pid, 0)` that the process is there; a process that was
+/// reaped in between is gone, and also does not run. `None` when the kernel
+/// does not give the information for another reason (for example `EPERM` for
+/// a process of another user).
+#[cfg(target_os = "macos")]
+fn zombie(pid: i32) -> Option<bool> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>();
+    let want = libc::c_int::try_from(size).ok()?;
+    // SAFETY: `info` is a buffer of `size` bytes, as the call is told; the
+    // kernel writes at most that many bytes into it.
+    let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), want) };
+    if got != want {
+        return (got <= 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)).then_some(true);
+    }
+    // SAFETY: the kernel filled the whole struct (`got` == its size), and a
+    // zeroed `proc_bsdinfo` (plain integers and byte arrays) is valid too.
+    let info = unsafe { info.assume_init() };
+    Some(info.pbi_status == libc::SZOMB)
+}
+
+/// No kernel state on this system: `None`, so `ps` is asked.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn zombie(_pid: i32) -> Option<bool> {
+    None
+}
+
+/// The fallback of [`zombie`]: `ps -o stat= -p <pid>`. `None` when `ps` is
+/// not there or gives no state (a BusyBox `ps` with no `-p`).
+fn zombie_by_ps(pid: i32) -> Option<bool> {
+    let out = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().ok()?;
+    let stat = String::from_utf8_lossy(&out.stdout);
+    let stat = stat.trim();
+    (!stat.is_empty()).then(|| stat.starts_with('Z'))
 }
 
 /// Wait until each of `pids` has exited (a zombie counts as exited), at
@@ -530,6 +592,29 @@ mod tests {
     /// The services of a test: the defaults.
     fn app() -> crate::App {
         crate::App::new(crate::Config::default()).unwrap()
+    }
+
+    /// CR-01 of the Phase 60 review: `runs` reads the state from the kernel,
+    /// with no `ps`: a live process runs; a child that has exited but is not
+    /// reaped (a zombie) does not run; a reaped child does not run.
+    #[test]
+    fn runs_tells_live_zombie_and_gone_from_the_kernel() {
+        assert!(runs(i32::try_from(std::process::id()).unwrap()), "this process runs");
+        assert!(zombie(i32::try_from(std::process::id()).unwrap()).is_some(), "the kernel gives the state of this process");
+        assert!(!runs(0) && !runs(-1), "no single process");
+        let child = Command::new("true").spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        // Wait until the child has exited, but do not reap it (WNOWAIT): it is
+        // a zombie now. An event wait, no sleep.
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: `info` is a valid siginfo_t buffer that waitid fills.
+        let r = unsafe { libc::waitid(libc::P_PID, child.id(), info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) };
+        assert_eq!(r, 0, "waitid: {}", std::io::Error::last_os_error());
+        assert_eq!(zombie(pid), Some(true), "the kernel says zombie");
+        assert!(!runs(pid), "a zombie does not run");
+        let mut child = child;
+        child.wait().unwrap();
+        assert!(!runs(pid), "a reaped child does not run");
     }
 
     // #446: a path that is not mounted is an error, and the step that stops
