@@ -370,16 +370,17 @@ Plans:
   5. Interim guard (it has no requirement of its own; it protects MULTI-03 until Phase 61): while more than one root is mounted, no GC runs, by timer or by request. This guard stays until Phase 61 replaces it with the GC cut. A test shows it.
 **Gate**: A mount of one root alone works as before. The format-11 fixture check and the Linux pjdfstest run pass.
 **Research**: Likely needed (see the research flags above). The question is how several FUSE sessions run in one process on libfuse and on FSKit, and how a later `mount` asks the running process to add a session.
-**Plans:** 7 plans
+**Plans:** 8 plans
 
 Plans:
-- [ ] 60-01-PLAN.md — tracer: the store process (StoreHost), `Op::Mount` join through the spool, two roots in one process on Linux FUSE (`run.sh multi-mount`), single-root gate (MULTI-01)
-- [ ] 60-02-PLAN.md — the join contract: lines and `.end` of a joined mount, D3 option check, `--read-only` joins, races, older release, host checks, `unmount --store` of one mount (MULTI-01)
-- [ ] 60-03-PLAN.md — one writable mount per root with the mount point in the message, read-only roots beside it, `root commit` with no ref refused, old fenced test rewritten (MULTI-05)
-- [ ] 60-04-PLAN.md — a commit of A does not stop B on the manual clock, and the interim guard: no GC with more than one root, by timer or by `slicefs gc` (MULTI-02)
-- [ ] 60-05-PLAN.md — "stored once": engine sibling lookup of durable packs, App knob, Linux byte check (MULTI-01)
-- [ ] 60-06-PLAN.md — macOS FSKit: watcher ends only its own FUSE-T server, canonical mount points, FSKit host script and CI step (MULTI-01)
-- [ ] 60-07-PLAN.md — two-root FUSE test and ONE_MOUNT note, help texts and commands.md, docs pages and fact table via af:plain, phase gates (MULTI-01, MULTI-02, MULTI-05)
+- [ ] 60-01-PLAN.md — protocol: `Op::Mount`, the deferred reply (Responder), `ctl/mount-<id>.lock` and `.end`, `ctl::join`, `prepare` keeps live mount locks; facts rows of ctl.rs (MULTI-01)
+- [ ] 60-02-PLAN.md — tracer: the store process (StoreHost), role choice, split of `start()`, two roots in one process on Linux FUSE (`run.sh multi-mount`), single-root gate (MULTI-01)
+- [ ] 60-03-PLAN.md — the join contract: lines and `.end` of a joined mount, D3 check of given values only, `--read-only` joins, races, older release, host checks, `unmount --store` of one mount (MULTI-01)
+- [ ] 60-04-PLAN.md — one writable mount per root with the mount point in the message, read-only roots beside it, `root commit` with no ref refused, old fenced test rewritten (MULTI-05)
+- [ ] 60-05-PLAN.md — a commit of A does not stop B on the manual clock; the interim guard with one count (`ctl::roots_here`), also for read-only mounts alone in any start order (MULTI-02)
+- [ ] 60-06-PLAN.md — "stored once": engine sibling lookup of durable packs, App knob, Linux byte check (MULTI-01)
+- [ ] 60-07-PLAN.md — macOS FSKit: watcher ends only its own FUSE-T server, canonical mount points, FSKit host script (must PASS on this host) and CI step (MULTI-01)
+- [ ] 60-08-PLAN.md — two-root FUSE test and ONE_MOUNT note, help texts (D3 rule, report list) and commands.md, docs pages and fact tables via af:plain, phase gates (MULTI-01, MULTI-02, MULTI-05)
 
 ### Phase 61: Several mounts: GC cut, crash replay, unmount and root list
 
