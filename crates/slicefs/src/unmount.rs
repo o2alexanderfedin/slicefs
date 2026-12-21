@@ -40,9 +40,9 @@ pub fn run_unmount(
     mountpoint: &Path,
     store_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // The daemons of the mount point, found before the unmount: the wait
-    // after the unmount needs them.
-    let daemons = daemons(places, mountpoint, store_path);
+    // The daemons of the mount point and the lock of its mount, found before
+    // the unmount: the wait after the unmount needs them.
+    let daemons = waits(places, mountpoint, store_path);
 
     // Step 1 — Soft unmount.
     if try_soft_unmount(mountpoint) {
@@ -391,6 +391,28 @@ fn daemons(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>) ->
     pids
 }
 
+/// What `unmount` waits for after the unmount, found before it (the end of
+/// the mount removes its lock file).
+struct Waits {
+    /// The daemons ([`daemons`]).
+    daemons: Vec<i32>,
+    /// With `--store`: the lock of the mount at the mount point in `ctl/`
+    /// ([`crate::ctl::mount_lock_of`]): a mount of a store process.
+    mount_lock: Option<std::path::PathBuf>,
+    /// With `--store`: the pid that the store process recorded.
+    host: Option<i32>,
+}
+
+/// [`daemons`], and with `store` the lock of the mount at `mountpoint` and the
+/// pid of the store process.
+fn waits(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>) -> Waits {
+    Waits {
+        daemons: daemons(places, mountpoint, store),
+        mount_lock: store.and_then(|s| crate::ctl::mount_lock_of(places, s, mountpoint)),
+        host: store.and_then(|s| crate::ctl::mount_pid(places, s)).and_then(|p| i32::try_from(p).ok()),
+    }
+}
+
 /// True while `pid` runs. A zombie (exited, not reaped yet) does not run.
 pub(crate) fn runs(pid: i32) -> bool {
     match Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output() {
@@ -411,6 +433,21 @@ fn wait_exit(pids: &[i32], limit: Duration) -> Vec<i32> {
         let left: Vec<i32> = pids.iter().copied().filter(|&p| runs(p)).collect();
         if left.is_empty() || t.elapsed() >= limit {
             return left;
+        }
+        thread::sleep(EXIT_POLL);
+    }
+}
+
+/// Wait until no process holds the lock file `lock` of one mount, at most
+/// `limit`. True when it is free.
+fn wait_lock_free(lock: &Path, limit: Duration) -> bool {
+    let t = Instant::now();
+    loop {
+        if crate::ctl::lock_free(lock) {
+            return true;
+        }
+        if t.elapsed() >= limit {
+            return false;
         }
         thread::sleep(EXIT_POLL);
     }
@@ -445,10 +482,19 @@ fn wait_store_free(places: &impl HostPlaces, store: &Path, limit: Duration) -> b
 /// a mount point spelled otherwise at mount time (relative, or with spaces)
 /// is not found; `--store` is the reliable form: the mount records its pid
 /// in the lock of the mount.
-fn wait_daemon(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>, daemons: &[i32]) -> Result<(), Box<dyn std::error::Error>> {
+///
+/// A mount of a store process (PD-16 of Phase 60) has its own lock in
+/// `ctl/`: with `store`, the wait is for that lock, not for the lock of the
+/// whole store. When the store process still holds `ctl/mounted.lock` after
+/// that, it serves other mounts: its pid is not waited for.
+fn wait_daemon(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>, waits: &Waits) -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
+    let free = |store: &Path| match &waits.mount_lock {
+        Some(lock) => wait_lock_free(lock, EXIT_WAIT),
+        None => wait_store_free(places, store, EXIT_WAIT),
+    };
     if let Some(store) = store
-        && !wait_store_free(places, store, EXIT_WAIT)
+        && !free(store)
     {
         return Err(format!(
             "{} is unmounted, but {} is still in use {} s later: the SliceFS daemon has not exited. \
@@ -459,7 +505,9 @@ fn wait_daemon(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>
         )
         .into());
     }
-    let left = wait_exit(daemons, EXIT_WAIT.saturating_sub(t.elapsed()));
+    let serving = waits.mount_lock.is_some() && store.is_some_and(|s| crate::ctl::mount_live(places, s));
+    let daemons: Vec<i32> = waits.daemons.iter().copied().filter(|&p| !(serving && Some(p) == waits.host)).collect();
+    let left = wait_exit(&daemons, EXIT_WAIT.saturating_sub(t.elapsed()));
     if !left.is_empty() {
         return Err(format!(
             "{} is unmounted, but the SliceFS daemon (pid {:?}) still runs {} s later. Wait for it, or end it.",
@@ -737,6 +785,61 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// PD-16: `mount_lock_of` finds the lock file of a mount by its content
+    /// (the canonical mount point); another mount point, a symlink and a
+    /// name with no mount ID are not found.
+    #[test]
+    fn the_lock_of_a_mount_is_found_by_its_mount_point() {
+        let dir = TempDir::new().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let held = crate::ctl::prepare(&app(), &store).unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let lock = crate::ctl::take_mount_lock(&app(), &store, id, &std::fs::canonicalize(&a).unwrap()).unwrap();
+        let ctl = held.dir().to_path_buf();
+        assert_eq!(crate::ctl::mount_lock_of(&app(), &store, &a), Some(ctl.join(format!("mount-{id}.lock"))));
+        assert_eq!(crate::ctl::mount_lock_of(&app(), &store, &b), None, "another mount point");
+        std::fs::write(ctl.join("mount-x.lock"), format!("{}\n", std::fs::canonicalize(&b).unwrap().display())).unwrap();
+        std::os::unix::fs::symlink(ctl.join("mount-x.lock"), ctl.join("mount-fedcba9876543210fedcba9876543210.lock")).unwrap();
+        assert_eq!(crate::ctl::mount_lock_of(&app(), &store, &b), None, "no mount ID in the name, or a symlink");
+        lock.release();
+        drop(held);
+    }
+
+    /// PD-16: with the lock of a mount of a store process, `unmount --store`
+    /// waits until that lock is free, not for `mounted.lock`, and while
+    /// `mounted.lock` is still held (the store process serves other mounts)
+    /// it does not wait for the pid of the store process.
+    #[test]
+    fn the_wait_for_one_mount_of_a_store_process_ends_with_its_lock() {
+        let dir = TempDir::new().unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let mp = dir.path().join("b");
+        std::fs::create_dir_all(&mp).unwrap();
+        let held = crate::ctl::prepare(&app(), &store).unwrap();
+        let mut host = Command::new("sleep").arg("30").spawn().unwrap();
+        crate::ctl::record_pid(held.mounted_lock().unwrap(), host.id()).unwrap();
+        let lock = crate::ctl::take_mount_lock(&app(), &store, "0123456789abcdef0123456789abcdef", &std::fs::canonicalize(&mp).unwrap()).unwrap();
+        let w = waits(&app(), &mp, Some(&store));
+        assert!(w.mount_lock.is_some(), "the lock of the mount is found");
+        assert_eq!(w.host, Some(host.id() as i32));
+        assert!(w.daemons.contains(&(host.id() as i32)), "the recorded pid is a daemon");
+        assert!(!wait_lock_free(w.mount_lock.as_ref().unwrap(), Duration::ZERO), "held: not free");
+        lock.release();
+        let t = Instant::now();
+        wait_daemon(&app(), &mp, Some(&store), &w).expect("the wait ends with the lock of the mount");
+        assert!(t.elapsed() < Duration::from_secs(10), "no wait for the store process: {:?}", t.elapsed());
+        assert!(runs(host.id() as i32), "the store process still runs");
+        assert!(crate::ctl::mount_live(&app(), &store), "mounted.lock stays held");
+        host.kill().unwrap();
+        host.wait().unwrap();
+        drop(held);
     }
 
     /// A store with no mount is free at once.

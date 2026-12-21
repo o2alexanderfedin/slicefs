@@ -25,7 +25,7 @@ Then update the page and this table in the same pull request.
 | R9 | docs/user/reporting-bugs.md | an ENTRY and an EXIT line per request, to stderr under one global lock | crates/slicefs/src/fuse_callbacks.rs:43 | global lock, so with the lines on, every request of every worker writes |
 | R10 | docs/user/reporting-bugs.md | the trace lines are written with eprintln (stderr) | crates/slicefs/src/fuse_callbacks.rs:56 | eprintln!($($arg)*); |
 | R11 | docs/user/reporting-bugs.md | the lookup lines show the file name | crates/slicefs/src/fuse_callbacks.rs:400 | lookup: ENTRY parent={}, name={:?} |
-| R12 | docs/user/reporting-bugs.md | the mount writes its messages to stdout (no log file) | crates/slicefs/src/mount.rs:1607 | println!("Workers: {n_workers} ({how})"); |
+| R12 | docs/user/reporting-bugs.md | the mount writes its messages to stdout (no log file) | crates/slicefs/src/mount.rs:1702 | println!("Workers: {n_workers} ({how})"); |
 | R13 | docs/user/reporting-bugs.md | the bug form asks for the report output | .github/ISSUE_TEMPLATE/bug_report.yml:14 | label: Output of slicefs report |
 | R14 | docs/user/reporting-bugs.md | for 2.7 and older: version, OS, FUSE-T or libfuse version | .github/ISSUE_TEMPLATE/bug_report.yml:18 | (version 2.7 and older), give this data |
 | R15 | docs/user/reporting-bugs.md | the form fields steps, expected, actual, logs | .github/ISSUE_TEMPLATE/bug_report.yml:25 | label: Steps to reproduce |

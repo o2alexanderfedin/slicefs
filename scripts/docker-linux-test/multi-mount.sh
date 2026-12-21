@@ -8,8 +8,14 @@
 # 2. A small file and an 8 MiB file of random bytes go into each mount. Each
 #    mount reads back its own files (sha256), and does not show the files of
 #    the other mount.
-# 3. The unmount of B ends process B with status 0; A still reads its files
-#    and takes a new file. The unmount of A ends process A with status 0.
+# 2b. While A and B run (plan 60-03): `slicefs report` counts 2 mounts; a
+#    third mount with --commit-interval 10 (A runs with 30) is refused and
+#    names the option; after a root commit of main, a --read-only mount of
+#    main joins process A (A holds at least three /dev/fuse links) and shows
+#    the files of that commit; `unmount --store` of it ends its process.
+# 3. `unmount --store` of B returns while A runs, and ends process B with
+#    status 0; A still reads its files and takes a new file. The unmount of
+#    A ends process A with status 0.
 #    Then ctl/ holds only server.lock and mounted.lock.
 # 4. Each root, mounted alone again, has the same files (sha256).
 # Both mounts start in this shell, so they are in one mount namespace. Every
@@ -18,10 +24,10 @@
 . "$(dirname "$0")/seed-flow.sh"
 export SLICEFS_BRANCH=main
 B=$1; R=/tmp/multi-mount; rm -rf $R; mkdir -p $R/src $R/a $R/b; echo seed-file > $R/src/seed.txt
-F=0; PA=; PB=
+F=0; PA=; PB=; PR=
 # On each exit (also after a failed step), stop a process that still runs and
 # remove its mount.
-trap '[ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
+trap '[ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >/dev/null 2>&1; then echo "  $n: ok"; else echo "  $n: FAIL"; F=1; fi; }
 fail(){ echo "  $1: FAIL"; F=1; }
@@ -76,8 +82,29 @@ check_files b $R/b
 step a-no-b-files 5 bash -c "[ ! -e $R/a/small-b.bin ] && [ ! -e $R/a/big-b.bin ]"
 step b-no-a-files 5 bash -c "[ ! -e $R/b/small-a.bin ] && [ ! -e $R/b/big-a.bin ]"
 
-# 3. Unmount B first: A lives on.
-step b-unmount 15 $B unmount $R/b
+# 2b. The report, the D3 refusal and a read-only join (plan 60-03).
+step report-two-mounts 20 bash -c "$B report $R/store | grep -qx 'mounts: 2'"
+mkdir -p $R/c $R/ro
+SLICEFS_BRANCH=b3 timeout -s KILL 30 $B mount --store $R/store --commit-interval 10 $R/c </dev/null > $R/c.log 2>&1; rc=$?
+if [ $rc = 1 ] && grep -q -- '--commit-interval: the store process has 30, this mount has 10' $R/c.log; then echo "  c-refused-commit-interval: ok"; else fail "c-refused-commit-interval (status $rc)"; cat $R/c.log; fi
+step c-not-mounted 5 bash -c "! mountpoint -q $R/c"
+step a-commit 20 bash -c "$B root commit $R/store main -m before-ro > /dev/null"
+$B mount --store $R/store --read-only --follow-interval 0 $R/ro </dev/null > $R/ro.log 2>&1 &
+PR=$!
+wait_mounted $R/ro $R/ro.log
+FA=$(fuse_fds $PA)
+echo "  fuse fds: process A $FA (with the read-only mount)"
+if [ "$FA" -ge 3 ]; then echo "  ro-joined-fuse-fds: ok"; else fail "ro-joined-fuse-fds ($FA)"; fi
+step ro-joined-line 5 grep -q "^SliceFS mounted at $R/ro\$" $R/ro.log
+want=$(sum $R/a-small.src); got=$(timeout -s KILL 20 sha256sum < $R/ro/small-a.bin | cut -d' ' -f1)
+if [ "$want" = "$got" ]; then echo "  ro-shows-a-commit: ok"; else fail "ro-shows-a-commit (want $want got $got)"; fi
+step ro-no-write 5 bash -c "! touch $R/ro/new.txt 2>/dev/null"
+step ro-unmount-store 15 $B unmount --store $R/store $R/ro
+wait_exit $PR 10 ro; PR=
+wait_gone $R/ro
+
+# 3. Unmount B first, with --store: it returns while A runs; A lives on.
+step b-unmount-store 15 $B unmount --store $R/store $R/b
 wait_exit $PB 10 b; PB=
 wait_gone $R/b
 check_files a $R/a

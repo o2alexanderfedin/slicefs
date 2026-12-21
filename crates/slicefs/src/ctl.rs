@@ -1226,6 +1226,42 @@ pub(crate) fn take_mount_lock(places: &impl HostPlaces, store: &Path, id: &str, 
     }
 }
 
+/// The largest content of a `ctl/mount-<id>.lock` that [`mount_lock_of`]
+/// reads.
+const MAX_MOUNT_LOCK: u64 = 4 << 10;
+
+/// The `ctl/mount-<id>.lock` of `store` (the `ctl/` folder of `places`)
+/// whose content is the mount point `mountpoint` (canonical; as given when
+/// it does not resolve), or `None`. Only regular files with a mount ID in
+/// the name count; each is read with `O_NOFOLLOW`, at most 4 KiB. `unmount
+/// --store` waits for this lock: a store process frees it when that one
+/// mount has ended (PD-16 of Phase 60).
+pub(crate) fn mount_lock_of(places: &impl HostPlaces, store: &Path, mountpoint: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let want = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
+    let mut want = want.as_os_str().as_bytes().to_vec();
+    want.push(b'\n');
+    let dir = ctl_dir_in(places, store).ok()?;
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| mount_file_id(n, MOUNT_LOCK_SUFFIX).is_some())
+        .collect();
+    names.sort();
+    names.into_iter().map(|n| dir.join(n)).find(|path| {
+        let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) else { return false };
+        let mut body = Vec::new();
+        file.take(MAX_MOUNT_LOCK).read_to_end(&mut body).is_ok() && body == want
+    })
+}
+
+/// True when no process holds the lock file `path` (or it is gone).
+pub(crate) fn lock_free(path: &Path) -> bool {
+    !probe_file(path).is_live()
+}
+
 /// The content of `ctl/mount-<id>.end`: how the mount ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MountEnd {
