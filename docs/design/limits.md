@@ -19,7 +19,7 @@ record (see [refs.md](refs.md)).
 | Length of one name | 1 to 255 bytes; bytes, UTF-8 or not; no 0 byte, no `/`, not `.` or `..` | `NAME_MAX` and `check_name_bytes` in `crates/metadata/src/store.rs` |
 | New names on a writable mount | UTF-8 only; a name that is not UTF-8 gives `EINVAL` (#555) | `write_name` in `crates/slicefs/src/handlers.rs` |
 | Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs/src/filesystem.rs` |
-| Mounts of one store on one machine | 1 writable mount or mount of a tag or a pin; a `--read-only` mount and a mount of a store that this release can only read take no `mounted.lock` | `ctl/mounted.lock` (`crates/slicefs/src/ctl.rs`); the store lock (`lock_read_mount` in `crates/slicefs/src/header.rs`) |
+| Mounts of one store on one machine | 1 store process, at most 64 mounts in it; 1 writable mount of each branch; a `--read-only` mount with no store process and a mount of a store that this release can only read run in their own process | `ctl/mounted.lock` (`crates/slicefs/src/ctl.rs`) and `MAX_ROOTS` (`crates/slicefs/src/store_host.rs`); the store lock (`lock_read_mount` in `crates/slicefs/src/header.rs`) |
 | Writers of one branch | 1 at a time, on all machines | the lease in the branch record (`crates/storage-engine/src/record.rs`) |
 | Refs per store (branches, tags, pins, temp branches) | no limit in the code; `root list` and `pin list` keep every ref in RAM | `RefMap::list` in `crates/metadata/src/names.rs` |
 | Name of a ref | 255 bytes, and 240 bytes when it is encoded as a key | `MAX_NAME` in `crates/metadata/src/names.rs`, `MAX_KEY` in `crates/storage/src/shared.rs` |
@@ -94,15 +94,31 @@ and the collector is in [storage-many-writers.md](storage-many-writers.md).
   tag or a pin in the space `name/`. Each branch has its own head. A commit
   changes only the record of its branch, with one compare and swap. There is
   no head of the whole store.
-- **One mount of a store on one machine.** A writable mount, and a mount of
-  a tag or a pin, hold an exclusive `flock` on `ctl/mounted.lock` from the
-  start to the end of the stop. A second such mount of the same store on the
-  same machine is refused while that lock is held, also for another branch.
-  A `--read-only` mount takes no `mounted.lock`: it serves no request and
-  fences no writer, so it can run beside a writer of the same store. A mount
-  of a store that this release can only read (an unknown `ro_compat` flag)
-  makes no `ctl/` folder. It holds the store lock shared, so many such mounts
-  can run together. On a file system with no `flock`, there is no lock.
+- **One store process of a store on one machine.** The first writable mount,
+  or the first mount of a tag or a pin, becomes the store process. It holds
+  an exclusive `flock` on `ctl/mounted.lock` from its start to the end of the
+  stop of its last mount. A later mount of the same store sends the request
+  `mount` through the request spool. The store process then serves that
+  mount too (at most 64 mounts). Each mount holds its own
+  `ctl/mount-<id>.lock`. A branch has one writable mount. The first mount
+  sets the options of the whole store. A `--read-only` mount joins a store
+  process that runs. With no store process, it runs alone in its own
+  process. It then holds its own `ctl/mount-<id>.lock` and record, thus the
+  GC guard counts it. A mount of a store that this release can only read (an
+  unknown `ro_compat` flag) makes no `ctl/` folder. It holds the store lock
+  shared, so many such mounts can run together. On a file system with no
+  `flock`, there is no lock.
+- **No GC beside two roots (interim).** `ctl::roots_here` counts the live
+  `ctl/mount-<id>.lock` files. While `ctl/mounted.lock` is held, it also
+  counts the records `ctl/mount-<id>.json`. While the count is more than
+  one, the timer of each root skips its GC round, and `slicefs gc` is
+  refused. When `ctl/` cannot be read, GC is refused too. The count is local
+  to one machine.
+- **Stored once after the data is durable.** The writers of the roots of one
+  store in one process find the durable packs of each other (the sibling
+  lookup of the store engine). A pack that is still in the memory of a
+  writer gives no hit. Thus a file that two roots write at the same time can
+  be stored two times. The collector removes the copy later.
 - **One writer of a branch on all machines.** The lease of the writer is in
   the branch record. A second writer of the same branch gets `BranchBusy`.
   Two branches share no value, so their writers on other machines never wait

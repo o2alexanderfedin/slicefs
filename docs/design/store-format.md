@@ -1019,25 +1019,31 @@ that the owner is dead.
 
 ## The request spool
 
-`ctl/` is the request spool of a mount (`crates/slicefs/src/ctl.rs`). Only
-`root commit` asks a live mount through it; the other ref commands need no
-mount. The folder is `ctl` in the store directory, and for a store
-`s3://BUCKET/PREFIX` it is `ctl` in the folder of the store in
-`--local-dir`.
+`ctl/` is the request spool of a mount (`crates/slicefs/src/ctl.rs`). Two
+requests go through it. `root commit` asks a live mount to commit. A later
+`slicefs mount` of the store asks the store process to add its mount (the
+request `mount`). The other ref commands need no mount. The folder is `ctl`
+in the store directory. For a store `s3://BUCKET/PREFIX`, it is `ctl` in the
+folder of the store in `--local-dir`. All files of `ctl/` are local to one
+machine. No part of them goes into the shared store, and the store format
+does not change.
 
 - A writable mount, and a mount of a tag or a pin of a store that this
   release can write, make `ctl/` with mode 0700, or set that mode. A `ctl`
   that is not a directory, or whose owner is not the user of the mount,
   refuses the mount.
-- The mount refuses to start when a live mount of the store holds
-  `ctl/mounted.lock`. Then it removes every file in `ctl/` except the
-  regular files `server.lock` and `mounted.lock`, and takes both locks
-  exclusive. The open of a lock file follows no symlink.
-- `ctl/mounted.lock` is held from the start of the mount to the end of its
-  stop, after the writer gave back the lease of its branch. It fences no
-  writer: the lease does that. It tells `unmount` and `stats` that a mount of
-  this store runs on this machine. It also keeps a second mount of the store
-  (also of another branch) off this machine.
+- When a live mount of the store holds `ctl/mounted.lock`, a later
+  `slicefs mount` starts no second store process: it sends the request
+  `mount`. The first mount (the store process) removes every file in `ctl/`
+  except the regular files `server.lock` and `mounted.lock` and the lock
+  files of live mounts. Then it takes both locks exclusive. The open of a
+  lock file follows no symlink.
+- The store process holds `ctl/mounted.lock` from its start to the end of
+  the stop of its last mount, after the writers gave back the leases of
+  their branches. The lock fences no writer: the lease does that. It tells
+  `unmount`, `stats` and `report` that a store process of this store runs on
+  this machine. A later mount of the store finds the lock and joins the
+  store process.
 - The file contains the pid (process ID) of the mount, or nothing. When the
   mount takes the lock, it clears the file. Then a process that ends when
   its mount ends writes its pid and a line end into the file
@@ -1045,6 +1051,11 @@ mount. The folder is `ctl` in the store directory, and for a store
   command does this. A program that embeds SliceFS through
   `slicefs_cli::run_main` also does this. A program that runs on after its
   mount (a test, a host of mounts) writes no pid.
+- `unmount --store` first finds the lock `ctl/mount-<id>.lock` of the
+  mount point. After the unmount, it waits until that lock is free. When
+  `ctl/mounted.lock` is still held after that (the store process serves
+  other mounts), it does not wait for the store process. With one mount,
+  `mounted.lock` is free then, and the steps below apply.
 - `unmount --store` reads the pid while a mount holds the lock
   (`ctl::mount_pid`). When the lock is free, the content is old, and it reads
   no pid. After the unmount, it waits until the lock is free. Then it waits
@@ -1062,11 +1073,32 @@ mount. The folder is `ctl` in the store directory, and for a store
   `<id>.running` (the claim), runs the request, writes `<id>.res.tmp` (mode
   0600, made new, so a symlink is not followed), renames it to `<id>.res`,
   and removes `<id>.running`. The client reads `<id>.res` and removes it.
+- The request `mount` gives the root, the canonical mount point, the mount
+  namespace of the client, and the values that the mount gives for the
+  options of the whole store. The store process checks them and starts the
+  root on a thread of its own. It answers only when the mount is made
+  (Linux: the FUSE session exists; macOS: the volume appears, at most 30 s).
+  Until then, the client waits for the reply. An older release answers that
+  the request does not parse. The client then says that the store process
+  is an older release.
+- `ctl/mount-<id>.lock`: each mount of the store process (also the first
+  mount) holds an exclusive `flock` on this file while the mount runs. The
+  content of the file is the canonical mount point. `<id>` is the 32 hex
+  digits of the mount ID, the same as in the record `mount-<id>.json`.
+  `unmount --store` waits until this lock is free. A `--read-only` mount
+  with no store process also holds one, with its record, thus the GC guard
+  counts it.
+- `ctl/mount-<id>.end`: when a joined mount ends, the store process writes
+  the lines and the error of its end into this file. Then it frees the lock.
+  The client that waits reads the file, prints the lines and removes the
+  file. Then it exits with the status of a single mount.
 - A request and a reply are JSON with `schema` 1. The server reads at most
   1 MiB of a request (`MAX_BODY`). No request file and no reply file is
   synced: they are not durable state.
-- A mount of a store that this release can only read, and a mount with
-  `--read-only`, make no `ctl/`.
+- A mount of a store that this release can only read makes no `ctl/`. A
+  `--read-only` mount with no store process makes `ctl/` with mode 0700 when
+  `ctl/` is not there. It takes no `server.lock` and no `mounted.lock`, and
+  it removes no file.
 - On a file system with no `flock`, the server takes no lock, so no client
   sees it (see [docs/user/limits.md](../user/limits.md)).
 
