@@ -1415,7 +1415,7 @@ pub(crate) fn join(
     on_mounted: impl FnOnce(&str, &[Line]),
 ) -> Result<Joined, Box<dyn Error>> {
     let op = Op::Mount { mountpoint: mountpoint.to_path_buf(), root, client_pid: std::process::id(), store_options, mnt_ns: crate::store_host::own_mnt_ns() };
-    let (reply, notes) = send(places, store, op).map_err(|e| older_release(store, e))?;
+    let (reply, notes) = send(places, store, op).map_err(|e| no_store_process(store, older_release(store, e)))?;
     for note in notes {
         eprintln!("{note}");
     }
@@ -1458,6 +1458,31 @@ pub(crate) fn join(
         return Err(format!("{} has schema {}; this client takes schema {END_SCHEMA}", end.display(), read.schema).into());
     }
     Ok(Joined { mount_id, lines: read.lines, error: read.error })
+}
+
+/// The error of [`join`] when the server of the store is not a store process
+/// that adds mounts: the private host of a program that embeds SliceFS
+/// (`start()`) answers [`no_more_mounts`]. A `--read-only` mount then runs
+/// alone, as before Phase 60.
+#[derive(Debug)]
+pub(crate) struct NoMoreMounts(String);
+
+impl std::fmt::Display for NoMoreMounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for NoMoreMounts {}
+
+/// [`NoMoreMounts`] for the answer [`no_more_mounts`] of `store`; another
+/// error stays as it is.
+fn no_store_process(store: &Path, e: Box<dyn Error>) -> Box<dyn Error> {
+    let text = e.to_string();
+    if text == no_more_mounts(store) {
+        return Box::new(NoMoreMounts(text));
+    }
+    e
 }
 
 /// PD-14 (D2 of Phase 60): a store process of SliceFS 2.7 or older does not

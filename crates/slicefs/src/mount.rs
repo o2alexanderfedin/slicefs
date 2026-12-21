@@ -1719,7 +1719,12 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // this machine, so this mount joins it; else this process becomes the
     // store process (a `--read-only` mount runs alone in its own process).
     if choose_role(app, store_path, args.read_only)? == Role::Join {
-        return run_joined(app, opts);
+        match run_joined(app, opts) {
+            // The server is the private host of a program that embeds
+            // SliceFS: a `--read-only` mount runs alone, as before Phase 60.
+            Err(e) if args.read_only && e.is::<crate::ctl::NoMoreMounts>() => {}
+            joined => return joined,
+        }
     }
     println!("Workers: {n_workers} ({how})");
     match mmap_threshold {

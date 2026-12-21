@@ -1089,16 +1089,12 @@ mod tests {
             let adv = sc.spawn(|| clock.advance(Duration::from_millis(1200)));
             at_gate_rx.recv_timeout(Duration::from_secs(30)).expect("the timed commit of a is at its gate");
             // The hook runs just before the gate request: wait for the queue
-            // of the gate (an event of a, with a bound that fails the test).
-            let (q_tx, q_rx) = std::sync::mpsc::channel();
-            let fs_a = Arc::clone(&a.fs);
-            std::thread::spawn(move || {
-                while fs_a.test_gate_exclusive_waiters() != 1 {
-                    std::thread::yield_now();
-                }
-                let _ = q_tx.send(());
-            });
-            q_rx.recv_timeout(Duration::from_secs(30)).expect("the commit of a waits for its gate");
+            // of the gate. The state of a or the end of the advance (its
+            // settle cap, when a never queues) ends this loop, not a time.
+            while a.fs.test_gate_exclusive_waiters() != 1 {
+                assert!(!adv.is_finished(), "the advance ended, and the commit of a did not wait for its gate");
+                std::thread::yield_now();
+            }
             b_works(Arc::clone(&b.fs), false);
             assert_eq!(a.fs.test_gate_exclusive_waiters(), 1, "a still waits for its gate");
             drop(held);
@@ -1294,5 +1290,26 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].stream, ctl::Stream::Err);
         assert_eq!(lines[0].text, format!("note: this read-only mount is not counted by the GC guard of this machine: {}/ctl is not a directory", store.display()));
+    }
+
+    /// A `--read-only` mount beside the private host of a program that
+    /// embeds SliceFS (a bare `start()`): the join gets the typed
+    /// `NoMoreMounts`, so `run_mount` runs the mount alone as before.
+    #[test]
+    fn a_join_of_a_private_host_gives_no_more_mounts() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let s = start(&app, &store, &StartArgs::default(), None).expect("start");
+        let mp = std::fs::canonicalize(dir.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (app2, store2) = (app.clone(), store.clone());
+        std::thread::spawn(move || {
+            let root = MountRoot { read_only: true, branch: Some("a".into()), ..MountRoot::default() };
+            let r = ctl::join(&app2, &store2, &mp, root, Vec::new(), |_, _| {}).map(|_| ());
+            let _ = tx.send(r.map_err(|e| (e.is::<ctl::NoMoreMounts>(), e.to_string())));
+        });
+        let err = rx.recv_timeout(Duration::from_secs(30)).expect("the join ended").unwrap_err();
+        assert_eq!(err, (true, ctl::no_more_mounts(&store)));
+        end(s);
     }
 }
