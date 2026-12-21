@@ -12,7 +12,7 @@ fn a_signal_calls_the_stop_callback_and_ignored_signals_stay_ignored() {
     let (tx, rx) = mpsc::channel();
     slicefs_cli::signals::install(move |sig| {
         tx.send(sig).unwrap();
-        true
+        Vec::new()
     })
     .unwrap();
 
