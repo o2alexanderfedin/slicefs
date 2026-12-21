@@ -1237,6 +1237,16 @@ pub(crate) fn start_in<A: MountServices>(
                 if let crate::mount_target::Target::Temp(info) = &target {
                     temp = Some(info.clone());
                 }
+                // D4(d) (PD-17): one writable mount per root. A branch that the
+                // store process serves writable is refused here, before the
+                // branch open, so the refusal changes nothing in the store; also
+                // with `--force-takeover` (the process never takes the lease
+                // from itself). The lease stays the fence of other machines.
+                if let HostRole::Joined(h) = &host
+                    && let Err(e) = h.check_not_writable(&branch)
+                {
+                    return Err(e.into());
+                }
                 // A branch that is not in the store is made by this mount: its name
                 // must not have a reserved prefix, and is refused before the open
                 // makes any record.
@@ -1486,7 +1496,7 @@ pub(crate) fn start_in<A: MountServices>(
     // and pin commands (a host of its own), last. A failed spawn stops the
     // threads above, so a failed start leaves no thread.
     if let Some(host) = ctl {
-        match host.register(&started.fs, root_name, !own_host) {
+        match host.register(&started.fs, root_name, !own_host, mount_writable) {
             Ok(key) => started.host = Some(HostLink { host: host.clone(), key }),
             Err(e) => {
                 started.stop();
@@ -1784,6 +1794,9 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // The lock of this mount in `ctl/` (PD-05 of Phase 60), with the mount
     // point as content. The first mount writes no `.end`: its own process
     // prints its end.
+    if let (Some(host), Some(key)) = (started.host(), started.host_key()) {
+        host.set_mountpoint(key, std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf()));
+    }
     let own_lock = match (started.host(), started.mount_id()) {
         (Some(_), Some(id)) => match crate::ctl::take_mount_lock(app, store_path, id, &std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf())) {
             Ok(lock) => Some(lock),
@@ -3050,15 +3063,23 @@ mod tests {
         assert!(writer(&store).is_some(), "the lease names the writer of the branch");
         let err = start_known(&store, &ro_args()).err().expect("a second mount of the branch is refused").to_string();
         assert_eq!(err, crate::lease::busy_text(&host), "{err}");
-        // Another branch of this machine: the mounted lock refuses it, and the
-        // refusal leaves the requests of the live server alone.
+        // Phase 60 (Pitfall 7): another branch joins the store process of the
+        // mount and is accepted.
+        let other = StartArgs { branch: Some("other".into()), ..ro_args() };
+        let joined = start_in(&knowing(), &store, &other, None, HostRole::Joined(s.host().expect("a host")), &print_sink()).expect("another branch through the host is accepted");
+        // A bare start of a third branch beside the store process gets the
+        // F11 text, and the refusal leaves the requests of the live server
+        // alone.
         let request = store.join("ctl").join("probe.req");
         std::fs::write(&request, b"x").unwrap();
-        let other = StartArgs { branch: Some("other".into()), ..ro_args() };
-        let err = start_known(&store, &other).err().expect("a second mount on this machine is refused").to_string();
-        assert!(err.contains("held by another process"), "{err}");
+        let third = StartArgs { branch: Some("third".into()), ..ro_args() };
+        let err = start_known(&store, &third).err().expect("a bare start beside the store process is refused").to_string();
+        assert_eq!(err, format!("{}/ctl/mounted.lock is held by another process: another mount of this store runs on this machine", store.display()));
         assert!(request.exists(), "the refused mount did not clean ctl/");
         std::fs::remove_file(&request).unwrap();
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&joined.fs), None));
+        joined.stop();
+        assert!(crate::ctl::mount_live(&knowing(), &store), "the mounted lock is held while the first root runs");
         // A seed beside the mount makes a new root (a tag, OBJ-04 of plan
         // 49-07): it takes no branch, so the lease of the mount stays. The
         // fixture has the tag `base`; the seed adds the tag `beside`.

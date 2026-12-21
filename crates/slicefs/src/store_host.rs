@@ -167,8 +167,30 @@ struct Entry {
     gate: Arc<RootGate>,
     /// The mount point and the stop of the FUSE session of a joined root.
     session: Option<(PathBuf, SessionStop)>,
+    /// The mount point of the root (the first root and each joined root).
+    mountpoint: Option<PathBuf>,
     /// The root came through a join (its join thread counts in `pending`).
     joined: bool,
+    /// The root writes (a branch with its lease); a tag, a pin, a temp
+    /// view or a `--read-only` root does not.
+    writable: bool,
+}
+
+/// The refusal of a second writable mount of the root `name` (the engine
+/// name of a branch) that the store process serves writable at `mountpoint`
+/// (D4(d), PD-17).
+pub(crate) fn already_writable_text(name: &str, mountpoint: Option<&Path>) -> String {
+    let at = mountpoint.map_or_else(|| "a mount point that is starting now".to_owned(), |p| p.display().to_string());
+    format!(
+        "root {} is already mounted writable at {at} by the store process of this store; a root has one writable mount. Unmount it first, or mount a tag of it, or mount it with --read-only",
+        crate::roots::printable(name)
+    )
+}
+
+/// The refusal of `root commit` with no ref while several roots of `store`
+/// are mounted (D4(a), PD-18).
+pub(crate) fn give_the_ref_text(store: &Path) -> String {
+    format!("several roots of {} are mounted; give the ref: slicefs root commit {} REF", store.display(), store.display())
 }
 
 impl StoreHost {
@@ -211,9 +233,10 @@ impl StoreHost {
     }
 
     /// Add the root of `fs` (the ref with the engine name `name`; `joined`:
-    /// a root of a join) to the registry and give `fs` its request lock.
-    /// Refused when the host is ending. Returns the key of the entry.
-    pub(crate) fn register(&self, fs: &Arc<SliceFsFilesystem>, name: Option<String>, joined: bool) -> Result<u64, String> {
+    /// a root of a join; `writable`: a root that writes) to the registry and
+    /// give `fs` its request lock. Refused when the host is ending. Returns
+    /// the key of the entry.
+    pub(crate) fn register(&self, fs: &Arc<SliceFsFilesystem>, name: Option<String>, joined: bool, writable: bool) -> Result<u64, String> {
         let gate = Arc::new(RootGate::new(Arc::downgrade(&self.inner)));
         let key = {
             let mut r = self.reg();
@@ -222,7 +245,7 @@ impl StoreHost {
             }
             r.next_key += 1;
             let key = r.next_key;
-            r.roots.push(Entry { key, name, fs: Arc::downgrade(fs), gate: Arc::clone(&gate), session: None, joined });
+            r.roots.push(Entry { key, name, fs: Arc::downgrade(fs), gate: Arc::clone(&gate), session: None, mountpoint: None, joined, writable });
             key
         };
         fs.set_ctl_gate(gate);
@@ -233,7 +256,26 @@ impl StoreHost {
     /// signal stop of the host ([`Self::sessions`]).
     pub(crate) fn set_session(&self, key: u64, mountpoint: PathBuf, stop: SessionStop) {
         if let Some(e) = self.reg().roots.iter_mut().find(|e| e.key == key) {
+            e.mountpoint = Some(mountpoint.clone());
             e.session = Some((mountpoint, stop));
+        }
+    }
+
+    /// Keep the mount point of the root `key` (the first root; a joined root
+    /// gets it with [`Self::set_session`]).
+    pub(crate) fn set_mountpoint(&self, key: u64, mountpoint: PathBuf) {
+        if let Some(e) = self.reg().roots.iter_mut().find(|e| e.key == key) {
+            e.mountpoint = Some(mountpoint);
+        }
+    }
+
+    /// D4(d) (PD-17): `Err` with the refusal text when a writable root of the
+    /// branch with the engine name `name` is in the registry. A read-only
+    /// root of the same branch does not count.
+    pub(crate) fn check_not_writable(&self, name: &str) -> Result<(), String> {
+        match self.reg().roots.iter().find(|e| e.writable && e.name.as_deref() == Some(name)) {
+            Some(e) => Err(already_writable_text(name, e.mountpoint.as_deref())),
+            None => Ok(()),
         }
     }
 
@@ -336,9 +378,10 @@ impl StoreHost {
                 }
             }
             Op::Commit { sel, message, snapshot, name } => {
-                let target = self.target(app, sel.as_deref());
-                let Some((gate, fs)) = target else {
-                    return responder.answer(Err(ctl::ENDING.to_owned()), Vec::new());
+                let (gate, fs) = match self.target(app, sel.as_deref()) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => return responder.answer(Err(ctl::ENDING.to_owned()), Vec::new()),
+                    Err(e) => return responder.answer(Err(e), Vec::new()),
                 };
                 let Some(held) = gate.enter() else {
                     return responder.answer(Err(ctl::ENDING.to_owned()), Vec::new());
@@ -357,20 +400,26 @@ impl StoreHost {
         }
     }
 
-    /// The root of a commit with the selector `sel`: the one root; else the
-    /// root whose ref `sel` names; else the first root (the commit then gives
-    /// the head of the ref, as before). `None`: no root.
-    fn target<A: StoreOpener + HostPlaces + Hashers>(&self, app: &A, sel: Option<&str>) -> Option<(Arc<RootGate>, Weak<SliceFsFilesystem>)> {
-        let roots: Vec<(Option<String>, Arc<RootGate>, Weak<SliceFsFilesystem>)> =
-            self.reg().roots.iter().map(|e| (e.name.clone(), Arc::clone(&e.gate), e.fs.clone())).collect();
+    /// The root of a commit with the selector `sel`: the one root; with two
+    /// or more roots of any kind, `sel` must be given (D4(a), PD-18) and
+    /// goes to the writable root whose ref it names; else to the first root
+    /// (the commit then gives the head of the ref, as before). `Ok(None)`:
+    /// no root.
+    #[allow(clippy::type_complexity, reason = "the request lock and the file system of one root")]
+    fn target<A: StoreOpener + HostPlaces + Hashers>(&self, app: &A, sel: Option<&str>) -> Result<Option<(Arc<RootGate>, Weak<SliceFsFilesystem>)>, String> {
+        let roots: Vec<(Option<String>, bool, Arc<RootGate>, Weak<SliceFsFilesystem>)> =
+            self.reg().roots.iter().map(|e| (e.name.clone(), e.writable, Arc::clone(&e.gate), e.fs.clone())).collect();
+        if roots.len() > 1 && sel.is_none() {
+            return Err(give_the_ref_text(&self.inner.store));
+        }
         let named = |sel: &str| -> Option<String> { crate::open::ref_map(app, &self.inner.store).ok()?.resolve(sel, |_| true).ok().map(|i| i.engine_name) };
         if roots.len() > 1
             && let Some(name) = sel.and_then(named)
-            && let Some(hit) = roots.iter().find(|(r, _, _)| r.as_deref() == Some(name.as_str()))
+            && let Some(hit) = roots.iter().find(|(r, w, _, _)| *w && r.as_deref() == Some(name.as_str()))
         {
-            return Some((Arc::clone(&hit.1), hit.2.clone()));
+            return Ok(Some((Arc::clone(&hit.2), hit.3.clone())));
         }
-        roots.into_iter().next().map(|(_, g, f)| (g, f))
+        Ok(roots.into_iter().next().map(|(_, _, g, f)| (g, f)))
     }
 
     /// Accept a join: refused when the host is ending, and when it serves
@@ -812,5 +861,99 @@ mod tests {
         end(a);
         assert_eq!(host.accept().unwrap_err(), ending_text(&store));
         assert_eq!(ending_text(&store), format!("the store process of {} is ending now; run the mount again when it has ended", store.display()));
+    }
+
+    /// The commit request of `sel` with no message.
+    fn commit_of(sel: Option<&str>) -> Op {
+        Op::Commit { sel: sel.map(str::to_owned), message: None, snapshot: false, name: None }
+    }
+
+    /// The writer of the branch `name` (its lease), if any.
+    fn writer_of(app: &crate::App, store: &Path, name: &str) -> Option<String> {
+        let refs = crate::open::ref_map(app, store).unwrap();
+        let info = refs.list(&[metadata::names::RefKind::Branch]).unwrap().into_iter().find(|i| i.engine_name == name)?;
+        refs.writer(&info).map(|w| format!("{w:?}"))
+    }
+
+    /// D4(d) (PD-17, MULTI-05): a second writable root of a branch that the
+    /// host serves writable is refused with the text that names its mount
+    /// point, also with `--force-takeover`; the lease and the head of the
+    /// branch do not change, and the first root still writes.
+    #[test]
+    fn a_second_writable_mount_of_a_root_names_its_mount_point() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        host.set_mountpoint(a.host_key().unwrap(), PathBuf::from("/m/a"));
+        let lease = writer_of(&app, &store, "a");
+        assert!(lease.is_some(), "root a holds the lease of a");
+        let head = crate::open::ref_map(&app, &store).unwrap().resolve("a", |_| true).unwrap().commit_key();
+        let want = "root a is already mounted writable at /m/a by the store process of this store; a root has one writable mount. Unmount it first, or mount a tag of it, or mount it with --read-only";
+        for force_takeover in [false, true] {
+            let args = StartArgs { force_takeover, ..branch("a") };
+            let err = start_in(&app, &store, &args, None, HostRole::Joined(&host), &crate::mount::print_sink()).err().expect("refused").to_string();
+            assert_eq!(err, want, "force_takeover {force_takeover}");
+        }
+        assert_eq!(writer_of(&app, &store, "a"), lease, "the lease of a did not change");
+        assert_eq!(crate::open::ref_map(&app, &store).unwrap().resolve("a", |_| true).unwrap().commit_key(), head, "the head of a did not change");
+        assert_eq!(host.roots(), 1);
+        write_file(&a.fs, "still.txt", b"a writes");
+        assert_eq!(read_file(&a.fs, "still.txt").as_deref(), Some(&b"a writes"[..]));
+        end(a);
+    }
+
+    /// MULTI-05: a tag, a pin and a `--read-only` root of branch a run beside
+    /// the writable roots a and b; each reads the seed file of its commit;
+    /// the registry has five entries.
+    #[test]
+    fn read_only_roots_run_beside_two_writable_roots() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        let b = joined(&app, &store, &host, "b");
+        crate::pins::add(&app, &store, None, Some("base"), Some("p1"), None, false).expect("a pin of base");
+        let tag = start_in(&app, &store, &StartArgs { root: Some("base".into()), ..StartArgs::default() }, None, HostRole::Joined(&host), &crate::mount::print_sink()).expect("a tag root");
+        let pin = start_in(&app, &store, &StartArgs { root: Some("p1".into()), ..StartArgs::default() }, None, HostRole::Joined(&host), &crate::mount::print_sink()).expect("a pin root");
+        let ro = start_in(&app, &store, &StartArgs { read_only: true, follow_interval_secs: Some(0), ..branch("a") }, None, HostRole::Joined(&host), &crate::mount::print_sink()).expect("a read-only root of a");
+        assert_eq!(host.roots(), 5);
+        for (what, s) in [("tag", &tag), ("pin", &pin), ("read-only", &ro), ("a", &a), ("b", &b)] {
+            assert_eq!(read_file(&s.fs, "seed.txt").as_deref(), Some(&b"seed"[..]), "{what} reads its commit");
+        }
+        for s in [tag, pin, ro, b] {
+            fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
+            s.stop();
+        }
+        assert_eq!(host.roots(), 1);
+        end(a);
+    }
+
+    /// D4(a) (PD-18): `root commit` with no ref is refused while two or more
+    /// roots of any kind are mounted; with the ref it commits that root and
+    /// not the other; with one root it works as before.
+    #[test]
+    fn a_commit_with_no_ref_is_refused_while_several_roots_are_mounted() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        write_file(&a.fs, "one.txt", b"1");
+        assert!(matches!(send(&app, &store, commit_of(None)), Ok(ctl::Reply::Committed { new: true, .. })), "one root: the commit of the mounted branch");
+        let b = joined(&app, &store, &host, "b");
+        write_file(&a.fs, "a2.txt", b"2");
+        write_file(&b.fs, "b2.txt", b"2");
+        assert_eq!(send(&app, &store, commit_of(None)).unwrap_err(), give_the_ref_text(&store));
+        assert_eq!(give_the_ref_text(&store), format!("several roots of {} are mounted; give the ref: slicefs root commit {} REF", store.display(), store.display()));
+        let head_a = crate::open::ref_map(&app, &store).unwrap().resolve("a", |_| true).unwrap().commit_key();
+        assert!(matches!(send(&app, &store, commit_of(Some("b"))), Ok(ctl::Reply::Committed { new: true, .. })), "the commit of b");
+        assert_eq!(crate::open::ref_map(&app, &store).unwrap().resolve("a", |_| true).unwrap().commit_key(), head_a, "a is not committed");
+        // A tag root beside one writable root also counts.
+        end(b);
+        let tag = start_in(&app, &store, &StartArgs { root: Some("base".into()), ..StartArgs::default() }, None, HostRole::Joined(&host), &crate::mount::print_sink()).expect("a tag root");
+        assert_eq!(send(&app, &store, commit_of(None)).unwrap_err(), give_the_ref_text(&store));
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&tag.fs), None));
+        tag.stop();
+        end(a);
     }
 }
