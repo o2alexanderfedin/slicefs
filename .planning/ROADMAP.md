@@ -395,11 +395,11 @@ Plans:
   5. `slicefs root list` shows which roots are mounted, and at which mount point (MULTI-07).
   6. `slicefs report` lists each mount of the store process (role, root and run facts) and its options, without paths (RPT-02) (MULTI-08).
 **Research**: Likely needed (see the research flags above). The GC cut over all roots, per-root crash replay and the signal path are the open points.
-**Plans:** 1/13 plans executed
+**Plans:** 2/13 plans executed
 
 Plans:
 - [x] 61-01-PLAN.md — tracer: `slicefs gc` beside two written roots on Linux, the Phase 60 guard removed everywhere (E1), the first FSKit CI dispatch (MULTI-03)
-- [ ] 61-02-PLAN.md — engine proof of E1: the model with a shared writer set, each-step runs, collector cases beside sibling hits (MULTI-03)
+- [x] 61-02-PLAN.md — engine proof of E1: the model with a shared writer set, each-step runs, collector cases beside sibling hits (MULTI-03)
 - [ ] 61-03-PLAN.md — one collector per store process (R3), GC beside writing roots on the manual clock (MULTI-03)
 - [ ] 61-04-PLAN.md — crash replay per root: renewal from the branch open (R4), two-root crash_inproc tests, Linux kill -9 with GC before the remount (MULTI-04)
 - [ ] 61-05-PLAN.md — `unmount <mountpoint>` with no `--store` waits for that one mount (E3) (MULTI-06)
@@ -456,5 +456,5 @@ Plans:
 | 58. Bug report command and issue templates | 4/4 | In Progress | - |
 | 59. User guide | 4/4 | In Progress | - |
 | 60. Several mounts: one process, per-root gate, log and lock | 8/8 | In Progress | - |
-| 61. Several mounts: GC cut, crash replay, unmount and root list | 1/13 | In Progress | - |
+| 61. Several mounts: GC cut, crash replay, unmount and root list | 2/13 | In Progress | - |
 | 62. Chunk-index layout measurement | 6/6 | In Progress | - |
