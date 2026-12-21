@@ -1034,10 +1034,12 @@ does not change.
   refuses the mount.
 - When a live mount of the store holds `ctl/mounted.lock`, a later
   `slicefs mount` starts no second store process. It sends the request
-  `mount`. The first mount (the store process) removes every file in `ctl/`
-  except the regular files `server.lock` and `mounted.lock` and the lock
-  files of live mounts. Then it takes the two locks as exclusive locks. The
-  open of a lock file follows no symlink.
+  `mount`. The first mount (the store process) removes every file in `ctl/`,
+  with these exceptions: the regular files `server.lock` and `mounted.lock`,
+  the lock files and records of live mounts, and each `mount-<id>.end` that
+  is less than one hour old (its client can still read it). Then it takes
+  the two locks as exclusive locks. The open of a lock file follows no
+  symlink.
 - The store process holds `ctl/mounted.lock` from its start to the end of
   the stop of its last mount, after the writers gave back the leases of
   their branches. The lock fences no writer: the lease does that. It tells
@@ -1091,7 +1093,10 @@ does not change.
 - `ctl/mount-<id>.end`: when a joined mount ends, the store process writes
   the lines and the error of its end into this file. Then it frees the lock.
   The client that waits reads the file, prints the lines and removes the
-  file. Then it exits with the status of a single mount.
+  file. Then it exits with the status of a single mount. When the client of
+  a joined mount has ended, the store process unmounts that mount. Each
+  second, it looks whether the client still runs. Then it writes no `.end`.
+  The end goes to the log of the store process.
 - A request and a reply are JSON with `schema` 1. The server reads at most
   1 MiB of a request (`MAX_BODY`). No request file and no reply file is
   synced: they are not durable state.
