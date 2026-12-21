@@ -1262,6 +1262,58 @@ pub(crate) fn lock_free(path: &Path) -> bool {
     !probe_file(path).is_live()
 }
 
+/// The count of roots of `store` that are mounted on this machine, for the
+/// interim GC guard of Phase 60 (PD-19b, ROADMAP criterion 5): the larger of
+/// (a) the `ctl/mount-<id>.lock` files that a live mount holds (a shared try
+/// gives `WouldBlock`), counted with no other condition, and (b) the
+/// `mount-<id>.json` records, counted only while `ctl/mounted.lock` is live,
+/// and not a record whose own lock file is there and free (a read-only mount
+/// alone that was killed while a store process runs). A record can be stale,
+/// a live flock cannot; a record write can fail with only a warning, and the
+/// root of a bare `start()` has a record but no lock file. No `ctl/` folder:
+/// 0.
+///
+/// # Errors
+///
+/// `ctl/` cannot be listed: the guards then refuse (they fail closed).
+pub(crate) fn roots_here(places: &impl HostPlaces, store: &Path) -> std::io::Result<usize> {
+    let dir = ctl_dir_in(places, store)?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e.collect::<std::io::Result<Vec<_>>>()?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let names: Vec<String> = entries.iter().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).filter_map(|e| e.file_name().into_string().ok()).collect();
+    let lock_of = |id: &str| dir.join(format!("{RECORD_PREFIX}{id}{MOUNT_LOCK_SUFFIX}"));
+    let live = names.iter().filter_map(|n| mount_file_id(n, MOUNT_LOCK_SUFFIX)).filter(|id| probe_file(&lock_of(id)).is_live()).count();
+    let records = if probe_file(&dir.join(MOUNTED_LOCK)).is_live() {
+        names
+            .iter()
+            .filter_map(|n| mount_file_id(n, RECORD_SUFFIX))
+            .filter(|id| !names.iter().any(|n| mount_file_id(n, MOUNT_LOCK_SUFFIX) == Some(*id)) || probe_file(&lock_of(id)).is_live())
+            .count()
+    } else {
+        0
+    };
+    Ok(live.max(records))
+}
+
+/// The refusal of a GC (by timer or by request) while more than one root of
+/// a store is mounted on this machine (`slicefs gc`: PD-20).
+pub(crate) fn more_roots_text(store: &Path) -> String {
+    format!("{} has more than one root mounted on this machine; slicefs gc waits until one root is left (#92)", store.display())
+}
+
+/// The check of `slicefs gc` before its first round and before each round
+/// (PD-20): `Err` when [`roots_here`] is more than one, or cannot be read.
+pub(crate) fn refuse_more_roots(places: &impl HostPlaces, store: &Path) -> std::io::Result<()> {
+    match roots_here(places, store) {
+        Ok(n) if n > 1 => Err(std::io::Error::other(more_roots_text(store))),
+        Ok(_) => Ok(()),
+        Err(e) => Err(std::io::Error::other(format!("the mounts of {} on this machine cannot be counted ({e}); slicefs gc waits until they can (#92)", store.display()))),
+    }
+}
+
 /// The content of `ctl/mount-<id>.end`: how the mount ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MountEnd {
@@ -1980,6 +2032,53 @@ mod tests {
         let err = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap_err();
         assert_eq!(err, format!("the store process of {} ended before this mount ended; the next mount of this root replays its write log", store.display()));
         drop(lock);
+    }
+
+    /// PD-19b: the count of roots on this machine. Live per-mount locks
+    /// count always; records count only while `mounted.lock` is live, and not
+    /// a record whose own lock file is there and free; the larger count wins.
+    #[test]
+    fn roots_here_counts_live_locks_and_live_records() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = tmp.path();
+        assert_eq!(roots_here(&app(), store).unwrap(), 0, "no ctl/: no root");
+        let dir = store.join(CTL_DIR);
+        std::fs::create_dir(&dir).unwrap();
+        // Two live locks and no mounted.lock (two read-only mounts alone).
+        let l1 = take_mount_lock(&app(), store, &mid('1'), Path::new("/m/1")).unwrap();
+        let l2 = take_mount_lock(&app(), store, &mid('2'), Path::new("/m/2")).unwrap();
+        assert_eq!(roots_here(&app(), store).unwrap(), 2);
+        l2.release();
+        // A lock file that no process holds does not count.
+        std::fs::write(dir.join(format!("mount-{}.lock", mid('3'))), b"/m/3\n").unwrap();
+        assert_eq!(roots_here(&app(), store).unwrap(), 1);
+        l1.release();
+        std::fs::remove_file(dir.join(format!("mount-{}.lock", mid('3')))).unwrap();
+        // Two records with mounted.lock free: stale, no root.
+        write_mount_record_as(&dir, &mid('a'), &MountRecord::sample()).unwrap();
+        write_mount_record_as(&dir, &mid('b'), &MountRecord::sample()).unwrap();
+        assert_eq!(roots_here(&app(), store).unwrap(), 0);
+        // One live lock and two records while mounted.lock is live: 2.
+        let (_, _server, mounted) = prepare_keeping(store, &[&mid('a'), &mid('b')]);
+        let la = take_mount_lock(&app(), store, &mid('a'), Path::new("/m/a")).unwrap();
+        assert_eq!(roots_here(&app(), store).unwrap(), 2);
+        la.release();
+        // A store process with one root (a record, no lock file: a bare
+        // start) and the record of a killed read-only mount whose lock file
+        // is there and free: 1, so GC runs.
+        std::fs::write(dir.join(format!("mount-{}.lock", mid('b'))), b"/m/b\n").unwrap();
+        assert_eq!(roots_here(&app(), store).unwrap(), 1);
+        drop(mounted);
+    }
+
+    /// `prepare` of `store` that keeps the records of `ids` (it removes the
+    /// records of free mounts: write them back after it).
+    fn prepare_keeping(store: &Path, ids: &[&str]) -> (PathBuf, Option<header::Flock>, Option<header::Flock>) {
+        let parts = prepare(&app(), store).unwrap().into_parts();
+        for id in ids {
+            write_mount_record_as(&parts.0, id, &MountRecord::sample()).unwrap();
+        }
+        parts
     }
 
     /// PD-14 (D2): a store process of 2.7 or older does not know the request

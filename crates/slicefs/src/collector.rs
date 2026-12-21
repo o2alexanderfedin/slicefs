@@ -195,11 +195,31 @@ fn add_index(all: &mut Collected, c: &Collected) {
 ///
 /// The first error of a round. The store is whole after it.
 pub fn run_rounds(collector: &dyn Collector, store: &Store, opts: &CollectOptions, stay: Duration, say: &mut dyn FnMut(&str)) -> Result<Collected> {
+    run_rounds_checked(collector, store, opts, stay, say, &|| Ok(()))
+}
+
+/// [`run_rounds`] with `check` before each round (the interim GC guard of
+/// Phase 60, PD-20: a mount of a second root can start while `slicefs gc`
+/// runs). A check that fails ends the run before that round, with its error.
+///
+/// # Errors
+///
+/// The error of `check`, or the first error of a round. The store is whole
+/// after it.
+pub fn run_rounds_checked(
+    collector: &dyn Collector,
+    store: &Store,
+    opts: &CollectOptions,
+    stay: Duration,
+    say: &mut dyn FnMut(&str),
+    check: &dyn Fn() -> std::io::Result<()>,
+) -> Result<Collected> {
     let start = store.clock.now();
     let mut all = Collected::default();
     let mut rounds = 0;
     loop {
         rounds += 1;
+        check().map_err(Error::Io)?;
         let idle = match round(collector, store, opts)? {
             Round::Busy => {
                 say(BUSY_NOTE);
@@ -317,5 +337,48 @@ fn collect_loop(collector: &dyn Collector, store: &Store, every: Duration, opts:
             Err(Error::CollectorBusy) => sink(BUSY_NOTE),
             Err(e) => sink(&format!("gc: this round failed, the next one goes on: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A collector that counts its rounds; each round says that it freed a
+    /// pack, so a run goes on to the next round.
+    #[derive(Default)]
+    struct Busy(AtomicUsize);
+
+    impl Collector for Busy {
+        fn collect(&self, _step: &CollectStep<'_>, _opts: &CollectOptions) -> Result<Collected> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(if n == 0 { Collected { packs: 1, ..Collected::default() } } else { Collected::default() })
+        }
+    }
+
+    /// PD-20: `run_rounds_checked` runs the check before each round; a check
+    /// that fails after the first round stops the run before the second,
+    /// with its error. `run_rounds` behaves as before (two rounds: one that
+    /// worked, one idle).
+    #[test]
+    fn a_failed_check_stops_the_rounds_before_the_next_one() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        let store_path = dir.path().join("store");
+        crate::test_flow::create_seed_clone(&app, &store_path, &src, "base", None).unwrap();
+        let store = crate::open::collector_store(&app, &store_path).unwrap();
+        let busy = Busy::default();
+        let checks = AtomicUsize::new(0);
+        let check = || if checks.fetch_add(1, Ordering::SeqCst) == 0 { Ok(()) } else { Err(std::io::Error::other("a second root is mounted")) };
+        let err = run_rounds_checked(&busy, &store, &CollectOptions::default(), Duration::ZERO, &mut |_| {}, &check).unwrap_err();
+        assert!(err.to_string().contains("a second root is mounted"), "{err}");
+        assert_eq!(busy.0.load(Ordering::SeqCst), 1, "no round after the failed check");
+        let busy = Busy::default();
+        let all = run_rounds(&busy, &store, &CollectOptions::default(), Duration::ZERO, &mut |_| {}).unwrap();
+        assert_eq!((busy.0.load(Ordering::SeqCst), all.packs), (2, 1));
     }
 }

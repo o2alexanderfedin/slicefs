@@ -173,6 +173,11 @@ fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService), s
     crate::content::require_store(app, store_path)?;
     crate::header::check(app, store_path, crate::header::Want::Write)?;
     crate::header::refuse_beside_readers(app, store_path)?;
+    // The interim guard of Phase 60 (PD-20): no GC while more than one root
+    // of the store is mounted on this machine (`ctl::roots_here`); checked
+    // again before each round, because a mount of a second root can start
+    // while this runs.
+    crate::ctl::refuse_more_roots(app, store_path)?;
 
     let before = store_usage(app, store_path)?;
 
@@ -198,7 +203,8 @@ fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService), s
     say(&expiry);
 
     let store = crate::open::collector_store(app, store_path)?;
-    let total = crate::collector::run_rounds(&*app.collector(), &store, &opts.collect_options(), opts.stay, say).map_err(|e| format!("gc: {e}"))?;
+    let check = || crate::ctl::refuse_more_roots(app, store_path);
+    let total = crate::collector::run_rounds_checked(&*app.collector(), &store, &opts.collect_options(), opts.stay, say, &check).map_err(|e| format!("gc: {e}"))?;
     say(&index_line(&total));
     say(&usage_line(before, store_usage(app, store_path)?));
     if total.damaged > 0 || total.missing > 0 {

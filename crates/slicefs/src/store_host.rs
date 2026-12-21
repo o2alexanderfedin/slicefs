@@ -1085,4 +1085,52 @@ mod tests {
         end(b);
         end(a);
     }
+
+    /// The lock of the mount of `s` at `mp`, as `run_mount` and a join take it.
+    fn mount_lock(app: &crate::App, store: &Path, s: &Started, mp: &str) -> ctl::MountLock {
+        ctl::take_mount_lock(app, store, s.mount_id().expect("a mount ID"), Path::new(mp)).expect("the lock of the mount")
+    }
+
+    /// PD-20 (ROADMAP criterion 5): `slicefs gc` is refused while two roots
+    /// are mounted on this machine, also when one record is missing; with
+    /// one root it runs as before.
+    #[test]
+    fn gc_is_refused_while_two_roots_are_mounted() {
+        let app = crate::App::builder(crate::Config::default()).collector(Arc::new(crate::collector::NoCollector)).build().unwrap();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        let la = mount_lock(&app, &store, &a, "/m/a");
+        let opts = crate::gc::GcOptions::default();
+        crate::gc::gc_report(&app, &store, &opts).expect("one root: gc runs");
+        let b = joined(&app, &store, &host, "b");
+        let lb = mount_lock(&app, &store, &b, "/m/b");
+        let want = format!("{} has more than one root mounted on this machine; slicefs gc waits until one root is left (#92)", store.display());
+        assert_eq!(crate::gc::gc_report(&app, &store, &opts).unwrap_err().to_string(), want);
+        // One record is missing (its write failed): the live locks still count.
+        std::fs::remove_file(host.dir().join(format!("mount-{}.json", b.mount_id().unwrap()))).unwrap();
+        assert_eq!(crate::gc::gc_report(&app, &store, &opts).unwrap_err().to_string(), want);
+        lb.release();
+        end(b);
+        crate::gc::gc_report(&app, &store, &opts).expect("one root left: gc runs");
+        la.release();
+        end(a);
+    }
+
+    /// PD-20, B1: two read-only mounts alone (two live per-mount locks, no
+    /// store process) also refuse `slicefs gc`.
+    #[test]
+    fn gc_is_refused_beside_two_read_only_mounts_alone() {
+        let app = crate::App::builder(crate::Config::default()).collector(Arc::new(crate::collector::NoCollector)).build().unwrap();
+        let (_dir, store) = seeded(&app);
+        let dir = store.join("ctl");
+        std::fs::create_dir_all(&dir).unwrap();
+        let l1 = ctl::take_mount_lock(&app, &store, &"1".repeat(32), Path::new("/m/1")).unwrap();
+        let l2 = ctl::take_mount_lock(&app, &store, &"2".repeat(32), Path::new("/m/2")).unwrap();
+        let err = crate::gc::gc_report(&app, &store, &crate::gc::GcOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("has more than one root mounted on this machine"), "{err}");
+        l2.release();
+        crate::gc::gc_report(&app, &store, &crate::gc::GcOptions::default()).expect("one read-only mount alone: gc runs");
+        l1.release();
+    }
 }
