@@ -4,19 +4,19 @@ milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 61
 current_phase_name: Several mounts, part 2
-current_plan: 2
+current_plan: 3
 status: executing
-stopped_at: Completed 61-02-PLAN.md
-last_updated: "2026-12-21T22:13:14.461Z"
+stopped_at: Completed 61-03-PLAN.md
+last_updated: "2026-12-21T22:26:39.268Z"
 last_activity: 2026-12-21
-last_activity_desc: "61-02 done: engine proof of E1 with the shared writer set"
-state_head: faf38a946f2e1e61725556875c2b099f04cb095e
+last_activity_desc: "61-03 done: one collector per store process (R3)"
+state_head: 070c8519b6050c7526982e3f82814c3b85572f76
 progress:
   total_phases: 6
   completed_phases: 5
   total_plans: 46
-  completed_plans: 35
-  percent: 76
+  completed_plans: 36
+  percent: 78
 ---
 
 # Project State
@@ -31,10 +31,10 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 61 (Several mounts, part 2) — EXECUTING
-Current Plan: 3
+Current Plan: 4
 Total Plans in Phase: 13
-Status: 61-01 done (tracer: gc beside two written roots on Linux, the Phase 60 guard removed, FSKit CI steps pass on a GitHub runner); 61-02 done (model, each-step and ManualClock proof with the shared writer set)
-Last activity: 2026-12-21 — 61-02 done
+Status: 61-01 done (tracer: gc beside two written roots on Linux, the Phase 60 guard removed, FSKit CI steps pass on a GitHub runner); 61-02 done (model, each-step and ManualClock proof with the shared writer set); 61-03 done (one collector per store process, GC beside writing roots on the ManualClock); MULTI-03 stays open until 61-12
+Last activity: 2026-12-21 — 61-03 done
 
 
 ## Performance Metrics
@@ -132,6 +132,7 @@ Last activity: 2026-12-21 — 61-02 done
 | Phase 60 P08 | 70min | 4 tasks | 15 files |
 | Phase 61 P01 | 24 min | 3 tasks | 11 files |
 | Phase 61 P02 | 39 min | 3 tasks | 6 files |
+| Phase 61 P03 | 12 min | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -275,6 +276,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 60]: 60-08: tests compare messages on the path /s so each format! literal occurs once (facts check)
 - [Phase 61]: 61-01: E1 applied, the engine round is the GC cut; the Phase 60 guard is removed everywhere; gc checks only readers each round
 - [Phase 61]: 61-02: engine proof of E1 with the shared writer set: sibling_run (58 hits over 12 seeds), each-step and four ManualClock cases; no engine bug
+- [Phase 61]: 61-03: one collector per store process (R3): a leaf-lock slot in StoreHost, CollectorUse RAII; the last writable root stops it before its renew thread
 
 ### Pending Todos
 
@@ -368,8 +370,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-21T22:13:13.145Z
-Stopped at: Completed 61-02-PLAN.md
+Last session: 2026-12-21T22:26:37.733Z
+Stopped at: Completed 61-03-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
