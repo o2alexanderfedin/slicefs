@@ -58,6 +58,13 @@ pub fn condemn(store: &crate::Store, packs: &[PackName]) -> Result<()> {
     Ok(())
 }
 
+/// The packs that the state of the collector names as condemned now: a
+/// round is between its condemn (step 6) and its doom (step 10). Empty when
+/// no collector ran.
+pub fn condemned(store: &crate::Store) -> Result<Vec<PackName>> {
+    Ok(store.gc_state()?.map(|(g, _)| g.condemned).unwrap_or_default())
+}
+
 /// Random numbers from a seed.
 pub struct Rng(u64);
 
