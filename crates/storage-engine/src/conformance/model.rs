@@ -95,6 +95,7 @@ pub fn store(host: &Arc<Host>) -> Store {
         bad: Default::default(),
         codecs: Default::default(),
         buffers: Default::default(),
+        siblings: None,
     }
 }
 

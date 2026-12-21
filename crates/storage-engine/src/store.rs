@@ -552,6 +552,73 @@ pub struct Store {
     /// composition root gives its own; [`Store::new`] makes
     /// [`Buffers::pooled`].
     pub buffers: Arc<Buffers>,
+    /// The writers of this store location in this process, for the sibling
+    /// lookup of a put ([`Siblings`], MULTI-01). `None` (the default of
+    /// [`Store::new`]): each writer finds only its own places, as before.
+    /// Only memory: nothing of it goes into the store.
+    pub siblings: Option<Arc<Siblings>>,
+}
+
+/// The writers of one store location in one process (MULTI-01, D4(c) of
+/// Phase 60). The composition root gives the same set to each [`Store`] that
+/// it opens for one location. Each writer joins it at its open and leaves it
+/// at its close or drop. A put that the own index of places of a writer does
+/// not find asks the other writers for a pack that holds the object and whose
+/// write ended; the writer then reads the table of that pack from the store,
+/// as for each other hit, and notes the hit, so its commit names the pack
+/// (A21 of the protocol). An object that is only in the open pack of another
+/// writer (in RAM) gives no hit: two copies can then be stored, and the
+/// collector drops one later.
+///
+/// Lock rule: the lock of the set is a leaf. It is held only to copy the
+/// handles out; no state lock of a writer is taken under it. A lookup takes
+/// the state lock of one other writer at a time, and never while it holds
+/// its own state lock. Memory: one weak handle for each writer, no copy of
+/// an entry.
+#[derive(Default)]
+pub struct Siblings {
+    writers: Mutex<Vec<std::sync::Weak<crate::writer::Core>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Siblings {
+    /// The writers in the set that live now.
+    pub fn len(&self) -> usize {
+        lock(&self.writers).iter().filter(|w| w.strong_count() > 0).count()
+    }
+
+    /// True when no writer of the set lives.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Adds a writer.
+    pub(crate) fn join(&self, core: &Arc<crate::writer::Core>) {
+        let mut w = lock(&self.writers);
+        w.retain(|w| w.strong_count() > 0);
+        w.push(Arc::downgrade(core));
+    }
+
+    /// Removes a writer (and each one that is gone).
+    pub(crate) fn leave(&self, core: &std::sync::Weak<crate::writer::Core>) {
+        lock(&self.writers).retain(|w| w.strong_count() > 0 && !w.ptr_eq(core));
+    }
+
+    /// A pack whose write ended and that holds `id`, from a writer of the
+    /// set other than `me`. Advisory: the caller reads the table of the pack
+    /// from the store before it trusts it.
+    pub(crate) fn find(&self, me: &Arc<crate::writer::Core>, id: &ObjectId) -> Option<PackName> {
+        // No allocation while the set has only this writer.
+        let others: Vec<Arc<crate::writer::Core>> = lock(&self.writers)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|c| !Arc::ptr_eq(c, me))
+            .collect();
+        others.iter().find_map(|c| c.durable_pack(id))
+    }
 }
 
 /// Takes a pack and its table.
@@ -576,6 +643,7 @@ impl Store {
             bad: BadCopies::default(),
             codecs: Arc::new(Codecs::pooled(DEFAULT_CODECS)),
             buffers: Arc::new(Buffers::pooled()),
+            siblings: None,
         }
     }
 

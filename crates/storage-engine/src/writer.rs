@@ -32,7 +32,7 @@ use crate::reader::{Decode, Gaps, Places, Reader, read_located_into};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
 use crate::store_index::{DeltaLog, IndexCfg, Opened, Probe, StoreIndex};
-use crate::store::{Refs, SliceScope, Store, Tuning, key_of};
+use crate::store::{Refs, Siblings, SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
 use pools::PooledBuf;
@@ -321,12 +321,27 @@ pub struct Writer {
     /// The branch opens that found more delta keys than
     /// `Tuning::index_keys_max` and read all pack tables.
     index_full_opens: AtomicU64,
+    /// The place of this writer in [`Store::siblings`]; dropped (it leaves
+    /// the set) at the start of [`Writer::close`] or with the writer.
+    sibling: Option<Member>,
+}
+
+/// A writer in a [`Siblings`] set. Dropping it removes the writer.
+struct Member {
+    set: Arc<Siblings>,
+    core: std::sync::Weak<Core>,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.set.leave(&self.core);
+    }
 }
 
 /// The parts of a writer that an upload uses. The upload threads of large
 /// packs ([`Tuning::background_uploads`], #709) share it with the writer, so
 /// they need no `Writer`.
-struct Core {
+pub(crate) struct Core {
     store: Store,
     id: WriterId,
     flight: Mutex<Flight>,
@@ -1095,6 +1110,10 @@ impl Writer {
             threads: Mutex::default(),
             live: Arc::default(),
         };
+        let sibling = store.siblings.as_ref().map(|set| {
+            set.join(&core);
+            Member { set: Arc::clone(set), core: Arc::downgrade(&core) }
+        });
         Writer {
             store: store.clone(),
             id,
@@ -1124,6 +1143,7 @@ impl Writer {
             delta_writes: AtomicU64::new(0),
             delta_errors: AtomicU64::new(0),
             index_full_opens: AtomicU64::new(0),
+            sibling,
         }
     }
 
@@ -1337,7 +1357,12 @@ impl Writer {
 
     /// The pack that the advisory maps name for the object: the dedup map and
     /// the base snapshots of a lean writer, then the store index of a lazy
-    /// writer. A pack to look at, not proof.
+    /// writer, then the other writers of [`Store::siblings`]. A pack to look
+    /// at, not proof: [`Writer::load_pack`] reads its table from the store.
+    ///
+    /// Lock rule: it runs with no lock of this writer held, so the sibling
+    /// lookup never holds the own state lock while it takes the state lock of
+    /// another writer.
     fn locate(&self, id: &ObjectId) -> Result<Option<PackName>> {
         let found = match self.map.as_ref().and_then(|m| m.find(id)) {
             Some(pack) => Some(pack),
@@ -1347,10 +1372,16 @@ impl Writer {
                 None => None,
             },
         };
-        match found {
-            Some(pack) => Ok(Some(pack)),
-            None => self.index_find(id),
+        if let Some(pack) = found {
+            return Ok(Some(pack));
         }
+        if let Some(pack) = self.index_find(id)? {
+            return Ok(Some(pack));
+        }
+        // MULTI-01: a durable pack of another writer of this store in this
+        // process. The caller holds no state lock here, and the lookup takes
+        // the state lock of one other writer at a time (see [`Siblings`]).
+        Ok(self.sibling.as_ref().and_then(|m| m.set.find(&self.core, id)))
     }
 
     /// The pack that the store index names for the object. A run that is gone
@@ -2904,6 +2935,8 @@ impl Writer {
 
     /// Ends the writer. What it did not publish goes.
     pub fn close(mut self) -> Result<()> {
+        // No other writer of the set asks this one any more.
+        drop(self.sibling.take());
         // No upload runs after the lease ends: the threads end their uploads
         // first.
         self.uploads.stop();
@@ -2947,6 +2980,28 @@ impl Writer {
 }
 
 impl Core {
+    /// The pack whose write ended that the index of places of this writer
+    /// names for `id`, for the sibling lookup of another writer
+    /// ([`Siblings`]). The index has an entry only for a pack whose write
+    /// ended (`write_pack` adds it after the backend said Ok) or a durable
+    /// pack whose table was read; an object in an open or sealed pack that is
+    /// not written is only in `fresh`, and gives no answer. A pack that the
+    /// collector excluded and that this writer did not note gives none
+    /// either. An error of the index is no answer: the lookup is advisory.
+    /// Takes the state lock of this writer only.
+    pub(crate) fn durable_pack(&self, id: &ObjectId) -> Option<PackName> {
+        let st = lock(&self.state);
+        if st.fresh.contains(id) {
+            return None;
+        }
+        let l = st.index.find(id).ok()??;
+        let pack = *st.packs.get(l.pack as usize)?;
+        if st.excluded.contains_key(&pack) && !st.noted(&pack) {
+            return None;
+        }
+        Some(pack)
+    }
+
     /// The loop of an upload thread: it takes a queued large pack, uploads
     /// it, and waits for the next one, until the writer stops the threads.
     fn serve(&self) {

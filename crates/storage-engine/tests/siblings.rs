@@ -168,8 +168,10 @@ fn b_commit_names_the_pack_of_a() {
     let root = b.put_node(&node(&[id]), &[(id, 0)]).unwrap();
     let c = b.commit(root, 1, b"").unwrap();
     assert!(storage_engine::pack_list::commit_pack_vec(&s, &c).unwrap().contains(&of_a[0]), "the commit of B names the pack of A");
-    // A publishes nothing.
+    // A publishes nothing. B ends too, so the rounds wait for no live lease:
+    // only the commit of B keeps the pack of A.
     a.close().unwrap();
+    b.close().unwrap();
     for _ in 0..3 {
         collect(&s, &TestRefs, &options()).unwrap();
     }
@@ -177,7 +179,6 @@ fn b_commit_names_the_pack_of_a() {
     let r = Reader::open_branch(&s, "b", false).unwrap();
     assert_eq!(r.get(&id).unwrap(), x, "a reader of B reads X");
     r.close().unwrap();
-    b.close().unwrap();
 }
 
 /// A closed writer leaves the set: a later put of B does not find the pack of
