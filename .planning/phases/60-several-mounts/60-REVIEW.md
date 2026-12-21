@@ -38,6 +38,8 @@ findings:
   total: 15
   necessity: 0
 status: issues_found
+fix_status: fixed_except_in01_in03_in05
+fixed_at: 2026-12-21
 ---
 
 # Phase 60: Code Review Report
@@ -173,6 +175,36 @@ The module docs and `docs/design/limits.md` say "When `ctl/` cannot be read, GC 
 **File:** `crates/slicefs/src/app.rs:181-186`
 **Issue:** One `Arc<Siblings>` stays for each location that the `App` ever opened. It is bounded by the number of stores, so a long-running program that embeds SliceFS and opens many temporary stores keeps one small entry per store. This is not a per-file cost.
 **Fix:** Optional: remove an entry when `Siblings::is_empty()` at `leave`, or keep a `Weak` in the map.
+
+
+## Fix Status (2026-12-21)
+
+| Finding | Status | Commits | Note |
+|---|---|---|---|
+| CR-01 | fixed | fc44289e, a4b9f6e7 | `runs()` uses `kill(pid, 0)` and the kernel state (Linux `/proc/<pid>/stat`, macOS `proc_pidinfo`); `ps` only as fallback. Test: live, zombie, reaped. |
+| CR-02 | fixed | 47521028, fe04a56a, 429de0ea | Cause confirmed (gc step 54.6/70.5/55.3/69.4 s in 4 runs; 2-3 rounds, each waits for A's 15 s renewal two times). The bound was not raised. The renew thread of a writable folder-store mount reads `gc/state` each poll and renews at its next two reads after each new counter (bounded: a dead or waiting collector gives no more renewals). After: 6.3-6.5 s. ManualClock test: 46 s before, < 15 s after. #741 commented, left open for the merge. |
+| WR-01 | fixed | 6f5068d1 | A watcher runs the guard each poll during a round and stops the round (engine safe point). The store host counts a join from its accept. ManualClock test. Docs say a round stops in a few seconds. |
+| WR-02 | fixed (partly by decision) | 1d0ef2fb | An unreadable/unprobeable lock and a file system with no `flock` now fail closed with a message that names the file and cause. A missing `ctl/` stays 0: each mount makes `ctl/` before it serves, so for a folder store the count is reliable. For an `s3://` store, `ctl/` is under `--local-dir`; docs now say gc must use the same `--local-dir` (see owner question 1). |
+| WR-03 | fixed | f1e247d7 | `StoreHost::reserve_writable` reserves the branch name under the registry lock until the end of the start. Test with `--force-takeover`. |
+| WR-04 | fixed | 52aaea21, 1b20d17c | Signal stop sets `stopping`: accept/register refuse; `set_session` returns false; `ready`/`on_mounted` end a mount made after the signal. Tests for both windows. |
+| WR-05 | fixed | 2e8d1ade | The join thread watches the client each second (store clock) after the answer; when it is gone, it unmounts, ends the session (final commit), writes no `.end`, logs the end. ManualClock test. |
+| WR-06 | fixed | f6b44c6b | `mount_lock_of` prefers a live lock. Test. |
+| WR-07 | fixed | cfc8019d | `prepare` keeps a `.end` younger than 1 h. Tests. |
+| WR-08 | fixed | 2f04e317 | Texts now say "slicefs gc does not run then; run slicefs gc again when ..."; timer text "the timer skips its GC rounds until one root is left". Docs and facts updated. |
+| IN-01 | skipped | - | Not trivial (needs argv of a pid via `KERN_PROCARGS2`). |
+| IN-02 | fixed | f8666d03 | Comment corrected. |
+| IN-03 | skipped | - | Not trivial (shared `BadCopies` per location); small risk, as the review says. |
+| IN-04 | fixed | f8666d03 | Lock order `reg -> thread` documented. |
+| IN-05 | skipped | - | Optional; bounded per store. |
+
+Design docs: dbdf98c7 (storage-many-writers.md for CR-02; store-format.md for WR-05 and WR-07).
+
+Checks after the fixes: clippy 1.100.0 `-D warnings` workspace exit 0; `cargo test -p slicefs --lib` 653 passed; `cargo test -p slicefs-cli` on macOS: all 82 test files and the lib/bin tests exit 0 (run one file at a time, each call under 590 s); time and storage inventories `--gate` exit 0; docs-check selftest, pages, index and both facts checks ok; Linux `run.sh multi-mount` PASS, `run.sh smoke` 3 times PASS (`gc-runs-one-root: ok` each), `run.sh cli-test fuse_mount_tests` 6 passed; macOS `scripts/macos-mount-test/multi-mount.sh` (FSKit) PASS.
+
+Owner questions:
+1. WR-02: for an `s3://` store a missing `ctl/` under the `--local-dir` of `slicefs gc` counts as no mount (refusing would stop a collector on a machine with no mount). A mount with another `--local-dir` is not seen. Keep this (documented), or refuse?
+2. WR-02: on a file system with no `flock`, `slicefs gc` is now always refused once `ctl/` has a lock file (each mount leaves `server.lock`/`mounted.lock`). OK as fail-safe?
+3. CR-02: the faster answer is only for stores in a folder; a mount of an `s3://` store would pay one GET of `gc/state` each 2 s. Keep the fixed renew time there?
 
 ---
 
