@@ -62,10 +62,11 @@ pub(crate) fn own_servers(ps: &str, parent: u32, points: &[String]) -> Vec<i32> 
     let children: String = ps
         .lines()
         .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let pid = parts.next()?;
-            let ppid: u32 = parts.next()?.parse().ok()?;
-            (ppid == parent).then(|| format!("{pid} {}\n", parts.collect::<Vec<_>>().join(" ")))
+            // The command line stays as it is after the pid and the ppid: a
+            // mount point can hold two spaces in a row.
+            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+            let (ppid, cmd) = rest.trim_start().split_once(char::is_whitespace)?;
+            (ppid.parse::<u32>().ok()? == parent).then(|| format!("{pid} {}\n", cmd.trim_start()))
         })
         .collect();
     crate::unmount::fuse_t_servers_of(&children, points)
@@ -165,6 +166,10 @@ mod tests {
         assert_eq!(own_servers(ps, 77, &["/private/tmp/x/a".to_owned()]), vec![103]);
         assert!(own_servers(ps, 50, &["/private/tmp/x/c".to_owned()]).is_empty());
         assert!(own_servers("garbage\n  12\n", 50, &["/private/tmp/x/a".to_owned()]).is_empty());
+        // A mount point with two spaces in a row keeps them.
+        let spaced = "  105    50 /usr/local/bin/go-nfsv4 -r --backend fskit /private/tmp/x/my  mount\n";
+        assert_eq!(own_servers(spaced, 50, &["/private/tmp/x/my  mount".to_owned()]), vec![105]);
+        assert!(own_servers(spaced, 50, &["/private/tmp/x/my mount".to_owned()]).is_empty());
     }
 
     /// A volume that never appears: with a bound, the watcher gives up when
