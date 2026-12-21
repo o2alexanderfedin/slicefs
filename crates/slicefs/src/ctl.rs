@@ -12,6 +12,16 @@
 //! The body is JSON with `schema` 1. Both sides look every [`POLL`]. No
 //! reply is synced: a reply is not durable state.
 //!
+//! A request is a commit ([`Op::Commit`]) or, from Phase 60, a mount
+//! ([`Op::Mount`]): a later `slicefs mount` of another root of the store asks
+//! the store process to mount that root in its own process. Both are schema
+//! 1; an older server answers a mount request with "does not parse". The
+//! server answers a commit at once. A mount takes long (a branch open, a
+//! replay), so the server gives its [`Responder`] to another thread, and the
+//! request stays `<id>.running` until that thread answers
+//! ([`Reply::Mounted`]). A `Responder` that is dropped with no answer writes
+//! an error reply. A server of one mount (`start()`) refuses a mount request.
+//!
 //! One thread (`slicefs-ctl`) serves the requests, one at a time. The thread
 //! holds an exclusive `flock` on `ctl/server.lock` for its whole life; that
 //! lock is the sign of a live server. The kernel frees it when the process
@@ -114,6 +124,58 @@ pub(crate) enum Op {
     /// mounted branch) with `message`; with `snapshot`, a tag named `name` at
     /// the commit, in the same request.
     Commit { sel: Option<String>, message: Option<String>, snapshot: bool, name: Option<String> },
+    /// A later `slicefs mount` of another root of the store (D2 of Phase 60):
+    /// the store process mounts `root` at `mountpoint` (canonical) in its own
+    /// process. `client_pid` is the process of the later `mount`, which waits
+    /// until its mount ends. The answer comes when the mount is made
+    /// ([`Reply::Mounted`]), through a [`Responder`] that the store process
+    /// keeps until then.
+    Mount { mountpoint: PathBuf, root: MountRoot, client_pid: u32 },
+}
+
+/// The options of one root in an [`Op::Mount`] (D3 of Phase 60): the ref and
+/// how it opens. The options of the whole store are those of the store
+/// process. A field that a request does not have takes its default, so a
+/// request of a later release with fewer fields still parses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct MountRoot {
+    /// `--root`: the ref, as a selector.
+    pub root: Option<String>,
+    /// `--commit`: the full hash of the commit of a temp mount.
+    pub commit: Option<String>,
+    /// `--temp`.
+    pub temp: bool,
+    /// `--tar`.
+    pub tar: bool,
+    /// `--read-only`.
+    pub read_only: bool,
+    /// `--follow-interval`.
+    pub follow_interval_secs: Option<u64>,
+    /// `--force-takeover`.
+    pub force_takeover: bool,
+    /// The branch (`--branch`, or the branch of the client).
+    pub branch: Option<String>,
+    /// `--hash`: checked against the hash of the store.
+    pub hash: Option<String>,
+    /// `--chunk-profile`, as the text of the command line.
+    pub chunk_profile: Option<String>,
+}
+
+/// The output stream of a [`Line`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Stream {
+    Out,
+    Err,
+}
+
+/// One line that the store process gives to the client of a mount, which
+/// prints it on `stream`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Line {
+    pub stream: Stream,
+    pub text: String,
 }
 
 /// The answer to an [`Op`].
@@ -132,6 +194,9 @@ pub(crate) enum Reply {
         #[serde(default)]
         existed: bool,
     },
+    /// The result of [`Op::Mount`]: the ID of the mount (32 hex, the ID of
+    /// its files in `ctl/`) and the lines of its start.
+    Mounted { mount_id: String, lines: Vec<Line> },
 }
 
 /// The result of a request.
@@ -340,7 +405,7 @@ pub(crate) fn start_server<A: MountServices>(app: &A, fs: &Arc<SliceFsFilesystem
             }
             // A stop with no shutdown first (a crash, `Started::stop`) also
             // ends the claims: the stop waits for at most one request.
-            serve_once(&dir, || fs.is_shut_down() || signal.is_stopped(), |op| handle(&app, &fs, &store, op));
+            serve_once(&dir, || fs.is_shut_down() || signal.is_stopped(), at_once(|op| handle(&app, &fs, &store, op)));
         }
     })?;
     fs.set_ctl_thread(h, stop);
@@ -356,7 +421,15 @@ fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &SliceFsFilesyste
             let r = commit(app, fs, store, sel.as_deref(), message, snapshot, name.as_deref(), &mut notes);
             (r.map_err(|e| e.to_string()), notes)
         }
+        // This server serves one session (a program that embeds SliceFS
+        // through `start()` serves its own): it adds no mount.
+        Op::Mount { .. } => (Err(no_more_mounts(store)), Vec::new()),
     }
+}
+
+/// The refusal of an [`Op::Mount`] by a server that adds no mount.
+fn no_more_mounts(store: &Path) -> String {
+    format!("this mount of {} does not add mounts", store.display())
 }
 
 /// The reply of a commit request that meets a mount after the start of its
@@ -458,8 +531,89 @@ fn panic_text(id: &RefId, payload: &(dyn std::any::Any + Send)) -> String {
     format!("the mount failed while it ran request {id}: {what}; the request may or may not have run; root list shows the refs now")
 }
 
+/// The answer to one claimed request (`<id>.running`). [`Responder::answer`]
+/// writes `<id>.res`, then removes `<id>.running`, so a client always sees
+/// one of the files of its request. A handler can answer at once, or move
+/// the `Responder` to another thread and answer later: the request stays
+/// `<id>.running` until then. A `Responder` that is dropped with no answer
+/// writes an error reply, so a client never waits for a request that nobody
+/// serves. A panic of the handler on the thread of [`serve_once`] is the one
+/// exception: [`serve_once`] answers it with the text of the panic.
+pub(crate) struct Responder {
+    dir: PathBuf,
+    id: RefId,
+    /// The thread of [`serve_once`].
+    origin: std::thread::ThreadId,
+    /// Set by the first answer: [`serve_once`] (a panic) and the
+    /// `Responder` never both write.
+    answered: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Responder {
+    /// The ID of the request.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the store process of plan 60-02 uses it"))]
+    pub(crate) fn id(&self) -> &RefId {
+        &self.id
+    }
+
+    /// Answer the request with `result` and `notes`.
+    pub(crate) fn answer(self, result: Result<Reply, String>, notes: Vec<String>) {
+        let outcome = match result {
+            Ok(reply) => Outcome::Ok(reply),
+            Err(e) => Outcome::Error(e),
+        };
+        self.write(outcome, notes);
+    }
+
+    /// Write the reply, unless an answer was written already.
+    fn write(&self, result: Outcome, notes: Vec<String>) {
+        if !self.answered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            write_reply(&self.dir, &self.id, result, notes);
+        }
+    }
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        // A panic of the handler on the thread of `serve_once`: it answers
+        // with the text of the panic.
+        if std::thread::panicking() && std::thread::current().id() == self.origin {
+            return;
+        }
+        self.write(Outcome::Error(dropped_text(&self.id)), Vec::new());
+    }
+}
+
+/// The error reply of request `id` whose [`Responder`] was dropped with no
+/// answer.
+fn dropped_text(id: &RefId) -> String {
+    format!("the store process failed before it answered request {id}; the request may or may not have run; root list shows the refs now")
+}
+
+/// Write the reply of request `id` into `dir` (`<id>.res`), then remove the
+/// claim `<id>.running`. A failed write is printed: the client then sees
+/// none of the files of its request.
+fn write_reply(dir: &Path, id: &RefId, result: Outcome, notes: Vec<String>) {
+    let response = Response { schema: SCHEMA, id: id.to_string(), result, notes };
+    let written = serde_json::to_vec(&response).map_err(std::io::Error::other).and_then(|body| write_file(dir, &format!("{id}.res"), &body));
+    if let Err(e) = written {
+        eprintln!("[slicefs-ctl] the reply to request {id} failed: {e}");
+    }
+    let _ = std::fs::remove_file(dir.join(format!("{id}.running")));
+}
+
+/// A handler for [`serve_once`] that answers each request at once with the
+/// result of `handle`.
+pub(crate) fn at_once(mut handle: impl FnMut(Op) -> (Result<Reply, String>, Vec<String>)) -> impl FnMut(Op, Responder) {
+    move |op, responder| {
+        let (result, notes) = handle(op);
+        responder.answer(result, notes);
+    }
+}
+
 /// Serve every request in `dir` once, the oldest first (UUIDv7 names sort
-/// by time). A panic in `handle` is caught: the request gets an error reply,
+/// by time). `handle` gets each request with its [`Responder`]; it answers
+/// at once, or keeps the `Responder` and answers later. A panic in `handle` is caught: the request gets an error reply,
 /// and the thread lives on (review IN-05). This is safe enough to go on:
 /// the locks of the shim have no poison and the guards drop on the unwind,
 /// and each registry change is one record that is written before it is
@@ -471,7 +625,7 @@ fn panic_text(id: &RefId, payload: &(dyn std::any::Any + Send)) -> String {
 pub(crate) fn serve_once(
     dir: &Path,
     is_shut_down: impl Fn() -> bool,
-    mut handle: impl FnMut(Op) -> (Result<Reply, String>, Vec<String>),
+    mut handle: impl FnMut(Op, Responder),
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut ids: Vec<RefId> = entries
@@ -491,20 +645,18 @@ pub(crate) fn serve_once(
         if std::fs::rename(&req, &running).is_err() {
             continue;
         }
-        let (result, notes) = match read_request(&running, &id) {
-            Ok(op) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(op))) {
-                Ok((Ok(reply), notes)) => (Outcome::Ok(reply), notes),
-                Ok((Err(e), notes)) => (Outcome::Error(e), notes),
-                Err(panic) => (Outcome::Error(panic_text(&id, panic.as_ref())), Vec::new()),
-            },
-            Err(e) => (Outcome::Error(e), Vec::new()),
-        };
-        let response = Response { schema: SCHEMA, id: id.to_string(), result, notes };
-        let written = serde_json::to_vec(&response).map_err(std::io::Error::other).and_then(|body| write_file(dir, &format!("{id}.res"), &body));
-        if let Err(e) = written {
-            eprintln!("[slicefs-ctl] the reply to request {id} failed: {e}");
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let responder = Responder { dir: dir.to_path_buf(), id, origin: std::thread::current().id(), answered: Arc::clone(&answered) };
+        match read_request(&running, &id) {
+            Ok(op) => {
+                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(op, responder)))
+                    && !answered.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    write_reply(dir, &id, Outcome::Error(panic_text(&id, panic.as_ref())), Vec::new());
+                }
+            }
+            Err(e) => responder.answer(Err(e), Vec::new()),
         }
-        let _ = std::fs::remove_file(&running);
     }
 }
 
@@ -1088,7 +1240,7 @@ mod tests {
         }
         symlink(&outside, dir.join(format!("{}.req", id(2)))).unwrap();
         let before = listing(&dir);
-        serve_once(&dir, || false, |_| panic!("no request may run"));
+        serve_once(&dir, || false, at_once(|_| panic!("no request may run")));
         assert_eq!(listing(&dir), before, "nothing was claimed or written");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), body(&id(9)), "the target of the link is unchanged");
     }
@@ -1103,7 +1255,7 @@ mod tests {
         File::create(dir.join(format!("{big}.req"))).unwrap().set_len(MAX_BODY + 1).unwrap();
         std::fs::write(dir.join(format!("{bad}.req")), b"{not json").unwrap();
         std::fs::write(dir.join(format!("{schema}.req")), format!(r#"{{"schema":2,"id":"{schema}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)).unwrap();
-        serve_once(dir, || false, |_| panic!("no request may run"));
+        serve_once(dir, || false, at_once(|_| panic!("no request may run")));
         assert_eq!(error_of(dir, &big), format!("request {big} is over 1048576 bytes"));
         let e = error_of(dir, &bad);
         assert!(e.starts_with(&format!("request {bad} does not parse: ")), "{e}");
@@ -1124,11 +1276,11 @@ mod tests {
             std::fs::write(dir.join(format!("{r}.req")), body(r)).unwrap();
         }
         let mut order = Vec::new();
-        serve_once(dir, || false, |op| {
+        serve_once(dir, || false, at_once(|op| {
             assert_eq!(op, commit_op());
             order.push(listing(dir).into_iter().filter(|(n, _)| n.ends_with(".running")).map(|(n, _)| n).collect::<Vec<_>>());
             (Ok(ok_reply()), vec!["note".to_string()])
-        });
+        }));
         assert_eq!(order, vec![vec![format!("{first}.running")], vec![format!("{second}.running")]]);
         for r in [&first, &second] {
             let res = response(dir, r);
@@ -1149,11 +1301,11 @@ mod tests {
             std::fs::write(dir.join(format!("{r}.req")), body(r)).unwrap();
         }
         let mut n = 0;
-        serve_once(dir, || false, |_| {
+        serve_once(dir, || false, at_once(|_| {
             n += 1;
             assert!(n > 1, "a test panic");
             (Ok(ok_reply()), Vec::new())
-        });
+        }));
         assert_eq!(
             error_of(dir, &first),
             format!("the mount failed while it ran request {first}: a test panic; the request may or may not have run; root list shows the refs now")
@@ -1168,7 +1320,7 @@ mod tests {
         let dir = tmp.path();
         let a = id(1);
         std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
-        serve_once(dir, || true, |_| panic!("no request may run"));
+        serve_once(dir, || true, at_once(|_| panic!("no request may run")));
         assert_eq!(listing(dir), vec![(format!("{a}.req"), false)]);
     }
 
@@ -1224,6 +1376,149 @@ mod tests {
             "{err}"
         );
         drop(lock);
+    }
+
+    /// A mount request of the client of `pid`, with a few root fields.
+    fn mount_op(pid: u32) -> Op {
+        Op::Mount { mountpoint: PathBuf::from("/m/b"), root: MountRoot { branch: Some("b2".into()), read_only: true, ..MountRoot::default() }, client_pid: pid }
+    }
+
+    /// D2: the op `mount` and the reply `mounted` have snake_case names
+    /// under schema 1; a request of 2.7 (a commit) still parses, and a mount
+    /// request with fewer root fields takes the defaults.
+    #[test]
+    fn the_mount_op_and_its_reply_have_snake_case_names() {
+        let a = id(1);
+        let req = Request { schema: SCHEMA, id: a.to_string(), op: mount_op(7) };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["op"]["mount"]["mountpoint"], "/m/b");
+        assert_eq!(v["op"]["mount"]["client_pid"], 7);
+        assert_eq!(v["op"]["mount"]["root"]["branch"], "b2");
+        assert_eq!(v["op"]["mount"]["root"]["read_only"], true);
+        assert_eq!(v["op"]["mount"]["root"]["follow_interval_secs"], serde_json::Value::Null);
+        let back: Request = serde_json::from_value(v).unwrap();
+        assert_eq!(back.op, mount_op(7));
+        let old: Request = serde_json::from_str(&body(&a)).unwrap();
+        assert_eq!(old.op, commit_op(), "a request of 2.7 parses as before");
+        let short: Request = serde_json::from_str(&format!(r#"{{"schema":1,"id":"{a}","op":{{"mount":{{"mountpoint":"/m","root":{{}},"client_pid":1}}}}}}"#)).unwrap();
+        assert_eq!(short.op, Op::Mount { mountpoint: PathBuf::from("/m"), root: MountRoot::default(), client_pid: 1 });
+        let reply = Reply::Mounted { mount_id: "0".repeat(32), lines: vec![Line { stream: Stream::Out, text: "o".into() }, Line { stream: Stream::Err, text: "e".into() }] };
+        let v = serde_json::to_value(&reply).unwrap();
+        assert_eq!(v, serde_json::json!({"mounted": {"mount_id": "0".repeat(32), "lines": [{"stream": "out", "text": "o"}, {"stream": "err", "text": "e"}]}}));
+        assert_eq!(serde_json::from_value::<Reply>(v).unwrap(), reply);
+    }
+
+    /// A store with a `ctl/` folder whose `server.lock` the test holds (a
+    /// live server that serves only when the test calls `serve_once`).
+    fn held_server() -> (tempfile::TempDir, PathBuf, File) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctl = tmp.path().join(CTL_DIR);
+        std::fs::create_dir(&ctl).unwrap();
+        let lock = File::create(ctl.join(SERVER_LOCK)).unwrap();
+        lock.try_lock().unwrap();
+        (tmp, ctl, lock)
+    }
+
+    /// `send` of `op` to the store `store` on a new thread; its result as
+    /// text comes on the channel.
+    fn send_in_thread(store: &Path, op: Op) -> std::sync::mpsc::Receiver<Result<Reply, String>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = store.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(send(&app(), &s, op).map(|(r, _)| r).map_err(|e| e.to_string()));
+        });
+        rx
+    }
+
+    /// Wait until `ctl` has a request file; fail after 10 s.
+    fn wait_for_request(ctl: &Path) {
+        let t = Instant::now();
+        while !std::fs::read_dir(ctl).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "req")) {
+            assert!(t.elapsed() < Duration::from_secs(10), "the client wrote no request");
+            // real time: event poll: the in-process ctl client writes its request file on real time
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The names in `ctl` that end with `ext`.
+    fn with_ext(ctl: &Path, ext: &str) -> usize {
+        listing(ctl).iter().filter(|(n, _)| n.ends_with(ext)).count()
+    }
+
+    /// PD-04: a handler that keeps the `Responder` answers later. The request
+    /// stays `.running` with no `.res` until then, and `send` gets the
+    /// answer that came later.
+    #[test]
+    fn a_deferred_answer_keeps_the_request_running_until_it_comes() {
+        let (tmp, ctl, lock) = held_server();
+        let rx = send_in_thread(tmp.path(), mount_op(1));
+        wait_for_request(&ctl);
+        let mut kept = None;
+        serve_once(&ctl, || false, |op, r| {
+            assert_eq!(op, mount_op(1));
+            kept = Some(r);
+        });
+        let r = kept.expect("the handler got the request");
+        assert_eq!((with_ext(&ctl, ".running"), with_ext(&ctl, ".res"), with_ext(&ctl, ".req")), (1, 0, 0), "the request is claimed and not answered");
+        let reply = Reply::Mounted { mount_id: "a".repeat(32), lines: vec![Line { stream: Stream::Out, text: "SliceFS mounted at /m/b".into() }] };
+        let answer = reply.clone();
+        std::thread::spawn(move || r.answer(Ok(answer), Vec::new())).join().unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).expect("send ended"), Ok(reply));
+        assert_eq!(listing(&ctl), vec![(SERVER_LOCK.to_owned(), false)], "the client took the reply; no claim stays");
+        drop(lock);
+    }
+
+    /// PD-04, T-60-05: a `Responder` that is dropped with no answer writes an
+    /// error reply, also on another thread, so the client does not wait for
+    /// ever.
+    #[test]
+    fn a_dropped_responder_writes_an_error_reply() {
+        let (tmp, ctl, lock) = held_server();
+        let rx = send_in_thread(tmp.path(), mount_op(2));
+        wait_for_request(&ctl);
+        let mut ids = Vec::new();
+        serve_once(&ctl, || false, |_, r| {
+            ids.push(*r.id());
+            std::thread::spawn(move || drop(r)).join().unwrap();
+        });
+        let err = rx.recv_timeout(Duration::from_secs(10)).expect("send ended").unwrap_err();
+        assert_eq!(err, dropped_text(&ids[0]));
+        assert_eq!(listing(&ctl), vec![(SERVER_LOCK.to_owned(), false)]);
+        drop(lock);
+    }
+
+    /// A handler that neither answers nor keeps the `Responder` gets the same
+    /// error reply on the thread of `serve_once`.
+    #[test]
+    fn a_handler_that_does_not_answer_gets_an_error_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let a = id(1);
+        std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+        serve_once(dir, || false, |_, _| {});
+        assert_eq!(error_of(dir, &a), dropped_text(&a));
+        assert_eq!(listing(dir), vec![(format!("{a}.res"), false)]);
+    }
+
+    /// PD-04: the server of one mount (`start()`) answers a request `mount`
+    /// with an error and mounts nothing: no new record, no new file in
+    /// `ctl/`.
+    #[test]
+    fn the_server_of_one_mount_refuses_a_mount_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+        let app = app();
+        crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+        let started = crate::mount::start(&app, &store, &crate::mount::StartArgs::default(), None).expect("start");
+        let before = listing(&store.join(CTL_DIR));
+        let err = send(&app, &store, mount_op(3)).unwrap_err().to_string();
+        assert_eq!(err, format!("this mount of {} does not add mounts", store.display()));
+        assert_eq!(listing(&store.join(CTL_DIR)), before, "no file of a new mount");
+        assert_eq!(mount_records(&app, &store).unwrap().len(), 1, "one record: the mount itself");
+        assert!(started.fs.shutdown(), "the final commit works");
+        started.stop();
     }
 
     /// A copy of the handle of the server lock (a child process that
@@ -1294,7 +1589,7 @@ mod tests {
         let a = id(1);
         std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
         symlink(&outside, dir.join(format!("{a}.res.tmp"))).unwrap();
-        serve_once(&dir, || false, |_| (Ok(ok_reply()), Vec::new()));
+        serve_once(&dir, || false, at_once(|_| (Ok(ok_reply()), Vec::new())));
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep", "the target of the link is unchanged");
         assert!(std::fs::symlink_metadata(dir.join(format!("{a}.res"))).unwrap().file_type().is_file());
         assert_eq!(response(&dir, &a).result, Outcome::Ok(ok_reply()));
@@ -1310,7 +1605,7 @@ mod tests {
         let a = id(1);
         std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
         std::fs::create_dir_all(dir.join(format!("{a}.res.tmp")).join("x")).unwrap();
-        serve_once(dir, || false, |_| (Ok(ok_reply()), Vec::new()));
+        serve_once(dir, || false, at_once(|_| (Ok(ok_reply()), Vec::new())));
         assert_eq!(listing(dir), vec![(format!("{a}.res.tmp"), false)], "no reply, no claim");
     }
 

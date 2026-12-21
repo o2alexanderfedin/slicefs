@@ -604,7 +604,9 @@ pub fn commit(
             for note in notes {
                 eprintln!("{note}");
             }
-            let crate::ctl::Reply::Committed { r#ref, commit, new, tag, existed } = reply;
+            let crate::ctl::Reply::Committed { r#ref, commit, new, tag, existed } = reply else {
+                return Err("the mount answered the commit request with a reply of another kind".into());
+            };
             return print_committed(&Committed { id: r#ref, commit, new, tag, existed }, message.is_some(), json);
         }
     }
