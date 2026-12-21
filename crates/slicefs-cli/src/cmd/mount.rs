@@ -1,6 +1,6 @@
 //! `slicefs mount` and `slicefs unmount`.
 
-use slicefs::{App, Config, HostConfig, MountConfig};
+use slicefs::{App, Config, MountConfig};
 use crate::cli::Cmd;
 use crate::lease::LeaseSetup;
 use crate::mount::{MountOptions, StartArgs};
@@ -20,7 +20,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             }
         }
         command @ Cmd::Mount { .. } => {
-            if let Err(e) = mount::run_mount(app, &options(command, &config.host, json)) {
+            if let Err(e) = mount::run_mount(app, &options(command, config, json)) {
                 fail(json, "mount", &e, 1);
             }
         }
@@ -29,11 +29,14 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
 }
 
 /// The options of `run_mount` for the mount command `command`: each flag goes
-/// into its field. The branch and the journal folder of `host` go into
+/// into its field. The branch and the journal folder of `config.host` go into
 /// [`crate::mount::StartArgs`] (`mount_target::resolve` compares
-/// `--root` with the branch). `json` is the global `--json`. Another command
-/// gives the default options.
-pub fn options(command: Cmd, host: &HostConfig, json: bool) -> MountOptions {
+/// `--root` with the branch). `config` goes with the options: a later mount
+/// of a store sends the values of the whole store that it sets (D3,
+/// [`crate::mount::store_options`]). `json` is the global `--json`. Another
+/// command gives the default options.
+pub fn options(command: Cmd, config: &Config, json: bool) -> MountOptions {
+    let host = &config.host;
     let Some(dirty) = command.dirty_config() else { return MountOptions::default() };
     let Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, meta_cache_size, workers, root, commit, temp, force_takeover, read_only, follow_interval, tar, #[cfg(debug_assertions)] test_panic_create, .. } = command else {
         return MountOptions::default();
@@ -64,7 +67,7 @@ pub fn options(command: Cmd, host: &HostConfig, json: bool) -> MountOptions {
         test_panic_create,
     };
     // The process ends when the mount ends: `unmount --store` waits for it.
-    MountOptions { store, mountpoint, start, workers, backend, force, cache_size, json, record_pid: true }
+    MountOptions { store, mountpoint, start, workers, backend, force, cache_size, json, record_pid: true, config: config.clone() }
 }
 
 /// `command` with the keys of `c` in place of the values that the user did
@@ -162,8 +165,8 @@ mod tests {
             "--dirty-budget", "16M", "--dirty-limit", "8M", "--dirty-idle", "3", "--dirty-expire", "17", "--meta-cache-size", "5M",
             "--workers", "3", "--root", "dev", "--force-takeover",
         ]);
-        let host = HostConfig { branch: Some("b1".into()), local_dir: Some("/l".into()), machine_id_file: None, pools: None };
-        let o = options(cmd, &host, true);
+        let host = slicefs::HostConfig { branch: Some("b1".into()), local_dir: Some("/l".into()), machine_id_file: None, pools: None };
+        let o = options(cmd, &Config { host, ..Config::default() }, true);
         assert_eq!((o.store.to_str(), o.mountpoint.to_str()), (Some("/s"), Some("/mnt")));
         assert_eq!((o.workers, o.backend.as_deref(), o.force, o.cache_size, o.json), (Some(3), Some("fskit"), true, 7, true));
         let a = &o.start;
@@ -181,9 +184,9 @@ mod tests {
     #[test]
     fn the_temp_and_read_only_flags_go_into_their_fields() {
         let hash = "a".repeat(66);
-        let o = options(mount_cmd(&["--commit", &hash, "--temp"]), &HostConfig::default(), false);
+        let o = options(mount_cmd(&["--commit", &hash, "--temp"]), &Config::default(), false);
         assert_eq!((o.start.commit.as_deref(), o.start.temp, o.json), (Some(hash.as_str()), true, false));
-        let o = options(mount_cmd(&["--read-only", "--follow-interval", "4"]), &HostConfig::default(), false);
+        let o = options(mount_cmd(&["--read-only", "--follow-interval", "4"]), &Config::default(), false);
         assert_eq!((o.start.read_only, o.start.follow_interval_secs, o.start.branch), (true, Some(4), None));
         assert_eq!(o.start.meta_cache_size, Some(64 << 20), "the default of --meta-cache-size");
     }
@@ -193,7 +196,7 @@ mod tests {
     /// that runs on after the mount) records none.
     #[test]
     fn the_mount_command_records_its_pid() {
-        assert!(options(mount_cmd(&[]), &HostConfig::default(), false).record_pid);
+        assert!(options(mount_cmd(&[]), &Config::default(), false).record_pid);
         assert!(!MountOptions::default().record_pid);
     }
 
@@ -202,10 +205,76 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn test_panic_create_goes_into_the_hidden_field() {
-        assert_eq!(options(mount_cmd(&["--test-panic-create", "2"]), &HostConfig::default(), false).start.test_panic_create, Some(2));
-        assert_eq!(options(mount_cmd(&[]), &HostConfig::default(), false).start.test_panic_create, None);
+        assert_eq!(options(mount_cmd(&["--test-panic-create", "2"]), &Config::default(), false).start.test_panic_create, Some(2));
+        assert_eq!(options(mount_cmd(&[]), &Config::default(), false).start.test_panic_create, None);
         let args = ["slicefs", "mount", "/mnt", "--store", "/s", "--test-panic-create", "0"];
         assert!(Cli::try_parse_from(args).is_err(), "0 is refused");
+    }
+
+    /// The `MountOptions` of `slicefs ARGS` with the variables `env`, as
+    /// `run_main` makes them: the one `Config`, then [`with_config`] and
+    /// [`options`].
+    fn loaded(args: &[&str], env: &[(&str, &str)]) -> MountOptions {
+        use clap::{CommandFactory, FromArgMatches};
+        let argv: Vec<&str> = std::iter::once("slicefs").chain(args.iter().copied()).collect();
+        let matches = Cli::command().try_get_matches_from(argv).unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let config = crate::config_file::load(&matches, &cli, env.iter().map(|(k, v)| (k.into(), v.into()))).unwrap();
+        options(with_config(cli.command, &config.mount), &config, false)
+    }
+
+    /// The given values of the whole store of a mount: (name, value).
+    fn given(o: &MountOptions) -> Vec<(&'static str, String)> {
+        slicefs::mount::store_options(o).into_iter().filter(|v| v.given).map(|v| (v.name, v.value)).collect()
+    }
+
+    /// The value of `name` that the mount runs with.
+    fn value(o: &MountOptions, name: &str) -> String {
+        slicefs::mount::store_options(o).into_iter().find(|v| v.name == name).unwrap().value
+    }
+
+    /// D3 (PD-11): a value of the whole store counts as given when a flag, a
+    /// variable or a key of the config file gives it, with its parsed value;
+    /// a default of clap is not given. The path of `--config` is not a
+    /// value: a file with no key gives nothing.
+    #[test]
+    fn a_whole_store_value_is_given_by_a_flag_a_variable_or_a_key_of_the_file() {
+        let base = ["mount", "/mnt", "--store", "/s"];
+        let none = loaded(&base, &[]);
+        assert_eq!(given(&none), Vec::new(), "no flag, variable or key: nothing given");
+        assert_eq!(value(&none, "--commit-interval"), "30", "the default of the store process");
+        let flag = loaded(&[&base[..], &["--commit-interval", "30"]].concat(), &[]);
+        assert_eq!(given(&flag), vec![("--commit-interval", "30".to_owned())]);
+        let var = loaded(&base, &[("SLICEFS_MOUNT_COMMIT_INTERVAL", "30")]);
+        assert_eq!(given(&var), vec![("--commit-interval", "30".to_owned())]);
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("c.toml");
+        std::fs::write(&file, "[mount]\ncommit_interval = 30\n").unwrap();
+        let in_file = loaded(&["--config", file.to_str().unwrap(), "mount", "/mnt", "--store", "/s"], &[]);
+        assert_eq!(given(&in_file), vec![("--commit-interval", "30".to_owned())]);
+        let empty = dir.path().join("empty.toml");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(given(&loaded(&["--config", empty.to_str().unwrap(), "mount", "/mnt", "--store", "/s"], &[])), Vec::new(), "a config file with no key gives nothing");
+        // The parsed value: 16M and 16777216 are one value.
+        let a = loaded(&[&base[..], &["--dirty-budget", "16M"]].concat(), &[]);
+        let b = loaded(&[&base[..], &["--dirty-budget", "16777216"]].concat(), &[]);
+        assert_eq!(given(&a), given(&b));
+        // Two given values: two entries.
+        let two = loaded(&[&base[..], &["--commit-interval", "30", "--gc-interval", "60"]].concat(), &[]);
+        assert_eq!(given(&two), vec![("--commit-interval", "30".to_owned()), ("--gc-interval", "60".to_owned())]);
+    }
+
+    /// D3: the options of one root are never values of the whole store.
+    #[test]
+    fn the_options_of_one_root_are_not_whole_store_values() {
+        let o = loaded(&["mount", "/mnt", "--store", "/s", "--branch", "x", "--read-only", "--follow-interval", "3"], &[]);
+        assert_eq!(given(&o), Vec::new());
+        let o = loaded(&["mount", "/mnt", "--store", "/s", "--root", "dev", "--force-takeover"], &[]);
+        assert_eq!(given(&o), Vec::new());
+        let names: Vec<&str> = slicefs::mount::store_options(&o).into_iter().map(|v| v.name).collect();
+        for per_root in ["--branch", "--root", "--commit", "--temp", "--tar", "--force-takeover", "--read-only", "--follow-interval", "--hash", "--chunk-profile", "--config"] {
+            assert!(!names.contains(&per_root), "{per_root} is not an option of the whole store");
+        }
     }
 
     #[test]

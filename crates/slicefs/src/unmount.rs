@@ -392,7 +392,7 @@ fn daemons(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>) ->
 }
 
 /// True while `pid` runs. A zombie (exited, not reaped yet) does not run.
-fn runs(pid: i32) -> bool {
+pub(crate) fn runs(pid: i32) -> bool {
     match Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output() {
         Ok(out) => {
             let stat = String::from_utf8_lossy(&out.stdout);

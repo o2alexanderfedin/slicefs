@@ -138,8 +138,28 @@ pub(crate) enum Op {
     /// process. `client_pid` is the process of the later `mount`, which waits
     /// until its mount ends. The answer comes when the mount is made
     /// ([`Reply::Mounted`]), through a [`Responder`] that the store process
-    /// keeps until then.
-    Mount { mountpoint: PathBuf, root: MountRoot, client_pid: u32 },
+    /// keeps until then. `store_options`: the values of the whole store that
+    /// the later mount was given (D3; the store process refuses a value that
+    /// is not its own). `mnt_ns`: the mount namespace of the client
+    /// (`/proc/self/ns/mnt` on Linux), which must be the one of the store
+    /// process.
+    Mount {
+        mountpoint: PathBuf,
+        root: MountRoot,
+        client_pid: u32,
+        #[serde(default)]
+        store_options: Vec<StoreOption>,
+        #[serde(default)]
+        mnt_ns: Option<String>,
+    },
+}
+
+/// One value of the whole store in an [`Op::Mount`] (D3 of Phase 60): the
+/// flag of the option (`--commit-interval`) and its canonical text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoreOption {
+    pub name: String,
+    pub value: String,
 }
 
 /// The options of one root in an [`Op::Mount`] (D3 of Phase 60): the ref and
@@ -367,7 +387,7 @@ fn take_lock(dir: &Path, name: &str, store: &Path) -> Result<Option<header::Floc
     let file = header::Flock(file);
     match retry_lock(&file)? {
         Some(true) => Ok(Some(file)),
-        Some(false) => Err(format!("{}/{CTL_DIR}/{name} is held by another process", store.display()).into()),
+        Some(false) => Err(Box::new(LiveMount(format!("{}/{CTL_DIR}/{name} is held by another process", store.display())))),
         None => Ok(None),
     }
 }
@@ -388,6 +408,21 @@ fn retry_lock(file: &header::Flock) -> std::io::Result<Option<bool>> {
     }
 }
 
+/// The error of [`prepare`] when another process holds a lock of `ctl/`
+/// (`mounted.lock` or `server.lock`): a store process of the store runs or
+/// starts on this machine (PD-13 of Phase 60: the mount that lost the race
+/// to be the store process joins it).
+#[derive(Debug)]
+pub(crate) struct LiveMount(String);
+
+impl std::fmt::Display for LiveMount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for LiveMount {}
+
 /// Refuse when a mount of `store` on this machine holds `mounted.lock` of
 /// the `ctl/` folder `dir` ([`mount_live`]). The engine lease fences only the
 /// writers of one branch, so this host-local lock is what keeps a second store
@@ -395,7 +430,7 @@ fn retry_lock(file: &header::Flock) -> std::io::Result<Option<bool>> {
 /// cleans `ctl/`.
 fn refuse_live_mount(dir: &Path, store: &Path) -> Result<(), Box<dyn Error>> {
     if probe_file(&dir.join(MOUNTED_LOCK)).is_live() {
-        return Err(format!("{}/{CTL_DIR}/{MOUNTED_LOCK} is held by another process: another mount of this store runs on this machine", store.display()).into());
+        return Err(Box::new(LiveMount(format!("{}/{CTL_DIR}/{MOUNTED_LOCK} is held by another process: another mount of this store runs on this machine", store.display()))));
     }
     Ok(())
 }
@@ -689,6 +724,7 @@ fn read_request(path: &Path, id: &RefId) -> Result<Op, String> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|e| format!("request {id} cannot be read: {e}"))?;
+    let owner = file.metadata().map_err(|e| format!("request {id} cannot be read: {e}"))?.uid();
     let mut body = Vec::new();
     file.take(MAX_BODY + 1).read_to_end(&mut body).map_err(|e| format!("request {id} cannot be read: {e}"))?;
     if body.len() as u64 > MAX_BODY {
@@ -701,7 +737,19 @@ fn read_request(path: &Path, id: &RefId) -> Result<Op, String> {
     if req.id != id.to_string() {
         return Err(format!("request {id} names the ID {} in its body", crate::roots::printable(&req.id)));
     }
+    if matches!(req.op, Op::Mount { .. }) {
+        check_request_owner(id, owner, euid())?;
+    }
     Ok(req.op)
+}
+
+/// PD-15 (T-60-06): a request `mount` comes only from the user of the store
+/// process: the owner `owner` of the request file must be `euid`.
+fn check_request_owner(id: &RefId, owner: u32, euid: u32) -> Result<(), String> {
+    if owner == euid {
+        return Ok(());
+    }
+    Err(format!("request {id} belongs to another user (uid {owner}); the store process takes a mount request only from its own user (uid {euid})"))
 }
 
 // ── Client ────────────────────────────────────────────────────────────────────
@@ -1225,10 +1273,20 @@ pub(crate) struct Joined {
 /// `ctl/mount-<id>.lock` every [`POLL`] while `ctl/server.lock` is live. When
 /// the mount lock is free or gone, read `ctl/mount-<id>.end` (no symlink is
 /// followed), remove it and return what it holds. When the store process
-/// ended first, the error says so.
-pub(crate) fn join(places: &impl HostPlaces, store: &Path, mountpoint: &Path, root: MountRoot, on_mounted: impl FnOnce(&str, &[Line])) -> Result<Joined, Box<dyn Error>> {
-    let op = Op::Mount { mountpoint: mountpoint.to_path_buf(), root, client_pid: std::process::id() };
-    let (reply, notes) = send(places, store, op)?;
+/// ended first, the error says so. `store_options` are the values of the
+/// whole store that the mount was given (D3); the request also carries the
+/// mount namespace of this process. An older store process that does not
+/// know the request gives the text of [`older_release`].
+pub(crate) fn join(
+    places: &impl HostPlaces,
+    store: &Path,
+    mountpoint: &Path,
+    root: MountRoot,
+    store_options: Vec<StoreOption>,
+    on_mounted: impl FnOnce(&str, &[Line]),
+) -> Result<Joined, Box<dyn Error>> {
+    let op = Op::Mount { mountpoint: mountpoint.to_path_buf(), root, client_pid: std::process::id(), store_options, mnt_ns: crate::store_host::own_mnt_ns() };
+    let (reply, notes) = send(places, store, op).map_err(|e| older_release(store, e))?;
     for note in notes {
         eprintln!("{note}");
     }
@@ -1271,6 +1329,22 @@ pub(crate) fn join(places: &impl HostPlaces, store: &Path, mountpoint: &Path, ro
         return Err(format!("{} has schema {}; this client takes schema {END_SCHEMA}", end.display(), read.schema).into());
     }
     Ok(Joined { mount_id, lines: read.lines, error: read.error })
+}
+
+/// PD-14 (D2 of Phase 60): a store process of SliceFS 2.7 or older does not
+/// know the request `mount`; its answer is the parse error of its
+/// `read_request` (`request <id> does not parse: ...`). Such an error becomes
+/// a text that says so; another error stays as it is.
+fn older_release(store: &Path, e: Box<dyn Error>) -> Box<dyn Error> {
+    let text = e.to_string();
+    if text.starts_with("request ") && text.contains(" does not parse:") {
+        return format!(
+            "the running store process of {} is an older SliceFS release; it cannot add a mount. Unmount its mount, then mount again with this release",
+            store.display()
+        )
+        .into();
+    }
+    e
 }
 
 /// The error of [`send`] when the mount ended, or the files of the request
@@ -1592,7 +1666,7 @@ mod tests {
 
     /// A mount request of the client of `pid`, with a few root fields.
     fn mount_op(pid: u32) -> Op {
-        Op::Mount { mountpoint: PathBuf::from("/m/b"), root: MountRoot { branch: Some("b2".into()), read_only: true, ..MountRoot::default() }, client_pid: pid }
+        Op::Mount { mountpoint: PathBuf::from("/m/b"), root: MountRoot { branch: Some("b2".into()), read_only: true, ..MountRoot::default() }, client_pid: pid, store_options: Vec::new(), mnt_ns: None }
     }
 
     /// D2: the op `mount` and the reply `mounted` have snake_case names
@@ -1613,7 +1687,7 @@ mod tests {
         let old: Request = serde_json::from_str(&body(&a)).unwrap();
         assert_eq!(old.op, commit_op(), "a request of 2.7 parses as before");
         let short: Request = serde_json::from_str(&format!(r#"{{"schema":1,"id":"{a}","op":{{"mount":{{"mountpoint":"/m","root":{{}},"client_pid":1}}}}}}"#)).unwrap();
-        assert_eq!(short.op, Op::Mount { mountpoint: PathBuf::from("/m"), root: MountRoot::default(), client_pid: 1 });
+        assert_eq!(short.op, Op::Mount { mountpoint: PathBuf::from("/m"), root: MountRoot::default(), client_pid: 1, store_options: Vec::new(), mnt_ns: None });
         let reply = Reply::Mounted { mount_id: "0".repeat(32), lines: vec![Line { stream: Stream::Out, text: "o".into() }, Line { stream: Stream::Err, text: "e".into() }] };
         let v = serde_json::to_value(&reply).unwrap();
         assert_eq!(v, serde_json::json!({"mounted": {"mount_id": "0".repeat(32), "lines": [{"stream": "out", "text": "o"}, {"stream": "err", "text": "e"}]}}));
@@ -1797,7 +1871,7 @@ mod tests {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let s = store.clone();
         std::thread::spawn(move || {
-            let r = join(&app(), &s, Path::new("/m/b"), MountRoot::default(), |id, lines| {
+            let r = join(&app(), &s, Path::new("/m/b"), MountRoot::default(), Vec::new(), |id, lines| {
                 let _ = started_tx.send((id.to_owned(), lines.to_vec()));
             });
             let _ = tx.send(r.map_err(|e| e.to_string()));
@@ -1831,7 +1905,7 @@ mod tests {
         let s = store.clone();
         let (seen_tx, seen_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(join(&app(), &s, Path::new("/m/b"), MountRoot::default(), |_, _| {
+            let _ = tx.send(join(&app(), &s, Path::new("/m/b"), MountRoot::default(), Vec::new(), |_, _| {
                 let _ = seen_tx.send(());
             }).map_err(|e| e.to_string()));
         });
@@ -1858,7 +1932,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let s = store.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(join(&app(), &s, Path::new("/m/b"), MountRoot::default(), |_, _| {}).map_err(|e| e.to_string()));
+            let _ = tx.send(join(&app(), &s, Path::new("/m/b"), MountRoot::default(), Vec::new(), |_, _| {}).map_err(|e| e.to_string()));
         });
         wait_for_request(&ctl);
         let mut lock = None;
@@ -1870,6 +1944,44 @@ mod tests {
         let err = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap_err();
         assert_eq!(err, format!("the store process of {} ended before this mount ended; the next mount of this root replays its write log", store.display()));
         drop(lock);
+    }
+
+    /// PD-14 (D2): a store process of 2.7 or older does not know the request
+    /// `mount` and answers with the parse error of its `read_request`. The
+    /// client says that the store process is an older release.
+    #[test]
+    fn an_older_store_process_gives_the_older_release_text() {
+        let (tmp, ctl, server) = held_server();
+        let store = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = store.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(join(&app(), &s, Path::new("/m/b"), MountRoot::default(), Vec::new(), |_, _| {}).map_err(|e| e.to_string()));
+        });
+        wait_for_request(&ctl);
+        serve_once(&ctl, || false, |_, r| {
+            let id = r.id().to_string();
+            r.answer(Err(format!("request {id} does not parse: unknown variant `mount`, expected `commit` at line 1 column 40")), Vec::new());
+        });
+        let err = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap_err();
+        assert_eq!(
+            err,
+            format!("the running store process of {} is an older SliceFS release; it cannot add a mount. Unmount its mount, then mount again with this release", store.display())
+        );
+        // Another error stays as it is.
+        let other: Box<dyn Error> = "request x is over 1048576 bytes".into();
+        assert_eq!(older_release(&store, other).to_string(), "request x is over 1048576 bytes");
+        drop(server);
+    }
+
+    /// PD-15 (T-60-06): a request `mount` of another user is refused; the
+    /// owner of the request file must be the user of the store process.
+    #[test]
+    fn a_mount_request_of_another_user_is_refused() {
+        let id = id(9);
+        assert_eq!(check_request_owner(&id, 501, 501), Ok(()));
+        let err = check_request_owner(&id, 502, 501).unwrap_err();
+        assert_eq!(err, format!("request {id} belongs to another user (uid 502); the store process takes a mount request only from its own user (uid 501)"));
     }
 
     /// A copy of the handle of the server lock (a child process that

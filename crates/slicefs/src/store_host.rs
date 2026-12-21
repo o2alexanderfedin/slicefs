@@ -35,23 +35,87 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
 use fuser::SessionStop;
 
-use crate::ctl::{self, MountRoot, Op, Responder};
+use crate::ctl::{self, MountRoot, Op, Responder, StoreOption};
 use crate::filesystem::{CtlState, SliceFsFilesystem};
 use crate::header;
 use crate::stop::StopSignal;
 use crate::{Hashers, HostPlaces, MountServices, StoreOpener};
+
+/// A request `mount` that the host accepted ([`Op::Mount`]): the mount point
+/// (absolute and canonical), the root, the process of the client, and the
+/// values of the whole store that the client gives (D3).
+pub(crate) struct JoinRequest {
+    pub mountpoint: PathBuf,
+    pub root: MountRoot,
+    pub client_pid: u32,
+    pub store_options: Vec<StoreOption>,
+}
 
 /// What a store process does with a request `mount`: start the root with the
 /// host and serve it, on the thread that calls it (a join thread of the
 /// host), until its mount ends. It answers `responder` when the mount is made
 /// or failed.
 pub(crate) trait Joiner: Send + Sync {
-    fn join(&self, host: &StoreHost, mountpoint: PathBuf, root: MountRoot, responder: Responder);
+    fn join(&self, host: &StoreHost, req: JoinRequest, responder: Responder);
 }
 
-/// The reply to a mount request that comes when the host is ending.
-fn ending_text(store: &Path) -> String {
-    format!("the store process of {} is ending; run the mount again", store.display())
+/// The most roots that one store process serves (T-60-08).
+pub(crate) const MAX_ROOTS: usize = 64;
+
+/// The error of a mount of `store` whose store process ends now (PD-13): a
+/// join that meets the closing host, or a live `mounted.lock` with no server.
+pub(crate) fn ending_text(store: &Path) -> String {
+    format!("the store process of {} is ending now; run the mount again when it has ended", store.display())
+}
+
+/// D3 of Phase 60 (PD-11): each value of the whole store that a joining mount
+/// gives (`given`) must be the value that the store process of `store` runs
+/// with (`own`, the full list of [`crate::mount::store_options`]). A name
+/// that `own` does not have is not compared. The refusal names each option
+/// that differs on a line of its own.
+pub(crate) fn check_store_options(store: &Path, own: &[StoreOption], given: &[StoreOption]) -> Result<(), String> {
+    let differ: Vec<String> = given
+        .iter()
+        .filter_map(|g| {
+            let o = own.iter().find(|o| o.name == g.name)?;
+            (o.value != g.value).then(|| format!("{}: the store process has {}, this mount has {}", g.name, o.value, g.value))
+        })
+        .collect();
+    if differ.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "this mount gives other values for options of the whole store than the store process of {} runs with:\n{}\ngive the same values, or leave these options out, or unmount the other mounts of the store first",
+        store.display(),
+        differ.join("\n")
+    ))
+}
+
+/// PD-15 (T-60-09): the mount point of a request must be absolute and its
+/// own canonical form (no symlink, no `..`).
+fn check_mountpoint(mountpoint: &Path) -> Result<(), String> {
+    if mountpoint.is_absolute() && std::fs::canonicalize(mountpoint).is_ok_and(|c| c == mountpoint) {
+        return Ok(());
+    }
+    Err(format!("the mount point {} of the request is not an absolute path with no symlink in it; the store process mounts only such a path", mountpoint.display()))
+}
+
+/// The mount namespace of this process (`/proc/self/ns/mnt` on Linux);
+/// `None` where the system has none.
+pub(crate) fn own_mnt_ns() -> Option<String> {
+    std::fs::read_link("/proc/self/ns/mnt").ok().map(|p| p.to_string_lossy().into_owned())
+}
+
+/// PD-15 (T-60-07): a client in another mount namespace than the store
+/// process would not see the mount. No check when one side has no namespace.
+fn check_mnt_ns(store: &Path, own: Option<&str>, client: Option<&str>) -> Result<(), String> {
+    match (own, client) {
+        (Some(o), Some(c)) if o != c => Err(format!(
+            "this mount runs in another mount namespace ({c}) than the store process of {} ({o}), so it would not see the mount; run it in the mount namespace of the store process, or unmount the other mounts of the store first",
+            store.display()
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The store process of one store (see the module doc). A clone is one more
@@ -103,6 +167,8 @@ struct Entry {
     gate: Arc<RootGate>,
     /// The mount point and the stop of the FUSE session of a joined root.
     session: Option<(PathBuf, SessionStop)>,
+    /// The root came through a join (its join thread counts in `pending`).
+    joined: bool,
 }
 
 impl StoreHost {
@@ -144,10 +210,10 @@ impl StoreHost {
         }
     }
 
-    /// Add the root of `fs` (the ref with the engine name `name`) to the
-    /// registry and give `fs` its request lock. Refused when the host is
-    /// ending. Returns the key of the entry.
-    pub(crate) fn register(&self, fs: &Arc<SliceFsFilesystem>, name: Option<String>) -> Result<u64, String> {
+    /// Add the root of `fs` (the ref with the engine name `name`; `joined`:
+    /// a root of a join) to the registry and give `fs` its request lock.
+    /// Refused when the host is ending. Returns the key of the entry.
+    pub(crate) fn register(&self, fs: &Arc<SliceFsFilesystem>, name: Option<String>, joined: bool) -> Result<u64, String> {
         let gate = Arc::new(RootGate::new(Arc::downgrade(&self.inner)));
         let key = {
             let mut r = self.reg();
@@ -156,7 +222,7 @@ impl StoreHost {
             }
             r.next_key += 1;
             let key = r.next_key;
-            r.roots.push(Entry { key, name, fs: Arc::downgrade(fs), gate: Arc::clone(&gate), session: None });
+            r.roots.push(Entry { key, name, fs: Arc::downgrade(fs), gate: Arc::clone(&gate), session: None, joined });
             key
         };
         fs.set_ctl_gate(gate);
@@ -244,20 +310,26 @@ impl StoreHost {
     /// Run one request (on the request thread).
     fn route<A: StoreOpener + HostPlaces + Hashers>(&self, app: &A, op: Op, responder: Responder) {
         match op {
-            Op::Mount { mountpoint, root, client_pid: _ } => {
+            Op::Mount { mountpoint, root, client_pid, store_options, mnt_ns } => {
                 let Some(joiner) = self.inner.joiner.clone() else {
                     return responder.answer(Err(ctl::no_more_mounts(&self.inner.store)), Vec::new());
                 };
-                let Some(n) = self.accept() else {
-                    return responder.answer(Err(ending_text(&self.inner.store)), Vec::new());
+                let checked = check_mountpoint(&mountpoint).and_then(|()| check_mnt_ns(&self.inner.store, own_mnt_ns().as_deref(), mnt_ns.as_deref()));
+                if let Err(e) = checked {
+                    return responder.answer(Err(e), Vec::new());
+                }
+                let n = match self.accept() {
+                    Ok(n) => n,
+                    Err(e) => return responder.answer(Err(e), Vec::new()),
                 };
+                let req = JoinRequest { mountpoint, root, client_pid, store_options };
                 let busy = Busy(self.clone());
                 let host = self.clone();
                 // A spawn that fails drops the closure here: the `Responder`
                 // answers with an error and `busy` ends the join.
                 let spawned = std::thread::Builder::new().name(format!("slicefs-join-{n}")).spawn(move || {
                     let _busy = busy;
-                    joiner.join(&host, mountpoint, root, responder);
+                    joiner.join(&host, req, responder);
                 });
                 if let Err(e) = spawned {
                     eprintln!("[slicefs-ctl] cannot start the thread of a mount: {e}");
@@ -301,16 +373,21 @@ impl StoreHost {
         roots.into_iter().next().map(|(_, g, f)| (g, f))
     }
 
-    /// Accept a join: refused when the host is ending. Returns the number of
-    /// the join; the caller holds a [`Busy`] for it.
-    fn accept(&self) -> Option<u64> {
+    /// Accept a join: refused when the host is ending, and when it serves
+    /// [`MAX_ROOTS`] roots (each join that runs counts, also in its start).
+    /// Returns the number of the join; the caller holds a [`Busy`] for it.
+    fn accept(&self) -> Result<u64, String> {
         let mut r = self.reg();
         if r.closing {
-            return None;
+            return Err(ending_text(&self.inner.store));
+        }
+        let count = r.pending + r.roots.iter().filter(|e| !e.joined).count();
+        if count >= MAX_ROOTS {
+            return Err(format!("the store process of {} serves {MAX_ROOTS} mounts, the most that it takes; unmount one of them first", self.inner.store.display()));
         }
         r.pending += 1;
         r.joins += 1;
-        Some(r.joins)
+        Ok(r.joins)
     }
 
     /// When no root is open and no join runs: set `closing`, then stop and
@@ -429,7 +506,7 @@ mod tests {
     struct NoJoin;
 
     impl Joiner for NoJoin {
-        fn join(&self, _host: &StoreHost, _mountpoint: PathBuf, _root: MountRoot, responder: Responder) {
+        fn join(&self, _host: &StoreHost, _req: JoinRequest, responder: Responder) {
             responder.answer(Err("no join in this test".into()), Vec::new());
         }
     }
@@ -595,7 +672,7 @@ mod tests {
     }
 
     impl Joiner for ParkJoin {
-        fn join(&self, _host: &StoreHost, _mountpoint: PathBuf, _root: MountRoot, responder: Responder) {
+        fn join(&self, _host: &StoreHost, _req: JoinRequest, responder: Responder) {
             let _ = self.entered.lock().unwrap().send(());
             self.release.lock().unwrap().recv_timeout(Duration::from_secs(30)).expect("the test lets the join go");
             responder.answer(Err("parked".into()), Vec::new());
@@ -616,8 +693,9 @@ mod tests {
         let host = a.host().cloned().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let (app2, store2) = (app.clone(), store.clone());
+        let mp = std::fs::canonicalize(_dir.path()).unwrap();
         std::thread::spawn(move || {
-            let op = Op::Mount { mountpoint: PathBuf::from("/m/b"), root: MountRoot::default(), client_pid: 1 };
+            let op = Op::Mount { mountpoint: mp, root: MountRoot::default(), client_pid: 1, store_options: Vec::new(), mnt_ns: None };
             let _ = tx.send(ctl::send(&app2, &store2, op).map(|_| ()).map_err(|e| e.to_string()));
         });
         entered_rx.recv_timeout(Duration::from_secs(30)).expect("the join started");
@@ -647,7 +725,7 @@ mod tests {
         let (_dir, store) = seeded(&app);
         let s = start(&app, &store, &StartArgs::default(), None).expect("start");
         let host = s.host().cloned().expect("a private host");
-        let op = Op::Mount { mountpoint: PathBuf::from("/m/x"), root: MountRoot::default(), client_pid: 1 };
+        let op = Op::Mount { mountpoint: PathBuf::from("/m/x"), root: MountRoot::default(), client_pid: 1, store_options: Vec::new(), mnt_ns: None };
         assert_eq!(send(&app, &store, op).unwrap_err(), ctl::no_more_mounts(&store));
         assert_eq!(host.roots(), 1, "no new root");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
@@ -656,5 +734,83 @@ mod tests {
         s.stop();
         assert!(!ctl::mount_live(&app, &store), "mounted.lock is free after the stop");
         assert!(host.has_ended());
+    }
+
+    fn opt(name: &str, value: &str) -> StoreOption {
+        StoreOption { name: name.to_owned(), value: value.to_owned() }
+    }
+
+    /// D3 (PD-11): a given value equal to the value of the store process, or
+    /// none given: accepted. A value that differs: one line for each option,
+    /// with both values, and the advice at the end. A name that the store
+    /// process does not have is not compared.
+    #[test]
+    fn check_store_options_names_each_value_that_differs() {
+        let store = Path::new("/s");
+        let own = vec![opt("--commit-interval", "10"), opt("--gc-interval", "0"), opt("--workers", "4")];
+        assert_eq!(check_store_options(store, &own, &[]), Ok(()));
+        assert_eq!(check_store_options(store, &own, &[opt("--commit-interval", "10")]), Ok(()));
+        assert_eq!(check_store_options(store, &own, &[opt("--not-an-option", "1")]), Ok(()));
+        assert_eq!(
+            check_store_options(store, &own, &[opt("--commit-interval", "30")]).unwrap_err(),
+            "this mount gives other values for options of the whole store than the store process of /s runs with:\n--commit-interval: the store process has 10, this mount has 30\ngive the same values, or leave these options out, or unmount the other mounts of the store first"
+        );
+        let two = check_store_options(store, &own, &[opt("--commit-interval", "30"), opt("--workers", "4"), opt("--gc-interval", "60")]).unwrap_err();
+        let lines: Vec<&str> = two.lines().collect();
+        assert_eq!(lines.len(), 4, "{two}");
+        assert_eq!(lines[1], "--commit-interval: the store process has 10, this mount has 30");
+        assert_eq!(lines[2], "--gc-interval: the store process has 0, this mount has 60");
+    }
+
+    /// PD-15 (T-60-07): a client in another mount namespace is refused; no
+    /// check when one side has no namespace (macOS).
+    #[test]
+    fn a_client_in_another_mount_namespace_is_refused() {
+        let store = Path::new("/s");
+        assert_eq!(check_mnt_ns(store, Some("mnt:[1]"), Some("mnt:[1]")), Ok(()));
+        assert_eq!(check_mnt_ns(store, None, Some("mnt:[1]")), Ok(()));
+        assert_eq!(check_mnt_ns(store, Some("mnt:[1]"), None), Ok(()));
+        let err = check_mnt_ns(store, Some("mnt:[1]"), Some("mnt:[2]")).unwrap_err();
+        assert!(err.starts_with("this mount runs in another mount namespace (mnt:[2]) than the store process of /s (mnt:[1])"), "{err}");
+    }
+
+    /// PD-15 (T-60-09, T-60-08): a request whose mount point is relative or
+    /// goes through a symlink is refused; with 64 roots the host takes no
+    /// more. Each refusal adds no root.
+    #[test]
+    fn the_host_refuses_a_bad_mount_point_and_a_65th_root() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mount_op = |mp: PathBuf| Op::Mount { mountpoint: mp, root: MountRoot::default(), client_pid: std::process::id(), store_options: Vec::new(), mnt_ns: None };
+        for bad in [PathBuf::from("rel/mp"), link.clone(), real.join("..").join("real")] {
+            let err = send(&app, &store, mount_op(bad.clone())).unwrap_err();
+            assert_eq!(err, format!("the mount point {} of the request is not an absolute path with no symlink in it; the store process mounts only such a path", bad.display()));
+        }
+        // The first root counts: 63 joins more fill the host.
+        let busy: Vec<Busy> = (0..MAX_ROOTS - 1).map(|_| host.accept().map(|_| Busy(host.clone())).expect("room for a join")).collect();
+        let err = send(&app, &store, mount_op(real.clone())).unwrap_err();
+        assert_eq!(err, format!("the store process of {} serves 64 mounts, the most that it takes; unmount one of them first", store.display()));
+        assert_eq!(host.roots(), 1, "no root was added");
+        drop(busy);
+        end(a);
+        assert!(host.has_ended());
+    }
+
+    /// PD-13: a join that comes when the host is closing gets the ending text.
+    #[test]
+    fn a_join_after_the_close_gets_the_ending_text() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        end(a);
+        assert_eq!(host.accept().unwrap_err(), ending_text(&store));
+        assert_eq!(ending_text(&store), format!("the store process of {} is ending now; run the mount again when it has ended", store.display()));
     }
 }

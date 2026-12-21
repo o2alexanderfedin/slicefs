@@ -837,6 +837,71 @@ pub struct MountOptions {
     /// that runs on after the mount (a test, a host of mounts) keeps it
     /// false: an `unmount` in another process would wait for it to exit.
     pub record_pid: bool,
+    /// The configuration of the run (flag > variable > file; the CLI gives
+    /// the one `Config` of the command). A later mount of a store sends the
+    /// values of the whole store that this configuration sets (D3 of Phase
+    /// 60, [`store_options`]); the store process compares them with its own.
+    pub config: crate::Config,
+}
+
+/// One option of the whole store and its value in a mount (D3 of Phase 60).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreValue {
+    /// The flag of the option, for example `--commit-interval`.
+    pub name: &'static str,
+    /// The value that the mount runs with, as one canonical text: a parsed
+    /// number (bytes or seconds), `true` or `false`, a word, or an absolute
+    /// path. The same value has the same text, however it was given.
+    pub value: String,
+    /// The mount was given the value: by a flag, by a variable `SLICEFS_*`
+    /// or by a key of its configuration file. Else the value is a default.
+    pub given: bool,
+}
+
+/// The options of the whole store of the mount `opts`, each with its value
+/// and whether the mount was given it (D3 of Phase 60, PD-11 of plan 60-03).
+/// The options of one root are not here: the ref selection (`--root`,
+/// `--branch`, `--commit`, `--temp`, `--tar`, `--force-takeover`),
+/// `--read-only`, `--follow-interval` and the mount point; nor the checks of
+/// the store (`--hash`, `--chunk-profile`), nor the values that act only in
+/// the client or have no effect (`--json`, `--force`, `--cache-size`), nor the
+/// path of `--config` (the keys of the file are here one by one). A later
+/// mount sends the given ones; the store process compares them with its own
+/// list from the same function, so the two sides cannot drift. The values of
+/// `s3.path_style` and `s3.allow_http` count as given when they are on (the
+/// `Config` has no unset state for them).
+pub fn store_options(opts: &MountOptions) -> Vec<StoreValue> {
+    let (a, c) = (&opts.start, &opts.config);
+    let path = |p: Option<&Path>, none: &str| p.map_or_else(|| none.to_owned(), |p| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string());
+    let v = |name: &'static str, value: String, given: bool| StoreValue { name, value, given };
+    vec![
+        v("--local-dir", path(a.local_dir.as_deref(), "local in the store"), c.host.local_dir.is_some()),
+        v("--machine-id-file", path(c.host.machine_id_file.as_deref(), "none"), c.host.machine_id_file.is_some()),
+        v("--pools", a.pools.unwrap_or(true).to_string(), c.host.pools.is_some()),
+        v("--s3-endpoint", c.s3.endpoint.clone().unwrap_or_else(|| "none".to_owned()), c.s3.endpoint.is_some()),
+        v("--s3-region", c.s3.region.clone().unwrap_or_else(|| "none".to_owned()), c.s3.region.is_some()),
+        v("--s3-path-style", c.s3.path_style.to_string(), c.s3.path_style),
+        v("--s3-allow-http", c.s3.allow_http.to_string(), c.s3.allow_http),
+        v("--s3-ca-file", path(c.s3.ca_file.as_deref(), "none"), c.s3.ca_file.is_some()),
+        v("--noatime", a.noatime.to_string(), c.mount.noatime.is_some()),
+        v("--allow-other", a.allow_other.to_string(), c.mount.allow_other.is_some()),
+        v("--wal-strategy", a.wal_strategy.clone().unwrap_or_else(|| "per-op".to_owned()), c.mount.wal_strategy.is_some()),
+        v("--backend", opts.backend.clone().unwrap_or_else(|| "fskit".to_owned()), c.mount.backend.is_some()),
+        v("--commit-interval", a.commit_interval_secs.to_string(), c.mount.commit_interval.is_some()),
+        v("--gc-interval", a.gc_interval_secs.to_string(), c.mount.gc_interval.is_some()),
+        v("--compression", a.zstd_level.to_string(), c.mount.compression.is_some()),
+        v("--dirty-budget", a.dirty.budget.to_string(), c.mount.dirty_budget.is_some()),
+        v("--dirty-limit", a.dirty.limit.to_string(), c.mount.dirty_limit.is_some()),
+        v("--dirty-idle", a.dirty.idle_secs.to_string(), c.mount.dirty_idle.is_some()),
+        v("--dirty-expire", a.dirty.expire_secs.to_string(), c.mount.dirty_expire.is_some()),
+        v("--meta-cache-size", a.meta_cache_size.unwrap_or(NODE_CACHE_BYTES).to_string(), c.mount.meta_cache_size.is_some()),
+        v("--workers", opts.workers.unwrap_or_else(crate::pool::default_workers).to_string(), c.mount.workers.is_some()),
+    ]
+}
+
+/// The wire form of `values` (each value, or only the given ones).
+fn wire(values: Vec<StoreValue>, given_only: bool) -> Vec<crate::ctl::StoreOption> {
+    values.into_iter().filter(|v| v.given || !given_only).map(|v| crate::ctl::StoreOption { name: v.name.to_owned(), value: v.value }).collect()
 }
 
 /// The end of a temp mount ([`crate::mount_target::finish_temp`]) with the
@@ -1018,11 +1083,6 @@ pub(crate) fn start_in<A: MountServices>(
     host: HostRole<'_>,
     out: &LineSink,
 ) -> Result<Started, Box<dyn std::error::Error>> {
-    // A root that takes no `ctl/` lock (a `--read-only` mount) is not a root
-    // of a host: it runs in its own process.
-    if matches!(host, HostRole::Joined(_)) && args.read_only {
-        return Err("a --read-only mount runs in its own process; it does not join the store process".into());
-    }
     // `--tar`, `--read-only` and `--follow-interval`: the flag mix is checked
     // before the store is read. The command line refuses the same mixes
     // (clap); these guards are for a caller of the library. `--tar` mounts
@@ -1258,14 +1318,15 @@ pub(crate) fn start_in<A: MountServices>(
     // server lock, before any thread starts, so a refusal here leaves no
     // thread. A store that this release can only read gets no server (F7):
     // the mount writes no data (its hold lease only). The thread starts last, below.
-    // A read-only mount of a branch takes no `ctl/` lock either: it serves no
-    // request, it fences no writer, and a writer of the same store may run
-    // beside it on this machine.
+    // A read-only mount of a branch alone takes no `ctl/` lock either: it
+    // serves no request, it fences no writer, and a writer of the same store
+    // may run beside it on this machine. In a store process it is one more
+    // root of the host (PD-12 of Phase 60).
     let (ctl, own_host) = match (&access, host) {
         (header::Access::ReadWrite, HostRole::Own(joiner)) if follow_setup.is_none() => (Some(StoreHost::prepare(app, store_path, joiner)?), true),
-        (header::Access::ReadWrite, HostRole::Joined(h)) if follow_setup.is_none() => (Some(h.clone()), false),
+        (header::Access::ReadWrite, HostRole::Joined(h)) => (Some(h.clone()), false),
         (_, HostRole::Own(_)) => (None, false),
-        (_, HostRole::Joined(_)) => return Err("this root cannot join the store process: it takes no ctl/ lock".into()),
+        (_, HostRole::Joined(_)) => return Err("this root cannot join the store process: the store is read-only for this release".into()),
     };
 
     // Expiry pass, sweep, flusher and commit timer: only a writable mount.
@@ -1425,7 +1486,7 @@ pub(crate) fn start_in<A: MountServices>(
     // and pin commands (a host of its own), last. A failed spawn stops the
     // threads above, so a failed start leaves no thread.
     if let Some(host) = ctl {
-        match host.register(&started.fs, root_name) {
+        match host.register(&started.fs, root_name, !own_host) {
             Ok(key) => started.host = Some(HostLink { host: host.clone(), key }),
             Err(e) => {
                 started.stop();
@@ -1614,7 +1675,7 @@ pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps n
 /// often it looks for a new commit (see [`crate::follow`]). The store opens go
 /// through `app`.
 pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json, record_pid } = opts;
+    let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json, record_pid, config: _ } = opts;
     let (store_path, mountpoint, json) = (store.as_path(), mountpoint.as_path(), *json);
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
     let mmap_threshold = crate::alloc_tune::tune_at_start();
@@ -1634,14 +1695,9 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     }
     // The role (D1, PD-06 of Phase 60): a store process of this store runs on
     // this machine, so this mount joins it; else this process becomes the
-    // store process. A `--read-only` mount takes no `ctl/` lock and runs in
-    // its own process, as before.
-    if !args.read_only {
-        match crate::ctl::probe(app, store_path) {
-            crate::ctl::Server::Live => return run_joined(app, opts),
-            crate::ctl::Server::Absent => {}
-            crate::ctl::Server::Unknown(e) => return Err(crate::ctl::server_unknown(app, store_path, &e)),
-        }
+    // store process (a `--read-only` mount runs alone in its own process).
+    if choose_role(app, store_path, args.read_only)? == Role::Join {
+        return run_joined(app, opts);
     }
     println!("Workers: {n_workers} ({how})");
     match mmap_threshold {
@@ -1694,11 +1750,20 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         #[cfg(target_os = "macos")]
         backend: selected_backend,
         serve: serve_step,
+        own: wire(store_options(opts), false),
     });
     #[cfg(target_os = "macos")]
-    let mut started = start_in(app, store_path, args, Some(&selected_backend), HostRole::Own(Some(joiner)), &print_sink())?;
+    let first = start_first(app, store_path, args, Some(&selected_backend), joiner, &print_sink())?;
     #[cfg(not(target_os = "macos"))]
-    let mut started = start_in(app, store_path, args, None, HostRole::Own(Some(joiner)), &print_sink())?;
+    let first = start_first(app, store_path, args, None, joiner, &print_sink())?;
+    // PD-13 (a): another first mount of the store took the `ctl/` locks
+    // while this one started: join it, or say that it ends.
+    let Some(mut started) = first else {
+        return match crate::ctl::probe(app, store_path) {
+            crate::ctl::Server::Live => run_joined(app, opts),
+            _ => Err(crate::store_host::ending_text(store_path).into()),
+        };
+    };
     // #433: the pid of the process, for the wait of `unmount --store`. The
     // process can hold more after the stop (the services of `app`), until it
     // exits. With no pid, `unmount` waits until the lock is free.
@@ -1852,6 +1917,100 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     report.result()
 }
 
+/// The role of a `slicefs mount` (D1, PD-06 and PD-13 of Phase 60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// This process mounts: the first mount of the store (it becomes the
+    /// store process), or a `--read-only` mount alone.
+    Own,
+    /// A store process of the store runs: send it the mount.
+    Join,
+}
+
+/// Choose the role of a mount of `store` (`read_only`: `--read-only`):
+/// a live `ctl/server.lock` gives [`Role::Join`]. A live
+/// `ctl/mounted.lock` with no server is a store process that ends now: the
+/// error asks to mount again later (no timed retry). A `--read-only` mount
+/// takes no `ctl/` lock, so with no store process, or a lock that cannot be
+/// read, it runs alone.
+pub(crate) fn choose_role(places: &impl HostPlaces, store: &Path, read_only: bool) -> Result<Role, Box<dyn std::error::Error>> {
+    match crate::ctl::probe(places, store) {
+        crate::ctl::Server::Live => Ok(Role::Join),
+        crate::ctl::Server::Absent if !read_only && crate::ctl::mount_live(places, store) => Err(crate::store_host::ending_text(store).into()),
+        crate::ctl::Server::Absent => Ok(Role::Own),
+        crate::ctl::Server::Unknown(_) if read_only => Ok(Role::Own),
+        crate::ctl::Server::Unknown(e) => Err(crate::ctl::server_unknown(places, store, &e)),
+    }
+}
+
+/// A sink that holds the lines of a start until [`Held::release`] gives them
+/// to its target; after that each line goes to the target at once.
+#[derive(Clone)]
+struct Held {
+    lines: Arc<Mutex<Option<Vec<Line>>>>,
+    target: LineSink,
+}
+
+impl Held {
+    fn new(target: &LineSink) -> (LineSink, Held) {
+        let held = Held { lines: Arc::new(Mutex::new(Some(Vec::new()))), target: Arc::clone(target) };
+        let h = held.clone();
+        let sink: LineSink = Arc::new(move |stream, text: &str| {
+            let mut lines = h.lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match lines.as_mut() {
+                Some(kept) => kept.push(Line { stream, text: text.to_owned() }),
+                None => (h.target)(stream, text),
+            }
+        });
+        (sink, held)
+    }
+
+    /// Give the held lines to the target; the later lines go there at once.
+    fn release(&self) {
+        let kept = self.lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
+        for l in kept {
+            (self.target)(l.stream, &l.text);
+        }
+    }
+
+    /// Drop the held lines: the start gave way to another mount, which shows
+    /// its own lines.
+    fn discard(&self) {
+        self.lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(Vec::new());
+    }
+}
+
+/// The start of the first mount of a store process ([`start_in`] with its
+/// own host). The lines of the start go to `out` when the start ends.
+/// `Ok(None)`: another first mount of the store took the `ctl/` locks in the
+/// meantime ([`crate::ctl::LiveMount`], PD-13 (a)); its lines are dropped,
+/// because the join that follows shows the lines of its own start.
+fn start_first<A: MountServices>(
+    app: &A,
+    store: &Path,
+    args: &StartArgs,
+    #[cfg(target_os = "macos")] backend: Option<&crate::fuset_backend::FuseTBackend>,
+    #[cfg(not(target_os = "macos"))] backend: Option<()>,
+    joiner: Arc<dyn Joiner>,
+    out: &LineSink,
+) -> Result<Option<Started>, Box<dyn std::error::Error>> {
+    let (sink, held) = Held::new(out);
+    match start_in(app, store, args, backend, HostRole::Own(Some(joiner)), &sink) {
+        Ok(s) => {
+            held.release();
+            Ok(Some(s))
+        }
+        Err(e) if e.is::<crate::ctl::LiveMount>() => {
+            held.discard();
+            Ok(None)
+        }
+        Err(e) => {
+            held.release();
+            Err(e)
+        }
+    }
+}
+
 /// Make the mount point when it is not there, and refuse a mount point that
 /// is in use (the pre-flight of a mount).
 fn prepare_mountpoint(mountpoint: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -1901,7 +2060,7 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
         json: opts.json,
     };
     let stop_point = mountpoint.clone();
-    let joined = crate::ctl::join(app, &opts.store, &mountpoint, root, move |_, lines| {
+    let joined = crate::ctl::join(app, &opts.store, &mountpoint, root, wire(store_options(opts), true), move |_, lines| {
         print_lines(lines);
         if let Err(e) = crate::signals::install(move |_| crate::unmount::try_soft_unmount(&stop_point)) {
             eprintln!("[{}] WARNING: no signal handlers ({e}); stop the mount with `slicefs unmount`", ts());
@@ -1949,6 +2108,8 @@ struct MountJoiner<A> {
     #[cfg(target_os = "macos")]
     backend: crate::fuset_backend::FuseTBackend,
     serve: ServeStep,
+    /// The values of the whole store of this process ([`store_options`]).
+    own: Vec<crate::ctl::StoreOption>,
 }
 
 impl<A: MountServices> MountJoiner<A> {
@@ -1980,7 +2141,13 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
     /// `ctl/mount-<id>.end` with the lines and the error that a single mount
     /// prints after its session (Pitfall 3). Runtime lines of the root (the
     /// lease) go to the stderr of the host, after `[<mount point>]`.
-    fn join(&self, host: &StoreHost, mountpoint: std::path::PathBuf, root: crate::ctl::MountRoot, responder: crate::ctl::Responder) {
+    fn join(&self, host: &StoreHost, req: crate::store_host::JoinRequest, responder: crate::ctl::Responder) {
+        let crate::store_host::JoinRequest { mountpoint, root, client_pid, store_options } = req;
+        // D3: a value of the whole store that the mount gives must be the
+        // value of this process.
+        if let Err(e) = crate::store_host::check_store_options(&self.store, &self.own, &store_options) {
+            return responder.answer(Err(e), Vec::new());
+        }
         let json = root.json;
         let (out, kept) = collect_sink();
         // A start that fails: the lines that it made go with the error, as
@@ -2026,6 +2193,13 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         let mut responder = Some(responder);
         let served = {
             let mut ready = || {
+                // PD-15: the client that waits for this mount is gone: end
+                // the session at once; no `.end` (nobody reads it).
+                if !crate::unmount::runs(i32::try_from(client_pid).unwrap_or(-1)) {
+                    stop.stop();
+                    crate::unmount::try_soft_unmount(&mountpoint);
+                    return;
+                }
                 if let Some(r) = responder.take() {
                     let mut lines = take_lines(&kept);
                     lines.push(Line { stream: Stream::Out, text: mounted_line(&mountpoint) });
@@ -2050,11 +2224,13 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             (Ok(()), Err(e)) => Some(e.to_string()),
             (Ok(()), Ok(())) => None,
         };
-        // No session was made: the answer is the error; no `.end`.
+        // No answer was given (no session was made, or the client is gone):
+        // the answer is the error; no `.end`.
         if let Some(r) = responder.take() {
             lock.release();
             let notes = lines.into_iter().map(|l| l.text).filter(|t| t != UNMOUNTED_LINE).collect();
-            return r.answer(Err(error.unwrap_or_else(|| "the FUSE session of the mount was not made".to_owned())), notes);
+            let gone = || format!("the client of this mount (pid {client_pid}) ended before the mount was made; the store process ended the mount");
+            return r.answer(Err(error.unwrap_or_else(gone)), notes);
         }
         if let Err(e) = crate::ctl::write_mount_end(&self.app, &self.store, &id, &crate::ctl::MountEnd::new(error, lines)) {
             eprintln!("[{}] WARNING: cannot write the end of the mount at {} into ctl/ ({e})", ts(), mountpoint.display());
@@ -3247,7 +3423,11 @@ mod join_tests {
 
     /// The first root (branch `a`) of a host whose joins use `serve`.
     fn host(app: &crate::App, store: &Path, serve: ServeStep) -> Started {
-        let base = StartArgs { branch: Some("a".into()), ..StartArgs::default() };
+        host_with(app, store, serve, StartArgs { branch: Some("a".into()), ..StartArgs::default() })
+    }
+
+    /// The first root of a host with the setup `base`.
+    fn host_with(app: &crate::App, store: &Path, serve: ServeStep, base: StartArgs) -> Started {
         let joiner: Arc<dyn Joiner> = Arc::new(MountJoiner {
             app: app.clone(),
             store: store.to_path_buf(),
@@ -3256,6 +3436,7 @@ mod join_tests {
             #[cfg(target_os = "macos")]
             backend: crate::fuset_backend::FuseTBackend::Fskit,
             serve,
+            own: wire(store_options(&MountOptions { start: base.clone(), ..MountOptions::default() }), false),
         });
         start_in(app, store, &base, None, HostRole::Own(Some(joiner)), &print_sink()).expect("the first root")
     }
@@ -3263,11 +3444,18 @@ mod join_tests {
     /// `ctl::join` of `root` at `mp`, with a bound that fails the test: the
     /// lines of the start and what the end gave.
     fn join(app: &crate::App, store: &Path, mp: &Path, root: MountRoot) -> (Vec<Line>, Result<ctl::Joined, String>) {
+        join_with(app, store, mp, root, Vec::new())
+    }
+
+    /// [`join`] with the given values of the whole store.
+    fn join_with(app: &crate::App, store: &Path, mp: &Path, root: MountRoot, given: Vec<ctl::StoreOption>) -> (Vec<Line>, Result<ctl::Joined, String>) {
+        std::fs::create_dir_all(mp).unwrap();
+        let mp = std::fs::canonicalize(mp).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let (app, store, mp) = (app.clone(), store.to_path_buf(), mp.to_path_buf());
         std::thread::spawn(move || {
             let mut start = Vec::new();
-            let r = ctl::join(&app, &store, &mp, root, |_, lines| start = lines.to_vec()).map_err(|e| e.to_string());
+            let r = ctl::join(&app, &store, &mp, root, given, |_, lines| start = lines.to_vec()).map_err(|e| e.to_string());
             let _ = tx.send((start, r));
         });
         rx.recv_timeout(Duration::from_secs(60)).expect("the join ended")
@@ -3304,6 +3492,8 @@ mod join_tests {
 
         let args = StartArgs { branch: Some("b".into()), read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() };
         let s = start_in(&app, &store, &args, None, HostRole::Own(None), &sink).expect("a read-only mount");
+        assert!(s.host().is_none(), "a read-only mount alone is no store process");
+        assert!(!ctl::server_live(&app, &store) && !ctl::mount_live(&app, &store), "it takes no server.lock and no mounted.lock");
         assert_eq!(
             take_lines(&kept),
             vec![
@@ -3332,7 +3522,7 @@ mod join_tests {
             assert_eq!(start.len(), 3, "{start:?}");
             assert!(start[0].stream == Stream::Out && start[0].text.starts_with("Ref: ") && start[0].text.ends_with(", writable."), "{start:?}");
             assert_eq!(start[1], out("Compression of new data: zstd default level (the engine has no setting for none)."));
-            assert_eq!(start[2], out(&mounted_line(&mp)));
+            assert_eq!(start[2], out(&mounted_line(&std::fs::canonicalize(&mp).unwrap())));
             assert_eq!(end.error, None);
             assert_eq!(end.lines.len(), 2, "{:?}", end.lines);
             if json {
@@ -3357,10 +3547,144 @@ mod join_tests {
         let root = MountRoot { branch: Some("b".into()), ..MountRoot::default() };
         let (start, end) = join(&app, &store, &dir.path().join("mp"), root);
         let end = end.expect("the join reads its end");
-        assert_eq!(start.last(), Some(&out(&mounted_line(&dir.path().join("mp")))));
+        assert_eq!(start.last(), Some(&out(&mounted_line(&std::fs::canonicalize(dir.path().join("mp")).unwrap()))));
         assert_eq!(end.lines, vec![out(UNMOUNTED_LINE)]);
         assert_eq!(end.error.as_deref(), Some(FINAL_COMMIT_FAILED));
         destroy(&a);
         a.stop();
+    }
+
+    fn given(name: &str, value: &str) -> ctl::StoreOption {
+        ctl::StoreOption { name: name.to_owned(), value: value.to_owned() }
+    }
+
+    /// D3 (PD-11) through the joiner of a store process started with
+    /// `--commit-interval 10`: a join that gives no value, or 10, runs; a
+    /// join that gives 30 is refused with the option, both values and the
+    /// advice, and adds no root.
+    #[test]
+    fn a_join_with_another_whole_store_value_is_refused() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host_with(&app, &store, no_fuse, StartArgs { branch: Some("a".into()), commit_interval_secs: 10, ..StartArgs::default() });
+        let host = a.host().cloned().unwrap();
+        let root = || MountRoot { branch: Some("b".into()), ..MountRoot::default() };
+        let (_, end) = join_with(&app, &store, &dir.path().join("m1"), root(), Vec::new());
+        assert_eq!(end.map(|e| e.error), Ok(None), "no value given: the join runs");
+        let (_, end) = join_with(&app, &store, &dir.path().join("m2"), root(), vec![given("--commit-interval", "10")]);
+        assert_eq!(end.map(|e| e.error), Ok(None), "the same value: the join runs");
+        let (start, end) = join_with(&app, &store, &dir.path().join("m3"), root(), vec![given("--commit-interval", "30")]);
+        assert_eq!(start, Vec::new());
+        assert_eq!(
+            end.unwrap_err(),
+            format!(
+                "this mount gives other values for options of the whole store than the store process of {} runs with:\n--commit-interval: the store process has 10, this mount has 30\ngive the same values, or leave these options out, or unmount the other mounts of the store first",
+                store.display()
+            )
+        );
+        assert_eq!(host.roots(), 1, "the refused join added no root");
+        // The joined root runs with the values of the whole store of the host.
+        let joiner = MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs { commit_interval_secs: 10, ..StartArgs::default() }, n_workers: 1, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, serve: no_fuse, own: Vec::new() };
+        assert_eq!(joiner.args_of(root()).unwrap().commit_interval_secs, 10);
+        destroy(&a);
+        a.stop();
+    }
+
+    /// PD-12: a `--read-only` mount joins a store process as a read-only root
+    /// of its own, with the lines of a read-only mount.
+    #[test]
+    fn a_read_only_mount_joins_the_store_process() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host(&app, &store, no_fuse);
+        let root = MountRoot { branch: Some("a".into()), read_only: true, follow_interval_secs: Some(0), ..MountRoot::default() };
+        let mp = dir.path().join("ro");
+        let (start, end) = join(&app, &store, &mp, root);
+        assert_eq!(
+            start,
+            vec![
+                out("Chunk store: read-only."),
+                out("Read-only mount of branch a: it shows the commit that it opened."),
+                out("Compression of new data: zstd default level (the engine has no setting for none)."),
+                out(&mounted_line(&std::fs::canonicalize(&mp).unwrap())),
+            ]
+        );
+        assert_eq!(end.map(|e| (e.lines, e.error)), Ok((vec![out(UNMOUNTED_LINE)], None)));
+        destroy(&a);
+        a.stop();
+    }
+
+    /// PD-15: when the client of a join is gone after its session is made,
+    /// the store process ends the session at once, writes no `.end`, and no
+    /// root of the join stays.
+    #[test]
+    fn a_join_whose_client_is_gone_leaves_no_root() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host(&app, &store, no_fuse);
+        let host = a.host().cloned().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        let mp = dir.path().join("gone");
+        std::fs::create_dir_all(&mp).unwrap();
+        let op = ctl::Op::Mount { mountpoint: std::fs::canonicalize(&mp).unwrap(), root: MountRoot { branch: Some("b".into()), ..MountRoot::default() }, client_pid: gone, store_options: Vec::new(), mnt_ns: None };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (app2, store2) = (app.clone(), store.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(ctl::send(&app2, &store2, op).map(|_| ()).map_err(|e| e.to_string()));
+        });
+        let err = rx.recv_timeout(Duration::from_secs(60)).expect("the request got an answer").unwrap_err();
+        assert_eq!(err, format!("the client of this mount (pid {gone}) ended before the mount was made; the store process ended the mount"));
+        assert_eq!(host.roots(), 1, "no root of the join stays");
+        let ctl_dir = host.dir().to_path_buf();
+        let ends: Vec<_> = std::fs::read_dir(&ctl_dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".end")).collect();
+        assert!(ends.is_empty(), "no .end is written");
+        destroy(&a);
+        a.stop();
+    }
+
+    /// PD-06 and PD-13 (b): the role of a mount. No store process: this
+    /// process mounts. A store process: join. `mounted.lock` held with no
+    /// server: the store process ends now (an error), but a `--read-only`
+    /// mount runs alone.
+    #[test]
+    fn the_role_of_a_mount_follows_the_locks_of_ctl() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        assert_eq!(choose_role(&app, &store, false).unwrap(), Role::Own);
+        let a = host(&app, &store, no_fuse);
+        assert_eq!(choose_role(&app, &store, false).unwrap(), Role::Join);
+        assert_eq!(choose_role(&app, &store, true).unwrap(), Role::Join, "a --read-only mount joins too");
+        destroy(&a);
+        a.stop();
+        let (_, server, mounted) = ctl::prepare(&app, &store).unwrap().into_parts();
+        drop(server);
+        assert_eq!(choose_role(&app, &store, false).unwrap_err().to_string(), crate::store_host::ending_text(&store));
+        assert_eq!(choose_role(&app, &store, true).unwrap(), Role::Own, "a --read-only mount runs alone");
+        drop(mounted);
+    }
+
+    /// PD-13 (a): a first mount that loses the race for the `ctl/` locks
+    /// gives way ([`start_first`] gives `None`) and shows none of the lines
+    /// of its start: the join that follows shows its own. With no other
+    /// store process the lines go to the sink.
+    #[test]
+    fn a_first_mount_that_loses_the_race_shows_no_lines() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host(&app, &store, no_fuse);
+        let (sink, kept) = collect_sink();
+        let joiner = || -> Arc<dyn Joiner> { Arc::new(MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs::default(), n_workers: 1, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, serve: no_fuse, own: Vec::new() }) };
+        let temp = StartArgs { commit: Some(head(&app, &store, "b")), temp: true, ..StartArgs::default() };
+        let lost = start_first(&app, &store, &temp, None, joiner(), &sink).expect("no error");
+        assert!(lost.is_none(), "the start gave way to the store process");
+        assert_eq!(take_lines(&kept), Vec::new(), "no line of the start that gave way");
+        destroy(&a);
+        a.stop();
+        let won = start_first(&app, &store, &StartArgs { branch: Some("b".into()), ..StartArgs::default() }, None, joiner(), &sink).expect("no error").expect("this start is the store process");
+        assert_eq!(take_lines(&kept), vec![out("Compression of new data: zstd default level (the engine has no setting for none).")]);
+        destroy(&won);
+        won.stop();
     }
 }
