@@ -210,6 +210,13 @@ pub enum Cmd {
     /// A branch has one writable mount. When no store process of the store
     /// runs on this machine, a `--read-only` mount runs alone in its own
     /// process.
+    ///
+    /// SIGTERM, SIGINT or SIGHUP to the store process unmounts every mount of
+    /// the store on this machine. Each mount gets a final commit. If a mount
+    /// point is busy, the process names it. The other mounts still end. A
+    /// second signal stops the process at once. The mounts that still run get
+    /// no final commit. Their write logs replay at the next mount. A signal to
+    /// a later `slicefs mount` ends only the mount of that command.
     Mount {
         /// Directory to mount the filesystem at.
         mountpoint: PathBuf,

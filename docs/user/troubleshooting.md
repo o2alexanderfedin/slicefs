@@ -198,6 +198,14 @@ The mount point is free, but the mount process did not stop in 30 s. Before the 
 
 With or without `--store`, `slicefs unmount <mountpoint>` waits only for the end of the mount at that mount point. This is also true for the first mount point of a store process. The store process continues to serve its other mounts. The store process stops after its last mount ends.
 
+### A busy mount point at a signal
+
+```text
+Signal <n>: these mount points are busy: <mountpoints>. The other mounts unmount with a final commit. Close the open files in the busy mount points, or send the signal again to exit at once with no final commit for the mounts that still run.
+```
+
+The store process got SIGTERM, SIGINT or SIGHUP. A program uses each mount point in the message. Thus the unmount of that mount point failed, and that mount still runs. The other mounts of the store end with their final commit. Close the files in the mount points of the message. Also leave these directories in each terminal. To find the programs, run `lsof +D <mountpoint>`. Then run `slicefs unmount <mountpoint>`. The mount ends with its final commit. The store process stops after its last mount ends. A second signal stops the store process at once. The mounts that still run get no final commit. The next mount of such a root replays its write log.
+
 ## Commands beside several mounts
 
 These messages come while two or more roots of one store are mounted on this machine.
