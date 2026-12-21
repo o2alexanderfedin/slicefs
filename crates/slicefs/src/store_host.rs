@@ -187,7 +187,7 @@ struct Entry {
 
 /// The skip error of the collector thread of a root while more than one root
 /// is mounted (PD-19; `collect_loop` says it once for each stop).
-pub(crate) const MORE_ROOTS_SKIP: &str = "more than one root is mounted; GC waits until one root is left (#92)";
+pub(crate) const MORE_ROOTS_SKIP: &str = "more than one root is mounted; the timer skips its GC rounds until one root is left (#92)";
 
 /// The refusal of a second writable mount of the root `name` (the engine
 /// name of a branch) that the store process serves writable at `mountpoint`
@@ -1356,7 +1356,7 @@ mod tests {
         crate::gc::gc_report(&app, &store, &opts).expect("one root: gc runs");
         let b = joined(&app, &store, &host, "b");
         let lb = mount_lock(&app, &store, &b, "/m/b");
-        let want = format!("{} has more than one root mounted on this machine; slicefs gc waits until one root is left (#92)", store.display());
+        let want = format!("{} has more than one root mounted on this machine; slicefs gc does not run then; run slicefs gc again when one root is left (#92)", store.display());
         assert_eq!(crate::gc::gc_report(&app, &store, &opts).unwrap_err().to_string(), want);
         // One record is missing (its write failed): the live locks still count.
         std::fs::remove_file(host.dir().join(format!("mount-{}.json", b.mount_id().unwrap()))).unwrap();

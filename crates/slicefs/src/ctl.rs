@@ -1421,7 +1421,7 @@ pub(crate) fn ensure_dir(places: &impl HostPlaces, store: &Path) -> Result<PathB
 /// The refusal of a GC (by timer or by request) while more than one root of
 /// a store is mounted on this machine (`slicefs gc`: PD-20).
 pub(crate) fn more_roots_text(store: &Path) -> String {
-    format!("{} has more than one root mounted on this machine; slicefs gc waits until one root is left (#92)", store.display())
+    format!("{} has more than one root mounted on this machine; slicefs gc does not run then; run slicefs gc again when one root is left (#92)", store.display())
 }
 
 /// The check of `slicefs gc` before its first round and before each round
@@ -1435,7 +1435,7 @@ pub(crate) fn refuse_more_roots_in(dir: &Path, store: &Path) -> std::io::Result<
     match roots_in(dir) {
         Ok(n) if n > 1 => Err(std::io::Error::other(more_roots_text(store))),
         Ok(_) => Ok(()),
-        Err(e) => Err(std::io::Error::other(format!("the mounts of {} on this machine cannot be counted ({e}); slicefs gc waits until they can (#92)", store.display()))),
+        Err(e) => Err(std::io::Error::other(format!("the mounts of {} on this machine cannot be counted ({e}); slicefs gc does not run then; run slicefs gc again when the mounts can be counted (#92)", store.display()))),
     }
 }
 
