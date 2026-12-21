@@ -1236,6 +1236,11 @@ const MAX_MOUNT_LOCK: u64 = 4 << 10;
 /// the name count; each is read with `O_NOFOLLOW`, at most 4 KiB. `unmount
 /// --store` waits for this lock: a store process frees it when that one
 /// mount has ended (PD-16 of Phase 60).
+///
+/// A lock that a live mount holds comes first: a killed read-only mount alone
+/// can leave a free file with the same mount point, and only `prepare` of a
+/// store process removes it (WR-06 of the Phase 60 review). A free file is
+/// the answer only when no live one matches.
 pub(crate) fn mount_lock_of(places: &impl HostPlaces, store: &Path, mountpoint: &Path) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let want = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
@@ -1250,11 +1255,17 @@ pub(crate) fn mount_lock_of(places: &impl HostPlaces, store: &Path, mountpoint: 
         .filter(|n| mount_file_id(n, MOUNT_LOCK_SUFFIX).is_some())
         .collect();
     names.sort();
-    names.into_iter().map(|n| dir.join(n)).find(|path| {
-        let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) else { return false };
-        let mut body = Vec::new();
-        file.take(MAX_MOUNT_LOCK).read_to_end(&mut body).is_ok() && body == want
-    })
+    let matching: Vec<PathBuf> = names
+        .into_iter()
+        .map(|n| dir.join(n))
+        .filter(|path| {
+            let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) else { return false };
+            let mut body = Vec::new();
+            file.take(MAX_MOUNT_LOCK).read_to_end(&mut body).is_ok() && body == want
+        })
+        .collect();
+    let live = matching.iter().position(|path| probe_file(path).is_live()).unwrap_or(0);
+    matching.into_iter().nth(live)
 }
 
 /// True when no process holds the lock file `path` (or it is gone).

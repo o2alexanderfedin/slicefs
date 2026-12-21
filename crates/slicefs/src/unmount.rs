@@ -892,7 +892,14 @@ mod tests {
         std::fs::write(ctl.join("mount-x.lock"), format!("{}\n", std::fs::canonicalize(&b).unwrap().display())).unwrap();
         std::os::unix::fs::symlink(ctl.join("mount-x.lock"), ctl.join("mount-fedcba9876543210fedcba9876543210.lock")).unwrap();
         assert_eq!(crate::ctl::mount_lock_of(&app(), &store, &b), None, "no mount ID in the name, or a symlink");
+        // WR-06 of the Phase 60 review: a free file of a killed mount at the
+        // same mount point, whose name sorts first, does not hide the live
+        // lock. With no live lock, the free file is the answer.
+        let stale = ctl.join("mount-00000000000000000000000000000000.lock");
+        std::fs::write(&stale, format!("{}\n", std::fs::canonicalize(&a).unwrap().display())).unwrap();
+        assert_eq!(crate::ctl::mount_lock_of(&app(), &store, &a), Some(ctl.join(format!("mount-{id}.lock"))), "the live lock comes first");
         lock.release();
+        assert_eq!(crate::ctl::mount_lock_of(&app(), &store, &a), Some(stale), "no live lock: the first free file");
         drop(held);
     }
 
