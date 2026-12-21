@@ -14,11 +14,11 @@ provides:
   - the phase gate results
 affects: [61]
 actuals:
-  tokens: 30000
+  tokens: 11133
   tasks: 4
-  commits: 4
+  commits: 8
 plan_head_before: 3f55ff398475944ce182c77b713b3a28c96208e5
-plan_head_after: 82d7548a
+plan_head_after: 74503550
 tech-stack:
   added: []
   patterns:
@@ -94,7 +94,7 @@ F39 D3 refusal (store_host.rs:88), F40 its option line (:81), F41 MULTI-05 (:191
 | docs/design/store-format.md | changed | yes | ok |
 | README.md | changed | yes | ok |
 
-All parts went through one af:plain pass (writing-plainly rules) as one draft file with a part per page; `docs-check.py same-facts` on the draft and the result: ok. Two bullets of store-format.md (the start of a later mount, `unmount --store` with several mounts) and the README.md bullet were written in the same STE rules after the pass, when a check of the page found old text.
+Two af:plain passes (writing-plainly rules), each on one draft file with a part per page; `docs-check.py same-facts` on draft and result: ok both times. The second pass (commit 74503550) took the README.md bullet, two bullets of store-format.md (the start of a later mount, `unmount --store` with several mounts), the exact list of the options of one mount (help, troubleshooting.md, limits.md) and the #740 sentence of troubleshooting.md.
 
 ## Deviations from Plan
 
@@ -105,6 +105,17 @@ All parts went through one af:plain pass (writing-plainly rules) as one draft fi
 **3. [Rule 3] The storage inventory gate found `session_point` (60-07) unclassified.** The rule of the mount point dir in scripts/storage-inventory.sh now names it (commit 82d7548a). The inventory was not run in 60-07.
 
 **4. F11 claim changed.** `slicefs mount` no longer prints F11 (a later mount joins, or gets the ending text). The text stays for a program that embeds SliceFS (its `start()`), as the plan said. A `slicefs mount` beside such a program gets F44.
+
+**5. [Review] The help said that all options except the root, `--read-only` and the mount point belong to the whole store.** That was wrong: `--temp`, `--tar`, `--follow-interval`, `--force-takeover`, `--hash` and `--chunk-profile` travel with each root (`MountRoot`). The help, troubleshooting.md, limits.md and row F50 now give the exact list (74503550).
+
+**6. [Review] #740 is now named** where a new branch meets `root commit` (troubleshooting.md, the comments on why `b2` is cloned first in the FUSE test and in the FSKit script, deferred-items.md). Not fixed in this phase.
+
+**7. [Review] `own_servers` (60-07) joined the command line back with single spaces**, so a mount point with two spaces in a row never matched. Fixed in a22252df with a test case. After 74503550: clippy.sh ok, both inventories ok, the FSKit script PASS, `cargo test -p slicefs-cli --lib` 82 passed, all docs checks ok.
+
+## Open owner questions
+
+- #741 (`gc-runs-one-root` failed one time): it came in the first run with the stored-once step of 60-06 (hits of B on packs of A while A runs), so it is not shown to be older than 60-06. The issue has this note.
+- The CI step "Multi-mount check (fskit)" has not run in CI yet (nothing was pushed). It passed on this host only.
 
 ## Known Stubs
 

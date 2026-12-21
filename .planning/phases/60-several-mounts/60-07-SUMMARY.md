@@ -15,7 +15,7 @@ provides:
   - scripts/macos-mount-test/multi-mount.sh and its CI step "Multi-mount check (fskit)"
 affects: [60-08, 61]
 actuals:
-  tokens: 9000
+  tokens: 6128
   tasks: 2
   commits: 4
 plan_head_before: 7ff02d76465c4d9cdeda1092e86e1de84b57243e
@@ -46,7 +46,7 @@ completed: 2026-12-21
 
 On macOS, two roots of one store now run in one store process, each with its own FUSE-T server (go-nfsv4 child). The unmount watcher of a root ends only the server of its own mount point, every FUSE session gets the canonical mount point, and a joined root answers its client when its volume appears. The FSKit host script passes on this host.
 
-## FSKit host script output (this host, macOS 26.2, FUSE-T 1.2.9, debug build of b6271b7c's tree)
+## FSKit host script output (this host, macOS 26.2, FUSE-T 1.2.9, debug build of the tree of 4e325460: e6c2f238 plus the script)
 
 ```
 run dir: <scratch>/fskit/mm-76295-3092722496
@@ -86,7 +86,8 @@ Negative check: with a temporary build whose watcher ends every go-nfsv4 child o
 - Both facts checks (troubleshooting, reporting-bugs): ok.
 - `scripts/safety/clippy.sh` (macOS, 1.100.0): first run found `needless_borrows_for_generic_args` at the new `Session::new` call; fixed in b6271b7c; second run `CLIPPY os=Darwin toolchain=1.100.0 result=ok`, `UNSAFE ... result=ok`.
 - `run.sh multi-mount` (Linux FUSE, Docker) on the 60-07 tree: `RESULT multi-mount: PASS` (the Linux path of the join reply and the canonical session path).
-- `scripts/macos-mount-test/multi-mount.sh` with `SLICEFS=target/debug/slicefs`: PASS (two runs after the line wait; see the deviation).
+- `scripts/macos-mount-test/multi-mount.sh` with `SLICEFS=target/debug/slicefs`: PASS (two runs after the line wait; see the deviation). The phase gate of 60-08 ran it again on the trees of 82d7548a and 74503550: PASS both times.
+- Later fix, in the review of the phase (a22252df): `own_servers` keeps the command line after pid and ppid as it is, so a mount point with two spaces in a row still matches (test case added).
 
 ## Deviations from Plan
 

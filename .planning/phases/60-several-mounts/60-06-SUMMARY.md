@@ -15,7 +15,7 @@ provides:
   - multi-mount.sh step 2d (stored once, Linux FUSE)
 affects: [60-07, 60-08, 61]
 actuals:
-  tokens: 9000
+  tokens: 5556
   tasks: 2
   commits: 3
 plan_head_before: e363be43dd48330bd24f9a2f02ff4da5975dde64

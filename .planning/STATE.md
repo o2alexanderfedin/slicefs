@@ -5,7 +5,7 @@ milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 60
 current_phase_name: "Several mounts: one process, per-root gate, log and lock"
 current_plan: 8
-status: executing
+status: ready_for_verification
 stopped_at: Completed 60-08-PLAN.md
 last_updated: "2026-12-21T08:26:40.170Z"
 last_activity: 2026-12-21
