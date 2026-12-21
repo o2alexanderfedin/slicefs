@@ -1776,6 +1776,10 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         n_workers,
         #[cfg(target_os = "macos")]
         backend: selected_backend,
+        #[cfg(target_os = "macos")]
+        fuse_t_version,
+        #[cfg(target_os = "macos")]
+        appear_within: Some(APPEAR_WITHIN),
         serve: serve_step,
         own: wire(store_options(opts), false),
     });
@@ -1834,14 +1838,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
 
     // macOS: the unmount watcher prints this when the mount really appears.
     #[cfg(target_os = "macos")]
-    let mounted_msg = format!(
-        "SliceFS mounted at {} (backend: {}, fuse-t: {}.{}.{})",
-        mountpoint.display(),
-        selected_backend.as_mount_option().trim_start_matches("backend="),
-        fuse_t_version.0,
-        fuse_t_version.1,
-        fuse_t_version.2,
-    );
+    let mounted_msg = fskit_mounted_line(mountpoint, selected_backend, fuse_t_version);
 
     // Linux: `serve` prints this after `Session::new` returns, when the
     // kernel mount exists; a command that runs after the line sees the mount.
@@ -1887,7 +1884,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     let unmount_watch_shutdown = crate::stop::StopSignal::with_clock(started.fs.clock());
     #[cfg(target_os = "macos")]
     let unmount_watch =
-        crate::fuset_watch::spawn_unmount_watcher(mountpoint, mounted_msg, Arc::clone(&unmount_watch_shutdown));
+        crate::fuset_watch::spawn_unmount_watcher(mountpoint, move || println!("{mounted_msg}"), None, Arc::clone(&unmount_watch_shutdown));
 
     // POOL-03: a panic on a request thread (the reader or a worker) aborts
     // the daemon before the unwind: no reply for the half-done request and
@@ -1910,13 +1907,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         unmount_watch_shutdown.stop();
         let seen = unmount_watch.join().unwrap_or(true);
         if mounted.is_ok() && !seen {
-            mounted = Err(std::io::Error::other(format!(
-                "the FUSE-T session ended, but no volume was mounted at {} (backend: {}). \
-                 If the FUSE-T extension is not enabled: {}",
-                mountpoint.display(),
-                selected_backend.as_mount_option().trim_start_matches("backend="),
-                crate::fuset_backend::ENABLE_FSKIT_HINT,
-            )));
+            mounted = Err(std::io::Error::other(no_volume_text(mountpoint, selected_backend)));
         }
     }
 
@@ -2106,6 +2097,38 @@ fn mounted_line(mountpoint: &Path) -> String {
     format!("SliceFS mounted at {}", mountpoint.display())
 }
 
+/// The mounted line on macOS, with the backend and the FUSE-T version: the
+/// unmount watcher prints it (or a joined mount sends it) when the volume
+/// appears.
+#[cfg(target_os = "macos")]
+fn fskit_mounted_line(mountpoint: &Path, backend: crate::fuset_backend::FuseTBackend, v: (u32, u32, u32)) -> String {
+    format!(
+        "SliceFS mounted at {} (backend: {}, fuse-t: {}.{}.{})",
+        mountpoint.display(),
+        backend.as_mount_option().trim_start_matches("backend="),
+        v.0,
+        v.1,
+        v.2,
+    )
+}
+
+/// The error of a FUSE-T session that ended, or was ended, with no volume.
+#[cfg(target_os = "macos")]
+fn no_volume_text(mountpoint: &Path, backend: crate::fuset_backend::FuseTBackend) -> String {
+    format!(
+        "the FUSE-T session ended, but no volume was mounted at {} (backend: {}). \
+         If the FUSE-T extension is not enabled: {}",
+        mountpoint.display(),
+        backend.as_mount_option().trim_start_matches("backend="),
+        crate::fuset_backend::ENABLE_FSKIT_HINT,
+    )
+}
+
+/// The time that a joined mount on macOS waits for its volume before it
+/// answers the client with the no-volume error and ends its session.
+#[cfg(target_os = "macos")]
+const APPEAR_WITHIN: Duration = Duration::from_secs(30);
+
 /// A later `slicefs mount` of a store whose store process runs (D1, PD-07 of
 /// Phase 60): make and check the mount point, send the request `mount` with
 /// the canonical mount point and the options of the root, print the lines of
@@ -2186,6 +2209,15 @@ struct MountJoiner<A> {
     n_workers: usize,
     #[cfg(target_os = "macos")]
     backend: crate::fuset_backend::FuseTBackend,
+    /// The FUSE-T version of this process, for the mounted line.
+    #[cfg(target_os = "macos")]
+    fuse_t_version: (u32, u32, u32),
+    /// macOS: `Some(bound)`: the answer to the client waits until the volume
+    /// appears (at most `bound`; then the no-volume error). `None`: the
+    /// answer goes when the serve step calls `ready`, as on Linux (the test
+    /// hosts, whose serve step makes no FUSE session).
+    #[cfg(target_os = "macos")]
+    appear_within: Option<Duration>,
     serve: ServeStep,
     /// The values of the whole store of this process ([`store_options`]).
     own: Vec<crate::ctl::StoreOption>,
@@ -2269,23 +2301,70 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             }
         };
         host.set_session(key, mountpoint.clone(), stop.clone());
-        let mut responder = Some(responder);
+        // One answer for the client: when the mount is made (Linux: the
+        // session exists; macOS: the volume appeared), or the error after
+        // the session. The slot makes sure that only one of them answers.
+        let responder = Arc::new(Mutex::new(Some(responder)));
+        let take = |slot: &Mutex<Option<crate::ctl::Responder>>| slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let answer_mounted = {
+            let (slot, kept, id) = (Arc::clone(&responder), Arc::clone(&kept), id.clone());
+            move |line: String| {
+                if let Some(r) = take(&slot) {
+                    let mut lines = take_lines(&kept);
+                    lines.push(Line { stream: Stream::Out, text: line });
+                    r.answer(Ok(crate::ctl::Reply::Mounted { mount_id: id, lines }), Vec::new());
+                }
+            }
+        };
+        let client_gone = move || !crate::unmount::runs(i32::try_from(client_pid).unwrap_or(-1));
+        let mut answer_at_ready = Some(answer_mounted);
+        // macOS (Pattern 9): the volume of a FUSE-T session appears after
+        // the session serves, so the watcher of this mount point answers when
+        // it sees the volume, or ends the session after `appear_within`. It
+        // also ends the FUSE-T server of this mount point at its unmount (the
+        // session stop does not reach a FUSE-T session).
+        #[cfg(target_os = "macos")]
+        let watch = self.appear_within.zip(answer_at_ready.take_if(|_| self.appear_within.is_some())).map(|(within, answer_mounted)| {
+            let shutdown = crate::stop::StopSignal::with_clock(started.fs.clock());
+            let line = fskit_mounted_line(&mountpoint, self.backend, self.fuse_t_version);
+            let mp = mountpoint.clone();
+            let on_mounted = move || {
+                // PD-15: the client is gone: the unmount ends the session (the
+                // watcher sees it and ends the server); no `.end`.
+                if client_gone() {
+                    crate::unmount::try_soft_unmount(&mp);
+                } else {
+                    answer_mounted(line);
+                }
+            };
+            let h = crate::fuset_watch::spawn_unmount_watcher(&mountpoint, on_mounted, Some(within), Arc::clone(&shutdown));
+            (shutdown, h)
+        });
         let served = {
             let mut ready = || {
+                let Some(answer) = answer_at_ready.take() else { return };
                 // PD-15: the client that waits for this mount is gone: end
                 // the session at once; no `.end` (nobody reads it).
-                if !crate::unmount::runs(i32::try_from(client_pid).unwrap_or(-1)) {
+                if client_gone() {
                     stop.stop();
                     crate::unmount::try_soft_unmount(&mountpoint);
                     return;
                 }
-                if let Some(r) = responder.take() {
-                    let mut lines = take_lines(&kept);
-                    lines.push(Line { stream: Stream::Out, text: mounted_line(&mountpoint) });
-                    r.answer(Ok(crate::ctl::Reply::Mounted { mount_id: id.clone(), lines }), Vec::new());
-                }
+                answer(mounted_line(&mountpoint));
             };
             (self.serve)(&mut started, &mountpoint, self.n_workers, &stop, &mut ready)
+        };
+        #[cfg(target_os = "macos")]
+        let served = match watch {
+            Some((shutdown, h)) => {
+                shutdown.stop();
+                let seen = h.join().unwrap_or(true);
+                match served {
+                    Ok(()) if !seen => Err(std::io::Error::other(no_volume_text(&mountpoint, self.backend))),
+                    other => other,
+                }
+            }
+            None => served,
         };
         let report = started.stop();
         // The lines of the end, in the order of `run_mount`: the notes of the
@@ -2305,7 +2384,7 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         };
         // No answer was given (no session was made, or the client is gone):
         // the answer is the error; no `.end`.
-        if let Some(r) = responder.take() {
+        if let Some(r) = take(&responder) {
             lock.release();
             let notes = lines.into_iter().map(|l| l.text).filter(|t| t != UNMOUNTED_LINE).collect();
             let gone = || format!("the client of this mount (pid {client_pid}) ended before the mount was made; the store process ended the mount");
@@ -2367,10 +2446,20 @@ fn serve_root(started: &mut Started, mountpoint: &Path, n_workers: usize, sessio
 /// macOS the unmount watcher prints it when the volume appears), and a
 /// joined root answers its client there.
 fn serve<FS: fuser::Filesystem>(fs: FS, mountpoint: &Path, config: &Config, stop: &SessionStop, ready: impl FnOnce()) -> std::io::Result<()> {
-    let mut session = fuser::Session::new(fs, mountpoint, config)?;
+    let mut session = fuser::Session::new(fs, &session_point(mountpoint), config)?;
     ready();
     session.set_stop(stop.clone());
     session.run()
+}
+
+/// The mount point that a FUSE session gets: the canonical form of
+/// `mountpoint` (Pitfall 1 of Phase 60). FUSE-T drops a volume whose mount
+/// point goes through a link (/tmp is a link to /private/tmp) 1-2 s after the
+/// mount, because the kernel mount table holds the resolved path. A path that
+/// does not resolve stays as it was given (the mount then fails with its own
+/// error).
+fn session_point(mountpoint: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf())
 }
 
 /// A lock-stats build (feature `lock-stats`) prints one `lock_row` line per
@@ -3539,6 +3628,10 @@ mod join_tests {
             n_workers: 1,
             #[cfg(target_os = "macos")]
             backend: crate::fuset_backend::FuseTBackend::Fskit,
+            #[cfg(target_os = "macos")]
+            fuse_t_version: (1, 2, 9),
+            #[cfg(target_os = "macos")]
+            appear_within: None,
             serve,
             own: wire(store_options(&MountOptions { start: base.clone(), ..MountOptions::default() }), false),
         });
@@ -3688,7 +3781,7 @@ mod join_tests {
         );
         assert_eq!(host.roots(), 1, "the refused join added no root");
         // The joined root runs with the values of the whole store of the host.
-        let joiner = MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs { commit_interval_secs: 10, ..StartArgs::default() }, n_workers: 1, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, serve: no_fuse, own: Vec::new() };
+        let joiner = MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs { commit_interval_secs: 10, ..StartArgs::default() }, n_workers: 1, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() };
         assert_eq!(joiner.args_of(root()).unwrap().commit_interval_secs, 10);
         destroy(&a);
         a.stop();
@@ -3779,7 +3872,7 @@ mod join_tests {
         let (_dir, store) = seeded(&app);
         let a = host(&app, &store, no_fuse);
         let (sink, kept) = collect_sink();
-        let joiner = || -> Arc<dyn Joiner> { Arc::new(MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs::default(), n_workers: 1, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, serve: no_fuse, own: Vec::new() }) };
+        let joiner = || -> Arc<dyn Joiner> { Arc::new(MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs::default(), n_workers: 1, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() }) };
         let temp = StartArgs { commit: Some(head(&app, &store, "b")), temp: true, ..StartArgs::default() };
         let lost = start_first(&app, &store, &temp, None, joiner(), &sink).expect("no error");
         assert!(lost.is_none(), "the start gave way to the store process");

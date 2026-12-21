@@ -230,7 +230,7 @@ pub(crate) fn signal_pid(pid: i32, sig: libc::c_int) -> bool {
 
 /// PIDs of the `go-nfsv4` processes in `ps -o pid=,command=` output whose
 /// last argument (the mount point) is one of `points`.
-fn fuse_t_servers_of(ps: &str, points: &[String]) -> Vec<i32> {
+pub(crate) fn fuse_t_servers_of(ps: &str, points: &[String]) -> Vec<i32> {
     ps.lines()
         .filter_map(|line| {
             let (pid, cmd) = line.trim_start().split_once(' ')?;

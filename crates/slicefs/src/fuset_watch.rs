@@ -9,8 +9,11 @@
 //!
 //! This watcher polls the kernel mount table (`getfsstat`, which never
 //! touches the FUSE mount, so it cannot hang on it). When the mount it saw is
-//! gone, it ends its own `go-nfsv4` children with SIGKILL (they ignore
-//! SIGTERM). The channel then reaches EOF and the session ends normally.
+//! gone, it ends the `go-nfsv4` server of its own mount point with SIGKILL
+//! (it ignores SIGTERM). The channel then reaches EOF and the session ends
+//! normally. Only that server: a store process serves several roots, each
+//! with its own server child, and the end of one root must not end the
+//! others (Pitfall 1b of Phase 60).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -51,27 +54,48 @@ pub fn is_mounted(path: &Path) -> bool {
     }
 }
 
-/// PIDs of this process's `go-nfsv4` children.
-fn go_nfsv4_children() -> Vec<i32> {
-    let out = std::process::Command::new("pgrep")
-        .args(["-P", &std::process::id().to_string(), "go-nfsv4"])
-        .output();
-    match out {
-        Ok(o) => String::from_utf8_lossy(&o.stdout)
-            .split_whitespace()
-            .filter_map(|p| p.parse().ok())
-            .collect(),
-        Err(_) => Vec::new(),
+/// PIDs of the `go-nfsv4` servers in `ps -axww -o pid=,ppid=,command=`
+/// output that are children of `parent` and whose last argument (the mount
+/// point) is one of `points`. The command lines go through the parser of
+/// [`crate::unmount::fuse_t_servers_of`].
+pub(crate) fn own_servers(ps: &str, parent: u32, points: &[String]) -> Vec<i32> {
+    let children: String = ps
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid = parts.next()?;
+            let ppid: u32 = parts.next()?.parse().ok()?;
+            (ppid == parent).then(|| format!("{pid} {}\n", parts.collect::<Vec<_>>().join(" ")))
+        })
+        .collect();
+    crate::unmount::fuse_t_servers_of(&children, points)
+}
+
+/// Ends the `go-nfsv4` server of `path` that this process started, with
+/// SIGKILL. `why` goes into the log line.
+fn end_own_server(path: &Path, why: &str) {
+    let Ok(out) = std::process::Command::new("ps").args(["-axww", "-o", "pid=,ppid=,command="]).output() else {
+        return;
+    };
+    let points = [path.to_string_lossy().into_owned()];
+    for pid in own_servers(&String::from_utf8_lossy(&out.stdout), std::process::id(), &points) {
+        eprintln!("[unmount-watch] {} {why}; ending FUSE-T server pid {pid}", path.display());
+        crate::unmount::signal_pid(pid, libc::SIGKILL);
     }
 }
 
-/// Watch `mountpoint`; see the module docs. Prints `on_mounted` when the mount
-/// first appears. Ends when `shutdown` is set or after it ended the children
-/// once; a stop wakes it at once. Returns true if the mount appeared at all: a FUSE-T session can start
-/// and end without a volume (for example a backend that cannot mount).
+/// Watch `mountpoint`; see the module docs. Calls `on_mounted` once, when the
+/// mount first appears. Ends when `shutdown` is set or after it ended the
+/// server once; a stop wakes it at once. With `appear_within`, a volume that
+/// has not appeared when that time of the clock of `shutdown` has passed ends
+/// the watch: the watcher ends the server of the mount point (so the session
+/// ends) and returns. Returns true if the mount appeared at all: a FUSE-T
+/// session can start and end without a volume (for example a backend that
+/// cannot mount).
 pub fn spawn_unmount_watcher(
     mountpoint: &Path,
-    on_mounted: String,
+    on_mounted: impl FnOnce() + Send + 'static,
+    appear_within: Option<Duration>,
     shutdown: Arc<StopSignal>,
 ) -> std::thread::JoinHandle<bool> {
     // The kernel mount table holds the resolved path (/tmp -> /private/tmp).
@@ -81,11 +105,13 @@ pub fn spawn_unmount_watcher(
     shutdown
         .spawn_loop("slicefs-unmount-watch", move |shutdown| {
             let mut seen = false;
+            let mut on_mounted = Some(on_mounted);
+            let give_up = appear_within.and_then(|d| shutdown.clock().now().checked_add(d));
             loop {
                 let stop = shutdown.is_stopped();
                 let mounted = is_mounted(&path);
-                if mounted && !seen {
-                    println!("{on_mounted}");
+                if mounted && let Some(f) = on_mounted.take() {
+                    f();
                 }
                 seen |= mounted;
                 if stop {
@@ -96,13 +122,16 @@ pub fn spawn_unmount_watcher(
                     continue;
                 }
                 if !seen {
-                    shutdown.wait(POLL_NOT_YET);
-                    continue; // not mounted yet
+                    // Not mounted yet: wait, up to the bound.
+                    let left = give_up.map(|at| at.saturating_sub(shutdown.clock().now()));
+                    if left.is_some_and(|l| l.is_zero()) {
+                        end_own_server(&path, "did not appear in time");
+                        return false;
+                    }
+                    shutdown.wait(left.map_or(POLL_NOT_YET, |l| l.min(POLL_NOT_YET)));
+                    continue;
                 }
-                for pid in go_nfsv4_children() {
-                    eprintln!("[unmount-watch] {} is unmounted; ending FUSE-T server pid {pid}", path.display());
-                    crate::unmount::signal_pid(pid, libc::SIGKILL);
-                }
+                end_own_server(&path, "is unmounted");
                 return true;
             }
         })
