@@ -191,9 +191,6 @@ and `slicefs mount --help`.
   A later `slicefs mount` that joined the store process ends with an error
   when the store process ends. On Linux, run `umount -l` on its mount point
   before the next mount at that mount point.
-- `slicefs unmount` of the first mount point needs `--store` while other
-  roots run. Without it, the command waits 30 s for the end of the store
-  process.
 - A `--read-only` mount with no store process runs alone in its own process.
   It holds its own lock file in `ctl/`. `slicefs root list` and
   `slicefs report` of this machine use that file. If the mount cannot make

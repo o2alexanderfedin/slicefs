@@ -48,6 +48,13 @@
 #    dead lease of main); A joins and replays the write log of main only.
 #    Each fsynced file and every file of steps 2 and 5 (a) reads back
 #    (sha256), scrub exits 0, and both unmount with status 0.
+# 7. The first mount point unmounts alone with no --store (plan 61-05, E3):
+#    with A (main) and B (b2, joined) mounted and written, `slicefs unmount
+#    <A>` with no --store returns within 15 s (before: 30 s and an error);
+#    the store process lives on; B reads its file and takes a new one; then
+#    `slicefs unmount <B>` with no --store ends client B and then the store
+#    process, both with status 0; ctl/ holds only server.lock and
+#    mounted.lock; each root alone again reads its files (sha256).
 # Both mounts start in this shell, so they are in one mount namespace. Every
 # wait has a bound; no step waits longer than 60 s. The last line is
 # "RESULT multi-mount: PASS" or "RESULT multi-mount: FAIL".
@@ -326,4 +333,41 @@ wait_gone $R/a
 step crash-b-unmount 15 $B unmount --store $R/store $R/b
 wait_exit $PB 30 crash-b; PB=
 wait_gone $R/b
+
+# 7. The first mount point unmounts alone with no --store (plan 61-05).
+$B mount --store $R/store $R/a </dev/null > $R/u-a.log 2>&1 &
+PA=$!
+wait_mounted $R/a $R/u-a.log
+SLICEFS_BRANCH=b2 $B mount --store $R/store $R/b </dev/null > $R/u-b.log 2>&1 &
+PB=$!
+wait_mounted $R/b $R/u-b.log
+for m in a b; do
+  step u-$m-write 10 bash -c "head -c 100000 /dev/urandom > $R/u-$m.src && cp $R/u-$m.src $R/$m/u-$m.bin"
+done
+t0=$SECONDS
+if timeout -s KILL 15 $B unmount $R/a </dev/null > $R/u-unmount-a.log 2>&1; then echo "  unmount-first-no-store: ok ($((SECONDS - t0)) s)"; else fail "unmount-first-no-store (after $((SECONDS - t0)) s)"; cat $R/u-unmount-a.log; fi
+wait_gone $R/a
+if kill -0 $PA 2>/dev/null; then echo "  store-process-lives: ok"; else fail store-process-lives; fi
+if check_sum b/u-b.bin $R/u-b.src $R/b/u-b.bin && timeout -s KILL 10 bash -c "echo after-a > $R/b/after-a.txt && [ \"\$(cat $R/b/after-a.txt)\" = after-a ]"; then echo "  b-works-after-a: ok"; else fail b-works-after-a; fi
+step unmount-last-no-store 15 $B unmount $R/b
+wait_exit $PB 10 u-b; PB=
+wait_gone $R/b
+for i in $(seq 60); do kill -0 $PA 2>/dev/null || break; sleep .5; done
+if kill -0 $PA 2>/dev/null; then fail "store-process-ends-after-last (still running 30 s after the last unmount)"; kill -9 $PA; wait $PA 2>/dev/null
+else wait $PA; rc=$?; if [ $rc = 0 ]; then echo "  store-process-ends-after-last: ok"; else fail "store-process-ends-after-last (status $rc)"; fi; fi
+PA=
+step u-ctl-clean 5 bash -c "[ -z \"\$(ls -A $R/store/ctl | grep -v -e '^server.lock\$' -e '^mounted.lock\$')\" ]"
+echo "  ctl: $(ls -A $R/store/ctl | tr '\n' ' ')"
+for m in a b; do
+  br=main; [ $m = b ] && br=b2
+  SLICEFS_BRANCH=$br $B mount --store $R/store $R/$m </dev/null > $R/u-$m-again.log 2>&1 &
+  P=$!; [ $m = a ] && PA=$P || PB=$P
+  wait_mounted $R/$m $R/u-$m-again.log
+  if check_sum $m/u-$m.bin $R/u-$m.src $R/$m/u-$m.bin; then echo "  u-$m-kept: ok"; else fail u-$m-kept; fi
+  [ $m = b ] && step u-b-after-a-kept 10 bash -c "[ \"\$(cat $R/b/after-a.txt)\" = after-a ]"
+  step u-$m-again-unmount 15 $B unmount $R/$m
+  wait_exit $P 30 u-$m-again
+  [ $m = a ] && PA= || PB=
+  wait_gone $R/$m
+done
 finish

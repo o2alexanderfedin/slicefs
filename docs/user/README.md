@@ -184,11 +184,11 @@ The command does these steps:
 1. It tries a soft unmount: `fusermount3 -u`, then `fusermount -u`, then `umount`. If one works, it prints `Unmounted <mountpoint>`.
 2. If no soft unmount works, it reads the mount table of the kernel. If the table does not have the mount point, the command stops with an error, and it stops no process. Else it prints `Soft unmount failed -- killing processes...`. It sends SIGTERM to each process that has a file open below the mount point (it finds them with `lsof +D`). On macOS, it also stops the FUSE-T server of this mount point (and of no other mount point).
 3. Then it tries a force unmount: on macOS `diskutil unmount force`, then `umount -f`; on Linux `fusermount3 -uz`, `fusermount -uz`, then `umount -l`. If one works, it prints `Force-unmounted <mountpoint>`.
-4. It waits until the mount process stops, at most 30 s. The mount process stops after its last commit and after it gives back the lease of its branch.
+4. It waits until the mount at the mount point ends, at most 30 s. A mount ends after its last commit and after it gives back the lease of its branch. If the mount process serves no other mount, the command also waits until that process stops.
 
 Step 2 stops the programs that use the mount. If possible, close them before you unmount.
 
-With `--store`, the command waits until no mount of this machine uses the store. This is the reliable form. Without `--store`, it waits for the `slicefs mount` processes whose command line has the mount point. A mount point that you gave in another form at the mount (for example a relative path) is not found.
+Without `--store`, the command finds the `slicefs mount` processes whose command line has the mount point. Then it looks in the open files of these processes to find the mount of the mount point. It waits only for that mount. If you gave the mount point in a different form at the mount (for example, a relative path), the command does not find it. With `--store`, the command also uses the pid in the lock of the store. This form is more reliable.
 
 Errors:
 
