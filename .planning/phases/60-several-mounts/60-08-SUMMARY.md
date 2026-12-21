@@ -92,6 +92,7 @@ F39 D3 refusal (store_host.rs:88), F40 its option line (:81), F41 MULTI-05 (:191
 | docs/user/limits.md | changed | yes | ok |
 | docs/design/limits.md | changed | yes | ok |
 | docs/design/store-format.md | changed | yes | ok |
+| docs/design/storage-many-writers.md | changed (review fix dbdf98c7) | yes | ok |
 | README.md | changed | yes | ok |
 
 Two af:plain passes (writing-plainly rules), each on one draft file with a part per page; `docs-check.py same-facts` on draft and result: ok both times. The second pass (commit 74503550) took the README.md bullet, two bullets of store-format.md (the start of a later mount, `unmount --store` with several mounts), the exact list of the options of one mount (help, troubleshooting.md, limits.md) and the #740 sentence of troubleshooting.md.

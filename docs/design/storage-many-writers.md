@@ -388,7 +388,7 @@ packs that read correctly.
 
 A hit notes its pack under the same lock, so no hit falls between 1 and 2.
 
-A mount of a store in a folder reads `gc/state` each `poll` (2 s). When a round runs and the counter changes, the mount renews its lease at its next two reads. Thus steps 2 and 7 of a round beside the mount end in about two `poll`, and do not wait for the next fixed renewal (up to 15 s). When the counter does not change (the collector waits or died), the mount does no more extra renewals. A mount of a store at a URL does not read `gc/state` this way, because each read is a paid request.
+A mount of a store in a folder reads `gc/state` at each `poll` (2 s). When a round runs and the counter changes, the mount renews its lease at its next two reads. Thus steps 2 and 7 of a round beside the mount end in approximately two `poll`. They do not wait for the next fixed renewal (up to 15 s). When the counter does not change (the collector waits or died), the mount does no more extra renewals. A mount of a store at a URL does not read `gc/state` in this way, because each read is a paid request.
 
 **A new writer** creates its lease first, then reads `gc/state`, then lists packs.
 

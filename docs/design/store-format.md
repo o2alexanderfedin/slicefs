@@ -1095,8 +1095,8 @@ does not change.
   The client that waits reads the file, prints the lines and removes the
   file. Then it exits with the status of a single mount. When the client of
   a joined mount has ended, the store process unmounts that mount. Each
-  second, it looks whether the client still runs. Then it writes no `.end`.
-  The end goes to the log of the store process.
+  second, it examines whether the client still runs. In this case, the store
+  process writes no `.end` file. The end goes to the log of the store process.
 - A request and a reply are JSON with `schema` 1. The server reads at most
   1 MiB of a request (`MAX_BODY`). No request file and no reply file is
   synced: they are not durable state.
