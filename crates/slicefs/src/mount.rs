@@ -1153,6 +1153,9 @@ pub(crate) fn start_in<A: MountServices>(
     // The lock is declared before everything else of the mount, so on an
     // error below (`?`) it drops after it.
     let reader_lock: Option<header::StoreLock>;
+    // D4(d): the name of the branch that this join opens writable, reserved in
+    // the host to the end of the start (after `register`).
+    let mut reserved: Option<crate::store_host::Reservation> = None;
     let meta_cache_size = args.meta_cache_size.unwrap_or(NODE_CACHE_BYTES);
     let mut held_ref: Option<String> = None;
     // A mount of one fixed commit (a tag or a pin): the kernel may keep all
@@ -1250,14 +1253,14 @@ pub(crate) fn start_in<A: MountServices>(
                     temp = Some(info.clone());
                 }
                 // D4(d) (PD-17): one writable mount per root. A branch that the
-                // store process serves writable is refused here, before the
-                // branch open, so the refusal changes nothing in the store; also
-                // with `--force-takeover` (the process never takes the lease
-                // from itself). The lease stays the fence of other machines.
-                if let HostRole::Joined(h) = &host
-                    && let Err(e) = h.check_not_writable(&branch)
-                {
-                    return Err(e.into());
+                // store process serves writable, or that another join starts
+                // writable now, is refused here, before the branch open, so the
+                // refusal changes nothing in the store; also with
+                // `--force-takeover` (the process never takes the lease from
+                // itself). The name stays reserved to the end of this start.
+                // The lease stays the fence of other machines.
+                if let HostRole::Joined(h) = &host {
+                    reserved = Some(h.reserve_writable(&branch)?);
                 }
                 // A branch that is not in the store is made by this mount: its name
                 // must not have a reserved prefix, and is refused before the open
@@ -1526,6 +1529,9 @@ pub(crate) fn start_in<A: MountServices>(
             return Err(format!("cannot start the request thread: {e}").into());
         }
     }
+    // The root is in the registry: its entry now refuses a second writable
+    // mount of the branch.
+    drop(reserved);
     Ok(started)
 }
 

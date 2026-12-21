@@ -156,6 +156,9 @@ struct Registry {
     ended: bool,
     next_key: u64,
     joins: u64,
+    /// The engine names of the branches that a join opens writable now, from
+    /// the check of D4(d) to the end of its start ([`StoreHost::reserve_writable`]).
+    starting: Vec<String>,
 }
 
 struct Entry {
@@ -294,13 +297,23 @@ impl StoreHost {
     }
 
     /// D4(d) (PD-17): `Err` with the refusal text when a writable root of the
-    /// branch with the engine name `name` is in the registry. A read-only
-    /// root of the same branch does not count.
-    pub(crate) fn check_not_writable(&self, name: &str) -> Result<(), String> {
-        match self.reg().roots.iter().find(|e| e.writable && e.name.as_deref() == Some(name)) {
-            Some(e) => Err(already_writable_text(name, e.mountpoint.as_deref())),
-            None => Ok(()),
+    /// branch with the engine name `name` is in the registry, or a join
+    /// starts it writable now. A read-only root of the same branch does not
+    /// count. Else the name is reserved for the caller until the returned
+    /// [`Reservation`] drops (the caller holds it to the end of its start,
+    /// after [`Self::register`]): two joins of one branch at the same time
+    /// cannot both pass the check, so the process never takes the lease from
+    /// itself, also with `--force-takeover` (WR-03 of the Phase 60 review).
+    pub(crate) fn reserve_writable(&self, name: &str) -> Result<Reservation, String> {
+        let mut r = self.reg();
+        if let Some(e) = r.roots.iter().find(|e| e.writable && e.name.as_deref() == Some(name)) {
+            return Err(already_writable_text(name, e.mountpoint.as_deref()));
         }
+        if r.starting.iter().any(|n| n == name) {
+            return Err(already_writable_text(name, None));
+        }
+        r.starting.push(name.to_owned());
+        Ok(Reservation { host: self.clone(), name: name.to_owned() })
     }
 
     /// The mount points and session stops of the joined roots.
@@ -492,6 +505,23 @@ impl StoreHost {
             drop(self.inner.server.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
             drop(self.inner.mounted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
             self.inner.ended.notify_all();
+        }
+    }
+}
+
+/// The name of a branch that a join opens writable ([`StoreHost::reserve_writable`]).
+/// Its drop frees the name; the root is in the registry by then, or its
+/// start failed.
+pub(crate) struct Reservation {
+    host: StoreHost,
+    name: String,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut r = self.host.reg();
+        if let Some(i) = r.starting.iter().position(|n| *n == self.name) {
+            r.starting.swap_remove(i);
         }
     }
 }
@@ -924,6 +954,34 @@ mod tests {
         assert_eq!(host.roots(), 1);
         write_file(&a.fs, "still.txt", b"a writes");
         assert_eq!(read_file(&a.fs, "still.txt").as_deref(), Some(&b"a writes"[..]));
+        end(a);
+    }
+
+    /// WR-03 of the Phase 60 review: while one join of branch b is in its
+    /// start (it holds the reservation, it has no registry entry yet), a
+    /// second join of b is refused before its branch open, also with
+    /// `--force-takeover`; nothing takes the lease of b. When the first start
+    /// ends (its reservation drops), b can be mounted writable.
+    #[test]
+    fn a_join_of_a_branch_that_another_join_starts_is_refused() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        let first = host.reserve_writable("b").expect("the first join reserves b");
+        assert!(host.reserve_writable("b").is_err(), "a second reservation of b is refused");
+        let want = "root b is already mounted writable at a mount point that is starting now by the store process of this store; a root has one writable mount. Unmount it first, or mount a tag of it, or mount it with --read-only";
+        for force_takeover in [false, true] {
+            let args = StartArgs { force_takeover, ..branch("b") };
+            let err = start_in(&app, &store, &args, None, HostRole::Joined(&host), &crate::mount::print_sink()).err().expect("refused").to_string();
+            assert_eq!(err, want, "force_takeover {force_takeover}");
+        }
+        assert_eq!(writer_of(&app, &store, "b"), None, "nobody took a lease of b");
+        drop(first);
+        let b = start_in(&app, &store, &branch("b"), None, HostRole::Joined(&host), &crate::mount::print_sink()).expect("b mounts after the first start ended");
+        assert_eq!(host.reserve_writable("b").err().as_deref().map(|e| e.starts_with("root b is already mounted writable")), Some(true), "the registry entry of b refuses now");
+        assert_eq!(host.roots(), 2);
+        end(b);
         end(a);
     }
 
