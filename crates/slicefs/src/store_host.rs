@@ -330,6 +330,11 @@ impl StoreHost {
         Ok(Reservation { host: self.clone(), name: name.to_owned() })
     }
 
+    /// True after [`Self::begin_stop`].
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.reg().stopping
+    }
+
     /// The signal stop of the store process (WR-04 of the Phase 60 review):
     /// from now on the host takes no join ([`Self::accept`] and
     /// [`Self::register`] refuse with [`ending_text`]), and a join that has no
@@ -1063,6 +1068,7 @@ mod tests {
         assert_eq!(err, ending_text(&store), "a join in its start is refused at its registry entry");
         assert_eq!(writer_of(&app, &store, "b"), None, "the refused root gave its lease back");
         assert!(!host.set_session(a.host_key().unwrap(), PathBuf::from("/m/a"), SessionStop::new().unwrap()), "no session is kept after the stop");
+        assert!(host.is_stopping(), "the mount that is made after the stop ends at its ready step");
         assert_eq!(host.roots(), 1);
         end(a);
     }

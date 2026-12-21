@@ -2341,6 +2341,13 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             }
         };
         let client_gone = move || !crate::unmount::runs(i32::try_from(client_pid).unwrap_or(-1));
+        // WR-04: a signal that stops the store process after `set_session`
+        // but before the mount is made: the unmount of the signal stop found
+        // no mount, so the mount ends here, when it is made.
+        let stopping = {
+            let host = host.clone();
+            move || host.is_stopping()
+        };
         // WR-05: after the answer, the client is watched while the session
         // serves. When it ends (killed, or a signal before its handler), the
         // store process unmounts this mount point and ends the session, as the
@@ -2374,10 +2381,12 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             let shutdown = crate::stop::StopSignal::with_clock(started.fs.clock());
             let line = fskit_mounted_line(&mountpoint, self.backend, self.fuse_t_version);
             let mp = mountpoint.clone();
+            let stopping = stopping.clone();
             let on_mounted = move || {
-                // PD-15: the client is gone: the unmount ends the session (the
-                // watcher sees it and ends the server); no `.end`.
-                if client_gone() {
+                // PD-15: the client is gone, or (WR-04) a signal stops the store
+                // process: the unmount ends the session (the watcher sees it and
+                // ends the server); no `.end`.
+                if client_gone() || stopping() {
                     crate::unmount::try_soft_unmount(&mp);
                 } else {
                     answer_mounted(line);
@@ -2389,9 +2398,10 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         let served = {
             let mut ready = || {
                 let Some(answer) = answer_at_ready.take() else { return };
-                // PD-15: the client that waits for this mount is gone: end
-                // the session at once; no `.end` (nobody reads it).
-                if client_gone() {
+                // PD-15: the client that waits for this mount is gone, or
+                // (WR-04) a signal stops the store process: end the session at
+                // once; no `.end`.
+                if client_gone() || stopping() {
                     stop.stop();
                     crate::unmount::try_soft_unmount(&mountpoint);
                     return;
@@ -2437,7 +2447,10 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         if let Some(r) = take(&responder) {
             lock.release();
             let notes = lines.into_iter().map(|l| l.text).filter(|t| t != UNMOUNTED_LINE).collect();
-            let gone = || format!("the client of this mount (pid {client_pid}) ended before the mount was made; the store process ended the mount");
+            let gone = || match host.is_stopping() {
+                true => crate::store_host::ending_text(&self.store),
+                false => format!("the client of this mount (pid {client_pid}) ended before the mount was made; the store process ended the mount"),
+            };
             return r.answer(Err(error.unwrap_or_else(gone)), notes);
         }
         // WR-05: the client is gone; nobody reads a `.end`. The end goes to
@@ -3895,6 +3908,34 @@ mod join_tests {
         let ctl_dir = host.dir().to_path_buf();
         let ends: Vec<_> = std::fs::read_dir(&ctl_dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".end")).collect();
         assert!(ends.is_empty(), "no .end is written");
+        destroy(&a);
+        a.stop();
+    }
+
+    /// A serve step in which a signal stops the store process after the
+    /// session stop is kept and before the mount is made (WR-04).
+    fn signal_before_ready(started: &mut Started, _mp: &Path, _n: usize, _stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+        let (sessions, _) = started.host().expect("a joined root").begin_stop();
+        assert_eq!(sessions.len(), 1, "the signal stop sees the session of the join");
+        ready();
+        destroy(started);
+        Ok(())
+    }
+
+    /// WR-04 of the Phase 60 review: a signal that stops the store process
+    /// between the keep of the session and the mount (the unmount of the
+    /// signal stop finds no mount yet) ends the mount at its ready step; the
+    /// client gets the text of a store process that ends, not a mount.
+    #[test]
+    fn a_signal_before_the_mount_is_made_ends_the_join() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host(&app, &store, signal_before_ready);
+        let host = a.host().cloned().unwrap();
+        let (start, end) = join(&app, &store, &dir.path().join("mp"), MountRoot { branch: Some("b".into()), ..MountRoot::default() });
+        assert!(!start.iter().any(|l| l.text.starts_with("SliceFS mounted")), "no mounted line: {start:?}");
+        assert_eq!(end.map(|_| ()), Err(crate::store_host::ending_text(&store)));
+        assert_eq!(host.roots(), 1, "no root of the join stays");
         destroy(&a);
         a.stop();
     }
