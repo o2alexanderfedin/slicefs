@@ -4,17 +4,17 @@ milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 60
 current_phase_name: "Several mounts: one process, per-root gate, log and lock"
-status: planning
-stopped_at: Phase 59 merged (PR #737)
-last_updated: "2026-12-20T06:14:31.455Z"
-last_activity: 2026-12-20
-last_activity_desc: Phase 59 merged into develop (PR #737); Phase 60 planning next
-state_head: a551af761d7a6f0e2f47b98bb709b7d4e8df9618
+status: executing
+stopped_at: Completed 60-01-PLAN.md
+last_updated: "2026-12-21T04:08:41.508Z"
+last_activity: 2026-12-21
+last_activity_desc: "60-01 done (ctl Op::Mount, Responder, per-mount lock and end files, ctl::join)"
+state_head: 30a0e7033b4e0408f9b80eff31948d1b1b7c0153
 progress:
   total_phases: 6
   completed_phases: 4
-  total_plans: 25
-  completed_plans: 25
+  total_plans: 33
+  completed_plans: 26
   percent: 67
 ---
 
@@ -29,10 +29,11 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 
 ## Current Position
 
-Phase: 60 (Several mounts, part 1) — PLANNING
-Plan: none yet (research + plan next)
-Status: Phases 62, 57, 58, 59 merged into develop; Phase 59 = PR #737 (closed #160, #164; CI flake #738 filed)
-Last activity: 2026-12-20 — 59-04 done (docs-check index in CI, 13-page guide index, README guide and Report a bug links, bug form link; GUIDE-05); 59-03 done (troubleshooting.md with a CI-checked fact table, reporting-bugs.md, config.md trace bullet; GUIDE-03, GUIDE-04); 59-02 done (quick-start.md checked on Linux FUSE in run.sh quick-start, all and smoke; GUIDE-01); 59-01 done (commands.md checked against --help in CI; GUIDE-02)
+Phase: 60 (Several mounts, part 1) — EXECUTING
+Current Plan: 2
+Total Plans in Phase: 8
+Status: 60-01 done (ctl protocol: Op::Mount, Responder, mount-<id>.lock/.end, ctl::join, prepare keeps live mount locks)
+Last activity: 2026-12-21 — 60-01 done; 60-02 (store process tracer) next
 
 
 ## Performance Metrics
@@ -120,6 +121,7 @@ Last activity: 2026-12-20 — 59-04 done (docs-check index in CI, 13-page guide 
 | Phase 59 P02 | 25min | 3 tasks | 3 files |
 | Phase 59 P03 | 35min | 3 tasks | 5 files |
 | Phase 59 P04 | 20min | 2 tasks | 6 files |
+| Phase 60 P01 | 35min | 2 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -335,8 +337,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-20T06:14:30.994Z
-Stopped at: Completed 59-04-PLAN.md
+Last session: 2026-12-21T04:08:40.892Z
+Stopped at: Completed 60-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
