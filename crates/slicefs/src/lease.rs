@@ -226,12 +226,16 @@ impl RenewThread {
     }
 
     /// [`start`](Self::start), and the thread also answers a collector round
-    /// that runs (#741): each `cs.tuning().poll` it reads `gc/state`, and
-    /// while a round runs it renews at once. Steps 2 and 7 of a round wait for
-    /// a change of this lease, so a round beside this mount then takes about
-    /// two `poll`, not two renew times (up to 15 s each). The read costs one
-    /// call of the backend each `poll`: a mount of a store in a folder uses
-    /// it, a mount of a store at a URL (paid requests) does not.
+    /// that runs (#741): each `cs.tuning().poll` it reads `gc/state`, and after
+    /// each new counter of a round that runs it renews at the next two looks
+    /// ([`Answer`]). Steps 2 and 7 of a round wait for a change of this lease,
+    /// so a round beside this mount then takes about two `poll`, not two
+    /// renew times (up to 15 s each). The extra renewals are bounded: two for
+    /// each swap of `gc/state` (a live collector swaps it at its steps and at
+    /// most each `renew` while it waits); a collector that died swaps it no
+    /// more. The read costs one call of the backend each `poll`: a mount of a
+    /// store in a folder uses it, a mount of a store at a URL (paid requests)
+    /// does not.
     pub fn start_answering(cs: Arc<ChunkStore>, branch: String, sink: Sink) -> RenewThread {
         let (every, poll) = (cs.tuning().renew_every(), cs.tuning().poll);
         Self::spawn(cs, branch, sink, lost_text, every, Some(poll))
@@ -295,19 +299,50 @@ impl Drop for RenewThread {
     }
 }
 
-/// Renews every `every`. With `answer`, it also looks each `answer` whether a
-/// collector round runs, and then renews at once ([`RenewThread::start_answering`]).
-/// An error of that look is no reason to renew: the next fixed renewal comes.
+/// When the renew thread of a mount answers a collector round
+/// ([`RenewThread::start_answering`]): at the next two looks after each new
+/// counter of `gc/state` of a round that runs. Two, because the first renewal
+/// can come just before step 2 of the round lists the leases; step 2 then
+/// waits for the second one. A counter that does not change (a collector that
+/// waits, or that died with its owner left in `gc/state`) gives no more
+/// renewals.
+#[derive(Debug, Default)]
+struct Answer {
+    seen: Option<u64>,
+    left: u8,
+}
+
+impl Answer {
+    /// The look of one tick: `seq` is the counter of the round that runs, or
+    /// `None`. True when the thread renews now.
+    fn due(&mut self, seq: Option<u64>) -> bool {
+        if seq != self.seen {
+            self.seen = seq;
+            self.left = if seq.is_some() { 2 } else { 0 };
+        }
+        let due = self.left > 0;
+        self.left = self.left.saturating_sub(1);
+        due
+    }
+}
+
+/// Renews every `every`. With `answer`, it also looks each `answer` at
+/// `gc/state`, and renews when [`Answer::due`] says so. An error of that look
+/// is no reason to renew: the next fixed renewal comes.
 fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, answer: Option<Duration>, stop: &StopSignal, sink: &dyn Fn(&str), lost: fn(&str) -> String) {
     let clock = cs.clock();
     let mut failing = false;
     let mut renewed = clock.now();
+    let mut answering = Answer::default();
     loop {
         let left = every.saturating_sub(clock.now().saturating_sub(renewed));
         if stop.wait(answer.map_or(left, |a| left.min(a))) {
             return;
         }
-        if clock.now().saturating_sub(renewed) < every && !(answer.is_some() && cs.collector_runs().unwrap_or(false)) {
+        // The look comes at each tick, also when the fixed renewal is due, so
+        // that each new counter is seen.
+        let asked = answer.is_some() && cs.collector_seq().is_ok_and(|seq| answering.due(seq));
+        if clock.now().saturating_sub(renewed) < every && !asked {
             continue;
         }
         renewed = clock.now();
@@ -364,6 +399,20 @@ fn renew_views_loop(following: &crate::follow::Following, name: &str, every: Dur
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// CR-02 of the Phase 60 review (#741): the renew thread answers each new
+    /// counter of a round two times, and no more while the counter stays (a
+    /// collector that waits or died); no round, no answer.
+    #[test]
+    fn the_answer_to_a_round_is_bounded() {
+        let mut a = Answer::default();
+        assert!(!a.due(None), "no round");
+        assert!(a.due(Some(7)) && a.due(Some(7)), "two answers to a new counter");
+        assert!((0..100).all(|_| !a.due(Some(7))), "no more answers while the counter stays");
+        assert!(a.due(Some(8)) && a.due(Some(8)) && !a.due(Some(8)), "two answers to the next counter");
+        assert!(!a.due(None), "the round ended");
+        assert!(a.due(Some(8)), "a new round with the same counter value counts as new");
+    }
 
     #[test]
     fn a_time_reads_in_the_unit_that_fits() {

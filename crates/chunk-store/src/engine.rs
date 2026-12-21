@@ -812,15 +812,15 @@ impl ChunkStore {
         self.with_writer(|w| w.renew())
     }
 
-    /// True when a collector round of the engine runs now on the store of
-    /// this writer ([`storage_engine::Writer::collector_runs`]). False for a
-    /// front over a reader or a hash-only front: they have no writer lease
-    /// that a round waits for.
-    pub fn collector_runs(&self) -> Result<bool> {
+    /// The counter of the collector round that runs now on the store of this
+    /// writer, `None` when no round runs ([`storage_engine::Writer::collector_seq`]).
+    /// `None` for a front over a reader or a hash-only front: they have no
+    /// writer lease that a round waits for.
+    pub fn collector_seq(&self) -> Result<Option<u64>> {
         assert_none_at_least(Rank::Store);
         match &self.engine {
-            Engine::Write(_) => self.with_writer(|w| w.collector_runs()),
-            Engine::Read(_) | Engine::HashOnly(_) => Ok(false),
+            Engine::Write(_) => self.with_writer(|w| w.collector_seq()),
+            Engine::Read(_) | Engine::HashOnly(_) => Ok(None),
         }
     }
 
