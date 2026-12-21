@@ -30,7 +30,7 @@
 ### Several mounts of one store (#92)
 
 - [ ] **MULTI-01**: Roots A and B of one store can be mounted at the same time, served by one process. Writes in both are correct, and a file written in both is stored once.
-- [ ] **MULTI-02**: A commit of root A does not stop writes to root B.
+- [x] **MULTI-02**: A commit of root A does not stop writes to root B.
 - [ ] **MULTI-03**: A GC while both roots are mounted frees nothing that either root uses.
 - [ ] **MULTI-04**: After a crash with both roots mounted, each root replays its own write log and has its own state.
 - [x] **MULTI-05**: A second writable mount of the same root fails with a clear message. A read-only mount of a snapshot runs next to the writable mounts.
@@ -77,7 +77,7 @@
 | GUIDE-04 | Phase 59 | Complete |
 | GUIDE-05 | Phase 59 | Complete |
 | MULTI-01 | Phase 60 | Pending |
-| MULTI-02 | Phase 60 | Pending |
+| MULTI-02 | Phase 60 | Complete |
 | MULTI-05 | Phase 60 | Complete |
 | MULTI-03 | Phase 61 | Pending |
 | MULTI-04 | Phase 61 | Pending |

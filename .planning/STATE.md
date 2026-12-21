@@ -4,18 +4,18 @@ milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 60
 current_phase_name: "Several mounts: one process, per-root gate, log and lock"
-current_plan: 5
+current_plan: 6
 status: executing
-stopped_at: Completed 60-04-PLAN.md
-last_updated: "2026-12-21T05:48:09.120Z"
+stopped_at: Completed 60-05-PLAN.md
+last_updated: "2026-12-21T06:34:49.508Z"
 last_activity: 2026-12-21
-last_activity_desc: "60-04 done (MULTI-05: one writable mount per root, root commit with no ref refused beside several roots; run.sh multi-mount PASS)"
-state_head: bae504e4b7138e6d0ab7dd8698ea29ec4bfb0b4b
+last_activity_desc: "60-05 done (MULTI-02 on the manual clock; GC guard by timer and by request; read-only mount alone counted; run.sh multi-mount PASS)"
+state_head: 16374fe63ed35053716d1751614871bb15f98138
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 33
-  completed_plans: 29
+  completed_plans: 30
   percent: 67
 ---
 
@@ -31,10 +31,10 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 60 (Several mounts, part 1) — EXECUTING
-Current Plan: 5
+Current Plan: 6
 Total Plans in Phase: 8
-Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0); 60-03 done (join contract: start/end lines, D3 store options, --read-only joins, races, older release, host checks, unmount --store of one mount; run.sh multi-mount PASS); 60-04 done (MULTI-05 registry check, D4(a) commit routing; run.sh multi-mount PASS)
-Last activity: 2026-12-21 — 60-04 done; 60-05 (MULTI-02 proof, GC guard) next
+Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0); 60-03 done (join contract: start/end lines, D3 store options, --read-only joins, races, older release, host checks, unmount --store of one mount; run.sh multi-mount PASS); 60-04 done (MULTI-05 registry check, D4(a) commit routing; run.sh multi-mount PASS); 60-05 done (MULTI-02 tests, GC guard, read-only mount alone counted; run.sh multi-mount PASS)
+Last activity: 2026-12-21 — 60-05 done; 60-06 (stored once) next
 
 
 ## Performance Metrics
@@ -126,6 +126,7 @@ Last activity: 2026-12-21 — 60-04 done; 60-05 (MULTI-02 proof, GC guard) next
 | Phase 60 P02 | 95min | 2 tasks | 8 files |
 | Phase 60 P03 | 120min | 3 tasks | 11 files |
 | Phase 60 P04 | 45min | 2 tasks | 5 files |
+| Phase 60 P05 | 75min | 3 tasks | 9 files |
 
 ## Accumulated Context
 
@@ -258,6 +259,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 60]: 60-03: unmount --store waits for the per-mount lock and not for the store process while it serves other mounts
 - [Phase 60]: 60-04: the MULTI-05 registry check runs in start_in after resolve and before the branch open; only writable entries match
 - [Phase 60]: 60-04: root commit with no ref is refused while two or more roots of any kind are mounted
+- [Phase 60]: 60-05: one count of roots on this machine (ctl::roots_here: live per-mount locks, records while mounted.lock is live) for the timer guard and slicefs gc; an unreadable ctl/ refuses
+- [Phase 60]: 60-05: a --read-only mount alone holds its own ctl/mount-<id>.lock and record (no prepare), so the GC guards count it
+- [Phase 60]: 60-05: a --read-only mount beside the private host of an embedding program runs alone (typed NoMoreMounts)
 
 ### Pending Todos
 
@@ -351,8 +355,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-21T05:48:08.357Z
-Stopped at: Completed 60-04-PLAN.md
+Last session: 2026-12-21T06:34:48.580Z
+Stopped at: Completed 60-05-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
