@@ -59,6 +59,11 @@ wait_exit(){ local pid=$1 secs=$2 name=$3
   if [ $rc = 0 ]; then echo "  $name-status: ok"; else fail "$name-status (status $rc)"; fi; }
 # wait_gone DIR: wait up to 10 s until DIR is no mount point.
 wait_gone(){ for i in $(seq 20); do mountpoint -q $1 || return 0; sleep .5; done; fail "mountpoint-gone $1"; }
+# wait_line NAME LOG LINE: wait up to 5 s until LOG has LINE as a whole line.
+# The joined client prints its line after the mount point appears.
+wait_line(){ local name=$1 log=$2 line=$3
+  for i in $(seq 10); do grep -qx -- "$line" $log && { echo "  $name: ok"; return; }; sleep .5; done
+  fail "$name (no line '$line' after 5 s)"; cat $log; }
 # fuse_fds PID: the count of /dev/fuse links in /proc/PID/fd.
 fuse_fds(){ local n=0 l; for f in /proc/$1/fd/*; do l=$(readlink "$f" 2>/dev/null) && [ "$l" = /dev/fuse ] && n=$((n + 1)); done; echo $n; }
 sum(){ sha256sum < "$1" | cut -d' ' -f1; }
@@ -78,7 +83,7 @@ echo "  fuse fds: process A $FA, process B $FB"
 if [ "$FA" -ge 2 ]; then echo "  a-fuse-fds: ok"; else fail "a-fuse-fds ($FA)"; fi
 if [ "$FB" = 0 ]; then echo "  b-fuse-fds: ok"; else fail "b-fuse-fds ($FB)"; fi
 if kill -0 $PB 2>/dev/null; then echo "  b-runs: ok"; else fail b-runs; fi
-step b-joined-line 5 grep -q "^SliceFS mounted at $R/b\$" $R/b.log
+wait_line b-joined-line $R/b.log "SliceFS mounted at $R/b"
 
 # 2. Different files in each mount.
 for m in a b; do
@@ -110,7 +115,7 @@ wait_mounted $R/ro $R/ro.log
 FA=$(fuse_fds $PA)
 echo "  fuse fds: process A $FA (with the read-only mount)"
 if [ "$FA" -ge 3 ]; then echo "  ro-joined-fuse-fds: ok"; else fail "ro-joined-fuse-fds ($FA)"; fi
-step ro-joined-line 5 grep -q "^SliceFS mounted at $R/ro\$" $R/ro.log
+wait_line ro-joined-line $R/ro.log "SliceFS mounted at $R/ro"
 want=$(sum $R/a-small.src); got=$(timeout -s KILL 20 sha256sum < $R/ro/small-a.bin | cut -d' ' -f1)
 if [ "$want" = "$got" ]; then echo "  ro-shows-a-commit: ok"; else fail "ro-shows-a-commit (want $want got $got)"; fi
 step ro-no-write 5 bash -c "! touch $R/ro/new.txt 2>/dev/null"
