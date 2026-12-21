@@ -183,6 +183,14 @@ and `slicefs mount --help`.
   memory for one file stays bounded.
 - A panic in one root stops the store process, and thus every root of the
   store. At the next mount, each root replays its own write log.
+- A crash of the store process (for example `kill -9`) ends all its mounts.
+  At the next mount, each root replays its own write log. A root does not
+  replay the write log of a different root. A GC between the crash and the
+  next mount of a root does not cause a loss of data from the write log of
+  that root. The replay needs only the head of the branch and the write log.
+  A later `slicefs mount` that joined the store process ends with an error
+  when the store process ends. On Linux, run `umount -l` on its mount point
+  before the next mount at that mount point.
 - `slicefs unmount` of the first mount point needs `--store` while other
   roots run. Without it, the command waits 30 s for the end of the store
   process.

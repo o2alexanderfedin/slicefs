@@ -38,6 +38,16 @@
 #    mount; `slicefs gc` exits 0, and the read-only mount reads its file
 #    after it. (c) Two --read-only mounts of main alone: `slicefs gc` exits 0,
 #    and both read the file after it.
+# 6. A crash of the store process with two roots (plan 61-04, MULTI-04, R6).
+#    A (main) and B (b2, joined) run with --commit-interval 0 (no timed
+#    commit, so the data stays in the write logs); each gets a 4 MiB file
+#    with dd conv=fsync. kill -9 of the store process: client B ends within
+#    10 s with a non-zero status and says that the store process ended;
+#    umount -l of both mount points. B alone (the new store process) replays
+#    the write log of b2 only; `slicefs gc` exits 0 while B runs (it ends the
+#    dead lease of main); A joins and replays the write log of main only.
+#    Each fsynced file and every file of steps 2 and 5 (a) reads back
+#    (sha256), scrub exits 0, and both unmount with status 0.
 # Both mounts start in this shell, so they are in one mount namespace. Every
 # wait has a bound; no step waits longer than 60 s. The last line is
 # "RESULT multi-mount: PASS" or "RESULT multi-mount: FAIL".
@@ -267,4 +277,53 @@ step ro-2-unmount 15 $B unmount --store $R/store $R/ro2
 wait_exit $PR2 30 ro-2; PR2=
 wait_gone $R/ro2
 step gc-runs-no-mount 60 $B gc $R/store
+
+# 6. A crash of the store process with two roots (plan 61-04).
+$B mount --store $R/store --commit-interval 0 $R/a </dev/null > $R/crash-a.log 2>&1 &
+PA=$!
+wait_mounted $R/a $R/crash-a.log
+SLICEFS_BRANCH=b2 $B mount --store $R/store --commit-interval 0 $R/b </dev/null > $R/crash-b.log 2>&1 &
+PB=$!
+wait_mounted $R/b $R/crash-b.log
+for m in a b; do
+  step crash-$m-write 30 bash -c "head -c 4194304 /dev/urandom > $R/crash-$m.src && dd if=$R/crash-$m.src of=$R/$m/crash-$m.bin bs=1M conv=fsync status=none"
+done
+kill -9 $PA; wait $PA 2>/dev/null; PA=
+for i in $(seq 20); do kill -0 $PB 2>/dev/null || break; sleep .5; done
+if kill -0 $PB 2>/dev/null; then fail "crash-two-roots (client B still runs 10 s after the kill)"; kill -9 $PB; wait $PB 2>/dev/null
+else
+  wait $PB; rc=$?
+  if [ $rc != 0 ] && grep -q "the store process of $R/store ended before this mount ended; the next mount of this root replays its write log" $R/crash-b.log; then echo "  crash-two-roots: ok"; else fail "crash-two-roots (client B status $rc)"; cat $R/crash-b.log; fi
+fi
+PB=
+umount -l $R/a 2>/dev/null; umount -l $R/b 2>/dev/null
+wait_gone $R/a; wait_gone $R/b
+# B first, alone: it becomes the store process and replays the log of b2 only.
+SLICEFS_BRANCH=b2 $B mount --store $R/store --commit-interval 0 $R/b </dev/null > $R/crash-b-again.log 2>&1 &
+PB=$!
+wait_mounted $R/b $R/crash-b-again.log
+grep '^Replayed ' $R/crash-b-again.log | sed 's/^/  /'
+if grep -q '^Replayed [0-9]* request(s) from the write log of the branch b2 (' $R/crash-b-again.log && ! grep -q 'of the branch main (' $R/crash-b-again.log; then echo "  b-replays-own-log: ok"; else fail b-replays-own-log; cat $R/crash-b-again.log; fi
+if check_sum b/crash-b.bin $R/crash-b.src $R/b/crash-b.bin; then echo "  crash-b-sha: ok"; else fail crash-b-sha; fi
+# A GC between the crash and the remount of A: it ends the dead lease of main.
+gc_runs crash-gc-then-a
+grep '^gc: ' $R/gc-crash-gc-then-a.log | sed 's/^/  /'
+# A joins the store process of B and replays the log of main only.
+$B mount --store $R/store --commit-interval 0 $R/a </dev/null > $R/crash-a-again.log 2>&1 &
+PA=$!
+wait_mounted $R/a $R/crash-a-again.log
+wait_line a-joined-again $R/crash-a-again.log "SliceFS mounted at $R/a"
+grep '^Replayed ' $R/crash-a-again.log | sed 's/^/  /'
+if grep -q '^Replayed [0-9]* request(s) from the write log of the branch main (' $R/crash-a-again.log && ! grep -q 'of the branch b2 (' $R/crash-a-again.log; then echo "  a-replays-own-log: ok"; else fail a-replays-own-log; cat $R/crash-a-again.log; fi
+if check_sum a/crash-a.bin $R/crash-a.src $R/a/crash-a.bin; then echo "  crash-a-sha: ok"; else fail crash-a-sha; fi
+check_files a $R/a
+check_files b $R/b
+if check_writes $R/b; then echo "  crash-b-writes: ok"; else fail crash-b-writes; fi
+step crash-scrub 60 $B scrub $R/store
+step crash-a-unmount 15 $B unmount --store $R/store $R/a
+wait_exit $PA 10 crash-a; PA=
+wait_gone $R/a
+step crash-b-unmount 15 $B unmount --store $R/store $R/b
+wait_exit $PB 30 crash-b; PB=
+wait_gone $R/b
 finish
