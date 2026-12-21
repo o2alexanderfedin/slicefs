@@ -282,7 +282,9 @@ if mnt $R/sfo $R/mfw --branch w --local-dir $R/lfw --commit-interval 0; then
   WP=$MP
   cp $R/fo1.bin $R/mfw/big; echo one > $R/mfw/a; sync
   if timeout -s KILL 60 $B root commit $R/sfo -m first >$R/fo.commit 2>&1; then
-    if mnt $R/sfo $R/mfr --read-only --branch w --follow-interval 2; then
+    # A joined mount runs on the pools of the store process and prints no
+    # Workers line, so it gets no --workers.
+    if SLICEFS_WORKERS= mnt $R/sfo $R/mfr --read-only --branch w --follow-interval 2; then
       FP=$MP
       if fwait 10 bash -c "[ \"\$(cat $R/mfr/a 2>/dev/null)\" = one ]"; then
         exec 3<$R/mfr/big   # opened on the first commit, nothing read yet
