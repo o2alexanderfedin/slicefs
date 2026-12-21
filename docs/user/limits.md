@@ -154,13 +154,41 @@ and `slicefs mount --help`.
 
 ### Mounts and refs
 
-- One mount per store at a time on one machine
-  ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). A second
-  mount of the same store on the same machine is refused while a mount runs.
-  The lock is a `flock` on the file `ctl/mounted.lock`. A `--read-only` mount
-  does not take this lock. On all machines, the lease of the branch is the
-  only fence of a writer. A second writer of the same branch is refused with
-  the busy text of the lease. There is one exception.
+- One store process per store on one machine
+  ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). The first
+  mount of a store becomes the store process. It holds the `flock` on the
+  file `ctl/mounted.lock`. A later mount of the same store joins it. The
+  store process serves at most 64 mounts. Each mount has its own root, and a
+  branch has one writable mount. On all machines, the lease of the branch is
+  the only fence of a writer. A second writer of the same branch is refused
+  with the busy text of the lease.
+- The first mount sets the options of the whole store: all options except
+  the root, `--read-only` and the mount point. A later mount with another
+  value for one of these options is refused.
+- While more than one root of a store is mounted on this machine, no GC
+  runs: not by the timer and not by `slicefs gc`. This stays until a later
+  release. The count is only for this machine. A collector on another
+  machine still runs. There, the protocol of the store engine (leases, holds
+  and noted hits) keeps the data of each root.
+- A file that two roots write is stored one time only after the data of the
+  first root is durable (after its commit or an `fsync`). A file that is
+  only in the memory of the first root can be stored two times. A later GC
+  removes the copy.
+- The memory of the store process increases with the number of roots. Each
+  root has its own dirty budget, metadata cache and index of places. The
+  memory for one file stays bounded.
+- A panic in one root stops the store process, and thus every root of the
+  store. At the next mount, each root replays its own write log.
+- `slicefs unmount` of the first mount point needs `--store` while other
+  roots run. Without it, the command waits 30 s for the end of the store
+  process.
+- A `--read-only` mount with no store process runs alone in its own process.
+  It holds its own lock file in `ctl/`, thus the GC guard (the check that
+  stops GC while more than one root is mounted) counts it. When it cannot
+  make that file, it prints a note that the guard does not count it. A
+  read-only mount that a program that embeds SliceFS starts through
+  `start()` is not counted.
+- There is one exception to the store process.
   A store that this release can only read (it has a `ro_compat` flag that this
   release does not know) mounts read-only with a shared `flock` on the store
   folder. Thus two such mounts can run at the same time. Such a mount writes

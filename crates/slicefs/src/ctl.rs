@@ -1954,7 +1954,8 @@ mod tests {
         let started = crate::mount::start(&app, &store, &crate::mount::StartArgs::default(), None).expect("start");
         let before = listing(&store.join(CTL_DIR));
         let err = send(&app, &store, mount_op(3)).unwrap_err().to_string();
-        assert_eq!(err, format!("this mount of {} does not add mounts", store.display()));
+        assert_eq!(err, no_more_mounts(&store));
+        assert_eq!(no_more_mounts(Path::new("/s")), "this mount of /s does not add mounts");
         assert_eq!(listing(&store.join(CTL_DIR)), before, "no file of a new mount");
         assert_eq!(mount_records(&app, &store).unwrap().len(), 1, "one record: the mount itself");
         assert!(started.fs.shutdown(), "the final commit works");
@@ -2165,9 +2166,10 @@ mod tests {
             r.answer(Err(format!("request {id} does not parse: unknown variant `mount`, expected `commit` at line 1 column 40")), Vec::new());
         });
         let err = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap_err();
+        assert_eq!(err, older_release(&store, "request x does not parse: unknown variant".into()).to_string());
         assert_eq!(
-            err,
-            format!("the running store process of {} is an older SliceFS release; it cannot add a mount. Unmount its mount, then mount again with this release", store.display())
+            older_release(Path::new("/s"), "request x does not parse: unknown variant".into()).to_string(),
+            "the running store process of /s is an older SliceFS release; it cannot add a mount. Unmount its mount, then mount again with this release"
         );
         // Another error stays as it is.
         let other: Box<dyn Error> = "request x is over 1048576 bytes".into();

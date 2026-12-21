@@ -884,7 +884,7 @@ mod tests {
         let host = a.host().cloned().unwrap();
         end(a);
         assert_eq!(host.accept().unwrap_err(), ending_text(&store));
-        assert_eq!(ending_text(&store), format!("the store process of {} is ending now; run the mount again when it has ended", store.display()));
+        assert_eq!(ending_text(Path::new("/s")), "the store process of /s is ending now; run the mount again when it has ended");
     }
 
     /// The commit request of `sel` with no message.
@@ -968,7 +968,7 @@ mod tests {
         write_file(&a.fs, "a2.txt", b"2");
         write_file(&b.fs, "b2.txt", b"2");
         assert_eq!(send(&app, &store, commit_of(None)).unwrap_err(), give_the_ref_text(&store));
-        assert_eq!(give_the_ref_text(&store), format!("several roots of {} are mounted; give the ref: slicefs root commit {} REF", store.display(), store.display()));
+        assert_eq!(give_the_ref_text(Path::new("/s")), "several roots of /s are mounted; give the ref: slicefs root commit /s REF");
         let head_a = crate::open::ref_map(&app, &store).unwrap().resolve("a", |_| true).unwrap().commit_key();
         assert!(matches!(send(&app, &store, commit_of(Some("b"))), Ok(ctl::Reply::Committed { new: true, .. })), "the commit of b");
         assert_eq!(crate::open::ref_map(&app, &store).unwrap().resolve("a", |_| true).unwrap().commit_key(), head_a, "a is not committed");
