@@ -313,10 +313,14 @@ pub(crate) fn prepare(places: &impl HostPlaces, store: &Path) -> Result<Prepared
         .filter_map(|e| mount_file_id(&e.file_name().to_string_lossy(), MOUNT_LOCK_SUFFIX).map(str::to_owned).filter(|_| probe_file(&e.path()).is_live()))
         .collect();
     let keep = |name: &str| [MOUNT_LOCK_SUFFIX, RECORD_SUFFIX].iter().any(|suffix| mount_file_id(name, suffix).is_some_and(|id| live.iter().any(|l| l == id)));
+    // The `.end` of a joined mount that ended a moment ago: its client may
+    // not have read it yet (it looks each `POLL`). Only an old `.end` goes
+    // (WR-07 of the Phase 60 review).
+    let young_end = |entry: &std::fs::DirEntry| mount_file_id(&entry.file_name().to_string_lossy(), MOUNT_END_SUFFIX).is_some() && entry.metadata().is_ok_and(|m| young(&m));
     for entry in entries {
         // `file_type` does not follow a symlink.
         let is_file = entry.file_type().is_ok_and(|t| t.is_file());
-        if (entry.file_name() == SERVER_LOCK || entry.file_name() == MOUNTED_LOCK || keep(&entry.file_name().to_string_lossy())) && is_file {
+        if (entry.file_name() == SERVER_LOCK || entry.file_name() == MOUNTED_LOCK || keep(&entry.file_name().to_string_lossy()) || young_end(&entry)) && is_file {
             continue;
         }
         let path = entry.path();
@@ -338,6 +342,19 @@ pub(crate) fn prepare(places: &impl HostPlaces, store: &Path) -> Result<Prepared
         m.0.set_len(0)?;
     }
     Ok(Prepared { dir, lock, mounted })
+}
+
+/// How long [`prepare`] keeps a `ctl/mount-<id>.end`: the client of the mount
+/// reads it within one [`POLL`] after the end, so an older file is one that no
+/// client will read (its client was killed).
+const END_KEEP: Duration = Duration::from_secs(60 * 60);
+
+/// True when the file of `meta` was changed less than [`END_KEEP`] ago, or
+/// in the future (a clock that was set back).
+fn young(meta: &std::fs::Metadata) -> bool {
+    // wall: the age of a file from its modification time; no wait
+    let now = SystemTime::now();
+    meta.modified().is_ok_and(|t| now.duration_since(t).map_or(true, |age| age < END_KEEP))
 }
 
 /// Write `pid` into `ctl/mounted.lock`, which `lock` holds: the pid in
@@ -2017,12 +2034,34 @@ mod tests {
         for name in [format!("mount-{}.lock", mid('b')), format!("mount-{}.json", mid('b')), format!("mount-{}.end", mid('b')), "stray.req".into(), format!("mount-{}.end", mid('a'))] {
             std::fs::write(dir.join(name), b"{}").unwrap();
         }
+        // The two `.end` files are old: no client reads them any more.
+        let old = SystemTime::now() - END_KEEP - Duration::from_secs(60);
+        for id in [mid('a'), mid('b')] {
+            File::options().write(true).open(dir.join(format!("mount-{id}.end"))).unwrap().set_modified(old).unwrap();
+        }
         let again = prepare(&app(), tmp.path()).unwrap();
         let mut want = vec![(format!("mount-{}.json", mid('a')), false), (format!("mount-{}.lock", mid('a')), false), (MOUNTED_LOCK.to_owned(), false), (SERVER_LOCK.to_owned(), false)];
         want.sort();
         assert_eq!(listing(&dir), want, "only the files of the live mount and the two locks stay");
         drop(again);
         live.release();
+    }
+
+    /// WR-07 of the Phase 60 review: the `.end` of a joined mount that ended a
+    /// moment ago stays through a `prepare` of a new store process (its client
+    /// reads it at its next poll); an old one goes.
+    #[test]
+    fn prepare_keeps_a_young_end_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = prepare(&app(), tmp.path()).unwrap().dir().to_path_buf();
+        let (young_end, old_end) = (dir.join(format!("mount-{}.end", mid('c'))), dir.join(format!("mount-{}.end", mid('d'))));
+        write_mount_end(&app(), tmp.path(), &mid('c'), &MountEnd::new(None, Vec::new())).unwrap();
+        write_mount_end(&app(), tmp.path(), &mid('d'), &MountEnd::new(None, Vec::new())).unwrap();
+        File::options().write(true).open(&old_end).unwrap().set_modified(SystemTime::now() - END_KEEP - Duration::from_secs(1)).unwrap();
+        let again = prepare(&app(), tmp.path()).unwrap();
+        assert!(young_end.exists(), "the young end stays for its client");
+        assert!(!old_end.exists(), "the old end goes");
+        drop(again);
     }
 
     /// PD-05: `join` against a server of the test. The server takes the lock
