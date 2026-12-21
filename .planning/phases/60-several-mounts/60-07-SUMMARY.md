@@ -103,3 +103,7 @@ None.
 ## Threat Flags
 
 None new: T-60-20 (only the children of this pid whose command line names the canonical mount point; unit test and the FSKit script with a negative check) and T-60-21 (canonical mount point for each session) are mitigated.
+
+## Self-Check: PASSED
+
+- Files and commits of this plan: FOUND (checked with git merge-base --is-ancestor).

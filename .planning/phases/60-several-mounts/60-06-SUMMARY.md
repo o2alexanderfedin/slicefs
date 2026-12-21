@@ -100,3 +100,7 @@ None.
 ## Threat Flags
 
 None new: T-60-17 (only written packs answer; `load_pack` reads the table from the store and applies the condemned/doomed rules; the hit is noted), T-60-18 (leaf set lock, one sibling state at a time, never with the own state) and T-60-19 (weak handles only) are mitigated as planned.
+
+## Self-Check: PASSED
+
+- Files and commits of this plan: FOUND (checked with git merge-base --is-ancestor).

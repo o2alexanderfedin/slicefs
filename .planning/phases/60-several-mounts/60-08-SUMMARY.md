@@ -113,3 +113,7 @@ None.
 ## Threat Flags
 
 None new. T-60-22 (fact rows in CI), T-60-23 (no private names: "a program that embeds SliceFS"), T-60-24 (floor file unchanged against develop) are mitigated.
+
+## Self-Check: PASSED
+
+- Files and commits of this plan: FOUND (checked with git merge-base --is-ancestor).
