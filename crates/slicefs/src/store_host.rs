@@ -956,4 +956,133 @@ mod tests {
         tag.stop();
         end(a);
     }
+
+    /// The services on the manual clock `clock`.
+    fn app_on(clock: &Arc<storage_engine::ManualClock>) -> crate::App {
+        crate::App::builder(crate::Config::default()).clock(clock.clone()).build().unwrap()
+    }
+
+    /// A root of `name` with a commit timer of 1 s, in its own host or
+    /// joined to `host`.
+    fn timed(app: &crate::App, store: &Path, name: &str, host: Option<&StoreHost>) -> Started {
+        let args = StartArgs { commit_interval_secs: 1, ..branch(name) };
+        let role = match host {
+            Some(h) => HostRole::Joined(h),
+            None => HostRole::Own(Some(Arc::new(NoJoin))),
+        };
+        start_in(app, store, &args, None, role, &crate::mount::print_sink()).expect("a timed root")
+    }
+
+    /// The work of root b while the commit of a is held: a create, 1 MiB of
+    /// writes in pieces of 64 KiB, an fsync and a commit through the gate of
+    /// b. It runs on its own thread; the test waits for its end with a bound
+    /// that fails the test (a wait for a lock of a would never end).
+    fn b_works(fs: Arc<SliceFsFilesystem>, commit: bool) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (ino, fh) = match handlers::handle_create(&fs, 1, "b-big.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+                CreateResult::Ok(ino, fh, _) => (ino, fh),
+                _ => panic!("create in b"),
+            };
+            let piece = vec![0x5a_u8; 64 << 10];
+            for i in 0..16u64 {
+                assert!(matches!(handlers::handle_write(&fs, fh, i * (64 << 10), &piece), WriteResult::Ok(_)), "write {i} in b");
+            }
+            assert!(matches!(handlers::handle_fsync(&fs, ino, fh), EmptyResult::Ok), "fsync in b");
+            assert!(matches!(handlers::handle_release(&fs, ino, fh), EmptyResult::Ok), "release in b");
+            if commit {
+                let head = fs.hold_head();
+                let out = crate::commit_timer::commit_now(&fs, &fs.commit_gate(), Some("b".into()), &head).expect("the commit of b");
+                assert!(out.is_some_and(|o| o.new), "b made a new commit");
+            }
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(30)).expect("the work of b ended while a was held");
+    }
+
+    /// MULTI-02: the timed commit of root a is held after its cut
+    /// (`Pause::CommitGateReleased`: it holds the head lock and the commit
+    /// lock of a). A create, writes, an fsync and a commit of root b all end
+    /// meanwhile. Then a goes on and its commit ends; both roots read back
+    /// their data. The clock is a manual clock: the timer of a fires only by
+    /// `advance`.
+    #[test]
+    fn commit_of_a_does_not_stop_b() {
+        let clock = storage_engine::ManualClock::new();
+        let app = app_on(&clock);
+        let (_dir, store) = seeded(&app);
+        let a = timed(&app, &store, "a", None);
+        let host = a.host().cloned().unwrap();
+        let b = timed(&app, &store, "b", Some(&host));
+        write_file(&a.fs, "in-a.txt", b"bytes of a");
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (parked_tx, release_rx) = (Mutex::new(parked_tx), Mutex::new(release_rx));
+        a.fs.test_set_pause_hook(Some(Arc::new(move |at| {
+            if at == crate::filesystem::Pause::CommitGateReleased {
+                let _ = parked_tx.lock().unwrap().send(());
+                release_rx.lock().unwrap().recv_timeout(Duration::from_secs(50)).expect("the test lets the commit of a go");
+            }
+        })));
+        std::thread::scope(|sc| {
+            let adv = sc.spawn(|| clock.advance(Duration::from_millis(1200)));
+            parked_rx.recv_timeout(Duration::from_secs(30)).expect("the timed commit of a is held after its cut");
+            b_works(Arc::clone(&b.fs), true);
+            release_tx.send(()).unwrap();
+            adv.join().expect("the advance ended");
+        });
+        a.fs.test_set_pause_hook(None);
+        assert!(!a.fs.meta().has_uncommitted_changes(), "the timed commit of a ended");
+        assert_eq!(read_file(&a.fs, "in-a.txt").as_deref(), Some(&b"bytes of a"[..]));
+        assert_eq!(read_file(&b.fs, "b-big.bin").map(|d| d.len()), Some(1 << 20));
+        end(b);
+        end(a);
+    }
+
+    /// MULTI-02: the test holds the gate of a shared; the timed commit of a
+    /// waits for it (after `Pause::CommitGateWait`, queued for the
+    /// exclusive gate). A write and an fsync of b end meanwhile: the gates
+    /// are different locks.
+    #[test]
+    fn the_gate_of_a_is_not_the_gate_of_b() {
+        let clock = storage_engine::ManualClock::new();
+        let app = app_on(&clock);
+        let (_dir, store) = seeded(&app);
+        let a = timed(&app, &store, "a", None);
+        let host = a.host().cloned().unwrap();
+        let b = timed(&app, &store, "b", Some(&host));
+        write_file(&a.fs, "in-a.txt", b"bytes of a");
+        let (at_gate_tx, at_gate_rx) = std::sync::mpsc::channel();
+        let at_gate_tx = Mutex::new(at_gate_tx);
+        a.fs.test_set_pause_hook(Some(Arc::new(move |at| {
+            if at == crate::filesystem::Pause::CommitGateWait {
+                let _ = at_gate_tx.lock().unwrap().send(());
+            }
+        })));
+        let gate = a.fs.commit_gate();
+        let held = gate.read().unwrap();
+        std::thread::scope(|sc| {
+            let adv = sc.spawn(|| clock.advance(Duration::from_millis(1200)));
+            at_gate_rx.recv_timeout(Duration::from_secs(30)).expect("the timed commit of a is at its gate");
+            // The hook runs just before the gate request: wait for the queue
+            // of the gate (an event of a, with a bound that fails the test).
+            let (q_tx, q_rx) = std::sync::mpsc::channel();
+            let fs_a = Arc::clone(&a.fs);
+            std::thread::spawn(move || {
+                while fs_a.test_gate_exclusive_waiters() != 1 {
+                    std::thread::yield_now();
+                }
+                let _ = q_tx.send(());
+            });
+            q_rx.recv_timeout(Duration::from_secs(30)).expect("the commit of a waits for its gate");
+            b_works(Arc::clone(&b.fs), false);
+            assert_eq!(a.fs.test_gate_exclusive_waiters(), 1, "a still waits for its gate");
+            drop(held);
+            adv.join().expect("the advance ended");
+        });
+        a.fs.test_set_pause_hook(None);
+        assert!(!a.fs.meta().has_uncommitted_changes(), "the timed commit of a ended after the gate was free");
+        end(b);
+        end(a);
+    }
 }
