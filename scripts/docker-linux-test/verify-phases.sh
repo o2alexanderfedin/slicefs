@@ -268,7 +268,8 @@ fi
 echo "== follow (plan 41-24): a read-only mount follows the next commit; an open descriptor keeps its commit"
 # One container, one store, two mounts: the branch w is written at the first
 # mount point, and read at the second one with --read-only --follow-interval 2.
-# The follower takes no ctl lock, so both run here. Every wait is bounded.
+# The follower joins the store process of the writer (Phase 60), so it takes
+# the --local-dir of the store process and gives none. Every wait is bounded.
 fbad(){ echo "bad follow: $1"; F=1; }
 fwait(){ # fwait <seconds> <command...>: true when the command succeeds within the time
   local n=$(( $1 * 2 )) i; shift; for i in $(seq $n); do "$@" && return 0; sleep 0.5; done; return 1; }
@@ -281,12 +282,12 @@ if mnt $R/sfo $R/mfw --branch w --local-dir $R/lfw --commit-interval 0; then
   WP=$MP
   cp $R/fo1.bin $R/mfw/big; echo one > $R/mfw/a; sync
   if timeout -s KILL 60 $B root commit $R/sfo -m first >$R/fo.commit 2>&1; then
-    if mnt $R/sfo $R/mfr --read-only --branch w --follow-interval 2 --local-dir $R/lfr; then
+    if mnt $R/sfo $R/mfr --read-only --branch w --follow-interval 2; then
       FP=$MP
       if fwait 10 bash -c "[ \"\$(cat $R/mfr/a 2>/dev/null)\" = one ]"; then
         exec 3<$R/mfr/big   # opened on the first commit, nothing read yet
         cp $R/fo2.bin $R/mfw/big; echo two > $R/mfw/a; echo new > $R/mfw/b; sync
-        if timeout -s KILL 60 $B root commit $R/sfo -m second >$R/fo.commit 2>&1; then
+        if timeout -s KILL 60 $B root commit $R/sfo w -m second >$R/fo.commit 2>&1; then
           if fwait 10 bash -c "[ \"\$(cat $R/mfr/b 2>/dev/null)\" = new ] && [ \"\$(cat $R/mfr/a)\" = two ]"; then
             cmp -s $R/fo2.bin $R/mfr/big || fbad "a new open does not read the second commit"
             # A block that no read of the descriptor touched before: the first commit.
