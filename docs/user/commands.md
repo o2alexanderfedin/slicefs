@@ -355,13 +355,13 @@ Arguments:
 
 Options:
       --json                    Output structured JSON instead of human-readable text
-      --store <STORE>           Path to the SliceFS store (optional). With it, the command waits
-                                until the mount at the mount point ends. When the store process
-                                serves other mounts of the store, the command waits for this mount
-                                only. Give this option when other mounts of the store run. Without
-                                it, the unmount of the first mount of the store waits for the end of
-                                the store process. That process continues to serve the other mounts.
-                                The command stops the wait after 30 s
+      --store <STORE>           Path to the SliceFS store (optional). Without this option, the
+                                command finds the mount of the mount point in the open files of the
+                                daemon. Then the command waits only for the end of that mount. This
+                                is also true for the first mount point of a store process. The store
+                                process continues to serve the other mounts of the store. With this
+                                option, the command also uses the pid in the lock of the store. The
+                                command stops the wait after 30 s
       --branch <NAME>           The branch of the store that a command works on: the mount writes
                                 it, `gc`, `root` and `pin` commit to it, `stats` and `scrub` read
                                 it. A seed or an import never uses it: they make tags only. Default:

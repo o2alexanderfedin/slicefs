@@ -13,6 +13,11 @@
 //!    lease of its branch), at most 30 s: with `--store`, until the lock of
 //!    the mount (`ctl/mounted.lock`) is free; then, also without `--store`,
 //!    until the daemon processes (found before the unmount) have exited.
+//!    Without `--store`, the lock of the one mount at the mount point
+//!    (`ctl/mount-<id>.lock`) comes from the open files of the daemons
+//!    (Linux: `/proc/<pid>/fd`; macOS: `lsof -p <pid> -Fn`). A store
+//!    process that still serves other mounts after that lock is free is
+//!    not waited for, also at the unmount of its first mount point.
 //!    With `--store`, the daemon is the process whose pid the mount recorded
 //!    in `ctl/mounted.lock` (#433). Also, the `mount` processes of the mount
 //!    point are found by the name of their program: `slicefs`, or the name of
@@ -396,21 +401,85 @@ fn daemons(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>) ->
 struct Waits {
     /// The daemons ([`daemons`]).
     daemons: Vec<i32>,
-    /// With `--store`: the lock of the mount at the mount point in `ctl/`
-    /// ([`crate::ctl::mount_lock_of`]): a mount of a store process.
+    /// The lock of the mount at the mount point in `ctl/`: with `--store`
+    /// from the `ctl/` folder ([`crate::ctl::mount_lock_of`]), without it
+    /// from the open files of the daemons ([`lock_in_daemons`]).
     mount_lock: Option<std::path::PathBuf>,
-    /// With `--store`: the pid that the store process recorded.
+    /// The store process: with `--store` the pid that it recorded, without
+    /// it the daemon that has the lock open.
     host: Option<i32>,
 }
 
-/// [`daemons`], and with `store` the lock of the mount at `mountpoint` and the
-/// pid of the store process.
+/// [`daemons`], and the lock of the mount at `mountpoint` and the pid of the
+/// store process: with `store`, from the `ctl/` folder of the store; without
+/// it, from the open files of the daemons ([`lock_in_daemons`]).
 fn waits(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>) -> Waits {
-    Waits {
-        daemons: daemons(places, mountpoint, store),
-        mount_lock: store.and_then(|s| crate::ctl::mount_lock_of(places, s, mountpoint)),
-        host: store.and_then(|s| crate::ctl::mount_pid(places, s)).and_then(|p| i32::try_from(p).ok()),
+    let daemons = daemons(places, mountpoint, store);
+    match store {
+        Some(s) => Waits {
+            daemons,
+            mount_lock: crate::ctl::mount_lock_of(places, s, mountpoint),
+            host: crate::ctl::mount_pid(places, s).and_then(|p| i32::try_from(p).ok()),
+        },
+        None => {
+            let found = lock_in_daemons(&daemons, mountpoint);
+            Waits { daemons, mount_lock: found.as_ref().map(|(lock, _)| lock.clone()), host: found.map(|(_, pid)| pid) }
+        }
     }
+}
+
+/// The paths of the open files of `pid`: the targets of the links in
+/// `/proc/<pid>/fd`. The kernel refuses the links of a process of another
+/// user: then the list is empty.
+#[cfg(target_os = "linux")]
+fn open_files(pid: i32) -> Vec<std::path::PathBuf> {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
+    dir.filter_map(Result::ok).filter_map(|e| std::fs::read_link(e.path()).ok()).collect()
+}
+
+/// The paths of the open files of `pid`: the `n` lines of `lsof -p <pid>
+/// -Fn` (the libc of this build has no call that gives the path of a file
+/// descriptor of another process). `lsof` shows nothing of a process of
+/// another user.
+#[cfg(not(target_os = "linux"))]
+fn open_files(pid: i32) -> Vec<std::path::PathBuf> {
+    match Command::new("lsof").args(["-n", "-P", "-w", "-p", &pid.to_string(), "-Fn"]).output() {
+        Ok(out) => lsof_names(&out.stdout),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The file names in the output of `lsof -F n`: the lines that start with
+/// `n`. The other lines (`p<pid>`, `f<fd>`) are left out.
+#[cfg_attr(target_os = "linux", allow(dead_code, reason = "Linux reads /proc/<pid>/fd; only the tests use this there"))]
+fn lsof_names(out: &[u8]) -> Vec<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    out.split(|&b| b == b'\n').filter_map(|l| l.strip_prefix(b"n")).filter(|n| !n.is_empty()).map(|n| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(n))).collect()
+}
+
+/// Of `paths`, the first lock of a mount that a process holds and whose
+/// content is `want`: a name `mount-<32 hex>.lock` in a folder named `ctl`,
+/// and the checks of [`crate::ctl::is_lock_of`].
+fn lock_in(paths: &[std::path::PathBuf], want: &[u8]) -> Option<std::path::PathBuf> {
+    paths.iter().filter(|p| crate::ctl::is_mount_lock_name(p)).find(|p| !crate::ctl::lock_free(p) && crate::ctl::is_lock_of(p, want)).cloned()
+}
+
+/// The lock of the mount at `mountpoint` in the open files of the daemons
+/// `pids`, and the pid that has it open (the store process of the mount).
+fn lock_in_daemons(pids: &[i32], mountpoint: &Path) -> Option<(std::path::PathBuf, i32)> {
+    let want = crate::ctl::mount_lock_body(mountpoint);
+    pids.iter().find_map(|&pid| lock_in(&open_files(pid), &want).map(|lock| (lock, pid)))
+}
+
+/// True when the daemon `pid` serves another mount of the `ctl/` folder of
+/// `lock`: it holds `ctl/mounted.lock` of that folder, and it has another
+/// held mount lock of that folder open. The second part keeps the wait for
+/// a store process whose last mount ended: it holds `ctl/mounted.lock` until
+/// it exits.
+fn serves_others(pid: i32, lock: &Path) -> bool {
+    let Some(dir) = lock.parent() else { return false };
+    !crate::ctl::lock_free(&dir.join(crate::ctl::MOUNTED_LOCK))
+        && open_files(pid).iter().any(|p| p.parent() == Some(dir) && p != lock && crate::ctl::is_mount_lock_name(p) && !crate::ctl::lock_free(p))
 }
 
 /// True while `pid` runs. A zombie (exited, not reaped yet) does not run.
@@ -546,28 +615,33 @@ fn wait_store_free(places: &impl HostPlaces, store: &Path, limit: Duration) -> b
 /// in the lock of the mount.
 ///
 /// A mount of a store process (PD-16 of Phase 60) has its own lock in
-/// `ctl/`: with `store`, the wait is for that lock, not for the lock of the
-/// whole store. When the store process still holds `ctl/mounted.lock` after
-/// that, it serves other mounts: its pid is not waited for.
+/// `ctl/`: the wait is for that lock, not for the lock of the whole store.
+/// With `store`, when the store process still holds `ctl/mounted.lock` after
+/// that, it serves other mounts: its pid is not waited for. Without `store`
+/// (the lock came from the open files of the daemon), the same, when the
+/// daemon also has another mount lock open ([`serves_others`]).
 fn wait_daemon(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>, waits: &Waits) -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
-    let free = |store: &Path| match &waits.mount_lock {
-        Some(lock) => wait_lock_free(lock, EXIT_WAIT),
-        None => wait_store_free(places, store, EXIT_WAIT),
+    let (held, what) = match (&waits.mount_lock, store) {
+        (Some(lock), _) => (!wait_lock_free(lock, EXIT_WAIT), store.map_or_else(|| lock.display().to_string(), |s| s.display().to_string())),
+        (None, Some(s)) => (!wait_store_free(places, s, EXIT_WAIT), s.display().to_string()),
+        (None, None) => (false, String::new()),
     };
-    if let Some(store) = store
-        && !free(store)
-    {
+    if held {
         return Err(format!(
             "{} is unmounted, but {} is still in use {} s later: the SliceFS daemon has not exited. \
              Wait for the daemon, or end it.",
             mountpoint.display(),
-            store.display(),
+            what,
             EXIT_WAIT.as_secs()
         )
         .into());
     }
-    let serving = waits.mount_lock.is_some() && store.is_some_and(|s| crate::ctl::mount_live(places, s));
+    let serving = match (&waits.mount_lock, store) {
+        (Some(_), Some(s)) => crate::ctl::mount_live(places, s),
+        (Some(lock), None) => waits.host.is_some_and(|pid| serves_others(pid, lock)),
+        (None, _) => false,
+    };
     let daemons: Vec<i32> = waits.daemons.iter().copied().filter(|&p| !(serving && Some(p) == waits.host)).collect();
     let left = wait_exit(&daemons, EXIT_WAIT.saturating_sub(t.elapsed()));
     if !left.is_empty() {
@@ -932,6 +1006,120 @@ mod tests {
         host.kill().unwrap();
         host.wait().unwrap();
         drop(held);
+    }
+
+    /// E3 (61-05): the parser of `lsof -Fn` keeps the `n` lines only.
+    #[test]
+    fn the_lsof_parser_keeps_the_name_lines() {
+        let out = b"p4242\nfcwd\nn/\nf3\nn/s/ctl/mount-0123456789abcdef0123456789abcdef.lock\nf4\nn\nl x\n";
+        assert_eq!(lsof_names(out), vec![std::path::PathBuf::from("/"), std::path::PathBuf::from("/s/ctl/mount-0123456789abcdef0123456789abcdef.lock")]);
+    }
+
+    /// E3: only a name `mount-<32 hex>.lock` in a folder named `ctl` is a
+    /// mount lock.
+    #[test]
+    fn only_a_mount_lock_name_in_a_ctl_folder_counts() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert!(crate::ctl::is_mount_lock_name(Path::new(&format!("/s/ctl/mount-{id}.lock"))));
+        for bad in [
+            format!("/s/other/mount-{id}.lock"),
+            format!("/s/ctl/mount-{id}.json"),
+            format!("/s/ctl/mount-{}.lock", &id[1..]),
+            format!("/s/ctl/mount-{}.lock", id.to_uppercase()),
+            "/s/ctl/mounted.lock".to_string(),
+            "/s/ctl/server.lock".to_string(),
+            format!("mount-{id}.lock"),
+        ] {
+            assert!(!crate::ctl::is_mount_lock_name(Path::new(&bad)), "{bad}");
+        }
+    }
+
+    /// E3 (T-61-09): the lock of a mount is a regular file whose content is
+    /// the canonical mount point and a line end. A symlink, a FIFO, a file
+    /// over the cap and another content are not.
+    #[test]
+    fn the_lock_of_a_mount_needs_its_content_and_a_regular_file() {
+        let dir = TempDir::new().unwrap();
+        let ctl = dir.path().join("ctl");
+        std::fs::create_dir(&ctl).unwrap();
+        let mp = dir.path().join("mp");
+        std::fs::create_dir(&mp).unwrap();
+        let want = crate::ctl::mount_lock_body(&mp);
+        let name = |c: char| ctl.join(format!("mount-{}.lock", c.to_string().repeat(32)));
+        std::fs::write(name('a'), &want).unwrap();
+        assert!(crate::ctl::is_lock_of(&name('a'), &want), "the lock of the mount");
+        std::os::unix::fs::symlink(name('a'), name('b')).unwrap();
+        assert!(!crate::ctl::is_lock_of(&name('b'), &want), "a symlink");
+        let mut big = want.clone();
+        big.extend(std::iter::repeat_n(b'x', 5000));
+        std::fs::write(name('c'), &big).unwrap();
+        assert!(!crate::ctl::is_lock_of(&name('c'), &want), "a file over the cap");
+        std::fs::write(name('d'), b"/somewhere/else\n").unwrap();
+        assert!(!crate::ctl::is_lock_of(&name('d'), &want), "another mount point");
+        assert!(Command::new("mkfifo").arg(name('e')).status().unwrap().success());
+        assert!(!crate::ctl::is_lock_of(&name('e'), &want), "a FIFO");
+    }
+
+    /// A store folder with `ctl/mounted.lock` held, and a held lock of a
+    /// mount at a new mount point `name`: the store folder, and the lock with
+    /// its canonical path.
+    fn held_mount(app: &crate::App, dir: &Path, id: &str, name: &str) -> (std::path::PathBuf, crate::ctl::MountLock, std::path::PathBuf) {
+        let mp = dir.join(name);
+        std::fs::create_dir_all(&mp).unwrap();
+        let store = dir.join("store");
+        let lock = crate::ctl::take_mount_lock(app, &store, id, &std::fs::canonicalize(&mp).unwrap()).unwrap();
+        let path = std::fs::canonicalize(store.join("ctl").join(format!("mount-{id}.lock"))).unwrap();
+        (mp, lock, path)
+    }
+
+    /// E3: the lock of a mount is found in the open files of a process (this
+    /// process here: `/proc/self/fd` on Linux, `lsof` on macOS), by its
+    /// mount point; a mount point with no lock gives none.
+    #[test]
+    fn the_lock_of_a_mount_is_found_in_the_open_files_of_its_daemon() {
+        let app = app();
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("store")).unwrap();
+        let held = crate::ctl::prepare(&app, &dir.path().join("store")).unwrap();
+        let (mp, lock, path) = held_mount(&app, dir.path(), "0123456789abcdef0123456789abcdef", "a");
+        let me = std::process::id() as i32;
+        assert_eq!(lock_in_daemons(&[me], &mp), Some((path, me)));
+        let other = dir.path().join("b");
+        std::fs::create_dir_all(&other).unwrap();
+        assert_eq!(lock_in_daemons(&[me], &other), None, "no lock has this mount point");
+        lock.release();
+        assert_eq!(lock_in_daemons(&[me], &mp), None, "a free lock is not the lock of a mount");
+        drop(held);
+    }
+
+    /// E3: with no `--store`, the wait is for the lock of the mount found in
+    /// the open files of the daemon. While the daemon holds
+    /// `ctl/mounted.lock` and another mount lock (it serves another mount),
+    /// it is not waited for. With no other mount lock it is (a store process
+    /// whose last mount ended exits). With no lock found, `waits` has none.
+    #[test]
+    fn without_a_store_the_wait_is_for_the_one_mount() {
+        let app = app();
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("store")).unwrap();
+        let held = crate::ctl::prepare(&app, &dir.path().join("store")).unwrap();
+        let (mp_a, lock_a, path_a) = held_mount(&app, dir.path(), "0123456789abcdef0123456789abcdef", "a");
+        let (_mp_b, lock_b, _) = held_mount(&app, dir.path(), "fedcba9876543210fedcba9876543210", "b");
+        let me = std::process::id() as i32;
+        let w = Waits { daemons: vec![me], mount_lock: Some(path_a.clone()), host: Some(me) };
+        assert!(!wait_lock_free(&path_a, Duration::ZERO), "held: not free");
+        lock_a.release();
+        assert!(serves_others(me, &path_a), "the daemon serves mount b");
+        let t = Instant::now();
+        wait_daemon(&app, &mp_a, None, &w).expect("the wait ends with the lock of mount a");
+        assert!(t.elapsed() < Duration::from_secs(10), "no wait for the store process: {:?}", t.elapsed());
+        lock_b.release();
+        assert!(!serves_others(me, &path_a), "no other mount: the store process is waited for");
+        drop(held);
+        let free = dir.path().join("free");
+        std::fs::create_dir_all(&free).unwrap();
+        let w = waits(&app, &free, None);
+        assert_eq!((w.mount_lock, w.host), (None, None), "no daemon, no lock");
     }
 
     /// A store with no mount is free at once.

@@ -1259,10 +1259,7 @@ const MAX_MOUNT_LOCK: u64 = 4 << 10;
 /// store process removes it (WR-06 of the Phase 60 review). A free file is
 /// the answer only when no live one matches.
 pub(crate) fn mount_lock_of(places: &impl HostPlaces, store: &Path, mountpoint: &Path) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let want = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
-    let mut want = want.as_os_str().as_bytes().to_vec();
-    want.push(b'\n');
+    let want = mount_lock_body(mountpoint);
     let dir = ctl_dir_in(places, store).ok()?;
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .ok()?
@@ -1275,14 +1272,42 @@ pub(crate) fn mount_lock_of(places: &impl HostPlaces, store: &Path, mountpoint: 
     let matching: Vec<PathBuf> = names
         .into_iter()
         .map(|n| dir.join(n))
-        .filter(|path| {
-            let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) else { return false };
-            let mut body = Vec::new();
-            file.take(MAX_MOUNT_LOCK).read_to_end(&mut body).is_ok() && body == want
-        })
+        .filter(|path| is_lock_of(path, &want))
         .collect();
     let live = matching.iter().position(|path| probe_file(path).is_live()).unwrap_or(0);
     matching.into_iter().nth(live)
+}
+
+/// The content of the lock file of the mount at `mountpoint`: the canonical
+/// mount point (as given when it does not resolve) and a line end.
+pub(crate) fn mount_lock_body(mountpoint: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let at = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
+    let mut body = at.as_os_str().as_bytes().to_vec();
+    body.push(b'\n');
+    body
+}
+
+/// True when `path` has the name of a mount lock (`mount-<id>.lock` with a
+/// mount ID) in a folder named `ctl`. Only the name is looked at.
+pub(crate) fn is_mount_lock_name(path: &Path) -> bool {
+    let in_ctl = path.parent().and_then(Path::file_name).is_some_and(|d| d == "ctl");
+    in_ctl && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| mount_file_id(n, MOUNT_LOCK_SUFFIX).is_some())
+}
+
+/// True when `path` is the lock file of a mount whose content is `want`
+/// ([`mount_lock_body`]): a regular file, opened with `O_NOFOLLOW` (and
+/// `O_NONBLOCK`, so a FIFO in its place does not block), and its first
+/// 4 KiB are `want`. A symlink, a file that is not regular, a file over the
+/// cap or another content is not. The one rule of [`mount_lock_of`] and of
+/// the lock that `unmount` finds in the open files of a daemon.
+pub(crate) fn is_lock_of(path: &Path, want: &[u8]) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) else { return false };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut body = Vec::new();
+    file.take(MAX_MOUNT_LOCK).read_to_end(&mut body).is_ok() && body == want
 }
 
 /// The probe of a lock file for [`live_mount_locks`]: `Ok(true)`
