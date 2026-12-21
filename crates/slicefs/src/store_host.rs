@@ -32,6 +32,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::Duration;
 
 use fuser::SessionStop;
 
@@ -531,6 +532,40 @@ impl StoreHost {
     }
 }
 
+/// How often the store process looks whether the client of a joined mount
+/// still runs ([`spawn_client_watch`]).
+pub(crate) const CLIENT_POLL: Duration = Duration::from_secs(1);
+
+/// WR-05 of the Phase 60 review: the thread that watches the client process
+/// `pid` of a joined mount while its session serves. Each `every` of the
+/// clock of `stop` it looks, when `armed()` is true (the client got its
+/// answer), whether the client still runs ([`crate::unmount::runs`]). When
+/// it does not run (killed, or ended by a signal before its handler was
+/// there), the thread calls `on_gone` once (the caller unmounts the mount
+/// point and ends the session) and ends with `true`. A stop ends it with
+/// `false`. Before Phase 60, the end of the process of a mount ended its
+/// mount; this keeps that for a joined mount.
+pub(crate) fn spawn_client_watch(
+    stop: &Arc<StopSignal>,
+    pid: u32,
+    every: Duration,
+    armed: impl Fn() -> bool + Send + 'static,
+    on_gone: impl FnOnce() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<bool>> {
+    stop.spawn_loop("slicefs-client-watch", move |signal| {
+        let pid = i32::try_from(pid).unwrap_or(-1);
+        loop {
+            if signal.wait(every) {
+                return false;
+            }
+            if armed() && !crate::unmount::runs(pid) {
+                on_gone();
+                return true;
+            }
+        }
+    })
+}
+
 /// The name of a branch that a join opens writable ([`StoreHost::reserve_writable`]).
 /// Its drop frees the name; the root is in the registry by then, or its
 /// start failed.
@@ -977,6 +1012,37 @@ mod tests {
         write_file(&a.fs, "still.txt", b"a writes");
         assert_eq!(read_file(&a.fs, "still.txt").as_deref(), Some(&b"a writes"[..]));
         end(a);
+    }
+
+    /// WR-05 of the Phase 60 review: the watch of the client of a joined
+    /// mount calls `on_gone` once when the client process has ended, not
+    /// while it runs and not before the client got its answer (`armed`). On
+    /// a manual clock: only the test moves it.
+    #[test]
+    fn the_client_watch_sees_the_end_of_the_client() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let manual = storage_engine::ManualClock::new();
+        let stop = StopSignal::with_clock(manual.clone());
+        let mut client = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let (armed, gone) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (a, g) = (Arc::clone(&armed), Arc::clone(&gone));
+        let h = spawn_client_watch(&stop, client.id(), CLIENT_POLL, move || a.load(Ordering::SeqCst), move || g.store(true, Ordering::SeqCst)).unwrap();
+        for _ in 0..3 {
+            manual.advance(CLIENT_POLL);
+        }
+        assert!(!gone.load(Ordering::SeqCst), "the client runs");
+        client.kill().unwrap();
+        client.wait().unwrap();
+        manual.advance(CLIENT_POLL);
+        assert!(!gone.load(Ordering::SeqCst), "not armed: the check at the answer handles a client that is gone");
+        armed.store(true, Ordering::SeqCst);
+        manual.advance_until(CLIENT_POLL, Duration::from_secs(10), || gone.load(Ordering::SeqCst));
+        assert!(h.join().unwrap(), "the watch ended with the end of the client");
+        // A stop ends a watch at once.
+        let other = StopSignal::with_clock(manual.clone());
+        let h = spawn_client_watch(&other, std::process::id(), CLIENT_POLL, || true, || panic!("this process runs")).unwrap();
+        other.stop();
+        assert!(!h.join().unwrap());
     }
 
     /// WR-04 of the Phase 60 review: after the signal stop of the store

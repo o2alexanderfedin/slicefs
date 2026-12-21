@@ -2341,6 +2341,28 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             }
         };
         let client_gone = move || !crate::unmount::runs(i32::try_from(client_pid).unwrap_or(-1));
+        // WR-05: after the answer, the client is watched while the session
+        // serves. When it ends (killed, or a signal before its handler), the
+        // store process unmounts this mount point and ends the session, as the
+        // end of the process of a mount did before Phase 60. No `.end` then.
+        let client_left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let client_watch = {
+            let watch_stop = crate::stop::StopSignal::with_clock(started.fs.clock());
+            let (slot, left, mp, session) = (Arc::clone(&responder), Arc::clone(&client_left), mountpoint.clone(), stop.clone());
+            let armed = move || slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none();
+            let on_gone = move || {
+                left.store(true, std::sync::atomic::Ordering::SeqCst);
+                crate::unmount::try_soft_unmount(&mp);
+                session.stop();
+            };
+            match crate::store_host::spawn_client_watch(&watch_stop, client_pid, crate::store_host::CLIENT_POLL, armed, on_gone) {
+                Ok(h) => Some((watch_stop, h)),
+                Err(e) => {
+                    eprintln!("[{}] WARNING: cannot watch the client of the mount at {} ({e}); kill of the client does not end the mount", ts(), mountpoint.display());
+                    None
+                }
+            }
+        };
         let mut answer_at_ready = Some(answer_mounted);
         // macOS (Pattern 9): the volume of a FUSE-T session appears after
         // the session serves, so the watcher of this mount point answers when
@@ -2390,6 +2412,10 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             }
             None => served,
         };
+        if let Some((watch_stop, h)) = client_watch {
+            watch_stop.stop();
+            let _ = h.join();
+        }
         let report = started.stop();
         // The lines of the end, in the order of `run_mount`: the notes of the
         // stop, the line of a removed temp ref, and "SliceFS unmounted." when
@@ -2413,6 +2439,14 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             let notes = lines.into_iter().map(|l| l.text).filter(|t| t != UNMOUNTED_LINE).collect();
             let gone = || format!("the client of this mount (pid {client_pid}) ended before the mount was made; the store process ended the mount");
             return r.answer(Err(error.unwrap_or_else(gone)), notes);
+        }
+        // WR-05: the client is gone; nobody reads a `.end`. The end goes to
+        // the log of the store process.
+        if client_left.load(std::sync::atomic::Ordering::SeqCst) {
+            let how = error.map_or_else(|| "with its final commit".to_owned(), |e| format!("with an error: {e}"));
+            eprintln!("[{}] the client of the mount at {} (pid {client_pid}) ended; the store process unmounted it, {how}", ts(), mountpoint.display());
+            lock.release();
+            return;
         }
         if let Err(e) = crate::ctl::write_mount_end(&self.app, &self.store, &id, &crate::ctl::MountEnd::new(error, lines)) {
             eprintln!("[{}] WARNING: cannot write the end of the mount at {} into ctl/ ({e})", ts(), mountpoint.display());
