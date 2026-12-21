@@ -90,6 +90,18 @@ jobs:
           WORK: ${{ runner.temp }}/work
         run: scripts/macos-mount-test/report-check.sh
 
+      # Phase 60 (MULTI-01): two roots of one store in one process on FSKit;
+      # the unmount of one root ends only its own FUSE-T server.
+      - name: Multi-mount check (fskit)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        # Above the sum of the limits in the script, so the EXIT trap of the
+        # script unmounts before the step is stopped.
+        timeout-minutes: 8
+        env:
+          SLICEFS: target/release/slicefs
+          WORK: ${{ runner.temp }}/work
+        run: scripts/macos-mount-test/multi-mount.sh
+
       - name: Boost round trip (${{ matrix.backend }})
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:

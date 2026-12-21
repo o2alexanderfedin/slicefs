@@ -76,11 +76,51 @@ A file system is already mounted at `<mountpoint>`. The second line of the messa
 
 ### Another mount of the store runs on this machine
 
+The first `slicefs mount` of a store on this machine becomes the store process of the store. A later `slicefs mount` of the same store sends a request to the store process. The store process then serves the new mount too. The later command stays in the foreground until its own mount ends. The store process ends after the last mount of the store ends. The messages below refuse a later mount.
+
+```text
+this mount gives other values for options of the whole store than the store process of <store> runs with:
+<lines>
+give the same values, or leave these options out, or unmount the other mounts of the store first
+```
+
+Each line of `<lines>` names one option:
+
+```text
+<option>: the store process has <value>, this mount has <value>
+```
+
+Each mount has its own root (`--branch`, `--root`, `--commit` or `--temp`), its own mount point, and its own values of `--read-only`, `--follow-interval`, `--tar`, `--force-takeover`, `--hash` and `--chunk-profile`. The options that set how the store process runs are options of the whole store. The first mount sets them. The check compares only the values that the later mount gives: as a flag, as a `SLICEFS_*` variable or as a key of the configuration file. An option that the later mount does not give takes the value of the store process. Give the same value, remove the option, or unmount the other mounts of the store first.
+
+```text
+root <branch> is already mounted writable at <mountpoint> by the store process of this store; a root has one writable mount. Unmount it first, or mount a tag of it, or mount it with --read-only
+```
+
+A branch has one writable mount. The message names the mount point of that mount. Unmount that mount, mount a tag of the branch, or mount the branch with `--read-only`.
+
+```text
+the running store process of <store> is an older SliceFS release; it cannot add a mount. Unmount its mount, then mount again with this release
+```
+
+The store process runs an older release of SliceFS. That release cannot add a mount. Unmount its mount. Then mount again with this release.
+
+```text
+the store process of <store> is ending now; run the mount again when it has ended
+```
+
+The last mount of the store process ended, and the process stops now. Wait until the process stops. Then mount again.
+
+```text
+this mount of <store> does not add mounts
+```
+
+A program that embeds SliceFS mounts the store. Such a program does not add mounts. Stop its mount first. A `--read-only` mount does not get this message: it runs alone in its own process.
+
 ```text
 <store>/ctl/mounted.lock is held by another process: another mount of this store runs on this machine
 ```
 
-This release mounts a store only one time on one machine. Unmount the other mount first. To find the other mount, look for a `slicefs mount` process with this store.
+A program that embeds SliceFS starts a mount of the store while another mount of the store runs on this machine. Such a program does not join the store process. Unmount the other mount first. To find it, look for a `slicefs mount` process with this store.
 
 ### The branch is held by a live writer
 
@@ -155,6 +195,30 @@ The soft unmount failed, and the mount table does not have the path. Check the p
 ```
 
 The mount point is free, but the mount process did not stop in 30 s. Before the process stops, it makes its last commit. A large commit can take more time. You get the first message only when you gave `--store` to the unmount. You can get the second message with or without `--store`. Wait until the process stops. To end the process, you need its pid. The second message shows the pid. The mount also writes its pid into the file `ctl/mounted.lock` of the store. Without `--store`, the command finds the mount process only by the text of its command line. Thus the command does not find a mount whose mount point was written in another form (for example, as a relative path). With `--store`, the command also uses the pid in the lock of the store. This is more reliable.
+
+When the store process serves other mounts of the store, the process does not stop at the unmount of its first mount point. Then `slicefs unmount <mountpoint>` with no `--store` waits 30 s and gives the second message. Give `--store`: then the command waits only for the end of this mount.
+
+## Commands beside several mounts
+
+These messages come while two or more roots of one store are mounted on this machine.
+
+```text
+several roots of <store> are mounted; give the ref: slicefs root commit <store> REF
+```
+
+`root commit` with no ref commits the mounted branch. When several roots are mounted, the command does not know which branch to commit. Give the ref.
+
+A branch that a mount made, and that has no commit yet, is not a ref until its first commit. Until then, `root commit` cannot name the branch ([#740](https://github.com/o2alexanderfedin/slicefs/issues/740)). The branch gets its first commit from the commit timer of its mount, or at the unmount.
+
+```text
+<store> has more than one root mounted on this machine; slicefs gc does not run then; run slicefs gc again when one root is left (#92)
+```
+
+```text
+the mounts of <store> on this machine cannot be counted (<error>); slicefs gc does not run then; run slicefs gc again when the mounts can be counted (#92)
+```
+
+No GC (garbage collection) runs while more than one root of the store is mounted on this machine. `slicefs gc` does not run it, and the timer of a mount does not run it. The timer of each mount prints one line when it starts to skip. You get the second message when the command cannot count the mounts. The cause is one of these: the command cannot read the folder `ctl` of the store or a lock file in it, or the file system of that folder has no `flock`. The message names the file and the cause. Unmount the other roots, then run `slicefs gc` again. For a store at a URL (`s3://`), give `slicefs gc` the same `--local-dir` as the mounts. The count is only for this machine. A collector on another machine runs under the protocol of the store engine (see [Limits](limits.md)).
 
 ## FUSE-T problems (macOS)
 

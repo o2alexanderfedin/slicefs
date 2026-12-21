@@ -218,7 +218,8 @@ pub(crate) fn kept_note(store: &Path, temp: &RefInfo, why: &str) -> String {
 /// End the temporary branch `temp` of a temp mount at its stop (TMP-01).
 /// After a clean unmount (the shutdown ran and its final commit worked) the
 /// branch is deleted and [`TempEnd::Removed`] has its final commit. Else it
-/// stays ([`TempEnd::Kept`], with the note of [`kept_note`] on stderr). No mount
+/// stays ([`TempEnd::Kept`], with the note of [`kept_note`] to `note`, which
+/// the stop of the mount prints on stderr). No mount
 /// opens a temporary branch again: `root keep` on this machine replays the
 /// write log of a crash on it, commits it and keeps that commit, and the
 /// expiry pass removes the branch when it ends. It never panics: the stop must
@@ -226,11 +227,11 @@ pub(crate) fn kept_note(store: &Path, temp: &RefInfo, why: &str) -> String {
 ///
 /// The writer must have given the lease back (the file system was dropped), or
 /// the engine refuses the delete.
-pub(crate) fn finish_temp(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, temp: &RefInfo, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> TempEnd {
+pub(crate) fn finish_temp(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, temp: &RefInfo, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>, note: &dyn Fn(&str)) -> TempEnd {
     match remove_temp(app, store, temp, shut_down, committed, final_commit) {
         Ok(end) => end,
         Err(why) => {
-            eprintln!("{}", kept_note(store, temp, &why));
+            note(&kept_note(store, temp, &why));
             TempEnd::Kept { id: temp.id }
         }
     }

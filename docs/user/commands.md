@@ -98,7 +98,24 @@ Options:
 ## slicefs mount
 
 ```text
-Mount a SliceFS store at the given mountpoint
+Mount a SliceFS store at the given mountpoint.
+
+The first mount of a store on this machine becomes the store process of the store. A later mount of
+the same store sends a request to the store process. The store process then serves the new mount
+too. The later `slicefs mount` stays in the foreground until its own mount ends. The store process
+ends after the last mount of the store ends.
+
+Each mount has its own root (`--branch`, `--root`, `--commit` or `--temp`), its own mount point, and
+its own values of `--read-only`, `--follow-interval`, `--tar`, `--force-takeover`, `--hash` and
+`--chunk-profile`. The options that set how the store process runs are options of the whole store
+(for example `--local-dir`, `--workers`, `--commit-interval`, `--gc-interval`, `--compression` and
+`--dirty-limit`). The first mount sets them. A later mount can give an option of the whole store as
+a flag, as an environment variable or as a key of the configuration file. If that value is not the
+value of the store process, the mount is refused. The message names the option and the two values.
+An option that the later mount does not give takes the value of the store process.
+
+A branch has one writable mount. When no store process of the store runs on this machine, a
+`--read-only` mount runs alone in its own process.
 
 Usage: slicefs mount [OPTIONS] --store <STORE> <MOUNTPOINT>
 
@@ -338,7 +355,12 @@ Arguments:
 Options:
       --json                    Output structured JSON instead of human-readable text
       --store <STORE>           Path to the SliceFS store (optional). With it, the command waits
-                                until no mount uses the store
+                                until the mount at the mount point ends. When the store process
+                                serves other mounts of the store, the command waits for this mount
+                                only. Give this option when other mounts of the store run. Without
+                                it, the unmount of the first mount of the store waits for the end of
+                                the store process. That process continues to serve the other mounts.
+                                The command stops the wait after 30 s
       --branch <NAME>           The branch of the store that a command works on: the mount writes
                                 it, `gc`, `root` and `pin` commit to it, `stats` and `scrub` read
                                 it. A seed or an import never uses it: they make tags only. Default:
@@ -1156,9 +1178,10 @@ bad value of an option on the command line is still a usage error before the rep
 The stats part has a time limit of 2 minutes. When the limit is reached, or when the stats part
 fails, the line `stats.status` is `timeout` or `error`, and the report shows the other facts.
 
-Some mounts are not in the list of mounts: a mount with `--read-only`, a follow mount, a mount of a
-store that this release can only read, and a mount of a store on a file system with no file locks.
-The line `mounts.scope: locked-only` tells you this.
+A `--read-only` mount is in the list of mounts while a store process of the store runs on this
+machine. Some mounts are not in the list of mounts: a `--read-only` mount alone, a follow mount
+alone, a mount of a store that this release can only read, and a mount of a store on a file system
+with no file locks. The line `mounts.scope: locked-only` tells you this.
 
 With `--json`, the command prints the same facts as one JSON object.
 
@@ -1985,7 +2008,8 @@ that branch, the command first replays it onto the branch and commits it. With n
 --snapshot, it prints the hash that the ref has and writes nothing, except the removals of the
 expiry pass when a ref has ended. With --snapshot, it also makes a tag at the printed commit and
 prints the ID of the tag on a second line. A tag or a pin is refused. On a mounted store, the mount
-runs the command: it commits the mounted ref, or prints the commit of another ref.
+runs the command: it commits the mounted ref, or prints the commit of another ref. While two or more
+roots of the store are mounted, give REF. A commit with no REF is refused.
 
 Usage: slicefs root commit [OPTIONS] <STORE> [REF]
 

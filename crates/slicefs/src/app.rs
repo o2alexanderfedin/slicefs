@@ -2,11 +2,12 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use object_core::hash::ObjectHasher;
 use storage::FileSync;
-use storage_engine::{Buffers, Clock, Codecs, HostIds, Store, SystemClock, Tuning, DEFAULT_CODECS};
+use storage_engine::{Buffers, Clock, Codecs, HostIds, Siblings, Store, SystemClock, Tuning, DEFAULT_CODECS};
 
 use crate::backend::{Backend, DirBackend, DirBackendWith};
 use crate::collector::{Collector, EngineCollector};
@@ -100,6 +101,10 @@ struct Inner {
     file_sync: FileSync,
     /// The zstd contexts of every store.
     codecs: Arc<Codecs>,
+    /// One sibling set for each store location (its home key), given to
+    /// each store that this `App` opens there (MULTI-01). `None`: the
+    /// builder turned the sharing off. Only memory; a leaf lock.
+    siblings: Option<Mutex<HashMap<Vec<u8>, Arc<Siblings>>>>,
     /// The read buffers of every store.
     buffers: Arc<Buffers>,
 }
@@ -111,7 +116,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, codecs: None, buffers: None }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, codecs: None, buffers: None, share_dedup: true }
     }
 
     pub fn config(&self) -> &Config {
@@ -170,6 +175,16 @@ impl App {
     /// The whole folder of this machine that holds the journals: `local`, else
     /// `local_dir` of the config, else [`default_local_dir`]. The machine id
     /// file must be outside all of it.
+    /// The sibling set of the store at `at`: the same one for each open of
+    /// one location, `None` when the builder turned the sharing off
+    /// ([`AppBuilder::share_dedup`]).
+    pub(crate) fn siblings(&self, at: &Location) -> Option<Arc<Siblings>> {
+        let sets = self.inner.siblings.as_ref()?;
+        let key = self.home_key(at);
+        let mut sets = sets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(Arc::clone(sets.entry(key).or_default()))
+    }
+
     fn machine_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf {
         self.local(local).map_or_else(|| default_local_dir(at), Path::to_path_buf)
     }
@@ -247,6 +262,7 @@ pub struct AppBuilder {
     file_sync: FileSync,
     codecs: Option<Arc<Codecs>>,
     buffers: Option<Arc<Buffers>>,
+    share_dedup: bool,
 }
 
 impl AppBuilder {
@@ -302,6 +318,16 @@ impl AppBuilder {
     /// `Buffers::none()` with the key `pools = off`). These win over the key.
     pub fn buffers(mut self, b: Arc<Buffers>) -> Self {
         self.buffers = Some(b);
+        self
+    }
+
+    /// Lets the writers of one store in this process find the durable packs
+    /// of each other (default: on). On: a file that two roots of one store
+    /// write is stored once after the data of the first root is durable
+    /// (MULTI-01). Off: each writer finds only its own places, so two roots
+    /// can store a file two times until the collector drops a copy.
+    pub fn share_dedup(mut self, on: bool) -> Self {
+        self.share_dedup = on;
         self
     }
 
@@ -367,6 +393,7 @@ impl AppBuilder {
                 file_sync: self.file_sync,
                 codecs,
                 buffers,
+                siblings: self.share_dedup.then(Mutex::default),
             }),
         })
     }

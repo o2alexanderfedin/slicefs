@@ -15,7 +15,7 @@ Run `slicefs report` on the store that has the problem:
 slicefs report <store>
 ```
 
-If the problem is in a mount, run the command while the mount runs. Then the report also shows the options of that mount. Some mounts are not in the list of mounts: a mount with `--read-only`, a follow mount, a mount of a store that this release can only read, and a mount of a store on a file system with no file locks. The line `mounts.scope: locked-only` tells you this.
+If the problem is in a mount, run the command while the mount runs. Then the report also shows the options of that mount. A `--read-only` mount is in the list of mounts while a store process of the store runs on this machine. Some mounts are not in the list of mounts: a `--read-only` mount alone, a follow mount alone, a mount of a store that this release can only read, and a mount of a store on a file system with no file locks. The line `mounts.scope: locked-only` tells you this.
 
 For the same facts as one JSON object, add `--json`:
 

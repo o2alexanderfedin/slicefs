@@ -388,6 +388,8 @@ packs that read correctly.
 
 A hit notes its pack under the same lock, so no hit falls between 1 and 2.
 
+A mount of a store in a folder reads `gc/state` at each `poll` (2 s). When a round runs and the counter changes, the mount renews its lease at its next two reads. Thus steps 2 and 7 of a round beside the mount end in approximately two `poll`. They do not wait for the next fixed renewal (up to 15 s). When the counter does not change (the collector waits or died), the mount does no more extra renewals. A mount of a store at a URL does not read `gc/state` in this way, because each read is a paid request.
+
 **A new writer** creates its lease first, then reads `gc/state`, then lists packs.
 
 **A lazy writer** is a branch writer on a store with a store index. It creates its lease. It reads `gc/state`, the manifest key of the index and the delta keys. It lists no packs, and it reads no pack table at its open. A lookup finds the pack of an object through the deltas and the base. Then the writer reads the table of that pack one time before it uses the hit. A miss on a read, a `pin` or a `relocate` lists all packs one time. Each commit writes a delta of its new packs before the swap that names the commit. See [store-index.md](store-index.md#read-path).

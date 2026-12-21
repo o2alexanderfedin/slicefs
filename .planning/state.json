@@ -16,12 +16,12 @@
     {
       "number": "59",
       "name": "User guide",
-      "status": "pending"
+      "status": "in_progress"
     },
     {
       "number": "60",
       "name": "Several mounts: one process, per-root gate, log and lock",
-      "status": "pending"
+      "status": "in_progress"
     },
     {
       "number": "61",
@@ -37,7 +37,7 @@
   "next": {
     "command": "/gsd-progress --next",
     "label": "Advance to the next step",
-    "reason": "Phase 2 of 6 · 17% · executing"
+    "reason": "Phase 4 of 6 · 67% · executing"
   },
-  "updated_at": "2026-12-20T03:16:56.246Z"
+  "updated_at": "2026-12-21T07:19:48.858Z"
 }

@@ -299,6 +299,36 @@ fn no_gc_interval_and_a_read_only_mount_run_no_collector() {
     assert!(lines.all().iter().all(|l| !l.starts_with("gc:")), "{:?}", lines.all());
 }
 
+// ── `slicefs gc` beside a live writer ───────────────────────────────────────
+
+/// #741 (CR-02 of the Phase 60 review): `slicefs gc` beside a mount that
+/// writes, with the default lease times (renew 30 s, so the mount renews each
+/// 15 s; poll 2 s). Each round waits for the lease of the mount two times:
+/// step 2 until it changes, step 7 until it saw the round. With a store that
+/// has garbage, the run needs at least two rounds. Before the fix, each wait
+/// lasted until the next renewal of the mount (up to 15 s), so the run took
+/// 45 to 70 s (also on Linux FUSE). The renew thread of the mount now answers
+/// a collector round that runs at each `poll`. The run ends in less than one
+/// renew time of the virtual clock.
+#[test]
+fn gc_beside_a_live_writer_does_not_wait_for_its_renew_time() {
+    let _dog = common::watchdog("gc_beside_a_live_writer_does_not_wait_for_its_renew_time", LIMIT);
+    let clock = ManualClock::new();
+    let app = no_sync().clock(Arc::clone(&clock) as Arc<dyn Clock>).build().unwrap();
+    let t = storage_engine::Tuning::default();
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage_on(&app, dir.path());
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
+    let before = clock.now();
+    let report = clock.drive(t.poll, Duration::from_secs(600), || gc_report(&app, &store, &GcOptions::default())).unwrap_or_else(|e| panic!("gc: {e}"));
+    let used = clock.now() - before;
+    unmount(started);
+    assert!(report.lines().any(|l| l.starts_with("gc: freed ") && !l.starts_with("gc: freed 0 packs")), "the run freed the garbage: {report}");
+    let rounds = report.lines().filter(|l| l.starts_with("gc: freed ")).count();
+    assert!(rounds >= 2, "a run with garbage has two rounds or more: {report}");
+    assert!(used < t.renew_every(), "the run took {used:?} of the clock ({rounds} rounds), not less than the renew time {:?} of the mount: {report}", t.renew_every());
+}
+
 // ── A busy collector ────────────────────────────────────────────────────────
 
 /// One collector runs a round with a grace of 3 s. Another one, `slicefs gc`,
