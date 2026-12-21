@@ -18,6 +18,10 @@
 //!   the index that names a pack that is there names one that has the object.
 //!   A run with the index has branch writers that write a delta after each
 //!   commit and a collector with low rebuild limits.
+//! - The writers of one store process (MULTI-01 of Phase 60, E1 of Phase 61):
+//!   in a sibling run ([`sibling_run`]) two branch writers of one process
+//!   share one sibling set, so a put of one finds the durable packs of the
+//!   other, beside collectors and faults. A kill of the process ends both.
 
 use super::sim::{Fate, Host, Sim};
 use super::{Rng, TestRefs, put_tree, read_all, root_of_with, shape};
@@ -72,6 +76,13 @@ pub fn index_options() -> CollectOptions {
         index_rebuild_keys: 2,
         ..options()
     }
+}
+
+/// The store as a host sees it, with the sibling set of the process of the
+/// host ([`Host::siblings`]): `None` for an actor that is a process of its
+/// own.
+pub fn sibling_store(host: &Arc<Host>) -> Store {
+    Store { siblings: host.siblings(), ..store(host) }
 }
 
 /// The store as a host sees it.
@@ -130,6 +141,9 @@ pub struct Log {
     /// they merged.
     pub index_builds: u64,
     pub index_merged: u64,
+    /// The packs that a commit of a writer of a sibling run names and that
+    /// the other writer of its process wrote: hits of the sibling lookup.
+    pub sibling_hits: u64,
 }
 
 pub type Shared = Arc<Mutex<Log>>;
@@ -272,7 +286,7 @@ pub fn adopter(host: Arc<Host>, log: Shared, seed: u64, rounds: u64) {
 
 /// Commits to one branch, many times.
 pub fn branch_writer(host: Arc<Host>, log: Shared, branch: &str, seed: u64, commits: u64) {
-    branch_writer_with(host, log, branch, seed, commits, false);
+    branch_writer_with(host, log, branch, seed, commits, false, None);
 }
 
 /// [`branch_writer`] that writes a delta of the store index after each
@@ -280,11 +294,44 @@ pub fn branch_writer(host: Arc<Host>, log: Shared, branch: &str, seed: u64, comm
 /// open writes its own delta too, so such a commit has two deltas here; this
 /// one also comes from a writer that opened before the first build.
 pub fn delta_writer(host: Arc<Host>, log: Shared, branch: &str, seed: u64, commits: u64) {
-    branch_writer_with(host, log, branch, seed, commits, true);
+    branch_writer_with(host, log, branch, seed, commits, true, None);
 }
 
-fn branch_writer_with(host: Arc<Host>, log: Shared, branch: &str, seed: u64, commits: u64, deltas: bool) {
-    let store = store(&host);
+/// The writer ids of the two branch writers of one process in a sibling run,
+/// by their slot (0 or 1): each open of a writer adds its id.
+pub type Pair = Arc<Mutex<[BTreeSet<storage::WriterId>; 2]>>;
+
+/// [`branch_writer`] of the slot `me` of a process with two branch writers
+/// ([`sibling_run`]): its store has the sibling set of the process. After
+/// each commit it counts the packs that the commit names, that the other
+/// writer of the process wrote, and that were not in the store at the open
+/// or the last refresh of this writer ([`Log::sibling_hits`]): an open reads
+/// the tables of the packs that are there, so only the sibling lookup finds
+/// a later pack.
+pub fn sibling_writer(host: Arc<Host>, log: Shared, branch: &str, seed: u64, commits: u64, pair: Pair, me: usize) {
+    branch_writer_with(host, log, branch, seed, commits, false, Some((pair, me)));
+}
+
+/// The packs of the commit `c` that a writer of `others` wrote and that are
+/// not in `known`. A read that fails counts nothing: the count is a fact of
+/// the run, not a check.
+fn packs_of_others(store: &Store, c: &Commit, others: &BTreeSet<storage::WriterId>, known: &BTreeSet<PackName>) -> u64 {
+    let Ok(packs) = commit_pack_vec(store, c) else { return 0 };
+    packs.into_iter().filter(|p| !known.contains(p) && matches!(store.table(*p), Ok(Some(t)) if others.contains(&t.origin.writer))).count() as u64
+}
+
+/// The packs in the store now; `None` when the list fails.
+fn listed(store: &Store) -> Option<BTreeSet<PackName>> {
+    let mut names = BTreeSet::new();
+    store.packs.each(&mut |l| {
+        names.insert(l.name);
+        Ok(())
+    }).ok()?;
+    Some(names)
+}
+
+fn branch_writer_with(host: Arc<Host>, log: Shared, branch: &str, seed: u64, commits: u64, deltas: bool, pair: Option<(Pair, usize)>) {
+    let store = sibling_store(&host);
     let mut rng = Rng::new(seed);
     let mut left = commits;
     let mut opens = 0;
@@ -292,6 +339,11 @@ fn branch_writer_with(host: Arc<Host>, log: Shared, branch: &str, seed: u64, com
         opens += 1;
         let r = (|| {
             let w = Writer::open_branch(&store, branch, &mut |_, _| Ok(()))?;
+            let mut known = None;
+            if let Some((pair, me)) = &pair {
+                pair.lock().unwrap_or_else(|e| e.into_inner())[*me].insert(w.id());
+                known = listed(&store);
+            }
             while left > 0 {
                 left -= 1;
                 // A stream that goes over a commit of the other data.
@@ -307,6 +359,11 @@ fn branch_writer_with(host: Arc<Host>, log: Shared, branch: &str, seed: u64, com
                 if deltas {
                     write_commit_delta(&host, &store, &w, &log, &c);
                 }
+                if let (Some((pair, me)), Some(known)) = (&pair, &known) {
+                    let others = pair.lock().unwrap_or_else(|e| e.into_inner())[1 - *me].clone();
+                    let n = packs_of_others(&store, &c, &others, known);
+                    note(&log, |l| l.sibling_hits += n);
+                }
                 store.clock.sleep(Duration::from_secs(rng.below(8)));
                 w.renew()?;
                 if stream.is_some() {
@@ -316,6 +373,9 @@ fn branch_writer_with(host: Arc<Host>, log: Shared, branch: &str, seed: u64, com
                 }
                 if rng.below(4) == 0 {
                     w.refresh()?;
+                    if pair.is_some() {
+                        known = listed(&store);
+                    }
                 }
             }
             match rng.below(3) {
@@ -895,6 +955,76 @@ pub fn random_run_with(
     let wrong = check_end(&sim, &log);
     let mut log = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
     log.list_crashes = crashes.load(Ordering::SeqCst);
+    (wrong, sim, log)
+}
+
+/// A run with the writers of one store process (E1 of Phase 61): two branch
+/// writers of the branches `s0` and `s1` are one process
+/// ([`Sim::one_process`]) and share one sibling set; they put trees of the
+/// same small pool of blobs, so a put of one finds a durable pack of the
+/// other. Beside them: tag writers, a branch writer of another process,
+/// collectors, readers and the deleter, with the faults of `rates`. A kill of
+/// a writer of the process ends both. The collectors build no store index,
+/// so a commit names a pack of the other writer of the process only through
+/// the sibling lookup ([`Log::sibling_hits`]). Gives what is wrong, and the
+/// log.
+pub fn sibling_run(seed: u64, rates: Rates) -> (Vec<String>, Arc<Sim>, Log) {
+    // The actors, in this order: tag writers, the two writers of the
+    // process, the other branch writer, collectors, readers, the deleter.
+    let (tags, collectors, readers) = (2, 2, 2);
+    let sim = Sim::new(seed, move |c, rng| {
+        let mut hit = |n: u64| n > 0 && rng.below(n) == 0;
+        if hit(rates.stall) {
+            return Fate::Stall(Duration::from_secs(rng.below(180)));
+        }
+        if hit(rates.transient) {
+            return Fate::Transient;
+        }
+        if hit(rates.kill) {
+            return match (c.change, rng.below(3)) {
+                (true, 0) => Fate::KillAfter,
+                (true, 1) => Fate::KillLate(Duration::from_secs(rng.below(300))),
+                _ => Fate::Kill,
+            };
+        }
+        if c.change && hit(rates.lost) {
+            return Fate::Lost;
+        }
+        if c.change && hit(rates.late) {
+            return Fate::Late(Duration::from_secs(rng.below(300)));
+        }
+        Fate::Go
+    });
+    sim.one_process(&[tags, tags + 1]);
+    let log: Shared = Arc::default();
+    let pair: Pair = Arc::default();
+    let o = CollectOptions { index_build: false, ..options() };
+    type Run = Box<dyn FnOnce(Arc<Host>) + Send>;
+    let mut actors: Vec<Run> = Vec::new();
+    let l = |log: &Shared| log.clone();
+    for i in 0..tags as u64 {
+        let log = l(&log);
+        actors.push(Box::new(move |h| tag_writer(h, log, seed * 100 + i, 4)));
+    }
+    for me in 0..2 {
+        let (log, pair, name) = (l(&log), Arc::clone(&pair), format!("s{me}"));
+        actors.push(Box::new(move |h| sibling_writer(h, log, &name, seed * 100 + 50 + me as u64, 6, pair, me)));
+    }
+    let other = l(&log);
+    actors.push(Box::new(move |h| branch_writer(h, other, "b0", seed * 100 + 60, 4)));
+    for _ in 0..collectors {
+        let (log, o) = (l(&log), o.clone());
+        actors.push(Box::new(move |h| collector_with(h, log, 8, &o)));
+    }
+    for i in 0..readers as u64 {
+        let log = l(&log);
+        actors.push(Box::new(move |h| reader(h, log, seed * 100 + 80 + i, 8)));
+    }
+    let del = l(&log);
+    actors.push(Box::new(move |h| deleter(h, del, seed * 100 + 90, 4)));
+    sim.run(actors);
+    let wrong = check_end(&sim, &log);
+    let log = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
     (wrong, sim, log)
 }
 
