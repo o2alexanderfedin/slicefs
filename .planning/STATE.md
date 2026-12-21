@@ -4,18 +4,18 @@ milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 60
 current_phase_name: "Several mounts: one process, per-root gate, log and lock"
-current_plan: 4
+current_plan: 5
 status: executing
-stopped_at: Completed 60-03-PLAN.md
-last_updated: "2026-12-21T05:37:30.042Z"
+stopped_at: Completed 60-04-PLAN.md
+last_updated: "2026-12-21T05:48:09.120Z"
 last_activity: 2026-12-21
-last_activity_desc: "60-03 done (join contract: lines, D3 options, read-only joins, races, unmount --store of one mount; run.sh multi-mount PASS)"
-state_head: 055a64683e030a8107ed5677daabc459dec385cf
+last_activity_desc: "60-04 done (MULTI-05: one writable mount per root, root commit with no ref refused beside several roots; run.sh multi-mount PASS)"
+state_head: bae504e4b7138e6d0ab7dd8698ea29ec4bfb0b4b
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 33
-  completed_plans: 28
+  completed_plans: 29
   percent: 67
 ---
 
@@ -31,10 +31,10 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 60 (Several mounts, part 1) — EXECUTING
-Current Plan: 4
+Current Plan: 5
 Total Plans in Phase: 8
-Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0); 60-03 done (join contract: start/end lines, D3 store options, --read-only joins, races, older release, host checks, unmount --store of one mount; run.sh multi-mount PASS)
-Last activity: 2026-12-21 — 60-03 done; 60-04 (MULTI-05, commit routing) next
+Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0); 60-03 done (join contract: start/end lines, D3 store options, --read-only joins, races, older release, host checks, unmount --store of one mount; run.sh multi-mount PASS); 60-04 done (MULTI-05 registry check, D4(a) commit routing; run.sh multi-mount PASS)
+Last activity: 2026-12-21 — 60-04 done; 60-05 (MULTI-02 proof, GC guard) next
 
 
 ## Performance Metrics
@@ -125,6 +125,7 @@ Last activity: 2026-12-21 — 60-03 done; 60-04 (MULTI-05, commit routing) next
 | Phase 60 P01 | 35min | 2 tasks | 4 files |
 | Phase 60 P02 | 95min | 2 tasks | 8 files |
 | Phase 60 P03 | 120min | 3 tasks | 11 files |
+| Phase 60 P04 | 45min | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -255,6 +256,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 60]: 60-03: the start line sink is a parameter of start_in; a join collects its lines for the reply and .end
 - [Phase 60]: 60-03: D3 'given' comes from the one Config of the run; store_options gives both sides of the compare
 - [Phase 60]: 60-03: unmount --store waits for the per-mount lock and not for the store process while it serves other mounts
+- [Phase 60]: 60-04: the MULTI-05 registry check runs in start_in after resolve and before the branch open; only writable entries match
+- [Phase 60]: 60-04: root commit with no ref is refused while two or more roots of any kind are mounted
 
 ### Pending Todos
 
@@ -348,8 +351,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-21T05:37:29.348Z
-Stopped at: Completed 60-03-PLAN.md
+Last session: 2026-12-21T05:48:08.357Z
+Stopped at: Completed 60-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
