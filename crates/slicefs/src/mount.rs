@@ -3644,7 +3644,7 @@ mod tests {
 
     /// The hook of the R4 tests: the directory backend, and when a test arms
     /// it, the first pack write of the armed thread waits `wait` on the clock
-    /// (a long replay) or fails. It counts the renewals of a branch lease:
+    /// (a long replay; in sleeps of 1 s) or fails. It counts the renewals of a branch lease:
     /// the swaps of `Space::Branch` on the renew thread.
     struct ReplayHook {
         clock: Arc<storage_engine::ManualClock>,
@@ -3685,7 +3685,13 @@ mod tests {
             if self.fail {
                 return Err(storage::StoreError::with(storage::ErrorKind::Io, "packs.write", "the hook of the test fails this write"));
             }
-            storage_engine::Clock::sleep(&*self.clock, self.wait);
+            // A loop of short clock sleeps, not one long sleep: the real-time
+            // cap of a sleep counts from its start, and on a busy machine the
+            // clock can need more real time than the cap to move `wait`.
+            let end = storage_engine::Clock::now(&*self.clock) + self.wait;
+            while storage_engine::Clock::now(&*self.clock) < end {
+                storage_engine::Clock::sleep(&*self.clock, Duration::from_secs(1));
+            }
             Ok(())
         }
     }
