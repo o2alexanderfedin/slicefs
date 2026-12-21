@@ -1335,8 +1335,17 @@ pub(crate) fn lock_free(path: &Path) -> bool {
 /// `ctl/` cannot be listed, a lock file cannot be opened or probed, or the
 /// file system of `ctl/` has no `flock` ([`probe_counted`]).
 pub(crate) fn roots_here(places: &impl HostPlaces, store: &Path) -> std::io::Result<usize> {
-    let dir = ctl_dir_in(places, store)?;
-    let entries = match std::fs::read_dir(&dir) {
+    roots_in(&ctl_dir_in(places, store)?)
+}
+
+/// The `ctl/` folder of `store` on this machine, from `places`.
+pub(crate) fn ctl_dir_of(places: &impl HostPlaces, store: &Path) -> std::io::Result<PathBuf> {
+    ctl_dir_in(places, store)
+}
+
+/// [`roots_here`] with the `ctl/` folder `dir`.
+fn roots_in(dir: &Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
         Ok(e) => e.collect::<std::io::Result<Vec<_>>>()?,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(std::io::Error::new(e.kind(), format!("{} cannot be listed: {e}", dir.display()))),
@@ -1418,7 +1427,12 @@ pub(crate) fn more_roots_text(store: &Path) -> String {
 /// The check of `slicefs gc` before its first round and before each round
 /// (PD-20): `Err` when [`roots_here`] is more than one, or cannot be read.
 pub(crate) fn refuse_more_roots(places: &impl HostPlaces, store: &Path) -> std::io::Result<()> {
-    match roots_here(places, store) {
+    refuse_more_roots_in(&ctl_dir_in(places, store)?, store)
+}
+
+/// [`refuse_more_roots`] with the `ctl/` folder `dir` of `store`.
+pub(crate) fn refuse_more_roots_in(dir: &Path, store: &Path) -> std::io::Result<()> {
+    match roots_in(dir) {
         Ok(n) if n > 1 => Err(std::io::Error::other(more_roots_text(store))),
         Ok(_) => Ok(()),
         Err(e) => Err(std::io::Error::other(format!("the mounts of {} on this machine cannot be counted ({e}); slicefs gc waits until they can (#92)", store.display()))),

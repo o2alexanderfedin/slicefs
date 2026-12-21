@@ -203,7 +203,10 @@ fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService), s
     say(&expiry);
 
     let store = crate::open::collector_store(app, store_path)?;
-    let check = || crate::ctl::refuse_more_roots(app, store_path);
+    // The guard of each round, also while it runs (WR-01): from the `ctl/`
+    // folder, so the check can run on the watcher thread of the round.
+    let ctl = crate::ctl::ctl_dir_of(app, store_path)?;
+    let check = || crate::ctl::refuse_more_roots_in(&ctl, store_path);
     let total = crate::collector::run_rounds_checked(&*app.collector(), &store, &opts.collect_options(), opts.stay, say, &check).map_err(|e| format!("gc: {e}"))?;
     say(&index_line(&total));
     say(&usage_line(before, store_usage(app, store_path)?));

@@ -21,8 +21,8 @@
 //! The thread holds no lock of SliceFS: it has its own engine store and gets to
 //! the engine only through the step of its collector.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -146,11 +146,60 @@ pub enum Round {
 /// One round of `collector` ([`collect_with`], no stop flag), with a busy
 /// collector as a result and not as an error.
 pub fn round(collector: &dyn Collector, store: &Store, opts: &CollectOptions) -> Result<Round> {
-    match collect_with(collector, store, opts, &AtomicBool::new(false)) {
+    round_until(collector, store, opts, &AtomicBool::new(false))
+}
+
+/// [`round`] with the stop flag `stop`.
+fn round_until(collector: &dyn Collector, store: &Store, opts: &CollectOptions, stop: &AtomicBool) -> Result<Round> {
+    match collect_with(collector, store, opts, stop) {
         Ok(c) => Ok(Round::Done(c)),
         Err(Error::CollectorBusy) => Ok(Round::Busy),
         Err(e) => Err(e),
     }
+}
+
+/// The check of the interim GC guard of Phase 60 (PD-19, PD-20): `Err` when
+/// a round must not run (more than one root mounted, or a count that cannot
+/// be made). It is called from the thread of a round, too ([`guarded`]).
+pub type GuardCheck<'a> = &'a (dyn Fn() -> std::io::Result<()> + Sync);
+
+/// WR-01 of the Phase 60 review: runs `round` with a stop flag that a watcher
+/// thread sets when `check` fails while the round runs (it looks each `poll`
+/// of `clock`), or when `outer` is stopped. A second root that mounts during a
+/// round thus stops the round within one `poll`; the store is whole after a
+/// stopped round (the engine stops only at safe points). Returns the result
+/// of the round and the error of the check that stopped it. The watcher is a
+/// tracked loop of the clock, so a test that moves the clock waits for it.
+fn guarded<T>(clock: &Arc<dyn storage_engine::Clock>, poll: Duration, check: GuardCheck<'_>, outer: Option<&StopSignal>, round: impl FnOnce(&AtomicBool) -> Result<T>) -> (Result<T>, Option<std::io::Error>) {
+    let flag = AtomicBool::new(false);
+    let refused: Mutex<Option<std::io::Error>> = Mutex::new(None);
+    let end = StopSignal::with_clock(Arc::clone(clock));
+    let done = std::thread::scope(|s| {
+        let (ready, tracked) = std::sync::mpsc::channel::<()>();
+        let (end, flag, refused) = (&end, &flag, &refused);
+        let watcher = s.spawn(move || {
+            let _track = end.track("gc-guard");
+            let _ = ready.send(());
+            while !end.wait(poll) {
+                if outer.is_some_and(StopSignal::is_stopped) {
+                    flag.store(true, Ordering::SeqCst);
+                    return;
+                }
+                if let Err(e) = check() {
+                    *refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                    flag.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        });
+        // The watcher has its track before the round starts.
+        let _ = tracked.recv();
+        let done = round(flag);
+        end.stop();
+        let _ = watcher.join();
+        done
+    });
+    (done, refused.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
 /// The line that tells what a round did.
@@ -198,9 +247,11 @@ pub fn run_rounds(collector: &dyn Collector, store: &Store, opts: &CollectOption
     run_rounds_checked(collector, store, opts, stay, say, &|| Ok(()))
 }
 
-/// [`run_rounds`] with `check` before each round (the interim GC guard of
-/// Phase 60, PD-20: a mount of a second root can start while `slicefs gc`
-/// runs). A check that fails ends the run before that round, with its error.
+/// [`run_rounds`] with `check` before each round and each `Tuning::poll`
+/// while a round runs (the interim GC guard of Phase 60, PD-20: a mount of a
+/// second root can start while `slicefs gc` runs; WR-01 of the review: also
+/// during a round). A check that fails ends the run before that round, or
+/// stops the round that runs, with its error.
 ///
 /// # Errors
 ///
@@ -212,7 +263,7 @@ pub fn run_rounds_checked(
     opts: &CollectOptions,
     stay: Duration,
     say: &mut dyn FnMut(&str),
-    check: &dyn Fn() -> std::io::Result<()>,
+    check: GuardCheck<'_>,
 ) -> Result<Collected> {
     let start = store.clock.now();
     let mut all = Collected::default();
@@ -220,7 +271,11 @@ pub fn run_rounds_checked(
     loop {
         rounds += 1;
         check().map_err(Error::Io)?;
-        let idle = match round(collector, store, opts)? {
+        let (done, refused) = guarded(&store.clock, store.t.poll, check, None, |stop| round_until(collector, store, opts, stop));
+        if let Some(e) = refused {
+            return Err(Error::Io(e));
+        }
+        let idle = match done? {
             Round::Busy => {
                 say(BUSY_NOTE);
                 true
@@ -308,12 +363,14 @@ impl Drop for CollectorThread {
     }
 }
 
-/// The check of [`CollectorThread::start_beside`] before each round: an error
-/// when a reader of this machine that holds the store lock runs (for a store,
-/// [`crate::header::refuse_beside_readers`]).
-pub type ReaderCheck = Box<dyn Fn() -> std::io::Result<()> + Send>;
+/// The check of [`CollectorThread::start_beside`] before each round and each
+/// `Tuning::poll` while a round runs: an error when a reader of this machine
+/// that holds the store lock runs (for a store,
+/// [`crate::header::refuse_beside_readers`]), or (a mount) when the interim
+/// GC guard refuses.
+pub type ReaderCheck = Box<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
-fn collect_loop(collector: &dyn Collector, store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str), readers: Option<&(dyn Fn() -> std::io::Result<()> + Send)>) {
+fn collect_loop(collector: &dyn Collector, store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str), readers: Option<&(dyn Fn() -> std::io::Result<()> + Send + Sync)>) {
     // True after a round that a reader stopped, so the note comes once for each stop.
     let mut refused = false;
     while !stop.wait(every) {
@@ -329,11 +386,27 @@ fn collect_loop(collector: &dyn Collector, store: &Store, every: Duration, opts:
                 }
             }
         }
-        match collect_with(collector, store, opts, stop.flag()) {
+        // WR-01: the check runs again each `poll` while the round runs; when
+        // it fails, the round stops (the store is whole), with the same note.
+        let no_check = || Ok(());
+        let check: GuardCheck<'_> = match readers {
+            Some(r) => r,
+            None => &no_check,
+        };
+        let (done, stopped_by) = guarded(&store.clock, store.t.poll, check, Some(stop), |flag| collect_with(collector, store, opts, flag));
+        match done {
             // A round that did nothing says nothing: it comes every few seconds.
             Ok(c) if worked(&c) || c.damaged > 0 || c.missing > 0 => sink(&round_line(&c)),
             Ok(_) => {}
-            Err(Error::Stopped) => return,
+            Err(Error::Stopped) if stop.is_stopped() => return,
+            Err(Error::Stopped) => {
+                if let Some(e) = stopped_by
+                    && !refused
+                {
+                    sink(&format!("gc: this round is skipped: {e}"));
+                    refused = true;
+                }
+            }
             Err(Error::CollectorBusy) => sink(BUSY_NOTE),
             Err(e) => sink(&format!("gc: this round failed, the next one goes on: {e}")),
         }
@@ -380,5 +453,45 @@ mod tests {
         let busy = Busy::default();
         let all = run_rounds(&busy, &store, &CollectOptions::default(), Duration::ZERO, &mut |_| {}).unwrap();
         assert_eq!((busy.0.load(Ordering::SeqCst), all.packs), (2, 1));
+    }
+
+    /// A round that runs until its stop flag is set; at its start a second
+    /// root mounts (the check fails from then on).
+    struct Long<'a>(&'a std::sync::atomic::AtomicBool);
+
+    impl Collector for Long<'_> {
+        fn collect(&self, step: &CollectStep<'_>, _opts: &CollectOptions) -> Result<Collected> {
+            self.0.store(true, Ordering::SeqCst);
+            loop {
+                if step.stop.load(Ordering::SeqCst) {
+                    return Err(Error::Stopped);
+                }
+                step.store.clock.sleep(step.store.t.poll);
+            }
+        }
+    }
+
+    /// WR-01 of the Phase 60 review: a second root that mounts while a round
+    /// of `slicefs gc` runs stops that round within one poll, with the error
+    /// of the check (before, the round went on to its end). On a manual clock.
+    #[test]
+    fn a_failed_check_stops_the_round_that_runs() {
+        let clock = storage_engine::ManualClock::new();
+        let app = crate::App::builder(crate::Config::default()).clock(clock.clone()).build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        let store_path = dir.path().join("store");
+        crate::test_flow::create_seed_clone(&app, &store_path, &src, "base", None).unwrap();
+        let store = crate::open::collector_store(&app, &store_path).unwrap();
+        let second = std::sync::atomic::AtomicBool::new(false);
+        let check = || if second.load(Ordering::SeqCst) { Err(std::io::Error::other("a second root is mounted")) } else { Ok(()) };
+        let poll = store.t.poll;
+        let before = storage_engine::Clock::now(&*clock);
+        let err = clock.drive(poll, Duration::from_secs(60), || run_rounds_checked(&Long(&second), &store, &CollectOptions::default(), Duration::ZERO, &mut |_| {}, &check)).unwrap_err();
+        assert!(err.to_string().contains("a second root is mounted"), "{err}");
+        let used = storage_engine::Clock::now(&*clock) - before;
+        assert!(used <= 3 * poll, "the round stopped within about one poll: {used:?}");
     }
 }

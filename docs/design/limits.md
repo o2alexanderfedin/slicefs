@@ -112,7 +112,10 @@ and the collector is in [storage-many-writers.md](storage-many-writers.md).
   `ctl/mount-<id>.lock` files. While `ctl/mounted.lock` is held, it also
   counts the records `ctl/mount-<id>.json`. When the count is more than one,
   the timer of each root skips its GC round, and `slicefs gc` is refused.
-  GC is also refused when the count is not possible: `ctl/` cannot be
+  The check runs again each `Tuning::poll` (2 s) while a round runs. When
+  the check fails, the round stops at its next safe point, and the store
+  stays whole. A join counts from the time that the store process accepts
+  it. GC is also refused when the count is not possible: `ctl/` cannot be
   listed, a lock file in it cannot be opened or probed, or the file system
   of `ctl/` has no `flock`. When there is no `ctl/` folder, the count is
   zero, because each mount makes the folder before it serves. For a store at

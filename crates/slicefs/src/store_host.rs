@@ -293,7 +293,8 @@ impl StoreHost {
     }
 
     /// The count of roots of the store on this machine as the host sees it
-    /// (PD-19): the entries of its registry, and each live
+    /// (PD-19): the entries of its registry (at least its own roots and each
+    /// join from its accept to its end), and each live
     /// `ctl/mount-<id>.lock` that is not the lock of an entry (a read-only
     /// mount alone in another process). The registry lock is not held while
     /// `ctl/` is listed.
@@ -302,9 +303,12 @@ impl StoreHost {
     ///
     /// `ctl/` cannot be listed.
     pub(crate) fn root_count(&self, places: &impl HostPlaces) -> std::io::Result<usize> {
+        // A join counts from its accept (WR-01): its root has no entry, no
+        // record and no lock file yet while it starts.
         let (n, ids): (usize, Vec<String>) = {
             let r = self.reg();
-            (r.roots.len(), r.roots.iter().filter_map(|e| e.mount_id.clone()).collect())
+            let own = r.roots.iter().filter(|e| !e.joined).count();
+            (r.roots.len().max(own + r.pending), r.roots.iter().filter_map(|e| e.mount_id.clone()).collect())
         };
         let others = ctl::live_mount_locks(places, &self.inner.store)?.into_iter().filter(|id| !ids.contains(id)).count();
         Ok(n + others)
