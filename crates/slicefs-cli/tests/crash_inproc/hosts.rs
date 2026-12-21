@@ -1,10 +1,12 @@
 //! The two hosts of a round, on one store and one `ManualClock`.
 //!
 //! Host A is "mount-lite": the parts of `mount::start` for a branch writer,
-//! from the public library, with no `ctl/` lock. `start` takes
-//! `<store>/ctl/mounted.lock` and refuses a second mount of the same store in
-//! this process, and a halted host A does not let go of it as a crashed
-//! process does. Host B is the real `mount::start` on a copy of the journal
+//! from the public library, with no `ctl/` lock. `mount::start` makes a
+//! private store host for its one root, which refuses a join, so two roots
+//! of one host A cannot be two calls of it; and a halted host A does not let
+//! go of its `ctl/` locks as a crashed process does. Two roots of host A
+//! share one `App` and one fault: one halt stops both, as a crash of the
+//! store process. Host B is the real `mount::start` on a copy of the journal
 //! folder of A (the disk of A moved to B).
 
 use std::path::{Path, PathBuf};
@@ -131,14 +133,20 @@ impl HostA {
 
     /// `start` with the commit interval `commit_interval` of the commit timer.
     pub fn start_with(clock: &Arc<ManualClock>, store: &Path, a_local: &Path, fault: &Arc<HostFault>, commit_interval: Duration) -> HostA {
-        let app = app(clock, 0xa1, Some(fault));
+        Self::start_on(app(clock, 0xa1, Some(fault)), store, a_local, fault, BRANCH, commit_interval)
+    }
+
+    /// One root of host A on the `App` `app` (whose backend is the hook of
+    /// `fault`): the branch `branch` of `store` with its journal in `a_local`.
+    /// Two roots of one host share `app` and `fault`.
+    pub fn start_on(app: App, store: &Path, a_local: &Path, fault: &Arc<HostFault>, branch: &str, commit_interval: Duration) -> HostA {
         let (meta, io, _log) = mount::load_store_on(
             &app,
             store,
             mount::parse_wal_config(None),
             None,
             metadata::store_io::NODE_CACHE_BYTES,
-            Some(BRANCH),
+            Some(branch),
             Some(a_local),
         )
         .unwrap();
@@ -148,7 +156,7 @@ impl HostA {
         fs.start_flusher();
         let commit_stop = StopSignal::with_clock(fs.clock());
         let commit_timer = slicefs_cli::commit_timer::spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), commit_interval, Arc::clone(&commit_stop));
-        let renew = RenewThread::start(Arc::clone(fs.content()), BRANCH.to_string(), Arc::new(|_: &str| {}));
+        let renew = RenewThread::start(Arc::clone(fs.content()), branch.to_string(), Arc::new(|_: &str| {}));
         HostA { app, fs, fault: Arc::clone(fault), commit_stop, commit_timer, renew }
     }
 
@@ -196,6 +204,21 @@ impl HostB {
         let started = clock.drive(POLL, LIMIT, || mount::start(&app, store, &args, None)).unwrap();
         let used = clock.now() - t0;
         (HostB { app, started }, used)
+    }
+
+    /// Start host B on the branch `branch`, as `start`. It also returns the
+    /// lines of the start (the `Replayed` line of a replay is one of them).
+    pub fn start_root(clock: &Arc<ManualClock>, store: &Path, b_local: &Path, lines: &Lines, branch: &str) -> (HostB, Duration, Vec<String>) {
+        let app = app(clock, 0xb2, None);
+        let args = StartArgs { branch: Some(branch.to_string()), local_dir: Some(b_local.to_path_buf()), lease: lines.setup(), ..StartArgs::default() };
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&said);
+        let out: slicefs_cli::lease::Sink = Arc::new(move |l: &str| into.lock().unwrap().push(l.to_string()));
+        let t0 = clock.now();
+        let started = clock.drive(POLL, LIMIT, || mount::start_with_lines(&app, store, &args, None, out)).unwrap();
+        let used = clock.now() - t0;
+        let said = said.lock().unwrap().clone();
+        (HostB { app, started }, used, said)
     }
 
     /// Stop host B on a helper while the clock moves.

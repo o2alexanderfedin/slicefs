@@ -29,6 +29,7 @@ mod hosts;
 mod ops;
 mod oracle;
 mod seeds;
+mod two_roots;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -663,5 +664,35 @@ fn a_seed_replays_the_same_round() {
         assert_eq!(a.tree, b.tree, "the trees of B of two runs of seed {REPLAY_SEED:016x} (stop {:?})", a.label);
     } else {
         eprintln!("replay: the stop labels differ ({:?}, {:?}): the trees are not compared", a.label, b.label);
+    }
+}
+
+/// MULTI-04 (61-04): host A is a store process with two roots, `crash` and
+/// `crash-b`, that one halt stops. Host B mounts `crash-b`, then `crash`:
+/// each mount has one Replayed line, which names its own branch, and none
+/// of the other; its tree passes the check of its own journal and has no
+/// file of the other root. One round for each seed of `two_roots::SEEDS`.
+#[test]
+fn two_roots_replay_their_own_logs() {
+    for seed in two_roots::SEEDS {
+        let _dog = watchdog("two_roots_replay_their_own_logs", WATCHDOG);
+        let seen = two_roots::round(seed, false);
+        seen.print("two-roots");
+        seen.assert_own_logs();
+    }
+}
+
+/// R6 (Pitfall 2): as `two_roots_replay_their_own_logs`, but while host B
+/// has `crash-b` mounted, a GC runs until it is idle: it ends the dead lease
+/// of `crash`. Then host B mounts `crash`: it replays its write log, every
+/// file of `crash` reads back with the bytes of its ops, and scrub of the
+/// store finds no damage.
+#[test]
+fn gc_between_the_crash_and_the_remount_of_a() {
+    for seed in two_roots::SEEDS {
+        let _dog = watchdog("gc_between_the_crash_and_the_remount_of_a", WATCHDOG);
+        let seen = two_roots::round(seed, true);
+        seen.print("gc-between");
+        seen.assert_own_logs();
     }
 }

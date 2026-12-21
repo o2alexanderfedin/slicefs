@@ -1058,6 +1058,20 @@ pub fn start<A: MountServices>(
     start_in(app, store_path, args, backend, HostRole::Own(None), &print_sink())
 }
 
+/// [`start`] that gives each line of the start (of stdout and of stderr) to
+/// `out` and prints nothing: a caller that keeps the lines of a mount, for
+/// example the `Replayed` line of a write log replay.
+pub fn start_with_lines<A: MountServices>(
+    app: &A,
+    store_path: &Path,
+    args: &StartArgs,
+    #[cfg(target_os = "macos")] backend: Option<&crate::fuset_backend::FuseTBackend>,
+    #[cfg(not(target_os = "macos"))] backend: Option<()>,
+    out: crate::lease::Sink,
+) -> Result<Started, Box<dyn std::error::Error>> {
+    start_in(app, store_path, args, backend, HostRole::Own(None), &(Arc::new(move |_: Stream, line: &str| out(line)) as LineSink))
+}
+
 /// How a root of [`start_in`] meets the store process ([`StoreHost`]).
 pub(crate) enum HostRole<'a> {
     /// The root opens its own host where a mount took its `ctl/` locks
