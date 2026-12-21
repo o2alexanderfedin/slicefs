@@ -1284,6 +1284,20 @@ pub(crate) fn start_in<A: MountServices>(
                     }
                 };
                 let cs = Arc::clone(io.lock().unwrap().store());
+                // R4 (Pitfall 1): the lease of the branch is renewed from the
+                // open on, so a replay longer than `expire` keeps it beside
+                // the collector of the store process. The thread is the renew
+                // thread of the root (no second one starts below); an early
+                // return drops it, and the drop ends it.
+                let renew = if matches!(location(store_path), Ok(crate::Location::Dir(_))) {
+                    // A store in a folder: the thread also answers a collector
+                    // round at once (#741), so `slicefs gc` beside this mount
+                    // does not wait for its renew time; a look at `gc/state`
+                    // there costs no paid request.
+                    RenewThread::start_answering(Arc::clone(&cs), branch.clone(), args.lease.sink.clone())
+                } else {
+                    RenewThread::start(Arc::clone(&cs), branch.clone(), args.lease.sink.clone())
+                };
                 let mut state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
                 // MNT-03: a pending write log is replayed onto its head and
                 // committed first, so no write is lost. The commit covers the log;
@@ -1307,7 +1321,7 @@ pub(crate) fn start_in<A: MountServices>(
                 let note = if state.head.is_none() { new_branch_note(&branch)? } else { state.note.clone() };
                 let meta = open_meta(store_path, &io, &log, state.head, note, opened.header.as_ref(), wal_config, state.last)?;
                 reader_lock = None;
-                (meta, io, true, Some(branch))
+                (meta, io, true, Some((branch, renew)))
             }
         }
         header::Access::ReadOnly(flag) => {
@@ -1442,19 +1456,13 @@ pub(crate) fn start_in<A: MountServices>(
         )
     });
 
-    // The renew thread: after the replay, with the branch writer of this
-    // mount, or with the reader of a tag or a pin (it renews the hold of the
-    // commit). It holds no lock of SliceFS.
+    // The renew thread: the one of the branch writer of this mount runs from
+    // the branch open on (R4); here it starts with the reader of a tag or a
+    // pin (it renews the hold of the commit). It holds no lock of SliceFS.
     // The engine name of the ref of the root, for its entry in the host.
-    let root_name = lease_branch.clone().or_else(|| held_ref.clone());
+    let root_name = lease_branch.as_ref().map(|(branch, _)| branch.clone()).or_else(|| held_ref.clone());
     let renew = match (lease_branch, held_ref, &follow_setup) {
-        // A store in a folder: the thread also answers a collector round at
-        // once (#741), so `slicefs gc` beside this mount does not wait for
-        // its renew time; a look at `gc/state` there costs no paid request.
-        (Some(branch), _, _) if matches!(location(store_path), Ok(crate::Location::Dir(_))) => {
-            Some(RenewThread::start_answering(Arc::clone(fs.content()), branch, args.lease.sink.clone()))
-        }
-        (Some(branch), _, _) => Some(RenewThread::start(Arc::clone(fs.content()), branch, args.lease.sink.clone())),
+        (Some((_, renew)), _, _) => Some(renew),
         (None, Some(tag), _) => Some(RenewThread::start_hold(Arc::clone(fs.content()), tag, args.lease.sink.clone())),
         // Each live view of a following mount has its own hold.
         (None, None, Some((src, following))) => Some(RenewThread::start_views(Arc::clone(following), src.branch().to_owned(), args.lease.sink.clone())),
@@ -3618,6 +3626,336 @@ mod tests {
         assert!(double.called_on("slicefs-ctl"), "the request thread uses its clone of the double");
         assert!(started.fs.shutdown(), "the final commit works");
         started.stop();
+    }
+
+    /// The hook of the R4 tests: the directory backend, and when a test arms
+    /// it, the first pack write of the armed thread waits `wait` on the clock
+    /// (a long replay) or fails. It counts the renewals of a branch lease:
+    /// the swaps of `Space::Branch` on the renew thread.
+    struct ReplayHook {
+        clock: Arc<storage_engine::ManualClock>,
+        armed: Mutex<Option<std::thread::ThreadId>>,
+        wait: Duration,
+        fail: bool,
+        fired: std::sync::atomic::AtomicUsize,
+        renewals: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ReplayHook {
+        fn new(clock: &Arc<storage_engine::ManualClock>, wait: Duration, fail: bool) -> Arc<ReplayHook> {
+            Arc::new(ReplayHook { clock: Arc::clone(clock), armed: Mutex::new(None), wait, fail, fired: Default::default(), renewals: Default::default() })
+        }
+
+        /// Arm the hook for the calling thread.
+        fn arm(&self) {
+            *self.armed.lock().unwrap() = Some(std::thread::current().id());
+        }
+
+        fn fired(&self) -> usize {
+            self.fired.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn renewals(&self) -> usize {
+            self.renewals.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Before a pack write: the armed thread waits or fails once.
+        fn before_write(&self) -> storage::Result<()> {
+            let mut armed = self.armed.lock().unwrap();
+            if *armed != Some(std::thread::current().id()) {
+                return Ok(());
+            }
+            *armed = None;
+            drop(armed);
+            self.fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err(storage::StoreError::with(storage::ErrorKind::Io, "packs.write", "the hook of the test fails this write"));
+            }
+            storage_engine::Clock::sleep(&*self.clock, self.wait);
+            Ok(())
+        }
+    }
+
+    impl crate::Backend for Arc<ReplayHook> {
+        fn scheme(&self) -> &str {
+            crate::DirBackend.scheme()
+        }
+
+        fn home_key(&self, at: &crate::Location) -> Vec<u8> {
+            crate::DirBackend.home_key(at)
+        }
+
+        fn connect(&self, at: &crate::Location, home: &Path) -> std::io::Result<crate::Parts> {
+            let inner = crate::DirBackend.connect_with(at, home, storage::FileSync::Skip)?;
+            Ok(crate::Parts {
+                packs: Arc::new(HookPacks { inner: inner.packs, hook: Arc::clone(self) }),
+                values: Arc::new(HookValues { inner: inner.values, hook: Arc::clone(self) }),
+                scratch: inner.scratch,
+            })
+        }
+    }
+
+    struct HookPacks {
+        inner: Arc<dyn storage::SharedPacks>,
+        hook: Arc<ReplayHook>,
+    }
+
+    impl storage::SharedPacks for HookPacks {
+        fn max_pack(&self) -> u64 {
+            self.inner.max_pack()
+        }
+        fn write(&self, name: storage::PackName, data: &[u8]) -> storage::Result<()> {
+            self.hook.before_write()?;
+            self.inner.write(name, data)
+        }
+        fn write_shared(&self, name: storage::PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
+            self.hook.before_write()?;
+            self.inner.write_shared(name, data)
+        }
+        fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.inner.read(name, off, buf)
+        }
+        fn remove(&self, names: &[storage::PackName]) -> storage::Result<()> {
+            self.inner.remove(names)
+        }
+        fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+            self.inner.each(f)
+        }
+        fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+            self.inner.snap_write(name, from)
+        }
+        fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.inner.snap_read(name, off, buf)
+        }
+        fn snap_copy(&self, name: storage::SnapName, to: &mut dyn FnMut(u64, &[u8]) -> storage::Result<()>) -> storage::Result<()> {
+            self.inner.snap_copy(name, to)
+        }
+        fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+            self.inner.snap_each(f)
+        }
+        fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+            self.inner.snap_remove(names)
+        }
+    }
+
+    struct HookValues {
+        inner: Arc<dyn storage::Values>,
+        hook: Arc<ReplayHook>,
+    }
+
+    impl storage::Values for HookValues {
+        fn get(&self, space: storage::Space, key: &str) -> storage::Result<Option<(Vec<u8>, storage::Version)>> {
+            self.inner.get(space, key)
+        }
+        fn swap(&self, space: storage::Space, key: &str, expected: Option<&storage::Version>, new: &[u8]) -> storage::Result<storage::Version> {
+            if space == storage::Space::Branch && std::thread::current().name() == Some("lease-renew") {
+                self.hook.renewals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.swap(space, key, expected, new)
+        }
+        fn remove(&self, space: storage::Space, key: &str) -> storage::Result<()> {
+            self.inner.remove(space, key)
+        }
+        fn remove_if(&self, space: storage::Space, key: &str, version: &storage::Version) -> storage::Result<()> {
+            self.inner.remove_if(space, key, version)
+        }
+        fn list(&self, space: storage::Space, prefix: &str, after: Option<&str>, limit: usize) -> storage::Result<Vec<(String, u64)>> {
+            self.inner.list(space, prefix, after, limit)
+        }
+    }
+
+    /// The lease times of the R4 tests: `expire` is short, so a replay
+    /// longer than it fits in a test.
+    fn r4_tuning() -> storage_engine::Tuning {
+        storage_engine::Tuning { renew: Duration::from_secs(10), poll: Duration::from_secs(1), expire: Duration::from_secs(60), ..storage_engine::Tuning::default() }
+    }
+
+    /// An `App` on `clock` with the lease times of the R4 tests, the hook and
+    /// the collector `rounds`.
+    fn r4_app(clock: &Arc<storage_engine::ManualClock>, hook: &Arc<ReplayHook>, rounds: &Arc<CountedRounds>) -> crate::App {
+        crate::App::builder(crate::Config::default())
+            .clock(clock.clone())
+            .tuning(r4_tuning())
+            .backend(Arc::new(Arc::clone(hook)))
+            .collector(Arc::clone(rounds) as Arc<dyn crate::collector::Collector>)
+            .build()
+            .unwrap()
+    }
+
+    /// The real collector, with a count of the rounds that ended and of the
+    /// leases that they ended.
+    #[derive(Default)]
+    struct CountedRounds {
+        ended: std::sync::atomic::AtomicUsize,
+        expired: std::sync::atomic::AtomicU64,
+    }
+
+    impl crate::collector::Collector for CountedRounds {
+        fn collect(&self, step: &crate::collector::CollectStep<'_>, opts: &storage_engine::CollectOptions) -> storage_engine::Result<storage_engine::Collected> {
+            let c = crate::collector::EngineCollector.collect(step, opts)?;
+            self.expired.fetch_add(c.expired, std::sync::atomic::Ordering::SeqCst);
+            self.ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(c)
+        }
+    }
+
+    /// A seeded store (tag `base`, branches `a` and `b`) in a new folder.
+    fn r4_store(app: &crate::App) -> (TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+        crate::test_flow::create_seed_clone(app, &store, &src, "base", None).unwrap();
+        for name in ["a", "b"] {
+            crate::roots::clone(app, &store, "base", Some(name), metadata::names::RefKind::Branch, false).unwrap();
+        }
+        (dir, store)
+    }
+
+    /// The bytes of the file of the write log of `b`.
+    fn r4_bytes() -> Vec<u8> {
+        (0..256 * 1024u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+    }
+
+    /// A crash of a writer of the branch `b`: a file in its write log, no
+    /// commit, and no stop (the journal lock ends as with a dead process).
+    fn crash_with_a_log(app: &crate::App, store: &Path) {
+        let (meta, io, log) = load_store_on(app, store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
+        let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+        let (ino, fh) = match handlers::handle_create(&fs, 1, "logged.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+            handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+            _ => panic!("create logged.bin"),
+        };
+        assert!(matches!(handlers::handle_write(&fs, fh, 0, &r4_bytes()), handlers::WriteResult::Ok(_)), "write logged.bin");
+        assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok), "release logged.bin");
+        fs.meta().flush_wal().unwrap();
+        drop(fs);
+        drop(log);
+    }
+
+    /// A line sink that keeps the lines.
+    fn kept_lines() -> (LineSink, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&lines);
+        (Arc::new(move |_, l: &str| into.lock().unwrap().push(l.to_owned())), lines)
+    }
+
+    /// The end of a root on a manual clock: `destroy` (the final commit), then
+    /// the stop on a helper while the clock moves (a stop can wait for a
+    /// collector round on the clock). True when the final commit worked. It
+    /// asserts nothing, so a test ends each root before its asserts and a red
+    /// assert leaves no thread that waits on the clock.
+    fn r4_end(clock: &Arc<storage_engine::ManualClock>, s: Started) -> bool {
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
+        let committed = s.fs.final_commit_ok();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            s.stop();
+            let _ = tx.send(());
+        });
+        clock.advance_until(Duration::from_secs(1), Duration::from_secs(600), || {
+            // real time: watchdog: the real-time pace of one pass of the advance_until poll; the poll ends when the stop has ended
+            !matches!(rx.recv_timeout(Duration::from_millis(20)), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+        });
+        committed
+    }
+
+    /// What `replay_keeps_its_lease` saw of root b.
+    struct SeenB {
+        replayed: Vec<String>,
+        bytes: Vec<u8>,
+        commit: Result<(), String>,
+        final_commit: bool,
+    }
+
+    /// R4 (Pitfall 1): root b joins the store process of root a, whose
+    /// collector runs a round each second, and replays a write log; the
+    /// replay waits three times `expire` on the clock. The lease of b is
+    /// renewed from its branch open on, so the commit after the replay works,
+    /// the rounds of the collector end and end no lease; b then commits again.
+    #[test]
+    fn replay_keeps_its_lease() {
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, 3 * r4_tuning().expire, false);
+        let rounds = Arc::new(CountedRounds::default());
+        let app = r4_app(&clock, &hook, &rounds);
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_log(&app, &store);
+        let gc_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let into = Arc::clone(&gc_lines);
+        let gc_sink: crate::lease::Sink = Arc::new(move |l: &str| into.lock().unwrap().push(l.to_owned()));
+        let args_a = StartArgs { branch: Some("a".into()), gc_interval_secs: 1, lease: LeaseSetup { sink: gc_sink, ..LeaseSetup::default() }, ..StartArgs::default() };
+        let a = start(&app, &store, &args_a, None).expect("root a");
+        let host = a.host().cloned().expect("the host of a");
+        let (out, lines) = kept_lines();
+        let args_b = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        // A panic in the start or in the checks of b must not leave root a
+        // (and its collector) waiting on the clock: it is caught, root a
+        // ends, and then it goes on.
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let started = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || {
+                hook.arm();
+                start_in(&app, &store, &args_b, None, HostRole::Joined(&host), &out)
+            });
+            let (ended, expired) = (rounds.ended.load(std::sync::atomic::Ordering::SeqCst), rounds.expired.load(std::sync::atomic::Ordering::SeqCst));
+            let seen = started.map_err(|e| e.to_string()).map(|b| {
+                let replayed = lines.lock().unwrap().iter().filter(|l| l.starts_with("Replayed ")).cloned().collect();
+                let bytes = read_file(&b.fs, 1, "logged.bin");
+                let commit = {
+                    let head = b.fs.hold_head();
+                    crate::commit_timer::commit_now(&b.fs, &b.fs.commit_gate(), Some("after the replay".into()), &head).map(|_| ()).map_err(|e| e.to_string())
+                };
+                let final_commit = r4_end(&clock, b);
+                SeenB { replayed, bytes, commit, final_commit }
+            });
+            (seen, ended, expired)
+        }));
+        r4_end(&clock, a);
+        drop(host);
+        let (seen, ended, expired) = run.unwrap_or_else(|e| std::panic::resume_unwind(e));
+        let gc_seen = gc_lines.lock().unwrap().clone();
+        assert_eq!(hook.fired(), 1, "the replay waited on the clock");
+        let seen = seen.unwrap_or_else(|e| panic!("the start of b after a long replay: {e}; lease and gc lines {gc_seen:?}"));
+        assert_eq!(seen.replayed.len(), 1, "{:?}", lines.lock().unwrap());
+        assert!(seen.replayed[0].contains("of the branch b ("), "{:?}", seen.replayed);
+        assert!(seen.bytes == r4_bytes(), "logged.bin reads back");
+        assert!(ended >= 2, "rounds of the collector ended beside the replay: {ended}; {gc_seen:?}");
+        assert_eq!(expired, 0, "no round ended a lease: {gc_seen:?}");
+        assert!(seen.commit.is_ok(), "b commits after the replay: {:?}", seen.commit);
+        assert!(seen.final_commit, "the final commit of b works");
+    }
+
+    /// R4: a start that fails after the branch open (a pack write of the
+    /// replay fails) renews nothing after its error: the clock moves past
+    /// five renew times and no renewal comes. Control: a start that works
+    /// renews in the same time.
+    #[test]
+    fn a_failed_start_renews_nothing() {
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, true);
+        let app = r4_app(&clock, &hook, &Arc::default());
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_log(&app, &store);
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let failed = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || {
+            hook.arm();
+            start(&app, &store, &args, None)
+        });
+        assert_eq!(hook.fired(), 1, "the hook failed a pack write of the replay");
+        let Err(e) = failed else { panic!("the start must fail") };
+        assert!(e.to_string().contains("replay"), "{e}");
+        let before = hook.renewals();
+        clock.advance(5 * r4_tuning().renew);
+        assert_eq!(hook.renewals(), before, "no renewal after a failed start");
+        // Control: the next start replays the log that stayed, and renews.
+        let s = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None)).expect("the next start");
+        assert_eq!(read_file(&s.fs, 1, "logged.bin"), r4_bytes());
+        let before = hook.renewals();
+        clock.advance(5 * r4_tuning().renew);
+        let renewed = hook.renewals() > before;
+        let committed = r4_end(&clock, s);
+        assert!(renewed, "a mount that runs renews");
+        assert!(committed, "the final commit works");
     }
 }
 
