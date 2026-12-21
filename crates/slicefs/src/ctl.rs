@@ -63,6 +63,16 @@
 //! of a crashed mount with the other files. [`serve_once`] takes only
 //! `<id>.req` names, so it never reads a record.
 //!
+//! Each mount that a store process serves holds `ctl/mount-<id>.lock` (the ID
+//! of its record) with an exclusive `flock` for its life ([`take_mount_lock`]).
+//! A mount that a later `slicefs mount` asked for ends with
+//! `ctl/mount-<id>.end` ([`write_mount_end`]); then the store process frees and
+//! removes the lock file, and the waiting client ([`join`]) reads `.end` and
+//! removes it. The cleanup of [`prepare`] keeps a `mount-<id>.lock` that a
+//! live mount holds, with its record (a mount of another process, for
+//! example a read-only mount alone); a free one goes with its record and its
+//! `.end`.
+//!
 //! On a file system with no `flock`, the server takes no lock, so no client
 //! sees the server and every command runs offline (F4; see
 //! `docs/user/limits.md`).
@@ -264,10 +274,20 @@ pub(crate) fn prepare(places: &impl HostPlaces, store: &Path) -> Result<Prepared
         Err(e) if e.kind() == ErrorKind::NotFound => std::fs::DirBuilder::new().mode(0o700).create(&dir)?,
         Err(e) => return Err(e.into()),
     }
-    for entry in std::fs::read_dir(&dir)? {
-        let entry = entry?;
+    let entries = std::fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    // A mount that holds its `mount-<id>.lock` lives (a mount of another
+    // process, for example a read-only mount alone): its lock and its record
+    // stay (B1 of Phase 60).
+    let live: Vec<String> = entries
+        .iter()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| mount_file_id(&e.file_name().to_string_lossy(), MOUNT_LOCK_SUFFIX).map(str::to_owned).filter(|_| probe_file(&e.path()).is_live()))
+        .collect();
+    let keep = |name: &str| [MOUNT_LOCK_SUFFIX, RECORD_SUFFIX].iter().any(|suffix| mount_file_id(name, suffix).is_some_and(|id| live.iter().any(|l| l == id)));
+    for entry in entries {
         // `file_type` does not follow a symlink.
-        if (entry.file_name() == SERVER_LOCK || entry.file_name() == MOUNTED_LOCK) && entry.file_type().is_ok_and(|t| t.is_file()) {
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+        if (entry.file_name() == SERVER_LOCK || entry.file_name() == MOUNTED_LOCK || keep(&entry.file_name().to_string_lossy())) && is_file {
             continue;
         }
         let path = entry.path();
@@ -336,16 +356,25 @@ fn take_lock(dir: &Path, name: &str, store: &Path) -> Result<Option<header::Floc
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let file = header::Flock(file);
+    match retry_lock(&file)? {
+        Some(true) => Ok(Some(file)),
+        Some(false) => Err(format!("{}/{CTL_DIR}/{name} is held by another process", store.display()).into()),
+        None => Ok(None),
+    }
+}
+
+/// Take the exclusive `flock` of `file`, with a short retry (a client probe
+/// holds it shared for a moment): `Some(true)` taken, `Some(false)` held by
+/// another process after the retry, `None` on a file system with no `flock`.
+fn retry_lock(file: &header::Flock) -> std::io::Result<Option<bool>> {
     let t = Instant::now();
     loop {
         match file.0.try_lock() {
-            Ok(()) => return Ok(Some(file)),
+            Ok(()) => return Ok(Some(true)),
             Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_STEP),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(format!("{}/{CTL_DIR}/{name} is held by another process", store.display()).into());
-            }
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(Some(false)),
             Err(std::fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => return Ok(None),
-            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
     }
 }
@@ -991,9 +1020,19 @@ pub(crate) enum RecordRead {
 
 /// True for a name `mount-<32 lowercase hex>.json`.
 fn is_record_name(name: &str) -> bool {
-    name.strip_prefix(RECORD_PREFIX)
-        .and_then(|r| r.strip_suffix(RECORD_SUFFIX))
-        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    mount_file_id(name, RECORD_SUFFIX).is_some()
+}
+
+/// The ID of a name `mount-<id><suffix>` of `ctl/`, when the ID is a mount
+/// ID ([`is_mount_id`]).
+fn mount_file_id<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    name.strip_prefix(RECORD_PREFIX).and_then(|r| r.strip_suffix(suffix)).filter(|id| is_mount_id(id))
+}
+
+/// True for a mount ID: 32 lowercase hex digits (the ID of the record of a
+/// mount, and of its lock and end files).
+pub(crate) fn is_mount_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Write `rec` into a new record file of the `ctl/` folder `dir`, named
@@ -1059,6 +1098,187 @@ fn read_record(path: &Path) -> RecordRead {
         Some(_) => RecordRead::UnknownSchema,
         None => RecordRead::Unreadable,
     }
+}
+
+// ── The files of one mount ────────────────────────────────────────────────────
+//
+// Each mount that a store process serves holds `ctl/mount-<id>.lock` (the ID
+// of its record): an exclusive `flock` for the life of the mount, with the
+// canonical mount point and a line end as content. At the end of a mount that
+// a later `slicefs mount` asked for, the store process writes
+// `ctl/mount-<id>.end` (the end lines and the error of the final commit),
+// then frees and removes the lock file. The waiting client ([`join`]) sees
+// the free lock, reads `.end` and removes it. These files are local to the
+// host, as the rest of `ctl/`; nothing goes into the shared store.
+
+/// The end of the name of the lock file of a mount.
+const MOUNT_LOCK_SUFFIX: &str = ".lock";
+/// The end of the name of the end file of a mount.
+const MOUNT_END_SUFFIX: &str = ".end";
+/// The version of the end JSON.
+const END_SCHEMA: u32 = 1;
+
+/// `ctl/mount-<id>.lock`, held ([`take_mount_lock`]).
+pub(crate) struct MountLock {
+    path: PathBuf,
+    /// `None` on a file system with no `flock`.
+    _lock: Option<header::Flock>,
+}
+
+impl MountLock {
+    /// Remove the lock file, then free the lock: a client that waits sees a
+    /// free lock or no file.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the store process of plan 60-02 uses it"))]
+    pub(crate) fn release(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Take `ctl/mount-<id>.lock` of `store` (the `ctl/` folder of `places`)
+/// for the mount at `mountpoint` (canonical): made with `O_NOFOLLOW` and mode
+/// 0600, then an exclusive `flock` (with the short retry of the other locks),
+/// then the mount point and a line end as content. After the lock it checks
+/// that the path still names the file that it locked: a [`prepare`] of a new
+/// store process can remove a free file between the create and the lock;
+/// then it makes the file again (each turn makes a new file, and `prepare`
+/// runs once for each store start, so the loop ends).
+#[cfg_attr(not(test), expect(dead_code, reason = "the store process of plan 60-02 uses it"))]
+pub(crate) fn take_mount_lock(places: &impl HostPlaces, store: &Path, id: &str, mountpoint: &Path) -> Result<MountLock, Box<dyn Error>> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::FileExt;
+    if !is_mount_id(id) {
+        return Err(format!("{} is not a mount ID", crate::roots::printable(id)).into());
+    }
+    let path = ctl_dir_in(places, store)?.join(format!("{RECORD_PREFIX}{id}{MOUNT_LOCK_SUFFIX}"));
+    loop {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        let file = header::Flock(file);
+        let lock = match retry_lock(&file)? {
+            Some(true) => Some(file),
+            Some(false) => return Err(format!("{} is held by another process", path.display()).into()),
+            None => None,
+        };
+        if let Some(f) = &lock {
+            let open = f.0.metadata()?;
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.dev() == open.dev() && m.ino() == open.ino() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+            f.0.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            let mut text = mountpoint.as_os_str().as_bytes().to_vec();
+            text.push(b'\n');
+            f.0.set_len(0)?;
+            f.0.write_all_at(&text, 0)?;
+        }
+        return Ok(MountLock { path, _lock: lock });
+    }
+}
+
+/// The content of `ctl/mount-<id>.end`: how the mount ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MountEnd {
+    /// [`END_SCHEMA`].
+    pub schema: u32,
+    /// The error of the end (a failed final commit), `None` for a clean end.
+    pub error: Option<String>,
+    /// The lines of the end (the line of a removed temp ref).
+    pub lines: Vec<Line>,
+}
+
+impl MountEnd {
+    /// An end with `error` and `lines`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the store process of plan 60-02 uses it"))]
+    pub(crate) fn new(error: Option<String>, lines: Vec<Line>) -> Self {
+        MountEnd { schema: END_SCHEMA, error, lines }
+    }
+}
+
+/// Write `ctl/mount-<id>.end` of `store` with `end` ([`write_file`]: a temp
+/// file with mode 0600 and `create_new`, then a rename).
+#[cfg_attr(not(test), expect(dead_code, reason = "the store process of plan 60-02 uses it"))]
+pub(crate) fn write_mount_end(places: &impl HostPlaces, store: &Path, id: &str, end: &MountEnd) -> std::io::Result<()> {
+    if !is_mount_id(id) {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a mount ID"));
+    }
+    let dir = ctl_dir_in(places, store)?;
+    write_file(&dir, &format!("{RECORD_PREFIX}{id}{MOUNT_END_SUFFIX}"), &serde_json::to_vec(end).map_err(std::io::Error::other)?)
+}
+
+/// What [`join`] got at the end of its mount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Joined {
+    /// The ID of the mount.
+    pub mount_id: String,
+    /// The lines of the end.
+    pub lines: Vec<Line>,
+    /// The error of the end (a failed final commit).
+    pub error: Option<String>,
+}
+
+/// The client of a later `slicefs mount` (D1, D2 of Phase 60): send
+/// [`Op::Mount`] of `root` at `mountpoint` (canonical) to the store process of
+/// `store`, with no time limit (as [`send`]). With the answer, `on_mounted`
+/// gets the ID and the start lines of the mount (the caller prints them and
+/// sets up its signal stop). Then wait: one shared try of
+/// `ctl/mount-<id>.lock` every [`POLL`] while `ctl/server.lock` is live. When
+/// the mount lock is free or gone, read `ctl/mount-<id>.end` (no symlink is
+/// followed), remove it and return what it holds. When the store process
+/// ended first, the error says so.
+#[cfg_attr(not(test), expect(dead_code, reason = "the later mount of plan 60-02 uses it"))]
+pub(crate) fn join(places: &impl HostPlaces, store: &Path, mountpoint: &Path, root: MountRoot, on_mounted: impl FnOnce(&str, &[Line])) -> Result<Joined, Box<dyn Error>> {
+    let op = Op::Mount { mountpoint: mountpoint.to_path_buf(), root, client_pid: std::process::id() };
+    let (reply, notes) = send(places, store, op)?;
+    for note in notes {
+        eprintln!("{note}");
+    }
+    let Reply::Mounted { mount_id, lines } = reply else {
+        return Err("the store process answered the mount request with a reply of another kind".into());
+    };
+    if !is_mount_id(&mount_id) {
+        return Err(format!("the store process answered with the mount ID {}, which is not a mount ID", crate::roots::printable(&mount_id)).into());
+    }
+    on_mounted(&mount_id, &lines);
+    let dir = ctl_dir_in(places, store)?;
+    let lock = dir.join(format!("{RECORD_PREFIX}{mount_id}{MOUNT_LOCK_SUFFIX}"));
+    let end = dir.join(format!("{RECORD_PREFIX}{mount_id}{MOUNT_END_SUFFIX}"));
+    let ended = || -> Box<dyn Error> { format!("the store process of {} ended before this mount ended; the next mount of this root replays its write log", store.display()).into() };
+    loop {
+        match probe_file(&lock) {
+            Server::Live if server_live(places, store) => {}
+            // The store process ended while this mount still held its lock.
+            Server::Live => return Err(ended()),
+            Server::Absent => break,
+            Server::Unknown(e) => return Err(format!("{} cannot be read ({e})", lock.display()).into()),
+        }
+        // real time: the store process is another process; its mount ends on the time of the user
+        std::thread::sleep(POLL);
+    }
+    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&end) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(ended()),
+        Err(e) => return Err(format!("{} cannot be read ({e})", end.display()).into()),
+    };
+    let mut body = Vec::new();
+    file.take(MAX_RECORD + 1).read_to_end(&mut body)?;
+    let _ = std::fs::remove_file(&end);
+    if body.len() as u64 > MAX_RECORD {
+        return Err(format!("{} is over {MAX_RECORD} bytes", end.display()).into());
+    }
+    let read: MountEnd = serde_json::from_slice(&body).map_err(|e| format!("{} does not parse: {e}", end.display()))?;
+    if read.schema != END_SCHEMA {
+        return Err(format!("{} has schema {}; this client takes schema {END_SCHEMA}", end.display(), read.schema).into());
+    }
+    Ok(Joined { mount_id, lines: read.lines, error: read.error })
 }
 
 /// The error of [`send`] when the mount ended, or the files of the request
@@ -1519,6 +1739,116 @@ mod tests {
         assert_eq!(mount_records(&app, &store).unwrap().len(), 1, "one record: the mount itself");
         assert!(started.fs.shutdown(), "the final commit works");
         started.stop();
+    }
+
+    /// A mount ID made of the digit `c`.
+    fn mid(c: char) -> String {
+        c.to_string().repeat(32)
+    }
+
+    /// PD-05, T-60-02: the lock file of a mount has mode 0600 and the mount
+    /// point with a line end as content; a symlink at its path is refused and
+    /// not followed; the release removes the file and frees the lock.
+    #[test]
+    fn the_lock_of_a_mount_is_private_and_holds_the_mount_point() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prepared = prepare(&app(), tmp.path()).unwrap();
+        let dir = prepared.dir().to_path_buf();
+        let path = dir.join(format!("mount-{}.lock", mid('1')));
+        let lock = take_mount_lock(&app(), tmp.path(), &mid('1'), Path::new("/m/a")).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), b"/m/a\n");
+        assert!(probe_file(&path).is_live(), "the lock is held");
+        lock.release();
+        assert!(!path.exists(), "the release removes the file");
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, b"keep").unwrap();
+        symlink(&outside, dir.join(format!("mount-{}.lock", mid('2')))).unwrap();
+        assert!(take_mount_lock(&app(), tmp.path(), &mid('2'), Path::new("/m/b")).is_err(), "O_NOFOLLOW refuses the link");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep", "the target of the link is unchanged");
+        assert!(take_mount_lock(&app(), tmp.path(), "../x", Path::new("/m/c")).is_err(), "not a mount ID");
+        drop(prepared);
+    }
+
+    /// PD-05b, B1, T-60-25: a new `prepare` keeps the lock of a live mount and
+    /// its record; it removes a free mount lock with its record and its end
+    /// file, and every other stray file, as before.
+    #[test]
+    fn prepare_keeps_the_lock_and_the_record_of_a_live_mount() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = prepare(&app(), tmp.path()).unwrap().dir().to_path_buf();
+        let live = take_mount_lock(&app(), tmp.path(), &mid('a'), Path::new("/m/a")).unwrap();
+        std::fs::write(dir.join(format!("mount-{}.json", mid('a'))), b"{}").unwrap();
+        let free = take_mount_lock(&app(), tmp.path(), &mid('b'), Path::new("/m/b")).unwrap();
+        // The lock of `b` is freed, its file stays (a crash).
+        drop(free);
+        for name in [format!("mount-{}.lock", mid('b')), format!("mount-{}.json", mid('b')), format!("mount-{}.end", mid('b')), "stray.req".into(), format!("mount-{}.end", mid('a'))] {
+            std::fs::write(dir.join(name), b"{}").unwrap();
+        }
+        let again = prepare(&app(), tmp.path()).unwrap();
+        let mut want = vec![(format!("mount-{}.json", mid('a')), false), (format!("mount-{}.lock", mid('a')), false), (MOUNTED_LOCK.to_owned(), false), (SERVER_LOCK.to_owned(), false)];
+        want.sort();
+        assert_eq!(listing(&dir), want, "only the files of the live mount and the two locks stay");
+        drop(again);
+        live.release();
+    }
+
+    /// PD-05: `join` against a server of the test. The server takes the lock
+    /// of the mount and answers; `on_mounted` gets the start lines; then the
+    /// server writes `.end` and frees the lock; `join` returns the end lines
+    /// and the error of `.end`, and `.end` is gone.
+    #[test]
+    fn join_returns_the_end_of_its_mount() {
+        let (tmp, ctl, server) = held_server();
+        let store = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let s = store.clone();
+        std::thread::spawn(move || {
+            let r = join(&app(), &s, Path::new("/m/b"), MountRoot::default(), |id, lines| {
+                let _ = started_tx.send((id.to_owned(), lines.to_vec()));
+            });
+            let _ = tx.send(r.map_err(|e| e.to_string()));
+        });
+        wait_for_request(&ctl);
+        let start = vec![Line { stream: Stream::Out, text: "SliceFS mounted at /m/b".into() }];
+        let mut lock = None;
+        serve_once(&ctl, || false, |op, r| {
+            assert!(matches!(op, Op::Mount { client_pid, .. } if client_pid == std::process::id()));
+            lock = Some(take_mount_lock(&app(), &store, &mid('c'), Path::new("/m/b")).unwrap());
+            r.answer(Ok(Reply::Mounted { mount_id: mid('c'), lines: start.clone() }), Vec::new());
+        });
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(10)).expect("the mount started"), (mid('c'), start));
+        let end = vec![Line { stream: Stream::Out, text: "temp branch x removed".into() }];
+        write_mount_end(&app(), &store, &mid('c'), &MountEnd::new(Some("the final commit failed".into()), end.clone())).unwrap();
+        lock.unwrap().release();
+        let joined = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap();
+        assert_eq!(joined, Joined { mount_id: mid('c'), lines: end, error: Some("the final commit failed".into()) });
+        assert_eq!(listing(&ctl), vec![(SERVER_LOCK.to_owned(), false)], "join removed .end");
+        drop(server);
+    }
+
+    /// PD-05: when the server lock goes free while the mount lock is still
+    /// held, `join` ends with the error that the store process ended first.
+    #[test]
+    fn join_ends_when_the_store_process_ends_first() {
+        let (tmp, ctl, server) = held_server();
+        let store = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = store.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(join(&app(), &s, Path::new("/m/b"), MountRoot::default(), |_, _| {}).map_err(|e| e.to_string()));
+        });
+        wait_for_request(&ctl);
+        let mut lock = None;
+        serve_once(&ctl, || false, |_, r| {
+            lock = Some(take_mount_lock(&app(), &store, &mid('d'), Path::new("/m/b")).unwrap());
+            r.answer(Ok(Reply::Mounted { mount_id: mid('d'), lines: Vec::new() }), Vec::new());
+        });
+        drop(server);
+        let err = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap_err();
+        assert_eq!(err, format!("the store process of {} ended before this mount ended; the next mount of this root replays its write log", store.display()));
+        drop(lock);
     }
 
     /// A copy of the handle of the server lock (a child process that
