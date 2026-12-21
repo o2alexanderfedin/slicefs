@@ -2,21 +2,21 @@
 gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
-current_phase: 60
-current_phase_name: "Several mounts: one process, per-root gate, log and lock"
-current_plan: 8
-status: ready_for_verification
-stopped_at: Completed 60-08-PLAN.md
+current_phase: 61
+current_phase_name: "Several mounts, part 2"
+current_plan: 0
+status: planning
+stopped_at: Phase 60 merged (#742)
 last_updated: "2026-12-21T08:26:40.170Z"
 last_activity: 2026-12-21
-last_activity_desc: "60-08 done (two-root FUSE test, help and docs via af:plain, phase gates pass: run.sh all, pjdfstest, FSKit PASS, coverage 95.51)"
+last_activity_desc: "Phase 60 merged into develop (#742, 392f8fd6); #741 closed"
 state_head: 82d7548a2e996ebffd4f25bfedc1be10cef3193f
 progress:
   total_phases: 6
-  completed_phases: 4
+  completed_phases: 5
   total_plans: 33
   completed_plans: 33
-  percent: 67
+  percent: 83
 ---
 
 # Project State
@@ -26,7 +26,7 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-18)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 60 — Several mounts: one process, per-root gate, log and lock
+**Current focus:** Phase 61 — Several mounts, part 2 (GC cut over all roots, crash replay, unmount and signals, root list)
 
 ## Current Position
 
