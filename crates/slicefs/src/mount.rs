@@ -2446,7 +2446,7 @@ fn serve_root(started: &mut Started, mountpoint: &Path, n_workers: usize, sessio
 /// macOS the unmount watcher prints it when the volume appears), and a
 /// joined root answers its client there.
 fn serve<FS: fuser::Filesystem>(fs: FS, mountpoint: &Path, config: &Config, stop: &SessionStop, ready: impl FnOnce()) -> std::io::Result<()> {
-    let mut session = fuser::Session::new(fs, &session_point(mountpoint), config)?;
+    let mut session = fuser::Session::new(fs, session_point(mountpoint), config)?;
     ready();
     session.set_stop(stop.clone());
     session.run()
