@@ -1680,7 +1680,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // point as content. The first mount writes no `.end`: its own process
     // prints its end.
     let own_lock = match (started.host(), started.mount_id()) {
-        (Some(_), Some(id)) => match crate::ctl::take_mount_lock(app, store_path, id, mountpoint) {
+        (Some(_), Some(id)) => match crate::ctl::take_mount_lock(app, store_path, id, &std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf())) {
             Ok(lock) => Some(lock),
             Err(e) => {
                 started.stop();
@@ -1793,11 +1793,12 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         println!("{line}");
     }
     // The store process lives until the last mount of the store has ended
-    // (D1): it waits for the roots that joined it.
-    if let Some(host) = host
-        && host.roots() > 0
-    {
-        println!("SliceFS serves more mounts of {}; it ends after the last one.", store_path.display());
+    // (D1): it waits for the roots that joined it, also for a join that is
+    // still in its start or writes its end.
+    if let Some(host) = host {
+        if !host.has_ended() {
+            println!("SliceFS serves more mounts of {}; it ends after the last one.", store_path.display());
+        }
         host.wait_end();
     }
     mounted?;
@@ -1838,10 +1839,13 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
     let args = &opts.start;
     prepare_mountpoint(&opts.mountpoint)?;
     let mountpoint = std::fs::canonicalize(&opts.mountpoint).map_err(|e| format!("cannot resolve the mount point {}: {e}", opts.mountpoint.display()))?;
-    // The branch of this mount: the store process has its own default.
+    // The branch of this mount: the store process has its own default. With
+    // `--root` or `--commit` only a given branch goes (`mount_target::resolve`
+    // compares it with the branch that `--root` names).
     let branch = match &args.branch {
-        Some(b) => b.clone(),
-        None => app.branch()?,
+        Some(b) => Some(b.clone()),
+        None if args.root.is_none() && args.commit.is_none() => Some(app.branch()?),
+        None => None,
     };
     let root = crate::ctl::MountRoot {
         root: args.root.clone(),
@@ -1851,7 +1855,7 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
         read_only: args.read_only,
         follow_interval_secs: args.follow_interval_secs,
         force_takeover: args.force_takeover,
-        branch: Some(branch),
+        branch,
         hash: args.hash.clone(),
         chunk_profile: args.chunk_profile.map(|p| format!("{}/{}/{}", p.min() / 1024, p.avg() / 1024, p.max() / 1024)),
     };
@@ -1906,7 +1910,8 @@ impl<A: MountServices> MountJoiner<A> {
             read_only: root.read_only,
             follow_interval_secs: root.follow_interval_secs,
             force_takeover: root.force_takeover,
-            branch: root.branch.or_else(|| self.base.branch.clone()),
+            // The client sends its branch; none with `--root` or `--commit`.
+            branch: root.branch,
             hash: root.hash,
             chunk_profile,
             #[cfg(debug_assertions)]

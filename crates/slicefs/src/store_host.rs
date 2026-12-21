@@ -177,12 +177,12 @@ impl StoreHost {
     }
 
     /// The count of roots in the registry.
+    #[cfg(test)]
     pub(crate) fn roots(&self) -> usize {
         self.reg().roots.len()
     }
 
     /// True when the host freed its locks.
-    #[cfg(test)]
     pub(crate) fn has_ended(&self) -> bool {
         self.reg().ended
     }
@@ -586,6 +586,57 @@ mod tests {
         write_file(&b.fs, "more-b.txt", b"b2");
         assert!(matches!(send(&app, &store, commit("b")), Ok(ctl::Reply::Committed { new: true, .. })), "root b is served after the end of a");
         end(b);
+    }
+
+    /// A joiner that parks until the test lets it go, then refuses.
+    struct ParkJoin {
+        entered: Mutex<std::sync::mpsc::Sender<()>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Joiner for ParkJoin {
+        fn join(&self, _host: &StoreHost, _mountpoint: PathBuf, _root: MountRoot, responder: Responder) {
+            let _ = self.entered.lock().unwrap().send(());
+            self.release.lock().unwrap().recv_timeout(Duration::from_secs(30)).expect("the test lets the join go");
+            responder.answer(Err("parked".into()), Vec::new());
+        }
+    }
+
+    /// D1: a join that runs (here in its start) keeps the host alive after
+    /// the end of its first root: the request thread and `mounted.lock`
+    /// stay until the join ends, then the host ends.
+    #[test]
+    fn a_join_that_runs_keeps_the_host_after_its_first_root() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let joiner = Arc::new(ParkJoin { entered: Mutex::new(entered_tx), release: Mutex::new(release_rx) });
+        let a = start_in(&app, &store, &branch("a"), None, HostRole::Own(Some(joiner))).expect("the first root");
+        let host = a.host().cloned().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (app2, store2) = (app.clone(), store.clone());
+        std::thread::spawn(move || {
+            let op = Op::Mount { mountpoint: PathBuf::from("/m/b"), root: MountRoot::default(), client_pid: 1 };
+            let _ = tx.send(ctl::send(&app2, &store2, op).map(|_| ()).map_err(|e| e.to_string()));
+        });
+        entered_rx.recv_timeout(Duration::from_secs(30)).expect("the join started");
+        end(a);
+        assert_eq!(host.roots(), 0);
+        assert!(!host.has_ended(), "the join keeps the host");
+        assert!(ctl::mount_live(&app, &store), "mounted.lock is held while the join runs");
+        assert!(ctl::server_live(&app, &store), "the request thread lives while the join runs");
+        release_tx.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)).expect("the client got the answer"), Err("parked".to_owned()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let waiter = host.clone();
+        std::thread::spawn(move || {
+            waiter.wait_end();
+            let _ = done_tx.send(());
+        });
+        done_rx.recv_timeout(Duration::from_secs(30)).expect("the host ends after the join");
+        assert!(!ctl::mount_live(&app, &store), "mounted.lock is free after the join");
+        assert!(!ctl::server_live(&app, &store));
     }
 
     /// A bare `start()` makes a private host: a request `mount` gets an
