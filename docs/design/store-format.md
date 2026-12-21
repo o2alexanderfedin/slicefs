@@ -1088,8 +1088,8 @@ does not change.
   content of the file is the canonical mount point. `<id>` is the 32 hex
   digits of the mount ID, the same as in the record `mount-<id>.json`.
   `unmount --store` waits until this lock is free. A `--read-only` mount
-  with no store process also holds one, with its record, thus the GC guard
-  counts it.
+  with no store process also holds one, with its record. Thus `slicefs root
+  list` and `slicefs report` of this machine see it.
 - `ctl/mount-<id>.end`: when a joined mount ends, the store process writes
   the lines and the error of its end into this file. Then it frees the lock.
   The client that waits reads the file, prints the lines and removes the

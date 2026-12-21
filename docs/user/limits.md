@@ -168,15 +168,12 @@ and `slicefs mount --help`.
   for one of these options is refused. Each mount has its own root, its own
   mount point, and its own values of `--read-only`, `--follow-interval`,
   `--tar`, `--force-takeover`, `--hash` and `--chunk-profile`.
-- While more than one root of a store is mounted on this machine, no GC
-  runs: not by the timer and not by `slicefs gc`. This stays until a later
-  release. When a second root mounts while a GC round runs, the round stops
-  in a few seconds. GC is also refused when the command cannot count the
-  mounts: it cannot read a lock file in `ctl/`, or the file system has no
-  `flock`. For a store at a URL, `slicefs gc` must use the same
-  `--local-dir` as the mounts. The count is only for this machine. A
-  collector on another machine still runs. There, the protocol of the store
-  engine (leases, holds and noted hits) keeps the data of each root.
+- GC runs beside all mounts of a store: the timer runs it, and `slicefs gc`
+  runs it. The collector round of the store engine is the cut (one
+  consistent view) of all writers of the store, on this machine and on other
+  machines. The cut includes the leases of the writers, the holds of tag and
+  pin mounts, and the branch heads. Thus a round frees nothing that a mounted
+  root uses. No root stops during a round.
 - A file that two roots write is stored one time only after the data of the
   first root is durable (after its commit or an `fsync`). A file that is
   only in the memory of the first root can be stored two times. A later GC
@@ -190,11 +187,11 @@ and `slicefs mount --help`.
   roots run. Without it, the command waits 30 s for the end of the store
   process.
 - A `--read-only` mount with no store process runs alone in its own process.
-  It holds its own lock file in `ctl/`, thus the GC guard (the check that
-  stops GC while more than one root is mounted) counts it. When it cannot
-  make that file, it prints a note that the guard does not count it. A
-  read-only mount that a program that embeds SliceFS starts through
-  `start()` is not counted.
+  It holds its own lock file in `ctl/`. `slicefs root list` and
+  `slicefs report` of this machine use that file. If the mount cannot make
+  that file, it prints a note. The note says that these two commands do not
+  show the mount. A program that embeds SliceFS can start a read-only mount
+  through `start()`. Such a mount has no lock file in `ctl/`.
 - There is one exception to the store process.
   A store that this release can only read (it has a `ro_compat` flag that this
   release does not know) mounts read-only with a shared `flock` on the store
