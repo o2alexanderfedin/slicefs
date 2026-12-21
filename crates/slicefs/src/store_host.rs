@@ -1682,6 +1682,118 @@ mod tests {
         end_on(&clock, s);
     }
 
+    /// The freed packs and the copied bytes of a round line of the
+    /// collector (`gc: freed N packs, B bytes; copied C bytes; ...`).
+    fn round_work(line: &str) -> Option<(u64, u64)> {
+        let rest = line.strip_prefix("gc: freed ")?;
+        let packs = rest.split(' ').next()?.parse().ok()?;
+        let copied = rest.split("copied ").nth(1)?.split(' ').next()?.parse().ok()?;
+        Some((packs, copied))
+    }
+
+    /// MULTI-03, E1: a store process with writable roots a and b and the tag
+    /// root base, on one ManualClock, with the real collector of the App (its
+    /// timer). a and b write files (one with the same bytes in both: b hits
+    /// packs of a), and commit; then a deletes its copy of the shared file
+    /// and a large file of its own, and commits (garbage). The timer runs
+    /// rounds until one frees or copies; then every file of a, b and the tag
+    /// root reads back with its bytes, and scrub finds no damage.
+    #[test]
+    fn gc_beside_two_roots_frees_nothing_they_use() {
+        let clock = storage_engine::ManualClock::new();
+        let app = app_on(&clock);
+        let (_dir, store) = seeded(&app);
+        let (sink, lines) = line_sink();
+        let a = gc_root(&app, &store, "a", sink, None);
+        let host = a.host().cloned().unwrap();
+        let b = gc_root(&app, &store, "b", line_sink().0, Some(&host));
+        let tag = start_in(&app, &store, &StartArgs { root: Some("base".into()), ..StartArgs::default() }, None, HostRole::Joined(&host), &crate::mount::print_sink()).unwrap();
+        let [only_a, only_b, same] = two_roots_written(&a.fs, &b.fs);
+        write_file(&a.fs, "big-a.bin", &noise(14, 2 << 20));
+        commit_root(&a.fs, "a");
+        for name in ["same.bin", "big-a.bin"] {
+            assert!(matches!(handlers::handle_unlink(&a.fs, 1, name), EmptyResult::Ok), "unlink {name} in a");
+        }
+        commit_root(&a.fs, "a");
+        // The timer runs a round each second of the clock; a bound of steps
+        // fails the test.
+        let mut work = None;
+        for _ in 0..120 {
+            clock.advance(Duration::from_secs(1));
+            work = lines.lock().unwrap().iter().filter_map(|l| round_work(l)).find(|(packs, copied)| *packs > 0 || *copied > 0);
+            if work.is_some() {
+                break;
+            }
+        }
+        let (packs, copied) = work.unwrap_or_else(|| panic!("no round freed or copied in 120 s of the clock: {:?}", lines.lock().unwrap()));
+        eprintln!("gc_beside_two_roots_frees_nothing_they_use: a round freed {packs} packs and copied {copied} bytes");
+        assert!(!lines.lock().unwrap().iter().any(|l| l == crate::collector::BUSY_NOTE), "{:?}", lines.lock().unwrap());
+        read_back(&a.fs, &[only_a]);
+        read_back(&b.fs, &[only_b, same]);
+        assert!(read_file(&a.fs, "same.bin").is_none() && read_file(&a.fs, "big-a.bin").is_none(), "a deleted its files");
+        assert_eq!(read_file(&tag.fs, "seed.txt").as_deref(), Some(&b"seed"[..]));
+        let report = crate::scrub::scrub(&app, &store, false).expect("scrub runs");
+        assert_eq!((report.status.as_str(), report.bad_objects, report.corrupted_roots), ("clean", 0, 0), "{:?}", report.errors);
+        end_on(&clock, tag);
+        end_on(&clock, b);
+        end_on(&clock, a);
+    }
+
+    /// A collector whose first round parks inside the collector until the
+    /// test lets it go.
+    struct Parked {
+        parked: Mutex<std::sync::mpsc::Sender<()>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        rounds: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::collector::Collector for Parked {
+        fn collect(&self, _step: &crate::collector::CollectStep<'_>, _opts: &storage_engine::CollectOptions) -> storage_engine::Result<storage_engine::Collected> {
+            if self.rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                let _ = self.parked.lock().unwrap().send(());
+                // A watchdog: a test that never lets the round go fails.
+                self.release.lock().unwrap().recv_timeout(Duration::from_secs(50)).expect("the test lets the round go");
+            }
+            Ok(storage_engine::Collected::default())
+        }
+    }
+
+    /// E1 "No root stops during GC": while a round of the collector of the
+    /// store process is parked inside the collector, writes and commits of a
+    /// and b end (a real-time bound fails the test); then the round goes on.
+    #[test]
+    fn writes_go_on_while_a_round_runs() {
+        let clock = storage_engine::ManualClock::new();
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let collector = Arc::new(Parked { parked: Mutex::new(parked_tx), release: Mutex::new(release_rx), rounds: Default::default() });
+        let app = crate::App::builder(crate::Config::default()).clock(clock.clone()).collector(Arc::clone(&collector) as Arc<dyn crate::collector::Collector>).build().unwrap();
+        let (_dir, store) = seeded(&app);
+        let a = gc_root(&app, &store, "a", line_sink().0, None);
+        let host = a.host().cloned().unwrap();
+        let b = gc_root(&app, &store, "b", line_sink().0, Some(&host));
+        let (fa, fb) = (Arc::clone(&a.fs), Arc::clone(&b.fs));
+        let files = std::thread::scope(|sc| {
+            let adv = sc.spawn(|| clock.advance(Duration::from_millis(1200)));
+            parked_rx.recv_timeout(Duration::from_secs(30)).expect("a round is parked in the collector");
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let files = two_roots_written(&fa, &fb);
+                let _ = done_tx.send(files);
+            });
+            let files = done_rx.recv_timeout(Duration::from_secs(30)).expect("the writes and commits of a and b ended while the round was parked");
+            assert_eq!(collector.rounds.load(std::sync::atomic::Ordering::SeqCst), 1, "the round is still parked");
+            release_tx.send(()).unwrap();
+            adv.join().expect("the advance ended");
+            files
+        });
+        let [only_a, only_b, same] = files;
+        read_back(&a.fs, &[only_a, same.clone()]);
+        read_back(&b.fs, &[only_b, same]);
+        end_on(&clock, b);
+        end_on(&clock, a);
+    }
+
     /// PD-19c: a `ctl/` that the read-only mount cannot use (a file in its
     /// place): no lock, and one note that root list and report do not show
     /// it; the mount goes on.

@@ -15,7 +15,7 @@ and the commit gate. The code is in `crates/slicefs/src`: `fuse_callbacks.rs`
 | `slicefs-retry-0` | The retry thread. It runs the requests that met a busy store (see "The retry park"). |
 | `slicefs-flusher` | It stores the dirty data of quiet files (see [write-log.md](write-log.md#overlays)). |
 | `slicefs-commit` | The commit timer. It commits every `--commit-interval` seconds (default 30) when something changed. |
-| `collector` | With `--gc-interval SECS` (default 0: off), it runs one round of the engine collector every SECS seconds. It holds no lock of the file system. |
+| `collector` | With `--gc-interval SECS` (default 0: off), it runs one round of the engine collector every SECS seconds. It holds no lock of the file system. A store process runs one collector thread for all its roots. The thread starts with the first writable root and stops when the last writable root stops. |
 | `slicefs-ctl` | It runs the `root commit` requests of the `ctl/` spool, one at a time (see [store-format.md](store-format.md#the-request-spool)). |
 | `lease-renew` | It renews the lease of the branch, or the holds of a reader (see [storage-many-writers.md](storage-many-writers.md#the-mount-and-the-lease)). |
 

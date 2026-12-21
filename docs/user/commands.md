@@ -218,8 +218,9 @@ Options:
 
       --gc-interval <SECS>
           Run the engine collector in a thread of the mount every SECS seconds (0: off). A round
-          does what `slicefs gc` does, and it is skipped with a note when another collector runs.
-          Only a mount that writes runs it
+          does what `slicefs gc` does. When another collector runs, the round is skipped with a
+          note. Only a mount that writes runs the collector. A store process with several mounts
+          runs one collector thread for all of them. The first mount sets the interval
 
           [default: 0]
 
