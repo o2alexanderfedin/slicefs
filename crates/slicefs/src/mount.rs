@@ -40,6 +40,7 @@ use crate::lease::{LeaseSetup, RenewThread};
 use crate::util::ts;
 use chunk_store::ChunkProfile;
 use crate::store_host::{Joiner, StoreHost};
+use crate::ctl::{Line, Stream};
 use crate::{Hashers, HostPlaces, MountServices, StoreOpener};
 
 // ── Store loading ─────────────────────────────────────────────────────────────
@@ -209,12 +210,13 @@ pub(crate) fn open_branch_io(
     meta_cache_size: usize,
     zstd_level: Option<i32>,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
-    open_branch_io_with(app, store_path, branch, local, hash, meta_cache_size, zstd_level, &LeaseSetup::default(), false)
+    open_branch_io_with(app, store_path, branch, local, hash, meta_cache_size, zstd_level, &LeaseSetup::default(), false, &print_sink())
 }
 
 /// [`open_branch_io`] with the lease setup of the caller and `force`
-/// (`--force-takeover`).
-#[allow(clippy::too_many_arguments, reason = "the arguments of open_branch_io and the lease")]
+/// (`--force-takeover`). The note of a journal that was set aside goes to
+/// `out`.
+#[allow(clippy::too_many_arguments, reason = "the arguments of open_branch_io, the lease and the line sink")]
 pub(crate) fn open_branch_io_with(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
@@ -225,12 +227,13 @@ pub(crate) fn open_branch_io_with(
     zstd_level: Option<i32>,
     lease: &LeaseSetup,
     force: bool,
+    out: &LineSink,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
     crate::content::select_hash(app, store_path, hash)?;
     let (mut node_io, log) = crate::open::store_io_on_branch_with(app, store_path, branch, local, zstd_level, lease, force)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     if let Some(kept_at) = log.set_aside() {
-        eprintln!("{}", set_aside_message(branch, kept_at));
+        out(Stream::Err, &set_aside_message(branch, kept_at));
     }
     Ok((Arc::new(Mutex::new(node_io)), log))
 }
@@ -694,6 +697,36 @@ fn set_test_panic_create(fs: &SliceFsFilesystem, k: Option<u64>) {
 
 // ── start / stop ──────────────────────────────────────────────────────────────
 
+/// Where the start of a root puts its lines (the target line, the replay
+/// line, the compression line, the read-only lines, the notes): each line
+/// with its stream. A mount of its own prints them ([`print_sink`]); the
+/// store process collects the lines of a joined root and gives them to the
+/// client of that mount, which prints them (Pitfall 3 of Phase 60).
+pub(crate) type LineSink = Arc<dyn Fn(Stream, &str) + Send + Sync>;
+
+/// The sink that prints each line on its stream: stdout or stderr.
+pub(crate) fn print_sink() -> LineSink {
+    Arc::new(|stream, text| match stream {
+        Stream::Out => println!("{text}"),
+        Stream::Err => eprintln!("{text}"),
+    })
+}
+
+/// A sink that keeps the lines in order, and the lines that it kept.
+pub(crate) fn collect_sink() -> (LineSink, Arc<Mutex<Vec<Line>>>) {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let into = Arc::clone(&kept);
+    let sink: LineSink = Arc::new(move |stream, text: &str| {
+        into.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Line { stream, text: text.to_owned() });
+    });
+    (sink, kept)
+}
+
+/// Take the lines that a [`collect_sink`] kept so far.
+fn take_lines(kept: &Mutex<Vec<Line>>) -> Vec<Line> {
+    std::mem::take(&mut *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
 /// The setup values of a mount: the `mount` flags that [`start`] uses.
 /// `Default` gives zero and off values (not the defaults of the command
 /// line): a test sets the fields it needs and takes the rest.
@@ -956,7 +989,7 @@ pub fn start<A: MountServices>(
     #[cfg(target_os = "macos")] backend: Option<&crate::fuset_backend::FuseTBackend>,
     #[cfg(not(target_os = "macos"))] backend: Option<()>,
 ) -> Result<Started, Box<dyn std::error::Error>> {
-    start_in(app, store_path, args, backend, HostRole::Own(None))
+    start_in(app, store_path, args, backend, HostRole::Own(None), &print_sink())
 }
 
 /// How a root of [`start_in`] meets the store process ([`StoreHost`]).
@@ -974,7 +1007,8 @@ pub(crate) enum HostRole<'a> {
 
 /// [`start`] with the store process `host` (PD-02 of Phase 60). Each root
 /// writes its own record into the `ctl/` folder of the host and gets an entry
-/// in the host; [`Started::stop`] removes it.
+/// in the host; [`Started::stop`] removes it. The lines of the start go to
+/// `out`, also the note of a temp branch that its stop keeps.
 pub(crate) fn start_in<A: MountServices>(
     app: &A,
     store_path: &Path,
@@ -982,6 +1016,7 @@ pub(crate) fn start_in<A: MountServices>(
     #[cfg(target_os = "macos")] backend: Option<&crate::fuset_backend::FuseTBackend>,
     #[cfg(not(target_os = "macos"))] backend: Option<()>,
     host: HostRole<'_>,
+    out: &LineSink,
 ) -> Result<Started, Box<dyn std::error::Error>> {
     // A root that takes no `ctl/` lock (a `--read-only` mount) is not a root
     // of a host: it runs in its own process.
@@ -1079,7 +1114,7 @@ pub(crate) fn start_in<A: MountServices>(
             check_writable(app, store_path)?;
             let target = crate::mount_target::resolve(app, store_path, args, temp_commit)?;
             if let Some(line) = target.line() {
-                println!("{line}");
+                out(Stream::Out, &line);
             }
             ref_kind = match &target {
                 crate::mount_target::Target::Held(info) if info.kind == metadata::names::RefKind::Pin => crate::ctl::RefKindWord::Pin,
@@ -1106,7 +1141,7 @@ pub(crate) fn start_in<A: MountServices>(
                     let made = tar_view_of(&meta, &cs, info, state.head.as_ref());
                     match made {
                         Ok(Some(view)) => {
-                            println!("Tar view: {} ({} bytes), read-only.", crate::roots::printable(&view.file_name().to_string_lossy()), view.size());
+                            out(Stream::Out, &format!("Tar view: {} ({} bytes), read-only.", crate::roots::printable(&view.file_name().to_string_lossy()), view.size()));
                             tar = Some(view);
                         }
                         Ok(None) => {
@@ -1162,6 +1197,7 @@ pub(crate) fn start_in<A: MountServices>(
                     Some(args.zstd_level),
                     &args.lease,
                     args.force_takeover,
+                    out,
                 );
                 let (io, log) = match opened_branch {
                     Ok(opened) => opened,
@@ -1189,7 +1225,7 @@ pub(crate) fn start_in<A: MountServices>(
                         message: None,
                     };
                     let recovered = recover_pending(store_path, &io, &log, &state, &opts)?;
-                    println!("{}", recovered.line);
+                    out(Stream::Out, &recovered.line);
                     state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
                 }
                 // A branch with no commit is new: it gets the note of a new
@@ -1211,7 +1247,7 @@ pub(crate) fn start_in<A: MountServices>(
             }
             let lock = header::lock_read_mount(app, store_path)?;
             let (meta, io, held) = load_store_read_only_on(app, store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
-            println!("{}", header::msg_mount_read_only(store_path, flag));
+            out(Stream::Out, &header::msg_mount_read_only(store_path, flag));
             // The hold of the commit: the renew thread below keeps it alive.
             held_ref = held;
             reader_lock = Some(lock);
@@ -1250,7 +1286,7 @@ pub(crate) fn start_in<A: MountServices>(
         match crate::ctl::write_mount_record_as(host.dir(), id, &rec) {
             Ok(path) => Some((path, rec)),
             Err(e) => {
-                eprintln!("[{}] WARNING: cannot write the mount record into ctl/ ({}); slicefs report shows this mount with no options", ts(), e.kind());
+                out(Stream::Err, &format!("[{}] WARNING: cannot write the mount record into ctl/ ({}); slicefs report shows this mount with no options", ts(), e.kind()));
                 None
             }
         }
@@ -1269,14 +1305,14 @@ pub(crate) fn start_in<A: MountServices>(
         fs.set_fixed();
     }
     if !mount_writable {
-        println!("Chunk store: read-only.");
+        out(Stream::Out, "Chunk store: read-only.");
     }
     if let Some((src, following)) = &follow_setup {
         fs.set_follow(Arc::clone(following));
         if following.interval().is_zero() {
-            println!("Read-only mount of branch {}: it shows the commit that it opened.", src.branch());
+            out(Stream::Out, &format!("Read-only mount of branch {}: it shows the commit that it opened.", src.branch()));
         } else {
-            println!("Read-only mount of branch {}: it looks for a new commit every {} s.", src.branch(), following.interval().as_secs());
+            out(Stream::Out, &format!("Read-only mount of branch {}: it looks for a new commit every {} s.", src.branch(), following.interval().as_secs()));
         }
     }
     // The store of the collector thread, made here so that a refusal leaves no
@@ -1284,11 +1320,11 @@ pub(crate) fn start_in<A: MountServices>(
     let collector_store = if mount_writable && args.gc_interval_secs != 0 { Some(crate::open::collector_store(app, store_path)?) } else { None };
     fs.content().set_zstd_level(args.zstd_level);
     if args.zstd_level > 0 {
-        println!("Compression of new data: zstd level {}.", args.zstd_level);
+        out(Stream::Out, &format!("Compression of new data: zstd level {}.", args.zstd_level));
     } else {
         // The engine has no setting for "no compression": level 0 is the
         // default level of zstd.
-        println!("Compression of new data: zstd default level (the engine has no setting for none).");
+        out(Stream::Out, "Compression of new data: zstd default level (the engine has no setting for none).");
     }
 
     fs.set_dirty_config(&args.dirty);
@@ -1304,10 +1340,10 @@ pub(crate) fn start_in<A: MountServices>(
         match crate::open::ref_map(app, store_path).map_err(|e| e.to_string()).and_then(|refs| crate::expiry::sweep(&refs, now).map_err(|e| e.to_string())) {
             Ok(report) => {
                 for note in crate::expiry::notes(&report) {
-                    eprintln!("{note}");
+                    out(Stream::Err, note);
                 }
             }
-            Err(e) => eprintln!("note: expiry at mount start failed: {e}"),
+            Err(e) => out(Stream::Err, &format!("note: expiry at mount start failed: {e}")),
         }
     }
     let fs = Arc::new(fs);
@@ -1376,8 +1412,8 @@ pub(crate) fn start_in<A: MountServices>(
         renew,
         follower,
         temp_end: temp.map(|t| {
-            let (app, store) = (app.clone(), store_path.to_path_buf());
-            Box::new(move |shut_down, committed, final_commit| crate::mount_target::finish_temp(&app, &store, &t, shut_down, committed, final_commit)) as TempFinish
+            let (app, store, out) = (app.clone(), store_path.to_path_buf(), Arc::clone(out));
+            Box::new(move |shut_down, committed, final_commit| crate::mount_target::finish_temp(&app, &store, &t, shut_down, committed, final_commit, &|note: &str| out(Stream::Err, note))) as TempFinish
         }),
         reader_lock,
         host: None,
@@ -1549,6 +1585,9 @@ impl Started {
 
 // ── run_mount ─────────────────────────────────────────────────────────────────
 
+/// The last line of a mount that ended with its session.
+const UNMOUNTED_LINE: &str = "SliceFS unmounted.";
+
 /// The note that `--cache-size` prints when it is not the default.
 pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps no object cache";
 
@@ -1654,11 +1693,12 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         n_workers,
         #[cfg(target_os = "macos")]
         backend: selected_backend,
+        serve: serve_step,
     });
     #[cfg(target_os = "macos")]
-    let mut started = start_in(app, store_path, args, Some(&selected_backend), HostRole::Own(Some(joiner)))?;
+    let mut started = start_in(app, store_path, args, Some(&selected_backend), HostRole::Own(Some(joiner)), &print_sink())?;
     #[cfg(not(target_os = "macos"))]
-    let mut started = start_in(app, store_path, args, None, HostRole::Own(Some(joiner)))?;
+    let mut started = start_in(app, store_path, args, None, HostRole::Own(Some(joiner)), &print_sink())?;
     // #433: the pid of the process, for the wait of `unmount --store`. The
     // process can hold more after the stop (the services of `app`), until it
     // exits. With no pid, `unmount` waits until the lock is free.
@@ -1805,7 +1845,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
 
     print_lock_rows();
 
-    println!("SliceFS unmounted.");
+    println!("{UNMOUNTED_LINE}");
 
     // A failed final commit keeps every step above (the ref stays, the
     // lines are printed), and the process exits with code 1.
@@ -1858,6 +1898,7 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
         branch,
         hash: args.hash.clone(),
         chunk_profile: args.chunk_profile.map(|p| format!("{}/{}/{}", p.min() / 1024, p.avg() / 1024, p.max() / 1024)),
+        json: opts.json,
     };
     let stop_point = mountpoint.clone();
     let joined = crate::ctl::join(app, &opts.store, &mountpoint, root, move |_, lines| {
@@ -1866,12 +1907,13 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
             eprintln!("[{}] WARNING: no signal handlers ({e}); stop the mount with `slicefs unmount`", ts());
         }
     })?;
+    // The lines of the end are the lines of a single mount: the temp line,
+    // then "SliceFS unmounted." when the session was served.
     print_lines(&joined.lines);
-    if let Some(e) = joined.error {
-        return Err(e.into());
+    match joined.error {
+        Some(e) => Err(e.into()),
+        None => Ok(()),
     }
-    println!("SliceFS unmounted.");
-    Ok(())
 }
 
 /// Print each line on its stream.
@@ -1882,6 +1924,16 @@ fn print_lines(lines: &[crate::ctl::Line]) {
             crate::ctl::Stream::Err => eprintln!("{}", l.text),
         }
     }
+}
+
+/// How a join thread serves its root until the session ends: `ready` runs
+/// when the mount is made. A mount uses [`serve_step`]; a test gives a step
+/// with no FUSE session.
+type ServeStep = fn(&mut Started, &Path, usize, &SessionStop, &mut dyn FnMut()) -> std::io::Result<()>;
+
+/// [`serve_root`] as a [`ServeStep`].
+fn serve_step(started: &mut Started, mountpoint: &Path, n_workers: usize, stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+    serve_root(started, mountpoint, n_workers, stop, ready)
 }
 
 /// The joins of a store process (`run_mount`): each later mount of the store
@@ -1896,6 +1948,7 @@ struct MountJoiner<A> {
     n_workers: usize,
     #[cfg(target_os = "macos")]
     backend: crate::fuset_backend::FuseTBackend,
+    serve: ServeStep,
 }
 
 impl<A: MountServices> MountJoiner<A> {
@@ -1922,28 +1975,43 @@ impl<A: MountServices> MountJoiner<A> {
 }
 
 impl<A: MountServices> Joiner for MountJoiner<A> {
+    /// Start the root with the host, answer the client with the lines of the
+    /// start when the mount is made, serve it, and at its end write
+    /// `ctl/mount-<id>.end` with the lines and the error that a single mount
+    /// prints after its session (Pitfall 3). Runtime lines of the root (the
+    /// lease) go to the stderr of the host, after `[<mount point>]`.
     fn join(&self, host: &StoreHost, mountpoint: std::path::PathBuf, root: crate::ctl::MountRoot, responder: crate::ctl::Responder) {
-        let args = match self.args_of(root) {
-            Ok(a) => a,
-            Err(e) => return responder.answer(Err(e), Vec::new()),
+        let json = root.json;
+        let (out, kept) = collect_sink();
+        // A start that fails: the lines that it made go with the error, as
+        // notes (on stderr), so the client shows what a single mount shows.
+        let failed = |responder: crate::ctl::Responder, e: String| {
+            let notes = take_lines(&kept).into_iter().map(|l| l.text).collect();
+            responder.answer(Err(e), notes);
         };
+        let mut args = match self.args_of(root) {
+            Ok(a) => a,
+            Err(e) => return failed(responder, e),
+        };
+        let tag = format!("[{}]", mountpoint.display());
+        args.lease.sink = Arc::new(move |line: &str| eprintln!("{tag} {line}"));
         #[cfg(target_os = "macos")]
-        let started = start_in(&self.app, &self.store, &args, Some(&self.backend), HostRole::Joined(host));
+        let started = start_in(&self.app, &self.store, &args, Some(&self.backend), HostRole::Joined(host), &out);
         #[cfg(not(target_os = "macos"))]
-        let started = start_in(&self.app, &self.store, &args, None, HostRole::Joined(host));
+        let started = start_in(&self.app, &self.store, &args, None, HostRole::Joined(host), &out);
         let mut started = match started {
             Ok(s) => s,
-            Err(e) => return responder.answer(Err(e.to_string()), Vec::new()),
+            Err(e) => return failed(responder, e.to_string()),
         };
         let (Some(id), Some(key)) = (started.mount_id().map(str::to_owned), started.host_key()) else {
             started.stop();
-            return responder.answer(Err("the joined root has no entry in the store process".to_owned()), Vec::new());
+            return failed(responder, "the joined root has no entry in the store process".to_owned());
         };
         let lock = match crate::ctl::take_mount_lock(&self.app, &self.store, &id, &mountpoint) {
             Ok(l) => l,
             Err(e) => {
                 started.stop();
-                return responder.answer(Err(format!("cannot take the lock of the mount in ctl/: {e}")), Vec::new());
+                return failed(responder, format!("cannot take the lock of the mount in ctl/: {e}"));
             }
         };
         let stop = match SessionStop::new() {
@@ -1951,25 +2019,32 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             Err(e) => {
                 started.stop();
                 lock.release();
-                return responder.answer(Err(format!("cannot make the stop of the FUSE session: {e}")), Vec::new());
+                return failed(responder, format!("cannot make the stop of the FUSE session: {e}"));
             }
         };
         host.set_session(key, mountpoint.clone(), stop.clone());
         let mut responder = Some(responder);
-        let served = serve_root(&mut started, &mountpoint, self.n_workers, &stop, || {
-            if let Some(r) = responder.take() {
-                let lines = vec![crate::ctl::Line { stream: crate::ctl::Stream::Out, text: mounted_line(&mountpoint) }];
-                r.answer(Ok(crate::ctl::Reply::Mounted { mount_id: id.clone(), lines }), Vec::new());
-            }
-        });
+        let served = {
+            let mut ready = || {
+                if let Some(r) = responder.take() {
+                    let mut lines = take_lines(&kept);
+                    lines.push(Line { stream: Stream::Out, text: mounted_line(&mountpoint) });
+                    r.answer(Ok(crate::ctl::Reply::Mounted { mount_id: id.clone(), lines }), Vec::new());
+                }
+            };
+            (self.serve)(&mut started, &mountpoint, self.n_workers, &stop, &mut ready)
+        };
         let report = started.stop();
-        let lines: Vec<crate::ctl::Line> = report
-            .temp
-            .as_ref()
-            .and_then(|end| temp_end_line(end, false))
-            .map(|text| crate::ctl::Line { stream: crate::ctl::Stream::Out, text })
-            .into_iter()
-            .collect();
+        // The lines of the end, in the order of `run_mount`: the notes of the
+        // stop, the line of a removed temp ref, and "SliceFS unmounted." when
+        // the session was served; then the error.
+        let mut lines = take_lines(&kept);
+        if let Some(text) = report.temp.as_ref().and_then(|end| temp_end_line(end, json)) {
+            lines.push(Line { stream: Stream::Out, text });
+        }
+        if served.is_ok() {
+            lines.push(Line { stream: Stream::Out, text: UNMOUNTED_LINE.to_owned() });
+        }
         let error = match (served, report.result()) {
             (Err(e), _) => Some(e.to_string()),
             (Ok(()), Err(e)) => Some(e.to_string()),
@@ -1978,7 +2053,8 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         // No session was made: the answer is the error; no `.end`.
         if let Some(r) = responder.take() {
             lock.release();
-            return r.answer(Err(error.unwrap_or_else(|| "the FUSE session of the mount was not made".to_owned())), Vec::new());
+            let notes = lines.into_iter().map(|l| l.text).filter(|t| t != UNMOUNTED_LINE).collect();
+            return r.answer(Err(error.unwrap_or_else(|| "the FUSE session of the mount was not made".to_owned())), notes);
         }
         if let Err(e) = crate::ctl::write_mount_end(&self.app, &self.store, &id, &crate::ctl::MountEnd::new(error, lines)) {
             eprintln!("[{}] WARNING: cannot write the end of the mount at {} into ctl/ ({e})", ts(), mountpoint.display());
@@ -3111,5 +3187,180 @@ mod tests {
         assert!(double.called_on("slicefs-ctl"), "the request thread uses its clone of the double");
         assert!(started.fs.shutdown(), "the final commit works");
         started.stop();
+    }
+}
+
+/// The lines and the end of a joined mount (plan 60-03, Pitfall 3): a test
+/// host with the real [`MountJoiner`] and a serve step with no FUSE session.
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+    use crate::ctl::{self, MountRoot};
+    use std::path::PathBuf;
+
+    /// The text of a failed final commit ([`StopReport::result`]).
+    const FINAL_COMMIT_FAILED: &str = "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left";
+
+    /// The services on a manual clock that nobody moves.
+    fn app() -> crate::App {
+        crate::App::builder(crate::Config::default()).clock(storage_engine::ManualClock::new()).build().unwrap()
+    }
+
+    /// A seeded store (tag `base`, branches `a` and `b`) in a new folder.
+    fn seeded(app: &crate::App) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+        crate::test_flow::create_seed_clone(app, &store, &src, "base", None).unwrap();
+        for name in ["a", "b"] {
+            crate::roots::clone(app, &store, "base", Some(name), metadata::names::RefKind::Branch, false).unwrap();
+        }
+        (dir, store)
+    }
+
+    /// The end of a session: `destroy` (the final commit).
+    fn destroy(started: &Started) {
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&started.fs), None));
+    }
+
+    /// A serve step with no FUSE: the mount is made at once, then the session ends.
+    fn no_fuse(started: &mut Started, _mp: &Path, _n: usize, _stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+        ready();
+        destroy(started);
+        Ok(())
+    }
+
+    /// A serve step whose final commit fails.
+    fn failing_commit(started: &mut Started, _mp: &Path, _n: usize, _stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+        ready();
+        let (ino, fh) = match crate::handlers::handle_create(&started.fs, 1, "x.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+            crate::handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+            _ => panic!("create"),
+        };
+        assert!(matches!(crate::handlers::handle_write(&started.fs, fh, 0, b"not in a commit"), crate::handlers::WriteResult::Ok(_)));
+        assert!(matches!(crate::handlers::handle_release(&started.fs, ino, fh), crate::handlers::EmptyResult::Ok));
+        started.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
+        destroy(started);
+        Ok(())
+    }
+
+    /// The first root (branch `a`) of a host whose joins use `serve`.
+    fn host(app: &crate::App, store: &Path, serve: ServeStep) -> Started {
+        let base = StartArgs { branch: Some("a".into()), ..StartArgs::default() };
+        let joiner: Arc<dyn Joiner> = Arc::new(MountJoiner {
+            app: app.clone(),
+            store: store.to_path_buf(),
+            base: base.clone(),
+            n_workers: 1,
+            #[cfg(target_os = "macos")]
+            backend: crate::fuset_backend::FuseTBackend::Fskit,
+            serve,
+        });
+        start_in(app, store, &base, None, HostRole::Own(Some(joiner)), &print_sink()).expect("the first root")
+    }
+
+    /// `ctl::join` of `root` at `mp`, with a bound that fails the test: the
+    /// lines of the start and what the end gave.
+    fn join(app: &crate::App, store: &Path, mp: &Path, root: MountRoot) -> (Vec<Line>, Result<ctl::Joined, String>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (app, store, mp) = (app.clone(), store.to_path_buf(), mp.to_path_buf());
+        std::thread::spawn(move || {
+            let mut start = Vec::new();
+            let r = ctl::join(&app, &store, &mp, root, |_, lines| start = lines.to_vec()).map_err(|e| e.to_string());
+            let _ = tx.send((start, r));
+        });
+        rx.recv_timeout(Duration::from_secs(60)).expect("the join ended")
+    }
+
+    /// The full hash of the head commit of `name`.
+    fn head(app: &crate::App, store: &Path, name: &str) -> String {
+        crate::open::ref_map(app, store).unwrap().resolve(name, |_| true).unwrap().commit_key().to_hex()
+    }
+
+    fn out(text: &str) -> Line {
+        Line { stream: Stream::Out, text: text.to_owned() }
+    }
+
+    /// A single mount gives the same lines on the same streams as before:
+    /// the target line and the compression line on stdout, for a temp mount;
+    /// the read-only lines for a read-only mount of a branch. Nothing of a
+    /// start goes around the sink.
+    #[test]
+    fn a_single_mount_gives_its_lines_to_its_sink() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let (sink, kept) = collect_sink();
+        let args = StartArgs { commit: Some(head(&app, &store, "a")), temp: true, ..StartArgs::default() };
+        let s = start_in(&app, &store, &args, None, HostRole::Own(None), &sink).expect("a temp mount");
+        let lines = take_lines(&kept);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].stream, Stream::Out);
+        assert!(lines[0].text.starts_with("Ref: ") && lines[0].text.ends_with(", writable."), "{lines:?}");
+        assert_eq!(lines[1], out("Compression of new data: zstd default level (the engine has no setting for none)."));
+        destroy(&s);
+        s.stop();
+        assert_eq!(take_lines(&kept), Vec::new(), "a clean end of a temp mount has no note");
+
+        let args = StartArgs { branch: Some("b".into()), read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() };
+        let s = start_in(&app, &store, &args, None, HostRole::Own(None), &sink).expect("a read-only mount");
+        assert_eq!(
+            take_lines(&kept),
+            vec![
+                out("Chunk store: read-only."),
+                out("Read-only mount of branch b: it shows the commit that it opened."),
+                out("Compression of new data: zstd default level (the engine has no setting for none)."),
+            ]
+        );
+        destroy(&s);
+        s.stop();
+    }
+
+    /// A joined temp mount: the reply has the target line and the mounted
+    /// line; the end has the line of the removed temp ref (text, or JSON
+    /// with `--json`) and "SliceFS unmounted.", and no error.
+    #[test]
+    fn a_joined_temp_mount_gets_the_lines_of_a_single_mount() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host(&app, &store, no_fuse);
+        for json in [false, true] {
+            let mp = dir.path().join(format!("mp-{json}"));
+            let root = MountRoot { commit: Some(head(&app, &store, "b")), temp: true, json, ..MountRoot::default() };
+            let (start, end) = join(&app, &store, &mp, root);
+            let end = end.expect("the join ends clean");
+            assert_eq!(start.len(), 3, "{start:?}");
+            assert!(start[0].stream == Stream::Out && start[0].text.starts_with("Ref: ") && start[0].text.ends_with(", writable."), "{start:?}");
+            assert_eq!(start[1], out("Compression of new data: zstd default level (the engine has no setting for none)."));
+            assert_eq!(start[2], out(&mounted_line(&mp)));
+            assert_eq!(end.error, None);
+            assert_eq!(end.lines.len(), 2, "{:?}", end.lines);
+            if json {
+                assert!(end.lines[0].text.contains(r#""removed":true"#), "{:?}", end.lines);
+            } else {
+                assert!(end.lines[0].text.starts_with("temp branch ") && end.lines[0].text.contains(" removed; final commit "), "{:?}", end.lines);
+            }
+            assert_eq!(end.lines[1], out(UNMOUNTED_LINE));
+        }
+        destroy(&a);
+        a.stop();
+    }
+
+    /// A joined root whose final commit fails: the end has
+    /// "SliceFS unmounted." and the error of `StopReport::result`, so the
+    /// client prints the line and exits with code 1.
+    #[test]
+    fn a_joined_root_whose_final_commit_fails_ends_with_the_error() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host(&app, &store, failing_commit);
+        let root = MountRoot { branch: Some("b".into()), ..MountRoot::default() };
+        let (start, end) = join(&app, &store, &dir.path().join("mp"), root);
+        let end = end.expect("the join reads its end");
+        assert_eq!(start.last(), Some(&out(&mounted_line(&dir.path().join("mp")))));
+        assert_eq!(end.lines, vec![out(UNMOUNTED_LINE)]);
+        assert_eq!(end.error.as_deref(), Some(FINAL_COMMIT_FAILED));
+        destroy(&a);
+        a.stop();
     }
 }

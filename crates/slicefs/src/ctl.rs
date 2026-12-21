@@ -169,6 +169,9 @@ pub(crate) struct MountRoot {
     pub hash: Option<String>,
     /// `--chunk-profile`, as the text of the command line.
     pub chunk_profile: Option<String>,
+    /// `--json` of the client: the line of a removed temp ref in `.end` is
+    /// one JSON line.
+    pub json: bool,
 }
 
 /// The output stream of a [`Line`].

@@ -460,12 +460,12 @@ mod tests {
 
     /// The host of `run_mount` with its first root, the branch `a`.
     fn host_with(app: &crate::App, store: &Path, first: &str) -> Started {
-        start_in(app, store, &branch(first), None, HostRole::Own(Some(Arc::new(NoJoin)))).expect("the first root")
+        start_in(app, store, &branch(first), None, HostRole::Own(Some(Arc::new(NoJoin))), &crate::mount::print_sink()).expect("the first root")
     }
 
     /// A root of `branch` that joins `host`.
     fn joined(app: &crate::App, store: &Path, host: &StoreHost, name: &str) -> Started {
-        start_in(app, store, &branch(name), None, HostRole::Joined(host)).expect("the joined root")
+        start_in(app, store, &branch(name), None, HostRole::Joined(host), &crate::mount::print_sink()).expect("the joined root")
     }
 
     fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
@@ -612,7 +612,7 @@ mod tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let joiner = Arc::new(ParkJoin { entered: Mutex::new(entered_tx), release: Mutex::new(release_rx) });
-        let a = start_in(&app, &store, &branch("a"), None, HostRole::Own(Some(joiner))).expect("the first root");
+        let a = start_in(&app, &store, &branch("a"), None, HostRole::Own(Some(joiner)), &crate::mount::print_sink()).expect("the first root");
         let host = a.host().cloned().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let (app2, store2) = (app.clone(), store.clone());
