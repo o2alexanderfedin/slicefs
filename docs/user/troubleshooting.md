@@ -218,7 +218,7 @@ A branch that a mount made, and that has no commit yet, is not a ref until its f
 the mounts of <store> on this machine cannot be counted (<error>); slicefs gc waits until they can (#92)
 ```
 
-No GC (garbage collection) runs while more than one root of the store is mounted on this machine. `slicefs gc` does not run it, and the timer of a mount does not run it. The timer of each mount prints one line when it starts to skip. You get the second message when the command cannot read the folder `ctl` of the store. Unmount the other roots, then run `slicefs gc` again. The count is only for this machine. A collector on another machine runs under the protocol of the store engine (see [Limits](limits.md)).
+No GC (garbage collection) runs while more than one root of the store is mounted on this machine. `slicefs gc` does not run it, and the timer of a mount does not run it. The timer of each mount prints one line when it starts to skip. You get the second message when the command cannot count the mounts. The cause is one of these: the command cannot read the folder `ctl` of the store or a lock file in it, or the file system of that folder has no `flock`. The message names the file and the cause. Unmount the other roots, then run `slicefs gc` again. For a store at a URL (`s3://`), give `slicefs gc` the same `--local-dir` as the mounts. The count is only for this machine. A collector on another machine runs under the protocol of the store engine (see [Limits](limits.md)).
 
 ## FUSE-T problems (macOS)
 

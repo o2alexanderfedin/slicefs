@@ -170,9 +170,12 @@ and `slicefs mount --help`.
   `--tar`, `--force-takeover`, `--hash` and `--chunk-profile`.
 - While more than one root of a store is mounted on this machine, no GC
   runs: not by the timer and not by `slicefs gc`. This stays until a later
-  release. The count is only for this machine. A collector on another
-  machine still runs. There, the protocol of the store engine (leases, holds
-  and noted hits) keeps the data of each root.
+  release. GC is also refused when the command cannot count the mounts: it
+  cannot read a lock file in `ctl/`, or the file system has no `flock`. For a
+  store at a URL, `slicefs gc` must use the same `--local-dir` as the mounts.
+  The count is only for this machine. A collector on another machine still
+  runs. There, the protocol of the store engine (leases, holds and noted
+  hits) keeps the data of each root.
 - A file that two roots write is stored one time only after the data of the
   first root is durable (after its commit or an `fsync`). A file that is
   only in the memory of the first root can be stored two times. A later GC

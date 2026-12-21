@@ -110,10 +110,15 @@ and the collector is in [storage-many-writers.md](storage-many-writers.md).
   `flock`, there is no lock.
 - **No GC beside two roots (interim).** `ctl::roots_here` counts the live
   `ctl/mount-<id>.lock` files. While `ctl/mounted.lock` is held, it also
-  counts the records `ctl/mount-<id>.json`. While the count is more than
-  one, the timer of each root skips its GC round, and `slicefs gc` is
-  refused. When `ctl/` cannot be read, GC is refused too. The count is local
-  to one machine.
+  counts the records `ctl/mount-<id>.json`. When the count is more than one,
+  the timer of each root skips its GC round, and `slicefs gc` is refused.
+  GC is also refused when the count is not possible: `ctl/` cannot be
+  listed, a lock file in it cannot be opened or probed, or the file system
+  of `ctl/` has no `flock`. When there is no `ctl/` folder, the count is
+  zero, because each mount makes the folder before it serves. For a store at
+  a URL, `ctl/` is in the folder of `--local-dir`. Thus `slicefs gc` must use
+  the same `--local-dir` as the mounts of the store on this machine. The
+  count is local to one machine.
 - **Stored once after the data is durable.** The writers of the roots of one
   store in one process find the durable packs of each other (the sibling
   lookup of the store engine). A pack that is still in the memory of a
