@@ -185,12 +185,9 @@ struct Entry {
     /// view or a `--read-only` root does not.
     writable: bool,
     /// The ID of the mount (`ctl/mount-<id>.*`).
+    #[allow(dead_code, reason = "61-08 and 61-09: root list and report match the mounts of the registry to their lock files")]
     mount_id: Option<String>,
 }
-
-/// The skip error of the collector thread of a root while more than one root
-/// is mounted (PD-19; `collect_loop` says it once for each stop).
-pub(crate) const MORE_ROOTS_SKIP: &str = "more than one root is mounted; the timer skips its GC rounds until one root is left (#92)";
 
 /// The refusal of a second writable mount of the root `name` (the engine
 /// name of a branch) that the store process serves writable at `mountpoint`
@@ -293,28 +290,6 @@ impl StoreHost {
         if let Some(e) = self.reg().roots.iter_mut().find(|e| e.key == key) {
             e.mountpoint = Some(mountpoint);
         }
-    }
-
-    /// The count of roots of the store on this machine as the host sees it
-    /// (PD-19): the entries of its registry (at least its own roots and each
-    /// join from its accept to its end), and each live
-    /// `ctl/mount-<id>.lock` that is not the lock of an entry (a read-only
-    /// mount alone in another process). The registry lock is not held while
-    /// `ctl/` is listed.
-    ///
-    /// # Errors
-    ///
-    /// `ctl/` cannot be listed.
-    pub(crate) fn root_count(&self, places: &impl HostPlaces) -> std::io::Result<usize> {
-        // A join counts from its accept (WR-01): its root has no entry, no
-        // record and no lock file yet while it starts.
-        let (n, ids): (usize, Vec<String>) = {
-            let r = self.reg();
-            let own = r.roots.iter().filter(|e| !e.joined).count();
-            (r.roots.len().max(own + r.pending), r.roots.iter().filter_map(|e| e.mount_id.clone()).collect())
-        };
-        let others = ctl::live_mount_locks(places, &self.inner.store)?.into_iter().filter(|id| !ids.contains(id)).count();
-        Ok(n + others)
     }
 
     /// D4(d) (PD-17): `Err` with the refusal text when a writable root of the
@@ -1349,46 +1324,69 @@ mod tests {
         ctl::take_mount_lock(app, store, s.mount_id().expect("a mount ID"), Path::new(mp)).expect("the lock of the mount")
     }
 
-    /// PD-20 (ROADMAP criterion 5): `slicefs gc` is refused while two roots
-    /// are mounted on this machine, also when one record is missing; with
-    /// one root it runs as before.
+    /// The files of root a and root b: one file in each root, the same bytes
+    /// in both (a hit of b on a pack of a), and the commit of each root.
+    fn two_roots_written(a: &SliceFsFilesystem, b: &SliceFsFilesystem) -> [(&'static str, Vec<u8>); 3] {
+        let files = [("only-a.bin", noise(11, 300 << 10)), ("only-b.bin", noise(12, 300 << 10)), ("same.bin", noise(13, 600 << 10))];
+        write_file(a, files[0].0, &files[0].1);
+        write_file(a, files[2].0, &files[2].1);
+        commit_root(a, "a");
+        write_file(b, files[1].0, &files[1].1);
+        write_file(b, files[2].0, &files[2].1);
+        commit_root(b, "b");
+        files
+    }
+
+    /// Each file of `files` that `fs` has reads back with its bytes.
+    fn read_back(fs: &SliceFsFilesystem, files: &[(&str, Vec<u8>)]) {
+        for (name, bytes) in files {
+            assert_eq!(read_file(fs, name).as_deref(), Some(&bytes[..]), "{name} reads back with its bytes");
+        }
+    }
+
+    /// E1 of Phase 61: `slicefs gc` runs while two roots are mounted on this
+    /// machine (two live mount locks), also when one record is missing; the
+    /// files of each root read back after it. The engine round is the cut
+    /// over all writers; no count of roots stops it.
     #[test]
-    fn gc_is_refused_while_two_roots_are_mounted() {
+    fn gc_runs_while_two_roots_are_mounted() {
         let app = crate::App::builder(crate::Config::default()).collector(Arc::new(crate::collector::NoCollector)).build().unwrap();
         let (_dir, store) = seeded(&app);
         let a = host_with(&app, &store, "a");
         let host = a.host().cloned().unwrap();
         let la = mount_lock(&app, &store, &a, "/m/a");
-        let opts = crate::gc::GcOptions::default();
-        crate::gc::gc_report(&app, &store, &opts).expect("one root: gc runs");
         let b = joined(&app, &store, &host, "b");
         let lb = mount_lock(&app, &store, &b, "/m/b");
-        let want = format!("{} has more than one root mounted on this machine; slicefs gc does not run then; run slicefs gc again when one root is left (#92)", store.display());
-        assert_eq!(crate::gc::gc_report(&app, &store, &opts).unwrap_err().to_string(), want);
-        // One record is missing (its write failed): the live locks still count.
+        let [only_a, only_b, same] = two_roots_written(&a.fs, &b.fs);
+        let opts = crate::gc::GcOptions::default();
+        crate::gc::gc_report(&app, &store, &opts).expect("two roots: gc runs");
+        // One record is missing (its write failed): gc runs too.
         std::fs::remove_file(host.dir().join(format!("mount-{}.json", b.mount_id().unwrap()))).unwrap();
-        assert_eq!(crate::gc::gc_report(&app, &store, &opts).unwrap_err().to_string(), want);
+        crate::gc::gc_report(&app, &store, &opts).expect("two roots, one record: gc runs");
+        read_back(&a.fs, &[only_a, same.clone()]);
+        read_back(&b.fs, &[only_b, same]);
         lb.release();
         end(b);
-        crate::gc::gc_report(&app, &store, &opts).expect("one root left: gc runs");
         la.release();
         end(a);
     }
 
-    /// PD-20, B1: two read-only mounts alone (two live per-mount locks, no
-    /// store process) also refuse `slicefs gc`.
+    /// E1, B1: two read-only mounts alone (two live per-mount locks, no
+    /// store process): `slicefs gc` runs.
     #[test]
-    fn gc_is_refused_beside_two_read_only_mounts_alone() {
+    fn gc_runs_beside_two_read_only_mounts_alone() {
         let app = crate::App::builder(crate::Config::default()).collector(Arc::new(crate::collector::NoCollector)).build().unwrap();
         let (_dir, store) = seeded(&app);
         let dir = store.join("ctl");
         std::fs::create_dir_all(&dir).unwrap();
         let l1 = ctl::take_mount_lock(&app, &store, &"1".repeat(32), Path::new("/m/1")).unwrap();
         let l2 = ctl::take_mount_lock(&app, &store, &"2".repeat(32), Path::new("/m/2")).unwrap();
-        let err = crate::gc::gc_report(&app, &store, &crate::gc::GcOptions::default()).unwrap_err().to_string();
-        assert!(err.contains("has more than one root mounted on this machine"), "{err}");
+        crate::gc::gc_report(&app, &store, &crate::gc::GcOptions::default()).expect("two read-only mounts alone: gc runs");
+        let tag = start(&app, &store, &StartArgs { root: Some("base".into()), ..StartArgs::default() }, None).expect("a mount of the tag base");
+        assert_eq!(read_file(&tag.fs, "seed.txt").as_deref(), Some(&b"seed"[..]));
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&tag.fs), None));
+        tag.stop();
         l2.release();
-        crate::gc::gc_report(&app, &store, &crate::gc::GcOptions::default()).expect("one read-only mount alone: gc runs");
         l1.release();
     }
 
@@ -1421,10 +1419,14 @@ mod tests {
         StartArgs { gc_interval_secs: 1, lease: crate::lease::LeaseSetup { sink, ..Default::default() }, ..args }
     }
 
-    /// The count of skip lines of the guard in `lines`.
+    /// The count of skip lines of the collector thread in `lines`.
     fn skips(lines: &Mutex<Vec<String>>) -> usize {
-        let want = format!("gc: this round is skipped: {MORE_ROOTS_SKIP}");
-        lines.lock().unwrap().iter().filter(|l| **l == want).count()
+        lines.lock().unwrap().iter().filter(|l| l.starts_with("gc: this round is skipped:")).count()
+    }
+
+    /// The count of rounds of `rounds`.
+    fn rounds_of(rounds: &Rounds) -> usize {
+        rounds.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The end of a root with a collector thread on a manual clock: the stop
@@ -1442,11 +1444,11 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(60)).expect("the stop ended");
     }
 
-    /// ROADMAP criterion 5 (PD-19): with two writable roots, the collector
-    /// thread of each root skips its round with one line, and no round runs;
-    /// after the end of b the next round of a runs.
+    /// E1: with two writable roots, the timer runs its rounds and says no
+    /// skip; the files of each root read back after the rounds. After the end
+    /// of b the rounds of a go on.
     #[test]
-    fn no_gc_with_two_roots() {
+    fn the_timer_runs_rounds_with_two_roots() {
         let clock = storage_engine::ManualClock::new();
         let rounds = Arc::new(Rounds::default());
         let app = gc_app(&clock, &rounds);
@@ -1456,20 +1458,24 @@ mod tests {
         let a = start_in(&app, &store, &gc_args(branch("a"), sink_a), None, HostRole::Own(Some(Arc::new(NoJoin))), &crate::mount::print_sink()).unwrap();
         let host = a.host().cloned().unwrap();
         let b = start_in(&app, &store, &gc_args(branch("b"), sink_b), None, HostRole::Joined(&host), &crate::mount::print_sink()).unwrap();
+        let [only_a, only_b, same] = two_roots_written(&a.fs, &b.fs);
         clock.advance(Duration::from_millis(1200));
         clock.advance(Duration::from_secs(1));
-        assert_eq!((skips(&lines_a), skips(&lines_b)), (1, 1), "each root says the skip once: {:?} {:?}", lines_a.lock().unwrap(), lines_b.lock().unwrap());
-        assert_eq!(rounds.0.load(std::sync::atomic::Ordering::SeqCst), 0, "no round ran");
+        assert_eq!((skips(&lines_a), skips(&lines_b)), (0, 0), "no skip: {:?} {:?}", lines_a.lock().unwrap(), lines_b.lock().unwrap());
+        let ran = rounds_of(&rounds);
+        assert!(ran >= 1, "the rounds ran with two roots");
+        read_back(&a.fs, &[only_a, same.clone()]);
+        read_back(&b.fs, &[only_b, same]);
         end_on(&clock, b);
         clock.advance(Duration::from_secs(1));
-        assert!(rounds.0.load(std::sync::atomic::Ordering::SeqCst) >= 1, "one root left: the round of a ran");
+        assert!(rounds_of(&rounds) > ran, "one root left: the rounds of a go on");
         end_on(&clock, a);
     }
 
-    /// D4(b): a tag root beside one writable root also makes the collector
-    /// skip.
+    /// E1, D4(b): a tag root beside a writable root: the timer runs its
+    /// rounds, and the files of both roots read back after them.
     #[test]
-    fn a_tag_root_beside_a_writable_root_stops_gc() {
+    fn a_tag_root_beside_a_writable_root_keeps_its_files_through_gc() {
         let clock = storage_engine::ManualClock::new();
         let rounds = Arc::new(Rounds::default());
         let app = gc_app(&clock, &rounds);
@@ -1478,20 +1484,24 @@ mod tests {
         let a = start_in(&app, &store, &gc_args(branch("a"), sink_a), None, HostRole::Own(Some(Arc::new(NoJoin))), &crate::mount::print_sink()).unwrap();
         let host = a.host().cloned().unwrap();
         let tag = start_in(&app, &store, &StartArgs { root: Some("base".into()), ..StartArgs::default() }, None, HostRole::Joined(&host), &crate::mount::print_sink()).unwrap();
+        let in_a = noise(21, 200 << 10);
+        write_file(&a.fs, "in-a.bin", &in_a);
+        commit_root(&a.fs, "a");
         clock.advance(Duration::from_millis(1200));
-        assert_eq!(skips(&lines_a), 1, "{:?}", lines_a.lock().unwrap());
-        assert_eq!(rounds.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(skips(&lines_a), 0, "{:?}", lines_a.lock().unwrap());
+        assert!(rounds_of(&rounds) >= 1, "the rounds ran beside the tag root");
+        assert_eq!(read_file(&tag.fs, "seed.txt").as_deref(), Some(&b"seed"[..]));
+        assert_eq!(read_file(&a.fs, "in-a.bin").as_deref(), Some(&in_a[..]));
         end_on(&clock, tag);
         end_on(&clock, a);
     }
 
     /// B1 (PD-19c): a read-only mount alone takes its lock and record first
     /// (the function of `run_mount`); then a store process starts with a
-    /// writable root: its `prepare` keeps them, its collector skips, and
-    /// `slicefs gc` is refused. After the end of the read-only mount the next
-    /// round runs.
+    /// writable root: its `prepare` keeps them, its timer runs its rounds,
+    /// and `slicefs gc` runs. The files of the writable root read back.
     #[test]
-    fn read_only_first_then_writable() {
+    fn gc_runs_with_a_read_only_mount_first_then_a_writable_root() {
         let clock = storage_engine::ManualClock::new();
         let rounds = Arc::new(Rounds::default());
         let app = gc_app(&clock, &rounds);
@@ -1504,19 +1514,23 @@ mod tests {
         let (sink_a, lines_a) = line_sink();
         let a = start_in(&app, &store, &gc_args(branch("a"), sink_a), None, HostRole::Own(Some(Arc::new(NoJoin))), &crate::mount::print_sink()).unwrap();
         assert!(ctl::mount_lock_of(&app, &store, &mp).is_some(), "prepare kept the lock of the read-only mount");
+        let in_a = noise(31, 200 << 10);
+        write_file(&a.fs, "in-a.bin", &in_a);
+        commit_root(&a.fs, "a");
         clock.advance(Duration::from_millis(1200));
-        assert_eq!(skips(&lines_a), 1, "{:?}", lines_a.lock().unwrap());
-        assert_eq!(rounds.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let err = crate::gc::gc_report(&app, &store, &crate::gc::GcOptions::default()).unwrap_err().to_string();
-        assert!(err.contains("has more than one root mounted on this machine"), "{err}");
+        assert_eq!(skips(&lines_a), 0, "{:?}", lines_a.lock().unwrap());
+        let ran = rounds_of(&rounds);
+        assert!(ran >= 1, "the timer ran its rounds beside the read-only mount");
+        crate::gc::gc_report(&app, &store, &crate::gc::GcOptions::default()).expect("gc runs beside the read-only mount and the writable root");
+        assert!(rounds_of(&rounds) > ran, "slicefs gc ran a round");
+        assert_eq!(read_file(&a.fs, "in-a.bin").as_deref(), Some(&in_a[..]));
         mark.end();
-        clock.advance(Duration::from_secs(1));
-        assert!(rounds.0.load(std::sync::atomic::Ordering::SeqCst) >= 1, "the round of a ran after the end of the read-only mount");
         end_on(&clock, a);
     }
 
     /// PD-19c: a `ctl/` that the read-only mount cannot use (a file in its
-    /// place): no lock, and one note; the mount goes on.
+    /// place): no lock, and one note that root list and report do not show
+    /// it; the mount goes on.
     #[test]
     fn a_read_only_mount_alone_with_no_ctl_gets_a_note() {
         let app = app();
@@ -1527,7 +1541,7 @@ mod tests {
         let lines = kept.lock().unwrap().clone();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0].stream, ctl::Stream::Err);
-        assert_eq!(lines[0].text, format!("note: this read-only mount is not counted by the GC guard of this machine: {}/ctl is not a directory", store.display()));
+        assert_eq!(lines[0].text, crate::mount::alone_note(&format!("{}/ctl is not a directory", store.display())));
     }
 
     /// A `--read-only` mount beside the private host of a program that

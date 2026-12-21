@@ -1285,12 +1285,12 @@ pub(crate) fn mount_lock_of(places: &impl HostPlaces, store: &Path, mountpoint: 
     matching.into_iter().nth(live)
 }
 
-/// The probe of a lock file for the GC guard ([`roots_here`]): `Ok(true)`
+/// The probe of a lock file for [`live_mount_locks`]: `Ok(true)`
 /// when a process holds it, `Ok(false)` when it is free or not there. Unlike
 /// [`probe_file`], each case in which the probe cannot tell is an error that
 /// names the file and the reason (WR-02 of the Phase 60 review): a file that
 /// cannot be opened or probed, and a file system with no `flock` (there
-/// every lock looks free, so a count would be 0).
+/// every lock looks free, so no mount would be listed).
 fn probe_counted(path: &Path) -> std::io::Result<bool> {
     let file = match File::open(path) {
         Ok(f) => header::Flock(f),
@@ -1312,66 +1312,23 @@ pub(crate) fn lock_free(path: &Path) -> bool {
     !probe_file(path).is_live()
 }
 
-/// The count of roots of `store` that are mounted on this machine, for the
-/// interim GC guard of Phase 60 (PD-19b, ROADMAP criterion 5): the larger of
-/// (a) the `ctl/mount-<id>.lock` files that a live mount holds (a shared try
-/// gives `WouldBlock`), counted with no other condition, and (b) the
-/// `mount-<id>.json` records, counted only while `ctl/mounted.lock` is live,
-/// and not a record whose own lock file is there and free (a read-only mount
-/// alone that was killed while a store process runs). A record can be stale,
-/// a live flock cannot; a record write can fail with only a warning, and the
-/// root of a bare `start()` has a record but no lock file. No `ctl/` folder:
-/// 0. Each mount of the store on this machine makes `ctl/` before it serves
-/// (a first mount and a read-only mount alone), so no `ctl/` is no mount. A
-/// mount of a store that this release can only read makes no `ctl/`; it
-/// holds the shared store lock, which GC checks first
-/// ([`header::refuse_beside_readers`]). For a store at a URL, `ctl/` is in
-/// the journal folder of `--local-dir`: a mount with another `--local-dir`
-/// is not seen.
-///
-/// # Errors
-///
-/// The guards then refuse (they fail closed; WR-02 of the Phase 60 review):
-/// `ctl/` cannot be listed, a lock file cannot be opened or probed, or the
-/// file system of `ctl/` has no `flock` ([`probe_counted`]).
-pub(crate) fn roots_here(places: &impl HostPlaces, store: &Path) -> std::io::Result<usize> {
-    roots_in(&ctl_dir_in(places, store)?)
-}
-
 /// The `ctl/` folder of `store` on this machine, from `places`.
+#[allow(dead_code, reason = "61-08 and 61-09: root list and report find the mount files of a store here")]
 pub(crate) fn ctl_dir_of(places: &impl HostPlaces, store: &Path) -> std::io::Result<PathBuf> {
     ctl_dir_in(places, store)
 }
 
-/// [`roots_here`] with the `ctl/` folder `dir`.
-fn roots_in(dir: &Path) -> std::io::Result<usize> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e.collect::<std::io::Result<Vec<_>>>()?,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(std::io::Error::new(e.kind(), format!("{} cannot be listed: {e}", dir.display()))),
-    };
-    let names: Vec<String> = entries.iter().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).filter_map(|e| e.file_name().into_string().ok()).collect();
-    let lock_of = |id: &str| dir.join(format!("{RECORD_PREFIX}{id}{MOUNT_LOCK_SUFFIX}"));
-    let mut live = 0;
-    for id in names.iter().filter_map(|n| mount_file_id(n, MOUNT_LOCK_SUFFIX)) {
-        live += usize::from(probe_counted(&lock_of(id))?);
-    }
-    let mut records = 0;
-    if probe_counted(&dir.join(MOUNTED_LOCK))? {
-        for id in names.iter().filter_map(|n| mount_file_id(n, RECORD_SUFFIX)) {
-            let has_lock = names.iter().any(|n| mount_file_id(n, MOUNT_LOCK_SUFFIX) == Some(id));
-            records += usize::from(!has_lock || probe_counted(&lock_of(id))?);
-        }
-    }
-    Ok(live.max(records))
-}
-
-/// The ID of each `ctl/mount-<id>.lock` of `store` that a live mount holds.
+/// The ID of each `ctl/mount-<id>.lock` of `store` that a live mount holds
+/// (a shared try gives `WouldBlock`), for `slicefs root list` and `slicefs
+/// report` of this machine. No `ctl/` folder: no mount. For a store at a URL,
+/// `ctl/` is in the journal folder of `--local-dir`: a mount with another
+/// `--local-dir` is not seen.
 ///
 /// # Errors
 ///
-/// As [`roots_here`]: `ctl/` cannot be listed, or a lock file cannot be
-/// probed ([`probe_counted`]).
+/// `ctl/` cannot be listed, a lock file cannot be opened or probed, or the
+/// file system of `ctl/` has no `flock` ([`probe_counted`]).
+#[cfg_attr(not(test), allow(dead_code, reason = "61-08 and 61-09: root list and report read the live mount locks"))]
 pub(crate) fn live_mount_locks(places: &impl HostPlaces, store: &Path) -> std::io::Result<Vec<String>> {
     let dir = ctl_dir_in(places, store)?;
     let entries = match std::fs::read_dir(&dir) {
@@ -1416,27 +1373,6 @@ pub(crate) fn ensure_dir(places: &impl HostPlaces, store: &Path) -> Result<PathB
         Err(e) => return Err(e.into()),
     }
     Ok(dir)
-}
-
-/// The refusal of a GC (by timer or by request) while more than one root of
-/// a store is mounted on this machine (`slicefs gc`: PD-20).
-pub(crate) fn more_roots_text(store: &Path) -> String {
-    format!("{} has more than one root mounted on this machine; slicefs gc does not run then; run slicefs gc again when one root is left (#92)", store.display())
-}
-
-/// The check of `slicefs gc` before its first round and before each round
-/// (PD-20): `Err` when [`roots_here`] is more than one, or cannot be read.
-pub(crate) fn refuse_more_roots(places: &impl HostPlaces, store: &Path) -> std::io::Result<()> {
-    refuse_more_roots_in(&ctl_dir_in(places, store)?, store)
-}
-
-/// [`refuse_more_roots`] with the `ctl/` folder `dir` of `store`.
-pub(crate) fn refuse_more_roots_in(dir: &Path, store: &Path) -> std::io::Result<()> {
-    match roots_in(dir) {
-        Ok(n) if n > 1 => Err(std::io::Error::other(more_roots_text(store))),
-        Ok(_) => Ok(()),
-        Err(e) => Err(std::io::Error::other(format!("the mounts of {} on this machine cannot be counted ({e}); slicefs gc does not run then; run slicefs gc again when the mounts can be counted (#92)", store.display()))),
-    }
 }
 
 /// The content of `ctl/mount-<id>.end`: how the mount ended.
@@ -2207,49 +2143,36 @@ mod tests {
         drop(lock);
     }
 
-    /// PD-19b: the count of roots on this machine. Live per-mount locks
-    /// count always; records count only while `mounted.lock` is live, and not
-    /// a record whose own lock file is there and free; the larger count wins.
+    /// The live mount locks of a store: a held lock is listed; a lock file
+    /// that no process holds and a record with no lock file are not. No
+    /// `ctl/` folder: no mount.
     #[test]
-    fn roots_here_counts_live_locks_and_live_records() {
+    fn live_mount_locks_lists_only_held_locks() {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = tmp.path();
-        assert_eq!(roots_here(&app(), store).unwrap(), 0, "no ctl/: no root");
-        let dir = store.join(CTL_DIR);
-        std::fs::create_dir(&dir).unwrap();
-        // Two live locks and no mounted.lock (two read-only mounts alone).
+        assert!(live_mount_locks(&app(), store).unwrap().is_empty(), "no ctl/: no mount");
+        // A store process (`mounted.lock` held) with a record that has no
+        // lock file (the root of a bare start).
+        let (dir, _server, mounted) = prepare_keeping(store, &[&mid('a')]);
         let l1 = take_mount_lock(&app(), store, &mid('1'), Path::new("/m/1")).unwrap();
         let l2 = take_mount_lock(&app(), store, &mid('2'), Path::new("/m/2")).unwrap();
-        assert_eq!(roots_here(&app(), store).unwrap(), 2);
-        l2.release();
-        // A lock file that no process holds does not count.
+        // A lock file that no process holds.
         std::fs::write(dir.join(format!("mount-{}.lock", mid('3'))), b"/m/3\n").unwrap();
-        assert_eq!(roots_here(&app(), store).unwrap(), 1);
+        let mut live = live_mount_locks(&app(), store).unwrap();
+        live.sort();
+        assert_eq!(live, vec![mid('1'), mid('2')]);
+        l2.release();
+        assert_eq!(live_mount_locks(&app(), store).unwrap(), vec![mid('1')], "a released lock is not listed");
         l1.release();
-        std::fs::remove_file(dir.join(format!("mount-{}.lock", mid('3')))).unwrap();
-        // Two records with mounted.lock free: stale, no root.
-        write_mount_record_as(&dir, &mid('a'), &MountRecord::sample()).unwrap();
-        write_mount_record_as(&dir, &mid('b'), &MountRecord::sample()).unwrap();
-        assert_eq!(roots_here(&app(), store).unwrap(), 0);
-        // One live lock and two records while mounted.lock is live: 2.
-        let (_, _server, mounted) = prepare_keeping(store, &[&mid('a'), &mid('b')]);
-        let la = take_mount_lock(&app(), store, &mid('a'), Path::new("/m/a")).unwrap();
-        assert_eq!(roots_here(&app(), store).unwrap(), 2);
-        la.release();
-        // A store process with one root (a record, no lock file: a bare
-        // start) and the record of a killed read-only mount whose lock file
-        // is there and free: 1, so GC runs.
-        std::fs::write(dir.join(format!("mount-{}.lock", mid('b'))), b"/m/b\n").unwrap();
-        assert_eq!(roots_here(&app(), store).unwrap(), 1);
+        assert!(live_mount_locks(&app(), store).unwrap().is_empty());
         drop(mounted);
     }
 
     /// WR-02 of the Phase 60 review: a lock file that cannot be opened (no
-    /// permission) is no free lock. The count is an error that names the
-    /// file, so the guards refuse GC (they fail closed); before, it counted
-    /// as not live, and GC ran.
+    /// permission) is no free lock. The list is an error that names the
+    /// file; it does not show a mount as gone when it cannot tell.
     #[test]
-    fn a_lock_that_cannot_be_probed_fails_the_count() {
+    fn a_lock_that_cannot_be_probed_fails_the_list() {
         if euid() == 0 {
             // root opens a file of mode 0 too: nothing to check here.
             return;
@@ -2260,14 +2183,11 @@ mod tests {
         let lock = store.join(CTL_DIR).join(format!("mount-{}.lock", mid('7')));
         std::fs::write(&lock, b"/m/7\n").unwrap();
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
-        for e in [roots_here(&app(), store).unwrap_err(), live_mount_locks(&app(), store).unwrap_err()] {
-            assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
-            assert!(e.to_string().contains(&lock.display().to_string()), "the error names the file: {e}");
-        }
-        let refused = refuse_more_roots(&app(), store).unwrap_err().to_string();
-        assert!(refused.contains("cannot be counted") && refused.contains(&lock.display().to_string()), "{refused}");
+        let e = live_mount_locks(&app(), store).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains(&lock.display().to_string()), "the error names the file: {e}");
         std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(roots_here(&app(), store).unwrap(), 0, "readable and free: no root");
+        assert!(live_mount_locks(&app(), store).unwrap().is_empty(), "readable and free: no mount");
     }
 
     /// `prepare` of `store` that keeps the records of `ids` (it removes the

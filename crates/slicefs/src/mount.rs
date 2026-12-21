@@ -1020,23 +1020,10 @@ pub fn temp_end_line(end: &TempEnd, json: bool) -> Option<String> {
     })
 }
 
-/// The check of the collector thread of a root of `store` before each round,
-/// with the places of `app`: first the interim guard of Phase 60 (PD-19,
-/// D4(b)): the larger of the count of the store process `host` (its
-/// registry and the live per-mount locks that are not its roots) and
-/// [`crate::ctl::roots_here`]; more than one root skips the round. Then
-/// [`header::refuse_beside_readers`]. A count that cannot be read skips the
-/// round too (fails closed).
-fn guard_of<A: MountServices>(app: &A, store: &Path, host: Option<StoreHost>) -> crate::collector::ReaderCheck {
+/// The check of the collector thread of a root of `store`: only the readers check ([`header::refuse_beside_readers`]).
+fn readers_check<A: MountServices>(app: &A, store: &Path) -> crate::collector::ReaderCheck {
     let (app, store) = (app.clone(), store.to_path_buf());
-    Box::new(move || {
-        let here = crate::ctl::roots_here(&app, &store)?;
-        let hosted = host.as_ref().map(|h| h.root_count(&app)).transpose()?.unwrap_or(0);
-        if here.max(hosted) > 1 {
-            return Err(std::io::Error::other(crate::store_host::MORE_ROOTS_SKIP));
-        }
-        header::refuse_beside_readers(&app, &store)
-    })
+    Box::new(move || header::refuse_beside_readers(&app, &store))
 }
 
 /// The setup of a mount, from the store load to the commit timer: check the
@@ -1481,7 +1468,7 @@ pub(crate) fn start_in<A: MountServices>(
     // SliceFS; each round runs through the collector of the app. A round waits for the lease of this mount to see it, so the
     // renew thread above is what lets a round end.
     let collector = collector_store.map(|store| {
-        crate::collector::CollectorThread::start_with(app.collector(), store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(guard_of(app, store_path, ctl.clone())))
+        crate::collector::CollectorThread::start_with(app.collector(), store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(readers_check(app, store_path)))
     });
 
     // The end of the session of a `--tar` mount shuts the tree file system
@@ -1825,7 +1812,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         eprintln!("[{}] WARNING: cannot add the workers to the mount record in ctl/ ({}); slicefs report shows them as not known", ts(), e.kind());
     }
     // PD-19c (B1): a read-only mount alone holds its own lock and record in
-    // `ctl/`, so the GC guards of this machine count it.
+    // `ctl/`, so `slicefs root list` and `slicefs report` of this machine see it.
     let alone = (started.host().is_none() && args.read_only && started.access == header::Access::ReadWrite)
         .then(|| count_read_only_alone(app, store_path, mountpoint, &mount_record(args, false, crate::ctl::RefKindWord::Branch, &started.config), &print_sink()))
         .flatten();
@@ -2059,7 +2046,7 @@ fn start_first<A: MountServices>(
 }
 
 /// The lock and the record in `ctl/` of a read-only mount alone (PD-19c of
-/// Phase 60, B1): the GC guards of this machine count it.
+/// Phase 60, B1): `slicefs root list` and `slicefs report` of this machine see it.
 pub(crate) struct AloneMark {
     lock: crate::ctl::MountLock,
     record: std::path::PathBuf,
@@ -2076,7 +2063,7 @@ impl AloneMark {
 /// Take the lock `ctl/mount-<id>.lock` and write the record `rec` of a
 /// read-only mount alone of `store` at `mountpoint` (no `ctl::prepare`: it is
 /// no store process). When `ctl/` cannot be made or used, the mount goes on:
-/// `out` gets one note that the GC guard of this machine does not count it.
+/// `out` gets one note ([`alone_note`]).
 pub(crate) fn count_read_only_alone(places: &impl HostPlaces, store: &Path, mountpoint: &Path, rec: &crate::ctl::MountRecord, out: &LineSink) -> Option<AloneMark> {
     let made = (|| -> Result<AloneMark, Box<dyn std::error::Error>> {
         let dir = crate::ctl::ensure_dir(places, store)?;
@@ -2093,10 +2080,16 @@ pub(crate) fn count_read_only_alone(places: &impl HostPlaces, store: &Path, moun
     match made {
         Ok(mark) => Some(mark),
         Err(e) => {
-            out(Stream::Err, &format!("note: this read-only mount is not counted by the GC guard of this machine: {e}"));
+            out(Stream::Err, &alone_note(&e));
             None
         }
     }
+}
+
+/// The note of a read-only mount alone that cannot make its lock file in
+/// `ctl/`, with the cause `e`.
+pub(crate) fn alone_note(e: &dyn std::fmt::Display) -> String {
+    format!("note: slicefs root list and slicefs report of this machine do not show this read-only mount: {e}")
 }
 
 /// Make the mount point when it is not there, and refuse a mount point that

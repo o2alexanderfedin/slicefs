@@ -21,27 +21,33 @@
 #    `root commit <store> b2 -m <msg>` commits b2 (root log shows it).
 # 2d. Stored once (plan 60-06): after A commits a 16 MiB file, B writes the
 #    same bytes and commits; the pack bytes grow by less than 1 MiB.
+# 5 (a). GC beside two written roots (plan 61-01, E1): A writes and commits an
+#    8 MiB file, then deletes it and its copy of the 16 MiB file of 2d (B keeps
+#    its copy, whose chunks are in packs of A) and commits. `slicefs gc` runs
+#    while a writer in B writes ten 1 MiB files: gc exits 0, the writer ends
+#    with status 0, every file of A and B reads back (sha256), and `slicefs
+#    scrub` exits 0.
 # 3. `unmount --store` of B returns while A runs, and ends process B with
 #    status 0; A still reads its files and takes a new file. The unmount of
 #    A ends process A with status 0.
 #    Then ctl/ holds only server.lock and mounted.lock.
-# 4. Each root, mounted alone again, has the same files (sha256).
-# 5. The interim GC guard (plan 60-05): `slicefs gc` exits 1 and names "more
-#    than one root" while A and B run (step 3 before the unmount of B), and
-#    exits 0 with A alone. A --read-only mount of main alone, then a writable
-#    mount of b2 (it becomes the store process): ctl/ still holds the lock
-#    of the read-only mount, and `slicefs gc` exits 1. Two --read-only
-#    mounts of main alone: `slicefs gc` exits 1.
+# 4. Each root, mounted alone again, has the same files (sha256), also the
+#    16 MiB file and the files of the writer of 5 (a) in B.
+# 5 (b). A --read-only mount of main alone, then a writable mount of b2 (it
+#    becomes the store process): ctl/ still holds the lock of the read-only
+#    mount; `slicefs gc` exits 0, and the read-only mount reads its file
+#    after it. (c) Two --read-only mounts of main alone: `slicefs gc` exits 0,
+#    and both read the file after it.
 # Both mounts start in this shell, so they are in one mount namespace. Every
 # wait has a bound; no step waits longer than 60 s. The last line is
 # "RESULT multi-mount: PASS" or "RESULT multi-mount: FAIL".
 . "$(dirname "$0")/seed-flow.sh"
 export SLICEFS_BRANCH=main
 B=$1; R=/tmp/multi-mount; rm -rf $R; mkdir -p $R/src $R/a $R/b; echo seed-file > $R/src/seed.txt
-F=0; PA=; PB=; PR=; PT=; PR2=
+F=0; PA=; PB=; PR=; PT=; PR2=; PW=
 # On each exit (also after a failed step), stop a process that still runs and
 # remove its mount.
-trap '[ -n "$PR2" ] && kill -9 $PR2 2>/dev/null; umount -l $R/ro2 2>/dev/null; [ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; [ -n "$PT" ] && kill -9 $PT 2>/dev/null; umount -l $R/tag 2>/dev/null; umount -l $R/c2 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
+trap '[ -n "$PW" ] && kill -9 $PW 2>/dev/null; [ -n "$PR2" ] && kill -9 $PR2 2>/dev/null; umount -l $R/ro2 2>/dev/null; [ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; [ -n "$PT" ] && kill -9 $PT 2>/dev/null; umount -l $R/tag 2>/dev/null; umount -l $R/c2 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >/dev/null 2>&1; then echo "  $n: ok"; else echo "  $n: FAIL"; F=1; fi; }
 fail(){ echo "  $1: FAIL"; F=1; }
@@ -162,12 +168,38 @@ if [ -n "$N1" ] && [ -n "$N2" ] && [ $((N2 - N1)) -lt 1048576 ]; then echo "  st
 want=$(sum $R/same.src); got=$(timeout -s KILL 20 sha256sum < $R/b/same.bin | cut -d' ' -f1)
 if [ "$want" = "$got" ]; then echo "  same-b-sha: ok"; else fail "same-b-sha"; fi
 
-# gc_refused NAME: `slicefs gc` exits 1 and names more than one root.
-gc_refused(){ timeout -s KILL 60 $B gc $R/store </dev/null > $R/gc-$1.log 2>&1; local rc=$?
-  if [ $rc = 1 ] && grep -q "has more than one root mounted on this machine" $R/gc-$1.log; then echo "  $1: ok"; else fail "$1 (status $rc)"; cat $R/gc-$1.log; fi; }
+# gc_runs NAME: `slicefs gc` exits 0 (bound 60 s); the log shows its time.
+gc_runs(){ local t0=$SECONDS; timeout -s KILL 60 $B gc $R/store </dev/null > $R/gc-$1.log 2>&1; local rc=$?
+  echo "  gc time $1: $((SECONDS - t0)) s"
+  if [ $rc = 0 ]; then echo "  $1: ok"; else fail "$1 (status $rc)"; cat $R/gc-$1.log; fi; }
+# check_sum NAME SRC FILE: the sha256 of FILE is the sha256 of SRC.
+check_sum(){ local want got; want=$(sum $2); got=$(timeout -s KILL 20 sha256sum < $3 | cut -d' ' -f1)
+  if [ "$want" = "$got" ]; then return 0; fi; echo "  sha256 $1: want $want got $got"; return 1; }
+# check_writes DIR: same.bin and each w-N.bin of B in DIR read back (sha256).
+check_writes(){ local bad=0 i
+  check_sum b/same.bin $R/same.src $1/same.bin || bad=1
+  for i in $(seq 10); do check_sum b/w-$i.bin $R/w-$i.src $1/w-$i.bin || bad=1; done
+  return $bad; }
 
-# 5 (a). The GC guard while A and B run (plan 60-05).
-gc_refused gc-refused-two-roots
+# 5 (a). GC beside two written roots (plan 61-01, E1). (i) Garbage in A: an
+# 8 MiB file that A commits and then deletes, and the copy of A of the 16 MiB
+# file of 2d (B keeps its copy: its chunks are hits on packs of A).
+step junk-a 30 bash -c "dd if=/dev/urandom of=$R/junk.src bs=1M count=8 status=none && cp $R/junk.src $R/a/junk.bin"
+step junk-a-commit 30 bash -c "$B root commit $R/store main -m junk-in-a > /dev/null"
+step junk-a-delete 10 rm $R/a/junk.bin $R/a/same.bin
+step junk-a-delete-commit 30 bash -c "$B root commit $R/store main -m junk-gone > /dev/null"
+# (ii) A writer in B (ten files of 1 MiB) runs while `slicefs gc` runs.
+timeout -s KILL 60 bash -c "for i in \$(seq 10); do head -c 1048576 /dev/urandom > $R/w-\$i.src && cp $R/w-\$i.src $R/b/w-\$i.bin || exit 1; done" </dev/null > $R/writer.log 2>&1 &
+PW=$!
+gc_runs gc-beside-two-roots
+wait $PW; rc=$?; PW=
+if [ $rc = 0 ]; then echo "  writes-during-gc: ok"; else fail "writes-during-gc (status $rc)"; cat $R/writer.log; fi
+grep '^gc: ' $R/gc-gc-beside-two-roots.log | sed 's/^/  /'
+# (iii) Every file of A and B, and scrub.
+check_files a $R/a
+check_files b $R/b
+if check_writes $R/b; then echo "  files-after-gc: ok"; else fail files-after-gc; fi
+step scrub-after-gc 60 $B scrub $R/store
 
 # 3. Unmount B first, with --store: it returns while A runs; A lives on.
 step b-unmount-store 15 $B unmount --store $R/store $R/b
@@ -192,6 +224,8 @@ for m in a b; do
   wait_mounted $R/$m $R/$m-again.log
   check_files $m $R/$m
   [ $m = a ] && step a-after-kept 10 bash -c "[ \"\$(cat $R/a/after.txt)\" = after ]"
+  [ $m = a ] && step a-no-junk 5 bash -c "[ ! -e $R/a/junk.bin ] && [ ! -e $R/a/same.bin ]"
+  if [ $m = b ]; then if check_writes $R/b; then echo "  b-writes-again: ok"; else fail b-writes-again; fi; fi
   step $m-again-unmount 15 $B unmount $R/$m
   wait_exit $P 30 $m-again
   [ $m = a ] && PA= || PB=
@@ -208,7 +242,8 @@ PB=$!
 wait_mounted $R/b $R/b-after-ro.log
 step ro-alone-lock-kept 5 bash -c "grep -lx '$R/ro' $R/store/ctl/mount-*.lock"
 echo "  ctl: $(ls -A $R/store/ctl | tr '\n' ' ')"
-gc_refused gc-refused-ro-then-writable
+gc_runs gc-beside-ro-then-writable
+if check_sum ro/small-a.bin $R/a-small.src $R/ro/small-a.bin; then echo "  ro-reads-after-gc: ok"; else fail ro-reads-after-gc; fi
 step b-after-ro-unmount 15 $B unmount --store $R/store $R/b
 wait_exit $PB 30 b-after-ro; PB=
 wait_gone $R/b
@@ -223,7 +258,8 @@ wait_mounted $R/ro $R/ro-1.log
 $B mount --store $R/store --read-only --follow-interval 0 $R/ro2 </dev/null > $R/ro-2.log 2>&1 &
 PR2=$!
 wait_mounted $R/ro2 $R/ro-2.log
-gc_refused gc-refused-two-read-only
+gc_runs gc-beside-two-read-only
+for d in ro ro2; do if check_sum $d/small-a.bin $R/a-small.src $R/$d/small-a.bin; then echo "  $d-reads-after-gc: ok"; else fail $d-reads-after-gc; fi; done
 step ro-1-unmount 15 $B unmount --store $R/store $R/ro
 wait_exit $PR 30 ro-1; PR=
 wait_gone $R/ro

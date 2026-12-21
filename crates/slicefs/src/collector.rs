@@ -158,14 +158,14 @@ fn round_until(collector: &dyn Collector, store: &Store, opts: &CollectOptions, 
     }
 }
 
-/// The check of the interim GC guard of Phase 60 (PD-19, PD-20): `Err` when
-/// a round must not run (more than one root mounted, or a count that cannot
-/// be made). It is called from the thread of a round, too ([`guarded`]).
+/// The check of a run of rounds: `Err` when a round must not run (a reader
+/// of this machine holds the store lock, [`crate::header::refuse_beside_readers`]).
+/// It is called from the thread of a round, too ([`guarded`]).
 pub type GuardCheck<'a> = &'a (dyn Fn() -> std::io::Result<()> + Sync);
 
 /// WR-01 of the Phase 60 review: runs `round` with a stop flag that a watcher
 /// thread sets when `check` fails while the round runs (it looks each `poll`
-/// of `clock`), or when `outer` is stopped. A second root that mounts during a
+/// of `clock`), or when `outer` is stopped. A reader that starts during a
 /// round thus stops the round within one `poll`; the store is whole after a
 /// stopped round (the engine stops only at safe points). Returns the result
 /// of the round and the error of the check that stopped it. The watcher is a
@@ -248,9 +248,9 @@ pub fn run_rounds(collector: &dyn Collector, store: &Store, opts: &CollectOption
 }
 
 /// [`run_rounds`] with `check` before each round and each `Tuning::poll`
-/// while a round runs (the interim GC guard of Phase 60, PD-20: a mount of a
-/// second root can start while `slicefs gc` runs; WR-01 of the review: also
-/// during a round). A check that fails ends the run before that round, or
+/// while a round runs (the readers check of `slicefs gc`: a reader can start
+/// while `slicefs gc` runs; WR-01 of the Phase 60 review: also during a
+/// round). A check that fails ends the run before that round, or
 /// stops the round that runs, with its error.
 ///
 /// # Errors
@@ -366,8 +366,7 @@ impl Drop for CollectorThread {
 /// The check of [`CollectorThread::start_beside`] before each round and each
 /// `Tuning::poll` while a round runs: an error when a reader of this machine
 /// that holds the store lock runs (for a store,
-/// [`crate::header::refuse_beside_readers`]), or (a mount) when the interim
-/// GC guard refuses.
+/// [`crate::header::refuse_beside_readers`]).
 pub type ReaderCheck = Box<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
 fn collect_loop(collector: &dyn Collector, store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str), readers: Option<&(dyn Fn() -> std::io::Result<()> + Send + Sync)>) {
@@ -430,7 +429,7 @@ mod tests {
         }
     }
 
-    /// PD-20: `run_rounds_checked` runs the check before each round; a check
+    /// `run_rounds_checked` runs the check before each round; a check
     /// that fails after the first round stops the run before the second,
     /// with its error. `run_rounds` behaves as before (two rounds: one that
     /// worked, one idle).
@@ -446,17 +445,17 @@ mod tests {
         let store = crate::open::collector_store(&app, &store_path).unwrap();
         let busy = Busy::default();
         let checks = AtomicUsize::new(0);
-        let check = || if checks.fetch_add(1, Ordering::SeqCst) == 0 { Ok(()) } else { Err(std::io::Error::other("a second root is mounted")) };
+        let check = || if checks.fetch_add(1, Ordering::SeqCst) == 0 { Ok(()) } else { Err(std::io::Error::other("a reader holds the store lock")) };
         let err = run_rounds_checked(&busy, &store, &CollectOptions::default(), Duration::ZERO, &mut |_| {}, &check).unwrap_err();
-        assert!(err.to_string().contains("a second root is mounted"), "{err}");
+        assert!(err.to_string().contains("a reader holds the store lock"), "{err}");
         assert_eq!(busy.0.load(Ordering::SeqCst), 1, "no round after the failed check");
         let busy = Busy::default();
         let all = run_rounds(&busy, &store, &CollectOptions::default(), Duration::ZERO, &mut |_| {}).unwrap();
         assert_eq!((busy.0.load(Ordering::SeqCst), all.packs), (2, 1));
     }
 
-    /// A round that runs until its stop flag is set; at its start a second
-    /// root mounts (the check fails from then on).
+    /// A round that runs until its stop flag is set; at its start a reader
+    /// takes the store lock (the check fails from then on).
     struct Long<'a>(&'a std::sync::atomic::AtomicBool);
 
     impl Collector for Long<'_> {
@@ -471,8 +470,8 @@ mod tests {
         }
     }
 
-    /// WR-01 of the Phase 60 review: a second root that mounts while a round
-    /// of `slicefs gc` runs stops that round within one poll, with the error
+    /// WR-01 of the Phase 60 review: a reader that starts while a round of
+    /// `slicefs gc` runs stops that round within one poll, with the error
     /// of the check (before, the round went on to its end). On a manual clock.
     #[test]
     fn a_failed_check_stops_the_round_that_runs() {
@@ -486,11 +485,11 @@ mod tests {
         crate::test_flow::create_seed_clone(&app, &store_path, &src, "base", None).unwrap();
         let store = crate::open::collector_store(&app, &store_path).unwrap();
         let second = std::sync::atomic::AtomicBool::new(false);
-        let check = || if second.load(Ordering::SeqCst) { Err(std::io::Error::other("a second root is mounted")) } else { Ok(()) };
+        let check = || if second.load(Ordering::SeqCst) { Err(std::io::Error::other("a reader holds the store lock")) } else { Ok(()) };
         let poll = store.t.poll;
         let before = storage_engine::Clock::now(&*clock);
         let err = clock.drive(poll, Duration::from_secs(60), || run_rounds_checked(&Long(&second), &store, &CollectOptions::default(), Duration::ZERO, &mut |_| {}, &check)).unwrap_err();
-        assert!(err.to_string().contains("a second root is mounted"), "{err}");
+        assert!(err.to_string().contains("a reader holds the store lock"), "{err}");
         let used = storage_engine::Clock::now(&*clock) - before;
         assert!(used <= 3 * poll, "the round stopped within about one poll: {used:?}");
     }
