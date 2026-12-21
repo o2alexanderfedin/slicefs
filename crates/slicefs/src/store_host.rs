@@ -575,6 +575,36 @@ impl StoreHost {
 /// still runs ([`spawn_client_watch`]).
 pub(crate) const CLIENT_POLL: Duration = Duration::from_secs(1);
 
+/// What the signal stop of a store process gives ([`signal_stop`]).
+#[derive(Debug, Default)]
+pub(crate) struct SignalStop {
+    /// The mount points whose unmount failed (busy): their sessions go on.
+    pub(crate) busy: Vec<PathBuf>,
+    /// The joins that are still in their start (they end when their start
+    /// ends).
+    pub(crate) starting: usize,
+}
+
+/// The stop of a store process at its first signal (E3 of Phase 61,
+/// Pattern 7): [`StoreHost::begin_stop`] (no join after it), then `unmount`
+/// of each joined session, then of `own` (the mount point and the session
+/// stop of the first root; `None` when its session has already ended). A
+/// session whose unmount worked gets its stop; a mount point whose unmount
+/// failed is busy, and the other mounts still end. So a signal after the
+/// first mount point ended names no busy mount point (Pitfall 4).
+pub(crate) fn signal_stop(host: Option<&StoreHost>, own: Option<(&Path, &SessionStop)>, unmount: &dyn Fn(&Path) -> bool) -> SignalStop {
+    let (sessions, starting) = host.map(StoreHost::begin_stop).unwrap_or_default();
+    let mut busy = Vec::new();
+    for (mp, stop) in sessions.iter().map(|(mp, stop)| (mp.as_path(), stop)).chain(own) {
+        if unmount(mp) {
+            stop.stop();
+        } else {
+            busy.push(mp.to_path_buf());
+        }
+    }
+    SignalStop { busy, starting }
+}
+
 /// WR-05 of the Phase 60 review: the thread that watches the client process
 /// `pid` of a joined mount while its session serves. Each `every` of the
 /// clock of `stop` it looks, when `armed()` is true (the client got its
@@ -1104,6 +1134,58 @@ mod tests {
         assert!(!host.set_session(a.host_key().unwrap(), PathBuf::from("/m/a"), SessionStop::new().unwrap()), "no session is kept after the stop");
         assert!(host.is_stopping(), "the mount that is made after the stop ends at its ready step");
         assert_eq!(host.roots(), 1);
+        end(a);
+    }
+
+    /// R6 (Pitfall 4): a signal after the first mount point ended (its
+    /// session is gone) unmounts the joined root b and stops its session; it
+    /// names no busy mount point, and it does not try the ended mount point.
+    #[test]
+    fn a_signal_after_the_first_root_ended_stops_the_others() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        let b = joined(&app, &store, &host, "b");
+        let stop_b = SessionStop::new().unwrap();
+        assert!(host.set_session(b.host_key().unwrap(), PathBuf::from("/m/b"), stop_b.clone()));
+        let tried = Mutex::new(Vec::new());
+        let unmount = |mp: &Path| {
+            tried.lock().unwrap().push(mp.to_path_buf());
+            true
+        };
+        let stopped = signal_stop(Some(&host), None, &unmount);
+        assert!(stopped.busy.is_empty(), "no busy mount point: {:?}", stopped.busy);
+        assert_eq!(stopped.starting, 0);
+        assert!(stop_b.is_stopped(), "the session of b is stopped");
+        assert_eq!(*tried.lock().unwrap(), vec![PathBuf::from("/m/b")], "only the mount point of b is unmounted");
+        assert!(host.is_stopping());
+        end(b);
+        end(a);
+    }
+
+    /// E3: one joined mount point is busy (its unmount fails): the stop
+    /// names it and leaves its session; the other joined root and the first
+    /// root still unmount and get their stop.
+    #[test]
+    fn a_busy_mount_point_is_named() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        crate::roots::clone(&app, &store, "base", Some("c"), metadata::names::RefKind::Branch, false).unwrap();
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        let b = joined(&app, &store, &host, "b");
+        let c = joined(&app, &store, &host, "c");
+        let (stop_a, stop_b, stop_c) = (SessionStop::new().unwrap(), SessionStop::new().unwrap(), SessionStop::new().unwrap());
+        assert!(host.set_session(b.host_key().unwrap(), PathBuf::from("/m/b"), stop_b.clone()));
+        assert!(host.set_session(c.host_key().unwrap(), PathBuf::from("/m/c"), stop_c.clone()));
+        let unmount = |mp: &Path| mp != Path::new("/m/b");
+        let stopped = signal_stop(Some(&host), Some((Path::new("/m/a"), &stop_a)), &unmount);
+        assert_eq!(stopped.busy, vec![PathBuf::from("/m/b")], "the busy mount point is named");
+        assert!(!stop_b.is_stopped(), "the busy session goes on");
+        assert!(stop_c.is_stopped() && stop_a.is_stopped(), "the other mounts end");
+        end(c);
+        end(b);
         end(a);
     }
 

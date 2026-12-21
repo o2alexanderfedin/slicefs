@@ -1892,27 +1892,24 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // the session would wait for it forever: no final commit, and the lease
     // stays (#606). The store process does the same for each joined root
     // (PD-09 of Phase 60).
+    // E3 of Phase 61: the stop gives the busy mount points; the own mount
+    // point counts as done when its session has ended (the store process
+    // then serves only joined mounts), or when it is not mounted any more.
+    let own_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let mp = mountpoint.to_path_buf();
         let stop = session_stop.clone();
         let host = started.host().cloned();
+        let own_ended = Arc::clone(&own_ended);
         let on_stop = move |_| {
             // WR-04: no root joins after the signal; a join that is still in
             // its start ends when its start ends.
-            let (sessions, starting) = host.as_ref().map(StoreHost::begin_stop).unwrap_or_default();
-            if starting > 0 {
-                eprintln!("[{}] the store process stops; {starting} mount(s) that are still starting end when their start ends", ts());
+            let own = (!own_ended.load(std::sync::atomic::Ordering::SeqCst)).then_some((mp.as_path(), &stop));
+            let stopped = crate::store_host::signal_stop(host.as_ref(), own, &unmount_or_gone);
+            if stopped.starting > 0 {
+                eprintln!("[{}] the store process stops; {} mount(s) that are still starting end when their start ends", ts(), stopped.starting);
             }
-            for (mp, stop) in sessions {
-                if crate::unmount::try_soft_unmount(&mp) {
-                    stop.stop();
-                }
-            }
-            let unmounted = crate::unmount::try_soft_unmount(&mp);
-            if unmounted {
-                stop.stop();
-            }
-            unmounted
+            stopped.busy
         };
         if let Err(e) = crate::signals::install(on_stop) {
             eprintln!("[{}] WARNING: no signal handlers ({e}); stop the mount with `slicefs unmount`", ts());
@@ -1942,6 +1939,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
             println!("{line}");
         }
     });
+    own_ended.store(true, std::sync::atomic::Ordering::SeqCst);
 
     #[cfg(target_os = "macos")]
     {
@@ -1985,6 +1983,12 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // A failed final commit keeps every step above (the ref stays, the
     // lines are printed), and the process exits with code 1.
     report.result()
+}
+
+/// The unmount of a mount point at a signal: a soft unmount, or a mount
+/// point that the mount table no longer has (its session has ended).
+fn unmount_or_gone(mp: &Path) -> bool {
+    crate::unmount::try_soft_unmount(mp) || crate::unmount::in_mount_table(mp) == Some(false)
 }
 
 /// The role of a `slicefs mount` (D1, PD-06 and PD-13 of Phase 60).
@@ -2211,7 +2215,8 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
     let stop_point = mountpoint.clone();
     let joined = crate::ctl::join(app, &opts.store, &mountpoint, root, wire(store_options(opts), true), move |_, lines| {
         print_lines(lines);
-        if let Err(e) = crate::signals::install(move |_| crate::unmount::try_soft_unmount(&stop_point)) {
+        let busy = move |_| if unmount_or_gone(&stop_point) { Vec::new() } else { vec![stop_point.clone()] };
+        if let Err(e) = crate::signals::install(busy) {
             eprintln!("[{}] WARNING: no signal handlers ({e}); stop the mount with `slicefs unmount`", ts());
         }
     })?;

@@ -1,9 +1,9 @@
 //! SIGTERM, SIGINT and SIGHUP end a mount cleanly (FUSET-05).
 //!
 //! The handler only writes the signal number to a pipe (async-signal-safe).
-//! A thread reads the pipe and calls `on_stop`, which unmounts the mount
-//! point the same way as `slicefs unmount`, then sets the stop of the FUSE
-//! session (#606: a copy of the mount in another mount namespace keeps the
+//! A thread reads the pipe and calls `on_stop`, which unmounts each mount
+//! point of the process the same way as `slicefs unmount`, then sets the
+//! stop of its FUSE session (#606: a copy of the mount in another mount namespace keeps the
 //! kernel connection open after the unmount). The session then ends, so
 //! `destroy()` does the final commit and seals the pack. A second signal
 //! ends the process at once.
@@ -14,6 +14,7 @@
 //! background job) stays ignored.
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 /// The signals that end a mount.
@@ -88,14 +89,29 @@ fn cloexec_pipe() -> io::Result<[libc::c_int; 2]> {
     Ok(fds)
 }
 
+/// The line of the first signal: with no busy mount point, the unmount of
+/// every mount started; else the busy mount points (printable form) and what
+/// a second signal does (E3 of Phase 61).
+pub fn stop_text(sig: libc::c_int, busy: &[PathBuf]) -> String {
+    if busy.is_empty() {
+        return format!("Signal {sig}: unmount, then a final commit.");
+    }
+    let list = busy.iter().map(|p| crate::roots::printable(&p.to_string_lossy())).collect::<Vec<_>>().join(", ");
+    format!(
+        "Signal {sig}: these mount points are busy: {list}. The other mounts unmount with a final commit. Close the open files in the busy mount points, or send the signal again to exit at once with no final commit for the mounts that still run."
+    )
+}
+
 /// Install the handlers and start the thread that serves them.
 ///
-/// `on_stop(sig)` runs on the first signal and returns `true` if the unmount
-/// started. On the next signal, the process exits with `128 + sig` and no
-/// final commit. Call this only once in a process.
+/// `on_stop(sig)` runs on the first signal: it starts the unmount of each
+/// mount of the process and returns the mount points that are busy (empty:
+/// every unmount started). The thread prints [`stop_text`]. On the next
+/// signal, the process exits with `128 + sig` and no final commit. Call this
+/// only once in a process.
 pub fn install<F>(mut on_stop: F) -> io::Result<()>
 where
-    F: FnMut(libc::c_int) -> bool + Send + 'static,
+    F: FnMut(libc::c_int) -> Vec<PathBuf> + Send + 'static,
 {
     let fds = cloexec_pipe()?;
     PIPE_WRITE.store(fds[1], Ordering::SeqCst);
@@ -140,14 +156,8 @@ where
                 std::process::exit(128 + sig);
             }
             stopping = true;
-            if on_stop(sig) {
-                eprintln!("Signal {sig}: unmount, then a final commit.");
-            } else {
-                eprintln!(
-                    "Signal {sig}: the unmount failed (busy?). Close the open files, \
-                     or send the signal again to exit without a final commit."
-                );
-            }
+            let busy = on_stop(sig);
+            eprintln!("{}", stop_text(sig, &busy));
         }
     })?;
     Ok(())
@@ -171,6 +181,17 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    /// E3: the line of the first signal. No busy mount point: the old line.
+    /// Busy mount points: each one, in printable form, and the second signal.
+    #[test]
+    fn the_first_signal_names_each_busy_mount_point() {
+        assert_eq!(stop_text(15, &[]), "Signal 15: unmount, then a final commit.");
+        let text = stop_text(15, &[PathBuf::from("/m/b"), PathBuf::from("/m/c\nd")]);
+        assert!(text.starts_with("Signal 15: these mount points are busy: /m/b, "), "{text}");
+        assert!(!text.contains('\n'), "a control character is shown in printable form: {text}");
+        assert!(text.contains("send the signal again to exit at once with no final commit"), "{text}");
     }
 
     /// #197: the handler leaves `errno` as it found it, also when its
