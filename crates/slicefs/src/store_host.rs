@@ -30,6 +30,15 @@
 //! order (IN-04 of the Phase 60 review). The request
 //! lock of a root is not a ranked lock; the request thread takes it with no
 //! ranked lock held, and takes the lock of one root at a time.
+//!
+//! One collector per store process (R3 of Phase 61): the collector slot
+//! (`Inner::collector`, its own lock) holds the one collector thread of the
+//! host and the count of the writable roots that use it. The first such root
+//! starts the thread ([`StoreHost::use_collector`]); the drop of the
+//! [`CollectorUse`] of the last one takes the thread out and stops it. The
+//! slot lock is a leaf: no other lock is taken while it is held, and it is
+//! never taken while the registry lock is held. A thread is never stopped
+//! or joined while any lock of the host is held.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -145,6 +154,35 @@ struct Inner {
     /// The request thread and its stop.
     thread: Mutex<Option<(std::thread::JoinHandle<()>, Arc<StopSignal>)>>,
     thread_id: OnceLock<std::thread::ThreadId>,
+    /// The one collector thread of the store process and the count of the
+    /// writable roots that use it (R3). A leaf lock (see the module doc).
+    collector: Mutex<CollectorSlot>,
+}
+
+/// The collector of a store process: the thread (`None` before the first
+/// writable root with `--gc-interval`) and the count of its users.
+#[derive(Default)]
+struct CollectorSlot {
+    users: usize,
+    thread: Option<crate::collector::CollectorThread>,
+}
+
+/// The use of the collector of a store process by one writable root
+/// ([`StoreHost::use_collector`]). Its drop gives the use back; the drop of
+/// the last one stops the collector thread, outside all locks of the host.
+pub(crate) struct CollectorUse(Arc<Inner>);
+
+impl Drop for CollectorUse {
+    fn drop(&mut self) {
+        let last = {
+            let mut slot = self.0.collector.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            slot.users -= 1;
+            if slot.users == 0 { slot.thread.take() } else { None }
+        };
+        if let Some(t) = last {
+            t.stop();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -223,8 +261,22 @@ impl StoreHost {
                 mounted: Mutex::new(mounted),
                 thread: Mutex::new(None),
                 thread_id: OnceLock::new(),
+                collector: Mutex::new(CollectorSlot::default()),
             }),
         })
+    }
+
+    /// One more writable root uses the collector of the store process (R3):
+    /// the first one starts the thread with `start`; a later one does not
+    /// call it (the interval is the same for all roots, D3). The thread runs
+    /// until the returned [`CollectorUse`] of the last user drops.
+    pub(crate) fn use_collector(&self, start: impl FnOnce() -> crate::collector::CollectorThread) -> CollectorUse {
+        let mut slot = self.inner.collector.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.thread.is_none() {
+            slot.thread = Some(start());
+        }
+        slot.users += 1;
+        CollectorUse(Arc::clone(&self.inner))
     }
 
     /// The `ctl/` folder.
@@ -1526,6 +1578,108 @@ mod tests {
         assert_eq!(read_file(&a.fs, "in-a.bin").as_deref(), Some(&in_a[..]));
         mark.end();
         end_on(&clock, a);
+    }
+
+    /// A writable root with a collector thread every second, the lease sink
+    /// `sink`, in its own host or joined to `host`.
+    fn gc_root(app: &crate::App, store: &Path, name: &str, sink: crate::lease::Sink, host: Option<&StoreHost>) -> Started {
+        let role = match host {
+            Some(h) => HostRole::Joined(h),
+            None => HostRole::Own(Some(Arc::new(NoJoin))),
+        };
+        start_in(app, store, &gc_args(branch(name), sink), None, role, &crate::mount::print_sink()).expect("a root with a collector")
+    }
+
+    /// True when `lines` has the busy note of a collector.
+    fn busy(lines: &Mutex<Vec<String>>) -> bool {
+        lines.lock().unwrap().iter().any(|l| l == crate::collector::BUSY_NOTE)
+    }
+
+    /// R3 (Pitfall 3): a store process with three writable roots runs one
+    /// collector thread: one round each interval, not three, and no busy note.
+    #[test]
+    fn one_collector_per_store_process() {
+        let clock = storage_engine::ManualClock::new();
+        let rounds = Arc::new(Rounds::default());
+        let app = gc_app(&clock, &rounds);
+        let (_dir, store) = seeded(&app);
+        crate::roots::clone(&app, &store, "base", Some("c"), metadata::names::RefKind::Branch, false).unwrap();
+        let (sink, lines) = line_sink();
+        let a = gc_root(&app, &store, "a", Arc::clone(&sink), None);
+        let host = a.host().cloned().unwrap();
+        let b = gc_root(&app, &store, "b", Arc::clone(&sink), Some(&host));
+        let c = gc_root(&app, &store, "c", Arc::clone(&sink), Some(&host));
+        clock.advance(Duration::from_millis(1200));
+        assert_eq!(rounds_of(&rounds), 1, "one round in the first interval");
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(rounds_of(&rounds), 2, "one round in the second interval");
+        assert!(!busy(&lines), "no busy note: {:?}", lines.lock().unwrap());
+        end_on(&clock, c);
+        end_on(&clock, b);
+        end_on(&clock, a);
+    }
+
+    /// R3: the first root ends while a joined writable root runs: the
+    /// collector of the store process goes on, one round each interval.
+    #[test]
+    fn the_collector_runs_on_when_the_first_root_ends() {
+        let clock = storage_engine::ManualClock::new();
+        let rounds = Arc::new(Rounds::default());
+        let app = gc_app(&clock, &rounds);
+        let (_dir, store) = seeded(&app);
+        let (sink, _) = line_sink();
+        let a = gc_root(&app, &store, "a", Arc::clone(&sink), None);
+        let host = a.host().cloned().unwrap();
+        let b = gc_root(&app, &store, "b", sink, Some(&host));
+        clock.advance(Duration::from_millis(1200));
+        assert_eq!(rounds_of(&rounds), 1);
+        end_on(&clock, a);
+        let ran = rounds_of(&rounds);
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(rounds_of(&rounds), ran + 1, "the rounds go on after the end of the first root");
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(rounds_of(&rounds), ran + 2);
+        end_on(&clock, b);
+    }
+
+    /// R3, T-61-05: with a tag root left in the host, the end of the last
+    /// writable root stops the collector before its renew thread: the stop
+    /// returns, and no round runs after it.
+    #[test]
+    fn the_collector_stops_with_the_last_writable_root() {
+        let clock = storage_engine::ManualClock::new();
+        let rounds = Arc::new(Rounds::default());
+        let app = gc_app(&clock, &rounds);
+        let (_dir, store) = seeded(&app);
+        let (sink, _) = line_sink();
+        let a = gc_root(&app, &store, "a", sink, None);
+        let host = a.host().cloned().unwrap();
+        let tag = start_in(&app, &store, &StartArgs { root: Some("base".into()), ..StartArgs::default() }, None, HostRole::Joined(&host), &crate::mount::print_sink()).unwrap();
+        clock.advance(Duration::from_millis(1200));
+        assert_eq!(rounds_of(&rounds), 1);
+        end_on(&clock, a);
+        let ran = rounds_of(&rounds);
+        clock.advance(Duration::from_secs(3));
+        assert_eq!(rounds_of(&rounds), ran, "no round after the end of the last writable root");
+        assert_eq!(read_file(&tag.fs, "seed.txt").as_deref(), Some(&b"seed"[..]));
+        end_on(&clock, tag);
+    }
+
+    /// R3: a bare `start()` (a program that embeds SliceFS) of one writable
+    /// root with `--gc-interval` runs its rounds as before.
+    #[test]
+    fn a_bare_start_keeps_its_own_collector() {
+        let clock = storage_engine::ManualClock::new();
+        let rounds = Arc::new(Rounds::default());
+        let app = gc_app(&clock, &rounds);
+        let (_dir, store) = seeded(&app);
+        let (sink, _) = line_sink();
+        let s = start(&app, &store, &gc_args(branch("a"), sink), None).expect("start");
+        clock.advance(Duration::from_millis(1200));
+        assert_eq!(rounds_of(&rounds), 1);
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(rounds_of(&rounds), 2);
+        end_on(&clock, s);
     }
 
     /// PD-19c: a `ctl/` that the read-only mount cannot use (a file in its

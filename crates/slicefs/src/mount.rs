@@ -928,9 +928,11 @@ pub struct Started {
     /// The commit timer thread (`None`: not started) and its stop flag.
     commit_timer: Option<std::thread::JoinHandle<()>>,
     commit_shutdown: Arc<crate::stop::StopSignal>,
-    /// The collector thread (`None`: `--gc-interval 0`, or a mount that does
-    /// not write). [`Started::stop`] ends it before the renew thread.
-    collector: Option<crate::collector::CollectorThread>,
+    /// The collector of the root (`None`: `--gc-interval 0`, or a mount that
+    /// does not write): the use of the one collector of its store process
+    /// (R3). [`Started::stop`] gives it back before the renew thread stops;
+    /// the last writable root of the host thus stops the collector first.
+    collector: Option<RootCollector>,
     /// The thread that renews the lease of the branch (`None` for a store
     /// that this release can only read). [`Started::stop`] joins it before the
     /// file system is dropped, so it ends before the writer gives the lease back.
@@ -1466,9 +1468,15 @@ pub(crate) fn start_in<A: MountServices>(
 
     // The collector thread (`--gc-interval`): own engine store, no lock of
     // SliceFS; each round runs through the collector of the app. A round waits for the lease of this mount to see it, so the
-    // renew thread above is what lets a round end.
+    // renew thread above is what lets a round end. One thread per store
+    // process (R3): the first writable root of the host starts it, a later
+    // one only uses it (its store is dropped).
     let collector = collector_store.map(|store| {
-        crate::collector::CollectorThread::start_with(app.collector(), store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(readers_check(app, store_path)))
+        let start = || crate::collector::CollectorThread::start_with(app.collector(), store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(readers_check(app, store_path)));
+        match &ctl {
+            Some(host) => RootCollector::Host(host.use_collector(start)),
+            None => RootCollector::Own(start()),
+        }
     });
 
     // The end of the session of a `--tar` mount shuts the tree file system
@@ -1531,6 +1539,13 @@ impl Drop for RecordGuard {
             crate::ctl::remove_mount_record(&path);
         }
     }
+}
+
+/// The collector of a writable root: the use of the one collector of its
+/// store process, or (a root with no host) a thread of its own.
+enum RootCollector {
+    Host(#[allow(dead_code, reason = "kept only for its drop")] crate::store_host::CollectorUse),
+    Own(#[allow(dead_code, reason = "kept only for its drop")] crate::collector::CollectorThread),
 }
 
 /// The entry of a root in its store process.
@@ -1623,10 +1638,9 @@ impl Started {
             let _ = h.join();
         }
         // The collector ends first: a round that runs ends at its next beat, and
-        // while it runs the lease is still renewed.
-        if let Some(c) = collector {
-            c.stop();
-        }
+        // while it runs the lease is still renewed. A root of a store process
+        // gives its use back; the last writable root stops the thread here.
+        drop(collector);
         // The follower swaps views: it ends before the renew thread and before
         // the file system, which holds the views, is dropped.
         if let Some(f) = follower {
