@@ -55,16 +55,28 @@
 #    `slicefs unmount <B>` with no --store ends client B and then the store
 #    process, both with status 0; ctl/ holds only server.lock and
 #    mounted.lock; each root alone again reads its files (sha256).
+# 8. Signals with several mounts (plan 61-06, E3, R6). A (main) and B (b2,
+#    joined) run with --commit-interval 0 (only a final commit keeps a
+#    write) under env --default-signal=INT (a background job ignores SIGINT).
+#    For TERM, INT and HUP: a signal to the store process ends client B and
+#    the store process with status 0; its log has the line of the signal; no
+#    branch keeps a writer; each root alone again replays nothing and reads
+#    its file. signal-after-first-ended: after `slicefs unmount <A>`, a
+#    signal to the store process names no busy mount point and ends B with
+#    its final commit. signal-busy-named: a process in B keeps B busy; the
+#    signal names B and A ends; a second signal exits at once (143); B
+#    replays its write log at its next mount. signal-to-joined-client: a
+#    signal to client B ends only B; A still reads and writes.
 # Both mounts start in this shell, so they are in one mount namespace. Every
 # wait has a bound; no step waits longer than 60 s. The last line is
 # "RESULT multi-mount: PASS" or "RESULT multi-mount: FAIL".
 . "$(dirname "$0")/seed-flow.sh"
 export SLICEFS_BRANCH=main
 B=$1; R=/tmp/multi-mount; rm -rf $R; mkdir -p $R/src $R/a $R/b; echo seed-file > $R/src/seed.txt
-F=0; PA=; PB=; PR=; PT=; PR2=; PW=
+F=0; PA=; PB=; PR=; PT=; PR2=; PW=; PH=
 # On each exit (also after a failed step), stop a process that still runs and
 # remove its mount.
-trap '[ -n "$PW" ] && kill -9 $PW 2>/dev/null; [ -n "$PR2" ] && kill -9 $PR2 2>/dev/null; umount -l $R/ro2 2>/dev/null; [ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; [ -n "$PT" ] && kill -9 $PT 2>/dev/null; umount -l $R/tag 2>/dev/null; umount -l $R/c2 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
+trap '[ -n "$PH" ] && kill -9 $PH 2>/dev/null; [ -n "$PW" ] && kill -9 $PW 2>/dev/null; [ -n "$PR2" ] && kill -9 $PR2 2>/dev/null; umount -l $R/ro2 2>/dev/null; [ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; [ -n "$PT" ] && kill -9 $PT 2>/dev/null; umount -l $R/tag 2>/dev/null; umount -l $R/c2 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >/dev/null 2>&1; then echo "  $n: ok"; else echo "  $n: FAIL"; F=1; fi; }
 fail(){ echo "  $1: FAIL"; F=1; }
@@ -370,4 +382,90 @@ for m in a b; do
   [ $m = a ] && PA= || PB=
   wait_gone $R/$m
 done
+
+# 8. Signals with several mounts (plan 61-06).
+# sig_mounts TAG: A (main) and B (b2, joined), --commit-interval 0, under
+# env --default-signal=INT; logs $R/TAG-a.log and $R/TAG-b.log.
+sig_mounts(){
+  env --default-signal=INT $B mount --store $R/store --commit-interval 0 $R/a </dev/null > $R/$1-a.log 2>&1 &
+  PA=$!
+  wait_mounted $R/a $R/$1-a.log
+  SLICEFS_BRANCH=b2 env --default-signal=INT $B mount --store $R/store --commit-interval 0 $R/b </dev/null > $R/$1-b.log 2>&1 &
+  PB=$!
+  wait_mounted $R/b $R/$1-b.log; }
+# ended PID SECS NAME [WANT]: the process ends within SECS s with status WANT
+# (default 0; "nz": any status but 0).
+ended(){ local pid=$1 secs=$2 name=$3 want=${4:-0} i rc
+  for i in $(seq $((secs * 2))); do kill -0 $pid 2>/dev/null || break; sleep .5; done
+  if kill -0 $pid 2>/dev/null; then fail "$name (still running $secs s later)"; kill -9 $pid; wait $pid 2>/dev/null; return; fi
+  wait $pid; rc=$?
+  if { [ "$want" = nz ] && [ $rc != 0 ]; } || [ "$rc" = "$want" ]; then echo "  $name: ok"; else fail "$name (status $rc, want $want)"; fi; }
+# writers: the count of branches that have a writer (as verify-phases.sh).
+writers(){ timeout -s KILL 30 $B --json root list $R/store </dev/null | jq '[.refs[] | select(.kind == "branch" or .kind == "temp") | select(.writer != null)] | length'; }
+# alone NAME BRANCH M SRC REPLAY: mount the root BRANCH alone at $R/M; with
+# REPLAY=no its log has no Replayed line, with REPLAY=yes a Replayed line of
+# BRANCH; $R/M/sig-M.bin reads back as SRC; then unmount it.
+alone(){ local name=$1 br=$2 m=$3 src=$4 replay=$5 p
+  SLICEFS_BRANCH=$br $B mount --store $R/store $R/$m </dev/null > $R/$name-alone.log 2>&1 &
+  p=$!
+  wait_mounted $R/$m $R/$name-alone.log
+  grep '^Replayed ' $R/$name-alone.log | sed 's/^/  /'
+  if [ $replay = no ]; then
+    if grep -q '^Replayed ' $R/$name-alone.log; then fail "$name (a Replayed line: no final commit)"; else echo "  $name: ok"; fi
+  elif grep -q "^Replayed [0-9]* request(s) from the write log of the branch $br (" $R/$name-alone.log; then echo "  $name: ok"
+  else fail "$name (no Replayed line of $br)"; cat $R/$name-alone.log; fi
+  if check_sum $m/sig-$m.bin $src $R/$m/sig-$m.bin; then echo "  $name-sha: ok"; else fail $name-sha; fi
+  step $name-unmount 15 $B unmount $R/$m
+  ended $p 30 $name-exit
+  wait_gone $R/$m; }
+for SIG in TERM INT HUP; do
+  sig_mounts sig-$SIG
+  for m in a b; do step signal-$SIG-$m-write 10 bash -c "head -c 300000 /dev/urandom > $R/sig-$SIG-$m.src && cp $R/sig-$SIG-$m.src $R/$m/sig-$m.bin"; done
+  kill -$SIG $PA
+  ended $PB 30 signal-$SIG-b-exit; PB=
+  ended $PA 30 signal-$SIG-a-exit; PA=
+  n=$(kill -l $SIG)
+  if grep -qx "Signal $n: unmount, then a final commit." $R/sig-$SIG-a.log; then echo "  signal-$SIG-line: ok"; else fail signal-$SIG-line; cat $R/sig-$SIG-a.log; fi
+  wait_gone $R/a; wait_gone $R/b
+  w=$(writers); if [ "$w" = 0 ]; then echo "  signal-$SIG-no-writer: ok"; else fail "signal-$SIG-no-writer ($w)"; fi
+  alone signal-$SIG-final-commits main a $R/sig-$SIG-a.src no
+  alone signal-$SIG-final-commits-b b2 b $R/sig-$SIG-b.src no
+done
+# signal-after-first-ended (R6, Pitfall 4).
+sig_mounts sig-first
+step first-ended-b-write 10 bash -c "head -c 300000 /dev/urandom > $R/sig-first-b.src && cp $R/sig-first-b.src $R/b/sig-b.bin"
+step first-ended-unmount-a 15 $B unmount $R/a
+wait_gone $R/a
+if kill -0 $PA 2>/dev/null; then echo "  first-ended-store-lives: ok"; else fail first-ended-store-lives; fi
+kill -TERM $PA
+ended $PB 30 first-ended-b-exit; PB=
+ended $PA 30 first-ended-a-exit; PA=
+if grep -q 'unmount failed\|are busy' $R/sig-first-a.log; then fail signal-after-first-ended; grep 'Signal' $R/sig-first-a.log; else echo "  signal-after-first-ended: ok"; fi
+wait_gone $R/b
+alone first-ended-b-final b2 b $R/sig-first-b.src no
+# signal-busy-named: a process in B keeps B busy.
+sig_mounts sig-busy
+step busy-b-write 30 bash -c "head -c 300000 /dev/urandom > $R/sig-busy-b.src && dd if=$R/sig-busy-b.src of=$R/b/sig-b.bin conv=fsync status=none"
+(cd $R/b && exec sleep 60) &
+PH=$!
+kill -TERM $PA
+for i in $(seq 20); do grep -q "these mount points are busy: $R/b\." $R/sig-busy-a.log && break; sleep .5; done
+if grep -q "these mount points are busy: $R/b\." $R/sig-busy-a.log; then echo "  signal-busy-named: ok"; else fail signal-busy-named; cat $R/sig-busy-a.log; fi
+wait_gone $R/a
+kill -TERM $PA
+ended $PA 10 second-signal-exits-at-once 143; PA=
+kill -9 $PH; wait $PH 2>/dev/null; PH=
+umount -l $R/b 2>/dev/null
+ended $PB 10 busy-b-client-ends nz; PB=
+wait_gone $R/b
+alone second-signal-no-final-commit b2 b $R/sig-busy-b.src yes
+# signal-to-joined-client: a signal to client B ends only B.
+sig_mounts sig-client
+kill -TERM $PB
+ended $PB 30 signal-to-joined-client; PB=
+wait_gone $R/b
+if kill -0 $PA 2>/dev/null && timeout -s KILL 10 bash -c "echo after-b > $R/a/after-b.txt && [ \"\$(cat $R/a/after-b.txt)\" = after-b ] && [ -s $R/a/sig-a.bin ]"; then echo "  a-lives-after-b-signal: ok"; else fail a-lives-after-b-signal; fi
+step client-a-unmount 15 $B unmount $R/a
+ended $PA 30 client-a-exit; PA=
+wait_gone $R/a
 finish
