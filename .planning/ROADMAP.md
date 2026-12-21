@@ -370,12 +370,12 @@ Plans:
   5. Interim guard (it has no requirement of its own; it protects MULTI-03 until Phase 61): while more than one root is mounted, no GC runs, by timer or by request. This guard stays until Phase 61 replaces it with the GC cut. A test shows it.
 **Gate**: A mount of one root alone works as before. The format-11 fixture check and the Linux pjdfstest run pass.
 **Research**: Likely needed (see the research flags above). The question is how several FUSE sessions run in one process on libfuse and on FSKit, and how a later `mount` asks the running process to add a session.
-**Plans:** 2/8 plans executed
+**Plans:** 3/8 plans executed
 
 Plans:
 - [x] 60-01-PLAN.md — protocol: `Op::Mount`, the deferred reply (Responder), `ctl/mount-<id>.lock` and `.end`, `ctl::join`, `prepare` keeps live mount locks; facts rows of ctl.rs (MULTI-01)
 - [x] 60-02-PLAN.md — tracer: the store process (StoreHost), role choice, split of `start()`, two roots in one process on Linux FUSE (`run.sh multi-mount`), single-root gate (MULTI-01)
-- [ ] 60-03-PLAN.md — the join contract: lines and `.end` of a joined mount, D3 check of given values only, `--read-only` joins, races, older release, host checks, `unmount --store` of one mount (MULTI-01)
+- [x] 60-03-PLAN.md — the join contract: lines and `.end` of a joined mount, D3 check of given values only, `--read-only` joins, races, older release, host checks, `unmount --store` of one mount (MULTI-01)
 - [ ] 60-04-PLAN.md — one writable mount per root with the mount point in the message, read-only roots beside it, `root commit` with no ref refused, old fenced test rewritten (MULTI-05)
 - [ ] 60-05-PLAN.md — a commit of A does not stop B on the manual clock; the interim guard with one count (`ctl::roots_here`), also for read-only mounts alone in any start order (MULTI-02)
 - [ ] 60-06-PLAN.md — "stored once": engine sibling lookup of durable packs, App knob, Linux byte check (MULTI-01)
@@ -440,6 +440,6 @@ Plans:
 | 57. Branch open at scale | 11/11 | In Progress | - |
 | 58. Bug report command and issue templates | 4/4 | In Progress | - |
 | 59. User guide | 4/4 | In Progress | - |
-| 60. Several mounts: one process, per-root gate, log and lock | 2/8 | In Progress | - |
+| 60. Several mounts: one process, per-root gate, log and lock | 3/8 | In Progress | - |
 | 61. Several mounts: GC cut, crash replay, unmount and root list | 0/TBD | Not started | - |
 | 62. Chunk-index layout measurement | 6/6 | In Progress | - |

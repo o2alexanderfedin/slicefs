@@ -4,18 +4,18 @@ milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 60
 current_phase_name: "Several mounts: one process, per-root gate, log and lock"
-current_plan: 3
+current_plan: 4
 status: executing
-stopped_at: Completed 60-02-PLAN.md
-last_updated: "2026-12-21T04:57:54.241Z"
+stopped_at: Completed 60-03-PLAN.md
+last_updated: "2026-12-21T05:37:30.042Z"
 last_activity: 2026-12-21
-last_activity_desc: "60-02 done (store process: a later mount joins the first; run.sh multi-mount PASS)"
-state_head: d977e9330d61149da33e1bf2fbb6bbb8cc412ec3
+last_activity_desc: "60-03 done (join contract: lines, D3 options, read-only joins, races, unmount --store of one mount; run.sh multi-mount PASS)"
+state_head: 055a64683e030a8107ed5677daabc459dec385cf
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 33
-  completed_plans: 27
+  completed_plans: 28
   percent: 67
 ---
 
@@ -31,10 +31,10 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 60 (Several mounts, part 1) — EXECUTING
-Current Plan: 3
+Current Plan: 4
 Total Plans in Phase: 8
-Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0)
-Last activity: 2026-12-21 — 60-02 done; 60-03 (the join contract) next
+Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0); 60-03 done (join contract: start/end lines, D3 store options, --read-only joins, races, older release, host checks, unmount --store of one mount; run.sh multi-mount PASS)
+Last activity: 2026-12-21 — 60-03 done; 60-04 (MULTI-05, commit routing) next
 
 
 ## Performance Metrics
@@ -124,6 +124,7 @@ Last activity: 2026-12-21 — 60-02 done; 60-03 (the join contract) next
 | Phase 59 P04 | 20min | 2 tasks | 6 files |
 | Phase 60 P01 | 35min | 2 tasks | 4 files |
 | Phase 60 P02 | 95min | 2 tasks | 8 files |
+| Phase 60 P03 | 120min | 3 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -251,6 +252,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 60]: 60-02: the run_mount host opens inside start_in at the ctl::prepare point; --read-only mounts do not join yet (60-03)
 - [Phase 60]: 60-02: the request thread ends when no root is open and no join runs; one root behaves as before
 - [Phase 60]: 60-02: commits are routed by the engine name of the root's ref; the joined client sends its branch only with no --root and no --commit
+- [Phase 60]: 60-03: the start line sink is a parameter of start_in; a join collects its lines for the reply and .end
+- [Phase 60]: 60-03: D3 'given' comes from the one Config of the run; store_options gives both sides of the compare
+- [Phase 60]: 60-03: unmount --store waits for the per-mount lock and not for the store process while it serves other mounts
 
 ### Pending Todos
 
@@ -344,8 +348,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-21T04:57:53.184Z
-Stopped at: Completed 60-02-PLAN.md
+Last session: 2026-12-21T05:37:29.348Z
+Stopped at: Completed 60-03-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
