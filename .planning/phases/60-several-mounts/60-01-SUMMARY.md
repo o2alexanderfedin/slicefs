@@ -104,6 +104,10 @@ docs/user/troubleshooting.facts: F11 ctl.rs:295 -> 389, F32 80 -> 100, F33 84 ->
 
 The items that only 60-02 calls (`Responder::id`, `MountLock::release`, `take_mount_lock`, `MountEnd::new`, `write_mount_end`, `join`) carry `#[cfg_attr(not(test), expect(dead_code, reason = ...))]`; 60-02 removes these marks.
 
+## Later fix
+
+18c91f1e (made during 60-02): `ctl::join` gave "the store process ended" for a clean end when the store process wrote `.end`, freed the mount lock and ended between the two probes of the wait. A free server lock now ends the wait; only a missing `.end` gives that error. Test `join_reads_the_end_when_the_store_process_ends_after_it`.
+
 ## Known Stubs
 
 None.

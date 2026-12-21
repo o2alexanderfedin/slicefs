@@ -4,17 +4,18 @@ milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 60
 current_phase_name: "Several mounts: one process, per-root gate, log and lock"
+current_plan: 3
 status: executing
-stopped_at: Completed 60-01-PLAN.md
-last_updated: "2026-12-21T04:08:41.508Z"
+stopped_at: Completed 60-02-PLAN.md
+last_updated: "2026-12-21T04:57:54.241Z"
 last_activity: 2026-12-21
-last_activity_desc: "60-01 done (ctl Op::Mount, Responder, per-mount lock and end files, ctl::join)"
-state_head: 30a0e7033b4e0408f9b80eff31948d1b1b7c0153
+last_activity_desc: "60-02 done (store process: a later mount joins the first; run.sh multi-mount PASS)"
+state_head: d977e9330d61149da33e1bf2fbb6bbb8cc412ec3
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 33
-  completed_plans: 26
+  completed_plans: 27
   percent: 67
 ---
 
@@ -30,10 +31,10 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 60 (Several mounts, part 1) — EXECUTING
-Current Plan: 2
+Current Plan: 3
 Total Plans in Phase: 8
-Status: 60-01 done (ctl protocol: Op::Mount, Responder, mount-<id>.lock/.end, ctl::join, prepare keeps live mount locks)
-Last activity: 2026-12-21 — 60-01 done; 60-02 (store process tracer) next
+Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0)
+Last activity: 2026-12-21 — 60-02 done; 60-03 (the join contract) next
 
 
 ## Performance Metrics
@@ -122,6 +123,7 @@ Last activity: 2026-12-21 — 60-01 done; 60-02 (store process tracer) next
 | Phase 59 P03 | 35min | 3 tasks | 5 files |
 | Phase 59 P04 | 20min | 2 tasks | 6 files |
 | Phase 60 P01 | 35min | 2 tasks | 4 files |
+| Phase 60 P02 | 95min | 2 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -244,6 +246,11 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 59]: quick-start.md is checked by scripts/docs-quick-start.py on Linux FUSE in run.sh quick-start, all and smoke; masks only Workers count, CAS bytes, Overall ratio (59-02)
 - [Phase 59]: troubleshooting.md quotes only source messages; fact table in docs/user/troubleshooting.facts, checked by docs-check facts in the CI docs step (W2) (59-03)
 - [Phase 59]: docs-check index keeps the guide index complete in CI; README links the guide and has a Report a bug section; bug form links reporting-bugs.md (59-04)
+- [Phase 60]: 60-01: serve_once takes FnMut(Op, Responder); a Responder dropped with no answer writes an error reply; ctl::join has an on_mounted hook
+- [Phase 60]: 60-01: prepare keeps a live ctl/mount-<id>.lock and its record (B1)
+- [Phase 60]: 60-02: the run_mount host opens inside start_in at the ctl::prepare point; --read-only mounts do not join yet (60-03)
+- [Phase 60]: 60-02: the request thread ends when no root is open and no join runs; one root behaves as before
+- [Phase 60]: 60-02: commits are routed by the engine name of the root's ref; the joined client sends its branch only with no --root and no --commit
 
 ### Pending Todos
 
@@ -337,8 +344,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-21T04:08:40.892Z
-Stopped at: Completed 60-01-PLAN.md
+Last session: 2026-12-21T04:57:53.184Z
+Stopped at: Completed 60-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
