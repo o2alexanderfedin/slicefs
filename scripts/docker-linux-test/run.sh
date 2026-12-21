@@ -34,8 +34,13 @@
 #        OUT=<result dir> scripts/docker-linux-test/run.sh prolly-layout   (Phase 25 layout and constants matrix, synthetic rows only, no FUSE; env LAYOUT_SMOKE CONFIGS LAYOUTS SYNTH_NS SYNTH_KS COMMITS SEED ROW_TIMEOUT RESUME; stores on the volume slicefs-prolly-work; by hand, not in CI)
 #        OUT=<result dir> [SLICEFS_SRC=<tree>] scripts/docker-linux-test/run.sh cold-read <script> [args ...]   (benchmarks that drop the page cache or use strace, in a privileged container; <script> is a path in the tree of run.sh, not absolute and with no '..'; COLD_READ_TIMEOUT bounds the script, default 3600 s; BENCH_VOL=<volume> mounts that volume at /vol; it drops the page cache of the whole Docker VM, so other containers that run then read cold too; by hand, not in CI)
 # SLICEFS_WORKERS (for example 4) passes --workers to the mounts of the scripts.
-# SLICEFS_TARGET_VOL names the cargo target volume (default slicefs-target), so
-# two runs from different trees at the same time do not share build output.
+# SLICEFS_TARGET_VOL names the cargo target volume. The default has a name of its
+# own for each source tree. Trees must not share one: cargo compares paths and
+# dates, all trees are at /src, so it can run the code of another tree.
+# SLICEFS_CACHE_VOL names the volume of the build cache (default slicefs-cache),
+# which all trees share; the modes that run through RUN use it. It is off in CI, which keeps the target folder, and in
+# mode coverage. SLICEFS_CACHE_VOL= (empty) switches it off. One container at a
+# time uses the cache; another one that runs beside it compiles without it.
 # SLICEFS_SRC (cold-read only) names the source tree to build (default: the tree
 # of run.sh), for example a detached worktree of an older commit.
 # SLICEFS_CARGO_VOL names the cargo registry volume (default slicefs-cargo).
@@ -43,12 +48,19 @@
 # that to keep the build output and the registry in its cache between runs.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
+export SLICEFS_TARGET_VOL=${SLICEFS_TARGET_VOL:-slicefs-target-$(printf %s "${SLICEFS_SRC:-$REPO}" | cksum | cut -d' ' -f1)}
+CACHE=()
+if [ -z "${CI:-}" ] && [ "${1:-all}" != coverage ] && [ -n "${SLICEFS_CACHE_VOL-slicefs-cache}" ]; then
+  # A folder in the volume, because slicecache refuses one that other users can open.
+  CACHE=(-v "${SLICEFS_CACHE_VOL-slicefs-cache}":/cache -e SLICECACHE_STORE=/cache/slicecache -e RUSTC_WRAPPER=/opt/slicecache/sccache)
+  export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}
+fi
 [ "${1:-all}" = cold-read ] || docker build -q -t slicefs-fusetest "$HERE" >/dev/null
 RUN=(docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
   -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry
   -v "$HERE":/dk:ro -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e BW_KEEP -e BW_QUIET_REF -e SLICEFS_WORKERS
   -e POOL_BENCH_QUICK -e POOL_BENCH_N -e POOL_BENCH_ROUNDS -e POOL_BENCH_EXTRA -e POOL_BENCH_SNAP -e POOL_BENCH_WORKERS
-  -e COVERAGE_FLOOR -e COVERAGE_REPORT_ONLY -e CARGO_BUILD_JOBS -e SLICEFS_CRASH_SEEDS -e SLICEFS_CRASH_SEED -e INDEXED slicefs-fusetest unshare -m --propagation private)
+  -e COVERAGE_FLOOR -e COVERAGE_REPORT_ONLY -e CARGO_BUILD_JOBS -e SLICEFS_CRASH_SEEDS -e SLICEFS_CRASH_SEED -e INDEXED ${CACHE[@]+"${CACHE[@]}"} slicefs-fusetest unshare -m --propagation private)
 case "${1:-all}" in
   smoke) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs && /dk/roots-smoke.sh /target/debug/slicefs && /dk/multi-mount.sh /target/debug/slicefs && /dk/tag-cache.sh /target/debug/slicefs && /dk/raw-names.sh /target/debug/slicefs && /dk/tar-view.sh /target/debug/slicefs && /dk/fixture-v11.sh /target/debug/slicefs && python3 -I /src/scripts/docs-quick-start.py --self-test && timeout -k 30 300 python3 -I /src/scripts/docs-quick-start.py /target/debug/slicefs /src/docs/user/quick-start.md' ;;
   test)  "${RUN[@]}" bash -c 'cargo test -q --workspace && rm -rf /tmp/fuser && cp -r vendor/fuser /tmp/fuser && cd /tmp/fuser && cargo test -q --lib' ;;
