@@ -4,16 +4,16 @@ milestone: v2.9
 milestone_name: Release v2.8 and two operator fixes
 current_phase_name: defining requirements
 status: planning
-stopped_at: Completed 64-01-PLAN.md
-last_updated: "2026-12-22T12:40:53.933Z"
+stopped_at: Completed 64-02-PLAN.md
+last_updated: "2026-12-22T13:59:01.289Z"
 last_activity: 2026-12-22
 last_activity_desc: Milestone v2.9 started
-state_head: d0b42f33e9b92fb07344d139a7fb7b616153da66
+state_head: bcee53931c4d397bf2bec499f5a242429f81c2d8
 progress:
   total_phases: 4
   completed_phases: 0
   total_plans: 3
-  completed_plans: 1
+  completed_plans: 2
   percent: 0
 ---
 
@@ -141,6 +141,7 @@ Last activity: 2026-12-22 — Milestone v2.9 started
 | Phase 61 P12 | 95 min | 2 tasks | 3 files |
 | Phase 61 P13 | 210 min | 3 tasks | 7 files |
 | Phase 64 P01 | 50 min (approx.) | 3 tasks | 5 files |
+| Phase 64 P02 | about 2 h | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -299,6 +300,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 61]: 61-13: origin/develop merged into the phase branch before the final gates
 - [Phase 64]: 64-01: a mount whose unmount worker cannot start ends at the bound (limit + force), as planned
 - [Phase 64]: 64-01: SignalStop.late is read only by tests; production prints each late line through StopOps::late
+- [Phase 64]: 64-02: a late mount runs the step after the limit (lazy unmount on Linux) before its session stop, so the process cannot exit before it
+- [Phase 64]: 64-02: mount.unmount_limit (file/env, no flag) is a value of the whole store; a later mount with another limit is refused
+- [Phase 64]: 64-02: the stop thread of stop_all waits poll by poll, so a test clock cannot run past the last report (Linux flake fix)
 
 ### Pending Todos
 
@@ -392,8 +396,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-22T12:40:53.851Z
-Stopped at: Completed 64-01-PLAN.md
+Last session: 2026-12-22T13:59:01.194Z
+Stopped at: Completed 64-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

@@ -304,11 +304,11 @@ Not released yet (tags only through `release.yml` on `main`, with an owner OK). 
   1. With two mounts and one that does not unmount (busy), the first signal ends the healthy mount with a final commit and stops the stuck session after the limit (SIGU-01).
   2. The process writes one line for each mount that did not unmount in time, with its mount point (SIGU-02).
   3. The limit is a config value from the composition root; the tests use virtual time; a second signal still ends the process at once (SIGU-03).
-**Plans**: 1/3 plans executed
+**Plans**: 2/3 plans executed
 
 Plans:
 - [x] 64-01-PLAN.md — the stop with a limit: one worker per mount on the injected clock, the session stop after the limit, the line of each late mount, `MountConfig.unmount_limit` (default 5 s), tests on virtual time
-- [ ] 64-02-PLAN.md — bounded unmount commands, lazy unmount (Linux) and forced unmount (macOS) after the limit, the key `mount.unmount_limit` (file and env, whole-store value), the Linux FUSE check of the busy mount and the second signal
+- [x] 64-02-PLAN.md — bounded unmount commands, lazy unmount (Linux) and forced unmount (macOS) after the limit, the key `mount.unmount_limit` (file and env, whole-store value), the Linux FUSE check of the busy mount and the second signal
 - [ ] 64-03-PLAN.md — the FSKit check of the busy mount, and the docs (help, commands, config, troubleshooting with F55, README, install)
 
 ### Phase 65: Release v2.8.0
