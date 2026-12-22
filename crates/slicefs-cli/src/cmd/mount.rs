@@ -165,7 +165,7 @@ mod tests {
             "--dirty-budget", "16M", "--dirty-limit", "8M", "--dirty-idle", "3", "--dirty-expire", "17", "--meta-cache-size", "5M",
             "--workers", "3", "--root", "dev", "--force-takeover",
         ]);
-        let host = slicefs::HostConfig { branch: Some("b1".into()), local_dir: Some("/l".into()), machine_id_file: None, pools: None };
+        let host = slicefs::HostConfig { branch: Some("b1".into()), local_dir: Some("/l".into()), machine_id_file: None, run_dir: None, pools: None };
         let o = options(cmd, &Config { host, ..Config::default() }, true);
         assert_eq!((o.store.to_str(), o.mountpoint.to_str()), (Some("/s"), Some("/mnt")));
         assert_eq!((o.workers, o.backend.as_deref(), o.force, o.cache_size, o.json), (Some(3), Some("fskit"), true, 7, true));

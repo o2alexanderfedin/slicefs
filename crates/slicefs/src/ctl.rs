@@ -292,6 +292,7 @@ impl Prepared {
 /// [`send`] and [`mount_live`] find); the store process serves the same one.
 pub(crate) fn prepare(places: &impl HostPlaces, store: &Path) -> Result<Prepared, Box<dyn Error>> {
     let dir = ctl_dir_in(places, store)?;
+    make_run_folders(places, store, &dir)?;
     // A live mount of this store on this machine: refuse before the cleanup
     // below, which would remove the requests in flight of its server.
     refuse_live_mount(&dir, store)?;
@@ -387,6 +388,60 @@ pub(crate) fn mount_pid(places: &impl HostPlaces, store: &Path) -> Option<u32> {
 fn ctl_dir_in(places: &impl HostPlaces, store: &Path) -> std::io::Result<PathBuf> {
     let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
     Ok(places.ctl_dir(&spec.location(), None))
+}
+
+/// The places of `ctl/` of a store at a URL: the place of now
+/// ([`HostPlaces::ctl_dir`]) and the place of v2.7.0 (in the journal folder
+/// of `--local-dir`). `None` for a store in a folder. The two are one folder
+/// when the config has no run folder.
+fn url_ctl_places(places: &impl HostPlaces, store: &Path) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
+    let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
+    let at = spec.location();
+    if matches!(at, crate::Location::Dir(_)) {
+        return Ok(None);
+    }
+    Ok(Some((places.ctl_dir(&at, None), places.journal_dir(&at, None).join(CTL_DIR))))
+}
+
+/// The note of a mount of a store at a URL with no run folder: `ctl/` stays
+/// in its journal folder in `--local-dir`, as in v2.7.0.
+pub(crate) const NO_RUN_DIR_NOTE: &str = "Note: no run folder (no key run_dir, no XDG_STATE_HOME and no HOME): the control files of this store are in its folder in --local-dir, so a mount of this store with another --local-dir starts its own store process.";
+
+/// The read path of the place of `ctl/` of v2.7.0 (R8): before a mount of
+/// a store at a URL, a live `server.lock` or `mounted.lock` in the `ctl/`
+/// folder of its journal folder in `--local-dir` is a mount of an older
+/// release; it refuses this mount, which would start a second store process
+/// beside it. `Ok(true)` when the config has no run folder, so `ctl/` is still
+/// in that place (the caller prints [`NO_RUN_DIR_NOTE`]); `Ok(false)` else.
+pub(crate) fn check_old_place(places: &impl HostPlaces, store: &Path) -> Result<bool, Box<dyn Error>> {
+    let Some((now, old)) = url_ctl_places(places, store)? else {
+        return Ok(false);
+    };
+    if now == old {
+        return Ok(true);
+    }
+    if [SERVER_LOCK, MOUNTED_LOCK].iter().any(|name| probe_file(&old.join(name)).is_live()) {
+        return Err(format!("a mount of this store by an older SliceFS runs on this machine (its control files are in {}); unmount that mount first, then mount again", old.display()).into());
+    }
+    Ok(false)
+}
+
+/// Make the folders above `dir`, the `ctl/` folder of `store`, when `ctl/` is
+/// in the run folder (a store at a URL, R8): the run folder and the folder
+/// of the store in it, each new folder with mode 0700. Nothing for a store
+/// in a folder or a `ctl/` in the journal folder (those folders are there).
+fn make_run_folders(places: &impl HostPlaces, store: &Path, dir: &Path) -> Result<(), Box<dyn Error>> {
+    let Some((now, old)) = url_ctl_places(places, store)? else {
+        return Ok(());
+    };
+    let Some(parent) = dir.parent().filter(|_| now != old) else {
+        return Ok(());
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|e| format!("cannot make the run folder {} (the key run_dir): {e}", parent.display()).into())
 }
 
 /// Make and lock the file `name` of `dir` (the `ctl/` folder of `store`),
@@ -1529,8 +1584,9 @@ pub(crate) fn ctl_dir_of(places: &impl HostPlaces, store: &Path) -> std::io::Res
 /// The ID of each `ctl/mount-<id>.lock` of `store` that a live mount holds
 /// (a shared try gives `WouldBlock`), for `slicefs root list` and `slicefs
 /// report` of this machine. No `ctl/` folder: no mount. For a store at a URL,
-/// `ctl/` is in the journal folder of `--local-dir`: a mount with another
-/// `--local-dir` is not seen.
+/// `ctl/` is in the run folder of the user (R8), so a mount with any
+/// `--local-dir` is seen; with no run folder it is in the journal folder of
+/// `--local-dir`, and a mount with another `--local-dir` is not seen.
 ///
 /// # Errors
 ///
@@ -1568,6 +1624,7 @@ pub(crate) fn live_mount_locks(places: &impl HostPlaces, store: &Path) -> std::i
 /// `ctl` is not a directory, belongs to another user, or cannot be made.
 pub(crate) fn ensure_dir(places: &impl HostPlaces, store: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let dir = ctl_dir_in(places, store)?;
+    make_run_folders(places, store, &dir)?;
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => check_owner(store, m.uid(), euid())?,
         Ok(_) => return Err(format!("{}/{CTL_DIR} is not a directory", store.display()).into()),

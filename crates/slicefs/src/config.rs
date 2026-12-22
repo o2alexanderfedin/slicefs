@@ -27,6 +27,15 @@ pub struct HostConfig {
     /// `machine_id_file`: the file that names the machine id when the system
     /// has none.
     pub machine_id_file: Option<PathBuf>,
+    /// `run_dir`: the run folder of this user. It holds the `ctl/` folder of
+    /// each store at a URL, in a folder named by a digest of the store
+    /// location and its S3 endpoint, so every mount and command of one such
+    /// store on this machine finds one `ctl/` folder, whatever its
+    /// `--local-dir` (R8 of Phase 61). `None`: the `ctl/` folder of a store at
+    /// a URL is in its journal folder in `--local-dir` (the place of v2.7.0).
+    /// The command line fills the default (`$XDG_STATE_HOME/slicefs`, else
+    /// `$HOME/.local/state/slicefs`); the builder has none.
+    pub run_dir: Option<PathBuf>,
     /// `pools`: reuse memory between requests: the zstd contexts and the
     /// read buffers of the stores (`None`: on). The pools keep at most 16
     /// idle zstd contexts of each kind and at most 2 MiB of idle read
@@ -137,6 +146,8 @@ impl ConfigBuilder {
         local_dir: host.local_dir: PathBuf;
         /// `machine_id_file`.
         machine_id_file: host.machine_id_file: PathBuf;
+        /// `run_dir`.
+        run_dir: host.run_dir: PathBuf;
         /// `pools` (`true`: on).
         pools: host.pools: bool;
         /// `s3.endpoint`.
@@ -222,6 +233,7 @@ mod tests {
             .branch("b")
             .local_dir("/l")
             .machine_id_file("/m")
+            .run_dir("/r")
             .pools(false)
             .s3_endpoint("http://127.0.0.1:9000")
             .s3_region("r")
@@ -233,7 +245,10 @@ mod tests {
             .gc_name_grace(5u64)
             .build()
             .unwrap();
-        assert_eq!(c.host, HostConfig { branch: Some("b".into()), local_dir: Some("/l".into()), machine_id_file: Some("/m".into()), pools: Some(false) });
+        assert_eq!(c.host, HostConfig { branch: Some("b".into()), local_dir: Some("/l".into()), machine_id_file: Some("/m".into()), run_dir: Some("/r".into()), pools: Some(false) });
+        // The builder fills no run folder: a library Config keeps `ctl/` of
+        // a store at a URL in its `--local-dir` (R8).
+        assert_eq!(Config::builder().build().unwrap().host.run_dir, None);
         assert_eq!(c.s3, S3Config { endpoint: Some("http://127.0.0.1:9000".into()), region: Some("r".into()), path_style: true, allow_http: true, ca_file: Some("/ca".into()) });
         assert_eq!((c.mount.commit_interval, c.mount.compression, c.gc.name_grace), (Some(10), Some(6), Some(5)));
         assert_eq!(Config::builder().build().unwrap(), Config::default());

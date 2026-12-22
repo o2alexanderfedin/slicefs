@@ -1782,6 +1782,12 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     if n_workers == 0 {
         return Err("--workers must be at least 1".into());
     }
+    // R8: for a store at a URL, a mount of an older release in the place of
+    // `ctl/` of v2.7.0 refuses this mount; with no run folder, `ctl/` is still
+    // in that place and a note says so.
+    if crate::ctl::check_old_place(app, store_path)? {
+        eprintln!("{}", crate::ctl::NO_RUN_DIR_NOTE);
+    }
     // The role (D1, PD-06 of Phase 60): a store process of this store runs on
     // this machine, so this mount joins it; else this process becomes the
     // store process (a `--read-only` mount runs alone in its own process).
@@ -4417,6 +4423,73 @@ mod join_tests {
         assert_eq!(choose_role(&app, &store, false).unwrap_err().to_string(), crate::store_host::ending_text(&store));
         assert_eq!(choose_role(&app, &store, true).unwrap(), Role::Own, "a --read-only mount runs alone");
         drop(mounted);
+    }
+
+    /// The services of a store at a URL with the run folder `run` and the
+    /// local folder `local` (R8).
+    fn url_app(run: Option<&Path>, local: &Path) -> crate::App {
+        let mut c = crate::Config::builder().branch("b").local_dir(local);
+        if let Some(run) = run {
+            c = c.run_dir(run);
+        }
+        crate::App::new(c.build().unwrap()).unwrap()
+    }
+
+    /// R8: a store process of a store at a URL that `prepare` started with
+    /// `--local-dir` l1 is met by a mount with `--local-dir` l2: it joins
+    /// (and the D3 check then refuses the other `--local-dir`). `prepare`
+    /// makes the run folder and the folder of the store in it with mode 0700.
+    #[test]
+    fn a_mount_of_a_url_store_with_another_local_dir_joins() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let store = Path::new("s3://b/p");
+        let (l1, l2) = (url_app(Some(&run), &dir.path().join("l1")), url_app(Some(&run), &dir.path().join("l2")));
+        assert_eq!(choose_role(&l2, store, false).unwrap(), Role::Own);
+        let (ctl, server, mounted) = ctl::prepare(&l1, store).unwrap().into_parts();
+        assert_eq!(ctl.parent().unwrap().parent(), Some(run.as_path()));
+        for d in [&run, &ctl.parent().unwrap().to_path_buf(), &ctl] {
+            assert_eq!(std::fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
+        }
+        assert_eq!(choose_role(&l2, store, false).unwrap(), Role::Join);
+        assert_eq!(choose_role(&l2, store, true).unwrap(), Role::Join);
+        assert!(!dir.path().join("l1").exists() && !dir.path().join("l2").exists(), "no ctl/ in --local-dir");
+        drop((server, mounted));
+        // With no run folder, the old rule: one store process per --local-dir.
+        let (o1, o2) = (url_app(None, &dir.path().join("l1")), url_app(None, &dir.path().join("l2")));
+        std::fs::create_dir_all(o1.journal_dir(&crate::Location::Url { scheme: "s3".into(), bucket: "b".into(), prefix: "p".into() }, None)).unwrap();
+        let (_, server, mounted) = ctl::prepare(&o1, store).unwrap().into_parts();
+        assert_eq!(choose_role(&o2, store, false).unwrap(), Role::Own);
+        drop((server, mounted));
+    }
+
+    /// R8, the read path of v2.7.0: a live `server.lock` or `mounted.lock` in
+    /// the `ctl/` folder of the journal folder in `--local-dir` (a mount of an
+    /// older release) refuses a mount of the store at a URL; a free one does
+    /// not. With no run folder the place is the same and the note is due; a
+    /// store in a folder has no such place.
+    #[test]
+    fn an_older_mount_in_the_old_place_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, local) = (dir.path().join("run"), dir.path().join("l"));
+        let store = Path::new("s3://b/p");
+        let app = url_app(Some(&run), &local);
+        assert!(!ctl::check_old_place(&app, store).unwrap());
+        let at = crate::Location::Url { scheme: "s3".into(), bucket: "b".into(), prefix: "p".into() };
+        let old = app.journal_dir(&at, None).join(ctl::CTL_DIR);
+        std::fs::create_dir_all(&old).unwrap();
+        for name in [ctl::SERVER_LOCK, ctl::MOUNTED_LOCK] {
+            let file = std::fs::File::create(old.join(name)).unwrap();
+            assert!(!ctl::check_old_place(&app, store).unwrap(), "a free {name}");
+            file.try_lock().unwrap();
+            let e = ctl::check_old_place(&app, store).unwrap_err().to_string();
+            assert_eq!(e, format!("a mount of this store by an older SliceFS runs on this machine (its control files are in {}); unmount that mount first, then mount again", old.display()));
+            drop(file);
+            assert!(!ctl::check_old_place(&app, store).unwrap(), "{name} freed");
+        }
+        assert!(ctl::check_old_place(&url_app(None, &local), store).unwrap(), "no run folder: the note");
+        assert!(!ctl::check_old_place(&app, &dir.path().join("store")).unwrap(), "a store in a folder");
     }
 
     /// PD-13 (a): a first mount that loses the race for the `ctl/` locks
