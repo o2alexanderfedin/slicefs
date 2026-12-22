@@ -1951,10 +1951,11 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // killed at it. The step after the limit: on Linux the lazy unmount, so
     // no dead mount point stays; on macOS the forced unmount, which makes
     // the unmount watcher end the FUSE-T server (the session stop does not
-    // reach a FUSE-T session), and when the volume is still mounted after
-    // it, the end of that server here. The own mount point counts as done
-    // when its session has ended (the store process then serves only joined
-    // mounts), or when it is not mounted any more. Each line and the step
+    // reach a FUSE-T session), and when the volume is not gone after it
+    // (macOS: the fsid rule of `is_gone`), the end of that server here. The
+    // own mount point counts as done when its session has ended (the store
+    // process then serves only joined mounts), or when it is gone. Each line
+    // and the step
     // after the limit come before the session stop that can end the
     // process: nothing waits for the stop thread.
     let own_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2444,8 +2445,13 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
             let clock = storage_engine::SystemClock::default();
             let deadline = storage_engine::Clock::now(&clock).saturating_add(limit);
             let left = || crate::store_host::time_left(&clock, deadline);
-            let mut memory = StopMemory::default();
-            let busy = if unmount_or_gone_within(&stop_point, &left, &mut memory, &StopEnv::real()) { Vec::new() } else { vec![stop_point.clone()] };
+            // The client keeps the bare mount table: at a signal to the
+            // process group, the unmount of the store process hides the
+            // volume, and the fsid rule of the stop workers would print the
+            // busy line for a mount that then unmounts. The store process
+            // ends a busy mount at its limit.
+            let gone = || crate::unmount::in_mount_table(&stop_point) == Some(false);
+            let busy = if crate::unmount::run_within(crate::unmount::SOFT_PROGRAMS, &stop_point, &left) || gone() { Vec::new() } else { vec![stop_point.clone()] };
             eprintln!("{}", crate::signals::stop_text(sig, &busy));
         };
         if let Err(e) = crate::signals::install(on_stop) {
@@ -2960,6 +2966,7 @@ mod tests {
             (Some(hidden.clone()), Some(vec![other, id])),
             (Some(hidden.clone()), None),
             (Some(hidden.clone()), Some(vec![other, id])),
+            (Some(hidden.clone()), None),
             (Some(hidden), Some(vec![other])),
         ]);
         let ends = Ends::default();
@@ -2972,9 +2979,11 @@ mod tests {
         assert!(!memory.with(mp, |m| unmount_or_gone_within(mp, &ample, m, &env)), "no kernel list: busy");
         memory.with(mp, |m| force_after_limit(mp, &ample, m, &env));
         assert_eq!(*ends.lock().unwrap(), vec![mp.to_path_buf()], "the force step ends the server of the busy volume");
+        memory.with(mp, |m| force_after_limit(mp, &ample, m, &env));
+        assert_eq!(ends.lock().unwrap().len(), 2, "no kernel list: the force step ends the server too");
         assert!(memory.with(mp, |m| unmount_or_gone_within(mp, &ample, m, &env)), "the id is gone from the list: gone");
         // The table read before the first unmount, and one read for each check.
-        assert_eq!(tables.table_reads.load(std::sync::atomic::Ordering::SeqCst), 5);
+        assert_eq!(tables.table_reads.load(std::sync::atomic::Ordering::SeqCst), 6);
     }
 
     #[test]

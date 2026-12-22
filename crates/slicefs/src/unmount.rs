@@ -584,19 +584,24 @@ pub(crate) fn stdout_within(cmd: &mut Command, limit: Duration) -> Ran {
         return Ran::NotStarted;
     };
     let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        thread::spawn(move || child.wait());
+        kill_and_reap(child);
         return Ran::NotStarted;
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    thread::spawn(move || {
+    // A thread that cannot start (the case of a signal stop whose worker
+    // thread did not start, WR-02 of the Phase 64 review) gives no panic:
+    // the command counts as not started.
+    let reader = thread::Builder::new().spawn(move || {
         let mut out = Vec::new();
         let _ = stdout.read_to_end(&mut out);
         let _ = tx.send(out);
     });
+    if reader.is_err() {
+        kill_and_reap(child);
+        return Ran::NotStarted;
+    }
     let Ok(out) = rx.recv_timeout(limit) else {
-        let _ = child.kill();
-        thread::spawn(move || child.wait());
+        kill_and_reap(child);
         return Ran::TimedOut;
     };
     // The stdout has ended; the exit has the rest of the limit.
@@ -605,13 +610,21 @@ pub(crate) fn stdout_within(cmd: &mut Command, limit: Duration) -> Ran {
             Ok(Some(status)) => return Ran::Out { out, ok: status.success() },
             Ok(None) if deadline.is_none_or(|d| Instant::now() < d) => thread::sleep(REAP_POLL),
             Ok(None) => {
-                let _ = child.kill();
-                thread::spawn(move || child.wait());
+                kill_and_reap(child);
                 return Ran::TimedOut;
             }
             Err(_) => return Ran::Out { out, ok: false },
         }
     }
+}
+
+/// Kills `child` and reaps it on a thread of its own, so a child that does
+/// not end at the kill (a call that stalls in the kernel) holds no caller.
+/// When no thread can start, the child stays unreaped (a zombie until this
+/// process ends), and nothing panics.
+fn kill_and_reap(mut child: std::process::Child) {
+    let _ = child.kill();
+    let _ = thread::Builder::new().spawn(move || child.wait());
 }
 
 /// The file names in the output of `lsof -F n`: the lines that start with
