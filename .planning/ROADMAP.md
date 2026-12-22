@@ -12,6 +12,7 @@
 - ✅ **v2.6 Correctness, test quality and release publishing** - Phases 44-51 (shipped 2026-12-15, releases `v2.6.0` and `v2.6.1`)
 - ✅ **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (shipped 2026-12-17, release `v2.7.0`; [archive](milestones/v2.7-ROADMAP.md))
 - ✅ **v2.8 Branch open at scale, several mounts, user kit** - Phases 57-62 (completed 2026-12-22, not released yet; [archive](milestones/v2.8-ROADMAP.md))
+- 🚧 **v2.9 Release v2.8 and two operator fixes** - Phases 63-65 (in progress)
 
 ## Phases
 
@@ -274,6 +275,48 @@ Not released yet (tags only through `release.yml` on `main`, with an owner OK). 
 
 </details>
 
+### 🚧 v2.9 Release v2.8 and two operator fixes (In Progress)
+
+**Milestone Goal:** Fix two operator faults that remain after v2.8, then publish the v2.8 work as release `v2.8.0`.
+
+- [ ] **Phase 63: GC exit code** - `slicefs gc` exits non-zero when its store-index step fails
+- [ ] **Phase 64: Unmount time limit at the first signal** - one stuck unmount cannot block the other mounts or the exit
+- [ ] **Phase 65: Release v2.8.0** - version, notes, merge to `main`, `release.yml`, formula, tell slicecache
+
+### Phase 63: GC exit code
+
+**Goal**: An operator or a script sees from the exit code of `slicefs gc` that its store-index step failed.
+**Depends on**: Phase 62
+**Requirements**: GCX-01, GCX-02, GCX-03
+**Success Criteria** (what must be TRUE):
+  1. A `slicefs gc` run whose index step fails (made to fail in a test with an injected fault) exits non-zero; the text and JSON output name the failed step and still show what was freed (GCX-01).
+  2. The background collector of a mount logs a failed index step and tries again in the next round; the mount keeps running (GCX-02).
+  3. `docs/user` lists the exit codes of `slicefs gc` (GCX-03).
+**Plans**: TBD
+
+### Phase 64: Unmount time limit at the first signal
+
+**Goal**: At the first stop signal, a store process with several mounts ends in bounded time, also when one mount cannot unmount.
+**Depends on**: Phase 63
+**Requirements**: SIGU-01, SIGU-02, SIGU-03
+**Success Criteria** (what must be TRUE):
+  1. With two mounts and one that does not unmount (busy), the first signal ends the healthy mount with a final commit and stops the stuck session after the limit (SIGU-01).
+  2. The process writes one line for each mount that did not unmount in time, with its mount point (SIGU-02).
+  3. The limit is a config value from the composition root; the tests use virtual time; a second signal still ends the process at once (SIGU-03).
+**Plans**: TBD
+
+### Phase 65: Release v2.8.0
+
+**Goal**: Users and the programs that embed SliceFS can install `v2.8.0`.
+**Depends on**: Phase 64
+**Requirements**: REL-01, REL-02, REL-03, REL-04
+**Success Criteria** (what must be TRUE):
+  1. All crates are at 2.8.0, `check-version.sh` passes, and the release notes cover v2.8 and Phases 63-64 (REL-01).
+  2. `release.yml` on `main` published `v2.8.0` with all its files (REL-02).
+  3. The formula and the README name v2.8.0 on `main` (REL-03).
+  4. The slicecache session has the message (REL-04).
+**Plans**: TBD
+
 ## Progress
 
 | Milestone | Phases | Plans | Status | Shipped |
@@ -288,3 +331,4 @@ Not released yet (tags only through `release.yml` on `main`, with an owner OK). 
 | v2.6 Correctness, test quality and release publishing | 44-51 | 93 | Complete (releases v2.6.0, v2.6.1) | 2026-12-15 |
 | v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
 | v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (not released yet) | 2026-12-22 |
+| v2.9 Release v2.8 and two operator fixes | 63-65 | 0 | In progress | - |
