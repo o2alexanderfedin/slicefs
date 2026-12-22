@@ -88,3 +88,25 @@ None.
 - FOUND: crates/slicefs-cli/src/cmd/offline.rs (gc_exit_code)
 - FOUND: crates/slicefs-cli/tests/gc_cli_tests.rs (gc_exits_3_when_its_index_step_fails)
 - FOUND: commits 6a2778f9, bb85c983, e2af2ed4 on HEAD
+
+## Review fixes (2026-12-22)
+
+These fixes answer 63-REVIEW.md. The orchestrator made the decisions, and they can be changed later.
+
+| Finding | Fix | Commit |
+|---|---|---|
+| WR-02, WR-03 | New rule, which replaces D-01/D-02: `slicefs gc` exits 3 when the index step failed in any round (`total.index_errors > 0`). Damage still wins with exit 1. An earlier `Built` does not prove a good index, because a later round can delete packs after its rebuild failed. `outcome`, its table test, and the multi-round test (renamed `a_run_with_a_failed_index_step_in_any_round_ends_with_the_index_error`, with a clean case added) match the rule, and so do the module doc, the `run_gc` errors and 63-CONTEXT.md D-01/D-02 (old text kept as superseded). | 07eefecc |
+| WR-01, IN-01 | `IndexStepFailed { report: String }`. `gc_report` downcasts the error and puts the report lines into it. `run_gc` leaves `report` empty because it printed the lines. `Display` does not print the report. New text: `gc: the store-index step failed; the report on stdout says what gc freed, and the next gc tries the index step again`. The in-process test checks that the `gc_report` error has the expiry, `store index:` and disk-usage lines. `gc_exit_code` still gives 3 for an error that has a report. | b6c1cebb |
+| WR-04 | `GC_EXIT_HELP` after the options of `slicefs gc --help` (codes 0, 1, 2 and 3, the same pattern as scrub and report). The old "Exit status 1 when" sentence is gone. New test `gc_help_lists_each_exit_status`. No other test snapshots the gc help. | beaaf074 |
+| WR-02, IN-01 docs | roots.md: the paragraph, row 0 (it no longer says that a later build gives 0) and row 3 (the new message). The text went through af:plain. README.md row 3 and roots.md line 407 were still correct, so they did not change. | 4d6a6599 |
+| WR-05 | No code change. The Linux Docker run (`scripts/docker-linux-test/run.sh`) runs the tests as root. On Linux, `gc_exits_3_when_its_index_step_fails` takes its root skip and reports ok. The in-process test `gc::tests::a_failed_index_step_ends_gc_with_its_own_error_after_the_report` (a FaultBackend `snap_write` fault, so no root check) covers the logic there. The binary wiring (process exit code 3, stderr shapes) runs only in the macOS job. | - |
+
+Tests after the fixes:
+- `cargo test -p slicefs --lib`: 690 passed (`gc` filter: 10 passed).
+- `cargo test -p slicefs-cli --lib`: 85 passed.
+- slicefs-cli test files: gc_cli 10 (+1 ignored, as before), gc_clock 1, collector 12, lease 18 (+1 ignored, as before), store_header 23, collector_wiring 5, engine_layout 17, fixed_commit_mount 3, mount_roots 11, raw_objects 6, seed_existing 9, crash_inproc 54. All passed. No existing test needed a change: none of them has a failed index step in a successful run.
+- slicefs `branch_open_gets` 3 and `store_v11_fixture` 8 passed.
+- clippy `-p slicefs -p slicefs-cli --all-targets -D warnings -D clippy::allow_attributes_without_reason`: clean (only the vendored `fuser` warnings, as before).
+- docs-check selftest, pages and index: ok.
+- No-diff guard on crates/storage-engine, collector.rs and mount.rs against origin/develop: no diff.
+- REQUIREMENTS.md GCX-01 ("When the store-index step of `slicefs gc` fails, the command exits with code 3") already agrees with the new rule, so it did not change.

@@ -15,7 +15,15 @@ findings:
   info: 1
   total: 6
   necessity: 0
-status: issues_found
+status: resolved
+resolved: 2026-12-22
+resolution:
+  WR-01: "fixed b6c1cebb: IndexStepFailed { report }; gc_report fills it on the exit-3 path; test asserts the report lines"
+  WR-02: "fixed 07eefecc: new rule, exit 3 when index_errors > 0 in any round; module doc, roots.md paragraph and table rows match (4d6a6599)"
+  WR-03: "fixed 07eefecc: an earlier Built no longer gives 0; [Built, Failed] exits 3 (orchestrator decision, D-01/D-02 updated)"
+  WR-04: "fixed beaaf074: GC_EXIT_HELP after the options of slicefs gc --help lists 0, 1, 2, 3; help test added"
+  WR-05: "no code change by decision: Linux Docker runs tests as root, so the binary test skips there; the in-process gc.rs test covers the logic on Linux"
+  IN-01: "fixed b6c1cebb: text says the report on stdout says what gc freed, no 'lines above'; tests and roots.md row 3 updated"
 ---
 
 # Phase 63: Code Review Report
