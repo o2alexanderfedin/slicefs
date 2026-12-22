@@ -16,9 +16,12 @@
 #    whose last argument ends with " <B>").
 # 4. `slicefs unmount --store <store> <A>` ends process A with status 0.
 # 5. unmount-first-no-store (plan 61-05, E3): A and B on new mount points,
-#    a file in each; `slicefs unmount <A>` with no --store exits 0; A is not
-#    mounted and process A still runs; B reads its file and takes a new
-#    file; `slicefs unmount <B>` with no --store ends process B and then
+#    a file in each. Both mount points hold a space, and the mount point of
+#    A ends with " <mount point of B>" (review WR-02 of Phase 61: the unmount
+#    with no --store finds its daemon by the whole argument). `slicefs
+#    unmount <A>` with no --store exits 0; A is not mounted and process A
+#    still runs; B reads its file and takes a new file; `slicefs unmount <B>`
+#    with no --store returns only after process B has exited, and ends
 #    process A (after the last mount), both with status 0.
 # 6. signal-all (plan 61-06, E3): A and B (--commit-interval 0, so only a
 #    final commit keeps a write) on new mount points, a file in each; SIGTERM
@@ -198,6 +201,8 @@ mounted "$MA" && fail "A is still mounted"
 pair() {
   local tag=$1; shift
   MA=$W/$tag-a-$RANDOM; MB=$W/$tag-b-$RANDOM
+  # Round 5: mount points with a space (WR-02), as rounds 1-4.
+  [ "$tag" = u ] && { MB="$W/u-b $RANDOM"; MA="$W/u-p $MB"; }
   MPS+=("$MA" "$MB")
   mkdir -p "$MA" "$MB" || fail "$tag: mount points"
   "$B" mount --store "$W/store" --backend fskit "$@" "$MA" </dev/null >"$W/$tag-a.log" 2>&1 &
@@ -226,6 +231,11 @@ limited 15 "$W/u-after.log" bash -c "echo after-a > '$MB/after-a.txt' && [ \"\$(
 echo "  u-b-new-file: ok"
 limited 15 "$W/u-unmount-b.log" "$B" unmount "$MB"; rc=$?
 [ $rc = 0 ] || { cat "$W/u-unmount-b.log"; fail "unmount-last-no-store: status $rc"; }
+# Process B has exited when the unmount returns: no process, or a zombie
+# (exited, not reaped yet by this shell).
+st=$(ps -o stat= -p "$PB" | tr -d ' ')
+[ -z "$st" ] || [ "${st#Z}" != "$st" ] || fail "unmount-last-no-store returned while process B still runs (state $st)"
+echo "  unmount-last-no-store-waits: ok"
 wait_exit "$PB" u-b; PB=
 wait_exit "$PA" u-a-after-last; PA=
 

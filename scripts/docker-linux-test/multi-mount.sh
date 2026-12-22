@@ -82,6 +82,13 @@
 #    signal names B and A ends; a second signal exits at once (143); B
 #    replays its write log at its next mount. signal-to-joined-client: a
 #    signal to client B ends only B; A still reads and writes.
+# 9. A mount point with a space, with no --store (review WR-02 of Phase 61).
+#    The store mounts at "$R/p $R/q" (a folder "p " in $R, then the path of
+#    $R/q under it), a second store at $R/q. `slicefs unmount $R/q` with no
+#    --store exits 0 within 15 s and does not wait for the process of the
+#    other mount point (before: 30 s and an error); the other mount still
+#    runs. `slicefs unmount "$R/p $R/q"` with no --store returns only after
+#    its process has exited (before: at once).
 # Both mounts start in this shell, so they are in one mount namespace. Every
 # wait has a bound; no step waits longer than 60 s. The last line is
 # "RESULT multi-mount: PASS" or "RESULT multi-mount: FAIL".
@@ -91,15 +98,15 @@ B=$1; R=/tmp/multi-mount; rm -rf $R; mkdir -p $R/src $R/a $R/b; echo seed-file >
 F=0; PA=; PB=; PR=; PT=; PR2=; PW=; PH=; PN=
 # On each exit (also after a failed step), stop a process that still runs and
 # remove its mount.
-trap '[ -n "$PN" ] && kill -9 $PN 2>/dev/null; umount -l $R/b9 2>/dev/null; [ -n "$PH" ] && kill -9 $PH 2>/dev/null; [ -n "$PW" ] && kill -9 $PW 2>/dev/null; [ -n "$PR2" ] && kill -9 $PR2 2>/dev/null; umount -l $R/ro2 2>/dev/null; [ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; [ -n "$PT" ] && kill -9 $PT 2>/dev/null; umount -l $R/tag 2>/dev/null; umount -l $R/c2 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
+trap '[ -n "$PN" ] && kill -9 $PN 2>/dev/null; umount -l $R/b9 2>/dev/null; [ -n "$PH" ] && kill -9 $PH 2>/dev/null; [ -n "$PW" ] && kill -9 $PW 2>/dev/null; [ -n "$PR2" ] && kill -9 $PR2 2>/dev/null; umount -l $R/ro2 2>/dev/null; [ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; [ -n "$PT" ] && kill -9 $PT 2>/dev/null; umount -l $R/tag 2>/dev/null; umount -l $R/c2 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null; umount -l "$R/p $R/q" 2>/dev/null; umount -l $R/q 2>/dev/null' EXIT
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >/dev/null 2>&1; then echo "  $n: ok"; else echo "  $n: FAIL"; F=1; fi; }
 fail(){ echo "  $1: FAIL"; F=1; }
 finish(){ if [ $F = 0 ]; then echo "RESULT multi-mount: PASS"; else echo "RESULT multi-mount: FAIL"; fi; exit $F; }
 # wait_mounted DIR LOG: wait up to 20 s until DIR is a mount point.
 wait_mounted(){ local dir=$1 log=$2
-  for i in $(seq 1 40); do mountpoint -q $dir && return 0; sleep .5; done
-  echo "  mount $dir: FAIL (not mounted after 20 s)"; tail $log; F=1; finish; }
+  for i in $(seq 1 40); do mountpoint -q "$dir" && return 0; sleep .5; done
+  echo "  mount $dir: FAIL (not mounted after 20 s)"; tail "$log"; F=1; finish; }
 # wait_exit PID SECONDS NAME: wait until the process ends, then check its status.
 wait_exit(){ local pid=$1 secs=$2 name=$3
   for i in $(seq 1 $((secs * 2))); do kill -0 $pid 2>/dev/null || break; sleep .5; done
@@ -108,7 +115,7 @@ wait_exit(){ local pid=$1 secs=$2 name=$3
   wait $pid; local rc=$?
   if [ $rc = 0 ]; then echo "  $name-status: ok"; else fail "$name-status (status $rc)"; fi; }
 # wait_gone DIR: wait up to 10 s until DIR is no mount point.
-wait_gone(){ for i in $(seq 20); do mountpoint -q $1 || return 0; sleep .5; done; fail "mountpoint-gone $1"; }
+wait_gone(){ for i in $(seq 20); do mountpoint -q "$1" || return 0; sleep .5; done; fail "mountpoint-gone $1"; }
 # wait_line NAME LOG LINE: wait up to 5 s until LOG has LINE as a whole line.
 # The joined client prints its line after the mount point appears.
 wait_line(){ local name=$1 log=$2 line=$3
@@ -537,4 +544,26 @@ if kill -0 $PA 2>/dev/null && timeout -s KILL 10 bash -c "echo after-b > $R/a/af
 step client-a-unmount 15 $B unmount $R/a
 ended $PA 30 client-a-exit; PA=
 wait_gone $R/a
+
+# 9. A mount point with a space, with no --store (review WR-02 of Phase 61).
+SP="$R/p $R/q"
+mkdir -p "$SP" $R/q
+seed_flow "$B" $R/store2 $R/src base main >/dev/null 2>&1 || { echo "  seed-2: FAIL"; F=1; finish; }
+$B mount --store $R/store "$SP" </dev/null > $R/sp-a.log 2>&1 &
+PA=$!
+wait_mounted "$SP" $R/sp-a.log
+$B mount --store $R/store2 $R/q </dev/null > $R/sp-q.log 2>&1 &
+PB=$!
+wait_mounted $R/q $R/sp-q.log
+step space-other-unmount 15 $B unmount $R/q
+ended $PB 10 space-other-exit; PB=
+wait_gone $R/q
+if kill -0 $PA 2>/dev/null && mountpoint -q "$SP"; then echo "  space-mount-lives: ok"; else fail space-mount-lives; fi
+step space-unmount 15 $B unmount "$SP"
+# The process has exited when the unmount returns: no /proc entry, or a
+# zombie (exited, not reaped yet by this shell).
+st=$(sed 's/.*) //' /proc/$PA/stat 2>/dev/null | cut -c1)
+if [ -z "$st" ] || [ "$st" = Z ]; then echo "  space-unmount-waits: ok"; else fail "space-unmount-waits (state $st)"; fi
+ended $PA 10 space-exit; PA=
+wait_gone "$SP"
 finish

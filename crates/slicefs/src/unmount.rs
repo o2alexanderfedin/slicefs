@@ -416,10 +416,14 @@ fn program_names() -> Vec<String> {
 /// PIDs of the `mount` daemons in `ps -o pid=,command=` output whose
 /// program has one of `names` (the file name of the program, with or with no
 /// folder) and whose mount point is one of `points`; `own` (this process) is
-/// left out. The subcommand is the first word after the program that is not
-/// a flag.
-fn daemons_of(ps: &str, points: &[String], own: i32, names: &[String]) -> Vec<i32> {
-    let points: Vec<&str> = points.iter().map(|p| p.trim_end_matches('/')).collect();
+/// left out. The `ps` text only gives the candidates (the program name); the
+/// subcommand and the mount point come from `argv` (the real argv of the
+/// process: [`argv_of`]). The subcommand is the first argument after the
+/// program that is not a flag. One whole argument must be equal to a point (a
+/// trailing `/` is ignored on both sides): the words of the `ps` text are not
+/// enough, because a mount point can have a space (WR-02 of the Phase 61
+/// review, as R5). A pid whose argv cannot be read is not chosen.
+fn daemons_of(ps: &str, points: &[String], own: i32, names: &[String], argv: impl Fn(i32) -> Option<Vec<Vec<u8>>>) -> Vec<i32> {
     let named = |prog: &str| names.iter().any(|n| prog == n || prog.strip_suffix(n.as_str()).is_some_and(|dir| dir.ends_with('/')));
     ps.lines()
         .filter_map(|line| {
@@ -429,10 +433,11 @@ fn daemons_of(ps: &str, points: &[String], own: i32, names: &[String]) -> Vec<i3
             if pid == own || !named(prog) {
                 return None;
             }
-            let args: Vec<&str> = words.collect();
-            let sub = args.iter().find(|a| !a.starts_with('-'))?;
-            let at_point = args.iter().any(|a| points.contains(&a.trim_end_matches('/')));
-            (*sub == "mount" && at_point).then_some(pid)
+            let args = argv(pid)?;
+            let args = args.get(1..)?;
+            let sub = args.iter().find(|a| !a.starts_with(b"-"))?;
+            let at_point = args.iter().any(|a| points.iter().any(|p| trim_slashes(p.as_bytes()) == trim_slashes(a)));
+            (sub.as_slice() == b"mount" && at_point).then_some(pid)
         })
         .collect()
 }
@@ -441,7 +446,7 @@ fn daemons_of(ps: &str, points: &[String], own: i32, names: &[String]) -> Vec<i3
 /// their program ([`program_names`]).
 fn mount_daemons(mountpoint: &Path) -> Vec<i32> {
     match Command::new("ps").args(["-axww", "-o", "pid=,command="]).output() {
-        Ok(out) => daemons_of(&String::from_utf8_lossy(&out.stdout), &points_of(mountpoint), std::process::id() as i32, &program_names()),
+        Ok(out) => daemons_of(&String::from_utf8_lossy(&out.stdout), &points_of(mountpoint), std::process::id() as i32, &program_names(), argv_of),
         Err(_) => Vec::new(),
     }
 }
@@ -816,6 +821,20 @@ mod tests {
         move |pid| table.iter().find(|(p, _)| *p == pid).map(|(_, args)| args.clone())
     }
 
+    /// A test argv lookup for a `ps -o pid=,command=` text whose arguments
+    /// have no space: the argv of each pid is the words after it.
+    fn ps_argv(ps: &str) -> impl Fn(i32) -> Option<Vec<Vec<u8>>> + use<> {
+        let table: Vec<(i32, Vec<Vec<u8>>)> = ps
+            .lines()
+            .filter_map(|line| {
+                let mut words = line.split_whitespace();
+                let pid = words.next()?.parse().ok()?;
+                Some((pid, words.map(|w| w.as_bytes().to_vec()).collect()))
+            })
+            .collect();
+        move |pid| table.iter().find(|(p, _)| *p == pid).map(|(_, args)| args.clone())
+    }
+
     #[test]
     fn only_the_server_of_the_mount_point_is_selected() {
         let ps = "  101 /usr/local/bin/go-nfsv4 --backend fskit /tmp/a/mnt\n\
@@ -939,8 +958,26 @@ mod tests {
                   207 slicefs --json mount /tmp/a/mnt\n";
         let pts = vec!["/tmp/a/mnt".to_string(), "/private/tmp/a/mnt".to_string()];
         let names = vec!["slicefs".to_string()];
-        assert_eq!(daemons_of(ps, &pts, 206, &names), vec![201, 202, 207]);
-        assert!(daemons_of(ps, &["/nowhere".to_string()], 0, &names).is_empty());
+        assert_eq!(daemons_of(ps, &pts, 206, &names, ps_argv(ps)), vec![201, 202, 207]);
+        assert!(daemons_of(ps, &["/nowhere".to_string()], 0, &names, ps_argv(ps)).is_empty());
+    }
+
+    /// WR-02 of the Phase 61 review (R5): the mount point of a daemon is one
+    /// whole argument of its real argv, not a word of the `ps` text. The
+    /// mount point `/w/p /w/q` (with a space) finds its own daemon; `/w/q`
+    /// finds only the daemon of `/w/q`, not the daemon of `/w/p /w/q`. A pid
+    /// whose argv cannot be read is not chosen.
+    #[test]
+    fn a_mount_point_with_a_space_finds_only_its_own_daemon() {
+        let ps = "  401 slicefs mount --store /s /w/p /w/q\n\
+                  402 slicefs mount --store /t /w/q/\n\
+                  403 slicefs mount /w/q\n";
+        let argv = argv_table(&[(401, &["slicefs", "mount", "--store", "/s", "/w/p /w/q"]), (402, &["slicefs", "mount", "--store", "/t", "/w/q/"])]);
+        let names = vec!["slicefs".to_string()];
+        assert_eq!(daemons_of(ps, &["/w/p /w/q".to_string()], 0, &names, &argv), vec![401]);
+        assert_eq!(daemons_of(ps, &["/w/p /w/q/".to_string()], 0, &names, &argv), vec![401]);
+        assert_eq!(daemons_of(ps, &["/w/q".to_string()], 0, &names, &argv), vec![402]);
+        assert!(daemons_of(ps, &["/w/p".to_string()], 0, &names, &argv).is_empty());
     }
 
     /// #433: the program name of a daemon must be one of the names, as the
@@ -955,8 +992,8 @@ mod tests {
 ";
         let pts = vec!["/tmp/a/mnt".to_string()];
         let names = vec!["slicefs".to_string(), "myfs".to_string()];
-        assert_eq!(daemons_of(ps, &pts, 0, &names), vec![211, 212, 215]);
-        assert_eq!(daemons_of(ps, &pts, 0, &names[..1]), vec![215], "slicefs only");
+        assert_eq!(daemons_of(ps, &pts, 0, &names, ps_argv(ps)), vec![211, 212, 215]);
+        assert_eq!(daemons_of(ps, &pts, 0, &names[..1], ps_argv(ps)), vec![215], "slicefs only");
     }
 
     /// #433: a program that embeds SliceFS has its own name. Its mount
@@ -972,7 +1009,7 @@ mod tests {
             exe.display()
         );
         let pts = vec!["/tmp/a/mnt".to_string()];
-        assert_eq!(daemons_of(&ps, &pts, 0, &program_names()), vec![301]);
+        assert_eq!(daemons_of(&ps, &pts, 0, &program_names(), ps_argv(&ps)), vec![301]);
     }
 
     /// #433: with `--store`, the daemon is the process whose pid the mount
