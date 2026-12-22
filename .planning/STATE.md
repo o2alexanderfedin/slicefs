@@ -2,21 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
-current_phase: 61
-current_phase_name: Several mounts, part 2
-current_plan: 13
-status: executing
-stopped_at: Completed 61-13-PLAN.md
-last_updated: "2026-12-22T05:42:01.589Z"
+status: Awaiting next milestone
+stopped_at: Milestone v2.8 complete
+last_updated: "2026-12-22T08:03:01.824Z"
 last_activity: 2026-12-22
-last_activity_desc: "61-03 done: one collector per store process (R3)"
-state_head: bd35f5c89e2a3824ea197c595272d47668a4ed38
+last_activity_desc: Milestone v2.8 completed and archived
+state_head: 6d476c7b7cd982ed854a5ae0936f5c0e486bb038
 progress:
   total_phases: 6
-  completed_phases: 5
+  completed_phases: 6
   total_plans: 46
   completed_plans: 46
-  percent: 83
+  percent: 100
+current_phase: 61
 ---
 
 # Project State
@@ -26,16 +24,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-18)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 61 — Several mounts, part 2 (GC cut over all roots, crash replay, unmount and signals, root list)
+**Current focus:** Planning the next milestone (v2.8 complete 2026-12-22, not released yet)
 
 ## Current Position
 
-Phase: 61 (Several mounts, part 2) — EXECUTING
-Current Plan: 13
-Total Plans in Phase: 13
-Status: 61-01 done (tracer: gc beside two written roots on Linux, the Phase 60 guard removed, FSKit CI steps pass on a GitHub runner); 61-02 done (model, each-step and ManualClock proof with the shared writer set); 61-03 done (one collector per store process, GC beside writing roots on the ManualClock); 61-04..09 done; 61-10 done (exact FUSE-T server match, FSKit rounds of MULTI-06); 61-11 done (ctl/ of an s3:// store in the run folder, R8); 61-12 done (gc-cut.sh, the R7 proof on a folder store and on the S3 emulator; MULTI-03 complete); 61-13 (final gates) is next
-Last activity: 2026-12-22 — 61-12 done
-
+Phase: Milestone v2.8 complete
+Plan: —
+Status: Awaiting next milestone
+Last activity: 2026-12-22 — Milestone v2.8 completed and archived
 
 ## Performance Metrics
 
@@ -393,10 +389,10 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-22T05:41:59.869Z
-Stopped at: Completed 61-13-PLAN.md
+Stopped at: Phase 61 complete — all phases complete
 Resume file: None
 
 ## Operator Next Steps
 
-- Plan Phase 57 with `/gsd-plan-phase 57`. Research is likely needed (see the research flags in ROADMAP.md). To talk about the phase first, run `/gsd-discuss-phase 57`.
-- Phase 62 (#110, measurement only) is independent and can run in parallel with any phase.
+
+- Start the next milestone with /gsd-new-milestone

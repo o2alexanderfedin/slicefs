@@ -26,7 +26,7 @@
     {
       "number": "61",
       "name": "Several mounts: GC cut, crash replay, unmount and root list",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "62",
@@ -35,9 +35,9 @@
     }
   ],
   "next": {
-    "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 5 of 6 · 83% · executing"
+    "command": "/gsd-progress",
+    "label": "Show progress",
+    "reason": "Unsure of state — showing progress"
   },
-  "updated_at": "2026-12-22T03:11:55.825Z"
+  "updated_at": "2026-12-22T08:03:01.865Z"
 }
