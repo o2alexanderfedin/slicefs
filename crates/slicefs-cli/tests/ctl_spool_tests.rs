@@ -451,9 +451,13 @@ fn an_unreadable_server_lock_is_named() {
     assert_eq!(segment_listing(&store), before, "a refused command writes nothing");
     assert_eq!(list.code, Some(0), "{}", list.stderr);
     // `root list` reads the engine names: it asks no mount, so it needs no
-    // server lock and says nothing about it.
+    // server lock. E2 of Phase 61: it reads the mount locks of `ctl/` for
+    // its MOUNT column; a `ctl/` that cannot be listed gives one note with
+    // the cause, and the list itself runs.
     assert!(list.stdout.contains(&slicefs_cli::host::default_branch().unwrap()), "{}", list.stdout);
-    assert!(list.stderr.is_empty(), "{}", list.stderr);
+    let notes: Vec<&str> = list.stderr.lines().collect();
+    assert_eq!(notes.len(), 1, "{}", list.stderr);
+    assert!(notes[0].starts_with("note: the MOUNT column is empty: the mounts of this machine cannot be read: ") && notes[0].contains("Not a directory"), "{}", list.stderr);
 }
 
 // ── root commit on a mounted store ───────────────────────────────────────────
