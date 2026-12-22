@@ -4753,13 +4753,19 @@ mod join_tests {
         let old = app.journal_dir(&at, None).join(ctl::CTL_DIR);
         std::fs::create_dir_all(&old).unwrap();
         for name in [ctl::SERVER_LOCK, ctl::MOUNTED_LOCK] {
-            let file = std::fs::File::create(old.join(name)).unwrap();
+            // The lock of the older mount unlocks at its drop ([`crate::header::Flock`]):
+            // a close alone keeps the lock while a child process that another
+            // test starts holds a copy of the handle (until its exec ends).
+            let file = crate::header::Flock(std::fs::File::create(old.join(name)).unwrap());
             assert!(!ctl::check_old_place(&app, store).unwrap(), "a free {name}");
-            file.try_lock().unwrap();
+            file.0.try_lock().unwrap();
             let e = ctl::check_old_place(&app, store).unwrap_err().to_string();
             assert_eq!(e, format!("a mount of this store with no run folder (key run_dir) or by an older SliceFS runs on this machine (its control files are in {}); unmount that mount first, then mount again", old.display()));
+            // Such a copy lives over the drop.
+            let copy = file.0.try_clone().unwrap();
             drop(file);
             assert!(!ctl::check_old_place(&app, store).unwrap(), "{name} freed");
+            drop(copy);
         }
         assert!(ctl::check_old_place(&url_app(None, &local), store).unwrap(), "no run folder: the note");
         assert!(!ctl::check_old_place(&app, &dir.path().join("store")).unwrap(), "a store in a folder");
