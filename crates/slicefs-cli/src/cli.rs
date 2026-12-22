@@ -45,6 +45,18 @@ Exit status:
        lost, or no temp folder below <store>/local
   101  an internal error (a panic); Rust prints the cause";
 
+/// The exit status block of `slicefs gc --help` (clap prints it as is, after
+/// the options). `docs/user/roots.md` has the same codes.
+pub const GC_EXIT_HELP: &str = "\
+Exit status:
+  0    gc worked, and the store-index step did not fail
+  1    gc was refused or failed; or a pack does not read, or a live
+       object has no pack (run slicefs scrub). The code is 1 also
+       when the store-index step failed
+  2    the command line is wrong
+  3    the store-index step failed in a round; gc still deleted the
+       packs that it chose, and the next gc tries the index step again";
+
 /// The strategies of `--wal-strategy` and of the key `mount.wal_strategy`.
 pub const WAL_STRATEGIES: [&str; 4] = ["per-op", "flush-on-fsync", "periodic", "no-wal"];
 
@@ -505,8 +517,8 @@ pub enum Cmd {
     /// machines. Two readers of this machine stop it: a mount of a store
     /// that this release can only read, and a running `slicefs rehash` of
     /// the store. Another collector that runs makes a round
-    /// skipped, with a note; that is no error. Exit status 1 when a pack does
-    /// not read or a live object has no pack.
+    /// skipped, with a note; that is no error.
+    #[command(after_help = GC_EXIT_HELP)]
     Gc {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -1551,6 +1563,19 @@ mod tests {
         for text in ["no file names", "no paths", "no telemetry", "mounts.scope: locked-only", "--read-only", "Exit status:", "1    the path is not a SliceFS store"] {
             assert!(help.contains(text), "no {text:?} in:\n{help}");
         }
+    }
+
+    /// The help of `gc` lists the exit status 0, 1, 2 and 3, as
+    /// docs/user/roots.md does (review WR-04).
+    #[test]
+    fn gc_help_lists_each_exit_status() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd.find_subcommand_mut("gc").expect("a gc command").render_long_help().to_string();
+        for text in ["Exit status:", "\n  0    gc worked", "\n  1    gc was refused or failed", "\n  2    the command line is wrong", "\n  3    the store-index step failed"] {
+            assert!(help.contains(text), "no {text:?} in:\n{help}");
+        }
+        assert!(!help.contains("Exit status 1 when"), "{help}");
     }
 
     #[test]

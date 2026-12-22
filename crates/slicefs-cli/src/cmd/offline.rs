@@ -46,7 +46,10 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             let name_grace = config.gc.name_grace.unwrap_or(name_grace);
             let opts = gc::GcOptions { grace: Duration::from_secs(grace), name_grace: Duration::from_secs(name_grace), stay: Duration::from_secs(stay) };
             if let Err(e) = gc::run_gc(app, &store, &opts) {
-                fail(json, "gc", &e, 1);
+                // 3: the store-index step failed, the next gc tries again;
+                // 1: every other error, also damaged packs or missing live
+                // objects.
+                fail(json, "gc", &e, gc_exit_code(&*e));
             }
         }
         Cmd::Rehash { to, chunk_profile, dry_run, src, dst } => {
@@ -73,6 +76,12 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
     }
 }
 
+/// The exit status of a failed `slicefs gc`: 3 for [`gc::IndexStepFailed`],
+/// 1 for every other error.
+fn gc_exit_code(e: &(dyn std::error::Error + 'static)) -> i32 {
+    if e.downcast_ref::<gc::IndexStepFailed>().is_some() { 3 } else { 1 }
+}
+
 /// `slicefs report <store>`; `config_status` is the state of the config load.
 pub fn report(app: &App, config: &Config, store: &std::path::Path, json: bool, config_status: crate::config_file::ConfigStatus) {
     let build = slicefs::report::BuildInfo {
@@ -90,5 +99,24 @@ pub fn report(app: &App, config: &Config, store: &std::path::Path, json: bool, c
     let inputs = slicefs::report::Inputs { build: &build, probe: &probe, env: &env, branch_given: config.host.branch.is_some(), config_status: config_status.word(), clock: app.clock(), stats_limit: slicefs::report::STATS_LIMIT };
     if let Err(e) = slicefs::report::run_report(app, store, &inputs, json) {
         fail(json, "report", &e, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gc_exit_code;
+
+    /// A failed store-index step gives 3; damage and every other error give 1.
+    #[test]
+    fn gc_exit_code_tells_the_index_step_from_other_errors() {
+        let index: Box<dyn std::error::Error> = Box::new(crate::gc::IndexStepFailed::default());
+        assert_eq!(gc_exit_code(&*index), 3);
+        // gc_report fills the report of the error; the downcast still finds it.
+        let reported: Box<dyn std::error::Error> = Box::new(crate::gc::IndexStepFailed { report: "expiry: no ended ref".to_owned() });
+        assert_eq!(gc_exit_code(&*reported), 3);
+        let damage: Box<dyn std::error::Error> = "gc: 1 packs do not read and 0 live objects have no pack: run slicefs scrub".into();
+        assert_eq!(gc_exit_code(&*damage), 1);
+        let io: Box<dyn std::error::Error> = Box::new(std::io::Error::other("x"));
+        assert_eq!(gc_exit_code(&*io), 1);
     }
 }
