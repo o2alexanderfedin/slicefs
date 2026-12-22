@@ -9,7 +9,9 @@
 //!
 //! This watcher polls the kernel mount table (`getfsstat`, which never
 //! touches the FUSE mount, so it cannot hang on it). When the mount it saw is
-//! gone, it ends the `go-nfsv4` server of its own mount point with SIGKILL
+//! gone (also from the kernel list of mounts, which keeps a mount while a
+//! failed unmount of a busy volume runs: [`fsid_listed`]), it ends the
+//! `go-nfsv4` server of its own mount point with SIGKILL
 //! (it ignores SIGTERM). The channel then reaches EOF and the session ends
 //! normally. Only that server: a store process serves several roots, each
 //! with its own server child, and the end of one root must not end the
@@ -32,26 +34,73 @@ const POLL_NOT_YET: Duration = Duration::from_millis(100);
 /// True if a file system is mounted at exactly `path` (from the kernel mount
 /// table; the mount itself is not accessed).
 pub fn is_mounted(path: &Path) -> bool {
+    mounted_fsid(path).is_some()
+}
+
+/// The file system id (`f_fsid`) of a mount.
+type Fsid = [i32; 2];
+
+/// The file system id of the file system mounted at exactly `path`, from
+/// the kernel mount table (`getfsstat`; the mount itself is not accessed).
+/// `getfsstat` skips a mount while an unmount of it runs, also an unmount
+/// that then fails because the mount is busy: see [`fsid_listed`].
+fn mounted_fsid(path: &Path) -> Option<Fsid> {
     let want = path.as_os_str().as_encoded_bytes();
     // SAFETY: getfsstat with a null buffer returns the count; then it fills
-    // at most `n` entries of the buffer we give it.
+    // at most `n` entries of the buffer we give it. `fsid_t` is two i32
+    // values (its field is private in libc), so it has the size of `Fsid`.
     unsafe {
         let n = libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT);
         if n <= 0 {
-            return false;
+            return None;
         }
         let mut buf: Vec<libc::statfs> = vec![std::mem::zeroed(); n as usize + 8];
         let size = (buf.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
         let got = libc::getfsstat(buf.as_mut_ptr(), size, libc::MNT_NOWAIT);
         if got <= 0 {
-            return false;
+            return None;
         }
         buf.truncate(got as usize);
-        buf.iter().any(|s| {
-            let name = std::ffi::CStr::from_ptr(s.f_mntonname.as_ptr());
-            name.to_bytes() == want
-        })
+        buf.iter()
+            .find(|s| std::ffi::CStr::from_ptr(s.f_mntonname.as_ptr()).to_bytes() == want)
+            .map(|s| std::mem::transmute::<libc::fsid_t, Fsid>(s.f_fsid))
     }
+}
+
+/// True when the kernel list of mounts (the sysctl `vfs.generic.vfsidlist`)
+/// has the file system `id`; `None` when the sysctl fails. A mount stays in
+/// this list until its unmount has ended. `getfsstat` skips a mount while
+/// an unmount of it runs, so a soft unmount of a busy FSKit volume (it fails
+/// after about 60 ms) makes the volume look gone for that time (seen on
+/// FUSE-T 1.2.9 in Phase 64: the watcher then ended the server of a mount
+/// that stayed mounted).
+fn fsid_listed(id: Fsid) -> Option<bool> {
+    const NAME: &std::ffi::CStr = c"vfs.generic.vfsidlist";
+    // SAFETY: the first call writes only `len` (the size of the list); the
+    // second writes at most `len` bytes into the buffer of that size.
+    unsafe {
+        let mut len: libc::size_t = 0;
+        if libc::sysctlbyname(NAME.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) != 0 {
+            return None;
+        }
+        // Room for 16 more mounts, in case some mount comes between the calls.
+        let mut ids: Vec<Fsid> = vec![[0, 0]; len / std::mem::size_of::<Fsid>() + 16];
+        let mut len = ids.len() * std::mem::size_of::<Fsid>();
+        if libc::sysctlbyname(NAME.as_ptr(), ids.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) != 0 {
+            return None;
+        }
+        ids.truncate(len / std::mem::size_of::<Fsid>());
+        Some(ids.contains(&id))
+    }
+}
+
+/// The watcher's view of a volume that it saw with the id `seen`: it is
+/// still mounted when the mount table has it at its path (`by_name`), or
+/// when the kernel list of mounts still has its id (`listed`): then an
+/// unmount of it runs and can still fail. When the list cannot be read, the
+/// table alone decides.
+fn still_mounted(by_name: Option<Fsid>, seen: Option<Fsid>, listed: impl Fn(Fsid) -> Option<bool>) -> bool {
+    by_name.is_some() || seen.is_some_and(|id| listed(id) == Some(true))
 }
 
 /// PIDs of the `go-nfsv4` servers in `ps -axww -o pid=,ppid=,command=`
@@ -113,11 +162,17 @@ pub fn spawn_unmount_watcher(
     shutdown
         .spawn_loop("slicefs-unmount-watch", move |shutdown| {
             let mut seen = false;
+            let mut seen_id: Option<Fsid> = None;
             let mut on_mounted = Some(on_mounted);
             let give_up = appear_within.and_then(|d| shutdown.clock().now().checked_add(d));
             loop {
                 let stop = shutdown.is_stopped();
-                let mounted = is_mounted(&path);
+                let by_name = mounted_fsid(&path);
+                // A volume that the table does not show is gone only when the
+                // kernel list of mounts no longer has its id: a failed unmount
+                // of a busy volume hides it from the table for a moment.
+                let mounted = still_mounted(by_name, seen_id, fsid_listed);
+                seen_id = by_name.or(seen_id);
                 if mounted && let Some(f) = on_mounted.take() {
                     f();
                 }
@@ -156,6 +211,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = std::fs::canonicalize(dir.path()).unwrap();
         assert!(!is_mounted(&p));
+    }
+
+    /// The kernel list of mounts has the id of a mounted file system (the
+    /// root) and not an id that no mount has.
+    #[test]
+    fn the_kernel_list_of_mounts_has_the_id_of_the_root() {
+        let root = mounted_fsid(Path::new("/")).expect("the root is mounted");
+        assert_eq!(fsid_listed(root), Some(true));
+        assert_eq!(fsid_listed([i32::MIN, i32::MIN]), Some(false));
+    }
+
+    /// Phase 64: a volume that the mount table does not show while the
+    /// kernel list still has its id (a failed unmount of a busy volume runs)
+    /// is still mounted; it is gone only when the list no longer has the id.
+    /// With no list, the table alone decides; a volume never seen is not
+    /// mounted until the table shows it.
+    #[test]
+    fn a_volume_hidden_by_a_failed_unmount_is_still_mounted() {
+        let id: Fsid = [7, 9];
+        assert!(still_mounted(Some(id), Some(id), |_| Some(false)), "the table shows it");
+        assert!(still_mounted(None, Some(id), |x| Some(x == id)), "an unmount of it runs");
+        assert!(!still_mounted(None, Some(id), |_| Some(false)), "the unmount has ended");
+        assert!(!still_mounted(None, Some(id), |_| None), "no list: the table decides");
+        assert!(!still_mounted(None, None, |_| Some(true)), "never seen");
     }
 
     /// Pitfall 1b: of the `go-nfsv4` servers in `ps` output, only the
