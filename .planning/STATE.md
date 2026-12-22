@@ -11,9 +11,9 @@ last_activity_desc: Milestone v2.9 started
 state_head: 665fb9705cf6a4098147fc58be7272a78642606d
 progress:
   total_phases: 4
-  completed_phases: 0
-  total_plans: 3
-  completed_plans: 3
+  completed_phases: 2
+  total_plans: 4
+  completed_plans: 4
   percent: 0
 ---
 

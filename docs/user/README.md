@@ -293,3 +293,4 @@ slicefs --s3-endpoint http://127.0.0.1:7070 --s3-path-style --local-dir /var/lib
 | 0 | The command worked. |
 | 1 | The command was refused or failed. The message on stderr says why. With `--json`, the message is one JSON object `{"error": "..."}`. |
 | 2 | The command line is wrong (an unknown option, no value for a necessary argument, a necessary option that is not there, such as `--name` of `seed` and `import`, or a bad value). `slicefs scrub` also exits with 2 when it cannot run (see [scrub.md](scrub.md#exit-status)). |
+| 3 | Only `slicefs gc` uses this code. The store-index step failed, and the next gc tries the index step again. See [roots.md](roots.md#exit-status-of-slicefs-gc). |
