@@ -110,3 +110,5 @@ No gaps. The code shows each roadmap success criterion and each plan must-have, 
 
 _Verified: 2026-12-22_
 _Verifier: Claude (gsd-verifier)_
+
+> Note 2026-12-22: rows 4 and 5 check the first rule (D-01/D-02). After review WR-02/WR-03 the rule changed: exit 3 when the index step failed in any round (`index_errors > 0`); damage still wins with exit 1. The renamed test `a_run_with_a_failed_index_step_in_any_round_ends_with_the_index_error` covers the new rule (63-01-SUMMARY.md, Review fixes).

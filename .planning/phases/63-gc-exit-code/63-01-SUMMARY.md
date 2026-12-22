@@ -42,7 +42,7 @@ plan_head_after: e2af2ed463ed6ab4621350cc5219b78a3ba95e26
 
 # Phase 63 Plan 01: GC exit code Summary
 
-`slicefs gc` now exits with code 3 (typed error `gc::IndexStepFailed`) when no round of the run built the store index and the index step of the last round failed. It still prints the expiry, round, `store index:` and disk-usage lines first. Damaged packs and missing live objects still win with code 1. The engine and the mount collector did not change.
+`slicefs gc` now exits with code 3 (typed error `gc::IndexStepFailed`) when the index step failed in any round of the run (rule changed after review WR-02/WR-03; see "Review fixes"). It still prints the expiry, round, `store index:` and disk-usage lines first. Damaged packs and missing live objects still win with code 1. The engine and the mount collector did not change.
 
 ## Tasks
 

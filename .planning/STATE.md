@@ -297,7 +297,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 61]: 61-11: ctl/ of an s3:// store is <run_dir>/store-<digest of location and endpoint>/ctl; key run_dir (SLICEFS_RUN_DIR, no flag), default XDG_STATE_HOME/slicefs else HOME/.local/state/slicefs; with none the v2.7.0 place and a note; a live lock in the old place refuses
 - [Phase 61]: 61-12: R7 state made as A writes+fsyncs+deletes+commits p.bin (a pack no commit names), B writes the same bytes uncommitted (a sibling hit); packs reach the store only at a commit in this build; a test never kills a gc that cannot prove a lease dead
 - [Phase 61]: 61-13: origin/develop merged into the phase branch before the final gates
-- [Phase 63]: slicefs gc exits 3 only when the summed index state is Failed; damage wins with exit 1
+- [Phase 63]: slicefs gc exits 3 when the index step failed in any round (index_errors > 0, rule after review WR-02/WR-03); damage wins with exit 1
 
 ### Pending Todos
 
