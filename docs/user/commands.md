@@ -809,8 +809,7 @@ name. Then collector rounds: the packs that no ref and no lease reaches are dele
 of a pack that is one fifth dead is copied, and small packs are put together. The command takes no
 lock: it is safe beside mounts of this and of other machines. Two readers of this machine stop it: a
 mount of a store that this release can only read, and a running `slicefs rehash` of the store.
-Another collector that runs makes a round skipped, with a note; that is no error. Exit status 1 when
-a pack does not read or a live object has no pack.
+Another collector that runs makes a round skipped, with a note; that is no error.
 
 Usage: slicefs gc [OPTIONS] <STORE>
 
@@ -897,6 +896,15 @@ Options:
 
   -h, --help
           Print help (see a summary with '-h')
+
+Exit status:
+  0    gc worked, and the store-index step did not fail
+  1    gc was refused or failed; or a pack does not read, or a live
+       object has no pack (run slicefs scrub). The code is 1 also
+       when the store-index step failed
+  2    the command line is wrong
+  3    the store-index step failed in a round; gc still deleted the
+       packs that it chose, and the next gc tries the index step again
 ```
 
 ## slicefs rehash
