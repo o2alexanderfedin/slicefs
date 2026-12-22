@@ -40,9 +40,9 @@ estimate:
 actuals:
   tokens: 9000
   tasks: 3
-  commits: 4
+  commits: 6
 plan_head_before: bf67eba121f866de1cdd75c66a46c64c9eea0a12
-plan_head_after: 665fb9705cf6a4098147fc58be7272a78642606d
+plan_head_after: 263e84ee8a4215ed1bf5e160676d3e401b0c126d
 ---
 
 # Phase 64 Plan 03: FSKit check of the unmount limit, and the user docs Summary
@@ -57,6 +57,7 @@ On macOS FSKit, a busy joined mount now ends after the unmount limit through the
 | 1 | FSKit round 8 as the mode `signal-limit`, its CI step | 4e34f841 |
 | 2 | Help of mount, commands.md, config.md | f26bdb46 |
 | 3 | troubleshooting.md + F55, README.md, install.md | 665fb970 |
+| fix | The limit sentences of the guide README come before the later-mount sentence | 263e84ee |
 
 ## The FSKit bug, and its cure (commit aeae9733)
 
@@ -123,6 +124,7 @@ Tests: `fuset_watch::tests::the_kernel_list_of_mounts_has_the_id_of_the_root` (r
 - **ADR 0002 is not changed.** docs/design/adr/0002-composition-root.md already lacks `run_dir` in its key table; docs/user/config.md is the reference of the keys.
 - **#608 is fixed by this phase** (a busy mount in Docker now gets its last commit within the 10 s stop timeout). It is not closed here; install.md keeps the link as the issue of the old behavior.
 - **Flake rule:** the watcher bug was seen in the first FSKit run and is fixed in this plan (aeae9733), with the cause measured. No GitHub issue was filed: the fix is in this branch, and this agent must not push. The orchestrator can file one if the owner wants the old `slicefs unmount` effect tracked for v2.8.0 notes.
+- **Open item, checked by hand: the stop workers still read the bare mount table.** On macOS, `unmount::in_mount_table` is still `getfsstat` only. `unmount_or_gone_within` counts `Some(false)` as unmounted, and `force_after_limit` calls `end_own_server` only on `Some(true)`. Round 8 cannot hit the hidden-mount window there, because only the store process unmounts B, and each read comes after its own `umount` returned. A second unmounter of the same mount could open the window (for example a signal to the whole process group). I checked that case by hand: round 8 with `kill -TERM "$PA" "$PB"` together, 3 runs under `timeout 120`: each run PASS, B status 0, A ended in 2811, 2818 and 2813 ms, one late line, no mount point left, `mount | grep scratchpad/work` empty. Not changed in this plan; a later change can use the fsid rule of the watcher in `in_mount_table` too.
 - Coverage: not measured. `mounted_fsid`, `fsid_listed` and `still_mounted` have unit tests; the watcher loop change has no unit test of its own (it runs in the FSKit check).
 
 ## Known Stubs
@@ -135,7 +137,7 @@ None. T-64-10: `docs-check.py pages` ok; the docs use placeholders in angle brac
 
 ## Self-Check: PASSED
 
-- FOUND: commits aeae9733, 4e34f841, f26bdb46, 665fb970 in HEAD; 4 commits from the ledger bf67eba1
+- FOUND: commits aeae9733, 4e34f841, f26bdb46, 665fb970, 263e84ee in HEAD; 6 commits from the ledger bf67eba1 (the summary commit 2278ce70 included)
 - FOUND: scripts/macos-mount-test/multi-mount.sh (`signal-busy-limit`), docs/user/config.md (`mount.unmount_limit`), docs/user/troubleshooting.facts (`| F55 ` once), crates/slicefs/src/fuset_watch.rs (`fn fsid_listed`)
 
 ## State updates
