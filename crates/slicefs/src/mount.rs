@@ -1523,8 +1523,12 @@ pub(crate) fn start_in<A: MountServices>(
     // renew thread above is what lets a round end. One thread per store
     // process (R3): the first writable root of the host starts it, a later
     // one only uses it (its store is dropped).
+    // IN-03 of the Phase 61 review: the collector of the host serves every
+    // root of the store process, so a joined root does not give it its own
+    // sink (that one tags each line with the mount point of the root).
+    let gc_sink = if ctl.is_some() && !own_host { crate::lease::stderr_sink() } else { args.lease.sink.clone() };
     let collector = collector_store.map(|store| {
-        let start = || crate::collector::CollectorThread::start_with(app.collector(), store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(readers_check(app, store_path)));
+        let start = || crate::collector::CollectorThread::start_with(app.collector(), store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), gc_sink, Some(readers_check(app, store_path)));
         match &ctl {
             Some(host) => RootCollector::Host(host.use_collector(start)),
             None => RootCollector::Own(start()),
