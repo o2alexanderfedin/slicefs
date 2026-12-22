@@ -1768,7 +1768,7 @@ pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps n
 /// often it looks for a new commit (see [`crate::follow`]). The store opens go
 /// through `app`.
 pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json, record_pid, config: _ } = opts;
+    let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json, record_pid, config } = opts;
     let (store_path, mountpoint, json) = (store.as_path(), mountpoint.as_path(), *json);
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
     let mmap_threshold = crate::alloc_tune::tune_at_start();
@@ -1939,24 +1939,39 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // the session would wait for it forever: no final commit, and the lease
     // stays (#606). The store process does the same for each joined root
     // (PD-09 of Phase 60).
-    // E3 of Phase 61: the stop gives the busy mount points; the own mount
-    // point counts as done when its session has ended (the store process
-    // then serves only joined mounts), or when it is not mounted any more.
+    // Phase 64 (D-01, in place of E3 of Phase 61): each mount unmounts on
+    // its own thread; a mount that is still busy at the limit of the Config
+    // (`mount.unmount_limit`, default 5 s) is named on a line of its own,
+    // then its session is stopped and the step after the limit runs. The
+    // own mount point counts as done when its session has ended (the store
+    // process then serves only joined mounts), or when it is not mounted any
+    // more. Each line is printed before the session stop that can end the
+    // process: nothing waits for the stop thread.
     let own_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let mp = mountpoint.to_path_buf();
         let stop = session_stop.clone();
         let host = started.host().cloned();
         let own_ended = Arc::clone(&own_ended);
-        let on_stop = move |_| {
+        let clock = started.fs.clock();
+        let limit = unmount_limit(config);
+        let on_stop = move |sig| {
+            eprintln!("{}", crate::signals::stop_text(sig, &[]));
             // WR-04: no root joins after the signal; a join that is still in
             // its start ends when its start ends.
-            let own = (!own_ended.load(std::sync::atomic::Ordering::SeqCst)).then_some((mp.as_path(), &stop));
-            let stopped = crate::store_host::signal_stop(host.as_ref(), own, &unmount_or_gone);
+            let own = (!own_ended.load(std::sync::atomic::Ordering::SeqCst)).then(|| (mp.clone(), stop.clone()));
+            let ops = crate::store_host::StopOps {
+                unmount: Arc::new(|mp, _left| unmount_or_gone(mp)),
+                force: Arc::new(|mp, _left| {
+                    let _ = crate::unmount::try_force_unmount(mp);
+                }),
+                late: Arc::new(move |mp| eprintln!("{}", crate::signals::late_text(sig, mp, limit))),
+            };
+            let times = crate::store_host::StopTimes::with_limit(limit);
+            let stopped = crate::store_host::signal_stop(host.as_ref(), own, &ops, &clock, times);
             if stopped.starting > 0 {
                 eprintln!("[{}] the store process stops; {} mount(s) that are still starting end when their start ends", ts(), stopped.starting);
             }
-            stopped.busy
         };
         if let Err(e) = crate::signals::install(on_stop) {
             eprintln!("[{}] WARNING: no signal handlers ({e}); stop the mount with `slicefs unmount`", ts());
@@ -2030,6 +2045,13 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // A failed final commit keeps every step above (the ref stays, the
     // lines are printed), and the process exits with code 1.
     report.result()
+}
+
+/// The time that each mount has at the first stop signal to unmount before
+/// its FUSE session is stopped: `mount.unmount_limit` of `config`, else
+/// [`crate::store_host::UNMOUNT_LIMIT`] (D-03 of Phase 64).
+pub(crate) fn unmount_limit(config: &crate::Config) -> Duration {
+    config.mount.unmount_limit.map_or(crate::store_host::UNMOUNT_LIMIT, Duration::from_secs)
 }
 
 /// The unmount of a mount point at a signal: a soft unmount, or a mount
@@ -2296,8 +2318,11 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
     let stop_point = mountpoint.clone();
     let joined = crate::ctl::join(app, &opts.store, &mountpoint, root, wire(store_options(opts), true), move |_, lines| {
         print_lines(lines);
-        let busy = move |_| if unmount_or_gone(&stop_point) { Vec::new() } else { vec![stop_point.clone()] };
-        if let Err(e) = crate::signals::install(busy) {
+        let on_stop = move |sig| {
+            let busy = if unmount_or_gone(&stop_point) { Vec::new() } else { vec![stop_point.clone()] };
+            eprintln!("{}", crate::signals::stop_text(sig, &busy));
+        };
+        if let Err(e) = crate::signals::install(on_stop) {
             eprintln!("[{}] WARNING: no signal handlers ({e}); stop the mount with `slicefs unmount`", ts());
         }
     })?;
@@ -2715,6 +2740,15 @@ mod tests {
         meta.link(1, "hello.txt", ino).unwrap();
         meta.commit().unwrap();
         meta.shutdown_wal().unwrap();
+    }
+
+    /// D-03 of Phase 64: the unmount limit of the signal stop comes from the
+    /// Config: 5 s by default, else `mount.unmount_limit` in seconds.
+    #[test]
+    fn the_unmount_limit_comes_from_the_config() {
+        assert_eq!(unmount_limit(&crate::Config::default()), Duration::from_secs(5));
+        let config = crate::Config::builder().mount_unmount_limit(9u64).build().unwrap();
+        assert_eq!(unmount_limit(&config), Duration::from_secs(9));
     }
 
     #[test]
