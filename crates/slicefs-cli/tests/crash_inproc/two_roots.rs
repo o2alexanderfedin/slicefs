@@ -1,7 +1,10 @@
-//! Two roots of one crashed store process (MULTI-04, plan 61-04).
+//! Two writers of one crashed `App` (MULTI-04, plan 61-04).
 //!
 //! Host A has two mount-lite roots, the branches `crash` and `crash-b`, on one
-//! `App` and one fault: one halt stops both, as a crash of the store process.
+//! `App` and one fault: one halt stops both. This is not a store process: it
+//! has no `StoreHost`, no join, no shared sibling set and no shared collector
+//! (IN-06 of the Phase 61 review). The replay of a joined root after a crash
+//! of a real store process is in `multi-mount.sh` step 6 (Linux).
 //! Each root writes its own files (some fsynced, none committed) with its own
 //! model journal. After the halt the disk of A moves to host B, which mounts
 //! each root in turn with the real `mount::start`: each root replays its own
@@ -140,7 +143,7 @@ pub fn round(seed: u64, gc_between: bool) -> TwoSeen {
         load(a, seed, &root_ops(seed, r.n), &path);
         journals.push(journal::parse(&std::fs::read_to_string(&path).unwrap()).unwrap());
     }
-    // The crash of the store process: one halt stops both roots.
+    // The crash of host A: one halt stops both roots.
     fault.fire("two-roots");
     clock.advance(Duration::ZERO);
     let app_b = hosts::app(&clock, 0xb2, None);

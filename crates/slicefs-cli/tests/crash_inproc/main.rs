@@ -667,8 +667,11 @@ fn a_seed_replays_the_same_round() {
     }
 }
 
-/// MULTI-04 (61-04): host A is a store process with two roots, `crash` and
-/// `crash-b`, that one halt stops. Host B mounts `crash-b`, then `crash`:
+/// MULTI-04 (61-04): host A has two writers of one `App`, the roots `crash`
+/// and `crash-b`, that one halt stops. It is not a store process (no
+/// `StoreHost`, no join; IN-06 of the Phase 61 review): the replay of a joined
+/// root after a crash of a store process is in `multi-mount.sh` step 6
+/// (Linux). Host B mounts `crash-b`, then `crash`, each alone:
 /// each mount has one Replayed line, which names its own branch, and none
 /// of the other; its tree passes the check of its own journal and has no
 /// file of the other root. One round for each seed of `two_roots::SEEDS`.
