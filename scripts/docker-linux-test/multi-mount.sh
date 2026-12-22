@@ -77,11 +77,18 @@
 #    the store process with status 0; its log has the line of the signal; no
 #    branch keeps a writer; each root alone again replays nothing and reads
 #    its file. signal-after-first-ended: after `slicefs unmount <A>`, a
-#    signal to the store process names no busy mount point and ends B with
-#    its final commit. signal-busy-named: a process in B keeps B busy; the
-#    signal names B and A ends; a second signal exits at once (143); B
-#    replays its write log at its next mount. signal-to-joined-client: a
-#    signal to client B ends only B; A still reads and writes.
+#    signal to the store process names no busy or late mount point and ends
+#    B with its final commit. signal-busy-limit (Phase 64, D-01): with
+#    mount.unmount_limit 2 s and a process with a file open in B, SIGTERM
+#    ends A at once and B after the limit: the log names B on its own line,
+#    the store process exits with status 0 in 2 to 10 s, the mount table of
+#    this shell has neither mount point right after the exit (no dead mount
+#    point: the lazy unmount ran before the exit), no branch keeps a writer,
+#    and both roots have their final commit. second-signal-during-limit
+#    (D-06): with a limit of 60 s, a second SIGTERM while B waits for its
+#    limit exits at once (143); B replays its write log at its next mount.
+#    signal-to-joined-client: a signal to client B ends only B; A still
+#    reads and writes.
 # 9. A mount point with a space, with no --store (review WR-02 of Phase 61).
 #    The store mounts at "$R/p $R/q" (a folder "p " in $R, then the path of
 #    $R/q under it), a second store at $R/q. `slicefs unmount $R/q` with no
@@ -121,6 +128,12 @@ wait_gone(){ for i in $(seq 20); do mountpoint -q "$1" || return 0; sleep .5; do
 wait_line(){ local name=$1 log=$2 line=$3
   for i in $(seq 10); do grep -qx -- "$line" $log && { echo "  $name: ok"; return; }; sleep .5; done
   fail "$name (no line '$line' after 5 s)"; cat $log; }
+# no_table_entry NAME DIR...: no line of /proc/self/mountinfo has DIR as its
+# mount point (field 5), read once with no wait. `mountpoint -q` is no proof
+# here: on a dead FUSE mount its stat fails, so it says "no mount point".
+no_table_entry(){ local name=$1 d left=; shift
+  for d in "$@"; do awk -v d="$d" '$5 == d { found = 1 } END { exit !found }' /proc/self/mountinfo && left="$left $d"; done
+  if [ -z "$left" ]; then echo "  $name: ok"; else fail "$name (still in the mount table:$left)"; grep -F " $R/" /proc/self/mountinfo; fi; }
 # fuse_fds PID: the count of /dev/fuse links in /proc/PID/fd.
 fuse_fds(){ local n=0 l; for f in /proc/$1/fd/*; do l=$(readlink "$f" 2>/dev/null) && [ "$l" = /dev/fuse ] && n=$((n + 1)); done; echo $n; }
 sum(){ sha256sum < "$1" | cut -d' ' -f1; }
@@ -516,25 +529,52 @@ if kill -0 $PA 2>/dev/null; then echo "  first-ended-store-lives: ok"; else fail
 kill -TERM $PA
 ended $PB 30 first-ended-b-exit; PB=
 ended $PA 30 first-ended-a-exit; PA=
-if grep -q 'unmount failed\|are busy' $R/sig-first-a.log; then fail signal-after-first-ended; grep 'Signal' $R/sig-first-a.log; else echo "  signal-after-first-ended: ok"; fi
+if grep -q 'unmount failed\|are busy\|did not unmount in' $R/sig-first-a.log; then fail signal-after-first-ended; grep 'Signal' $R/sig-first-a.log; else echo "  signal-after-first-ended: ok"; fi
 wait_gone $R/b
 alone first-ended-b-final b2 b $R/sig-first-b.src no
-# signal-busy-named: a process in B keeps B busy.
-sig_mounts sig-busy
-step busy-b-write 30 bash -c "head -c 300000 /dev/urandom > $R/sig-busy-b.src && dd if=$R/sig-busy-b.src of=$R/b/sig-b.bin conv=fsync status=none"
-(cd $R/b && exec sleep 60) &
+# signal-busy-limit (Phase 64, D-01, D-09): a process with a file open in B
+# keeps B busy; B is stopped after the limit of 2 s.
+export SLICEFS_MOUNT_UNMOUNT_LIMIT=2
+sig_mounts sig-limit
+unset SLICEFS_MOUNT_UNMOUNT_LIMIT
+step limit-a-write 10 bash -c "head -c 300000 /dev/urandom > $R/sig-limit-a.src && cp $R/sig-limit-a.src $R/a/sig-a.bin"
+step limit-b-write 30 bash -c "head -c 300000 /dev/urandom > $R/sig-limit-b.src && dd if=$R/sig-limit-b.src of=$R/b/sig-b.bin conv=fsync status=none"
+(cd $R/b && exec 3<$R/b/sig-b.bin && exec sleep 60) &
+PH=$!
+T0=$(date +%s%N)
+kill -TERM $PA
+ended $PB 20 limit-b-client-exit; PB=
+ended $PA 20 limit-a-exit; PA=
+MS=$(( ($(date +%s%N) - T0) / 1000000 ))
+no_table_entry limit-no-mount-left $R/a $R/b
+echo "  limit stop time: $MS ms (signal to the end of A)"
+if [ $MS -ge 2000 ] && [ $MS -le 10000 ]; then echo "  limit-stop-time: ok"; else fail "limit-stop-time ($MS ms, want 2000-10000)"; fi
+if grep -qx "Signal 15: unmount, then a final commit." $R/sig-limit-a.log; then echo "  limit-signal-line: ok"; else fail limit-signal-line; cat $R/sig-limit-a.log; fi
+if grep -qF "Signal 15: $R/b did not unmount in 2 s." $R/sig-limit-a.log; then echo "  signal-busy-limit: ok"; else fail signal-busy-limit; cat $R/sig-limit-a.log; fi
+n=$(grep -cF 'did not unmount in' $R/sig-limit-a.log); if [ "$n" = 1 ]; then echo "  limit-one-late-line: ok"; else fail "limit-one-late-line ($n lines)"; fi
+wait_gone $R/a; wait_gone $R/b
+kill -9 $PH 2>/dev/null; wait $PH 2>/dev/null; PH=
+w=$(writers); if [ "$w" = 0 ]; then echo "  limit-no-writer: ok"; else fail "limit-no-writer ($w)"; fi
+alone limit-final-commit-a main a $R/sig-limit-a.src no
+alone limit-final-commit-b b2 b $R/sig-limit-b.src no
+# second-signal-during-limit (D-06): a second signal while B waits for its
+# limit of 60 s exits at once, with no final commit.
+export SLICEFS_MOUNT_UNMOUNT_LIMIT=60
+sig_mounts sig-second
+unset SLICEFS_MOUNT_UNMOUNT_LIMIT
+step second-b-write 30 bash -c "head -c 300000 /dev/urandom > $R/sig-second-b.src && dd if=$R/sig-second-b.src of=$R/b/sig-b.bin conv=fsync status=none"
+(cd $R/b && exec 3<$R/b/sig-b.bin && exec sleep 60) &
 PH=$!
 kill -TERM $PA
-for i in $(seq 20); do grep -q "these mount points are busy: $R/b\." $R/sig-busy-a.log && break; sleep .5; done
-if grep -q "these mount points are busy: $R/b\." $R/sig-busy-a.log; then echo "  signal-busy-named: ok"; else fail signal-busy-named; cat $R/sig-busy-a.log; fi
 wait_gone $R/a
+if kill -0 $PA 2>/dev/null; then echo "  second-store-waits-for-b: ok"; else fail second-store-waits-for-b; fi
 kill -TERM $PA
 ended $PA 10 second-signal-exits-at-once 143; PA=
-kill -9 $PH; wait $PH 2>/dev/null; PH=
+kill -9 $PH 2>/dev/null; wait $PH 2>/dev/null; PH=
 umount -l $R/b 2>/dev/null
-ended $PB 10 busy-b-client-ends nz; PB=
+ended $PB 10 second-b-client-ends nz; PB=
 wait_gone $R/b
-alone second-signal-no-final-commit b2 b $R/sig-busy-b.src yes
+alone second-signal-no-final-commit b2 b $R/sig-second-b.src yes
 # signal-to-joined-client: a signal to client B ends only B.
 sig_mounts sig-client
 kill -TERM $PB
