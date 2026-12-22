@@ -1166,6 +1166,9 @@ pub(crate) fn start_in<A: MountServices>(
     let mut fixed = false;
     // The kind of the ref that the mount opens, for its record (PD-05).
     let mut ref_kind = crate::ctl::RefKindWord::Branch;
+    // E4 of Phase 61 (#740): the branch of this mount has no commit yet; the
+    // start makes its first commit below.
+    let mut new_branch = false;
     // `--tar`: the file system of the tar view (no tree file system is served).
     let mut tar: Option<crate::tar::mount::TarViewFs> = None;
     let mut temp: Option<metadata::names::RefInfo> = None;
@@ -1332,7 +1335,8 @@ pub(crate) fn start_in<A: MountServices>(
                 }
                 // A branch with no commit is new: it gets the note of a new
                 // branch, which each of its commits copies.
-                let note = if state.head.is_none() { new_branch_note(&branch)? } else { state.note.clone() };
+                new_branch = state.head.is_none();
+                let note = if new_branch { new_branch_note(&branch)? } else { state.note.clone() };
                 let meta = open_meta(store_path, &io, &log, state.head, note, opened.header.as_ref(), wal_config, state.last)?;
                 reader_lock = None;
                 (meta, io, true, Some((branch, renew)))
@@ -1450,6 +1454,18 @@ pub(crate) fn start_in<A: MountServices>(
         }
     }
     let fs = Arc::new(fs);
+
+    // E4 of Phase 61 (#740): a branch with no commit gets its first commit
+    // now, with the empty root directory that the mount shows and the note of
+    // a new branch, before any thread, the entry in the host or the answer to
+    // a join: from here on the branch is a ref, so `root list` shows it and
+    // `root commit` finds it. The commit runs after the lease of the branch
+    // is taken (the open above). A start that fails after this commit leaves
+    // the branch with this one commit. No line goes to `out`.
+    if new_branch {
+        let head = fs.hold_head();
+        crate::commit_timer::commit_now(&fs, &fs.commit_gate(), None, &head).map_err(|e| format!("the first commit of the new branch failed: {e}"))?;
+    }
 
     // The dirty-data flusher (Phase 20). Not on a read-only mount.
     // The clone is for the stop after mount() returns.
@@ -4353,5 +4369,48 @@ mod join_tests {
         assert_eq!(take_lines(&kept), vec![out("Compression of new data: zstd default level (the engine has no setting for none).")]);
         destroy(&won);
         won.stop();
+    }
+
+    /// The commits of the ref `name`, newest first.
+    fn log_of(app: &crate::App, store: &Path, name: &str) -> Vec<(slicefs_traits::key::ObjectKey, metadata::commit::Commit)> {
+        let refs = crate::open::ref_map(app, store).unwrap();
+        let info = refs.resolve(name, |_| true).unwrap();
+        let mut commits = Vec::new();
+        refs.log(&info, &mut |item| {
+            if let metadata::names::LogItem::Commit(key, c) = item {
+                commits.push((key, c));
+            }
+            Ok(true)
+        })
+        .unwrap();
+        commits
+    }
+
+    /// E4 of Phase 61 (#740): [`start`] of a branch with no commit makes the
+    /// first commit of the branch before it returns: the branch is a ref at
+    /// once, its one commit has the empty root directory of the mount and no
+    /// parent. A branch that has a commit gets no new commit at the start.
+    #[test]
+    fn a_mount_of_a_new_branch_commits_its_empty_root() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let s = start(&app, &store, &StartArgs { branch: Some("fresh".into()), ..StartArgs::default() }, None).expect("a mount of a new branch");
+        let commits = log_of(&app, &store, "fresh");
+        assert_eq!(commits.len(), 1, "one commit, made by the start");
+        let (key, first) = &commits[0];
+        assert!(first.parents.is_empty() && first.message.is_none(), "{first:?}");
+        assert_eq!(head(&app, &store, "fresh"), key.to_hex(), "the head is the first commit");
+        assert_eq!(s.fs.meta().current_root(), Some(first.tree), "the tree of the head is the tree of the mount");
+        assert!(s.fs.meta().dir_is_empty(1).unwrap(), "an empty root directory");
+        assert!(!s.fs.meta().has_uncommitted_changes(), "nothing is left to commit");
+        destroy(&s);
+        s.stop();
+
+        let before = head(&app, &store, "a");
+        let s = start(&app, &store, &StartArgs { branch: Some("a".into()), ..StartArgs::default() }, None).expect("a mount of a branch with a commit");
+        assert_eq!(head(&app, &store, "a"), before, "no commit at the start");
+        assert_eq!(log_of(&app, &store, "a").len(), log_of(&app, &store, "base").len(), "the clone has only the commits of base");
+        destroy(&s);
+        s.stop();
     }
 }

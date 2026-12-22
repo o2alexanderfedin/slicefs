@@ -1912,4 +1912,37 @@ mod tests {
         assert_eq!(err, (true, ctl::no_more_mounts(&store)));
         end(s);
     }
+
+    /// E4 of Phase 61 (#740): a joined root of a new branch is a ref right
+    /// after its start, with no move of the clock (its commit timer waits
+    /// far beyond the test): the ref map has it, a `root commit` request that
+    /// names it commits it, and its log has the first commit of the start and
+    /// the commit of the request.
+    #[test]
+    fn a_new_branch_is_a_ref_at_once() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().unwrap();
+        let args = StartArgs { commit_interval_secs: 3600, ..branch("fresh") };
+        let f = start_in(&app, &store, &args, None, HostRole::Joined(&host), &crate::mount::print_sink()).expect("the joined root of a new branch");
+        let refs = crate::open::ref_map(&app, &store).unwrap();
+        assert!(refs.resolve("fresh", |k| k == metadata::names::RefKind::Branch).is_ok(), "fresh is a ref at once");
+        write_file(&f.fs, "one.txt", b"1");
+        let op = Op::Commit { sel: Some("fresh".into()), message: Some("first-request".into()), snapshot: false, name: None };
+        assert!(matches!(send(&app, &store, op), Ok(ctl::Reply::Committed { new: true, .. })), "the commit request of fresh");
+        let refs = crate::open::ref_map(&app, &store).unwrap();
+        let info = refs.resolve("fresh", |k| k == metadata::names::RefKind::Branch).unwrap();
+        let mut messages = Vec::new();
+        refs.log(&info, &mut |item| {
+            if let metadata::names::LogItem::Commit(_, c) = item {
+                messages.push(c.message);
+            }
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(messages, vec![Some("first-request".to_owned()), None], "the commit of the request on the first commit");
+        end(f);
+        end(a);
+    }
 }

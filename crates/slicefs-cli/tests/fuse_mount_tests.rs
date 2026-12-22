@@ -649,8 +649,8 @@ fn two_roots_of_one_store_share_one_process() {
         return;
     }
     let (dir, store, mp) = setup();
-    // b2 is a clone of the tag, so it is a ref before the mount: a branch
-    // that a mount makes is not a ref until its first commit (#740).
+    // b2 is a clone of the tag, so the mount of b2 starts with the seed of
+    // base.
     slicefs_cli::roots::clone(&app(), &store, "base", Some("b2"), metadata::names::RefKind::Branch, false).unwrap();
     let a = mount(&store, &mp, 1);
     let mp_b = dir.path().join("mnt-b");

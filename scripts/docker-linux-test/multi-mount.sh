@@ -2,9 +2,9 @@
 # Check of several mounts of one store through the Linux kernel (Phase 60,
 # MULTI-01), inside the container only. Usage: multi-mount.sh <slicefs-binary>
 # 1. Mount A (branch main) is the first mount of the store: its process is the
-#    store process. Mount B (branch b2, a clone of the tag base, so it is a
-#    ref that `root commit` can name) is a later `slicefs mount` of the
-#    same store: it joins the store process. Process A holds at least two
+#    store process. Mount B (branch b2, a clone of the tag base, so B starts
+#    with the seed file of base) is a later `slicefs mount` of the same
+#    store: it joins the store process. Process A holds at least two
 #    /dev/fuse descriptors, process B holds none and still runs.
 # 2. A small file and an 8 MiB file of random bytes go into each mount. Each
 #    mount reads back its own files (sha256), and does not show the files of
@@ -19,6 +19,10 @@
 #    A; a mount of the tag base joins, reads the seed file and refuses a
 #    write; `root commit` with no ref is refused and asks for the ref, and
 #    `root commit <store> b2 -m <msg>` commits b2 (root log shows it).
+#    new-branch-is-a-ref (plan 61-07, E4): a joined mount of the new branch
+#    b9 (no clone first) makes the first commit of b9 at its start; before
+#    any timed commit, `root list` shows b9, `root commit <store> b9 -m
+#    <msg>` exits 0 and `root log` of b9 shows the message.
 # 2d. Stored once (plan 60-06): after A commits a 16 MiB file, B writes the
 #    same bytes and commits; the pack bytes grow by less than 1 MiB.
 # 5 (a). GC beside two written roots (plan 61-01, E1): A writes and commits an
@@ -73,10 +77,10 @@
 . "$(dirname "$0")/seed-flow.sh"
 export SLICEFS_BRANCH=main
 B=$1; R=/tmp/multi-mount; rm -rf $R; mkdir -p $R/src $R/a $R/b; echo seed-file > $R/src/seed.txt
-F=0; PA=; PB=; PR=; PT=; PR2=; PW=; PH=
+F=0; PA=; PB=; PR=; PT=; PR2=; PW=; PH=; PN=
 # On each exit (also after a failed step), stop a process that still runs and
 # remove its mount.
-trap '[ -n "$PH" ] && kill -9 $PH 2>/dev/null; [ -n "$PW" ] && kill -9 $PW 2>/dev/null; [ -n "$PR2" ] && kill -9 $PR2 2>/dev/null; umount -l $R/ro2 2>/dev/null; [ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; [ -n "$PT" ] && kill -9 $PT 2>/dev/null; umount -l $R/tag 2>/dev/null; umount -l $R/c2 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
+trap '[ -n "$PN" ] && kill -9 $PN 2>/dev/null; umount -l $R/b9 2>/dev/null; [ -n "$PH" ] && kill -9 $PH 2>/dev/null; [ -n "$PW" ] && kill -9 $PW 2>/dev/null; [ -n "$PR2" ] && kill -9 $PR2 2>/dev/null; umount -l $R/ro2 2>/dev/null; [ -n "$PA" ] && kill -9 $PA 2>/dev/null; [ -n "$PB" ] && kill -9 $PB 2>/dev/null; [ -n "$PR" ] && kill -9 $PR 2>/dev/null; [ -n "$PT" ] && kill -9 $PT 2>/dev/null; umount -l $R/tag 2>/dev/null; umount -l $R/c2 2>/dev/null; umount -l $R/ro 2>/dev/null; umount -l $R/c 2>/dev/null; umount -l $R/b 2>/dev/null; umount -l $R/a 2>/dev/null' EXIT
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >/dev/null 2>&1; then echo "  $n: ok"; else echo "  $n: FAIL"; F=1; fi; }
 fail(){ echo "  $1: FAIL"; F=1; }
@@ -175,6 +179,20 @@ timeout -s KILL 20 $B root commit $R/store -m no-ref </dev/null > $R/commit-nore
 if [ $rc = 1 ] && grep -q "several roots of $R/store are mounted; give the ref: slicefs root commit $R/store REF" $R/commit-noref.log; then echo "  commit-no-ref-refused: ok"; else fail "commit-no-ref-refused (status $rc)"; cat $R/commit-noref.log; fi
 if timeout -s KILL 20 $B root commit $R/store b2 -m commit-of-b2 </dev/null > $R/commit-b2.log 2>&1; then echo "  commit-b2: ok"; else fail commit-b2; cat $R/commit-b2.log; fi
 if timeout -s KILL 20 $B root log $R/store b2 </dev/null 2>&1 | grep -q commit-of-b2; then echo "  log-b2: ok"; else fail log-b2; fi
+# E4 (plan 61-07): a mount of a new branch makes its first commit at once.
+# All three steps run right after the mount, long before the first timed
+# commit (30 s).
+mkdir -p $R/b9
+SLICEFS_BRANCH=b9 $B mount --store $R/store $R/b9 </dev/null > $R/b9.log 2>&1 &
+PN=$!
+wait_mounted $R/b9 $R/b9.log
+if timeout -s KILL 20 $B root list $R/store </dev/null 2>&1 | awk '$2 == "branch" && $3 == "b9" { n++ } END { exit n != 1 }'; then echo "  new-branch-is-a-ref: ok"; else fail new-branch-is-a-ref; timeout -s KILL 20 $B root list $R/store </dev/null 2>&1; fi
+step b9-write 10 bash -c "echo b9-file > $R/b9/b9.txt"
+if timeout -s KILL 20 $B root commit $R/store b9 -m first-request </dev/null > $R/commit-b9.log 2>&1; then echo "  new-branch-commit: ok"; else fail new-branch-commit; cat $R/commit-b9.log; fi
+if timeout -s KILL 20 $B root log $R/store b9 </dev/null 2>&1 | grep -q first-request; then echo "  new-branch-log: ok"; else fail new-branch-log; fi
+step b9-unmount-store 15 $B unmount --store $R/store $R/b9
+wait_exit $PN 10 b9; PN=
+wait_gone $R/b9
 
 # 2d. Stored once (plan 60-06, MULTI-01, D4(c)): A writes a 16 MiB file of
 # random bytes and commits it, so its data is durable; B then writes the same
