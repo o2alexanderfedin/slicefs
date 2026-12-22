@@ -94,9 +94,13 @@ fn cloexec_pipe() -> io::Result<[libc::c_int; 2]> {
     Ok(fds)
 }
 
-/// The line of the first signal: with no busy mount point, the unmount of
-/// every mount started; else the busy mount points (printable form) and what
-/// a second signal does (E3 of Phase 61).
+/// The line of the first signal. With no busy mount point: the unmount of
+/// every mount started. The store process always prints this form (Phase
+/// 64): a mount that does not unmount within the limit gets a line of its
+/// own later ([`late_text`]). With busy mount points: the busy mount points
+/// (printable form) and what a second signal does (E3 of Phase 61). Only the
+/// client of a joined mount prints this form, when the first unmount of its
+/// mount point fails.
 pub fn stop_text(sig: libc::c_int, busy: &[PathBuf]) -> String {
     if busy.is_empty() {
         return format!("Signal {sig}: unmount, then a final commit.");
