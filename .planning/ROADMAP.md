@@ -290,7 +290,7 @@ Not released yet (tags only through `release.yml` on `main`, with an owner OK). 
 **Requirements**: GCX-01, GCX-02, GCX-03
 **Success Criteria** (what must be TRUE):
   1. A `slicefs gc` run whose index step fails (made to fail in a test with an injected fault) exits non-zero; the text and JSON output name the failed step and still show what was freed (GCX-01).
-  2. The background collector of a mount logs a failed index step and tries again in the next round; the mount keeps running (GCX-02).
+  2. The background collector of a mount does not stop on a failed index step and tries again in the next round; the mount keeps running (GCX-02).
   3. `docs/user` lists the exit codes of `slicefs gc` (GCX-03).
 **Plans**: 1 plan
 
