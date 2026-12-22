@@ -152,6 +152,7 @@ crates/slicefs/src/unmount[.]rs@*@canonicalize[(]mountpoint[)]@not-storage@the p
 crates/slicefs/src/unmount[.]rs@table_points|in_mount_table@*@not-storage@the parent of a mount point and the mount table of the kernel
 crates/slicefs/src/unmount[.]rs@zombie@/proc/@not-storage@the state of a process in /proc/<pid>/stat (CR-01 of the Phase 60 review)
 crates/slicefs/src/unmount[.]rs@open_files@/proc/|read_link@not-storage@the open files of a daemon in /proc/<pid>/fd (E3 of Phase 61: the lock of one mount)
+crates/slicefs/src/unmount[.]rs@argv_of@/proc/@not-storage@the argv of a FUSE-T server in /proc/<pid>/cmdline (R5 of Phase 61: the server of one mount point)
 crates/slicefs/src/fuset_watch[.]rs@*@*@not-storage@the mount table and the path of a mount point
 crates/slicefs/src/mount[.]rs@prepare_mountpoint|run_joined|run_mount|count_read_only_alone|session_point@mountpoint@not-storage@the mount point dir
 crates/slicefs/src/store_host[.]rs@check_mountpoint@canonicalize[(]mountpoint[)]@not-storage@the mount point of a mount request (it must be canonical)
