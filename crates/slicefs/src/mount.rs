@@ -1972,9 +1972,13 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
             // WR-04: no root joins after the signal; a join that is still in
             // its start ends when its start ends.
             let own = (!own_ended.load(std::sync::atomic::Ordering::SeqCst)).then(|| (mp.clone(), stop.clone()));
+            // CR-01 of the review: what the stop knows of each mount point
+            // (on macOS the id of its volume), for its unmount and its force.
+            let memories = Arc::new(StopMemories::default());
+            let (m1, m2) = (Arc::clone(&memories), memories);
             let ops = crate::store_host::StopOps {
-                unmount: Arc::new(|mp, left| unmount_or_gone_within(mp, left)),
-                force: Arc::new(|mp, left| force_after_limit(mp, left)),
+                unmount: Arc::new(move |mp, left| m1.with(mp, |m| unmount_or_gone_within(mp, left, m, &StopEnv::real()))),
+                force: Arc::new(move |mp, left| m2.with(mp, |m| force_after_limit(mp, left, m, &StopEnv::real()))),
                 late: Arc::new(move |mp| eprintln!("{}", crate::signals::late_text(sig, mp, limit))),
             };
             let times = crate::store_host::StopTimes::with_limit(limit);
@@ -2064,27 +2068,113 @@ pub(crate) fn unmount_limit(config: &crate::Config) -> Duration {
     config.mount.unmount_limit.map_or(crate::store_host::UNMOUNT_LIMIT, Duration::from_secs)
 }
 
+/// What a signal stop knows of one mount point (CR-01 and WR-01 of the
+/// Phase 64 review). macOS: the id of its volume, read before the first
+/// unmount of the stop. The mount table does not show a volume while an
+/// unmount of it runs, also one that then fails, so only the kernel list of
+/// mounts tells a busy volume from a gone one
+/// ([`crate::fuset_watch::StopVolume`]). Linux: nothing; the mount table
+/// decides.
+#[derive(Debug, Default, Clone, Copy)]
+struct StopMemory {
+    #[cfg(target_os = "macos")]
+    volume: crate::fuset_watch::StopVolume,
+}
+
+/// The [`StopMemory`] of each mount point of one signal stop. The lock is
+/// held only to copy an entry out or in, never over an unmount program: one
+/// worker uses one mount point.
+#[derive(Default)]
+struct StopMemories(std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, StopMemory>>);
+
+impl StopMemories {
+    /// Runs `f` with the memory of `mp`, and keeps what `f` changed.
+    fn with<T>(&self, mp: &Path, f: impl FnOnce(&mut StopMemory) -> T) -> T {
+        let lock = || self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut memory = lock().get(mp).copied().unwrap_or_default();
+        let out = f(&mut memory);
+        lock().insert(mp.to_path_buf(), memory);
+        out
+    }
+}
+
+/// The programs, the kernel tables and the end of the FUSE-T server of a
+/// signal stop: the real ones in production ([`StopEnv::real`]), fakes in
+/// tests (IN-04 of the Phase 64 review).
+struct StopEnv<'a> {
+    /// The soft unmount ([`crate::unmount::SOFT_PROGRAMS`]).
+    soft: &'a [crate::unmount::Program],
+    /// The step after the limit ([`crate::unmount::FORCE_PROGRAMS`]).
+    force: &'a [crate::unmount::Program],
+    /// The kernel tables of the gone check.
+    #[cfg(target_os = "macos")]
+    tables: &'a dyn crate::fuset_watch::MountTables,
+    /// The end of the FUSE-T server of a mount point that is still mounted
+    /// after the forced unmount.
+    #[cfg(target_os = "macos")]
+    end_server: &'a dyn Fn(&Path),
+}
+
+impl StopEnv<'static> {
+    /// The real programs, tables and end of the server.
+    fn real() -> Self {
+        #[cfg(target_os = "macos")]
+        fn end_server(mp: &Path) {
+            crate::fuset_watch::end_own_server(mp, "did not unmount after the limit");
+        }
+        StopEnv {
+            soft: crate::unmount::SOFT_PROGRAMS,
+            force: crate::unmount::FORCE_PROGRAMS,
+            #[cfg(target_os = "macos")]
+            tables: &crate::fuset_watch::KernelTables,
+            #[cfg(target_os = "macos")]
+            end_server: &end_server,
+        }
+    }
+}
+
 /// The unmount of a mount point at a signal: a soft unmount whose programs
-/// have the time that `left` gives ([`crate::unmount::soft_unmount_within`]),
-/// or a mount point that the mount table no longer has (its session has
-/// ended).
-fn unmount_or_gone_within(mp: &Path, left: &crate::store_host::Left<'_>) -> bool {
-    crate::unmount::soft_unmount_within(mp, left) || crate::unmount::in_mount_table(mp) == Some(false)
+/// have the time that `left` gives ([`crate::unmount::run_within`]), or a
+/// mount point that is gone ([`is_gone`]; its session has ended). On macOS,
+/// the first call reads the id of the volume before its unmount starts.
+fn unmount_or_gone_within(mp: &Path, left: &crate::store_host::Left<'_>, memory: &mut StopMemory, env: &StopEnv<'_>) -> bool {
+    #[cfg(target_os = "macos")]
+    memory.volume.remember(&crate::unmount::table_points(mp), env.tables);
+    crate::unmount::run_within(env.soft, mp, left) || is_gone(mp, memory, env)
+}
+
+/// True when the mount at `mp` is gone. Linux: the mount table does not have
+/// it. macOS: the table does not show it and the kernel list of mounts no
+/// longer has the id of its volume ([`crate::fuset_watch::StopVolume`]); when
+/// the tables cannot tell, the mount counts as busy, not gone.
+fn is_gone(mp: &Path, memory: &mut StopMemory, env: &StopEnv<'_>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        memory.volume.state(&crate::unmount::table_points(mp), env.tables) == crate::fuset_watch::StopState::Gone
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (memory, env);
+        crate::unmount::in_mount_table(mp) == Some(false)
+    }
 }
 
 /// The step after the limit of a signal stop (D-01 of Phase 64), with the
 /// time that `left` gives. Linux: the lazy unmount, so the mount point does
 /// not stay as a dead entry after the session stop. macOS: the forced
 /// unmount, which makes the unmount watcher end the FUSE-T server; when the
-/// volume is still mounted after it, the end of the FUSE-T server of this
-/// mount point here, so the channel reaches EOF, the session ends, and
-/// destroy makes the final commit.
-fn force_after_limit(mp: &Path, left: &crate::store_host::Left<'_>) {
-    let _forced = crate::unmount::force_unmount_within(mp, left);
+/// volume is not gone after it (also when the tables cannot tell: WR-01 of
+/// the review), the end of the FUSE-T server of this mount point here, so
+/// the channel reaches EOF, the session ends, and destroy makes the final
+/// commit.
+fn force_after_limit(mp: &Path, left: &crate::store_host::Left<'_>, memory: &mut StopMemory, env: &StopEnv<'_>) {
+    let _forced = crate::unmount::run_within(env.force, mp, left);
     #[cfg(target_os = "macos")]
-    if crate::unmount::in_mount_table(mp) == Some(true) {
-        crate::fuset_watch::end_own_server(mp, "did not unmount after the limit");
+    if !is_gone(mp, memory, env) {
+        (env.end_server)(mp);
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (memory, env);
 }
 
 /// The role of a `slicefs mount` (D1, PD-06 and PD-13 of Phase 60).
@@ -2354,7 +2444,8 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
             let clock = storage_engine::SystemClock::default();
             let deadline = storage_engine::Clock::now(&clock).saturating_add(limit);
             let left = || crate::store_host::time_left(&clock, deadline);
-            let busy = if unmount_or_gone_within(&stop_point, &left) { Vec::new() } else { vec![stop_point.clone()] };
+            let mut memory = StopMemory::default();
+            let busy = if unmount_or_gone_within(&stop_point, &left, &mut memory, &StopEnv::real()) { Vec::new() } else { vec![stop_point.clone()] };
             eprintln!("{}", crate::signals::stop_text(sig, &busy));
         };
         if let Err(e) = crate::signals::install(on_stop) {
@@ -2786,18 +2877,104 @@ mod tests {
         assert_eq!(unmount_limit(&config), Duration::from_secs(9));
     }
 
-    /// Phase 64: at a signal, a mount point that the mount table does not
-    /// have counts as unmounted, also when no time is left for an unmount
-    /// program; the step after the limit on it returns (each program it
-    /// runs fails on a folder that is not mounted).
+    /// The fake end of the FUSE-T server of a stop test: it records each
+    /// mount point.
+    #[cfg(target_os = "macos")]
+    type Ends = Mutex<Vec<std::path::PathBuf>>;
+
+    /// A stop env with the programs `soft` and `force` (harmless ones:
+    /// `true`, `false`; IN-04 of the Phase 64 review) and, on macOS, the
+    /// fake tables and the recording end of the server.
+    fn test_env<'a>(
+        soft: &'a [crate::unmount::Program],
+        force: &'a [crate::unmount::Program],
+        #[cfg(target_os = "macos")] tables: &'a crate::fuset_watch::tests::FakeTables,
+        #[cfg(target_os = "macos")] end_server: &'a dyn Fn(&Path),
+    ) -> StopEnv<'a> {
+        StopEnv {
+            soft,
+            force,
+            #[cfg(target_os = "macos")]
+            tables,
+            #[cfg(target_os = "macos")]
+            end_server,
+        }
+    }
+
+    /// Phase 64: at a signal, a mount point that is not mounted counts as
+    /// unmounted when its unmount fails, also when no time is left for an
+    /// unmount program; the step after the limit on it returns and ends no
+    /// server. The programs are `false` (IN-04 of the review: no real
+    /// unmount program runs on the folder of the host).
     #[test]
     fn a_mount_point_that_is_not_mounted_counts_as_gone_at_a_signal() {
         let dir = tempfile::TempDir::new().unwrap();
         let ample = || Duration::from_secs(30);
-        assert!(unmount_or_gone_within(dir.path(), &ample));
-        assert!(unmount_or_gone_within(dir.path(), &|| Duration::ZERO));
-        force_after_limit(dir.path(), &ample);
+        let fails: &[crate::unmount::Program] = &[("false", &[])];
+        #[cfg(target_os = "macos")]
+        let (tables, ends) = (crate::fuset_watch::tests::FakeTables::new(vec![(Some(vec![(b"/".to_vec(), [1, 2])]), Some(vec![[1, 2]]))]), Ends::default());
+        #[cfg(target_os = "macos")]
+        let end = |mp: &Path| ends.lock().unwrap().push(mp.to_path_buf());
+        let env = test_env(
+            fails,
+            fails,
+            #[cfg(target_os = "macos")]
+            &tables,
+            #[cfg(target_os = "macos")]
+            &end,
+        );
+        let mut memory = StopMemory::default();
+        assert!(unmount_or_gone_within(dir.path(), &ample, &mut memory, &env));
+        assert!(unmount_or_gone_within(dir.path(), &|| Duration::ZERO, &mut memory, &env));
+        force_after_limit(dir.path(), &ample, &mut memory, &env);
+        #[cfg(target_os = "macos")]
+        assert!(ends.lock().unwrap().is_empty(), "no server is ended for a gone mount");
         assert!(dir.path().is_dir(), "the folder stays");
+        let works: &[crate::unmount::Program] = &[("true", &[])];
+        let env = test_env(
+            works,
+            works,
+            #[cfg(target_os = "macos")]
+            &tables,
+            #[cfg(target_os = "macos")]
+            &end,
+        );
+        assert!(unmount_or_gone_within(Path::new("/no/such/mount"), &ample, &mut StopMemory::default(), &env), "an unmount that works");
+    }
+
+    /// CR-01 and WR-01 of the Phase 64 review (macOS): the stop reads the id
+    /// of the volume before its first unmount. While an unmount hides the
+    /// volume from the mount table but the kernel list still has its id, the
+    /// mount is busy, not gone, and the step after the limit ends its FUSE-T
+    /// server. When the kernel list cannot be read, the mount is busy too.
+    /// It is gone only when the kernel list loses the id.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_volume_that_an_unmount_hides_is_busy_at_a_signal() {
+        let mp = Path::new("/private/tmp/slicefs-stop-test-b");
+        let (id, other) = ([7, 9], [1, 2]);
+        let shown = vec![(b"/".to_vec(), other), (mp.as_os_str().as_encoded_bytes().to_vec(), id)];
+        let hidden = vec![(b"/".to_vec(), other)];
+        let tables = crate::fuset_watch::tests::FakeTables::new(vec![
+            (Some(shown), Some(vec![other, id])),
+            (Some(hidden.clone()), Some(vec![other, id])),
+            (Some(hidden.clone()), None),
+            (Some(hidden.clone()), Some(vec![other, id])),
+            (Some(hidden), Some(vec![other])),
+        ]);
+        let ends = Ends::default();
+        let end = |mp: &Path| ends.lock().unwrap().push(mp.to_path_buf());
+        let fails: &[crate::unmount::Program] = &[("false", &[])];
+        let env = test_env(fails, fails, &tables, &end);
+        let ample = || Duration::from_secs(30);
+        let memory = StopMemories::default();
+        assert!(!memory.with(mp, |m| unmount_or_gone_within(mp, &ample, m, &env)), "hidden, its id is listed: busy");
+        assert!(!memory.with(mp, |m| unmount_or_gone_within(mp, &ample, m, &env)), "no kernel list: busy");
+        memory.with(mp, |m| force_after_limit(mp, &ample, m, &env));
+        assert_eq!(*ends.lock().unwrap(), vec![mp.to_path_buf()], "the force step ends the server of the busy volume");
+        assert!(memory.with(mp, |m| unmount_or_gone_within(mp, &ample, m, &env)), "the id is gone from the list: gone");
+        // The table read before the first unmount, and one read for each check.
+        assert_eq!(tables.table_reads.load(std::sync::atomic::Ordering::SeqCst), 5);
     }
 
     #[test]

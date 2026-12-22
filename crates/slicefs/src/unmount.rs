@@ -97,7 +97,7 @@ pub(crate) fn not_mounted_text(mountpoint: &Path) -> String {
 /// The paths that the mount table can name for `mountpoint`: as given, and
 /// with its parent resolved (/tmp -> /private/tmp). Only the parent is
 /// resolved, so a mount that does not answer is never accessed.
-fn table_points(mountpoint: &Path) -> Vec<std::path::PathBuf> {
+pub(crate) fn table_points(mountpoint: &Path) -> Vec<std::path::PathBuf> {
     let mut points = vec![mountpoint.to_path_buf()];
     if let (Some(parent), Some(name)) = (mountpoint.parent(), mountpoint.file_name())
         && let Ok(parent) = std::fs::canonicalize(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })
@@ -155,17 +155,17 @@ pub(crate) fn mount_points_of(table: &[u8]) -> Vec<Vec<u8>> {
 
 /// A program and its arguments before the mount point (the mount point is
 /// its last argument).
-type Program = (&'static str, &'static [&'static str]);
+pub(crate) type Program = (&'static str, &'static [&'static str]);
 
 /// The programs of a soft unmount, in the order of their tries.
-const SOFT_PROGRAMS: &[Program] = &[("fusermount3", &["-u"]), ("fusermount", &["-u"]), ("umount", &[])];
+pub(crate) const SOFT_PROGRAMS: &[Program] = &[("fusermount3", &["-u"]), ("fusermount", &["-u"]), ("umount", &[])];
 
 /// The programs of a forced unmount, in the order of their tries. macOS:
 /// `diskutil unmount force`, then `umount -f`. Linux: the lazy unmount.
 #[cfg(target_os = "macos")]
-const FORCE_PROGRAMS: &[Program] = &[("diskutil", &["unmount", "force"]), ("umount", &["-f"])];
+pub(crate) const FORCE_PROGRAMS: &[Program] = &[("diskutil", &["unmount", "force"]), ("umount", &["-f"])];
 #[cfg(not(target_os = "macos"))]
-const FORCE_PROGRAMS: &[Program] = &[("fusermount3", &["-uz"]), ("fusermount", &["-uz"]), ("umount", &["-l"])];
+pub(crate) const FORCE_PROGRAMS: &[Program] = &[("fusermount3", &["-uz"]), ("fusermount", &["-uz"]), ("umount", &["-l"])];
 
 /// Try soft unmount via `fusermount3 -u`, `fusermount -u`, and `umount`.
 ///
@@ -369,8 +369,12 @@ pub(crate) fn try_force_unmount(mountpoint: &Path) -> bool {
 /// with no time left it starts nothing more; else the program has that time
 /// ([`stdout_within`]: killed at the cap). A program that did not start,
 /// failed or was killed gives the next one. So one call never runs past the
-/// deadline that `left` reads (D-05, D-07 of Phase 64).
-fn run_within(programs: &[Program], mountpoint: &Path, left: &dyn Fn() -> Duration) -> bool {
+/// deadline that `left` reads (D-05, D-07 of Phase 64). The signal stop runs
+/// [`SOFT_PROGRAMS`] with it, and after the limit [`FORCE_PROGRAMS`] (the
+/// lazy unmount on Linux, `diskutil unmount force` and `umount -f` on
+/// macOS). stderr stays null: no line of `fusermount` at each try of a busy
+/// mount.
+pub(crate) fn run_within(programs: &[Program], mountpoint: &Path, left: &dyn Fn() -> Duration) -> bool {
     for (prog, extra_args) in programs {
         let cap = left();
         if cap.is_zero() {
@@ -381,20 +385,6 @@ fn run_within(programs: &[Program], mountpoint: &Path, left: &dyn Fn() -> Durati
         }
     }
     false
-}
-
-/// The soft unmount of a signal stop ([`SOFT_PROGRAMS`]), each program with
-/// the time left to the deadline of its step. stderr stays null: no line of
-/// `fusermount` at each try of a busy mount.
-pub(crate) fn soft_unmount_within(mountpoint: &Path, left: &dyn Fn() -> Duration) -> bool {
-    run_within(SOFT_PROGRAMS, mountpoint, left)
-}
-
-/// The forced unmount of the step after the limit of a signal stop
-/// ([`FORCE_PROGRAMS`]: the lazy unmount on Linux, `diskutil unmount force`
-/// and `umount -f` on macOS), each program with the time left.
-pub(crate) fn force_unmount_within(mountpoint: &Path, left: &dyn Fn() -> Duration) -> bool {
-    run_within(FORCE_PROGRAMS, mountpoint, left)
 }
 
 // ── Wait for the daemon ───────────────────────────────────────────────────────
@@ -575,14 +565,21 @@ pub(crate) enum Ran {
     TimedOut,
 }
 
+/// How often [`stdout_within`] looks whether a command whose stdout has
+/// ended has exited.
+const REAP_POLL: Duration = Duration::from_millis(5);
+
 /// The stdout of `cmd` (stdin and stderr: none). A command that does not end
 /// within `limit` is killed. A thread reads the stdout, so a large output
 /// cannot block the child; a child that does not end at the kill (a call
 /// that stalls in the kernel) is reaped on a thread of its own, so this call
-/// returns at the limit.
+/// returns at the limit. The limit counts from the start of the command and
+/// covers its exit too: a command that closes its stdout and then stalls
+/// (IN-01 of the Phase 64 review) is killed at the limit as well.
 pub(crate) fn stdout_within(cmd: &mut Command, limit: Duration) -> Ran {
     use std::io::Read;
     use std::process::Stdio;
+    let deadline = Instant::now().checked_add(limit);
     let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
         return Ran::NotStarted;
     };
@@ -597,15 +594,22 @@ pub(crate) fn stdout_within(cmd: &mut Command, limit: Duration) -> Ran {
         let _ = stdout.read_to_end(&mut out);
         let _ = tx.send(out);
     });
-    match rx.recv_timeout(limit) {
-        Ok(out) => {
-            let ok = child.wait().is_ok_and(|status| status.success());
-            Ran::Out { out, ok }
-        }
-        Err(_) => {
-            let _ = child.kill();
-            thread::spawn(move || child.wait());
-            Ran::TimedOut
+    let Ok(out) = rx.recv_timeout(limit) else {
+        let _ = child.kill();
+        thread::spawn(move || child.wait());
+        return Ran::TimedOut;
+    };
+    // The stdout has ended; the exit has the rest of the limit.
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ran::Out { out, ok: status.success() },
+            Ok(None) if deadline.is_none_or(|d| Instant::now() < d) => thread::sleep(REAP_POLL),
+            Ok(None) => {
+                let _ = child.kill();
+                thread::spawn(move || child.wait());
+                return Ran::TimedOut;
+            }
+            Err(_) => return Ran::Out { out, ok: false },
         }
     }
 }
@@ -1333,6 +1337,19 @@ mod tests {
         let hangs: &[Program] = &[("sh", &["-c", "exec sleep 60", "sh"])];
         // real time: a child process; the cap of 1 ms is its only wait.
         assert!(!run_within(hangs, Path::new("/no/such/mount"), &|| Duration::from_millis(1)));
+    }
+
+    /// IN-01 of the Phase 64 review: a command that closes its stdout and
+    /// then does not exit is killed at its limit too, not waited for. The
+    /// stdout of `sh` ends at `exec >&-`; `exec` makes the `sleep` the child
+    /// itself, so the kill leaves nothing behind.
+    #[test]
+    fn a_command_that_closes_its_stdout_and_stalls_is_killed_at_the_limit() {
+        let t = Instant::now();
+        // real time: a child process; the cap of 200 ms is its only wait.
+        let ran = stdout_within(Command::new("sh").args(["-c", "exec >&-; exec sleep 60"]), Duration::from_millis(200));
+        assert_eq!(ran, Ran::TimedOut);
+        assert!(t.elapsed() < Duration::from_secs(20), "no wait for the exit past the limit: {:?}", t.elapsed());
     }
 
     /// E3 (61-05): the parser of `lsof -Fn` keeps the `n` lines only.
