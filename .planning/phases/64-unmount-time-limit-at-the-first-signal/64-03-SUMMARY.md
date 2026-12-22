@@ -108,6 +108,7 @@ Tests: `fuset_watch::tests::the_kernel_list_of_mounts_has_the_id_of_the_root` (r
 | docs/user/troubleshooting.facts | rows F52 (claim, line hint) and F55; table cells and source literals, not prose: not sent through af:plain | no | n/a (the facts check passed) |
 | docs/user/README.md | signal paragraph | yes | ok |
 | docs/user/install.md | "Known limits" bullet of the Docker stop | yes | ok |
+| docs/design/unsafe-review.md | review fixes: the `mount_table` entry and the new `mount_ids` entry (count line 2: not prose) | yes | ok |
 
 ## Deviations from Plan
 
@@ -158,19 +159,22 @@ Commits:
 - a1e9fe1b test(64): the Linux signal rounds wait for the holder before the signal (WR-03)
 - 1086a9ac docs(64): unsafe review entries of the two kernel reads of fuset_watch
 - bdda995d docs(64): line hints of F52 and F55 after the stop_text comment
+- 38be36dd fix(64): no panic when a stop thread cannot start a reader; the client keeps the table rule
 
 What changed:
-- macOS: the stop workers use the rule of the watcher. The open item of this summary ("the stop workers still read the bare mount table") is closed. The stop reads the fsid before the first unmount. A mount is gone only when getfsstat does not show it and vfsidlist does not have the fsid. With no fsid, a mount is gone only when no volume is hidden. When a table cannot be read, the mount counts as busy, and the force step then ends the FUSE-T server. `slicefs unmount` is unchanged. The joined client uses the same rule for its one try.
+- macOS: the stop workers use the rule of the watcher. The open item of this summary ("the stop workers still read the bare mount table") is closed. The stop reads the fsid before the first unmount. A mount is gone only when getfsstat does not show it and vfsidlist does not have the fsid. With no fsid, a mount is gone only when no volume is hidden. When a table cannot be read, the mount counts as busy, and the force step then ends the FUSE-T server. `slicefs unmount` is unchanged. The one try of a joined client keeps the bare table: at a signal to the process group, the store's own unmount hides the volume, and the fsid rule would make the client print the busy line for a mount that then unmounts.
 - A host that always hides a volume from getfsstat (one that is in vfsidlist but not in the table) makes a mount whose fsid was never read count as busy. It then ends through the late line and the force step (bounded). On this Mac, both tables had the same 9 ids (a C probe); no logic was added for that case.
-- WR-02: when a worker thread cannot start, the stop thread tries that mount every poll until the limit. Then it names the mount, forces it with the rest of the bound, and stops its session. If more than one mount has no thread, their forces run one after another and share the time to the bound.
+- WR-02: when a worker thread cannot start, the stop thread tries that mount every poll until the limit. Then it names the mount, forces it with the rest of the bound, and stops its session. If more than one mount has no thread, their forces run one after another and share the time to the bound. `stdout_within` starts its threads with `thread::Builder`; when no thread can start, the program counts as not started and nothing panics (38be36dd).
 - IN-01: `stdout_within` bounds the exit after stdout EOF. The time-inventory row of `stdout_within` lists the new `Instant::now` and `thread::sleep(REAP_POLL)` hits (class other-process).
 
-Results (after the last code commit):
-- `cargo test -p slicefs --lib`: 707 passed.
+Results (at 38be36dd, the last code commit, unless a line says other):
+- `cargo test -p slicefs --lib`: 707 passed (also at 1086a9ac).
 - `cargo test -p slicefs-cli --test signal_tests`: 1 passed.
 - clippy `-p slicefs -p slicefs-cli --all-targets -- -D warnings -D clippy::allow_attributes_without_reason`: exit 0.
 - `scripts/time-inventory.sh --gate`: exit 0; `--self-test`: ok. `scripts/safety/unsafe-count.sh`: ok (it failed before 1086a9ac).
 - `docs-check.py commands target/debug/slicefs`: ok. `pages` (README, commands, config, install, troubleshooting, unsafe-review): ok. `facts` (troubleshooting, 52 rows): ok. The only note is the old line hint of F49.
-- Linux: `scripts/docker-linux-test/run.sh multi-mount`: `RESULT multi-mount: PASS`, EXIT 0. The new `limit-holder-ready` and `second-holder-ready` steps passed. The limit stop time was 2520 ms. The Linux build had no new warning.
-- FSKit (this Mac, debug binary): `multi-mount.sh signal-limit` once, with a fresh work folder and `timeout 400`: `RESULT signal-limit-fskit: PASS`, no SKIP. The limit stop time was 3034 ms, with one late line for B and no mount point left. The forced unmount ended B (watcher line `is unmounted`); `end_own_server` was not needed.
+- Linux, at 38be36dd: `cargo check -p slicefs -p slicefs-cli --all-targets` in the Docker image: exit 0, no warning in SliceFS code. The image has no clippy, so Linux clippy did not run.
+- Linux, at a1e9fe1b (before 38be36dd): `scripts/docker-linux-test/run.sh multi-mount`: `RESULT multi-mount: PASS`, EXIT 0. The new `limit-holder-ready` and `second-holder-ready` steps passed. The limit stop time was 2520 ms. The Linux build had no new warning.
+- FSKit (this Mac, debug binary), at 1086a9ac (before 38be36dd): `multi-mount.sh signal-limit` once, with a fresh work folder and `timeout 400`: `RESULT signal-limit-fskit: PASS`, no SKIP. The limit stop time was 3034 ms, with one late line for B and no mount point left. The forced unmount ended B (watcher line `is unmounted`); `end_own_server` was not needed.
+- 38be36dd changed only the thread starts of `stdout_within` (no change when a thread starts) and the joined client's one try (back to the code that these runs had before the review fixes). The Linux and FSKit rounds were not run again.
 - Not done: the extra CI rounds that the review suggests (round 8 with `kill -TERM "$PA" "$PB"`, and with the default limit). The task did not ask for them.
