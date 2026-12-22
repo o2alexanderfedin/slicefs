@@ -8,9 +8,9 @@
 
 ### GC exit code
 
-- [ ] **GCX-01**: When the store-index step of `slicefs gc` fails, the command exits with code 3 (owner decision 2026-12-22: a code of its own, so scripts can tell it from code 1, data damage). The output still says what the GC freed and which step failed. With `--json`, the error object `{"error": "..."}` names the failed step (`slicefs gc` has no JSON report body).
-- [ ] **GCX-02**: The index step of the GC inside a mount (the background collector) does not change: a failed step does not stop the mount, and the next round tries again (it prints no line today; a log line is out of scope). Only the `slicefs gc` command changes its exit code.
-- [ ] **GCX-03**: The user docs (`docs/user`) say which exit codes `slicefs gc` has, and that the next GC tries the index step again.
+- [x] **GCX-01**: When the store-index step of `slicefs gc` fails, the command exits with code 3 (owner decision 2026-12-22: a code of its own, so scripts can tell it from code 1, data damage). The output still says what the GC freed and which step failed. With `--json`, the error object `{"error": "..."}` names the failed step (`slicefs gc` has no JSON report body).
+- [x] **GCX-02**: The index step of the GC inside a mount (the background collector) does not change: a failed step does not stop the mount, and the next round tries again (it prints no line today; a log line is out of scope). Only the `slicefs gc` command changes its exit code.
+- [x] **GCX-03**: The user docs (`docs/user`) say which exit codes `slicefs gc` has, and that the next GC tries the index step again.
 
 ### Unmount time limit at the first signal
 
@@ -37,9 +37,9 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| GCX-01 | Phase 63 | Pending |
-| GCX-02 | Phase 63 | Pending |
-| GCX-03 | Phase 63 | Pending |
+| GCX-01 | Phase 63 | Complete |
+| GCX-02 | Phase 63 | Complete |
+| GCX-03 | Phase 63 | Complete |
 | SIGU-01 | Phase 64 | Pending |
 | SIGU-02 | Phase 64 | Pending |
 | SIGU-03 | Phase 64 | Pending |

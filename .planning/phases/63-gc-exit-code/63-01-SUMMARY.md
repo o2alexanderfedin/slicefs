@@ -1,0 +1,87 @@
+---
+phase: 63-gc-exit-code
+plan: 01
+subsystem: gc
+status: complete
+tags: [gc, exit-code, store-index, cli, docs]
+requires: []
+provides:
+  - "gc::IndexStepFailed typed error (slicefs gc exit status 3)"
+  - "gc_exit_code mapping in cmd/offline.rs (3 for IndexStepFailed, 1 for all else)"
+  - "docs: exit status list of slicefs gc"
+affects: [slicefs gc, docs/user/roots.md, docs/user/README.md]
+tech-stack:
+  added: []
+  patterns:
+    - "typed error + downcast_ref in the CLI arm (same as scrub::DamageFound)"
+    - "test Backend that wraps DirBackend packs with a snap_write fault switch"
+key-files:
+  created: []
+  modified:
+    - crates/slicefs/src/gc.rs
+    - crates/slicefs-cli/src/cmd/offline.rs
+    - crates/slicefs-cli/tests/gc_cli_tests.rs
+    - docs/user/roots.md
+    - docs/user/README.md
+decisions:
+  - "slicefs gc exits 3 only when the summed index state of the run is Failed; damage wins with exit 1"
+  - "The IndexStepFailed text is fixed: no path and no host name"
+metrics:
+  duration: 17 min
+  completed: 2026-12-22
+estimate:
+  tokens: 75000
+  tasks: 3
+actuals:
+  tokens: 6900
+  tasks: 3
+  commits: 3
+plan_head_before: 4a66bd5906def650b2a7020ac742846536a6b333
+plan_head_after: e2af2ed463ed6ab4621350cc5219b78a3ba95e26
+---
+
+# Phase 63 Plan 01: GC exit code Summary
+
+`slicefs gc` now exits with code 3 (typed error `gc::IndexStepFailed`) when no round of the run built the store index and the index step of the last round failed. It still prints the expiry, round, `store index:` and disk-usage lines first. Damaged packs and missing live objects still win with code 1. The engine and the mount collector did not change.
+
+## Tasks
+
+| Task | Name | Commit |
+|---|---|---|
+| 1 | End to end: injected index-step fault gives IndexStepFailed and exit 3 | 6a2778f9 |
+| 2 | Outcome table, multi-round runs, D-11 sweep, clippy | bb85c983 |
+| 3 | User docs: exit codes of slicefs gc | e2af2ed4 |
+
+## Early check (snap folder)
+
+The engine calls `snap_write` from `collect` only through `store_index` (the index build). `pack_list::store_object` and `snap_make` run only during commits. The `lock-snap` file is in the store root, not in `snap/`. A fresh seed has no unnamed snapshot objects, so the first round takes the clean-store path straight to `index_round`, with no `snap_remove`. I checked this by running the binary: with a read-only `snap` tree, two runs in a row exited 3 (text and `--json`) and the stdout line was `store index: no build; the index step failed in ...`. With the modes back, the next run exited 0 and printed `store index: built ...`. The test ran on macOS as a normal user, so the root check did not skip it.
+
+## Tests
+
+- `gc::tests` (slicefs lib): 4 passed. New: `a_failed_index_step_ends_gc_with_its_own_error_after_the_report`, `the_outcome_of_a_run_names_the_failed_index_step_and_lets_damage_win`, `only_a_run_that_never_built_and_failed_last_ends_with_the_index_error`.
+- `cmd::offline::tests::gc_exit_code_tells_the_index_step_from_other_errors`: passed.
+- `gc_cli_tests::gc_exits_3_when_its_index_step_fails`: passed, not skipped (about 3 s on the real clock, with no sleep).
+- D-11 sweep: `cargo test -p slicefs --lib` 690 passed. The 13 slicefs-cli test files passed: collector 12, collector_wiring 5, engine_layout 17, fixed_commit_mount 3, gc_cli 10 (+1 ignored child helper, already there), gc_clock 1, lease 18 (+1 ignored, already there), crash_inproc 54, mount_roots 11, raw_objects 6, rehash 69, seed_existing 9, store_header 23. slicefs `branch_open_gets` 3 and `store_v11_fixture` 8 passed. No existing test needed a change: none of them ends a run with a failed index step.
+- clippy `-p slicefs -p slicefs-cli --all-targets -D warnings -D clippy::allow_attributes_without_reason`: clean (the only warnings come from the vendored `fuser`, as before).
+- docs-check selftest, pages and index: ok.
+- No-diff guard on crates/storage-engine, collector.rs and mount.rs: exit 0.
+- Coverage: not measured. The Docker coverage run of the whole workspace takes longer than the per-command time limit. Unit tests run every new production line: `IndexStepFailed` Display, both branches of `outcome`, and both branches of `gc_exit_code`.
+
+## Deviations from Plan
+
+None in behavior. Two small test details:
+- The skip note of the binary test does not repeat the test name, so the plan's grep count of 1 holds.
+- In the scripted multi-round test, each case also checks the end of the `store index:` line. For [Built, Failed], the line also ends with "failed in 1 round" (D-02).
+
+The docs text went through af:plain (ASD-STE100) before it went into the files.
+
+## Known Stubs
+
+None.
+
+## Self-Check: PASSED
+
+- FOUND: crates/slicefs/src/gc.rs (pub struct IndexStepFailed)
+- FOUND: crates/slicefs-cli/src/cmd/offline.rs (gc_exit_code)
+- FOUND: crates/slicefs-cli/tests/gc_cli_tests.rs (gc_exits_3_when_its_index_step_fails)
+- FOUND: commits 6a2778f9, bb85c983, e2af2ed4 on HEAD
