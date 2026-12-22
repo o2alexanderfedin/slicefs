@@ -6,38 +6,38 @@
     {
       "number": "57",
       "name": "Branch open at scale",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "58",
       "name": "Bug report command and issue templates",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "59",
       "name": "User guide",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "60",
       "name": "Several mounts: one process, per-root gate, log and lock",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "61",
       "name": "Several mounts: GC cut, crash replay, unmount and root list",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "62",
       "name": "Chunk-index layout measurement",
-      "status": "in_progress"
+      "status": "complete"
     }
   ],
   "next": {
-    "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 5 of 6 · 83% · executing"
+    "command": "/gsd-progress",
+    "label": "Show progress",
+    "reason": "Unsure of state — showing progress"
   },
-  "updated_at": "2026-12-22T03:11:55.825Z"
+  "updated_at": "2026-12-22T07:57:51.593Z"
 }

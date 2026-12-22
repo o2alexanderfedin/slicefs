@@ -289,7 +289,7 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
 - [x] **Phase 58: Bug report command and issue templates** - `slicefs report <store>` prints versions, OS, FUSE library, store format, stats and mount options with no file names, data or user paths; GitHub bug report and feature request templates (#160)
 - [x] **Phase 59: User guide** - quick start, commands checked against `--help` by CI, troubleshooting, reporting bugs, and a README link with a guide index (#164)
 - [x] **Phase 60: Several mounts: one process, per-root gate, log and lock** - roots A and B of one store are mounted at the same time and served by one process, a commit of one root does not stop the other, a second writable mount of one root is refused, and no GC runs while more than one root is mounted (#92)
-- [ ] **Phase 61: Several mounts: GC cut, crash replay, unmount and root list** - GC over all mounted roots frees nothing in use, each root replays its own log after a crash, one unmount or a signal behaves correctly, and `root list` shows the mounts (#92)
+- [x] **Phase 61: Several mounts: GC cut, crash replay, unmount and root list** - GC over all mounted roots frees nothing in use, each root replays its own log after a crash, one unmount or a signal behaves correctly, and `root list` shows the mounts (#92) (completed 2026-12-21)
 - [x] **Phase 62: Chunk-index layout measurement** - a script measures the current layout, filters and fences from mapped runs, and shards by ID range at 10M and 100M objects, and the results go in `docs/design/chunk-store.md` (#110)
 
 ### Phase 57: Branch open at scale
@@ -395,7 +395,7 @@ Plans:
   5. `slicefs root list` shows which roots are mounted, and at which mount point (MULTI-07).
   6. `slicefs report` lists each mount of the store process (role, root and run facts) and its options, without paths (RPT-02) (MULTI-08).
 **Research**: Likely needed (see the research flags above). The GC cut over all roots, per-root crash replay and the signal path are the open points.
-**Plans:** 13/13 plans executed
+**Plans:** 13/13 plans complete
 
 Plans:
 - [x] 61-01-PLAN.md — tracer: `slicefs gc` beside two written roots on Linux, the Phase 60 guard removed everywhere (E1), the first FSKit CI dispatch (MULTI-03)
@@ -456,5 +456,5 @@ Plans:
 | 58. Bug report command and issue templates | 4/4 | In Progress | - |
 | 59. User guide | 4/4 | In Progress | - |
 | 60. Several mounts: one process, per-root gate, log and lock | 8/8 | In Progress | - |
-| 61. Several mounts: GC cut, crash replay, unmount and root list | 13/13 | In Progress | - |
+| 61. Several mounts: GC cut, crash replay, unmount and root list | 13/13 | Complete    | 2026-12-21 |
 | 62. Chunk-index layout measurement | 6/6 | In Progress | - |
