@@ -101,7 +101,10 @@ ended(){ local pid=$1 name=$2 secs=${3:-60} t=$SECONDS rc
   if [ $rc = 0 ]; then ok "$name"; else fail "$name (status $rc)"; return 1; fi; }
 # unmount_end DIR PID NAME: unmount DIR (no --store), then the process ends with status 0.
 unmount_end(){ local r=0; step "$3-unmount" 30 "${SL[@]}" unmount "$1" || r=1; ended "$2" "$3-exit" || r=1; return $r; }
-bytes(){ timeout -s KILL 60 "${SL[@]}" stats --json "$S" </dev/null 2>/dev/null | grep -o '"physical_bytes": *[0-9]*' | grep -o '[0-9]*$'; }
+# bytes: the physical bytes of the store (all packs). `stats` also walks the
+# tree of its branch, so it reads the small branch gc-a, not the branch of the
+# host (in two-machine.sh that branch holds the copied tree).
+bytes(){ timeout -s KILL 60 "${SL[@]}" --branch gc-a stats --json "$S" </dev/null 2>/dev/null | grep -o '"physical_bytes": *[0-9]*' | grep -o '[0-9]*$'; }
 writer_of(){ timeout -s KILL 60 "${SL[@]}" --json root list "$S" </dev/null 2>/dev/null | jq -r --arg n "$1" '.refs[] | select(.name == $n) | .writer'; }
 sum(){ sha256sum < "$1" | cut -d' ' -f1; }
 # same NAME SRC FILE: FILE reads back the bytes of SRC.
