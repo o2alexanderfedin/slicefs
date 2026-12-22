@@ -295,7 +295,7 @@ Not released yet (tags only through `release.yml` on `main`, with an owner OK). 
 **Plans**: 1 plan
 
 Plans:
-- [ ] 63-01-PLAN.md — IndexStepFailed + exit code 3 for `slicefs gc` (injected snap_write fault end to end), outcome tests, docs/user exit codes
+- [ ] 63-01-PLAN.md — IndexStepFailed + exit code 3 for `slicefs gc` (injected snap_write fault in process and a read-only snap folder for the binary), outcome tests, docs/user exit codes
 
 ### Phase 64: Unmount time limit at the first signal
 
