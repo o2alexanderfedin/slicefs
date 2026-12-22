@@ -116,6 +116,6 @@ Changed behavior:
 This release removes two limits of the release before it:
 
 - One mount for each store on one machine (#92).
-- No final commit when Docker stops a busy mount (#608).
+- In Docker, a busy mount got no final commit at a stop (#608). Now it gets its final commit. For a store at a URL (`s3://`), read about the stop timeout in the section on `mount.unmount_limit`.
 
 The other known limits stay. The full list is in `docs/user/limits.md`.
