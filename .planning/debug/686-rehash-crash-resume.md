@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "GitHub issue #686: after a power loss during `slicefs rehash --to H SRC DST`, the same command again does not always finish the copy (power-loss points 105-113 of 115)"
 created: 2026-12-16T00:00:00Z
 updated: 2026-12-16T00:00:00Z
+audit_acknowledged:
+  milestone: v2.7
+  at: 2026-12-17
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

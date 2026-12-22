@@ -48,6 +48,14 @@ fn seed_ends_with_a_snapshot_object() {
             Ok(())
         })
         .unwrap();
+    // The objects of the store index (on by default since plan 57-08, D8)
+    // are in snap/ too after a collector round. A filter object has a form of
+    // its own and no snapshot role: they are left out by the names that the
+    // index gives.
+    if let Some(ix) = storage_engine::store_index::StoreIndex::open(&es, storage_engine::store_index::IndexCfg::default()).unwrap() {
+        let index: Vec<storage::SnapName> = ix.manifest().objects().collect();
+        listed.retain(|n| !index.contains(n));
+    }
     // The other objects of snap/ are the pack-list objects of commits (role
     // 1 or 2, D-10): the one of the `sys/format` tag here.
     let role = |name: storage::SnapName| {

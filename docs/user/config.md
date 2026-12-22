@@ -48,8 +48,8 @@ SliceFS reads the file only when you give `--config`. It does not look for a fil
 
 The name of a variable is `SLICEFS_` and the name of the key in upper case, with `_` in place of `.`. For example, the key `mount.commit_interval` has the variable `SLICEFS_MOUNT_COMMIT_INTERVAL`.
 
-- SliceFS reads only the variables in the table below. It ignores all other `SLICEFS_*` variables, for example `SLICEFS_FUSE_TRACE`.
-- A variable with an empty value has no effect.
+- As configuration, SliceFS reads only the variables of the keys in the table below. It ignores all other `SLICEFS_*` variables as configuration. `SLICEFS_FUSE_TRACE` is not a key: this variable turns on the FUSE trace of a mount (see [The FUSE trace](reporting-bugs.md#the-fuse-trace)).
+- A variable of a key with an empty value has no effect. (This rule applies only to the variables of keys. It does not apply to `SLICEFS_FUSE_TRACE`.)
 - A variable of an on/off key takes `true` or `false`.
 
 ## The keys
@@ -59,6 +59,7 @@ The name of a variable is `SLICEFS_` and the name of the key in upper case, with
 | `branch` | `SLICEFS_BRANCH` | `--branch` | the host name |
 | `local_dir` | `SLICEFS_LOCAL_DIR` | `--local-dir` | `local` in the store directory |
 | `machine_id_file` | `SLICEFS_MACHINE_ID_FILE` | `--machine-id-file` | none |
+| `run_dir` | `SLICEFS_RUN_DIR` | none | `$XDG_STATE_HOME/slicefs`, else `$HOME/.local/state/slicefs` |
 | `pools` | `SLICEFS_POOLS` | `--pools` | `true` |
 | `s3.endpoint` | `SLICEFS_S3_ENDPOINT` | `--s3-endpoint` | AWS |
 | `s3.region` | `SLICEFS_S3_REGION` | `--s3-region` | the AWS chain |
@@ -79,6 +80,7 @@ The name of a variable is `SLICEFS_` and the name of the key in upper case, with
 | `mount.meta_cache_size` | `SLICEFS_MOUNT_META_CACHE_SIZE` | `--meta-cache-size` | `64M` |
 | `mount.workers` | `SLICEFS_MOUNT_WORKERS` | `--workers` | Half the CPUs: 1 to 8 on Linux, 1 to 4 on macOS |
 | `mount.follow_interval` | `SLICEFS_MOUNT_FOLLOW_INTERVAL` | `--follow-interval` | `10` |
+| `mount.unmount_limit` | `SLICEFS_MOUNT_UNMOUNT_LIMIT` | none | `5` |
 | `gc.grace` | `SLICEFS_GC_GRACE` | `slicefs gc --grace` | `0` |
 | `gc.name_grace` | `SLICEFS_GC_NAME_GRACE` | `slicefs gc --name-grace` | `86400` |
 
@@ -92,7 +94,11 @@ The key `pools` takes `true` or `false`. With `true`, SliceFS keeps memory betwe
 
 The flag `--follow-interval` needs `--read-only`. The key `mount.follow_interval` applies only to a mount with `--read-only`. A writable mount ignores the key, and the key is not an error there.
 
+The key `mount.unmount_limit` is the time in whole seconds (1 or more) that each mount of a store process has to unmount after the first SIGTERM, SIGINT or SIGHUP. If a mount is still busy at the end of this time, SliceFS writes one line that names the mount point. Then SliceFS removes the mount point (Linux: a lazy unmount; macOS: a forced unmount) and stops the FUSE session of that mount. The mount still gets its final commit. The programs with open files in that mount get I/O errors. This key has no flag. It is a setting of the whole store. If a later mount gives a different value, the mount is refused. The key limits only the time that SliceFS waits for programs to close their files. The final commit comes after this time, and the key does not limit the final commit. On a store in a folder, the final commit is normally fast. Thus a stop with the default of 5 s ends in the 10 s stop timeout of Docker. On a store at a URL (`s3://`), the final commit uploads the last pack. This can take more time. Then give the container or the service a longer stop timeout. Examples: `docker stop -t 60`, `stop_grace_period` in Docker Compose, or `TimeoutStopSec` in a systemd unit. If the outer timeout kills the process first, the writes that an fsync confirmed stay in the write log. The next mount of the branch replays them. The lease of the branch stays in the store. The page [The machine id](machine-id.md) tells you when the next mount can take the branch.
+
 The variable `SLICEFS_MACHINE_ID_FILE` has the same function as in earlier releases. The page [The machine id](machine-id.md) tells you when SliceFS uses this file.
+
+The key `run_dir` is the run folder of the user. This key has no flag, and it is not a setting of a store. The run folder holds the `ctl/` folder of each store at a URL (`s3://`). SliceFS puts that `ctl/` folder in a folder whose name comes from a digest of the store location and of the S3 endpoint. Thus each mount and each command of such a store on this machine finds the same `ctl/` folder, also with a different `--local-dir`. The write logs of the branches stay in `--local-dir`. A store in a folder keeps `ctl/` in its folder. SliceFS makes the run folder and each new folder in it with mode 0700. If SliceFS cannot make the run folder, the mount stops with an error that names the folder and the key `run_dir`. If there is no `run_dir`, no `XDG_STATE_HOME` and no `HOME` (for example in a service), the `ctl/` folder of a store at a URL stays in its folder in `--local-dir`, as in v2.7.0. In that case, a mount of such a store prints a note. The value of `run_dir` must be an absolute path. With a relative path, the `ctl/` folder changes when the current folder changes. Thus SliceFS refuses a relative `run_dir`, and the error names the key. SliceFS also ignores `XDG_STATE_HOME` or `HOME` when the value is a relative path.
 
 ## Settings that are not keys
 

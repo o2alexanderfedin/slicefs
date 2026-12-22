@@ -280,6 +280,20 @@ pub fn store_stats(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: 
 /// read (a test commits and runs a collector round there).
 #[doc(hidden)]
 pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, after_head: &mut dyn FnMut()) -> Result<StoreStats, Box<dyn std::error::Error>> {
+    store_stats_with(app, store_path, crate::lease::stderr_sink(), after_head)
+}
+
+/// [`store_stats_after_head`] with the lines of the hold lease (a renew that
+/// failed, a hold that is lost) sent to `sink`, not to stderr. Those lines
+/// name the branch: `slicefs report` counts them and prints no text (review
+/// WR-02).
+#[doc(hidden)]
+pub fn store_stats_with(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
+    store_path: &Path,
+    sink: crate::lease::Sink,
+    after_head: &mut dyn FnMut(),
+) -> Result<StoreStats, Box<dyn std::error::Error>> {
     crate::content::require_store(app, store_path)?;
 
     let opened = crate::header::check(app, store_path, crate::header::Want::Read)?;
@@ -298,13 +312,12 @@ pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), s
     // header has no branch, and a read makes nothing there.
     let branch = app.branch()?;
     let hold = true;
-    let lease = crate::lease::LeaseSetup::default();
     let mut no_commit = None;
     let front = match opened.header {
         None => None,
         Some(_) => match crate::open::store_io_read_ref(app, store_path, &branch, true, hold) {
             Ok((io, commit)) => {
-                let renew = hold.then(|| crate::lease::RenewThread::start_hold(Arc::clone(io.store()), branch.clone(), Arc::clone(&lease.sink)));
+                let renew = hold.then(|| crate::lease::RenewThread::start_hold(Arc::clone(io.store()), branch.clone(), Arc::clone(&sink)));
                 let head = metadata::commit::read_head(io.store(), &commit).map_err(|e| format!("failed to load the branch: {e}"))?;
                 Some((renew, io, head.root))
             }

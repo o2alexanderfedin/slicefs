@@ -10,6 +10,8 @@
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
 //! - `scrub`    — check every stored object and list the files that a bad
 //!   object damages
+//! - `report`   — print facts for a bug report, with no file names, file
+//!   data or paths
 //! - `root`     — `root list` shows the refs of a store (branches, tags,
 //!   pins); `root create` makes a branch at an empty commit
 //! - `pin`      — `pin add`, `pin list` and `pin rm` keep a commit alive
@@ -26,6 +28,13 @@ use clap::{Parser, Subcommand};
 /// writes new data with it too.
 pub const DEFAULT_COMPRESSION: &str = "zstd:3";
 
+/// The exit status block of `slicefs report --help` (clap prints it as is,
+/// after the options).
+pub const REPORT_EXIT_HELP: &str = "\
+Exit status:
+  0    the report was printed
+  1    the path is not a SliceFS store; the other parts were printed";
+
 /// The exit status block of `slicefs scrub --help` (clap prints it as is,
 /// after the options). `docs/user/scrub.md` has the same block.
 pub const SCRUB_EXIT_HELP: &str = "\
@@ -35,6 +44,18 @@ Exit status:
   2    scrub could not run: no store, a refused header, a hold that is
        lost, or no temp folder below <store>/local
   101  an internal error (a panic); Rust prints the cause";
+
+/// The exit status block of `slicefs gc --help` (clap prints it as is, after
+/// the options). `docs/user/roots.md` has the same codes.
+pub const GC_EXIT_HELP: &str = "\
+Exit status:
+  0    gc worked, and the store-index step did not fail
+  1    gc was refused or failed; or a pack does not read, or a live
+       object has no pack (run slicefs scrub). The code is 1 also
+       when the store-index step failed
+  2    the command line is wrong
+  3    the store-index step failed in a round; gc still deleted the
+       packs that it chose, and the next gc tries the index step again";
 
 /// The strategies of `--wal-strategy` and of the key `mount.wal_strategy`.
 pub const WAL_STRATEGIES: [&str; 4] = ["per-op", "flush-on-fsync", "periodic", "no-wal"];
@@ -178,6 +199,41 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
     /// Mount a SliceFS store at the given mountpoint.
+    ///
+    /// The first mount of a store on this machine becomes the store process
+    /// of the store. A later mount of the same store sends a request to the
+    /// store process. The store process then serves the new mount too. The
+    /// later `slicefs mount` stays in the foreground until its own mount
+    /// ends. The store process ends after the last mount of the store ends.
+    ///
+    /// Each mount has its own root (`--branch`, `--root`, `--commit` or
+    /// `--temp`), its own mount point, and its own values of `--read-only`,
+    /// `--follow-interval`, `--tar`, `--force-takeover`, `--hash` and
+    /// `--chunk-profile`. The options that set how the store process runs are
+    /// options of the whole store (for example `--local-dir`, `--workers`,
+    /// `--commit-interval`, `--gc-interval`, `--compression` and
+    /// `--dirty-limit`). The first mount sets them. A later mount can give an
+    /// option of the whole store as a flag, as an environment variable or as a
+    /// key of the configuration file. If that value is not the value of the store
+    /// process, the mount is refused. The message names the option and the two
+    /// values. An option that the later mount does not give takes the value of
+    /// the store process.
+    ///
+    /// A branch has one writable mount. When no store process of the store
+    /// runs on this machine, a `--read-only` mount runs alone in its own
+    /// process.
+    ///
+    /// SIGTERM, SIGINT or SIGHUP to the store process unmounts every mount of
+    /// the store on this machine. Each mount gets a final commit. Each mount
+    /// has 5 s to unmount. If a mount does not unmount in that time (for
+    /// example, because a program has a file open in it), the process stops
+    /// that mount. Its FUSE session ends, and the mount still gets its final
+    /// commit. The programs with open files in that mount get I/O errors. The
+    /// key `mount.unmount_limit` or the variable `SLICEFS_MOUNT_UNMOUNT_LIMIT`
+    /// sets the time. A second signal stops the process immediately. The
+    /// mounts that still run get no final commit. Their write logs replay at
+    /// the next mount. A signal to a later `slicefs mount` ends only the mount
+    /// of that command.
     Mount {
         /// Directory to mount the filesystem at.
         mountpoint: PathBuf,
@@ -227,9 +283,10 @@ pub enum Cmd {
         #[arg(long, value_name = "SECS", default_value_t = crate::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS, value_parser = parse_secs)]
         commit_interval: u64,
         /// Run the engine collector in a thread of the mount every SECS
-        /// seconds (0: off). A round does what `slicefs gc` does, and it is
-        /// skipped with a note when another collector runs. Only a mount that
-        /// writes runs it.
+        /// seconds (0: off). A round does what `slicefs gc` does. When another
+        /// collector runs, the round is skipped with a note. Only a mount that
+        /// writes runs the collector. A store process with several mounts runs one
+        /// collector thread for all of them. The first mount sets the interval.
         #[arg(long, value_name = "SECS", default_value_t = 0, value_parser = parse_secs)]
         gc_interval: u64,
         /// Compression of new file data in this mount: `zstd`, `zstd:LEVEL`
@@ -248,6 +305,11 @@ pub enum Cmd {
         /// (MIN/AVG/MAX in KiB, MAX at most 16384, for example 16/64/256).
         /// Default: the profile that the store records. A mount does not
         /// make a store, so it never sets the profile: `slicefs seed` does.
+        ///
+        /// Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A
+        /// profile with a MIN of 1024 or more gives one object for each chunk.
+        /// A profile with an AVG or MAX of 1024 or more gives one object for
+        /// some chunks.
         #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
         chunk_profile: Option<ChunkProfile>,
         /// Most dirty file data (data that is not stored yet) of all open
@@ -352,7 +414,13 @@ pub enum Cmd {
     Unmount {
         /// Mountpoint to unmount.
         mountpoint: PathBuf,
-        /// Path to the SliceFS store (optional). With it, the command waits until no mount uses the store.
+        /// Path to the SliceFS store (optional). Without this option, the command
+        /// finds the mount of the mount point in the open files of the daemon. Then
+        /// the command waits only for the end of that mount. This is also true for
+        /// the first mount point of a store process. The store process continues to
+        /// serve the other mounts of the store. With this option, the command also
+        /// uses the pid in the lock of the store. The command stops the wait after
+        /// 30 s.
         #[arg(long)]
         store: Option<PathBuf>,
     },
@@ -454,8 +522,8 @@ pub enum Cmd {
     /// machines. Two readers of this machine stop it: a mount of a store
     /// that this release can only read, and a running `slicefs rehash` of
     /// the store. Another collector that runs makes a round
-    /// skipped, with a note; that is no error. Exit status 1 when a pack does
-    /// not read or a live object has no pack.
+    /// skipped, with a note; that is no error.
+    #[command(after_help = GC_EXIT_HELP)]
     Gc {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -496,6 +564,11 @@ pub enum Cmd {
         to: Option<String>,
         /// The target chunk profile, MIN/AVG/MAX in whole KiB, for example
         /// 16/64/256 (default: the profile of SRC).
+        ///
+        /// Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A
+        /// profile with a MIN of 1024 or more gives one object for each chunk.
+        /// A profile with an AVG or MAX of 1024 or more gives one object for
+        /// some chunks.
         #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
         chunk_profile: Option<chunk_store::ChunkProfile>,
         /// Walk and verify SRC and report what a real run would copy; write
@@ -524,6 +597,46 @@ pub enum Cmd {
     /// mounted store, writes that are not committed yet are not checked.
     #[command(after_help = SCRUB_EXIT_HELP)]
     Scrub {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+    },
+
+    /// Print facts for a bug report, with no private data.
+    ///
+    /// The report shows the SliceFS version and git commit, the OS and the
+    /// kernel, and the FUSE library and its version. It also shows the store
+    /// format and flags, the numbers of `slicefs stats`, and the options of
+    /// each mount of the store on this machine.
+    ///
+    /// The report shows no file names, no file data, and no paths. It shows
+    /// no branch, tag or pin names, no host name, no user name, and no values
+    /// of variables. Thus you can paste the output into an issue.
+    ///
+    /// SliceFS has no telemetry: this command only prints. It sends no data.
+    ///
+    /// A bad value in a variable `SLICEFS_*` or in the config file does not
+    /// stop the report. A config file that cannot be read does not stop it
+    /// either. The report runs without that value or file, and the line
+    /// `config.status` is `invalid` or `unreadable`. The report does not show
+    /// the value or the path. A bad value of an option on the command line is
+    /// still a usage error before the report runs.
+    ///
+    /// The stats part has a time limit of 2 minutes. When the limit is
+    /// reached, or when the stats part fails, the line `stats.status` is
+    /// `timeout` or `error`, and the report shows the other facts.
+    ///
+    /// The list of mounts shows each mount of the store on this machine that
+    /// holds its lock in `ctl/`. This includes the first mount of the store
+    /// process, each mount that joined it, and a `--read-only` mount alone.
+    /// The line `mount.N.role` is `first`, `joined` or `alone`. The report
+    /// does not name a mount point. These mounts are not in the list of
+    /// mounts: a mount of a store that this release can only read, and a
+    /// mount of a store on a file system with no file locks. The line
+    /// `mounts.scope: locked-only` tells you this.
+    ///
+    /// With `--json`, the command prints the same facts as one JSON object.
+    #[command(after_help = REPORT_EXIT_HELP)]
+    Report {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
     },
@@ -588,11 +701,18 @@ pub enum RootCmd {
     },
 
     /// List the refs of a store: ID prefix, kind, name, target commit,
-    /// parent, creation time, expiry and mounted.
+    /// parent, creation time, expiry, mounted, and the mount points on this
+    /// machine.
+    ///
+    /// `mounted` means that a writer holds the lease of the branch. This
+    /// writer can also be on a different machine. The column MOUNT shows the
+    /// mount points of the ref on this machine. It also shows the mount of a
+    /// tag, a pin and a `--read-only` mount.
     ///
     /// Takes no lock and asks no mount: it reads the engine names, so a ref
     /// that was made a moment ago is there. With `--json` it prints one object
-    /// with `schema`, full IDs and full commit hashes.
+    /// with `schema`, full IDs and full commit hashes. Each ref has the list
+    /// `mounts` (`mountpoint` and `access`).
     List {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -727,7 +847,9 @@ pub enum RootCmd {
     /// also makes a tag at the printed commit and prints the ID of the tag on
     /// a second line. A tag or
     /// a pin is refused. On a mounted store, the mount runs the command: it
-    /// commits the mounted ref, or prints the commit of another ref.
+    /// commits the mounted ref, or prints the commit of another ref. While
+    /// two or more roots of the store are mounted, give REF. A commit with no
+    /// REF is refused.
     Commit {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -798,6 +920,11 @@ pub enum StoreCmd {
         hash: Option<String>,
         /// The FastCDC chunk sizes: MIN/AVG/MAX in KiB, powers of two, MAX
         /// at most 16384 (16 MiB; for example 16/64/256). Default 4/8/32.
+        ///
+        /// Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A
+        /// profile with a MIN of 1024 or more gives one object for each chunk.
+        /// A profile with an AVG or MAX of 1024 or more gives one object for
+        /// some chunks.
         #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
         chunk_profile: Option<ChunkProfile>,
         /// A salt for the cut points of the metadata trees: `random` (32
@@ -925,7 +1052,7 @@ impl Cmd {
             }
         }
         match self {
-            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Import { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } => vec![store.as_path()],
+            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Import { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } | Cmd::Report { store } => vec![store.as_path()],
             Cmd::Unmount { store, .. } => store.iter().map(PathBuf::as_path).collect(),
             Cmd::Rehash { src, dst, .. } => std::iter::once(src.as_path()).chain(dst.iter().map(PathBuf::as_path)).collect(),
             Cmd::Store { cmd: StoreCmd::Create { store, .. } } => vec![store.as_path()],
@@ -1255,6 +1382,26 @@ mod tests {
         }
     }
 
+    /// The long help of `--chunk-profile` on `store create`, `mount` and
+    /// `rehash` states the large-chunk rule (BOPEN-04).
+    #[test]
+    fn chunk_profile_help_states_the_large_chunk_rule() {
+        use clap::CommandFactory;
+        let root = Cli::command();
+        let store = root.find_subcommand("store").expect("store");
+        for (name, cmd) in [
+            ("store create", store.find_subcommand("create").expect("store create")),
+            ("mount", root.find_subcommand("mount").expect("mount")),
+            ("rehash", root.find_subcommand("rehash").expect("rehash")),
+        ] {
+            let help = cmd.clone().render_long_help().to_string();
+            // Wrapped help can split the phrase over two lines.
+            let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(flat.contains("1 MiB (1024 KiB) or more"), "{name}: {help}");
+            assert!(flat.contains("one object for each chunk"), "{name}: {help}");
+        }
+    }
+
     /// The dirty values of `slicefs mount ... extra`, as the mount gets them.
     fn dirty_config(extra: &[&str]) -> Result<crate::filesystem::DirtyConfig, String> {
         let args: Vec<&str> = ["slicefs", "mount", "/mnt", "--store", "/data"].into_iter().chain(extra.iter().copied()).collect();
@@ -1398,6 +1545,42 @@ mod tests {
             }
             _ => panic!("expected Stats"),
         }
+    }
+
+    #[test]
+    fn test_report_subcommand() {
+        let cli = Cli::try_parse_from(["slicefs", "report", "/data"]).unwrap();
+        match cli.command {
+            Cmd::Report { store } => {
+                assert_eq!(store, PathBuf::from("/data"));
+            }
+            _ => panic!("expected Report"),
+        }
+    }
+
+    /// The help of `report` says what it never prints, that there is no
+    /// telemetry, which mounts the list cannot show, and the exit status.
+    #[test]
+    fn report_help_says_what_is_never_printed() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd.find_subcommand_mut("report").expect("a report command").render_long_help().to_string();
+        for text in ["no file names", "no paths", "no telemetry", "mounts.scope: locked-only", "--read-only", "Exit status:", "1    the path is not a SliceFS store"] {
+            assert!(help.contains(text), "no {text:?} in:\n{help}");
+        }
+    }
+
+    /// The help of `gc` lists the exit status 0, 1, 2 and 3, as
+    /// docs/user/roots.md does (review WR-04).
+    #[test]
+    fn gc_help_lists_each_exit_status() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let help = cmd.find_subcommand_mut("gc").expect("a gc command").render_long_help().to_string();
+        for text in ["Exit status:", "\n  0    gc worked", "\n  1    gc was refused or failed", "\n  2    the command line is wrong", "\n  3    the store-index step failed"] {
+            assert!(help.contains(text), "no {text:?} in:\n{help}");
+        }
+        assert!(!help.contains("Exit status 1 when"), "{help}");
     }
 
     #[test]

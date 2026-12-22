@@ -1,5 +1,6 @@
 //! A store, and what all its users share: limits, retries, tables, tags.
 
+use crate::bad_copies::BadCopies;
 use crate::buffers::Buffers;
 use crate::codecs::{Codecs, DEFAULT_CODECS};
 use crate::error::{Error, Result, bad, corrupt};
@@ -238,12 +239,62 @@ pub struct Tuning {
     pub poll: Duration,
     /// The keys of one page of a list.
     pub page: usize,
-    /// How many full packs upload at the same time. A put that fills one more
-    /// waits. A one-entry pack of a large object (see `large_object_min`) is a
-    /// full pack too: it takes a slot. So RAM holds at most one open pack for
-    /// each class that has many objects (small and ordinary), plus this many
-    /// full packs.
+    /// How many full packs of many objects (small and ordinary) upload at the
+    /// same time. A put that fills one more waits. A one-entry pack of a large
+    /// object does not take one of these slots: it takes one of
+    /// [`Tuning::large_slots`]. So RAM holds at most one open pack for each
+    /// class that has many objects (small and ordinary), plus this many full
+    /// packs, plus the large packs of `large_slots()`.
     pub seals_in_flight: usize,
+    /// An override of the number of large slots: how many one-entry packs of
+    /// large objects (raw size of `large_object_min` or more) upload at the
+    /// same time. `None` (the default): the number comes from
+    /// `large_seal_bytes_in_flight` (see [`Tuning::large_slots`]). `Some(n)`:
+    /// `n` slots, whatever the budget is; `Some(0)` is refused at the open of
+    /// a writer. A put of one more large object waits. With
+    /// `background_uploads` off, it gives `Busy` after `slot_wait`, as for
+    /// `seals_in_flight`; with it on, it waits with no limit (see
+    /// `background_uploads`). One slot holds one buffer of
+    /// at most `max_object + ENTRY + TAIL` bytes (`max_object + 102`), so the
+    /// slots hold at most `large_slots() x (max_object + 102)` bytes of RAM.
+    /// With `background_uploads` off, an upload runs on the thread of the put,
+    /// so more slots help only when more threads put at the same time; with it
+    /// on, the upload threads of the writer fill the slots also for one
+    /// putting thread.
+    pub large_seals_in_flight: Option<usize>,
+    /// The byte budget of the large slots of one writer, when
+    /// `large_seals_in_flight` is `None`: the slots are
+    /// `max(2, large_seal_bytes_in_flight / max_object)`. Default 32 MiB: 32
+    /// slots for a `max_object` of 1 MiB (the default sizes, and each profile
+    /// whose max chunk is 1 MiB or less), 8 for 4 MiB chunks, 2 for 16 MiB
+    /// chunks. The budget counts object bytes; each slot adds 102 bytes of
+    /// entry and tail. A budget below `2 x max_object` still gives 2 slots.
+    /// Owner decision of 2026-12-19 (plan 57-07, #709).
+    pub large_seal_bytes_in_flight: usize,
+    /// A put of a large object (a one-entry pack, see `large_object_min`)
+    /// returns when its pack is sealed in RAM, and the writer uploads the
+    /// pack on a thread of its own: at most `large_slots()` such
+    /// threads, started on first use and ended when the writer closes or
+    /// drops (#709). A get finds the object in RAM until its upload ends.
+    /// `flush`, and so each commit, returns only when each sealed pack is
+    /// durable, and gives the first error of such an upload; each put gives
+    /// that error too until the flush. A put that finds the large slots full
+    /// waits until an upload ends, with no `slot_wait` limit: the upload
+    /// threads of the writer hold these slots, and each upload ends, well or
+    /// with an error (the put then uploads the failed pack again itself). So
+    /// no putting thread gets `Busy` from these uploads, also when many
+    /// threads put (the file writers of one chunk store). With the switch
+    /// off, a put also waits with no limit, for the upload that it runs
+    /// itself. The RAM bound does not change: a sealed
+    /// large pack holds its slot until it is durable, so these packs hold at
+    /// most `large_slots() x (max_object + 102)` bytes. Off: the put
+    /// uploads the pack itself, as a put that fills a pack of many objects
+    /// does. Packs of many objects upload on the thread of the put in both
+    /// cases. Default on: in the interleaved A/B of plan 57-07 (1 GiB, one
+    /// putting thread, 40 ms for each request, 2 large slots) the
+    /// first commit of 256/1024/4096 took 13308 ms [13247-13435] with it on
+    /// and 29608 ms [29459-29822] with it off.
+    pub background_uploads: bool,
     /// The size classes (format 11, three classes). An object whose raw size is
     /// below this value goes to a small pack (see `small_pack_bytes`). A chunk
     /// store sets it to the minimum chunk size of its profile, so the small
@@ -264,7 +315,8 @@ pub struct Tuning {
     /// small too. It must hold an object of `small_object_max` with its table.
     pub small_pack_bytes: usize,
     /// The most time that a put waits for a free upload slot (all
-    /// `seals_in_flight` slots are taken). After it the put gives
+    /// `seals_in_flight` slots are taken, or all large slots with
+    /// `background_uploads` off). After it the put gives
     /// [`crate::Error::Busy`]; nothing is lost, and the caller can call again.
     /// `flush` does not use it: it waits until its packs are durable.
     pub slot_wait: Duration,
@@ -309,6 +361,47 @@ pub struct Tuning {
     /// the dedup map does not have reads one page of the location table of
     /// a base (and one of its dictionary); a kept page is not read again.
     pub base_page_cache_bytes: usize,
+    /// The store index (#709, D12). On (the default): a writer uses the index
+    /// when the store has a round manifest. A branch open then reads the
+    /// manifest and no pack table, and each commit and tag of a writer that
+    /// found a manifest at its open writes one delta of the entries of the
+    /// packs that it stored since its last commit (D6, D11). Off: the writer
+    /// does not read the index (a branch open reads all pack tables, as a
+    /// writer of v2.7.0 does) and writes no delta. The collector builds the
+    /// index with its own switch (`CollectOptions::index_build`).
+    pub store_index: bool,
+    /// The most delta keys of the store index that a branch open reads
+    /// (research R14). Above it the open lists all packs and reads their
+    /// tables (the full refresh), and counts it. The deltas of one handle
+    /// share one scratch file on the local disk, so they hold one open file
+    /// in all, not one each. Each delta that reads holds its roots and its
+    /// part of the page cache (half of `index_page_cache`, at least one page
+    /// of 16 KiB each), and a delta of 64 KiB or less is whole in RAM too:
+    /// so the RAM of the deltas is at most about `index_keys_max x 64 KiB`
+    /// plus that half (72 MiB at the defaults: 40 MiB + 32 MiB). The first
+    /// lookup of a handle reads each listed delta whole, one GET each, one
+    /// after the other. Default 640: 10 times the
+    /// delta keys at which a round of the collector rebuilds the base
+    /// (`CollectOptions::index_rebuild_keys`, 64). 0 is refused.
+    pub index_keys_max: usize,
+    /// The bytes of RAM of the page caches of one store index handle: half
+    /// for the pages of the runs that are open (an equal part for each of
+    /// at most 8), half for the pages of the deltas (an equal part for each,
+    /// and at least one page of 16 KiB each). Default 64 MiB, as
+    /// `snapshot_cache`.
+    pub index_page_cache: usize,
+    /// The bytes of filter pages of the store index that one handle keeps on
+    /// the local disk, in one scratch file (D5). A lookup reads only the page
+    /// of 4 KiB of the filter that holds the bits of its id (one ranged GET),
+    /// and keeps it; when the file is full, the oldest page goes. 0: no
+    /// filter is read, and each lookup reads the run of its shard. A value
+    /// below one page keeps no page, and each lookup fetches its page.
+    /// Default 256 MiB: 65,536 pages of 4 KiB (D5).
+    pub index_filter_disk: u64,
+    /// The short wait of the journal of a branch before a disk sync, for the
+    /// callers that the last disk sync let go (see [`storage::Gather`]). The
+    /// clock of the wait is the clock of the store.
+    pub journal_gather: storage::Gather,
 }
 
 impl Default for Tuning {
@@ -327,6 +420,9 @@ impl Default for Tuning {
             poll: Duration::from_secs(2),
             page: 1000,
             seals_in_flight: 2,
+            large_seals_in_flight: None,
+            large_seal_bytes_in_flight: 32 << 20,
+            background_uploads: true,
             small_object_max: 4 << 10,
             large_object_min: 1 << 20,
             small_pack_bytes: 8 << 20,
@@ -339,6 +435,11 @@ impl Default for Tuning {
             dedup_snapshots: 2,
             dedup_map_bytes: 16 << 20,
             base_page_cache_bytes: 32 << 20,
+            store_index: true,
+            index_keys_max: 640,
+            index_page_cache: 64 << 20,
+            index_filter_disk: 256 << 20,
+            journal_gather: storage::Gather::default(),
         }
     }
 }
@@ -372,6 +473,16 @@ impl Tuning {
         Duration::from_secs(5 * 60).min(self.expire / 3)
     }
 
+    /// The number of large slots of a writer: `large_seals_in_flight` when
+    /// the caller set it (the override wins), else
+    /// `max(2, large_seal_bytes_in_flight / max_object)`. So the object bytes
+    /// of the large packs in flight stay at most the budget (plus 102 bytes
+    /// for each slot), unless the budget is below `2 x max_object`.
+    pub fn large_slots(&self) -> usize {
+        self.large_seals_in_flight
+            .unwrap_or_else(|| (self.large_seal_bytes_in_flight / self.max_object.max(1)).max(2))
+    }
+
     /// The most bytes of an object that any store holds: 16 MiB. A bigger
     /// `max_object` is refused at the first put.
     pub const MAX_OBJECT_LIMIT: usize = 16 << 20;
@@ -385,7 +496,8 @@ impl Tuning {
     /// with their table. So 16 MiB chunks give 64 MiB packs. A put sends a
     /// chunk of `large_object_min` or more to a pack of its own; an ordinary
     /// pack holds such a chunk only as a copy of the collector.
-    /// `seals_in_flight` stays 2. A `max_chunk` above `MAX_OBJECT_LIMIT`
+    /// `seals_in_flight` stays 2; the large slots follow `max_object` (see
+    /// [`Tuning::large_slots`]). A `max_chunk` above `MAX_OBJECT_LIMIT`
     /// gives a `max_object` that the first put refuses.
     pub fn for_chunk_max(max_chunk: u32) -> Tuning {
         let chunk = max_chunk as usize;
@@ -429,6 +541,9 @@ pub struct Store {
     pub lease_home: Option<Arc<crate::liveness::LeaseHome>>,
     /// What this process saw of the holds; see [`HoldWatch`].
     pub holds: HoldWatch,
+    /// The copies of objects that this process found bad (#719); see
+    /// [`BadCopies`].
+    pub bad: BadCopies,
     /// The zstd contexts of the objects that this store compresses and
     /// reads. The composition root gives its own; [`Store::new`] makes
     /// [`Codecs::pooled`] with [`DEFAULT_CODECS`].
@@ -437,6 +552,73 @@ pub struct Store {
     /// composition root gives its own; [`Store::new`] makes
     /// [`Buffers::pooled`].
     pub buffers: Arc<Buffers>,
+    /// The writers of this store location in this process, for the sibling
+    /// lookup of a put ([`Siblings`], MULTI-01). `None` (the default of
+    /// [`Store::new`]): each writer finds only its own places, as before.
+    /// Only memory: nothing of it goes into the store.
+    pub siblings: Option<Arc<Siblings>>,
+}
+
+/// The writers of one store location in one process (MULTI-01, D4(c) of
+/// Phase 60). The composition root gives the same set to each [`Store`] that
+/// it opens for one location. Each writer joins it at its open and leaves it
+/// at its close or drop. A put that the own index of places of a writer does
+/// not find asks the other writers for a pack that holds the object and whose
+/// write ended; the writer then reads the table of that pack from the store,
+/// as for each other hit, and notes the hit, so its commit names the pack
+/// (A21 of the protocol). An object that is only in the open pack of another
+/// writer (in RAM) gives no hit: two copies can then be stored, and the
+/// collector drops one later.
+///
+/// Lock rule: the lock of the set is a leaf. It is held only to copy the
+/// handles out; no state lock of a writer is taken under it. A lookup takes
+/// the state lock of one other writer at a time, and never while it holds
+/// its own state lock. Memory: one weak handle for each writer, no copy of
+/// an entry.
+#[derive(Default)]
+pub struct Siblings {
+    writers: Mutex<Vec<std::sync::Weak<crate::writer::Core>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Siblings {
+    /// The writers in the set that live now.
+    pub fn len(&self) -> usize {
+        lock(&self.writers).iter().filter(|w| w.strong_count() > 0).count()
+    }
+
+    /// True when no writer of the set lives.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Adds a writer.
+    pub(crate) fn join(&self, core: &Arc<crate::writer::Core>) {
+        let mut w = lock(&self.writers);
+        w.retain(|w| w.strong_count() > 0);
+        w.push(Arc::downgrade(core));
+    }
+
+    /// Removes a writer (and each one that is gone).
+    pub(crate) fn leave(&self, core: &std::sync::Weak<crate::writer::Core>) {
+        lock(&self.writers).retain(|w| w.strong_count() > 0 && !w.ptr_eq(core));
+    }
+
+    /// A pack whose write ended and that holds `id`, from a writer of the
+    /// set other than `me`. Advisory: the caller reads the table of the pack
+    /// from the store before it trusts it.
+    pub(crate) fn find(&self, me: &Arc<crate::writer::Core>, id: &ObjectId) -> Option<PackName> {
+        // No allocation while the set has only this writer.
+        let others: Vec<Arc<crate::writer::Core>> = lock(&self.writers)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|c| !Arc::ptr_eq(c, me))
+            .collect();
+        others.iter().find_map(|c| c.durable_pack(id))
+    }
 }
 
 /// Takes a pack and its table.
@@ -458,8 +640,10 @@ impl Store {
             hasher: DEFAULT_HASHER,
             lease_home: None,
             holds: HoldWatch::default(),
+            bad: BadCopies::default(),
             codecs: Arc::new(Codecs::pooled(DEFAULT_CODECS)),
             buffers: Arc::new(Buffers::pooled()),
+            siblings: None,
         }
     }
 
@@ -524,6 +708,38 @@ impl Store {
             None => Ok(None),
             Some((v, version)) => Ok(Some((Gc::from_bytes(&v)?, version))),
         }
+    }
+
+    /// #719: reads the records of bad copies that scrub wrote, and adds them
+    /// to [`Store::bad`]. One list of the space, which is normally empty. A key
+    /// of another form is not a record of this build: it is left alone.
+    pub fn load_bad_copies(&self) -> Result<()> {
+        self.keys(Space::BadCopy, "", &mut |key, _| {
+            if let Some((id, pack)) = crate::bad_copies::parse_record(&key) {
+                self.bad.add(id, pack);
+            }
+            Ok(())
+        })
+    }
+
+    /// #719: writes a durable record of each bad copy that this process knows
+    /// (scrub calls it after its reads). Gives the count of new records. A
+    /// record that is there already stays as it is.
+    pub fn record_bad_copies(&self) -> Result<usize> {
+        let mut made = 0;
+        for (id, pack) in self.bad.list() {
+            let key = crate::bad_copies::record_key(&id, &pack);
+            if self.get(Space::BadCopy, &key)?.is_some() {
+                continue;
+            }
+            match swap_sure(&*self.values, Space::BadCopy, &key, None, &[]) {
+                Ok(_) => made += 1,
+                // Another scrub wrote it in the meantime.
+                Err(e) if e.kind == ErrorKind::CasConflict => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(made)
     }
 
     /// Where the objects of a deleted pack are now.

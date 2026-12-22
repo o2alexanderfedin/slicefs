@@ -1,12 +1,16 @@
 //! SIGTERM, SIGINT and SIGHUP end a mount cleanly (FUSET-05).
 //!
 //! The handler only writes the signal number to a pipe (async-signal-safe).
-//! A thread reads the pipe and calls `on_stop`, which unmounts the mount
-//! point the same way as `slicefs unmount`, then sets the stop of the FUSE
-//! session (#606: a copy of the mount in another mount namespace keeps the
+//! A thread reads the pipe and gives the first signal to a second thread,
+//! which calls `on_stop`. `on_stop` unmounts each mount
+//! point of the process the same way as `slicefs unmount`, then sets the
+//! stop of its FUSE session (#606: a copy of the mount in another mount namespace keeps the
 //! kernel connection open after the unmount). The session then ends, so
-//! `destroy()` does the final commit and seals the pack. A second signal
-//! ends the process at once.
+//! `destroy()` does the final commit and seals the pack. In the store
+//! process, a mount that does not unmount within the limit (default 5 s,
+//! `mount.unmount_limit`) is named on a line of its own ([`late_text`]), and
+//! its session is stopped all the same (Phase 64). A second signal ends the
+//! process at once, also while `on_stop` still runs.
 //!
 //! This uses a handler and not a blocked signal mask: child processes keep
 //! a mask (the FUSE-T server must still stop on SIGTERM), but exec resets a
@@ -14,7 +18,9 @@
 //! background job) stays ignored.
 
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
 
 /// The signals that end a mount.
 pub const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
@@ -88,14 +94,47 @@ fn cloexec_pipe() -> io::Result<[libc::c_int; 2]> {
     Ok(fds)
 }
 
-/// Install the handlers and start the thread that serves them.
+/// The line of the first signal. With no busy mount point: the unmount of
+/// every mount started. The store process always prints this form (Phase
+/// 64): a mount that does not unmount within the limit gets a line of its
+/// own later ([`late_text`]). With busy mount points: the busy mount points
+/// (printable form) and what a second signal does (E3 of Phase 61). Only the
+/// client of a joined mount prints this form, when the first unmount of its
+/// mount point fails.
+pub fn stop_text(sig: libc::c_int, busy: &[PathBuf]) -> String {
+    if busy.is_empty() {
+        return format!("Signal {sig}: unmount, then a final commit.");
+    }
+    let list = busy.iter().map(|p| crate::roots::printable(&p.to_string_lossy())).collect::<Vec<_>>().join(", ");
+    format!(
+        "Signal {sig}: these mount points are busy: {list}. The other mounts unmount with a final commit. Close the open files in the busy mount points, or send the signal again to exit at once with no final commit for the mounts that still run."
+    )
+}
+
+/// The line of a mount that did not unmount within `limit` at the signal
+/// `sig` (D-02 of Phase 64): its FUSE session stops now, with its final
+/// commit. The mount point is in printable form.
+pub fn late_text(sig: libc::c_int, mountpoint: &Path, limit: Duration) -> String {
+    let mp = crate::roots::printable(&mountpoint.to_string_lossy());
+    let secs = limit.as_secs();
+    format!(
+        "Signal {sig}: {mp} did not unmount in {secs} s. Its FUSE session stops now, and its final commit follows. Programs with open files in it get I/O errors."
+    )
+}
+
+/// Install the handlers and start the threads that serve them.
 ///
-/// `on_stop(sig)` runs on the first signal and returns `true` if the unmount
-/// started. On the next signal, the process exits with `128 + sig` and no
-/// final commit. Call this only once in a process.
-pub fn install<F>(mut on_stop: F) -> io::Result<()>
+/// `on_stop(sig)` runs once, on the first signal: it unmounts each mount of
+/// the process and prints its own lines ([`stop_text`], [`late_text`]). It
+/// prints each line before the session stop that can end the process, as
+/// nothing waits for the thread that runs it. In the store process, a mount
+/// that is still busy at the limit has its session stopped after the limit
+/// (Phase 64). On the next signal, the process exits with `128 + sig` and no
+/// final commit, also while `on_stop` still runs (an unmount that does not
+/// end). Call this only once in a process.
+pub fn install<F>(on_stop: F) -> io::Result<()>
 where
-    F: FnMut(libc::c_int) -> bool + Send + 'static,
+    F: FnOnce(libc::c_int) + Send + 'static,
 {
     let fds = cloexec_pipe()?;
     PIPE_WRITE.store(fds[1], Ordering::SeqCst);
@@ -121,7 +160,29 @@ where
         }
     }
 
-    let read_fd = fds[0];
+    start(fds[0], on_stop, |code| std::process::exit(code))
+}
+
+/// Start the thread that reads the signal numbers from `read_fd`, and the
+/// thread that runs `on_stop`. The first signal goes to the stop thread; the
+/// next one calls `exit(128 + sig)`, then the reader ends (`exit` of a
+/// process does not return). `on_stop` does not run on the reader (WR-01 of
+/// the Phase 61 review): an unmount that does not end cannot keep the second
+/// signal in the pipe.
+fn start<F, E>(read_fd: libc::c_int, on_stop: F, mut exit: E) -> io::Result<()>
+where
+    F: FnOnce(libc::c_int) + Send + 'static,
+    E: FnMut(libc::c_int) + Send + 'static,
+{
+    let (first, first_rx) = std::sync::mpsc::channel::<libc::c_int>();
+    // The stop thread starts before the first signal, so a failed start is an
+    // error of `install` and not a lost stop.
+    std::thread::Builder::new().name("signal-stop".into()).spawn(move || {
+        // An error: the reader ended with no signal.
+        if let Ok(sig) = first_rx.recv() {
+            on_stop(sig);
+        }
+    })?;
     std::thread::Builder::new().name("signals".into()).spawn(move || {
         let mut stopping = false;
         loop {
@@ -137,17 +198,12 @@ where
             let sig = libc::c_int::from(b);
             if stopping {
                 eprintln!("Signal {sig} again: exit now, without a final commit.");
-                std::process::exit(128 + sig);
+                exit(128 + sig);
+                return;
             }
             stopping = true;
-            if on_stop(sig) {
-                eprintln!("Signal {sig}: unmount, then a final commit.");
-            } else {
-                eprintln!(
-                    "Signal {sig}: the unmount failed (busy?). Close the open files, \
-                     or send the signal again to exit without a final commit."
-                );
-            }
+            // The stop thread waits for this one value, so the send works.
+            let _ = first.send(sig);
         }
     })?;
     Ok(())
@@ -171,6 +227,60 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    /// E3: the line of the first signal. No busy mount point: the old line.
+    /// Busy mount points: each one, in printable form, and the second signal.
+    #[test]
+    fn the_first_signal_names_each_busy_mount_point() {
+        assert_eq!(stop_text(15, &[]), "Signal 15: unmount, then a final commit.");
+        let text = stop_text(15, &[PathBuf::from("/m/b"), PathBuf::from("/m/c\nd")]);
+        assert!(text.starts_with("Signal 15: these mount points are busy: /m/b, "), "{text}");
+        assert!(!text.contains('\n'), "a control character is shown in printable form: {text}");
+        assert!(text.contains("send the signal again to exit at once with no final commit"), "{text}");
+    }
+
+    /// D-02 of Phase 64: the line of a late mount names the mount point in
+    /// printable form, and the limit in seconds.
+    #[test]
+    fn the_line_of_a_late_mount_names_it() {
+        let text = late_text(15, Path::new("/m/b"), Duration::from_secs(5));
+        assert!(text.starts_with("Signal 15: /m/b did not unmount in 5 s."), "{text}");
+        assert!(text.contains("final commit") && text.contains("I/O errors"), "{text}");
+        let text = late_text(2, Path::new("/m/c\nd"), Duration::from_secs(9));
+        assert!(text.starts_with("Signal 2: /m/c"), "{text}");
+        assert!(text.contains(" in 9 s."), "{text}");
+        assert!(!text.contains('\n'), "a control character is shown in printable form: {text}");
+    }
+
+    /// WR-01 of the Phase 61 review (E3): the stop of the first signal does
+    /// not run on the thread that reads the signals. So while that stop still
+    /// waits (an unmount that does not end), a second signal exits at once.
+    /// The stop here waits until the test lets it go; `exit` only reports.
+    #[test]
+    fn a_second_signal_exits_while_the_first_stop_still_runs() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::sync::mpsc;
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let (read, mut write) = std::io::pipe().unwrap();
+        let (entered_tx, entered) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (exit_tx, exited) = mpsc::channel();
+        let stop = move |sig| {
+            entered_tx.send(sig).unwrap();
+            let _ = released.recv();
+        };
+        start(read.as_raw_fd(), stop, move |code| exit_tx.send(code).unwrap()).unwrap();
+        write.write_all(&[libc::SIGTERM as u8]).unwrap();
+        assert_eq!(entered.recv_timeout(WAIT).expect("the stop of the first signal ran"), libc::SIGTERM);
+        write.write_all(&[libc::SIGINT as u8]).unwrap();
+        let code = exited.recv_timeout(WAIT);
+        release.send(()).unwrap();
+        assert_eq!(code, Ok(128 + libc::SIGINT), "the second signal exits while the first stop still runs");
+        // The reader thread has ended (or ends at the end of the pipe).
+        drop(write);
+        drop(read);
     }
 
     /// #197: the handler leaves `errno` as it found it, also when its

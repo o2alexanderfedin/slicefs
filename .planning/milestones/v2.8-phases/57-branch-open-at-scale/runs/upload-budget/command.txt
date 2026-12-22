@@ -1,0 +1,3 @@
+mode=run bytes=1073741824 rounds=3 delays="40" jobs="1 4" profiles="4/8/32 256/1024/4096" large_slots="" background="" backend=mem direct=
+commit=9b8f7f3bdf26148726de5aed18f0e70c267f9a2e
+command: scripts/upload-slots/ab.sh run <OUT> (the env settings above)

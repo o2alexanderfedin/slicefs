@@ -286,6 +286,12 @@ fn list_objects(s: &Store) -> BTreeSet<SnapName> {
             Ok(())
         })
         .unwrap();
+    // The store index is on by default (D8): the runs and filters of its
+    // base are snapshot objects too, and no list objects.
+    let ix = storage_engine::store_index::StoreIndex::open(s, storage_engine::store_index::IndexCfg::default()).unwrap();
+    for n in ix.iter().flat_map(|ix| ix.manifest().objects()) {
+        out.remove(&n);
+    }
     out
 }
 

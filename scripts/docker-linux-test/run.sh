@@ -8,14 +8,19 @@
 # container is 45 s old before the first mount (the cargo build counts).
 # Usage: scripts/docker-linux-test/run.sh [smoke|test|all|verify|pjdfstest]   (default: all)
 #        scripts/docker-linux-test/run.sh roots-smoke   (a tag mount refuses a write; a --commit --temp mount prints its unmount line; a live root commit and root create on a writable mount; by hand, and in CI through all and smoke)
+#        scripts/docker-linux-test/run.sh multi-mount   (MULTI-01, MULTI-03, MULTI-04, MULTI-06, MULTI-07, MULTI-08: a later mount of another branch joins the store process of the first mount, one process serves both and each mount shows its own files; GC beside two written roots keeps every file; after a kill -9 of the store process each root replays its own write log; the first mount point unmounts alone and a signal unmounts all mounts; root list shows the mounts and report lists them with no path; by hand, and in CI through all and smoke)
+#        scripts/docker-linux-test/run.sh gc-cut   (R7, MULTI-03: slicefs gc in another process with another --local-dir beside two joined roots with an uncommitted durable pack and an uncommitted sibling hit, a read-only and a tag mount; every file reads back, scrub is clean, then GC frees the dropped pack; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh tag-cache   (OBJ-05: a tag mount keeps pages, attributes and listings in the kernel, and gc runs beside it; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh raw-names   (D-4: a tag mount and a branch mount show raw byte names and a raw symlink target (find, ls, cat, readlink, stat); a new raw name on the branch mount is refused; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh tar-view   (OBJ-07: mount --root TAG --tar shows one file whose SHA-256 equals root tar; tar -tf lists it, dd reads at offsets match, a write and a tag with no view are refused; by hand, and in CI through all and smoke)
+#        scripts/docker-linux-test/run.sh quick-start   (GUIDE-01: the commands of docs/user/quick-start.md on Linux FUSE, output compared; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh fixture-v11   (FMT-01: the format-11 fixture of v2.6.0, each ref mounted read-only from a copy, sha256sum -c and the MANIFEST listing; by hand, and in CI through all and smoke)
+#        [INDEXED=1] scripts/docker-linux-test/run.sh old-binaries [store-dir]   (Phase 57 and #719: the release binaries v2.6.0 and v2.7.0 on a copy of a store of this build with a store index in sindex/ (INDEXED=1: also a delta of a commit of this build) and a record in badcopy/; the host downloads each tar with gh and checks it against its line of the release SHA256SUMS first; by hand, not in CI; see old-binaries.sh)
 #        scripts/docker-linux-test/run.sh seed-root   (D-4: the seed facts tests as root, with the device test (mknod) and the raw-name case that APFS refuses; by hand)
 #        scripts/docker-linux-test/run.sh cli-test <test-file> [test-args ...]   (one test file of slicefs-cli, for example the Linux-only fuse_mount_tests or sigterm_mount_tests; the arguments after the name go to the test binary; by hand)
 #        scripts/docker-linux-test/run.sh bigwrite [size-MiB ...]   (#98 memory check; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh limits dir|versitygw|verdict   (plan 41-27: the owner limits on the real mount, 10 GiB; LIMITS_GIB, LIMITS_PROFILE, LIMITS_WRITERS, LIMITS_FILES; by hand, not in CI; see limits.sh)
+#        scripts/docker-linux-test/run.sh index-bench test|run <free|CAP> OUT NAME -- layouts <bench args>   (IDX-01: the index-bench tests on Linux, or one case of the layouts mode in its own container, free or with a cgroup memory limit and no swap; writes OUT/NAME.json and OUT/NAME.outcome; by hand, not in CI; see index-bench.sh)
 #        scripts/docker-linux-test/run.sh s1   (spike S1 control: the probe shows request overlap on Linux; by hand)
 #        scripts/docker-linux-test/run.sh s4   (spike S4: FUSE queue depth during random writes and readahead; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh s6 [files]   (spike S6: small fsynced files per WAL strategy; by hand, not in CI)
@@ -28,10 +33,15 @@
 #        scripts/docker-linux-test/run.sh chunk-profiles-smoke   (chunk profile benchmark, SMOKE=1, no FUSE; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh prolly-bench-smoke   (prolly prototype smoke, SMOKE=1, no FUSE; by hand, not in CI)
 #        OUT=<result dir> scripts/docker-linux-test/run.sh prolly-layout   (Phase 25 layout and constants matrix, synthetic rows only, no FUSE; env LAYOUT_SMOKE CONFIGS LAYOUTS SYNTH_NS SYNTH_KS COMMITS SEED ROW_TIMEOUT RESUME; stores on the volume slicefs-prolly-work; by hand, not in CI)
-#        OUT=<result dir> [SLICEFS_SRC=<tree>] scripts/docker-linux-test/run.sh cold-read <script> [args ...]   (benchmarks that drop the page cache or use strace, in a privileged container; <script> is a path in the tree of run.sh, not absolute and with no '..'; COLD_READ_TIMEOUT bounds the script, default 3600 s; it drops the page cache of the whole Docker VM, so other containers that run then read cold too; by hand, not in CI)
+#        OUT=<result dir> [SLICEFS_SRC=<tree>] scripts/docker-linux-test/run.sh cold-read <script> [args ...]   (benchmarks that drop the page cache or use strace, in a privileged container; <script> is a path in the tree of run.sh, not absolute and with no '..'; COLD_READ_TIMEOUT bounds the script, default 3600 s; BENCH_VOL=<volume> mounts that volume at /vol; it drops the page cache of the whole Docker VM, so other containers that run then read cold too; by hand, not in CI)
 # SLICEFS_WORKERS (for example 4) passes --workers to the mounts of the scripts.
-# SLICEFS_TARGET_VOL names the cargo target volume (default slicefs-target), so
-# two runs from different trees at the same time do not share build output.
+# SLICEFS_TARGET_VOL names the cargo target volume. The default has a name of its
+# own for each source tree. Trees must not share one: cargo compares paths and
+# dates, all trees are at /src, so it can run the code of another tree.
+# SLICEFS_CACHE_VOL names the volume of the build cache (default slicefs-cache),
+# which all trees share; the modes that run through RUN use it. It is off in CI, which keeps the target folder, and in
+# mode coverage. SLICEFS_CACHE_VOL= (empty) switches it off. One container at a
+# time uses the cache; another one that runs beside it compiles without it.
 # SLICEFS_SRC (cold-read only) names the source tree to build (default: the tree
 # of run.sh), for example a detached worktree of an older commit.
 # SLICEFS_CARGO_VOL names the cargo registry volume (default slicefs-cargo).
@@ -39,21 +49,62 @@
 # that to keep the build output and the registry in its cache between runs.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
+export SLICEFS_TARGET_VOL=${SLICEFS_TARGET_VOL:-slicefs-target-$(printf %s "${SLICEFS_SRC:-$REPO}" | cksum | cut -d' ' -f1)}
+CACHE=()
+if [ -z "${CI:-}" ] && [ "${1:-all}" != coverage ] && [ -n "${SLICEFS_CACHE_VOL-slicefs-cache}" ]; then
+  # A folder in the volume, because slicecache refuses one that other users can open.
+  CACHE=(-v "${SLICEFS_CACHE_VOL-slicefs-cache}":/cache -e SLICECACHE_STORE=/cache/slicecache -e RUSTC_WRAPPER=/opt/slicecache/sccache)
+  export CARGO_INCREMENTAL=${CARGO_INCREMENTAL:-0}
+fi
 [ "${1:-all}" = cold-read ] || docker build -q -t slicefs-fusetest "$HERE" >/dev/null
 RUN=(docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
   -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry
   -v "$HERE":/dk:ro -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e BW_KEEP -e BW_QUIET_REF -e SLICEFS_WORKERS
   -e POOL_BENCH_QUICK -e POOL_BENCH_N -e POOL_BENCH_ROUNDS -e POOL_BENCH_EXTRA -e POOL_BENCH_SNAP -e POOL_BENCH_WORKERS
-  -e COVERAGE_FLOOR -e COVERAGE_REPORT_ONLY -e CARGO_BUILD_JOBS -e SLICEFS_CRASH_SEEDS -e SLICEFS_CRASH_SEED slicefs-fusetest unshare -m --propagation private)
+  -e COVERAGE_FLOOR -e COVERAGE_REPORT_ONLY -e CARGO_BUILD_JOBS -e SLICEFS_CRASH_SEEDS -e SLICEFS_CRASH_SEED -e INDEXED ${CACHE[@]+"${CACHE[@]}"} slicefs-fusetest unshare -m --propagation private)
 case "${1:-all}" in
-  smoke) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs && /dk/roots-smoke.sh /target/debug/slicefs && /dk/tag-cache.sh /target/debug/slicefs && /dk/raw-names.sh /target/debug/slicefs && /dk/tar-view.sh /target/debug/slicefs && /dk/fixture-v11.sh /target/debug/slicefs' ;;
+  smoke) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs && /dk/roots-smoke.sh /target/debug/slicefs && /dk/multi-mount.sh /target/debug/slicefs && /dk/gc-cut.sh /target/debug/slicefs && /dk/tag-cache.sh /target/debug/slicefs && /dk/raw-names.sh /target/debug/slicefs && /dk/tar-view.sh /target/debug/slicefs && /dk/fixture-v11.sh /target/debug/slicefs && python3 -I /src/scripts/docs-quick-start.py --self-test && timeout -k 30 300 python3 -I /src/scripts/docs-quick-start.py /target/debug/slicefs /src/docs/user/quick-start.md' ;;
   test)  "${RUN[@]}" bash -c 'cargo test -q --workspace && rm -rf /tmp/fuser && cp -r vendor/fuser /tmp/fuser && cd /tmp/fuser && cargo test -q --lib' ;;
-  all)   "${RUN[@]}" bash -c 'cargo test -q --workspace && (rm -rf /tmp/fuser && cp -r vendor/fuser /tmp/fuser && cd /tmp/fuser && cargo test -q --lib) && cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs && /dk/roots-smoke.sh /target/debug/slicefs && /dk/tag-cache.sh /target/debug/slicefs && /dk/raw-names.sh /target/debug/slicefs && /dk/tar-view.sh /target/debug/slicefs && /dk/fixture-v11.sh /target/debug/slicefs' ;;
+  all)   "${RUN[@]}" bash -c 'cargo test -q --workspace && (rm -rf /tmp/fuser && cp -r vendor/fuser /tmp/fuser && cd /tmp/fuser && cargo test -q --lib) && cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs && /dk/roots-smoke.sh /target/debug/slicefs && /dk/multi-mount.sh /target/debug/slicefs && /dk/gc-cut.sh /target/debug/slicefs && /dk/tag-cache.sh /target/debug/slicefs && /dk/raw-names.sh /target/debug/slicefs && /dk/tar-view.sh /target/debug/slicefs && /dk/fixture-v11.sh /target/debug/slicefs && python3 -I /src/scripts/docs-quick-start.py --self-test && timeout -k 30 300 python3 -I /src/scripts/docs-quick-start.py /target/debug/slicefs /src/docs/user/quick-start.md' ;;
   roots-smoke) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/roots-smoke.sh /target/debug/slicefs' ;;
+  multi-mount) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/multi-mount.sh /target/debug/slicefs' ;;
+  gc-cut) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/gc-cut.sh /target/debug/slicefs' ;;
   tag-cache) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/tag-cache.sh /target/debug/slicefs' ;;
   raw-names) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/raw-names.sh /target/debug/slicefs' ;;
   tar-view) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/tar-view.sh /target/debug/slicefs' ;;
   fixture-v11) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/fixture-v11.sh /target/debug/slicefs' ;;
+  quick-start) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && python3 -I /src/scripts/docs-quick-start.py --self-test && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && timeout -k 30 300 python3 -I /src/scripts/docs-quick-start.py /target/debug/slicefs /src/docs/user/quick-start.md' ;;
+  old-binaries)
+    # The old-binary probe of the store index (Phase 57) and of the records of
+    # bad copies (#719): the release binaries
+    # run only in the container, on a store copy in /tmp. The host step needs gh
+    # and shasum. Each tar must have exactly one line in the SHA256SUMS of its
+    # release and must match it, else this mode exits 1 before any run. The
+    # binaries live in target/old-binaries/<tag>/ (not tracked), which is
+    # /src/target/old-binaries in the container.
+    shift
+    case "${1:-}" in /*|*..*) echo "old-binaries: the store dir must be a path in the tree of run.sh, no '..'" >&2; exit 2 ;; esac
+    case "$(docker info --format '{{.Architecture}}')" in
+      x86_64) ARCH=x86_64 ;; aarch64|arm64) ARCH=aarch64 ;;
+      *) echo "old-binaries: unknown architecture of the Docker VM" >&2; exit 1 ;;
+    esac
+    for TAG in v2.6.0 v2.7.0; do
+      D="$REPO/target/old-binaries/$TAG"; TAR="slicefs-$TAG-linux-$ARCH-gnu.tar.gz"
+      [ -x "$D/slicefs" ] && continue
+      rm -rf "$D"; mkdir -p "$D"
+      (cd "$REPO" && gh release download "$TAG" --pattern "$TAR" --pattern SHA256SUMS --dir "$D") || { echo "old-binaries: download of $TAG failed" >&2; exit 1; }
+      N=$(grep -c "^[0-9a-f]\{64\}  $TAR\$" "$D/SHA256SUMS" || true)
+      [ "$N" = 1 ] || { echo "old-binaries: SHA256SUMS of $TAG has $N lines for $TAR (need 1)" >&2; exit 1; }
+      (cd "$D" && grep "^[0-9a-f]\{64\}  $TAR\$" SHA256SUMS | shasum -a 256 -c -) || { echo "old-binaries: $TAR does not match SHA256SUMS" >&2; exit 1; }
+      # The tar lists one file ending in /slicefs at depth 1: no guess, and `-O`
+      # writes it to a file of ours, so no path of the tar is used.
+      MEMBER=$(tar -tzf "$D/$TAR" | grep -E '^[^/]+/slicefs$' || true)
+      [ "$(printf '%s\n' "$MEMBER" | grep -c .)" = 1 ] || { echo "old-binaries: $TAR has no single slicefs file" >&2; exit 1; }
+      tar -xzf "$D/$TAR" -O "$MEMBER" > "$D/slicefs" && chmod 755 "$D/slicefs" || { echo "old-binaries: extract of $TAR failed" >&2; exit 1; }
+      echo "old-binaries: $TAG ok ($TAR matches SHA256SUMS)"
+    done
+    # The cargo build and the script have their own limits inside the container: a limit on the host would stop only the docker client.
+    "${RUN[@]}" bash -c 'timeout 1500 cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && timeout 1200 /dk/old-binaries.sh /target/debug/slicefs /src/target/old-binaries "$@"' _ ${1:+"/src/$1"} ;;
   seed-root) "${RUN[@]}" bash -c 'cargo test -q -p slicefs-cli --test seed_facts_tests -- --include-ignored' ;;
   cli-test)
     # One test file of slicefs-cli (for example the Linux-only fuse_mount_tests or
@@ -91,6 +142,7 @@ case "${1:-all}" in
         rustc -V
         cargo test -q --release -p slicefs-cli ${HARNESS_FEATURES:+--features "$HARNESS_FEATURES"} --test stress_harness -- --ignored --exact --nocapture "$@"' harness ${@+"$@"} ;;
   limits) shift; exec "$HERE/limits.sh" "$@" ;;
+  index-bench) shift; exec "$HERE/index-bench.sh" "$@" ;;
   crash) exec "$HERE/crash-host.sh" "$@" ;;
   soak) exec "$HERE/crash-host.sh" "$@" ;;
   # The in-process crash suite: two hosts in one process on a manual clock, so
@@ -191,10 +243,16 @@ case "${1:-all}" in
     # The limits are inside the container (Linux has timeout): a limit on the
     # host would stop only the docker client, and the container would go on.
     # COLD_READ_TIMEOUT (seconds, default 3600) bounds the script.
-    docker run --rm --privileged -v "${SLICEFS_SRC:-$REPO}":/src:ro -v "$REPO":/bench:ro -v "$OUT":/out \
+    # BENCH_VOL (optional) names a Docker volume of the caller, mounted at /vol.
+    VOLM=()
+    if [ -n "${BENCH_VOL:-}" ]; then
+      case "$BENCH_VOL" in *[!A-Za-z0-9_.-]*|slicefs-target|slicefs-cargo) echo "cold-read: BENCH_VOL must be a volume name of your own" >&2; exit 2 ;; esac
+      VOLM=(-v "$BENCH_VOL":/vol)
+    fi
+    docker run --rm --privileged -v "${SLICEFS_SRC:-$REPO}":/src:ro -v "$REPO":/bench:ro -v "$OUT":/out ${VOLM[@]+"${VOLM[@]}"} \
       -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry \
       -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e B -e BUILD -e COMMIT -e MIB -e ROUNDS -e PROFILES -e CORPORA -e CFGS \
       -e COLD_READ_TIMEOUT="${COLD_READ_TIMEOUT:-3600}" \
       slicefs-fusetest unshare -m --propagation private bash -c 'timeout 2400 cargo build -q --release -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && timeout "$COLD_READ_TIMEOUT" bash "/bench/$0" "$@"' "$SCRIPT" ${@+"$@"} ;;
-  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | roots-smoke | raw-names | tar-view | fixture-v11 | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | limits dir|versitygw|verdict (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | cold-read <script> [args ...] (OUT=<dir>; by hand; not in CI) | crash kill|stop (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml) | soak (CRSH-03: the long run with unmount and mount and a memory cap; by hand) | crash-inproc [test-args ...] (VT-04: the in-process crash suite; in CI through ci.yml) | cli-test <test-file> [test-args ...] (by hand)"; exit 2 ;;
+  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | roots-smoke | multi-mount | gc-cut | raw-names | tar-view | fixture-v11 | old-binaries [store-dir] (by hand; not in CI) | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | limits dir|versitygw|verdict (by hand; not in CI) | index-bench test|run <free|CAP> OUT NAME -- layouts <bench args> (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | cold-read <script> [args ...] (OUT=<dir>; by hand; not in CI) | crash kill|stop (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml) | soak (CRSH-03: the long run with unmount and mount and a memory cap; by hand) | crash-inproc [test-args ...] (VT-04: the in-process crash suite; in CI through ci.yml) | cli-test <test-file> [test-args ...] (by hand)"; exit 2 ;;
 esac

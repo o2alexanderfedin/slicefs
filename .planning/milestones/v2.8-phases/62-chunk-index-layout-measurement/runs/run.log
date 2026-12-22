@@ -1,0 +1,28 @@
+case=10000000-free-r1 cap=free utc=2026-12-18T10:32:40Z commit=fa7ec61376ad32b8bcbe7b78d09839076e30e93d changed_tracked_files=0 host_load=30.08,29.69,31.38 containers=
+INDEX-BENCH name=10000000-free-r1 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=53 load_before=31.11,29.91,31.44 load_after=30.62,30.06,31.41
+cap of 10000000 = 35m (cap rule: ceil((anon + exe_bytes + side_bytes / 2) / MiB); anon=25493504 exe_bytes=1504112 side_bytes=17825792)
+case=10000000-capped-r1 cap=35m utc=2026-12-18T10:33:39Z commit=fa7ec61376ad32b8bcbe7b78d09839076e30e93d changed_tracked_files=0 host_load=30.62,30.06,31.41 containers=
+INDEX-BENCH name=10000000-capped-r1 cap=35m cap_bytes=36700160 exit=0 oom_killed=false seconds=102 load_before=30.49,30.04,31.39 load_after=29.51,30.12,31.29
+case=10000000-shards-r1 cap=free utc=2026-12-18T10:35:25Z commit=fa7ec61376ad32b8bcbe7b78d09839076e30e93d changed_tracked_files=0 host_load=29.51,30.12,31.29 containers=
+INDEX-BENCH name=10000000-shards-r1 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=142 load_before=30.43,30.30,31.35 load_after=31.30,30.44,31.22
+case=10000000-free-r2 cap=free utc=2026-12-18T10:37:52Z commit=fa7ec61376ad32b8bcbe7b78d09839076e30e93d changed_tracked_files=0 host_load=31.11,30.42,31.21 containers=
+INDEX-BENCH name=10000000-free-r2 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=56 load_before=31.10,30.43,31.20 load_after=33.65,31.07,31.38
+case=10000000-capped-r2 cap=35m utc=2026-12-18T10:38:53Z commit=fa7ec61376ad32b8bcbe7b78d09839076e30e93d changed_tracked_files=0 host_load=33.65,31.07,31.38 containers=
+INDEX-BENCH name=10000000-capped-r2 cap=35m cap_bytes=36700160 exit=0 oom_killed=false seconds=104 load_before=35.36,31.47,31.52 load_after=40.58,34.30,32.61
+case=10000000-shards-r2 cap=free utc=2026-12-18T10:40:44Z commit=fa7ec61376ad32b8bcbe7b78d09839076e30e93d changed_tracked_files=0 host_load=40.58,34.30,32.61 containers=
+INDEX-BENCH name=10000000-shards-r2 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=184 load_before=41.82,34.66,32.74 load_after=50.27,41.64,36.05
+emulator start 2026-12-18T10:44:07Z host_load=47.17,41.26,35.98 commit=fa7ec61376ad32b8bcbe7b78d09839076e30e93d
+INDEX_BENCH_TIMEOUT=5400 for the 100M cases: the larger of 5400 and 4 x the 100M host build seconds of 62-01 (402 s = 1608 s); the 10M cases ended in 53 to 184 s
+case=100000000-free-r1 cap=free utc=2026-12-18T11:04:41Z commit=ee23bd50957cfa89cf23576566742d5fe1e9e2a2 changed_tracked_files=1 host_load=42.30,41.97,41.76 containers=
+INDEX-BENCH name=100000000-free-r1 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=506 load_before=42.76,42.07,41.79 load_after=34.96,41.43,41.80
+cap of 100000000 = 114m (cap rule: ceil((anon + exe_bytes + side_bytes / 2) / MiB); anon=28368896 exe_bytes=1504112 side_bytes=178008064)
+case=100000000-capped-r1 cap=114m utc=2026-12-18T11:13:15Z commit=ee23bd50957cfa89cf23576566742d5fe1e9e2a2 changed_tracked_files=1 host_load=34.48,41.22,41.72 containers=
+INDEX-BENCH name=100000000-capped-r1 cap=114m cap_bytes=119537664 exit=0 oom_killed=false seconds=512 load_before=34.04,41.02,41.65 load_after=20.81,24.71,32.91
+case=100000000-shards-r1 cap=free utc=2026-12-18T11:21:52Z commit=ee23bd50957cfa89cf23576566742d5fe1e9e2a2 changed_tracked_files=1 host_load=20.81,24.71,32.91 containers=
+INDEX-BENCH name=100000000-shards-r1 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=379 load_before=20.59,24.60,32.82 load_after=25.03,23.82,29.26
+case=100000000-free-r2 cap=free utc=2026-12-18T11:28:24Z commit=ee23bd50957cfa89cf23576566742d5fe1e9e2a2 changed_tracked_files=1 host_load=24.87,23.81,29.23 containers=
+INDEX-BENCH name=100000000-free-r2 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=490 load_before=24.64,23.78,29.18 load_after=22.87,23.44,26.84
+case=100000000-capped-r2 cap=114m utc=2026-12-18T11:36:44Z commit=ee23bd50957cfa89cf23576566742d5fe1e9e2a2 changed_tracked_files=1 host_load=22.72,23.40,26.81 containers=
+INDEX-BENCH name=100000000-capped-r2 cap=114m cap_bytes=119537664 exit=0 oom_killed=false seconds=669 load_before=22.77,23.39,26.76 load_after=26.59,27.67,27.73
+case=100000000-shards-r2 cap=free utc=2026-12-18T11:48:02Z commit=ee23bd50957cfa89cf23576566742d5fe1e9e2a2 changed_tracked_files=1 host_load=26.59,27.67,27.73 containers=
+INDEX-BENCH name=100000000-shards-r2 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=376 load_before=26.54,27.64,27.72 load_after=21.90,23.53,25.73

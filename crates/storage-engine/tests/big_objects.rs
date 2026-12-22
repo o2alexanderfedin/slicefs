@@ -192,6 +192,33 @@ fn a_tuning_that_cannot_hold_its_object_is_refused() {
     }
 }
 
+/// The large slots of a writer come from the 32 MiB budget and the max
+/// object (owner answer of 2026-12-19, #709): `max(2, budget / max_object)`.
+/// An explicit `large_seals_in_flight` wins.
+#[test]
+fn large_slots_follow_the_byte_budget() {
+    assert_eq!(Tuning::default().large_seal_bytes_in_flight, 32 * MIB);
+    assert_eq!(Tuning::default().large_seals_in_flight, None);
+    // The default sizes: max_object 1 MiB.
+    assert_eq!(Tuning::default().large_slots(), 32);
+    for (chunk, slots) in [(64 << 10, 32), (MIB, 32), (4 * MIB, 8), (12 * MIB, 2), (16 * MIB, 2)] {
+        let t = Tuning::for_chunk_max(chunk as u32);
+        assert_eq!(t.large_slots(), slots, "max chunk {chunk}");
+        // The object bytes of the slots stay in the budget.
+        assert!(t.large_slots() * t.max_object <= t.large_seal_bytes_in_flight, "max chunk {chunk}");
+    }
+    // The override wins, also when it is the old default 2 or above the budget.
+    for n in [1, 2, 3, 64] {
+        let t = Tuning { large_seals_in_flight: Some(n), ..Tuning::for_chunk_max(4 << 20) };
+        assert_eq!(t.large_slots(), n);
+    }
+    // A bigger budget gives more slots; a budget below two objects gives 2.
+    let more = Tuning { large_seal_bytes_in_flight: 64 * MIB, ..Tuning::for_chunk_max(4 << 20) };
+    assert_eq!(more.large_slots(), 16);
+    let less = Tuning { large_seal_bytes_in_flight: MIB, ..Tuning::for_chunk_max(4 << 20) };
+    assert_eq!(less.large_slots(), 2);
+}
+
 /// What `for_chunk_max` gives.
 #[test]
 fn for_chunk_max_follows_the_chunk() {
@@ -202,6 +229,10 @@ fn for_chunk_max_follows_the_chunk() {
     let big = Tuning::for_chunk_max(16 << 20);
     assert_eq!((big.max_object, big.pack_bytes), (16 * MIB, 64 * MIB));
     assert_eq!(big.seals_in_flight, 2);
+    assert_eq!(big.large_seals_in_flight, None, "no override by default");
+    assert_eq!(big.large_slots(), 2, "32 MiB / 16 MiB");
+    assert!(big.background_uploads, "on by default (plan 57-07, #709)");
+    assert_eq!(small.large_slots(), Tuning::default().large_slots());
     assert_eq!(Tuning::MAX_OBJECT_LIMIT, 16 * MIB);
     // A chunk above the limit gives a Tuning that the first put refuses.
     let over = Tuning::for_chunk_max(u32::MAX);
@@ -316,22 +347,25 @@ fn fill(n: u64, buf: &mut [u8]) {
     }
 }
 
-/// Streams `total_mib` MiB of distinct 16 MiB objects through one writer on a
-/// directory (one thread: at most one pack uploads while the next one fills),
+/// Streams `total_mib` MiB of distinct objects of `chunk_mib` MiB through one
+/// writer on a directory (one thread: at most one pack uploads while the next
+/// one fills; each object is a large one-entry pack),
 /// reads a quarter back in a random order, and checks the growth of
 /// the memory of the process. The check is on Linux only. The process must
-/// have no other test: use `in_own_process`.
-fn stream_and_read(total_mib: usize) {
-    let count = total_mib / 16;
+/// have no other test: use `in_own_process`. `background` sets
+/// `Tuning::background_uploads` (on by default): the bound is the same both
+/// ways, because a sealed large pack holds its slot until it is durable.
+fn stream_and_read(chunk_mib: usize, total_mib: usize, background: bool) {
+    let count = total_mib / chunk_mib;
     let dir = tempfile::tempdir().unwrap();
     let d = Arc::new(SharedDir::open(&dir.path().join("store")).unwrap());
     let mut s = Store::new(d.clone(), d, dir.path().join("scratch"));
-    s.t = Tuning::for_chunk_max(16 << 20);
-    let (seals, pack) = (s.t.seals_in_flight, s.t.pack_bytes);
+    s.t = Tuning { background_uploads: background, ..Tuning::for_chunk_max((chunk_mib * MIB) as u32) };
+    let (seals, large, pack, object) = (s.t.seals_in_flight, s.t.large_slots(), s.t.pack_bytes, s.t.max_object);
     let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
     // The two buffers of the test are in the base, and so are the first
     // buffers of the writer.
-    let (mut obj, mut want) = (vec![0u8; 16 * MIB], vec![0u8; 16 * MIB]);
+    let (mut obj, mut want) = (vec![0u8; chunk_mib * MIB], vec![0u8; chunk_mib * MIB]);
     fill(u64::MAX, &mut obj);
     fill(u64::MAX, &mut want);
     let before = resident();
@@ -364,9 +398,11 @@ fn stream_and_read(total_mib: usize) {
     let (total, grew_mib) = (total_mib, grew >> 20);
     println!("BIGMEM total_mib={total} grew_mib={grew_mib}");
     if cfg!(target_os = "linux") {
-        // The open pack, the packs that upload, and one more pack for the
+        // The open pack, the packs of many objects that upload, the large
+        // one-entry packs that upload (`large_slots()` buffers of
+        // `max_object + ENTRY + TAIL` bytes), and one more pack for the
         // buffer that a read or a seal makes.
-        let most = ((1 + seals) * pack + pack) as u64;
+        let most = ((1 + seals) * pack + large * (object + 102) + pack) as u64;
         assert!(
             grew < most,
             "grew {grew_mib} MiB, the bound is {} MiB",
@@ -406,12 +442,33 @@ fn in_own_process(name: &str, f: impl FnOnce()) {
 /// The gate: 256 MiB of 16 MiB objects.
 #[test]
 fn big_objects_memory_256mib() {
-    in_own_process("big_objects_memory_256mib", || stream_and_read(256));
+    in_own_process("big_objects_memory_256mib", || stream_and_read(16, 256, Tuning::default().background_uploads));
+}
+
+/// The same bound for a profile with 4 MiB chunks (no 16 MiB chunks): 256 MiB
+/// of 4 MiB objects.
+#[test]
+fn big_objects_memory_256mib_of_4mib_chunks() {
+    in_own_process("big_objects_memory_256mib_of_4mib_chunks", || stream_and_read(4, 256, Tuning::default().background_uploads));
+}
+
+/// The bound of 4 MiB chunks with the upload threads of large packs on
+/// (#709): the sealed packs in RAM stay at most `large_slots()`. The
+/// default is on; this test keeps it on also if the default changes.
+#[test]
+fn big_objects_memory_256mib_of_4mib_chunks_background() {
+    in_own_process("big_objects_memory_256mib_of_4mib_chunks_background", || stream_and_read(4, 256, true));
+}
+
+/// The same bound with the upload on the thread of the put (switch off).
+#[test]
+fn big_objects_memory_256mib_of_4mib_chunks_upload_on_put() {
+    in_own_process("big_objects_memory_256mib_of_4mib_chunks_upload_on_put", || stream_and_read(4, 256, false));
 }
 
 /// The long run: 1 GiB of 16 MiB objects, 256 MiB read back.
 #[test]
 #[ignore = "long: see LONG-TESTS.md"]
 fn big_objects_memory_1gib() {
-    in_own_process("big_objects_memory_1gib", || stream_and_read(1024));
+    in_own_process("big_objects_memory_1gib", || stream_and_read(16, 1024, Tuning::default().background_uploads));
 }

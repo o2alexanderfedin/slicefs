@@ -1,50 +1,44 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.7
-milestone_name: Stable format, seed CLI and faster reads
-current_phase: 55
-current_phase_name: Decoded-chunk slot and cold-read measurement
-status: audit done, owner decisions pending
-stopped_at: v2.7 milestone audit done (gaps_found); owner decisions pending
-last_updated: "2026-12-17T01:25:04.000Z"
-last_activity: 2026-12-16
-state_head: 997afe7bfe790da164ab2e0283051e485025a7f5
+milestone: v2.9
+milestone_name: Release v2.8 and two operator fixes
+current_phase_name: defining requirements
+status: planning
+stopped_at: "Completed 65-01-PLAN.md (prep: version, notes, gates; tsan failed once, #761)"
+last_updated: "2026-12-22T17:21:38.659Z"
+last_activity: 2026-12-22
+last_activity_desc: Milestone v2.9 started
+state_head: f2d84126d0032aae9ec886100a548c7ba1ca56b5
 progress:
-  total_phases: 5
-  completed_phases: 5
-  total_plans: 39
-  completed_plans: 39
-  percent: 100
+  total_phases: 4
+  completed_phases: 2
+  total_plans: 5
+  completed_plans: 5
+  percent: 50
 ---
 
 # Project State
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-15)
+See: .planning/PROJECT.md (updated 2026-12-18)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** v2.7 milestone audit done; owner decisions pending (READ-01, VT-03)
+**Current focus:** Planning the next milestone (v2.8 complete 2026-12-22, not released yet)
 
 ## Current Position
 
-Phase: all 5 phases of v2.7 (52-56) complete and merged
-Plan: 39 of 39
-Status: Audit done, owner decisions pending. Phases 52 (PR #651), 53 (PR #667), 54 (PRs #652, #660), 55 (PR #689, completed 2026-12-16) and 56 (PR #653) are merged into develop.
-Last activity: 2026-12-16 — v2.7 milestone audit (`.planning/v2.7-MILESTONE-AUDIT.md`): gaps_found, 12 of 14 requirements met, READ-01 and VT-03 partly met
-
-Owner decisions pending (from the audit):
-- (a) READ-01 is partly met: 73 syscalls per MiB against the target of 24-32, and 4.14 copies per MiB for text (54-07).
-- (b) VT-03: the `lock_wait_rows.rs` real-time exception (56-07).
-- (c) VT-03: one `recv_timeout(300 ms)` fixed wait that the gate does not see (56-REVIEW).
-- (d) VT-03: the stress harness takes 18.5 s against 16.2 s (56 deferred item 2).
-
-Also open: bug #686 (rehash power-loss resume fails at 9 of 115 points; fix in progress), flakes #683, #659, #665, the unmeasured write-speed effect of the macOS `MapBig` rule (55-07), and no VERIFICATION.md for any v2.7 phase.
+Phase: Not started (defining requirements)
+Plan: —
+Status: Defining requirements
+Last activity: 2026-12-22 — Milestone v2.9 started
 
 
 ## Performance Metrics
 
 **Velocity:**
+- Plans completed in v2.8: 0 (plans are made at the plan step of each phase)
+- Plans completed in v2.7: 39 of 39 (55-07 has a SUMMARY and no PLAN file)
 - Plans completed in v2.6: 93 of 93
 - Plans completed in v2.5: 69 of 72 plans in GSD form (Phase 39 ran outside GSD plans)
 - Plans completed in v2.4: 47 (per-plan rows below)
@@ -101,6 +95,54 @@ Also open: bug #686 (rehash power-loss resume fails at 9 of 115 points; fix in p
 | Phase 55 P04 | 850s run | 2 tasks | 4 files |
 | Phase 55 P05 | 206s run | 2 tasks | 2 files |
 | Phase 55 P06 | 40 min | 2 tasks | 1 files |
+| Phase 62 P01 | 16min | 3 tasks | 11 files |
+| Phase 62 P02 | 30min | 2 tasks | 6 files |
+| Phase 62 P03 | 20min | 2 tasks | 2 files |
+| Phase 62 P04 | 11min | 3 tasks | 10 files |
+| Phase 62 P05 | 92 min | 3 tasks | 4 files |
+| Phase 62 P06 | 40 min | 2 tasks | 1 files |
+| Phase 57 P02 | 50min | 3 tasks | 12 files |
+| Phase 57 P03 | 20min | 2 tasks | 3 files |
+| Phase 57 P04 | 60min | 3 tasks | 5 files |
+| Phase 57 P05 | 54min | 3 tasks | 11 files |
+| Phase 57 P06 | 55min | 3 tasks | 12 files |
+| Phase 57 P07 | 90min | 3 tasks | 12 files |
+| Phase 57 P08 | 150min | 3 tasks | 16 files |
+| Phase 57 P09 | 3h | 4 tasks | 11 files |
+| Phase 57 P10 | 30min | 3 tasks | 3 files |
+| Phase 57 P11 | 145min | 4 tasks | 12 files |
+| Phase 58 P01 | 10min | 3 tasks | 10 files |
+| Phase 58 P02 | 5min | 2 tasks | 2 files |
+| Phase 58 P03 | 35min | 2 tasks | 5 files |
+| Phase 58 P04 | 95min | 3 tasks | 9 files |
+| Phase 59 P01 | 15min | 2 tasks | 3 files |
+| Phase 59 P02 | 25min | 3 tasks | 3 files |
+| Phase 59 P03 | 35min | 3 tasks | 5 files |
+| Phase 59 P04 | 20min | 2 tasks | 6 files |
+| Phase 60 P01 | 35min | 2 tasks | 4 files |
+| Phase 60 P02 | 95min | 2 tasks | 8 files |
+| Phase 60 P03 | 120min | 3 tasks | 11 files |
+| Phase 60 P04 | 45min | 2 tasks | 5 files |
+| Phase 60 P05 | 75min | 3 tasks | 9 files |
+| Phase 60 P06 | 70min | 2 tasks | 9 files |
+| Phase 60 P07 | 45min | 2 tasks | 5 files |
+| Phase 60 P08 | 70min | 4 tasks | 15 files |
+| Phase 61 P01 | 24 min | 3 tasks | 11 files |
+| Phase 61 P02 | 39 min | 3 tasks | 6 files |
+| Phase 61 P03 | 12 min | 2 tasks | 5 files |
+| Phase 61 P04 | 56 min | 3 tasks | 7 files |
+| Phase 61 P05 | 35 min | 2 tasks | 10 files |
+| Phase 61 P06 | 40 min | 3 tasks | 10 files |
+| Phase 61 P07 | 75 min | 3 tasks | 12 files |
+| Phase 61 P08 | 35 min | 2 tasks | 8 files |
+| Phase 61 P09 | 40 min | 2 tasks | 9 files |
+| Phase 61 P10 | 75 min | 3 tasks | 6 files |
+| Phase 61 P11 | 70 min | 3 tasks | 16 files |
+| Phase 61 P12 | 95 min | 2 tasks | 3 files |
+| Phase 61 P13 | 210 min | 3 tasks | 7 files |
+| Phase 64 P01 | 50 min (approx.) | 3 tasks | 5 files |
+| Phase 64 P02 | about 2 h | 3 tasks | 7 files |
+| Phase 64 P03 | 25 min | 3 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -184,6 +226,85 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 55]: Owner waived the quiet-machine gate on 2026-12-16: cold-read rows compare SliceFS with a direct read of the same file, builds interleaved in one run
 - [Phase 55]: macOS cold-read rows record peak memory footprint next to max RSS: max RSS counts freed MADV_FREE pages
 - [Phase 55]: 8.2b main tables use the default 4/8/32 KiB profile; 16 MiB rows only as slot evidence; pools=false 16 MiB rows marked as measured before the 55-07 fix
+- v2.7 close (owner, 2026-12-17): READ-01 accepted as partly met, the rest in #657; VT-03 leftovers fixed before the release (PR #693: `lock_wait_rows.rs` on virtual time, no `recv_timeout` fixed wait, the gate reads timed waits; PR #695: stress harness A/B, median pair ratio 0.976); release `v2.7.0` approved and published 2026-12-17.
+- v2.8 (owner, 2026-12-18): order of work is #709 (branch open) first, then #160 and #164 (bug report command and user guide), then #92 (several mounts, one process for each store), then #110 (measurement only, last, can run in parallel). Constraints for each phase: store format 11 stays frozen (a layout change needs a read path); tests use virtual time; the daemon memory for one file stays bounded; optimizations are injectable through `App`; Linux FUSE tests run only through `scripts/docker-linux-test/run.sh`; speed numbers come from interleaved A/B runs; research is decided for each phase.
+- [Phase 62]: Mapped layouts get their heap from the heap after the build plus table heap (cache empty); current from the live heap after its last pass
+- [Phase 62]: 100M host feasibility run: 402 s, 62 GB written, 5.6 GB live files, 2.2 MB heap after build; IDX-01 stays open until plans 62-03/05/06
+- [Phase 62]: IDX-02 not marked complete by 62-02: bench part only; runs (62-05) and doc (62-06) come later
+- [Phase 62]: 62-04: IDX-03 not marked complete; bench part only, runs (62-05) and doc (62-06) come later
+- [Phase 62]: Capped cases of 62-05 run with --shards none; the cap rule is unchanged
+- [Phase 57]: 57-02: large_seals_in_flight default stays 2; the file writer lock WINDOW (chunk-store file.rs:163) keeps one big-chunk upload at a time, so no slot value changes the first commit; D14 input in 57-02-SUMMARY
+- [Phase 57]: 57-03: --chunk-profile help and docs state the large-chunk rule (1 MiB (1024 KiB) or more = own object); no speed claim, BOPEN-05 open
+- [Phase 57]: 57-05: owner answered 2026-12-18: manifest value = version byte 1, bits byte, 2^bits shards of 82 bytes (little endian); an unknown version is no manifest for a reader (full refresh) and the collector keeps it and every run; key number = build number (newest + 1); a later version change needs a read path or conversion for each older version
+- [Phase 57]: 57-05: a lost index run marks its shard dead for its handle; a newer manifest gives a new handle; resolve, pin and relocate list the manifest keys once more before the full refresh; a lazy writer ends lazy mode at its first full refresh
+- [Phase 57]: 57-06: role-3 runs and deltas carry a version byte (head byte 14 = 1); the filter (role 4) is its own form (4 KiB pages with BLAKE3 short hash, 68-byte tail with version 1, magic slfsfilt); owner to confirm these one-way bytes before 57-08 turns the build on
+- [Phase 57]: 57-06: the filter part is part_of over the digest with the shard bits shifted out (measured 0.86% false maybe at 10 bits/id, 0.82% derived)
+- [Phase 57]: 57-06: delta key value is empty; deltas are read newest first by origin number; an indexed open makes 2 value LISTs (manifest and delta keys)
+- [Phase 57]: 57-07: Tuning::background_uploads on by default (A/B: 13308 vs 29608 ms at +40 ms, jobs 1, 2 slots); BOPEN-05 not met at default slots (1.88 / 4.30); 8 slots give 0.70 / 1.40 - slot default is an owner decision
+- [Phase 57]: 57-08: GC rebuilds the store index by D7 (no base, a doomed pack, deltas at 1/8 of base run bytes or 64 keys); index_build on by default (D8)
+- [Phase 57]: 57-08: GC lists index keys before the pack list; manifest last; then removes merged delta keys and older manifest keys, then objects that read as index objects and no live commit names
+- [Phase 57]: 57-08: a round with no build still removes an older base left by an interrupted round
+- [Phase 57]: 57-07 owner answer 2026-12-19: large upload slots = max(2, 32 MiB / max_object) (Tuning::large_seal_bytes_in_flight; large_seals_in_flight is an Option override that wins); 8 slots for 4 MiB chunks, 2 for 16 MiB, 32 for 1 MiB; A/B at +40 ms: 0.59 [0.52-0.72] jobs 1, 1.07 [1.06-1.38] jobs 4; BOPEN-05 met
+- [Phase 57]: 57-09: every commit and tag of a writer that found a manifest writes one delta; tag writers too (D12 read as written)
+- [Phase 57]: 57-09: index_keys_max 640; deltas of a handle share one scratch file (one open file); RAM of deltas at most about 50 MiB
+- [Phase 57]: 57-09: a lookup reads the filter tail once and only its 4 KiB filter page; runs read by ranges; single flight for each page
+- [Phase 57]: 57-09: adopt_older keeps the indexed path (R15); a GC round keeps at most 10,000 delta keys
+- [Phase 57]: 2026-12-19: origin/develop merged into phase 57 (#718/#721 journal shared sync, #722/#726 docs, #719 bad copies #723/#725/#726); sindex/ and badcopy/ are both lazy spaces (made by the first key write)
+- [Phase 57]: 2026-12-19: #719 rule applied to the store index: the index build skips a known bad copy when the id has another copy (with only bad copies it names the first); a lazy branch open reads the badcopy/ records (one LIST), so a put does not dedup to a recorded bad copy that the index names
+- [Phase 57]: 57-10: BOPEN-02 and BOPEN-03 proved through App and the v2.6.0 fixture; BOPEN-01 not marked: branch open flat (6 requests at 103 to 40,007 packs), root create bounded but not equal (19 / 22-24 / 24 / 26); owner decision
+- [Phase 57]: 57-10 findings: an old writer's packs stay out of the index after a gc ('up to date', full read at each lazy open, F1); a hit proof reads the whole pack table (F2); scrub does not report a damaged index object (F3)
+- [Phase 57]: 57-11: GC also rebuilds the store index when a listed pack has an object that the base and the deltas do not name (owner 2026-12-20); coverage from the pack dictionaries of the runs and deltas, no layout change
+- [Phase 57]: 57-11: an object counts as covered when any durable place is in a named pack; places of a live writer do not count; the delta keys are listed again when packs are left
+- [Phase 58]: 58-01: the report is an allowlist (numbers, fixed words, token() system words); errors map to fixed words; RPT-01/RPT-02 stay open until 58-03 and 58-04
+- [Phase 58]: 58-03: JSON key of mounts.scope is top-level mounts_scope; store.format none is JSON null
+- [Phase 58]: 58-03: unreadable store header gives stats.status skipped; a store with data and no header prints refused/no-header with no settings lines
+- [Phase 58]: 58-03: report takes report::Inputs {build, probe, env, branch_given}; ctl::mount_probe keeps Server::Unknown (mounts: unknown)
+- [Phase 58]: 58-04: mount record ctl/mount-<32 hex>.json (schema 1, typed words) written by start, rewritten by Started::record_run_facts, removed by stop before the lock; report lists records only under a held mounted.lock
+- [Phase 58]: 58-04: StartArgs.pools (record only; MountServices has no config); record enums give recorded: unreadable for an unknown word, unknown fields ignored
+- [Phase 59]: commands.md = af:plain intro + block generated from --help of all 27 paths; CI docs step in macos job (59-01)
+- [Phase 59]: quick-start.md is checked by scripts/docs-quick-start.py on Linux FUSE in run.sh quick-start, all and smoke; masks only Workers count, CAS bytes, Overall ratio (59-02)
+- [Phase 59]: troubleshooting.md quotes only source messages; fact table in docs/user/troubleshooting.facts, checked by docs-check facts in the CI docs step (W2) (59-03)
+- [Phase 59]: docs-check index keeps the guide index complete in CI; README links the guide and has a Report a bug section; bug form links reporting-bugs.md (59-04)
+- [Phase 60]: 60-01: serve_once takes FnMut(Op, Responder); a Responder dropped with no answer writes an error reply; ctl::join has an on_mounted hook
+- [Phase 60]: 60-01: prepare keeps a live ctl/mount-<id>.lock and its record (B1)
+- [Phase 60]: 60-02: the run_mount host opens inside start_in at the ctl::prepare point; --read-only mounts do not join yet (60-03)
+- [Phase 60]: 60-02: the request thread ends when no root is open and no join runs; one root behaves as before
+- [Phase 60]: 60-02: commits are routed by the engine name of the root's ref; the joined client sends its branch only with no --root and no --commit
+- [Phase 60]: 60-03: the start line sink is a parameter of start_in; a join collects its lines for the reply and .end
+- [Phase 60]: 60-03: D3 'given' comes from the one Config of the run; store_options gives both sides of the compare
+- [Phase 60]: 60-03: unmount --store waits for the per-mount lock and not for the store process while it serves other mounts
+- [Phase 60]: 60-04: the MULTI-05 registry check runs in start_in after resolve and before the branch open; only writable entries match
+- [Phase 60]: 60-04: root commit with no ref is refused while two or more roots of any kind are mounted
+- [Phase 60]: 60-05: one count of roots on this machine (ctl::roots_here: live per-mount locks, records while mounted.lock is live) for the timer guard and slicefs gc; an unreadable ctl/ refuses
+- [Phase 60]: 60-05: a --read-only mount alone holds its own ctl/mount-<id>.lock and record (no prepare), so the GC guards count it
+- [Phase 60]: 60-05: a --read-only mount beside the private host of an embedding program runs alone (typed NoMoreMounts)
+- [Phase 60]: 60-06: Siblings set holds weak handles to the writers of one store location; locate asks them after the map, bases and store index; only written packs answer; load_pack proves the hit (A21)
+- [Phase 60]: 60-06: AppBuilder::share_dedup (default on) keys one sibling set per store home key
+- [Phase 60]: 60-07: the watcher of a mount ends only the go-nfsv4 child of this pid whose command line names its canonical mount point (own_servers over unmount::fuse_t_servers_of)
+- [Phase 60]: 60-07: a joined root on macOS answers its client when its watcher sees the volume (MountJoiner.appear_within = 30 s; None in test hosts)
+- [Phase 60]: 60-08: F11 now documents a program that embeds SliceFS (start()) beside another mount; slicefs mount beside such a program gets F44 (does not add mounts)
+- [Phase 60]: 60-08: tests compare messages on the path /s so each format! literal occurs once (facts check)
+- [Phase 61]: 61-01: E1 applied, the engine round is the GC cut; the Phase 60 guard is removed everywhere; gc checks only readers each round
+- [Phase 61]: 61-02: engine proof of E1 with the shared writer set: sibling_run (58 hits over 12 seeds), each-step and four ManualClock cases; no engine bug
+- [Phase 61]: 61-03: one collector per store process (R3): a leaf-lock slot in StoreHost, CollectorUse RAII; the last writable root stops it before its renew thread
+- [Phase 61]: 61-04 R4: the renew thread of a branch writer starts at the branch open, before a write log replay; it is the renew thread of the root
+- [Phase 61]: 61-04: two-root crash rounds live in crash_inproc (host A two mount-lite roots on one App and fault; host B mounts each root with the real start)
+- [Phase 61]: 61-05: with no --store, unmount does not wait for a store process only while it holds ctl/mounted.lock and has another held mount lock open
+- [Phase 61]: 61-06: signals::install takes a stop function that returns the busy mount points; signals::stop_text is the one literal (row F52)
+- [Phase 61]: 61-07: the first commit of a new branch runs in start_in after Arc::new(fs), through commit_timer::commit_now, with no message
+- [Phase 61]: 61-07: the .ref ref_id comes from the note of the head; a note that does not read gives ref_id null (root list joins by engine name)
+- [Phase 61]: 61-08: root list joins a .ref link to its ref by ref ID, else by engine name; mounts sorted by printable mount point
+- [Phase 61]: 61-09: report lists a record when its own lock is held, or with no lock file while mounted.lock is held; mount.N.role first|joined|alone, unknown otherwise
+- [Phase 61]: 61-10: the FUSE-T server of a mount point is chosen by its exact last argv element (KERN_PROCARGS2 on macOS, /proc cmdline on Linux); a pid whose argv cannot be read is not chosen
+- [Phase 61]: 61-11: ctl/ of an s3:// store is <run_dir>/store-<digest of location and endpoint>/ctl; key run_dir (SLICEFS_RUN_DIR, no flag), default XDG_STATE_HOME/slicefs else HOME/.local/state/slicefs; with none the v2.7.0 place and a note; a live lock in the old place refuses
+- [Phase 61]: 61-12: R7 state made as A writes+fsyncs+deletes+commits p.bin (a pack no commit names), B writes the same bytes uncommitted (a sibling hit); packs reach the store only at a commit in this build; a test never kills a gc that cannot prove a lease dead
+- [Phase 61]: 61-13: origin/develop merged into the phase branch before the final gates
+- [Phase 64]: 64-01: a mount whose unmount worker cannot start ends at the bound (limit + force), as planned
+- [Phase 64]: 64-01: SignalStop.late is read only by tests; production prints each late line through StopOps::late
+- [Phase 64]: 64-02: a late mount runs the step after the limit (lazy unmount on Linux) before its session stop, so the process cannot exit before it
+- [Phase 64]: 64-02: mount.unmount_limit (file/env, no flag) is a value of the whole store; a later mount with another limit is refused
+- [Phase 64]: 64-02: the stop thread of stop_all waits poll by poll, so a test clock cannot run past the last report (Linux flake fix)
+- [Phase 64]: The FUSE-T unmount watcher takes a volume as gone only when sysctl vfs.generic.vfsidlist no longer has its fsid: getfsstat hides a mount while a failed unmount of a busy volume runs
 
 ### Pending Todos
 
@@ -207,7 +328,10 @@ None.
 - NVMe backend milestone: the NVMe 2.0 spec facts (KV, Computational Programs, Subsystem Local Memory) came from a lossy text decode of the ratified PDFs; check them again against the ratified texts (DEC-02, moved from v2.5 by the owner on 2026-12-08).
 - v2.5 close: `PREREG.md` line 9 and line 268 (frozen text) need an amendment with a date from the owner.
 - v2.6 close: tag ruleset 29175082 is disabled (owner decision 2026-12-14). It stays off until the owner enables it.
-- v2.6 close: VT-02 and VT-03 are not met and the owner did not accept an override. They are deferred to the next milestone (#632, #451, #466). In v2.7, Phase 56 (PR #653) met VT-02; VT-03 is met except for the open owner items in Current Position.
+- v2.7 close: READ-01 is partly met and accepted by the owner (73 syscalls per MiB against 24-32); the rest is in #657. The cold-read CPU target of about 1 ms per MiB is not met.
+- v2.7 close: open flakes #683, #659, #665; no v2.7 phase has a VERIFICATION.md.
+- Phase 57 (57-10): owner decisions open. (1) BOPEN-01: the branch open is flat, `root create` is bounded but not equal at about 100 and 5,000 packs (accept, or first make the hit proof read cheaper, F2). (2) F1: the index does not name packs of a writer with no delta (v2.6.0/v2.7.0 or `store_index` off) after a gc that says "up to date"; rebuild in that case, or keep D7.
+- (resolved) 57-11 coverage gate: #712 fixed by #732; the slot wait of large uploads fixed by e7c9b7b0; the gate passed at 95.53
 
 ### Roadmap Evolution
 
@@ -219,6 +343,7 @@ None.
 - Phase 41 edited: edited fields: title, goal, requirements, success_criteria (mount SliceFS on storage-engine, local and S3 emulators; takes in Phase 42)
 - Phase 42.1 inserted after Phase 42: Owner request 2026-12-07: DI/IoC composition root in main (Config from clap+env+TOML --config, App owns shared services, one store-open factory, commands take &App, delete global select state); ADR 0002 first, sliced PRs with CI and crash gate
 - v2.6 roadmap: 8 phases (44-51) is above the standard band of 4-6. The owner order is serial and fixed, and each step is a different kind of work: engine fixes, test clock, new test suite, GC and index, remote layout, release. The remote layout (8 requirements) is two phases, split at the OBJ-08 decision gate (the owner allowed one or two). If fewer phases are wanted, the folds are 45+46 (virtual time and the in-process suite), 48+49 (remote layout) and 50+51 (release); the fold of 50+51 puts the owner inputs of REL-06 on the whole release. DOCF-01 (#398) sits in Phase 50, before the release and next to the README and man page that the archives carry.
+- v2.8 roadmap: 6 phases (57-62), the top of the standard band of 4-6. The owner order is fixed: #709, then #160 and #164, then #92, then #110. #160 and #164 are two phases because GUIDE-04 documents `slicefs report` (RPT-01) and the check of `commands.md` needs the command to exist; the possible fold is 58+59 (8 requirements). #92 is split in two as the owner allowed: Phase 60 (sessions, gate, log, lock) ends with a guard (no GC while more than one root is mounted) so that it is a safe stop, and Phase 61 holds the GC cut, crash replay, unmount and signals, and `root list`. #110 is a phase of 2 requirements because it touches only a benchmark and a design doc; it is independent and can run in parallel with any phase. Research is likely needed for Phases 57, 60 and 61.
 
 ## Deferred Items
 
@@ -226,6 +351,13 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
+| debug_sessions | 686-rehash-crash-resume: fix merged (PR #692, #686 closed); a check by a person is open | acknowledged | 2026-12-17 | v2.7 |
+| debug_sessions | commit-sync-26s-stall: no product change; the flusher tests wait under the watchdog with no time limit; a check by a person is open | acknowledged | 2026-12-17 | v2.7 |
+| debug_sessions | stress-harness-ab: cause found and fixed (PR #695, median pair ratio 0.976); a check by a person is open | acknowledged | 2026-12-17 | v2.7 |
+| deferred_items | 53/deferred-items.md: by-hand scripts with the old rehash form and layout (fixed by PR #687); rehash on a tag-only store (fixed in Phase 53, PR #667) | acknowledged | 2026-12-17 | v2.7 |
+| deferred_items | 55/deferred-items.md: clippy let chain, macOS read memory, slot hit rate, pools off with 16 MiB chunks (all fixed in 55-07 or before) | acknowledged | 2026-12-17 | v2.7 |
+| deferred_items | 56/deferred-items.md: 1. clippy let chain on the nightly host toolchain (the pinned gate is clean) | acknowledged | 2026-12-17 | v2.7 |
+| deferred_items | 56/deferred-items.md: 2. the stress binary slower than the baseline (closed by PR #695) | acknowledged | 2026-12-17 | v2.7 |
 | debug_sessions | crash-inflight-snapshot-late: test-model fix for a tag in flight at a crash; a check by a person is open | acknowledged | 2026-12-15 | v2.6 |
 | verification_gaps | 45/45-VERIFICATION.md: VT-02 and VT-03 gaps_found; no override, deferred to the next milestone (#632, #451, #466) | deferred | 2026-12-15 | v2.6 |
 | context_questions | 51/51-CONTEXT.md (5 research questions R-1 to R-5 for the Phase 51 plan step; Phase 51 is complete) | 5 questions | 2026-12-15 | v2.6 |
@@ -266,12 +398,11 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-16
-Stopped at: v2.7 milestone audit done; owner decisions pending
+Last session: 2026-12-22T17:21:37.980Z
+Stopped at: Completed 65-01-PLAN.md (prep: version, notes, gates; tsan failed once, #761)
 Resume file: None
 
 ## Operator Next Steps
 
-- Owner: decide items (a) to (d) of `.planning/v2.7-MILESTONE-AUDIT.md` (READ-01, VT-03).
-- Then run /gsd-complete-milestone, or plan a closure phase for the items that are not accepted.
-- Issues #156, #622, #623, #648, #632, #451 and #466 are still open on GitHub; close them as the owner decides.
+
+- Start the next milestone with /gsd-new-milestone

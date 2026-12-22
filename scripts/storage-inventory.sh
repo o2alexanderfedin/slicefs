@@ -122,6 +122,8 @@ crates/storage-engine/src/pack_list[.]rs@*@*@host-local@the index entries of a p
 crates/storage-engine/src/reader[.]rs@open@SnapFile::open@not-storage@the open of the snapshot object of a reader (SnapFile): a backend read, no std::fs call
 crates/storage-engine/src/dedup[.]rs@open@SnapFile::open_with@not-storage@the open of a base snapshot object of a lean writer (SnapFile, D-9): a backend read, no std::fs call
 crates/storage-s3/src/shared[.]rs|crates/storage-engine/src/conformance/sim[.]rs@snap_write|upload_snap|send_parts@std::fs::File@host-local@the spool file of a snapshot object that a backend stores, host scratch
+crates/storage-engine/src/store_index[.]rs@write@*@host-local@the spool file of a store index filter object, host scratch, sent to the backend (#709)
+crates/storage-engine/src/conformance/counting[.]rs@*@*@host-local@a counting backend wrapper of the conformance feature (tests only); it passes the spool file of a snapshot object to the backend it wraps
 crates/metadata/src/rehash/map[.]rs@*@*@host-local@the rehash map, host scratch
 crates/chunk-store/src/engine[.]rs@prepare@create_dir_all[(]&store[.]scratch[)]@host-local@the scratch dir of the chunk store
 crates/chunk-store/src/engine[.]rs@drop@remove_dir_all[(]dir[)]@host-local@the scratch dir of the chunk store
@@ -148,9 +150,16 @@ crates/storage-s3/src/lib[.]rs@http_client@std::fs::read[(]path[)]@not-storage@t
 crates/storage-s3/src/lib[.]rs@-@use std::fs::File;@not-storage@the import for the /dev/urandom read
 crates/slicefs/src/unmount[.]rs@*@canonicalize[(]mountpoint[)]@not-storage@the path of a mount point
 crates/slicefs/src/unmount[.]rs@table_points|in_mount_table@*@not-storage@the parent of a mount point and the mount table of the kernel
+crates/slicefs/src/unmount[.]rs@zombie@/proc/@not-storage@the state of a process in /proc/<pid>/stat (CR-01 of the Phase 60 review)
+crates/slicefs/src/unmount[.]rs@open_files@/proc/|read_link@not-storage@the open files of a daemon in /proc/<pid>/fd (E3 of Phase 61: the lock of one mount)
+crates/slicefs/src/unmount[.]rs@argv_of@/proc/@not-storage@the argv of a FUSE-T server in /proc/<pid>/cmdline (R5 of Phase 61: the server of one mount point)
 crates/slicefs/src/fuset_watch[.]rs@*@*@not-storage@the mount table and the path of a mount point
-crates/slicefs/src/mount[.]rs@run_mount@mountpoint@not-storage@the mount point dir
+crates/slicefs/src/mount[.]rs@prepare_mountpoint|run_joined|run_mount|count_read_only_alone|session_point@mountpoint@not-storage@the mount point dir
+crates/slicefs/src/store_host[.]rs@check_mountpoint@canonicalize[(]mountpoint[)]@not-storage@the mount point of a mount request (it must be canonical)
+crates/slicefs/src/store_host[.]rs@own_mnt_ns@/proc/self/ns/mnt@not-storage@the mount namespace of this process
 crates/slicefs/src/fuset_backend[.]rs@*@*@not-storage@the lookup of the FUSE-T library
+crates/slicefs/src/report[.]rs@os_release_text|fuse_device_present@*@not-storage@the OS release file and the FUSE device of this machine (slicefs report)
+crates/slicefs-cli/build[.]rs@git_commit@*@not-storage@the git files of the checkout that the build script watches (rerun-if-changed)
 crates/slicefs/src/signals[.]rs@*@libc::fcntl@not-storage@fd flags
 crates/chunk-store/src/sync[.]rs|crates/chunk-store/src/lock_stats[.]rs@*@try_lock|TryLockError@not-storage@a std::sync mutex
 crates/metadata/src/store[.]rs@*@apply_lock[.]try_lock@not-storage@a std::sync mutex

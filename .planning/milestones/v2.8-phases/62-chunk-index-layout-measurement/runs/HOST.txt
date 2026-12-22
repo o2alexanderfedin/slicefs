@@ -1,0 +1,12 @@
+date_utc=2026-12-18T10:32:40Z
+commit=fa7ec61376ad32b8bcbe7b78d09839076e30e93d changed_tracked_files=0
+macos=26.2
+cpu=Intel(R) Xeon(R) W-3245 CPU @ 3.20GHz ncpu=32 memsize=206158430208
+Cgroup Version=2
+Kernel Version=7.2.12-orbstack-00394-gbecdd6130068
+CPUs=32
+Total Memory=15.68GiB
+IB_SIZES=10000000 IB_ROUNDS=1 2 IB_LOOKUPS=50000 IB_PASSES=3
+IB_BATCH=1000,100000 IB_LATENCY=0,10,40 IB_SHARDS_SMALL=16,64,256 IB_SHARDS_LARGE=64
+INDEX_BENCH_TIMEOUT=5400
+note: the knob line above is of the first job (10M). The 100M cases ran as two jobs, IB_SIZES=100000000 IB_ROUNDS=1 and then IB_ROUNDS=2, with INDEX_BENCH_TIMEOUT=5400 (run.log). The other knobs are the same. The emulator run: IB_EMU_IDS=10000000, IB_EMU_SHARDS=1,64 (defaults), on the macOS host.

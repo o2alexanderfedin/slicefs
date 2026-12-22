@@ -4,6 +4,8 @@ SliceFS is a file system in Rust with deduplication: it stores each unique
 piece of data one time. You mount it with FUSE (Filesystem in Userspace) on
 Linux and macOS, and you use it as a normal POSIX file system.
 
+To start, read the [user guide](docs/user/README.md). The [quick start](docs/user/quick-start.md) shows how to make a store, mount it and see the dedup ratio. It uses a small number of commands.
+
 ## What it does
 
 - **Content-defined chunks.** SliceFS cuts file data into chunks with FastCDC (content-defined chunking).
@@ -35,6 +37,14 @@ Linux and macOS, and you use it as a normal POSIX file system.
   branch. A store is a local directory, or an S3 bucket (Amazon S3 or a server
   that speaks S3) in a build with the `s3` feature.
 
+## Built on SliceFS
+
+- [slicecache](https://github.com/o2alexanderfedin/slicecache): a build cache
+  with deduplication on the SliceFS chunk store. The machines share the cache
+  directly with each other (peer-to-peer). S3 is optional.
+- A distributed build delivery system with deduplication. It sends builds to
+  many machines. It keeps and sends each unique piece of data one time.
+
 ## Status
 
 - Store format 11 is frozen. Each later release reads a store of
@@ -46,8 +56,9 @@ Linux and macOS, and you use it as a normal POSIX file system.
 - To install a release, see [docs/user/install.md](docs/user/install.md).
 - A write or a truncate in a mount cannot make a file larger than 1 TiB.
   `slicefs seed` has no such limit.
-- On one machine, only one mount of a store can run at a time. A
-  `--read-only` mount is not counted.
+- On one machine, the mounts of one store run in one store process (at
+  most 64 mounts). A branch has one writable mount. A `--read-only` mount
+  with no store process runs alone in its own process.
 - SliceFS runs in user space, so each request costs more than in a kernel
   file system.
 - For all guarantees and limits, see [docs/user/limits.md](docs/user/limits.md).
@@ -103,6 +114,8 @@ The binary is `target/release/slicefs`. Cargo features of `slicefs-cli`:
 
 ## Quick start
 
+The page [docs/user/quick-start.md](docs/user/quick-start.md) shows all steps and the real output of each command.
+
 ```sh
 # With no --branch, the branch name is the host name; these examples use "main"
 export SLICEFS_BRANCH=main
@@ -137,6 +150,8 @@ prints its worker count, for example `Workers: 4 (default)`.
 
 ## Commands
 
+For each command and each option, see [docs/user/commands.md](docs/user/commands.md). A check in CI keeps that page the same as the `--help` output.
+
 | Command | What it does |
 |---|---|
 | `slicefs mount --store STORE MOUNTPOINT` | Mount a store. `--root REF` mounts a branch writable, or a tag or a pin read-only. `--read-only` follows a branch that another machine writes. `--commit HASH --temp` mounts a commit through a temporary branch. |
@@ -167,11 +182,11 @@ $ slicefs pin add ./store --ref v1 --name keep-v1 --ttl 7d
 $ slicefs root clone ./store v1 --name dev
 01a2623b-338e-7a46-a883-4bcc64f7b2eb
 $ slicefs root list ./store
-ID          KIND    NAME     TARGET        PARENT        CREATED               EXPIRES               WRITER  FLAGS  PROPS
-01a2623b2   branch  main     abc4245b94eb  -             2026-12-10T23:12:55Z  -                     -       -      -
-01a2623b31  tag     v1       abc4245b94eb  01a2623b2fe2  2026-12-10T23:12:56Z  -                     -       -      -
-01a2623b32  pin     keep-v1  abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  2026-12-17T23:12:56Z  -       -      -
-01a2623b33  branch  dev      abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  -                     -       -      -
+ID          KIND    NAME     TARGET        PARENT        CREATED               EXPIRES               WRITER  FLAGS  MOUNT  PROPS
+01a2623b2   branch  main     abc4245b94eb  -             2026-12-10T23:12:55Z  -                     -       -      -      -
+01a2623b31  tag     v1       abc4245b94eb  01a2623b2fe2  2026-12-10T23:12:56Z  -                     -       -      -      -
+01a2623b32  pin     keep-v1  abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  2026-12-17T23:12:56Z  -       -      -      -
+01a2623b33  branch  dev      abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  -                     -       -      -      -
 $ slicefs gc ./store
 expiry: no ended ref
 gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
@@ -298,6 +313,8 @@ User pages:
 
 - [docs/user/README.md](docs/user/README.md): the index of the user pages; store create, seed, mount, unmount, stats, rehash, S3 stores and exit codes
 - [docs/user/install.md](docs/user/install.md): install SliceFS (Homebrew, packages, Docker image, archives)
+- [docs/user/quick-start.md](docs/user/quick-start.md): the first steps: make a store, mount it, copy files, see the dedup ratio, unmount
+- [docs/user/commands.md](docs/user/commands.md): each command and option (the `--help` text)
 - [docs/user/roots.md](docs/user/roots.md): branches, tags and pins
 - [docs/user/refs-overview.md](docs/user/refs-overview.md): refs, leases, holds and journals
 - [docs/user/config.md](docs/user/config.md): flags, variables and the config file
@@ -305,6 +322,8 @@ User pages:
 - [docs/user/scrub.md](docs/user/scrub.md): check a store
 - [docs/user/upgrade.md](docs/user/upgrade.md): upgrade a store
 - [docs/user/machine-id.md](docs/user/machine-id.md): the machine id
+- [docs/user/troubleshooting.md](docs/user/troubleshooting.md): the messages of SliceFS and what to do
+- [docs/user/reporting-bugs.md](docs/user/reporting-bugs.md): how to report a bug: `slicefs report`, the mount messages, what not to paste
 
 Design pages:
 
@@ -315,10 +334,15 @@ Design pages:
 - [docs/design/storage-many-writers.md](docs/design/storage-many-writers.md): many writers in one store
 - [docs/design/storage-backends.md](docs/design/storage-backends.md): storage backends
 - [docs/design/store-format.md](docs/design/store-format.md): store header and format policy
+- [docs/design/store-index.md](docs/design/store-index.md): the store index, which lets a branch open skip the pack tables
 - [docs/design/limits.md](docs/design/limits.md): limits of a store
 - [docs/design/composition-root.md](docs/design/composition-root.md): the composition root
 
 Research notes are in [docs/research/](docs/research/).
+
+## Report a bug
+
+To report a bug, run `slicefs report <store>`. Then open an issue with the bug report form. [docs/user/reporting-bugs.md](docs/user/reporting-bugs.md) tells you which facts to collect and what not to paste.
 
 ## License
 

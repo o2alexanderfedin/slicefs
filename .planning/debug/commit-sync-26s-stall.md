@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "Investigate and fix the root cause of a 26 s commit stall: all_writers_throttled_while_a_commit_waits_flusher_in_a_step failed once in run.sh coverage (host cargo test on the same machine) with 'the commit is queued for the exclusive gate'; the commit did not reach its exclusive-gate wait for ~26 s, 16 s after the gate was free. Owner: that must be investigated and fixed."
 created: 2026-12-16
 updated: 2026-12-16
+audit_acknowledged:
+  milestone: v2.7
+  at: 2026-12-17
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

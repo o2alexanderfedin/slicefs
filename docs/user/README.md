@@ -7,7 +7,9 @@ This page lists the pages of the user guide. It also tells you how to make a sto
 | Page | What it tells you |
 |---|---|
 | [Install SliceFS](install.md) | Install SliceFS with Homebrew, a `.deb` or `.rpm` package, the Docker image or an archive, and verify the release files. |
+| [Quick start](quick-start.md) | Make a store, mount it, copy files into it, see the dedup ratio, and unmount it. A check in CI (continuous integration) runs each command again and compares the output. |
 | This page | Make a store (`store create`), copy a directory tree into it (`seed`), store a tar archive (`import`), `mount`, `unmount`, `stats`, `rehash`, and S3 stores. |
+| [SliceFS commands](commands.md) | The help text of each command and each option. The text is the same as the output of `slicefs <command> --help`. |
 | [Branches, tags and pins](roots.md) | The `slicefs root` and `slicefs pin` commands, `slicefs root tar`, a mount of a ref, `slicefs gc` and the expiry of refs. |
 | [Refs, leases, holds and journals](refs-overview.md) | How writer leases, reader holds and local journals keep data safe. |
 | [Check a store with scrub](scrub.md) | `slicefs scrub` and what to do after it finds damage. |
@@ -15,6 +17,8 @@ This page lists the pages of the user guide. It also tells you how to make a sto
 | [The machine id](machine-id.md) | When a mount needs a machine id, and how to set one. |
 | [Status, crash guarantees and limits](limits.md) | What SliceFS promises, the limits, the platforms and the known issues. |
 | [Upgrade a store](upgrade.md) | The store format that this release reads, and what to do with an older store. |
+| [Troubleshooting](troubleshooting.md) | The messages for a mount that does not start, a busy unmount, FUSE-T problems and a refused store format. For each message: what it means and what to do. |
+| [Report a bug](reporting-bugs.md) | How to run `slicefs report`, how to keep the messages of a mount, and what not to paste into an issue. |
 
 ## Words on these pages
 
@@ -33,7 +37,7 @@ slicefs store create [OPTIONS] <STORE>
 The store gets three settings. These settings are fixed for the life of the store:
 
 - `--hash NAME` sets the hash of the object IDs: `blake3-256` (the default) or `sha256`.
-- `--chunk-profile MIN/AVG/MAX` sets the FastCDC chunk sizes (the sizes of the content-defined chunks) in KiB. Each value is a power of two, and `MAX` is at most 16384 (16 MiB). The default is `4/8/32`.
+- `--chunk-profile MIN/AVG/MAX` sets the FastCDC chunk sizes (the sizes of the content-defined chunks) in KiB. Each value is a power of two, and `MAX` is at most 16384 (16 MiB). The default is `4/8/32`. Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A profile with a MIN of 1024 or more gives one object for each chunk. Such a store has about one object for each such chunk. Thus it has many more objects than a store with the default profile for the same data.
 - `--boundary-salt random|HEX` sets a salt for the cut points of the metadata trees: `random`, or 64 lowercase hex digits. The default is no salt.
 
 To change the hash or the chunk profile later, copy the store with [`slicefs rehash`](#copy-a-store-slicefs-rehash).
@@ -137,7 +141,7 @@ The rules of the tar view are in [tar-view.md](../design/tar-view.md).
 slicefs mount [OPTIONS] --store <STORE> <MOUNTPOINT>
 ```
 
-The mount writes the branch of this host, or the branch of `--branch`. If the branch has no commit, the mount makes the branch with an empty root directory. To mount another ref (a tag, a pin, or a commit), see [Mount a ref](roots.md#mount-a-ref).
+The mount writes the branch of this host, or the branch of `--branch`. If the branch has no commit, the mount makes the branch with an empty root directory. Then it commits the branch immediately. Thus `root list` and `root commit` see the branch from the start of the mount. To mount a different ref (a tag, a pin, or a commit), see [Mount a ref](roots.md#mount-a-ref).
 
 The command stays in the foreground until the unmount. It does these steps:
 
@@ -147,7 +151,7 @@ The command stays in the foreground until the unmount. It does these steps:
 4. It opens the branch and takes the writer lease of the branch (see [refs-overview.md](refs-overview.md#writer-leases)). If a crash left requests in the journal of the branch, the mount replays them and commits them.
 5. It prints `SliceFS mounted at <mountpoint>`. On macOS, this line also gives the backend and the FUSE-T version.
 
-A SIGTERM, a SIGINT (Ctrl+C) or a SIGHUP to the mount process unmounts the mount cleanly. A clean unmount makes a last commit and gives the lease back. Then the command prints `SliceFS unmounted.` and stops.
+A SIGTERM, a SIGINT (Ctrl+C) or a SIGHUP to the mount process unmounts the mount cleanly. A clean unmount makes a last commit and gives the lease back. Then the command prints `SliceFS unmounted.` and stops. A signal to the store process (the first mount of the store) unmounts every mount of the store on this machine in the same way. Each mount has 5 s to unmount (the key `mount.unmount_limit`). A mount that does not unmount in that time is stopped, and it still gets its last commit. The programs with open files in that mount get I/O errors. A signal to a later `slicefs mount` ends only the mount of that command.
 
 The most used options:
 
@@ -178,13 +182,13 @@ slicefs unmount [--store <STORE>] <MOUNTPOINT>
 The command does these steps:
 
 1. It tries a soft unmount: `fusermount3 -u`, then `fusermount -u`, then `umount`. If one works, it prints `Unmounted <mountpoint>`.
-2. If no soft unmount works, it reads the mount table of the kernel. If the table does not have the mount point, the command stops with an error, and it stops no process. Else it prints `Soft unmount failed -- killing processes...`. It sends SIGTERM to each process that has a file open below the mount point (it finds them with `lsof +D`). On macOS, it also stops the FUSE-T server of this mount point (and of no other mount point).
+2. If no soft unmount works, it reads the mount table of the kernel. If the table does not have the mount point, the command stops with an error, and it stops no process. Else it prints `Soft unmount failed -- killing processes...`. It sends SIGTERM to each process that has a file open below the mount point (it finds them with `lsof +D`). If `lsof` gives no answer in 5 s, the command prints a note and continues. On macOS, it also stops the FUSE-T server of this mount point (and of no other mount point).
 3. Then it tries a force unmount: on macOS `diskutil unmount force`, then `umount -f`; on Linux `fusermount3 -uz`, `fusermount -uz`, then `umount -l`. If one works, it prints `Force-unmounted <mountpoint>`.
-4. It waits until the mount process stops, at most 30 s. The mount process stops after its last commit and after it gives back the lease of its branch.
+4. It waits until the mount at the mount point ends, at most 30 s. A mount ends after its last commit and after it gives back the lease of its branch. If the mount process serves no other mount, the command also waits until that process stops.
 
 Step 2 stops the programs that use the mount. If possible, close them before you unmount.
 
-With `--store`, the command waits until no mount of this machine uses the store. This is the reliable form. Without `--store`, it waits for the `slicefs mount` processes whose command line has the mount point. A mount point that you gave in another form at the mount (for example a relative path) is not found.
+Without `--store`, the command finds the `slicefs mount` processes whose command line has the mount point. Then it looks in the open files of these processes to find the mount of the mount point. It waits only for that mount. If you gave the mount point in a different form at the mount (for example, a relative path), the command does not find it. With `--store`, the command also uses the pid in the lock of the store. This form is more reliable.
 
 Errors:
 
@@ -259,7 +263,7 @@ If the run replayed a write log, the line `The source store was not changed.` is
 A store can be in an S3 bucket: give `s3://BUCKET/PREFIX` (or `s3://BUCKET`) in place of the store directory. An S3 store keeps the same objects and refs as a directory store.
 
 - The S3 code is in the cargo feature `s3`. The release binaries have it. A build without it refuses an S3 store: `s3:// stores need the s3 feature: build slicefs with --features s3`.
-- An S3 store needs `--local-dir DIR`, else the command stops: `an s3:// store needs --local-dir DIR: the write log and the temporary files of this machine are kept there`. The journals, the temporary files and the `ctl/` folder of a mount go into a folder of that store in `DIR`.
+- An S3 store needs `--local-dir DIR`, else the command stops: `an s3:// store needs --local-dir DIR: the write log and the temporary files of this machine are kept there`. The journals and the temporary files go into a folder of that store in `DIR`. The `ctl/` folder of a mount goes into the run folder of the user (the key `run_dir`, see [config.md](config.md)).
 - The login is the standard login of AWS: the variables `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, and so on. SliceFS never takes a key as an option.
 - The S3 server must support conditional writes (the headers `If-None-Match` and `If-Match`).
 
@@ -289,3 +293,4 @@ slicefs --s3-endpoint http://127.0.0.1:7070 --s3-path-style --local-dir /var/lib
 | 0 | The command worked. |
 | 1 | The command was refused or failed. The message on stderr says why. With `--json`, the message is one JSON object `{"error": "..."}`. |
 | 2 | The command line is wrong (an unknown option, no value for a necessary argument, a necessary option that is not there, such as `--name` of `seed` and `import`, or a bad value). `slicefs scrub` also exits with 2 when it cannot run (see [scrub.md](scrub.md#exit-status)). |
+| 3 | Only `slicefs gc` uses this code. The store-index step failed, and the next gc tries the index step again. See [roots.md](roots.md#exit-status-of-slicefs-gc). |

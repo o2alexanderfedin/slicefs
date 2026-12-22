@@ -1,5 +1,65 @@
 # Milestones
 
+## v2.8 Branch open at scale, several mounts, user kit (Shipped: 2026-12-22)
+
+**Phases completed:** 6 phases, 46 plans, 18 tasks
+
+**Key accomplishments:**
+- `slicefs report <store>` prints the build (version, git commit, target, profile, features), the OS, the kernel, the FUSE stack (FUSE-T and FSKit on macOS; fuser, the fusermount helper and /dev/fuse on Linux), the names of the set variables, the store format, the logical bytes and the mount count. A test on a store full of canary names, data, refs and paths finds none of them in the output.
+- A bug report form that asks for the output of `slicefs report <store>`, the steps, the expected result and the actual result (all required), with a privacy warning and a required privacy checkbox; and a feature request form that asks for the problem and the proposal.
+- `slicefs report <store>` now prints the whole store part (location, format, hash, chunk sizes, the flags of each class, the flags this build does not know, access and the refusal word), every `slicefs stats` number, and the mounts part with `mounts.scope: locked-only`. `--json` prints the same facts as one JSON object. A test fixes the key list; the failure paths print no private text.
+- `docs/user/commands.md` holds the `--help` text of all 27 `slicefs` command paths under an af:plain intro, and the new `docs-check.py commands` mode, run in the macos CI job, fails with a diff and a regenerate line when the page and the program differ.
+- `docs/user/quick-start.md` walks from `store create` through a mount, two copied files, `ls`, the unmount and `slicefs stats` (File dedup ratio 2.00x). `scripts/docs-quick-start.py` runs every command of the page on Linux FUSE in Docker and compares the output, also at the end of `run.sh all` (CI) and `run.sh smoke`.
+- `docs/user/troubleshooting.md` covers a refused store format, a mount that does not start, a busy unmount and FUSE-T problems with 30 source-proved message quotes (the fact table is in `docs/user/troubleshooting.facts` and CI checks it), and `docs/user/reporting-bugs.md` tells how to run `slicefs report`, keep the mount messages, turn on `SLICEFS_FUSE_TRACE`, and what not to paste.
+- `docs-check.py index` keeps the guide index complete (every docs/user page listed, every listed page present, README.md links the index) and runs in the macos CI docs step; the index lists all 13 pages, and README.md, the bug report form and commands.md link the new pages, including a "Report a bug" section.
+- `index-bench layouts` measures the current layout, option 2 (mapped) and mapped-checked on the same run files with ids made one at a time; a 100M-id host run finished in 402 s with 2.2 MB heap after the build.
+- `index-bench layouts --shards 1,4,16,64,256` builds S shards with one map of in_ram / S entries each and the product merge rule, and gives per S the runs per shard, the runs a lookup checks, all bytes written, and the exact bytes of one full merge of shard 0.
+- `run.sh index-bench run <free|CAP> OUT NAME -- layouts ...` builds the release bench in Docker and runs one case in its own container, free or under a cgroup v2 memory limit with no swap; an OOM kill is a recorded outcome (exit 137, oom_killed=true) and the helper leaves no container or volume.
+- `index-bench layouts --store mem|dir|s3` puts the run files of each shard count as snapshot objects and gives the exact GETs, bytes and requests of cold lookup batches and of one merge, with a modelled time (local ms + requests x added latency, serial). The counts of `dir` and of a versitygw container are the same.
+- `layouts.sh all OUT` runs every case of the phase through Docker (free, capped by cgroup, shards), then the emulator confirmation at 10M, and writes tables.md. All 12 Linux cases (10M and 100M, 2 rounds) and both emulator runs ended with exit 0; no timeout, no OOM kill, no smaller size.
+- One new section of `docs/design/chunk-store.md` gives the measured numbers of IDX-01, IDX-02 and IDX-03 at 10M and 100M ids, the current layout as `index.rs` has it, and the method. It does not recommend an option. The owner decides on #110, and Phase 57 reads the numbers.
+
+---
+
+## v2.7 Stable format, seed CLI and faster reads (Shipped: 2026-12-17)
+
+**Delivered:** Store format 11 is frozen and CI proves on each PR that the build reads it. `seed` always makes a named tag and is safe to repeat. Each FUSE READ is served from one batched plan with pooled buffers, a check in place, an iovec reply and a decoded-chunk slot. No test waits a fixed real time.
+
+**Phases:** 5 (52 to 56), 39 of 39 plans done (55-07 has a SUMMARY and no PLAN file).
+**Requirements:** 13 of 14 met. The audit at `997afe7b` gave 12 of 14 (status gaps_found). The owner decisions of 2026-12-17 closed the gaps: READ-01 is accepted as partly met (see Known Gaps), and the VT-03 leftovers were fixed before the release (PRs #693, #695).
+**Audit:** `.planning/milestones/v2.7-MILESTONE-AUDIT.md` (status gaps_found, with the owner decisions of 2026-12-17; integration 9/9, flows 4/4).
+**Git range:** `a1bdd279` (v2.6 close) to the close commit; 426 commits (55 merges). `crates/`: 165 files changed (+15,289 / -2,585 lines). About 171,000 lines of Rust in `crates/`.
+**Timeline:** 3 days (2026-12-15 to 2026-12-17).
+**Release:** `v2.7.0` (published 2026-12-17, tag on `main` commit `223f7a66`, `release.yml` run 50133039469). The Homebrew formula of `v2.7.0` is in PR #701. This close makes no git tag (owner rule: only `release.yml` makes release tags).
+
+**Key accomplishments:**
+- Format stability (Phase 52, #156): a fixture store made once by the `v2.6.0` release binary is checked in. CI reads it in process and on a read-only Linux FUSE mount on each PR. A broken read path fails the check. `docs/design/store-format.md` has a "Stability" section, and the README states the promise.
+- Seed CLI (Phase 53, #623, #622): `seed` always makes a tag, and `--name` is required. A repeat with the same name and tree exits 0 and changes nothing in the store. `seed` into a path with no store is refused. The `v2.6.1` transition warnings are gone.
+- Reads R1 (Phases 54 and 55, #648): one batched plan for each FUSE READ (at most 2 preads per pack), a `Buffers` pool injected through `App`, the hash check in place, decompression into the reply buffer and an iovec reply. A decoded-chunk slot decodes a big chunk once across READs. The cold-read rows are measured again in `docs/research/io-performance.md` 8.2b.
+- Virtual time (Phase 56 and PR #693, #632, #451, #466): the `storage-s3` tests run on paused tokio time. The #390 tests run on the manual clock or wait for events. The CI gate `scripts/time-inventory.sh --gate` fails on each fixed wait in a test, and it also reads timed waits such as `recv_timeout` (chunk-store is out of its scope).
+- Before the release: `rehash SRC DST` finishes after a crash at each of 115 power-loss points (PR #692, #686). The stress harness is not slower than before the manual clock (PR #695, median pair ratio 0.976). The unsafe review of the Phase 55 allocator is done, and a failed `munmap` aborts (PR #694).
+
+**Closeout type:** override_closeout.
+**Known verification overrides:** 7 newly acknowledged, 33 carried forward from prior closes (see STATE.md Deferred Items). No v2.7 phase has a VERIFICATION.md; the evidence is the SUMMARY and REVIEW files and the audit.
+
+### Known Gaps
+
+- READ-01 (Phase 54): partly met, accepted by the owner on 2026-12-17. One batched plan for each READ is in place, but a cold read takes 73.8 (random) and 72.9 (text) syscalls per MiB against the target 24-32, and 4.14 copies per MiB for text against 3-4. The rest of the gap is in #657.
+- The milestone goal of about 1 ms per MiB of daemon CPU for a cold read is not met: 2.3-3.8 ms/MiB on Linux, 1.4-3.1 ms/MiB on macOS. READ-05 asked only for the measurement.
+
+### Tech debt carried forward
+
+- No v2.7 phase has a VERIFICATION.md or a VALIDATION.md.
+- The 8.2b rows are of the code before 55-07. The write-speed effect of the macOS `MapBig` rule is not measured.
+- The bound "request plus one chunk" holds only for sequential READs (54-REVIEW WR-02, IN-01).
+- `crates/chunk-store/tests/read_slot.rs` asserts on a real-time limit of 5 s; the gate does not see chunk-store.
+- Open flakes: #683, #659, #665.
+- Release and CI follow-ups: #697, #698, #699, #700.
+
+**What's next:** see "Next Milestone Goals" in PROJECT.md.
+
+---
+
 ## v2.6 Correctness, test quality and release publishing (Shipped: 2026-12-15)
 
 **Delivered:** The engine has no known data-loss race, most tests run on a virtual clock, the GC policy is a service of `App`, a remote store keeps small files in packs, and SliceFS has a published release with binaries and packages.

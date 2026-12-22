@@ -637,6 +637,12 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     let w = quick_writer(&clock, &store, &dir.path().join("local-w"));
     write_file(&w.fs, "big", &big_v1());
     commit(&w);
+    // E4 of Phase 61: the mount of the new branch made a first commit with an
+    // empty root directory at its start, and the commit above made the nodes
+    // of that commit garbage. This round frees them, so the rounds below see
+    // only the hold.
+    let es = collector_store(&app, &store);
+    collect_round(&clock, &es);
     // The renew of this mount is far away: its holds are not renewed in the
     // test. A hold renews at most each third of `expire` (`hold_renew_every`),
     // so this mount gets a long `expire`; the collector of the test has its own
@@ -661,7 +667,6 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     // The collector sees the hold, which nobody renews, in a first round; a
     // round never waits for a hold. After `expire` without a change, a later
     // round of the same collector ends the hold and frees the commit.
-    let es = collector_store(&app, &store);
     let first = collect_round(&clock, &es);
     assert_eq!((first.expired, first.packs), (0, 0), "the first sight of a hold ends nothing: {first:?}");
     clock.advance(EXPIRE * 3);

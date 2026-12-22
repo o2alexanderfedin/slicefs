@@ -72,12 +72,12 @@ Lists the refs of a store, in the order of their IDs. `--kind branch|tag|pin|tem
 
 ```
 $ slicefs root list <store>
-ID          KIND    NAME     TARGET        PARENT        CREATED               EXPIRES               WRITER  FLAGS  PROPS
-01a24d45b   branch  host-a   539d79a625d0  -             2026-12-06T21:32:22Z  -                     -       -      -
-01a24d45e3  branch  feature  f27e3979751b  -             2026-12-06T21:32:35Z  -                     -       -      -
-01a24d45e5  tag     base     539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  -                     -       -      -
-01a24d45e6  tag     v1       539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  -                     -       -      -
-01a24d45e8  pin     keepme   539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  2026-12-13T21:32:36Z  -       -      -
+ID          KIND    NAME     TARGET        PARENT        CREATED               EXPIRES               WRITER  FLAGS  MOUNT  PROPS
+01a24d45b   branch  host-a   539d79a625d0  -             2026-12-06T21:32:22Z  -                     -       -      -      -
+01a24d45e3  branch  feature  f27e3979751b  -             2026-12-06T21:32:35Z  -                     -       -      -      -
+01a24d45e5  tag     base     539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  -                     -       -      -      -
+01a24d45e6  tag     v1       539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  -                     -       -      -      -
+01a24d45e8  pin     keepme   539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  2026-12-13T21:32:36Z  -       -      -      -
 ```
 
 | Column | Value |
@@ -90,12 +90,13 @@ ID          KIND    NAME     TARGET        PARENT        CREATED               E
 | `CREATED` | The creation time, in UTC. |
 | `EXPIRES` | The end time, in UTC, or `-`. |
 | `WRITER` | The first 12 hex digits of the ID of the writer that has the lease of the branch, or `-`. |
-| `FLAGS` | `mounted` when a writer has the lease. `damaged` when the note of the ref does not read. |
+| `FLAGS` | `mounted` when a writer has the lease. This writer can also be on a different machine. `damaged` when the note of the ref cannot be read. |
+| `MOUNT` | The mount points of the ref on this machine, joined by `, `, or `-`. The column shows each mount of this machine that holds its lock in `ctl/`. This includes a mount of a tag or a pin, and a `--read-only` mount. For a store at a URL, the column also shows the mounts of this machine that use a different `--local-dir`. |
 | `PROPS` | The free properties, as `key=value`. |
 
 A control character in a name or a property is shown as an escape. `root list` shows the lease record. A writer that died shows as the writer and as `mounted`. This stays until an open of the branch, a command or the collector ends its lease (see [refs-overview.md](refs-overview.md#dead-leases-and-the-commands)).
 
-With `--json` (`slicefs --json root list <store>`), the command prints one object with `schema` (the value is 2) and a list `refs`. A row has `id`, `id_short`, `kind`, `name`, `engine_name`, `target` (the whole commit hash), `parent`, `created_at`, `expires_at`, `mounted`, `writer` (the whole ID or `null`), `damaged` and `props`.
+With `--json` (`slicefs --json root list <store>`), the command prints one object with `schema` (the value is 2) and a list `refs`. A row has `id`, `id_short`, `kind`, `name`, `engine_name`, `target` (the whole commit hash), `parent`, `created_at`, `expires_at`, `mounted`, `mounts`, `writer` (the whole ID or `null`), `damaged` and `props`. `mounts` is a list of the mounts of the ref on this machine. Each mount has `mountpoint` and `access` (`read-write` or `read-only`). If the ref has no mount on this machine, the list is empty.
 
 ## `slicefs root clone <store> <source> [--name N] [--kind branch|tag]`
 
@@ -182,7 +183,7 @@ Makes a pin at a commit and prints the ID of the pin. A pin keeps its commit and
 
 ## `slicefs pin list <store>`
 
-Lists the pins, with the columns of `root list`. With `--json`, the output is the same as that of `root list`.
+Lists the pins, with the columns of `root list`, also `MOUNT`. With `--json`, the output is the same as the output of `root list`.
 
 ## `slicefs pin rm <store> <pin>`
 
@@ -226,11 +227,11 @@ Notes on the third way:
 - `--root` with a branch and another `--branch` is refused: `--root names the branch <a> and --branch names <b>; give one of them`.
 - `--root` of a ref that does not exist is refused: `cannot mount <selector>: no ref matches "<selector>"`.
 - A store that this release can only read refuses `--root` and `--commit --temp`.
-- Without `--root`, the mount writes the branch of this host. The mount makes the branch if it is not there.
+- Without `--root`, the mount writes the branch of this host. If the branch is not there, the mount makes it. If the branch has no commit, the mount makes its first commit at the start, with an empty root directory. Thus `root list` and `root commit` see the branch from the start. If the mount fails after this first commit, the branch keeps this one commit.
 - A mount of a tag, a pin or a temp branch prints one line at its start: `Ref: <id> (<name>), tag, read-only.` or `Ref: <id> (-), temp, writable.` (`<name>` is `-` for a ref with no name).
-- A mount of a tag or a pin tells the kernel to keep these items with no expiry (a time to live of 365 days): the attributes, the names, the directory listings and the file data. The commit of a tag never changes. A second read of a file, a `stat` or an `ls` then sends no request to the mount. A test checked this on Linux FUSE. It was not tested on macOS with FUSE-T. The mount takes no store lock (it still takes `ctl/mounted.lock` of this machine), and it writes only its hold lease.
+- A mount of a tag or a pin tells the kernel to keep these items with no expiry (a time to live of 365 days): the attributes, the names, the directory listings and the file data. The commit of a tag never changes. A second read of a file, a `stat` or an `ls` then sends no request to the mount. A test checked this on Linux FUSE. It was not tested on macOS with FUSE-T. The mount takes no store lock, and it writes only its hold lease. As the first mount of the store on this machine, it still takes `ctl/mounted.lock` of this machine.
 - A thread of the mount renews the hold of a tag or a pin. If the hold is lost, the mount prints `the hold on <name> is lost: reads of data that the collector freed fail with an error; unmount this mount`.
-- A mount takes the lock `ctl/mounted.lock`, except a `--read-only` mount. For an S3 store, the folder `ctl` is in the folder of the store in `--local-dir`. A second mount of the same store on the same machine is refused with `<store>/ctl/mounted.lock is held by another process: another mount of this store runs on this machine`. The lock is local to one machine. A second writer of the same branch on another machine is stopped by the lease of the branch.
+- The first mount of a store on this machine becomes the store process of the store. It holds the lock `ctl/mounted.lock`. A later mount of the same store joins the store process: another branch, a tag, a pin or a `--read-only` mount. The store process serves that mount too, and the later `slicefs mount` stays in the foreground until its own mount ends. Each mount holds its own lock file `ctl/mount-<id>.lock`. A branch has one writable mount. A second writable mount of the same branch is refused, and the message names the mount point of the first mount. For an S3 store, the folder `ctl` is in the run folder of the user (the key `run_dir` in [config.md](config.md)). This folder is the same for each `--local-dir`. The locks are local to one machine. The lease of the branch stops a second writer of the same branch on another machine.
 
 ### The tar view as a file: `--tar`
 
@@ -284,7 +285,7 @@ The mount shows a branch read-only, through a reader that holds its newest commi
 - A new commit shows for new opens and new lookups, within the interval and the attribute time of one second.
 - A file or a folder that is open keeps its commit. A reader never sees a file change under an open handle.
 - The mount keeps at most 4 commits open at a time. When open handles use older commits and the limit is reached, the mount keeps the commit that it shows. It prints a note, and it shows the new commit after some of the old handles close.
-- A read-only mount does not take `ctl/mounted.lock`, so a writable mount of the same store can run on the same machine.
+- A read-only mount joins the store process of the store when one runs on this machine. With no store process, the mount runs alone in its own process and does not take `ctl/mounted.lock`. Thus a writable mount of the same store can start later on the same machine.
 - The mount refuses a branch that has no commit, `--follow-interval` without `--read-only`, and `--read-only` together with `--root`, `--commit`, `--temp` or `--force-takeover`.
 - If the branch is deleted, the mount keeps its last commit and prints `branch <name> has no commit now; the mount keeps the last commit that it has`.
 
@@ -316,7 +317,8 @@ Run the collector with `slicefs gc <store> [--grace SECS] [--name-grace SECS] [-
 1. It runs the expiry pass.
 2. It ends the lease of each branch whose writer is dead on this machine. Only the proof of the same boot counts. A lease of an earlier boot stays, also when the machine id is the same. The collector ends that lease after `expire` (15 minutes).
 3. It runs rounds of the collector until one round does nothing, at most 16 rounds. With `--for`, it then runs rounds for that number of seconds more.
-4. It prints the size of all packs before and after.
+4. It prints one line about the store index.
+5. It prints the size of all packs before and after.
 
 A round frees the packs that no ref and no lease reaches. It also copies the live part of a pack that is one fifth dead to a new pack, and puts small packs together.
 
@@ -326,6 +328,7 @@ The output looks like this:
 expiry: no ended ref
 gc: freed 1 packs, 540 bytes; copied 0 bytes; expired 0; names freed 3; damaged 0; missing 0; skipped 0
 gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0
+store index: built 1 shards, merged 0 deltas, deleted 0 old index objects
 store disk usage: before 203556 bytes (3 packs), after 203016 bytes (2 packs)
 ```
 
@@ -341,15 +344,54 @@ The first line is `expiry: removed <n> ended ref(s)` when the expiry pass delete
 | `missing` | The live objects that no pack has. |
 | `skipped` | 1 when a name was made or changed while the round read the names. The round then deleted no pack. The next round tries again. |
 
+The store index is a list of each object and the pack that has it. With an index, a branch open does not read the table of each pack. Only the collector builds the index. The first collector round on a store with no index builds it. A round runs in `slicefs gc`, and in a writable mount with `--gc-interval`. A delta is a small index object for new packs. A later round merges the deltas into a new index.
+
+A round builds a new index in these cases:
+
+- The store has no index that reads.
+- The round deleted packs.
+- The deltas hold one eighth or more of the bytes of the index.
+- There are 64 deltas or more.
+- A pack has objects that the index and the deltas do not name. A writer that writes no delta makes such packs. An example is a v2.6.0 or v2.7.0 binary. Until the new build, each branch open that needs these objects reads the table of each pack.
+
+After all rounds, the command prints one `store index:` line:
+
+| Line | What it means |
+|---|---|
+| `store index: built <n> shards, merged <m> deltas, deleted <k> old index objects` | A round wrote a new index in `<n>` parts (shards). It merged `<m>` deltas. Then it deleted the `<k>` objects of the deltas and of the older index. |
+| `store index: no build, the index is up to date` | The store has an index, and there is no delta. The index names a place of each object in each pack. |
+| `store index: no build, <m> new deltas are below the rebuild limit` | The store has an index. The `<m>` deltas are too few or too small for a new build. |
+| `store index: no build, a newer SliceFS version wrote the index` | This version does not know the form of the index. It does not change or delete it. |
+| `store index: no build, no build number is free` | An index key has the last build number. No new index can get a number. |
+| `store index: no build, the index build is off` | The collector does not build the index. |
+| `store index: no build, no round of the collector ran` | No round got to the index step. For example, another collector ran. |
+| `store index: no build` | The index step of the round failed before it decided if a build was necessary. See the end of the line. |
+
+A round with no build can delete an older index that an earlier round did not delete. Then the line ends with `; deleted <k> old index objects`. When an index object does not read, the line ends with `; <d> damaged index objects kept`. These objects stay in the store.
+
+When the index step of a round fails (for example, a write of an index object or of a local scratch file fails), the line ends with `; the index step failed in <n> rounds, the next round tries again`. The index only helps to find objects. Thus the round still deletes the packs that it chose. When the index step fails in one or more rounds of the run, `slicefs gc` exits with status 3. This is also true when a different round built the index or found that it is up to date. The reason: a later round can delete packs after its index build fails. Then the index can name packs that are not in the store. See [Exit status of `slicefs gc`](#exit-status-of-slicefs-gc).
+
 - `--grace SECS` is the time between the choice of a pack and its delete. The default is 0.
 - `--name-grace SECS` is the time that a deleted name stays taken, on the clock of the process. The default is 24 hours. A new process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. The process runs for that time (use `--for SECS`). Or you give a smaller value.
 - The command takes no lock. It is safe beside mounts of this machine and of other machines. If another collector runs, the round prints `gc: another collector runs; this round is skipped`. That is not an error.
 - Two readers of this machine stop the command: a mount of a store that this release can only read (see [upgrade.md](upgrade.md)), and a `slicefs rehash` that copies the store. The message is `<store> is in use: a read-only mount or a rehash reads it. Wait until it ends, then run gc again.`
-- The exit status is 1 when a pack does not read or a live object has no pack. The message is `gc: <n> packs do not read and <m> live objects have no pack: run slicefs scrub`. Run `slicefs scrub`.
 
 A writable mount can run the collector in a thread: `slicefs mount --gc-interval SECS` runs one round every SECS seconds. The default is 0 (off). A mount of a tag, a pin or a branch that is read-only does not run it.
 
 A pin keeps its commit through every collector run, also when the branch that made the commit has new commits.
+
+### Exit status of `slicefs gc`
+
+| Code | What it means |
+|---|---|
+| 0 | gc worked, and the index step did not fail in a round. |
+| 1 | The command was refused or failed. The code is also 1 when a pack does not read or a live object has no pack. Then the message is `gc: <n> packs do not read and <m> live objects have no pack: run slicefs scrub`, and you must run `slicefs scrub`. When the index step also failed, the code is 1, not 3. |
+| 2 | The command line is wrong. |
+| 3 | The store-index step failed in one or more rounds. gc still deleted the packs that it chose. The report on stdout says what gc freed. The next gc tries the index step again. The message is `gc: the store-index step failed; the report on stdout says what gc freed, and the next gc tries the index step again`. |
+
+With `--json`, the message is one JSON object `{"error": "..."}` on stderr.
+
+The collector of a mount (`--gc-interval`) does not stop when its index step fails. Its next round tries the index step again.
 
 ## After a crash
 
@@ -362,5 +404,6 @@ A crash of a mount leaves a journal on this machine. The next mount of that bran
 | 0 | The command worked. |
 | 1 | The command was refused or failed. The message on stderr says why. |
 | 2 | The command line is wrong: an unknown option, a missing argument or a bad value of `--kind`. |
+| 3 | Only `slicefs gc` uses this code. The store-index step failed. See [Exit status of `slicefs gc`](#exit-status-of-slicefs-gc). |
 
 A closed stdout is not an error. If the reader of stdout stops, for example in `slicefs root list <store> | head -1`, the command ends its output and exits with code 0.

@@ -8,6 +8,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use storage::mem_shared::{MemShared, Switch};
 use storage::{ErrorKind, PackName, SharedPacks, StoreError};
+use storage_engine::conformance::node;
 use storage_engine::{
     Clock, Error, InScope, ManualClock, ObjectId, Reader, Store, Tuning, Writer, key_of,
     read_table,
@@ -721,4 +722,710 @@ fn a_retry_gets_a_new_key() {
     }
     let keys: BTreeSet<ObjectId> = packs.iter().map(|p| key_of(s.hasher, &bytes_of(&m, *p))).collect();
     assert_eq!(keys.len(), 2, "a new key");
+}
+
+// ── Large one-entry packs have their own slots (BOPEN-05) ─────────────────────
+
+/// A large object: the raw size is at `large_object_min` or more.
+const LARGE: usize = 1500;
+/// An ordinary object: between `small_object_max` and `large_object_min`.
+const MIDDLE: usize = 500;
+
+/// The classes of the tests below: a put of `LARGE` bytes is one large pack
+/// of its own; a put of `MIDDLE` bytes goes to an ordinary pack of one entry.
+fn class_tuning(large_slots: usize) -> Tuning {
+    Tuning {
+        small_object_max: 100,
+        large_object_min: 1000,
+        pack_objects: 1,
+        seals_in_flight: 2,
+        large_seals_in_flight: Some(large_slots),
+        // The thread of the put uploads: the tests of plan 57-02 are of that
+        // path. `background_tuning` turns the upload threads on.
+        background_uploads: false,
+        ..Tuning::default()
+    }
+}
+
+/// A backend that parks the write of a large pack (a pack of more than 1000
+/// bytes) while `hold` is on, and passes each other call at once. So a test
+/// sees the large uploads that are in flight, and an ordinary pack that is
+/// durable at the same time.
+struct LargeGate {
+    m: Arc<MemShared>,
+    /// `(hold, parked)`.
+    state: std::sync::Mutex<(bool, usize)>,
+    cv: std::sync::Condvar,
+    /// The next write of a large pack fails with an error that is not
+    /// unclear (so no retry on the store clock), and stores nothing.
+    fail: AtomicBool,
+    /// The next this many writes of a large pack on an upload thread of the
+    /// writer panic (after the lock of this count is let go).
+    panics: std::sync::Mutex<u32>,
+    /// `(now, peak)`: the bytes of the large pack writes that run now
+    /// (parked or not), and the most of them at one time.
+    flying: std::sync::Mutex<(u64, u64)>,
+}
+
+impl LargeGate {
+    fn new(m: &Arc<MemShared>) -> Arc<LargeGate> {
+        Arc::new(LargeGate {
+            m: m.clone(),
+            state: std::sync::Mutex::new((false, 0)),
+            cv: std::sync::Condvar::new(),
+            fail: AtomicBool::new(false),
+            panics: std::sync::Mutex::new(0),
+            flying: std::sync::Mutex::new((0, 0)),
+        })
+    }
+
+    /// The most bytes of large pack writes that ran at one time.
+    fn peak_bytes(&self) -> u64 {
+        self.flying.lock().unwrap().1
+    }
+
+    fn fly(&self, add: u64, start: bool) {
+        let mut f = self.flying.lock().unwrap();
+        if start {
+            f.0 += add;
+            f.1 = f.1.max(f.0);
+        } else {
+            f.0 -= add;
+        }
+    }
+
+    fn hold(&self, on: bool) {
+        self.state.lock().unwrap().0 = on;
+        self.cv.notify_all();
+    }
+
+    fn parked(&self) -> usize {
+        self.state.lock().unwrap().1
+    }
+
+    /// Lets the parked writes go when it drops, also when the test panics (a
+    /// failed check must not leave a thread parked: the scope would wait for it).
+    fn releasing(&self) -> Releasing<'_> {
+        Releasing(self)
+    }
+
+    fn wait_parked(&self, n: usize) {
+        until(&|| format!("parked large writes: {}, wanted {n}", self.parked()), || self.parked() == n);
+    }
+}
+
+struct Releasing<'a>(&'a LargeGate);
+
+impl Drop for Releasing<'_> {
+    fn drop(&mut self) {
+        self.0.hold(false);
+    }
+}
+
+impl SharedPacks for LargeGate {
+    fn max_pack(&self) -> u64 {
+        self.m.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        if name.len <= 1000 {
+            return self.m.write(name, data);
+        }
+        let upload_thread = std::thread::current().name() == Some("slicefs-upload");
+        let panic_now = upload_thread && {
+            let mut left = self.panics.lock().unwrap();
+            let now = *left > 0;
+            *left -= u32::from(now);
+            now
+        };
+        if panic_now {
+            panic!("the gate panics in this upload (a test of WR-01)");
+        }
+        self.fly(name.len, true);
+        let r = self.large_write(name, data);
+        self.fly(name.len, false);
+        r
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.m.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.each(f)
+    }
+    fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.m.snap_write(name, from)
+    }
+    fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.snap_read(name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+        self.m.snap_remove(names)
+    }
+}
+
+impl LargeGate {
+    /// The write of a large pack: parked while `hold` is on.
+    fn large_write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        {
+            let mut g = self.state.lock().unwrap();
+            if g.0 {
+                g.1 += 1;
+                while g.0 {
+                    g = self.cv.wait(g).unwrap();
+                }
+                g.1 -= 1;
+            }
+            if self.fail.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::with(ErrorKind::NoSpace, "write", "the gate fails this write"));
+            }
+        }
+        self.m.write(name, data)
+    }
+}
+
+/// A store on the gate, on a manual clock.
+fn gated_store(gate: &Arc<LargeGate>, m: &Arc<MemShared>, t: Tuning) -> (Store, Arc<ManualClock>) {
+    let mut s = Store::new(gate.clone(), m.clone(), std::env::temp_dir());
+    s.t = t;
+    let manual = ManualClock::new();
+    s.clock = manual.clone();
+    (s, manual)
+}
+
+/// With `large_seals_in_flight` = 3, three threads upload a large object at
+/// the same time, and a fourth large put waits for a slot. An ordinary pack
+/// seals and becomes durable while the three large slots are full, and its
+/// put does not wait. The wait is on the store clock, which does not move.
+#[test]
+fn large_packs_upload_in_their_own_slots() {
+    let _dog = watchdog("large_packs_upload_in_their_own_slots", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, manual) = gated_store(&gate, &m, class_tuning(3));
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 200, LARGE)).collect();
+    let middle: Vec<Vec<u8>> = (0..2).map(|n| noise(n + 210, MIDDLE)).collect();
+    let fourth = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        for d in &large[..3] {
+            let w = &w;
+            sc.spawn(move || {
+                w.put(d).unwrap();
+            });
+        }
+        gate.wait_parked(3);
+        assert_eq!(w.slot_waits(), 0, "three slots, three uploads: no wait");
+        // The ordinary pack: the second put seals the first one, which is
+        // durable at once, while three large uploads are parked.
+        w.put(&middle[0]).unwrap();
+        w.put(&middle[1]).unwrap();
+        until(&|| format!("packs: {:?}", packs_of(&m).len()), || packs_of(&m).len() == 1);
+        assert_eq!(gate.parked(), 3);
+        assert_eq!(w.slot_waits(), 0, "an ordinary pack does not wait for a large slot");
+        // The fourth large put waits.
+        sc.spawn(|| {
+            w.put(&large[3]).unwrap();
+            fourth.store(true, Ordering::SeqCst);
+        });
+        until(&|| "the fourth large put does not wait".to_string(), || manual.next_deadline().is_some());
+        assert!(w.slot_waits() >= 1, "slot_waits {}", w.slot_waits());
+        assert!(!fourth.load(Ordering::SeqCst), "no large slot was free");
+        assert_eq!(gate.parked(), 3, "only three large uploads run");
+        gate.hold(false);
+    });
+    assert!(fourth.load(Ordering::SeqCst));
+    w.flush().unwrap();
+    for d in large.iter().chain(&middle) {
+        assert_eq!(&w.get(&storage_engine::object_id(d)).unwrap(), d);
+    }
+    let r = Reader::open_all(&s).unwrap();
+    for d in large.iter().chain(&middle) {
+        assert_eq!(&r.get(&storage_engine::object_id(d)).unwrap(), d);
+    }
+    r.close().unwrap();
+}
+
+/// `flush` seals the open ordinary pack although all large slots are full,
+/// and it returns only when the large packs of other threads are durable too.
+#[test]
+fn flush_waits_for_large_and_ordinary_packs() {
+    let _dog = watchdog("flush_waits_for_large_and_ordinary_packs", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, class_tuning(2));
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..2).map(|n| noise(n + 220, LARGE)).collect();
+    let middle = noise(230, MIDDLE);
+    let flushed = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        for d in &large {
+            let w = &w;
+            sc.spawn(move || {
+                w.put(d).unwrap();
+            });
+        }
+        gate.wait_parked(2);
+        // One object in the open ordinary pack: the flush must seal it.
+        w.put(&middle).unwrap();
+        sc.spawn(|| {
+            w.flush().unwrap();
+            flushed.store(true, Ordering::SeqCst);
+        });
+        // The ordinary pack is durable: the flush went past the full large slots.
+        until(&|| format!("packs: {}", packs_of(&m).len()), || packs_of(&m).len() == 1);
+        assert!(!flushed.load(Ordering::SeqCst), "the large packs are not durable yet");
+        gate.hold(false);
+    });
+    assert!(flushed.load(Ordering::SeqCst));
+    assert_eq!(packs_of(&m).len(), 3, "two large packs and one ordinary pack");
+}
+
+/// With background uploads off, a large put that finds the large slots full
+/// gives `Busy` after `slot_wait`, as a put of an ordinary pack does
+/// (T-57-06). With them on, the wait has no limit (see
+/// `a_put_does_not_get_busy_from_the_background_uploads_of_other_threads`).
+#[test]
+fn a_large_put_gives_busy_after_slot_wait() {
+    let _dog = watchdog("a_large_put_gives_busy_after_slot_wait", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let wait = Duration::from_millis(100);
+    let (s, manual) = gated_store(&gate, &m, Tuning { slot_wait: wait, ..class_tuning(1) });
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..2).map(|n| noise(n + 240, LARGE)).collect();
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        sc.spawn(|| {
+            w.put(&large[0]).unwrap();
+        });
+        gate.wait_parked(1);
+        let step = Duration::from_millis(10);
+        let err = manual.drive(step, wait + 5 * step, || w.put(&large[1])).unwrap_err();
+        assert!(matches!(err, Error::Busy(d) if d == wait), "{err:?}");
+        gate.hold(false);
+    });
+    let id = w.put(&large[1]).unwrap();
+    assert_eq!(w.get(&id).unwrap(), large[1]);
+    w.flush().unwrap();
+}
+
+/// A store with no large slot is refused, as a bad tuning.
+#[test]
+fn zero_large_slots_is_a_bad_tuning() {
+    let m = Arc::new(MemShared::new());
+    let s = store(&m, Tuning { large_seals_in_flight: Some(0), ..Tuning::default() });
+    let w = branch(&s);
+    assert!(matches!(w.put(b"x"), Err(Error::BadInput(_))));
+}
+
+// ── Background uploads of large packs (#709, plan 57-07) ─────────────────────
+
+/// The classes of [`class_tuning`], with the upload threads of large packs on.
+fn background_tuning(large_slots: usize) -> Tuning {
+    Tuning { background_uploads: true, ..class_tuning(large_slots) }
+}
+
+/// A large put returns while the upload of its pack is parked: an upload
+/// thread of the writer runs it. A get finds the object in the sealed pack,
+/// and `flush` returns only after the upload ends.
+#[test]
+fn a_large_put_returns_before_its_upload_ends() {
+    let _dog = watchdog("a_large_put_returns_before_its_upload_ends", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let large = noise(300, LARGE);
+    let flushed = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        // On the test thread: a put that waited for the parked upload would
+        // never return, and the watchdog would fail the test.
+        let id = w.put(&large).unwrap();
+        gate.wait_parked(1);
+        assert_eq!(w.upload_threads()(), 1, "one upload thread runs the upload");
+        assert_eq!(w.get(&id).unwrap(), large, "the get reads the sealed pack");
+        assert!(packs_of(&m).is_empty(), "the pack is not durable yet");
+        sc.spawn(|| {
+            w.flush().unwrap();
+            flushed.store(true, Ordering::SeqCst);
+        });
+        // The flush waits for the parked upload.
+        gate.wait_parked(1);
+        assert!(!flushed.load(Ordering::SeqCst), "the large pack is not durable yet");
+        gate.hold(false);
+    });
+    assert!(flushed.load(Ordering::SeqCst));
+    assert_eq!(packs_of(&m).len(), 1, "the large pack is durable");
+    let r = Reader::open_all(&s).unwrap();
+    assert_eq!(r.get(&storage_engine::object_id(&large)).unwrap(), large);
+    r.close().unwrap();
+}
+
+/// The large packs that are durable (more than 1000 bytes: see [`LargeGate`]).
+fn large_packs(m: &MemShared) -> usize {
+    packs_of(m).iter().filter(|p| p.len > 1000).count()
+}
+
+/// An upload thread fails: each later put gives the error, the flush gives
+/// it (and so a commit fails and names no pack), and the next flush uploads
+/// the pack again.
+#[test]
+fn a_failed_background_upload_is_given_by_put_and_flush() {
+    let _dog = watchdog("a_failed_background_upload_is_given_by_put_and_flush", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let large = noise(310, LARGE);
+    let middle = noise(311, MIDDLE);
+    gate.fail.store(true, Ordering::SeqCst);
+    let id = w.put(&large).unwrap();
+    // The upload thread fails: from then on, a put gives the error.
+    until(&|| "no put gave the error of the upload thread".to_string(), || w.put(&middle).is_err());
+    let e = w.put(&middle).unwrap_err();
+    assert!(matches!(&e, Error::Store(se) if se.kind == ErrorKind::NoSpace), "{e:?}");
+    assert_eq!(w.get(&id).unwrap(), large, "the object stays in the sealed pack");
+    // The commit flushes: it gives the error and names no pack.
+    let e = w.commit(id, 0, b"").unwrap_err();
+    assert!(matches!(&e, Error::Store(se) if se.kind == ErrorKind::NoSpace), "{e:?}");
+    assert!(w.head().is_none(), "no commit");
+    assert_eq!(large_packs(&m), 0, "the failed write stored nothing");
+    // The error was given once: the next flush uploads the pack again.
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), 1);
+    w.put(&middle).unwrap();
+    let c = w.commit(id, 0, b"").unwrap();
+    assert_eq!(w.head().unwrap().mark, c.mark);
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    assert_eq!(r.get(&id).unwrap(), large);
+    r.close().unwrap();
+}
+
+/// WR-01 of the phase 57 review: a write that panics on an upload thread
+/// ends its upload as a failed one. The pack is no longer busy, the flush
+/// gives an error (it does not wait for ever), the next flush uploads the
+/// pack again, and later large puts still find an upload thread. The commit
+/// at the end names every pack.
+#[test]
+fn a_panic_in_an_upload_thread_gives_an_error_and_no_hang() {
+    let _dog = watchdog("a_panic_in_an_upload_thread_gives_an_error_and_no_hang", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let threads = w.upload_threads();
+    let large: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 390, LARGE)).collect();
+    *gate.panics.lock().unwrap() = 2;
+    let mut ids = Vec::new();
+    for (n, d) in large[..2].iter().enumerate() {
+        ids.push(w.put(d).unwrap());
+        let e = w.flush().unwrap_err();
+        assert!(matches!(&e, Error::Store(se) if se.kind == ErrorKind::Io), "{e:?}");
+        assert_eq!(large_packs(&m), n, "the panicked write stored nothing");
+        assert_eq!(&w.get(&ids[n]).unwrap(), d, "the object stays in the sealed pack");
+        // The error was given once: this flush uploads the pack itself.
+        w.flush().unwrap();
+        assert_eq!(large_packs(&m), n + 1);
+    }
+    assert_eq!(*gate.panics.lock().unwrap(), 0, "both panics ran");
+    // Two uploads panicked; the slots of the upload threads are not lost.
+    for d in &large[2..] {
+        ids.push(w.put(d).unwrap());
+    }
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), 4);
+    assert!(threads() <= 2, "threads: {}", threads());
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    w.commit(root, 1, b"").unwrap();
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    for (id, d) in ids.iter().zip(&large) {
+        assert_eq!(&r.get(id).unwrap(), d);
+    }
+    r.close().unwrap();
+}
+
+/// With `large_seals_in_flight` = 2, five large puts of one thread: at most
+/// two uploads are in the gate at once, the third put waits for a slot (with
+/// no time limit: background uploads hold the slots), at most two upload
+/// threads live, and all five packs are durable after the flush.
+#[test]
+fn background_uploads_keep_the_large_slot_bound() {
+    let _dog = watchdog("background_uploads_keep_the_large_slot_bound", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..5).map(|n| noise(n + 320, LARGE)).collect();
+    let done = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        sc.spawn(|| {
+            for d in &large {
+                w.put(d).unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        gate.wait_parked(2);
+        until(&|| "the third large put does not wait".to_string(), || w.slot_waits() >= 1);
+        assert!(manual.next_deadline().is_none(), "a wait for background uploads is not on the clock");
+        assert!(!done.load(Ordering::SeqCst), "no large slot was free");
+        assert_eq!(gate.parked(), 2, "only two large uploads run");
+        assert_eq!(w.upload_threads()(), 2, "two upload threads");
+        gate.hold(false);
+    });
+    assert!(done.load(Ordering::SeqCst));
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), 5, "five large packs are durable");
+    assert!(w.upload_threads()() <= 2);
+    for d in &large {
+        assert_eq!(&w.get(&storage_engine::object_id(d)).unwrap(), d);
+    }
+}
+
+// ── Large slots from a byte budget (owner answer of 2026-12-19, #709) ────────
+
+/// The classes of [`class_tuning`] with no slot override: the large slots come
+/// from `budget / max_object` (at least 2). The upload threads are on.
+fn budget_tuning(max_object: usize, budget: usize) -> Tuning {
+    Tuning {
+        max_object,
+        large_seals_in_flight: None,
+        large_seal_bytes_in_flight: budget,
+        background_uploads: true,
+        ..class_tuning(1)
+    }
+}
+
+/// `count` large puts of `len` bytes from one thread while the gate holds
+/// each large write. Gives the large writes parked when the putting thread
+/// waits for a slot, and the upload threads at that time. All packs are
+/// durable after the flush, and the putting thread waited (no slot was
+/// free). The wait is not on the store clock (background uploads hold the
+/// slots).
+fn held_puts(t: Tuning, count: u64, len: usize, slots: usize) -> (Arc<LargeGate>, usize, usize) {
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, manual) = gated_store(&gate, &m, t);
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..count).map(|n| noise(n + 360, len)).collect();
+    let done = AtomicBool::new(false);
+    let (mut parked, mut threads) = (0, 0);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        sc.spawn(|| {
+            for d in &large {
+                w.put(d).unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        gate.wait_parked(slots);
+        until(&|| "the next large put does not wait".to_string(), || w.slot_waits() >= 1);
+        assert!(manual.next_deadline().is_none(), "a wait for background uploads is not on the clock");
+        assert!(!done.load(Ordering::SeqCst), "no large slot was free");
+        (parked, threads) = (gate.parked(), w.upload_threads()());
+        gate.hold(false);
+    });
+    assert!(done.load(Ordering::SeqCst));
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), count as usize, "each large pack is durable");
+    assert!(w.upload_threads()() <= slots);
+    for d in &large {
+        assert_eq!(&w.get(&storage_engine::object_id(d)).unwrap(), d);
+    }
+    (gate, parked, threads)
+}
+
+/// With no override, a budget of 7000 bytes and objects of `max_object` =
+/// 2000 bytes give 3 slots: 3 uploads at once, never more, and the object
+/// bytes in flight (6000) stay in the budget. The pack bytes in flight stay
+/// at most the budget plus 102 bytes (entry and tail) for each slot.
+#[test]
+fn the_large_bytes_in_flight_stay_in_the_budget() {
+    let _dog = watchdog("the_large_bytes_in_flight_stay_in_the_budget", LIMIT);
+    let (max_object, budget) = (2000, 7000);
+    let t = budget_tuning(max_object, budget);
+    assert_eq!(t.large_slots(), 3);
+    let (gate, parked, threads) = held_puts(t, 6, max_object, 3);
+    assert_eq!((parked, threads), (3, 3), "three uploads, three upload threads");
+    assert!(3 * max_object <= budget, "the object bytes of the slots");
+    let peak = gate.peak_bytes();
+    assert!(peak > 2 * max_object as u64, "three packs flew at once: {peak}");
+    assert!(peak <= (budget + 3 * 102) as u64, "the pack bytes in flight: {peak}");
+}
+
+/// A budget below two objects still gives 2 slots (the floor).
+#[test]
+fn a_small_budget_still_gives_two_large_slots() {
+    let _dog = watchdog("a_small_budget_still_gives_two_large_slots", LIMIT);
+    let t = budget_tuning(2000, 1000);
+    assert_eq!(t.large_slots(), 2);
+    let (_gate, parked, threads) = held_puts(t, 4, 2000, 2);
+    assert_eq!((parked, threads), (2, 2));
+}
+
+/// An explicit `large_seals_in_flight` wins over the budget: the budget
+/// gives 8 slots, the override 2, and only 2 uploads run at once.
+#[test]
+fn an_explicit_large_slot_count_wins_over_the_budget() {
+    let _dog = watchdog("an_explicit_large_slot_count_wins_over_the_budget", LIMIT);
+    let t = Tuning { large_seals_in_flight: Some(2), ..budget_tuning(2000, 16000) };
+    assert_eq!(budget_tuning(2000, 16000).large_slots(), 8);
+    assert_eq!(t.large_slots(), 2);
+    let (gate, parked, threads) = held_puts(t, 4, 2000, 2);
+    assert_eq!((parked, threads), (2, 2), "the override, not the budget");
+    assert!(gate.peak_bytes() <= 2 * (2000 + 102));
+}
+
+/// Close waits for an upload that runs, and no upload thread is left after
+/// it; a writer that drops with no close ends its threads too.
+#[test]
+fn close_and_drop_end_the_upload_threads() {
+    let _dog = watchdog("close_and_drop_end_the_upload_threads", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let threads = w.upload_threads();
+    let closed = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        w.put(&noise(330, LARGE)).unwrap();
+        gate.wait_parked(1);
+        assert_eq!(threads(), 1);
+        let closed = &closed;
+        sc.spawn(move || {
+            w.close().unwrap();
+            closed.store(true, Ordering::SeqCst);
+        });
+        // The close waits for the parked upload.
+        gate.wait_parked(1);
+        assert!(!closed.load(Ordering::SeqCst), "the close did not wait for the upload");
+        gate.hold(false);
+    });
+    assert!(closed.load(Ordering::SeqCst));
+    assert_eq!(threads(), 0, "no upload thread is left after close");
+    // Drop with no close.
+    let w = branch(&s);
+    let threads = w.upload_threads();
+    w.put(&noise(331, LARGE)).unwrap();
+    until(&|| format!("threads: {}", threads()), || threads() == 1);
+    drop(w);
+    assert_eq!(threads(), 0, "no upload thread is left after drop");
+}
+
+/// Another writer takes the branch: the old writer with upload threads gets
+/// `LeaseLost` at its commit, as a writer that uploads on the thread of the
+/// put does, and its data is in no commit.
+#[test]
+fn a_lost_lease_gives_lease_lost_with_background_uploads() {
+    let _dog = watchdog("a_lost_lease_gives_lease_lost_with_background_uploads", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let take = storage_engine::Take { force: true, ..storage_engine::Take::plain() };
+    let w2 = Writer::open_branch_with(&s, "b", &mut |_, _| Ok(()), &take).unwrap();
+    let large = noise(340, LARGE);
+    let id = w.put(&large).unwrap();
+    assert!(matches!(w.renew(), Err(Error::LeaseLost)));
+    let e = w.commit(id, 0, b"");
+    assert!(matches!(e, Err(Error::LeaseLost)), "{:?}", e.map(|_| ()));
+    assert!(w2.head().is_none(), "the old writer made no commit");
+    drop(w);
+    w2.close().unwrap();
+}
+
+/// One putting thread whose own packs fill the large slots waits until an
+/// upload ends, also past `slot_wait`, and does not give `Busy`: with the
+/// upload on its own thread it would wait for that upload too (#709).
+#[test]
+fn one_putting_thread_does_not_get_busy_from_its_own_uploads() {
+    let _dog = watchdog("one_putting_thread_does_not_get_busy_from_its_own_uploads", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let wait = Duration::from_millis(100);
+    let (s, manual) = gated_store(&gate, &m, Tuning { slot_wait: wait, ..background_tuning(1) });
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..2).map(|n| noise(n + 350, LARGE)).collect();
+    let done = AtomicBool::new(false);
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        sc.spawn(|| {
+            for d in &large {
+                w.put(d).unwrap();
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        gate.wait_parked(1);
+        until(&|| "the second large put does not wait".to_string(), || w.slot_waits() >= 1);
+        // The store clock goes far past `slot_wait`: the put still waits.
+        manual.advance(wait * 10);
+        assert!(!done.load(Ordering::SeqCst), "the put gave up while its own upload runs");
+        gate.hold(false);
+    });
+    assert!(done.load(Ordering::SeqCst));
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), 2);
+}
+
+/// Many threads that put large objects on one writer (the file writers of one
+/// chunk store) share its large slots. A put that finds the slots full of the
+/// background uploads of other threads waits until an upload ends, also past
+/// `slot_wait`, and does not give `Busy`: the upload threads of the writer run
+/// these uploads, and each one ends, well or with an error. The wait is not
+/// on the store clock. The slot bound stays: only two uploads run.
+#[test]
+fn a_put_does_not_get_busy_from_the_background_uploads_of_other_threads() {
+    let _dog = watchdog("a_put_does_not_get_busy_from_the_background_uploads_of_other_threads", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let wait = Duration::from_millis(100);
+    let (mut s, manual) = gated_store(&gate, &m, Tuning { slot_wait: wait, ..background_tuning(2) });
+    let spy = Spy::new(manual.clone());
+    s.clock = spy.clone();
+    let w = branch(&s);
+    let large: Vec<Vec<u8>> = (0..3).map(|n| noise(n + 380, LARGE)).collect();
+    gate.hold(true);
+    std::thread::scope(|sc| {
+        let _release = gate.releasing();
+        // Two threads put one large object each. Their packs fill the two
+        // slots, the uploads park in the gate, and both puts return.
+        for d in &large[..2] {
+            let w = &w;
+            sc.spawn(move || w.put(d).unwrap()).join().unwrap();
+        }
+        gate.wait_parked(2);
+        // A third thread finds the slots full of packs of other threads.
+        let c = sc.spawn(|| w.put(&large[2]));
+        let id = c.thread().id();
+        until(&|| "the third large put does not wait".to_string(), || w.slot_waits() >= 1);
+        // The store clock goes far past `slot_wait`: the put still waits.
+        for _ in 0..10 {
+            manual.advance(wait);
+        }
+        assert_eq!(gate.parked(), 2, "only two large uploads run");
+        gate.hold(false);
+        let got = c.join().unwrap().expect("a wait for background uploads gives no Busy");
+        assert!(!spy.has_sliced(id), "the put waited on the store clock");
+        assert_eq!(w.get(&got).unwrap(), large[2]);
+    });
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), 3, "three large packs are durable");
 }

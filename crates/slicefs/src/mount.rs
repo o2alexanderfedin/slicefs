@@ -39,6 +39,8 @@ use crate::header;
 use crate::lease::{LeaseSetup, RenewThread};
 use crate::util::ts;
 use chunk_store::ChunkProfile;
+use crate::store_host::{Joiner, StoreHost};
+use crate::ctl::{Line, Stream};
 use crate::{Hashers, HostPlaces, MountServices, StoreOpener};
 
 // ── Store loading ─────────────────────────────────────────────────────────────
@@ -208,12 +210,13 @@ pub(crate) fn open_branch_io(
     meta_cache_size: usize,
     zstd_level: Option<i32>,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
-    open_branch_io_with(app, store_path, branch, local, hash, meta_cache_size, zstd_level, &LeaseSetup::default(), false)
+    open_branch_io_with(app, store_path, branch, local, hash, meta_cache_size, zstd_level, &LeaseSetup::default(), false, &print_sink())
 }
 
 /// [`open_branch_io`] with the lease setup of the caller and `force`
-/// (`--force-takeover`).
-#[allow(clippy::too_many_arguments, reason = "the arguments of open_branch_io and the lease")]
+/// (`--force-takeover`). The note of a journal that was set aside goes to
+/// `out`.
+#[allow(clippy::too_many_arguments, reason = "the arguments of open_branch_io, the lease and the line sink")]
 pub(crate) fn open_branch_io_with(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store_path: &Path,
@@ -224,12 +227,13 @@ pub(crate) fn open_branch_io_with(
     zstd_level: Option<i32>,
     lease: &LeaseSetup,
     force: bool,
+    out: &LineSink,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
     crate::content::select_hash(app, store_path, hash)?;
     let (mut node_io, log) = crate::open::store_io_on_branch_with(app, store_path, branch, local, zstd_level, lease, force)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     if let Some(kept_at) = log.set_aside() {
-        eprintln!("{}", set_aside_message(branch, kept_at));
+        out(Stream::Err, &set_aside_message(branch, kept_at));
     }
     Ok((Arc::new(Mutex::new(node_io)), log))
 }
@@ -540,6 +544,92 @@ pub fn build_mount_options(
     cfg
 }
 
+// ── Mount record ──────────────────────────────────────────────────────────────
+
+/// The record of the options of a mount (PD-05): typed values only. The
+/// run fields (`workers`, `backend`, `fuse_t_version`) are `None`:
+/// [`Started::record_run_facts`] fills them.
+fn mount_record(args: &StartArgs, writable: bool, ref_kind: crate::ctl::RefKindWord, role: crate::ctl::RoleWord, config: &Config) -> crate::ctl::MountRecord {
+    use crate::ctl::{AccessWord, BranchFrom, LocalDirFrom, PoolsWord, WalWord};
+    let wal_strategy = match parse_wal_config(args.wal_strategy.as_deref()) {
+        WalConfig::PerOp => WalWord::PerOp,
+        WalConfig::FlushOnFsync => WalWord::FlushOnFsync,
+        WalConfig::Periodic { .. } => WalWord::Periodic,
+        WalConfig::NoWal => WalWord::NoWal,
+    };
+    crate::ctl::MountRecord {
+        schema: crate::ctl::RECORD_SCHEMA,
+        slicefs_version: env!("CARGO_PKG_VERSION").to_owned(),
+        role,
+        ref_kind,
+        access: if writable { AccessWord::ReadWrite } else { AccessWord::ReadOnly },
+        fuse_options: fuse_option_words(config),
+        allow_other: args.allow_other,
+        workers: None,
+        workers_from: None,
+        wal_strategy,
+        commit_interval_secs: args.commit_interval_secs,
+        gc_interval_secs: args.gc_interval_secs,
+        zstd_level: args.zstd_level,
+        dirty_budget_bytes: args.dirty.budget as u64,
+        dirty_limit_bytes: args.dirty.limit as u64,
+        dirty_idle_secs: args.dirty.idle_secs,
+        dirty_expire_secs: args.dirty.expire_secs,
+        meta_cache_bytes: args.meta_cache_size.unwrap_or(NODE_CACHE_BYTES) as u64,
+        tar: args.tar,
+        temp: args.temp,
+        force_takeover: args.force_takeover,
+        branch: if args.branch.is_some() { BranchFrom::Given } else { BranchFrom::Host },
+        local_dir: if args.local_dir.is_some() { LocalDirFrom::Given } else { LocalDirFrom::Default },
+        pools: match args.pools {
+            Some(true) => PoolsWord::On,
+            Some(false) => PoolsWord::Off,
+            None => PoolsWord::Default,
+        },
+        backend: None,
+        fuse_t_version: None,
+    }
+}
+
+/// The FUSE options of `config` as words: the fuser name of each option
+/// (`fsname=slicefs`, `default_permissions`, `ro`), then `allow_other` or
+/// `allow_root` from the ACL. A value that is not a token gives `custom`
+/// ([`crate::report::fuse_word`]).
+fn fuse_option_words(config: &Config) -> Vec<String> {
+    let mut words: Vec<String> = config.mount_options.iter().map(|o| crate::report::fuse_word(&option_word(o))).collect();
+    match config.acl {
+        SessionACL::All => words.push("allow_other".to_owned()),
+        SessionACL::RootAndOwner => words.push("allow_root".to_owned()),
+        SessionACL::Owner => {}
+    }
+    words
+}
+
+/// The fuser name of the mount option `o`.
+fn option_word(o: &MountOption) -> String {
+    let word = match o {
+        MountOption::FSName(v) => return format!("fsname={v}"),
+        MountOption::Subtype(v) => return format!("subtype={v}"),
+        MountOption::CUSTOM(v) => return v.clone(),
+        MountOption::AutoUnmount => "auto_unmount",
+        MountOption::DefaultPermissions => "default_permissions",
+        MountOption::Dev => "dev",
+        MountOption::NoDev => "nodev",
+        MountOption::Suid => "suid",
+        MountOption::NoSuid => "nosuid",
+        MountOption::RO => "ro",
+        MountOption::RW => "rw",
+        MountOption::Exec => "exec",
+        MountOption::NoExec => "noexec",
+        MountOption::Atime => "atime",
+        MountOption::NoAtime => "noatime",
+        MountOption::DirSync => "dirsync",
+        MountOption::Sync => "sync",
+        MountOption::Async => "async",
+    };
+    word.to_owned()
+}
+
 // ── WAL config parsing ────────────────────────────────────────────────────────
 
 /// Parse a WAL strategy string to a `WalConfig`.
@@ -608,6 +698,36 @@ fn set_test_panic_create(fs: &SliceFsFilesystem, k: Option<u64>) {
 
 // ── start / stop ──────────────────────────────────────────────────────────────
 
+/// Where the start of a root puts its lines (the target line, the replay
+/// line, the compression line, the read-only lines, the notes): each line
+/// with its stream. A mount of its own prints them ([`print_sink`]); the
+/// store process collects the lines of a joined root and gives them to the
+/// client of that mount, which prints them (Pitfall 3 of Phase 60).
+pub(crate) type LineSink = Arc<dyn Fn(Stream, &str) + Send + Sync>;
+
+/// The sink that prints each line on its stream: stdout or stderr.
+pub(crate) fn print_sink() -> LineSink {
+    Arc::new(|stream, text| match stream {
+        Stream::Out => println!("{text}"),
+        Stream::Err => eprintln!("{text}"),
+    })
+}
+
+/// A sink that keeps the lines in order, and the lines that it kept.
+pub(crate) fn collect_sink() -> (LineSink, Arc<Mutex<Vec<Line>>>) {
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let into = Arc::clone(&kept);
+    let sink: LineSink = Arc::new(move |stream, text: &str| {
+        into.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Line { stream, text: text.to_owned() });
+    });
+    (sink, kept)
+}
+
+/// Take the lines that a [`collect_sink`] kept so far.
+fn take_lines(kept: &Mutex<Vec<Line>>) -> Vec<Line> {
+    std::mem::take(&mut *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
 /// The setup values of a mount: the `mount` flags that [`start`] uses.
 /// `Default` gives zero and off values (not the defaults of the command
 /// line): a test sets the fields it needs and takes the rest.
@@ -653,6 +773,10 @@ pub struct StartArgs {
     /// `--local-dir`: the directory that holds the write log of the branch
     /// (`None`: `local` in the store directory).
     pub local_dir: Option<std::path::PathBuf>,
+    /// The `pools` key of the config (`None`: not set, on). Only the record
+    /// of the mount uses it ([`crate::ctl::MountRecord`]); the services of
+    /// the `App` apply the key.
+    pub pools: Option<bool>,
     /// `--force-takeover`: take the branch at once from the writer that has
     /// its lease. That writer loses the data that no commit has.
     pub force_takeover: bool,
@@ -714,6 +838,75 @@ pub struct MountOptions {
     /// that runs on after the mount (a test, a host of mounts) keeps it
     /// false: an `unmount` in another process would wait for it to exit.
     pub record_pid: bool,
+    /// The configuration of the run (flag > variable > file; the CLI gives
+    /// the one `Config` of the command). A later mount of a store sends the
+    /// values of the whole store that this configuration sets (D3 of Phase
+    /// 60, [`store_options`]); the store process compares them with its own.
+    pub config: crate::Config,
+}
+
+/// One option of the whole store and its value in a mount (D3 of Phase 60).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreValue {
+    /// The flag of the option, for example `--commit-interval`.
+    pub name: &'static str,
+    /// The value that the mount runs with, as one canonical text: a parsed
+    /// number (bytes or seconds), `true` or `false`, a word, or an absolute
+    /// path. The same value has the same text, however it was given.
+    pub value: String,
+    /// The mount was given the value: by a flag, by a variable `SLICEFS_*`
+    /// or by a key of its configuration file. Else the value is a default.
+    pub given: bool,
+}
+
+/// The options of the whole store of the mount `opts`, each with its value
+/// and whether the mount was given it (D3 of Phase 60, PD-11 of plan 60-03).
+/// The options of one root are not here: the ref selection (`--root`,
+/// `--branch`, `--commit`, `--temp`, `--tar`, `--force-takeover`),
+/// `--read-only`, `--follow-interval` and the mount point; nor the checks of
+/// the store (`--hash`, `--chunk-profile`), nor the values that act only in
+/// the client or have no effect (`--json`, `--force`, `--cache-size`), nor the
+/// path of `--config` (the keys of the file are here one by one). A later
+/// mount sends the given ones; the store process compares them with its own
+/// list from the same function, so the two sides cannot drift. The values of
+/// `s3.path_style` and `s3.allow_http` count as given when they are on (the
+/// `Config` has no unset state for them).
+pub fn store_options(opts: &MountOptions) -> Vec<StoreValue> {
+    let (a, c) = (&opts.start, &opts.config);
+    let path = |p: Option<&Path>, none: &str| p.map_or_else(|| none.to_owned(), |p| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string());
+    let v = |name: &'static str, value: String, given: bool| StoreValue { name, value, given };
+    vec![
+        v("--local-dir", path(a.local_dir.as_deref(), "local in the store"), c.host.local_dir.is_some()),
+        v("--machine-id-file", path(c.host.machine_id_file.as_deref(), "none"), c.host.machine_id_file.is_some()),
+        v("--pools", a.pools.unwrap_or(true).to_string(), c.host.pools.is_some()),
+        v("--s3-endpoint", c.s3.endpoint.clone().unwrap_or_else(|| "none".to_owned()), c.s3.endpoint.is_some()),
+        v("--s3-region", c.s3.region.clone().unwrap_or_else(|| "none".to_owned()), c.s3.region.is_some()),
+        v("--s3-path-style", c.s3.path_style.to_string(), c.s3.path_style),
+        v("--s3-allow-http", c.s3.allow_http.to_string(), c.s3.allow_http),
+        v("--s3-ca-file", path(c.s3.ca_file.as_deref(), "none"), c.s3.ca_file.is_some()),
+        v("--noatime", a.noatime.to_string(), c.mount.noatime.is_some()),
+        v("--allow-other", a.allow_other.to_string(), c.mount.allow_other.is_some()),
+        v("--wal-strategy", a.wal_strategy.clone().unwrap_or_else(|| "per-op".to_owned()), c.mount.wal_strategy.is_some()),
+        v("--backend", opts.backend.clone().unwrap_or_else(|| "fskit".to_owned()), c.mount.backend.is_some()),
+        v("--commit-interval", a.commit_interval_secs.to_string(), c.mount.commit_interval.is_some()),
+        v("--gc-interval", a.gc_interval_secs.to_string(), c.mount.gc_interval.is_some()),
+        v("--compression", a.zstd_level.to_string(), c.mount.compression.is_some()),
+        v("--dirty-budget", a.dirty.budget.to_string(), c.mount.dirty_budget.is_some()),
+        v("--dirty-limit", a.dirty.limit.to_string(), c.mount.dirty_limit.is_some()),
+        v("--dirty-idle", a.dirty.idle_secs.to_string(), c.mount.dirty_idle.is_some()),
+        v("--dirty-expire", a.dirty.expire_secs.to_string(), c.mount.dirty_expire.is_some()),
+        v("--meta-cache-size", a.meta_cache_size.unwrap_or(NODE_CACHE_BYTES).to_string(), c.mount.meta_cache_size.is_some()),
+        v("--workers", opts.workers.unwrap_or_else(crate::pool::default_workers).to_string(), c.mount.workers.is_some()),
+        // Phase 64: the store process stops every mount of the store with its
+        // own limit, so a later mount that gives another one is refused (it
+        // has no flag: the name is the key).
+        v("mount.unmount_limit", unmount_limit(c).as_secs().to_string(), c.mount.unmount_limit.is_some()),
+    ]
+}
+
+/// The wire form of `values` (each value, or only the given ones).
+fn wire(values: Vec<StoreValue>, given_only: bool) -> Vec<crate::ctl::StoreOption> {
+    values.into_iter().filter(|v| v.given || !given_only).map(|v| crate::ctl::StoreOption { name: v.name.to_owned(), value: v.value }).collect()
 }
 
 /// The end of a temp mount ([`crate::mount_target::finish_temp`]) with the
@@ -740,9 +933,11 @@ pub struct Started {
     /// The commit timer thread (`None`: not started) and its stop flag.
     commit_timer: Option<std::thread::JoinHandle<()>>,
     commit_shutdown: Arc<crate::stop::StopSignal>,
-    /// The collector thread (`None`: `--gc-interval 0`, or a mount that does
-    /// not write). [`Started::stop`] ends it before the renew thread.
-    collector: Option<crate::collector::CollectorThread>,
+    /// The collector of the root (`None`: `--gc-interval 0`, or a mount that
+    /// does not write): the use of the one collector of its store process
+    /// (R3). [`Started::stop`] gives it back before the renew thread stops;
+    /// the last writable root of the host thus stops the collector first.
+    collector: Option<RootCollector>,
     /// The thread that renews the lease of the branch (`None` for a store
     /// that this release can only read). [`Started::stop`] joins it before the
     /// file system is dropped, so it ends before the writer gives the lease back.
@@ -760,11 +955,24 @@ pub struct Started {
     /// never data); this lock keeps `slicefs gc` and a collector thread of
     /// this machine off the store while the mount runs.
     reader_lock: Option<header::StoreLock>,
-    /// The lock `ctl/mounted.lock`: host-local, held until the very end of the
-    /// stop, after the writer has given back its lease. `unmount` and `stats`
-    /// read it to see a mount that is still ending. `None` for a mount of a
-    /// store that this release can only read.
-    ctl_lock: Option<crate::header::Flock>,
+    /// The store process of the root and the key of its entry (`None` for a
+    /// mount that takes no `ctl/` lock: a store that this release can only
+    /// read, a `--read-only` mount). The host holds `ctl/mounted.lock` until
+    /// the very end of the stop of its last root, after the writer has given
+    /// back its lease. `unmount` and `stats` read it to see a mount that is
+    /// still ending.
+    host: Option<HostLink>,
+    /// The ID of the mount (`ctl/mount-<id>.*`), with `host`.
+    mount_id: Option<String>,
+    /// The record of the options of the mount, `ctl/mount-<32 hex>.json`
+    /// (PD-05; `slicefs report` lists it). `None` when the mount took no
+    /// `ctl/` lock or the write failed. [`Started::stop`] removes it before the
+    /// root leaves its host.
+    mount_record: Option<(std::path::PathBuf, crate::ctl::MountRecord)>,
+    /// The ref of the root for its link `ctl/mount-<id>.ref` (R1 of Phase
+    /// 61): the engine name, the kind and the access. `None` for a mount of a
+    /// store that this release can only read (it takes no `ctl/` lock).
+    link_root: Option<(String, crate::ctl::RefKindWord, crate::ctl::AccessWord)>,
 }
 
 /// What [`Started::stop`] did. The caller may ignore it: a mount that is not
@@ -823,9 +1031,8 @@ pub fn temp_end_line(end: &TempEnd, json: bool) -> Option<String> {
     })
 }
 
-/// The check of the collector thread of a mount of `store` before each round
-/// ([`header::refuse_beside_readers`]), with the places of `app`.
-fn readers_of<A: MountServices>(app: &A, store: &Path) -> crate::collector::ReaderCheck {
+/// The check of the collector thread of a root of `store`: only the readers check ([`header::refuse_beside_readers`]).
+fn readers_check<A: MountServices>(app: &A, store: &Path) -> crate::collector::ReaderCheck {
     let (app, store) = (app.clone(), store.to_path_buf());
     Box::new(move || header::refuse_beside_readers(&app, &store))
 }
@@ -856,6 +1063,49 @@ pub fn start<A: MountServices>(
     args: &StartArgs,
     #[cfg(target_os = "macos")] backend: Option<&crate::fuset_backend::FuseTBackend>,
     #[cfg(not(target_os = "macos"))] backend: Option<()>,
+) -> Result<Started, Box<dyn std::error::Error>> {
+    start_in(app, store_path, args, backend, HostRole::Own(None), &print_sink())
+}
+
+/// [`start`] that gives each line of the start (of stdout and of stderr) to
+/// `out` and prints nothing: a caller that keeps the lines of a mount, for
+/// example the `Replayed` line of a write log replay.
+pub fn start_with_lines<A: MountServices>(
+    app: &A,
+    store_path: &Path,
+    args: &StartArgs,
+    #[cfg(target_os = "macos")] backend: Option<&crate::fuset_backend::FuseTBackend>,
+    #[cfg(not(target_os = "macos"))] backend: Option<()>,
+    out: crate::lease::Sink,
+) -> Result<Started, Box<dyn std::error::Error>> {
+    start_in(app, store_path, args, backend, HostRole::Own(None), &(Arc::new(move |_: Stream, line: &str| out(line)) as LineSink))
+}
+
+/// How a root of [`start_in`] meets the store process ([`StoreHost`]).
+pub(crate) enum HostRole<'a> {
+    /// The root opens its own host where a mount took its `ctl/` locks
+    /// before (a store that this release can write, a mount that is not
+    /// `--read-only`). With a [`Joiner`], the host adds the roots of later
+    /// mounts (`run_mount`); with none, it refuses a mount request
+    /// ([`start`]).
+    Own(Option<Arc<dyn Joiner>>),
+    /// The root joins a host that runs (a later `slicefs mount`): no
+    /// `ctl::prepare`, no new request thread.
+    Joined(&'a StoreHost),
+}
+
+/// [`start`] with the store process `host` (PD-02 of Phase 60). Each root
+/// writes its own record into the `ctl/` folder of the host and gets an entry
+/// in the host; [`Started::stop`] removes it. The lines of the start go to
+/// `out`, also the note of a temp branch that its stop keeps.
+pub(crate) fn start_in<A: MountServices>(
+    app: &A,
+    store_path: &Path,
+    args: &StartArgs,
+    #[cfg(target_os = "macos")] backend: Option<&crate::fuset_backend::FuseTBackend>,
+    #[cfg(not(target_os = "macos"))] backend: Option<()>,
+    host: HostRole<'_>,
+    out: &LineSink,
 ) -> Result<Started, Box<dyn std::error::Error>> {
     // `--tar`, `--read-only` and `--follow-interval`: the flag mix is checked
     // before the store is read. The command line refuses the same mixes
@@ -915,11 +1165,19 @@ pub fn start<A: MountServices>(
     // The lock is declared before everything else of the mount, so on an
     // error below (`?`) it drops after it.
     let reader_lock: Option<header::StoreLock>;
+    // D4(d): the name of the branch that this join opens writable, reserved in
+    // the host to the end of the start (after `register`).
+    let mut reserved: Option<crate::store_host::Reservation> = None;
     let meta_cache_size = args.meta_cache_size.unwrap_or(NODE_CACHE_BYTES);
     let mut held_ref: Option<String> = None;
     // A mount of one fixed commit (a tag or a pin): the kernel may keep all
     // that it read (OBJ-05, `SliceFsFilesystem::set_fixed`).
     let mut fixed = false;
+    // The kind of the ref that the mount opens, for its record (PD-05).
+    let mut ref_kind = crate::ctl::RefKindWord::Branch;
+    // E4 of Phase 61: the branch of this mount has no commit yet; the
+    // start makes its first commit below.
+    let mut new_branch = false;
     // `--tar`: the file system of the tar view (no tree file system is served).
     let mut tar: Option<crate::tar::mount::TarViewFs> = None;
     let mut temp: Option<metadata::names::RefInfo> = None;
@@ -946,8 +1204,14 @@ pub fn start<A: MountServices>(
             check_writable(app, store_path)?;
             let target = crate::mount_target::resolve(app, store_path, args, temp_commit)?;
             if let Some(line) = target.line() {
-                println!("{line}");
+                out(Stream::Out, &line);
             }
+            ref_kind = match &target {
+                crate::mount_target::Target::Held(info) if info.kind == metadata::names::RefKind::Pin => crate::ctl::RefKindWord::Pin,
+                crate::mount_target::Target::Held(_) => crate::ctl::RefKindWord::Tag,
+                crate::mount_target::Target::Temp(_) => crate::ctl::RefKindWord::Temp,
+                crate::mount_target::Target::Host | crate::mount_target::Target::Branch(_) => crate::ctl::RefKindWord::Branch,
+            };
             // A tag or a pin: a reader of its commit (`Reader::open_tag` with a
             // hold, in `store_io_read_tag`) that the renew thread keeps. No
             // writer, no journal and no write log.
@@ -967,7 +1231,7 @@ pub fn start<A: MountServices>(
                     let made = tar_view_of(&meta, &cs, info, state.head.as_ref());
                     match made {
                         Ok(Some(view)) => {
-                            println!("Tar view: {} ({} bytes), read-only.", crate::roots::printable(&view.file_name().to_string_lossy()), view.size());
+                            out(Stream::Out, &format!("Tar view: {} ({} bytes), read-only.", crate::roots::printable(&view.file_name().to_string_lossy()), view.size()));
                             tar = Some(view);
                         }
                         Ok(None) => {
@@ -1003,6 +1267,16 @@ pub fn start<A: MountServices>(
                 if let crate::mount_target::Target::Temp(info) = &target {
                     temp = Some(info.clone());
                 }
+                // D4(d) (PD-17): one writable mount per root. A branch that the
+                // store process serves writable, or that another join starts
+                // writable now, is refused here, before the branch open, so the
+                // refusal changes nothing in the store; also with
+                // `--force-takeover` (the process never takes the lease from
+                // itself). The name stays reserved to the end of this start.
+                // The lease stays the fence of other machines.
+                if let HostRole::Joined(h) = &host {
+                    reserved = Some(h.reserve_writable(&branch)?);
+                }
                 // A branch that is not in the store is made by this mount: its name
                 // must not have a reserved prefix, and is refused before the open
                 // makes any record.
@@ -1023,6 +1297,7 @@ pub fn start<A: MountServices>(
                     Some(args.zstd_level),
                     &args.lease,
                     args.force_takeover,
+                    out,
                 );
                 let (io, log) = match opened_branch {
                     Ok(opened) => opened,
@@ -1035,6 +1310,20 @@ pub fn start<A: MountServices>(
                     }
                 };
                 let cs = Arc::clone(io.lock().unwrap().store());
+                // R4 (Pitfall 1): the lease of the branch is renewed from the
+                // open on, so a replay longer than `expire` keeps it beside
+                // the collector of the store process. The thread is the renew
+                // thread of the root (no second one starts below); an early
+                // return drops it, and the drop ends it.
+                let renew = if matches!(location(store_path), Ok(crate::Location::Dir(_))) {
+                    // A store in a folder: the thread also answers a collector
+                    // round at once (#741), so `slicefs gc` beside this mount
+                    // does not wait for its renew time; a look at `gc/state`
+                    // there costs no paid request.
+                    RenewThread::start_answering(Arc::clone(&cs), branch.clone(), args.lease.sink.clone())
+                } else {
+                    RenewThread::start(Arc::clone(&cs), branch.clone(), args.lease.sink.clone())
+                };
                 let mut state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
                 // MNT-03: a pending write log is replayed onto its head and
                 // committed first, so no write is lost. The commit covers the log;
@@ -1050,15 +1339,16 @@ pub fn start<A: MountServices>(
                         message: None,
                     };
                     let recovered = recover_pending(store_path, &io, &log, &state, &opts)?;
-                    println!("{}", recovered.line);
+                    out(Stream::Out, &recovered.line);
                     state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
                 }
                 // A branch with no commit is new: it gets the note of a new
                 // branch, which each of its commits copies.
-                let note = if state.head.is_none() { new_branch_note(&branch)? } else { state.note.clone() };
+                new_branch = state.head.is_none();
+                let note = if new_branch { new_branch_note(&branch)? } else { state.note.clone() };
                 let meta = open_meta(store_path, &io, &log, state.head, note, opened.header.as_ref(), wal_config, state.last)?;
                 reader_lock = None;
-                (meta, io, true, Some(branch))
+                (meta, io, true, Some((branch, renew)))
             }
         }
         header::Access::ReadOnly(flag) => {
@@ -1072,7 +1362,7 @@ pub fn start<A: MountServices>(
             }
             let lock = header::lock_read_mount(app, store_path)?;
             let (meta, io, held) = load_store_read_only_on(app, store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
-            println!("{}", header::msg_mount_read_only(store_path, flag));
+            out(Stream::Out, &header::msg_mount_read_only(store_path, flag));
             // The hold of the commit: the renew thread below keeps it alive.
             held_ref = held;
             reader_lock = Some(lock);
@@ -1083,12 +1373,15 @@ pub fn start<A: MountServices>(
     // server lock, before any thread starts, so a refusal here leaves no
     // thread. A store that this release can only read gets no server (F7):
     // the mount writes no data (its hold lease only). The thread starts last, below.
-    // A read-only mount of a branch takes no `ctl/` lock either: it serves no
-    // request, it fences no writer, and a writer of the same store may run
-    // beside it on this machine.
-    let ctl = match access {
-        header::Access::ReadWrite if follow_setup.is_none() => Some(crate::ctl::prepare(app, store_path)?),
-        _ => None,
+    // A read-only mount of a branch alone takes no `ctl/` lock either: it
+    // serves no request, it fences no writer, and a writer of the same store
+    // may run beside it on this machine. In a store process it is one more
+    // root of the host (PD-12 of Phase 60).
+    let (ctl, own_host) = match (&access, host) {
+        (header::Access::ReadWrite, HostRole::Own(joiner)) if follow_setup.is_none() => (Some(StoreHost::prepare(app, store_path, joiner)?), true),
+        (header::Access::ReadWrite, HostRole::Joined(h)) => (Some(h.clone()), false),
+        (_, HostRole::Own(_)) => (None, false),
+        (_, HostRole::Joined(_)) => return Err("this root cannot join the store process: the store is read-only for this release".into()),
     };
 
     // Expiry pass, sweep, flusher and commit timer: only a writable mount.
@@ -1097,6 +1390,29 @@ pub fn start<A: MountServices>(
     if !mount_writable {
         config.mount_options.push(MountOption::RO);
     }
+    // The record of the mount options goes into `ctl/` as soon as the
+    // options are known (PD-05, review WR-06): the time in which a report
+    // sees the lock of this mount and no record stays short. A start that
+    // fails after this leaves the record with a free lock: a report does not
+    // read it, and the next start removes it.
+    // The ID of the mount: the name of its record and of its files in `ctl/`.
+    let mount_id = ctl.as_ref().map(|_| crate::ctl::new_mount_id()).transpose()?;
+    let record = ctl.as_ref().zip(mount_id.as_deref()).and_then(|(host, id)| {
+        // R2 of Phase 61: the root that opens its own host is the first
+        // mount of its store process (also a bare start); else it joined.
+        let role = if own_host { crate::ctl::RoleWord::First } else { crate::ctl::RoleWord::Joined };
+        let rec = mount_record(args, mount_writable, ref_kind, role, &config);
+        match crate::ctl::write_mount_record_as(host.dir(), id, &rec) {
+            Ok(path) => Some((path, rec)),
+            Err(e) => {
+                out(Stream::Err, &format!("[{}] WARNING: cannot write the mount record into ctl/ ({}); slicefs report shows this mount with no options", ts(), e.kind()));
+                None
+            }
+        }
+    });
+    // A start that fails below removes the record: the host of a joined
+    // root lives on, and a report reads the records while it lives.
+    let mut record_guard = RecordGuard(record.as_ref().map(|(p, _)| p.clone()));
 
     let mut fs = SliceFsFilesystem::new(
         meta,
@@ -1108,14 +1424,14 @@ pub fn start<A: MountServices>(
         fs.set_fixed();
     }
     if !mount_writable {
-        println!("Chunk store: read-only.");
+        out(Stream::Out, "Chunk store: read-only.");
     }
     if let Some((src, following)) = &follow_setup {
         fs.set_follow(Arc::clone(following));
         if following.interval().is_zero() {
-            println!("Read-only mount of branch {}: it shows the commit that it opened.", src.branch());
+            out(Stream::Out, &format!("Read-only mount of branch {}: it shows the commit that it opened.", src.branch()));
         } else {
-            println!("Read-only mount of branch {}: it looks for a new commit every {} s.", src.branch(), following.interval().as_secs());
+            out(Stream::Out, &format!("Read-only mount of branch {}: it looks for a new commit every {} s.", src.branch(), following.interval().as_secs()));
         }
     }
     // The store of the collector thread, made here so that a refusal leaves no
@@ -1123,11 +1439,11 @@ pub fn start<A: MountServices>(
     let collector_store = if mount_writable && args.gc_interval_secs != 0 { Some(crate::open::collector_store(app, store_path)?) } else { None };
     fs.content().set_zstd_level(args.zstd_level);
     if args.zstd_level > 0 {
-        println!("Compression of new data: zstd level {}.", args.zstd_level);
+        out(Stream::Out, &format!("Compression of new data: zstd level {}.", args.zstd_level));
     } else {
         // The engine has no setting for "no compression": level 0 is the
         // default level of zstd.
-        println!("Compression of new data: zstd default level (the engine has no setting for none).");
+        out(Stream::Out, "Compression of new data: zstd default level (the engine has no setting for none).");
     }
 
     fs.set_dirty_config(&args.dirty);
@@ -1143,13 +1459,25 @@ pub fn start<A: MountServices>(
         match crate::open::ref_map(app, store_path).map_err(|e| e.to_string()).and_then(|refs| crate::expiry::sweep(&refs, now).map_err(|e| e.to_string())) {
             Ok(report) => {
                 for note in crate::expiry::notes(&report) {
-                    eprintln!("{note}");
+                    out(Stream::Err, note);
                 }
             }
-            Err(e) => eprintln!("note: expiry at mount start failed: {e}"),
+            Err(e) => out(Stream::Err, &format!("note: expiry at mount start failed: {e}")),
         }
     }
     let fs = Arc::new(fs);
+
+    // E4 of Phase 61: a branch with no commit gets its first commit
+    // now, with the empty root directory that the mount shows and the note of
+    // a new branch, before any thread, the entry in the host or the answer to
+    // a join: from here on the branch is a ref, so `root list` shows it and
+    // `root commit` finds it. The commit runs after the lease of the branch
+    // is taken (the open above). A start that fails after this commit leaves
+    // the branch with this one commit. No line goes to `out`.
+    if new_branch {
+        let head = fs.hold_head();
+        crate::commit_timer::commit_now(&fs, &fs.commit_gate(), None, &head).map_err(|e| format!("the first commit of the new branch failed: {e}"))?;
+    }
 
     // The dirty-data flusher (Phase 20). Not on a read-only mount.
     // The clone is for the stop after mount() returns.
@@ -1170,17 +1498,25 @@ pub fn start<A: MountServices>(
         )
     });
 
-    // The renew thread: after the replay, with the branch writer of this
-    // mount, or with the reader of a tag or a pin (it renews the hold of the
-    // commit). It holds no lock of SliceFS.
+    // The renew thread: the one of the branch writer of this mount runs from
+    // the branch open on (R4); here it starts with the reader of a tag or a
+    // pin (it renews the hold of the commit). It holds no lock of SliceFS.
+    // The engine name of the ref of the root, for its entry in the host.
+    let root_name = lease_branch.as_ref().map(|(branch, _)| branch.clone()).or_else(|| held_ref.clone());
     let renew = match (lease_branch, held_ref, &follow_setup) {
-        (Some(branch), _, _) => Some(RenewThread::start(Arc::clone(fs.content()), branch, args.lease.sink.clone())),
+        (Some((_, renew)), _, _) => Some(renew),
         (None, Some(tag), _) => Some(RenewThread::start_hold(Arc::clone(fs.content()), tag, args.lease.sink.clone())),
         // Each live view of a following mount has its own hold.
         (None, None, Some((src, following))) => Some(RenewThread::start_views(Arc::clone(following), src.branch().to_owned(), args.lease.sink.clone())),
         (None, None, None) => None,
     };
     // The follower: after the renew thread, so a view that it makes is renewed.
+    // The ref of the root for its link in `ctl/` (R1): also the branch of a
+    // read-only mount, which has no lease and no hold of its own here.
+    let link_root = matches!(access, header::Access::ReadWrite)
+        .then(|| root_name.clone().or_else(|| follow_setup.as_ref().map(|(src, _)| src.branch().to_owned())))
+        .flatten()
+        .map(|name| (name, ref_kind, if mount_writable { crate::ctl::AccessWord::ReadWrite } else { crate::ctl::AccessWord::ReadOnly }));
     let follower = match follow_setup {
         Some((src, following)) if !following.interval().is_zero() => Some(crate::follow::Follower::start(src, following, args.lease.sink.clone())?),
         _ => None,
@@ -1188,9 +1524,19 @@ pub fn start<A: MountServices>(
 
     // The collector thread (`--gc-interval`): own engine store, no lock of
     // SliceFS; each round runs through the collector of the app. A round waits for the lease of this mount to see it, so the
-    // renew thread above is what lets a round end.
+    // renew thread above is what lets a round end. One thread per store
+    // process (R3): the first writable root of the host starts it, a later
+    // one only uses it (its store is dropped).
+    // IN-03 of the Phase 61 review: the collector of the host serves every
+    // root of the store process, so a joined root does not give it its own
+    // sink (that one tags each line with the mount point of the root).
+    let gc_sink = if ctl.is_some() && !own_host { crate::lease::stderr_sink() } else { args.lease.sink.clone() };
     let collector = collector_store.map(|store| {
-        crate::collector::CollectorThread::start_with(app.collector(), store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(readers_of(app, store_path)))
+        let start = || crate::collector::CollectorThread::start_with(app.collector(), store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), gc_sink, Some(readers_check(app, store_path)));
+        match &ctl {
+            Some(host) => RootCollector::Host(host.use_collector(start)),
+            None => RootCollector::Own(start()),
+        }
     });
 
     // The end of the session of a `--tar` mount shuts the tree file system
@@ -1213,38 +1559,113 @@ pub fn start<A: MountServices>(
         renew,
         follower,
         temp_end: temp.map(|t| {
-            let (app, store) = (app.clone(), store_path.to_path_buf());
-            Box::new(move |shut_down, committed, final_commit| crate::mount_target::finish_temp(&app, &store, &t, shut_down, committed, final_commit)) as TempFinish
+            let (app, store, out) = (app.clone(), store_path.to_path_buf(), Arc::clone(out));
+            Box::new(move |shut_down, committed, final_commit| crate::mount_target::finish_temp(&app, &store, &t, shut_down, committed, final_commit, &|note: &str| out(Stream::Err, note))) as TempFinish
         }),
         reader_lock,
-        ctl_lock: None,
+        host: None,
+        mount_id,
+        mount_record: record,
+        link_root,
     };
-    // The request thread of the root and pin commands, last. A failed spawn
-    // stops the threads above, so a failed start leaves no thread.
-    if let Some(prepared) = ctl {
-        match crate::ctl::start_server(app, &started.fs, store_path, prepared) {
-            Ok(lock) => started.ctl_lock = lock,
+    record_guard.0 = None;
+    // The entry of the root in the host, then the request thread of the root
+    // and pin commands (a host of its own), last. A failed spawn stops the
+    // threads above, so a failed start leaves no thread.
+    if let Some(host) = ctl {
+        match host.register(&started.fs, root_name, !own_host, mount_writable) {
+            Ok(key) => started.host = Some(HostLink { host: host.clone(), key }),
             Err(e) => {
                 started.stop();
-                return Err(format!("cannot start the request thread: {e}").into());
+                return Err(e.into());
             }
         }
+        if own_host && let Err(e) = host.start_server(app) {
+            started.stop();
+            return Err(format!("cannot start the request thread: {e}").into());
+        }
     }
+    // The root is in the registry: its entry now refuses a second writable
+    // mount of the branch.
+    drop(reserved);
     Ok(started)
 }
 
+/// Removes the record file of a start that fails (see [`start_in`]).
+struct RecordGuard(Option<std::path::PathBuf>);
+
+impl Drop for RecordGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            crate::ctl::remove_mount_record(&path);
+        }
+    }
+}
+
+/// The collector of a writable root: the use of the one collector of its
+/// store process, or (a root with no host) a thread of its own.
+enum RootCollector {
+    Host(#[allow(dead_code, reason = "kept only for its drop")] crate::store_host::CollectorUse),
+    Own(#[allow(dead_code, reason = "kept only for its drop")] crate::collector::CollectorThread),
+}
+
+/// The entry of a root in its store process.
+struct HostLink {
+    host: StoreHost,
+    key: u64,
+}
+
 impl Started {
+    /// Add the facts of the run to the record of the mount (PD-05): the
+    /// worker count and whether `--workers` set it, and on macOS the FUSE-T
+    /// version `(a, b, c)` with the backend `fskit`. `run_mount` calls it after
+    /// [`start`]; a program that embeds SliceFS and serves the session itself
+    /// may call it too. A mount with no record does nothing.
+    ///
+    /// # Errors
+    ///
+    /// The record cannot be written again.
+    pub fn record_run_facts(&mut self, workers: usize, workers_set: bool, fuse_t: Option<(u32, u32, u32)>) -> std::io::Result<()> {
+        let Some((path, rec)) = self.mount_record.as_mut() else { return Ok(()) };
+        rec.workers = Some(workers);
+        rec.workers_from = Some(if workers_set { crate::ctl::WorkersFrom::Set } else { crate::ctl::WorkersFrom::Default });
+        if let Some((a, b, c)) = fuse_t {
+            rec.backend = Some(crate::ctl::BackendWord::Fskit);
+            rec.fuse_t_version = Some(format!("{a}.{b}.{c}"));
+        }
+        crate::ctl::rewrite_mount_record(path, rec)
+    }
+
+    /// The store process of this root (`None`: a mount that takes no `ctl/`
+    /// lock).
+    pub(crate) fn host(&self) -> Option<&StoreHost> {
+        self.host.as_ref().map(|l| &l.host)
+    }
+
+    /// The key of the entry of this root in its store process.
+    pub(crate) fn host_key(&self) -> Option<u64> {
+        self.host.as_ref().map(|l| l.key)
+    }
+
+    /// The ID of the mount (`ctl/mount-<id>.*`; `None` with no host).
+    pub(crate) fn mount_id(&self) -> Option<&str> {
+        self.mount_id.as_deref()
+    }
+
     /// The follower of a read-only mount that polls for new commits (`None`:
     /// every other mount). A test calls [`crate::follow::Follower::poll_now`].
     pub fn follower(&self) -> Option<&crate::follow::Follower> {
         self.follower.as_ref()
     }
 
-    /// Stop what [`start`] started, in this order: the request thread, the
-    /// flusher, the commit timer; then drop the file system (it gives the
-    /// lease of the branch back); for a temp mount, end the temporary branch
-    /// ([`crate::mount_target::finish_temp`]); then the locks of the mount, so
-    /// `unmount` and `stats` see the mount until all of this ended. Run it
+    /// Stop what [`start`] started, in this order: the requests of the root
+    /// (and the request thread, when no other root of its store process is
+    /// open), the flusher, the commit timer; then drop the file system (it
+    /// gives the lease of the branch back); for a temp mount, end the
+    /// temporary branch ([`crate::mount_target::finish_temp`]); then the
+    /// record and the entry of the root in its store process, whose last root
+    /// frees the locks of the mount, so `unmount` and `stats` see the mount
+    /// until all of this ended. Run it
     /// after the FUSE session ended (`destroy` ran), also when the mount
     /// failed. A stop with no shutdown of the file system before it is a crash.
     pub fn stop(self) -> StopReport {
@@ -1261,7 +1682,10 @@ impl Started {
             follower,
             temp_end,
             reader_lock,
-            ctl_lock,
+            host,
+            mount_id: _,
+            mount_record,
+            link_root: _,
         } = self;
         // A stop with no shutdown (a crash) joins the request thread here;
         // after a clean unmount destroy() did it already. Then the flusher:
@@ -1276,10 +1700,9 @@ impl Started {
             let _ = h.join();
         }
         // The collector ends first: a round that runs ends at its next beat, and
-        // while it runs the lease is still renewed.
-        if let Some(c) = collector {
-            c.stop();
-        }
+        // while it runs the lease is still renewed. A root of a store process
+        // gives its use back; the last writable root stops the thread here.
+        drop(collector);
         // The follower swaps views: it ends before the renew thread and before
         // the file system, which holds the views, is dropped.
         if let Some(f) = follower {
@@ -1305,12 +1728,23 @@ impl Started {
         let temp = temp_end.map(|end| end(shut_down, committed, final_commit));
         // The locks of the mount go last.
         drop(reader_lock);
-        drop(ctl_lock);
+        // The record goes while the lock is still held: a report never sees
+        // the record of a mount that ended.
+        if let Some((path, _)) = mount_record {
+            crate::ctl::remove_mount_record(&path);
+        }
+        // The last root of its host frees `ctl/mounted.lock` here.
+        if let Some(link) = host {
+            link.host.leave(link.key);
+        }
         StopReport { temp, final_commit_failed: shut_down && !committed }
     }
 }
 
 // ── run_mount ─────────────────────────────────────────────────────────────────
+
+/// The last line of a mount that ended with its session.
+const UNMOUNTED_LINE: &str = "SliceFS unmounted.";
 
 /// The note that `--cache-size` prints when it is not the default.
 pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps no object cache";
@@ -1338,7 +1772,7 @@ pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps n
 /// often it looks for a new commit (see [`crate::follow`]). The store opens go
 /// through `app`.
 pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json, record_pid } = opts;
+    let MountOptions { store, mountpoint, start: args, workers, backend, force, cache_size, json, record_pid, config } = opts;
     let (store_path, mountpoint, json) = (store.as_path(), mountpoint.as_path(), *json);
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
     let mmap_threshold = crate::alloc_tune::tune_at_start();
@@ -1356,20 +1790,30 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     if n_workers == 0 {
         return Err("--workers must be at least 1".into());
     }
+    // R8: for a store at a URL, a mount of an older release in the place of
+    // `ctl/` of v2.7.0 refuses this mount; with no run folder, `ctl/` is still
+    // in that place and a note says so.
+    if crate::ctl::check_old_place(app, store_path)? {
+        eprintln!("{}", crate::ctl::NO_RUN_DIR_NOTE);
+    }
+    // The role (D1, PD-06 of Phase 60): a store process of this store runs on
+    // this machine, so this mount joins it; else this process becomes the
+    // store process (a `--read-only` mount runs alone in its own process).
+    if choose_role(app, store_path, args.read_only)? == Role::Join {
+        match run_joined(app, opts) {
+            // The server is the private host of a program that embeds
+            // SliceFS: a `--read-only` mount runs alone, as before Phase 60.
+            Err(e) if args.read_only && e.is::<crate::ctl::NoMoreMounts>() => {}
+            joined => return joined,
+        }
+    }
     println!("Workers: {n_workers} ({how})");
     match mmap_threshold {
         Some(b) => println!("Allocator: mmap threshold {b} bytes (fixed)"),
         None => println!("Allocator: system default"),
     }
 
-    // Pre-flight: create mountpoint directory if it doesn't exist.
-    if !mountpoint.exists() {
-        std::fs::create_dir_all(mountpoint)
-            .map_err(|e| format!("failed to create mountpoint {}: {}", mountpoint.display(), e))?;
-    }
-
-    // Pre-flight: reject if mountpoint is already in use.
-    check_mountpoint_not_in_use(mountpoint)?;
+    prepare_mountpoint(mountpoint)?;
 
     // Pre-flight: the store header (an early refusal, before the backend choice).
     header::check(app, store_path, header::Want::Mount)?;
@@ -1405,35 +1849,89 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // stderr), also for the replay of its start. An offline command that
     // replays a write log (`root commit`) prints no such line.
     chunk_store::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The store process adds the roots of later mounts of this store (D1).
+    let joiner: Arc<dyn Joiner> = Arc::new(MountJoiner {
+        app: app.clone(),
+        store: store_path.to_path_buf(),
+        base: args.clone(),
+        n_workers,
+        workers_set: workers.is_some(),
+        #[cfg(target_os = "macos")]
+        backend: selected_backend,
+        #[cfg(target_os = "macos")]
+        fuse_t_version,
+        #[cfg(target_os = "macos")]
+        appear_within: Some(APPEAR_WITHIN),
+        serve: serve_step,
+        own: wire(store_options(opts), false),
+    });
     #[cfg(target_os = "macos")]
-    let mut started = start(app, store_path, args, Some(&selected_backend))?;
+    let first = start_first(app, store_path, args, Some(&selected_backend), joiner, &print_sink())?;
     #[cfg(not(target_os = "macos"))]
-    let mut started = start(app, store_path, args, None)?;
+    let first = start_first(app, store_path, args, None, joiner, &print_sink())?;
+    // PD-13 (a): another first mount of the store took the `ctl/` locks
+    // while this one started: join it, or say that it ends.
+    let Some(mut started) = first else {
+        return match crate::ctl::probe(app, store_path) {
+            crate::ctl::Server::Live => run_joined(app, opts),
+            _ => Err(crate::store_host::ending_text(store_path).into()),
+        };
+    };
     // #433: the pid of the process, for the wait of `unmount --store`. The
     // process can hold more after the stop (the services of `app`), until it
     // exits. With no pid, `unmount` waits until the lock is free.
     if *record_pid
-        && let Some(lock) = started.ctl_lock.as_ref()
-        && let Err(e) = crate::ctl::record_pid(lock, std::process::id())
+        && let Some(host) = started.host()
+        && let Err(e) = host.record_pid(std::process::id())
     {
         eprintln!("[{}] WARNING: cannot write the pid into ctl/mounted.lock ({e}); `unmount --store` waits only until the mount has released the lock", ts());
+    }
+    // PD-05: the facts of the run in the record of the mount (slicefs report).
+    #[cfg(target_os = "macos")]
+    let fuse_t = Some(fuse_t_version);
+    #[cfg(not(target_os = "macos"))]
+    let fuse_t = None;
+    if let Err(e) = started.record_run_facts(n_workers, workers.is_some(), fuse_t) {
+        eprintln!("{}", run_facts_warning(e.kind()));
+    }
+    // PD-19c (B1): a read-only mount alone holds its own lock and record in
+    // `ctl/`, so `slicefs root list` and `slicefs report` of this machine see it.
+    let alone = (started.host().is_none() && args.read_only && started.access == header::Access::ReadWrite)
+        .then(|| count_read_only_alone(app, store_path, mountpoint, &mount_record(args, false, crate::ctl::RefKindWord::Branch, crate::ctl::RoleWord::Alone, &started.config), &print_sink()))
+        .flatten();
+    // The lock of this mount in `ctl/` (PD-05 of Phase 60), with the mount
+    // point as content. The first mount writes no `.end`: its own process
+    // prints its end.
+    if let (Some(host), Some(key)) = (started.host(), started.host_key()) {
+        host.set_mountpoint(key, std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf()));
+    }
+    let own_lock = match (started.host(), started.mount_id()) {
+        (Some(_), Some(id)) => match crate::ctl::take_mount_lock(app, store_path, id, &std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf())) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                started.stop();
+                return Err(format!("cannot take the lock of the mount in ctl/: {e}").into());
+            }
+        },
+        _ => None,
+    };
+    // R1 of Phase 61: the ref link of the mount beside its lock.
+    if let Some(lock) = own_lock.as_ref().or(alone.as_ref().map(|m| &m.lock)) {
+        link_ref(app, store_path, &started, lock, &print_sink());
     }
 
     // ── Mount + startup log ────────────────────────────────────────────────────
 
     // macOS: the unmount watcher prints this when the mount really appears.
     #[cfg(target_os = "macos")]
-    let mounted_msg = format!(
-        "SliceFS mounted at {} (backend: {}, fuse-t: {}.{}.{})",
-        mountpoint.display(),
-        selected_backend.as_mount_option().trim_start_matches("backend="),
-        fuse_t_version.0,
-        fuse_t_version.1,
-        fuse_t_version.2,
-    );
+    let mounted_msg = fskit_mounted_line(mountpoint, selected_backend, fuse_t_version);
 
+    // Linux: `serve` prints this after `Session::new` returns, when the
+    // kernel mount exists; a command that runs after the line sees the mount.
     #[cfg(not(target_os = "macos"))]
-    println!("SliceFS mounted at {}", mountpoint.display());
+    let ready_line = Some(mounted_line(mountpoint));
+    #[cfg(target_os = "macos")]
+    let ready_line: Option<String> = None;
 
     // serve blocks until the FUSE session ends. SIGTERM, SIGINT and SIGHUP
     // unmount the mount point, then set the stop of the session, so the
@@ -1443,16 +1941,52 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // that ran `unshare -m`, or a container runtime that holds the mounts of
     // a new container) keeps the FUSE connection open, so without the stop
     // the session would wait for it forever: no final commit, and the lease
-    // stays (#606).
+    // stays (#606). The store process does the same for each joined root
+    // (PD-09 of Phase 60).
+    // Phase 64 (D-01, in place of E3 of Phase 61): each mount unmounts on
+    // its own thread; a mount that is still busy at the limit of the Config
+    // (`mount.unmount_limit`, default 5 s) is named on a line of its own,
+    // then the step after the limit runs, then its session is stopped. Each
+    // unmount program has the time left to the deadline of its step and is
+    // killed at it. The step after the limit: on Linux the lazy unmount, so
+    // no dead mount point stays; on macOS the forced unmount, which makes
+    // the unmount watcher end the FUSE-T server (the session stop does not
+    // reach a FUSE-T session), and when the volume is not gone after it
+    // (macOS: the fsid rule of `is_gone`), the end of that server here. The
+    // own mount point counts as done when its session has ended (the store
+    // process then serves only joined mounts), or when it is gone. Each line
+    // and the step
+    // after the limit come before the session stop that can end the
+    // process: nothing waits for the stop thread.
+    let own_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let mp = mountpoint.to_path_buf();
+        // Canonical, as the mount points of the joined roots and the mount
+        // table (the mount does not exist yet, so this reads no FUSE mount).
+        let mp = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
         let stop = session_stop.clone();
-        let on_stop = move |_| {
-            let unmounted = crate::unmount::try_soft_unmount(&mp);
-            if unmounted {
-                stop.stop();
+        let host = started.host().cloned();
+        let own_ended = Arc::clone(&own_ended);
+        let clock = started.fs.clock();
+        let limit = unmount_limit(config);
+        let on_stop = move |sig| {
+            eprintln!("{}", crate::signals::stop_text(sig, &[]));
+            // WR-04: no root joins after the signal; a join that is still in
+            // its start ends when its start ends.
+            let own = (!own_ended.load(std::sync::atomic::Ordering::SeqCst)).then(|| (mp.clone(), stop.clone()));
+            // CR-01 of the review: what the stop knows of each mount point
+            // (on macOS the id of its volume), for its unmount and its force.
+            let memories = Arc::new(StopMemories::default());
+            let (m1, m2) = (Arc::clone(&memories), memories);
+            let ops = crate::store_host::StopOps {
+                unmount: Arc::new(move |mp, left| m1.with(mp, |m| unmount_or_gone_within(mp, left, m, &StopEnv::real()))),
+                force: Arc::new(move |mp, left| m2.with(mp, |m| force_after_limit(mp, left, m, &StopEnv::real()))),
+                late: Arc::new(move |mp| eprintln!("{}", crate::signals::late_text(sig, mp, limit))),
+            };
+            let times = crate::store_host::StopTimes::with_limit(limit);
+            let stopped = crate::store_host::signal_stop(host.as_ref(), own, &ops, &clock, times);
+            if stopped.starting > 0 {
+                eprintln!("[{}] the store process stops; {} mount(s) that are still starting end when their start ends", ts(), stopped.starting);
             }
-            unmounted
         };
         if let Err(e) = crate::signals::install(on_stop) {
             eprintln!("[{}] WARNING: no signal handlers ({e}); stop the mount with `slicefs unmount`", ts());
@@ -1465,7 +1999,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     let unmount_watch_shutdown = crate::stop::StopSignal::with_clock(started.fs.clock());
     #[cfg(target_os = "macos")]
     let unmount_watch =
-        crate::fuset_watch::spawn_unmount_watcher(mountpoint, mounted_msg, Arc::clone(&unmount_watch_shutdown));
+        crate::fuset_watch::spawn_unmount_watcher(mountpoint, move || println!("{mounted_msg}"), None, Arc::clone(&unmount_watch_shutdown));
 
     // POOL-03: a panic on a request thread (the reader or a worker) aborts
     // the daemon before the unwind: no reply for the half-done request and
@@ -1476,19 +2010,768 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     #[cfg(debug_assertions)]
     set_test_panic_create(&started.fs, args.test_panic_create);
 
+    #[allow(unused_mut, reason = "only the macOS code changes mounted")]
+    let mut mounted = serve_root(&mut started, mountpoint, n_workers, &session_stop, || {
+        if let Some(line) = ready_line.as_deref() {
+            println!("{line}");
+        }
+    });
+    own_ended.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    #[cfg(target_os = "macos")]
+    {
+        unmount_watch_shutdown.stop();
+        let seen = unmount_watch.join().unwrap_or(true);
+        if mounted.is_ok() && !seen {
+            mounted = Err(std::io::Error::other(no_volume_text(mountpoint, selected_backend)));
+        }
+    }
+
+    // mount has returned: the FUSE session ended (destroy() ran after a
+    // clean unmount). Stop the threads and release the locks, also when
+    // mount failed. The line of a removed temp ref comes before the error of
+    // the mount, so its final commit is printed in both cases.
+    let host = started.host().cloned();
+    let report = started.stop();
+    if let Some(lock) = own_lock {
+        lock.release();
+    }
+    if let Some(mark) = alone {
+        mark.end();
+    }
+    if let Some(line) = report.temp.as_ref().and_then(|end| temp_end_line(end, json)) {
+        println!("{line}");
+    }
+    // The store process lives until the last mount of the store has ended
+    // (D1): it waits for the roots that joined it, also for a join that is
+    // still in its start or writes its end.
+    if let Some(host) = host {
+        if !host.has_ended() {
+            println!("SliceFS serves more mounts of {}; it ends after the last one.", store_path.display());
+        }
+        host.wait_end();
+    }
+    mounted?;
+
+    print_lock_rows();
+
+    println!("{UNMOUNTED_LINE}");
+
+    // A failed final commit keeps every step above (the ref stays, the
+    // lines are printed), and the process exits with code 1.
+    report.result()
+}
+
+/// The time that each mount has at the first stop signal to unmount before
+/// its FUSE session is stopped: `mount.unmount_limit` of `config`, else
+/// [`crate::store_host::UNMOUNT_LIMIT`] (D-03 of Phase 64).
+pub(crate) fn unmount_limit(config: &crate::Config) -> Duration {
+    config.mount.unmount_limit.map_or(crate::store_host::UNMOUNT_LIMIT, Duration::from_secs)
+}
+
+/// What a signal stop knows of one mount point (CR-01 and WR-01 of the
+/// Phase 64 review). macOS: the id of its volume, read before the first
+/// unmount of the stop. The mount table does not show a volume while an
+/// unmount of it runs, also one that then fails, so only the kernel list of
+/// mounts tells a busy volume from a gone one
+/// ([`crate::fuset_watch::StopVolume`]). Linux: nothing; the mount table
+/// decides.
+#[derive(Debug, Default, Clone, Copy)]
+struct StopMemory {
+    #[cfg(target_os = "macos")]
+    volume: crate::fuset_watch::StopVolume,
+}
+
+/// The [`StopMemory`] of each mount point of one signal stop. The lock is
+/// held only to copy an entry out or in, never over an unmount program: one
+/// worker uses one mount point.
+#[derive(Default)]
+struct StopMemories(std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, StopMemory>>);
+
+impl StopMemories {
+    /// Runs `f` with the memory of `mp`, and keeps what `f` changed.
+    fn with<T>(&self, mp: &Path, f: impl FnOnce(&mut StopMemory) -> T) -> T {
+        let lock = || self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut memory = lock().get(mp).copied().unwrap_or_default();
+        let out = f(&mut memory);
+        lock().insert(mp.to_path_buf(), memory);
+        out
+    }
+}
+
+/// The programs, the kernel tables and the end of the FUSE-T server of a
+/// signal stop: the real ones in production ([`StopEnv::real`]), fakes in
+/// tests (IN-04 of the Phase 64 review).
+struct StopEnv<'a> {
+    /// The soft unmount ([`crate::unmount::SOFT_PROGRAMS`]).
+    soft: &'a [crate::unmount::Program],
+    /// The step after the limit ([`crate::unmount::FORCE_PROGRAMS`]).
+    force: &'a [crate::unmount::Program],
+    /// The kernel tables of the gone check.
+    #[cfg(target_os = "macos")]
+    tables: &'a dyn crate::fuset_watch::MountTables,
+    /// The end of the FUSE-T server of a mount point that is still mounted
+    /// after the forced unmount.
+    #[cfg(target_os = "macos")]
+    end_server: &'a dyn Fn(&Path),
+}
+
+impl StopEnv<'static> {
+    /// The real programs, tables and end of the server.
+    fn real() -> Self {
+        #[cfg(target_os = "macos")]
+        fn end_server(mp: &Path) {
+            crate::fuset_watch::end_own_server(mp, "did not unmount after the limit");
+        }
+        StopEnv {
+            soft: crate::unmount::SOFT_PROGRAMS,
+            force: crate::unmount::FORCE_PROGRAMS,
+            #[cfg(target_os = "macos")]
+            tables: &crate::fuset_watch::KernelTables,
+            #[cfg(target_os = "macos")]
+            end_server: &end_server,
+        }
+    }
+}
+
+/// The unmount of a mount point at a signal: a soft unmount whose programs
+/// have the time that `left` gives ([`crate::unmount::run_within`]), or a
+/// mount point that is gone ([`is_gone`]; its session has ended). On macOS,
+/// the first call reads the id of the volume before its unmount starts.
+fn unmount_or_gone_within(mp: &Path, left: &crate::store_host::Left<'_>, memory: &mut StopMemory, env: &StopEnv<'_>) -> bool {
+    #[cfg(target_os = "macos")]
+    memory.volume.remember(&crate::unmount::table_points(mp), env.tables);
+    crate::unmount::run_within(env.soft, mp, left) || is_gone(mp, memory, env)
+}
+
+/// True when the mount at `mp` is gone. Linux: the mount table does not have
+/// it. macOS: the table does not show it and the kernel list of mounts no
+/// longer has the id of its volume ([`crate::fuset_watch::StopVolume`]); when
+/// the tables cannot tell, the mount counts as busy, not gone.
+fn is_gone(mp: &Path, memory: &mut StopMemory, env: &StopEnv<'_>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        memory.volume.state(&crate::unmount::table_points(mp), env.tables) == crate::fuset_watch::StopState::Gone
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (memory, env);
+        crate::unmount::in_mount_table(mp) == Some(false)
+    }
+}
+
+/// The step after the limit of a signal stop (D-01 of Phase 64), with the
+/// time that `left` gives. Linux: the lazy unmount, so the mount point does
+/// not stay as a dead entry after the session stop. macOS: the forced
+/// unmount, which makes the unmount watcher end the FUSE-T server; when the
+/// volume is not gone after it (also when the tables cannot tell: WR-01 of
+/// the review), the end of the FUSE-T server of this mount point here, so
+/// the channel reaches EOF, the session ends, and destroy makes the final
+/// commit.
+fn force_after_limit(mp: &Path, left: &crate::store_host::Left<'_>, memory: &mut StopMemory, env: &StopEnv<'_>) {
+    let _forced = crate::unmount::run_within(env.force, mp, left);
+    #[cfg(target_os = "macos")]
+    if !is_gone(mp, memory, env) {
+        (env.end_server)(mp);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (memory, env);
+}
+
+/// The role of a `slicefs mount` (D1, PD-06 and PD-13 of Phase 60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// This process mounts: the first mount of the store (it becomes the
+    /// store process), or a `--read-only` mount alone.
+    Own,
+    /// A store process of the store runs: send it the mount.
+    Join,
+}
+
+/// Choose the role of a mount of `store` (`read_only`: `--read-only`):
+/// a live `ctl/server.lock` gives [`Role::Join`]. A live
+/// `ctl/mounted.lock` with no server is a store process that ends now: the
+/// error asks to mount again later (no timed retry). A `--read-only` mount
+/// takes no `ctl/` lock, so with no store process, or a lock that cannot be
+/// read, it runs alone.
+pub(crate) fn choose_role(places: &impl HostPlaces, store: &Path, read_only: bool) -> Result<Role, Box<dyn std::error::Error>> {
+    match crate::ctl::probe(places, store) {
+        crate::ctl::Server::Live => Ok(Role::Join),
+        crate::ctl::Server::Absent if !read_only && crate::ctl::mount_live(places, store) => Err(crate::store_host::ending_text(store).into()),
+        crate::ctl::Server::Absent => Ok(Role::Own),
+        crate::ctl::Server::Unknown(_) if read_only => Ok(Role::Own),
+        crate::ctl::Server::Unknown(e) => Err(crate::ctl::server_unknown(places, store, &e)),
+    }
+}
+
+/// A sink that holds the lines of a start until [`Held::release`] gives them
+/// to its target; after that each line goes to the target at once.
+#[derive(Clone)]
+struct Held {
+    lines: Arc<Mutex<Option<Vec<Line>>>>,
+    target: LineSink,
+}
+
+impl Held {
+    fn new(target: &LineSink) -> (LineSink, Held) {
+        let held = Held { lines: Arc::new(Mutex::new(Some(Vec::new()))), target: Arc::clone(target) };
+        let h = held.clone();
+        let sink: LineSink = Arc::new(move |stream, text: &str| {
+            let mut lines = h.lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            match lines.as_mut() {
+                Some(kept) => kept.push(Line { stream, text: text.to_owned() }),
+                None => (h.target)(stream, text),
+            }
+        });
+        (sink, held)
+    }
+
+    /// Give the held lines to the target; the later lines go there at once.
+    fn release(&self) {
+        let kept = self.lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take().unwrap_or_default();
+        for l in kept {
+            (self.target)(l.stream, &l.text);
+        }
+    }
+
+    /// Drop the held lines: the start gave way to another mount, which shows
+    /// its own lines.
+    fn discard(&self) {
+        self.lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(Vec::new());
+    }
+}
+
+/// The start of the first mount of a store process ([`start_in`] with its
+/// own host). The lines of the start go to `out` when the start ends.
+/// `Ok(None)`: another first mount of the store took the `ctl/` locks in the
+/// meantime ([`crate::ctl::LiveMount`], PD-13 (a)); its lines are dropped,
+/// because the join that follows shows the lines of its own start.
+fn start_first<A: MountServices>(
+    app: &A,
+    store: &Path,
+    args: &StartArgs,
+    #[cfg(target_os = "macos")] backend: Option<&crate::fuset_backend::FuseTBackend>,
+    #[cfg(not(target_os = "macos"))] backend: Option<()>,
+    joiner: Arc<dyn Joiner>,
+    out: &LineSink,
+) -> Result<Option<Started>, Box<dyn std::error::Error>> {
+    let (sink, held) = Held::new(out);
+    match start_in(app, store, args, backend, HostRole::Own(Some(joiner)), &sink) {
+        Ok(s) => {
+            held.release();
+            Ok(Some(s))
+        }
+        Err(e) if e.is::<crate::ctl::LiveMount>() => {
+            held.discard();
+            Ok(None)
+        }
+        Err(e) => {
+            held.release();
+            Err(e)
+        }
+    }
+}
+
+/// The lock and the record in `ctl/` of a read-only mount alone (PD-19c of
+/// Phase 60, B1): `slicefs root list` and `slicefs report` of this machine see it.
+pub(crate) struct AloneMark {
+    pub(crate) lock: crate::ctl::MountLock,
+    record: std::path::PathBuf,
+}
+
+impl AloneMark {
+    /// The end of the mount: the record first, then the lock.
+    pub(crate) fn end(self) {
+        crate::ctl::remove_mount_record(&self.record);
+        self.lock.release();
+    }
+}
+
+/// Take the lock `ctl/mount-<id>.lock` and write the record `rec` of a
+/// read-only mount alone of `store` at `mountpoint` (no `ctl::prepare`: it is
+/// no store process). When `ctl/` cannot be made or used, the mount goes on:
+/// `out` gets one note ([`alone_note`]).
+pub(crate) fn count_read_only_alone(places: &impl HostPlaces, store: &Path, mountpoint: &Path, rec: &crate::ctl::MountRecord, out: &LineSink) -> Option<AloneMark> {
+    let made = (|| -> Result<AloneMark, Box<dyn std::error::Error>> {
+        let dir = crate::ctl::ensure_dir(places, store)?;
+        let id = crate::ctl::new_mount_id()?;
+        let lock = crate::ctl::take_mount_lock(places, store, &id, &std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf()))?;
+        match crate::ctl::write_mount_record_as(&dir, &id, rec) {
+            Ok(record) => Ok(AloneMark { lock, record }),
+            Err(e) => {
+                lock.release();
+                Err(e.into())
+            }
+        }
+    })();
+    match made {
+        Ok(mark) => Some(mark),
+        Err(e) => {
+            out(Stream::Err, &alone_note(&e));
+            None
+        }
+    }
+}
+
+/// The note of a read-only mount alone that cannot make its lock file in
+/// `ctl/`, with the cause `e`.
+pub(crate) fn alone_note(e: &dyn std::fmt::Display) -> String {
+    format!("note: slicefs root list and slicefs report of this machine do not show this read-only mount: {e}")
+}
+
+/// R1 of Phase 61: write the ref link `ctl/mount-<id>.ref` of the root of
+/// `started` beside its mount lock `lock`, after the start (E4 made a new
+/// branch a ref) and before the mounted line or the answer of the join. The
+/// ID of the ref comes from the note of its head; a note that does not read
+/// gives a link with no ID (`root list` then joins by the engine name). A
+/// failure is one note on `out` ([`link_note`]): the mount goes on, and
+/// `root list` shows no mount point for it.
+fn link_ref<A: MountServices>(app: &A, store: &Path, started: &Started, lock: &crate::ctl::MountLock, out: &LineSink) {
+    let Some((name, kind, access)) = started.link_root.clone() else { return };
+    let ref_id = crate::open::ref_map(app, store).ok().and_then(|refs| {
+        let head = match kind {
+            crate::ctl::RefKindWord::Branch | crate::ctl::RefKindWord::Temp => refs.store().branch(&name),
+            crate::ctl::RefKindWord::Tag | crate::ctl::RefKindWord::Pin => refs.store().tag(&name),
+        };
+        head.ok().and_then(|c| metadata::names::Props::decode(&c.note).ok()).map(|p| p.id.to_string())
+    });
+    let link = crate::ctl::RefLink { schema: crate::ctl::REF_SCHEMA, ref_id, engine_name: name, kind, access };
+    if let Err(e) = lock.write_link(&link) {
+        out(Stream::Err, &link_note(&e));
+    }
+}
+
+/// The warning of a mount whose record in `ctl/` cannot take the facts of
+/// the run ([`Started::record_run_facts`]), with the kind of the error.
+fn run_facts_warning(kind: std::io::ErrorKind) -> String {
+    format!("[{}] WARNING: cannot add the workers to the mount record in ctl/ ({kind}); slicefs report shows them as not known", ts())
+}
+
+/// The note of a mount that cannot write its ref link into `ctl/`, with the
+/// cause `e`.
+pub(crate) fn link_note(e: &dyn std::fmt::Display) -> String {
+    format!("note: slicefs root list of this machine does not show the mount point of this mount: {e}")
+}
+
+/// Make the mount point when it is not there, and refuse a mount point that
+/// is in use (the pre-flight of a mount).
+fn prepare_mountpoint(mountpoint: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if !mountpoint.exists() {
+        std::fs::create_dir_all(mountpoint)
+            .map_err(|e| format!("failed to create mountpoint {}: {}", mountpoint.display(), e))?;
+    }
+    check_mountpoint_not_in_use(mountpoint)
+}
+
+/// The line of a mount that is made (Linux; on macOS the unmount watcher
+/// prints its own line).
+fn mounted_line(mountpoint: &Path) -> String {
+    format!("SliceFS mounted at {}", mountpoint.display())
+}
+
+/// The mounted line on macOS, with the backend and the FUSE-T version: the
+/// unmount watcher prints it (or a joined mount sends it) when the volume
+/// appears.
+#[cfg(target_os = "macos")]
+fn fskit_mounted_line(mountpoint: &Path, backend: crate::fuset_backend::FuseTBackend, v: (u32, u32, u32)) -> String {
+    format!(
+        "SliceFS mounted at {} (backend: {}, fuse-t: {}.{}.{})",
+        mountpoint.display(),
+        backend.as_mount_option().trim_start_matches("backend="),
+        v.0,
+        v.1,
+        v.2,
+    )
+}
+
+/// The error of a FUSE-T session that ended, or was ended, with no volume.
+#[cfg(target_os = "macos")]
+fn no_volume_text(mountpoint: &Path, backend: crate::fuset_backend::FuseTBackend) -> String {
+    format!(
+        "the FUSE-T session ended, but no volume was mounted at {} (backend: {}). \
+         If the FUSE-T extension is not enabled: {}",
+        mountpoint.display(),
+        backend.as_mount_option().trim_start_matches("backend="),
+        crate::fuset_backend::ENABLE_FSKIT_HINT,
+    )
+}
+
+/// The time that a joined mount on macOS waits for its volume before it
+/// answers the client with the no-volume error and ends its session.
+#[cfg(target_os = "macos")]
+const APPEAR_WITHIN: Duration = Duration::from_secs(30);
+
+/// A later `slicefs mount` of a store whose store process runs (D1, PD-07 of
+/// Phase 60): make and check the mount point, send the request `mount` with
+/// the canonical mount point and the options of the root, print the lines of
+/// the start, then wait until the mount ends ([`crate::ctl::join`]) and print
+/// the lines of its end. A signal unmounts the mount point of this mount
+/// only; the store process then ends the session. The result is the result
+/// of the final commit of this root.
+fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<dyn std::error::Error>> {
+    let args = &opts.start;
+    prepare_mountpoint(&opts.mountpoint)?;
+    let mountpoint = std::fs::canonicalize(&opts.mountpoint).map_err(|e| format!("cannot resolve the mount point {}: {e}", opts.mountpoint.display()))?;
+    // The branch of this mount: the store process has its own default. With
+    // `--root` or `--commit` only a given branch goes (`mount_target::resolve`
+    // compares it with the branch that `--root` names).
+    let branch = match &args.branch {
+        Some(b) => Some(b.clone()),
+        None if args.root.is_none() && args.commit.is_none() => Some(app.branch()?),
+        None => None,
+    };
+    let root = crate::ctl::MountRoot {
+        root: args.root.clone(),
+        commit: args.commit.clone(),
+        temp: args.temp,
+        tar: args.tar,
+        read_only: args.read_only,
+        follow_interval_secs: args.follow_interval_secs,
+        force_takeover: args.force_takeover,
+        branch,
+        hash: args.hash.clone(),
+        chunk_profile: args.chunk_profile.map(|p| format!("{}/{}/{}", p.min() / 1024, p.avg() / 1024, p.max() / 1024)),
+        json: opts.json,
+    };
+    let stop_point = mountpoint.clone();
+    // One deadline for all the unmount programs of this mount point (the
+    // signal + the limit), so together they never run past the limit. This
+    // path has no App clock: the clock of the process, from the signal on;
+    // the same `time_left` as the stop of the store process.
+    let limit = unmount_limit(&opts.config);
+    let joined = crate::ctl::join(app, &opts.store, &mountpoint, root, wire(store_options(opts), true), move |_, lines| {
+        print_lines(lines);
+        let on_stop = move |sig| {
+            let clock = storage_engine::SystemClock::default();
+            let deadline = storage_engine::Clock::now(&clock).saturating_add(limit);
+            let left = || crate::store_host::time_left(&clock, deadline);
+            // The client keeps the bare mount table: at a signal to the
+            // process group, the unmount of the store process hides the
+            // volume, and the fsid rule of the stop workers would print the
+            // busy line for a mount that then unmounts. The store process
+            // ends a busy mount at its limit.
+            let gone = || crate::unmount::in_mount_table(&stop_point) == Some(false);
+            let busy = if crate::unmount::run_within(crate::unmount::SOFT_PROGRAMS, &stop_point, &left) || gone() { Vec::new() } else { vec![stop_point.clone()] };
+            eprintln!("{}", crate::signals::stop_text(sig, &busy));
+        };
+        if let Err(e) = crate::signals::install(on_stop) {
+            eprintln!("[{}] WARNING: no signal handlers ({e}); stop the mount with `slicefs unmount`", ts());
+        }
+    })?;
+    // The lines of the end are the lines of a single mount: the temp line,
+    // then "SliceFS unmounted." when the session was served.
+    print_lines(&joined.lines);
+    match joined.error {
+        Some(e) => Err(e.into()),
+        None => Ok(()),
+    }
+}
+
+/// Print each line on its stream.
+fn print_lines(lines: &[crate::ctl::Line]) {
+    for l in lines {
+        match l.stream {
+            crate::ctl::Stream::Out => println!("{}", l.text),
+            crate::ctl::Stream::Err => eprintln!("{}", l.text),
+        }
+    }
+}
+
+/// How a join thread serves its root until the session ends: `ready` runs
+/// when the mount is made. A mount uses [`serve_step`]; a test gives a step
+/// with no FUSE session.
+type ServeStep = fn(&mut Started, &Path, usize, &SessionStop, &mut dyn FnMut()) -> std::io::Result<()>;
+
+/// [`serve_root`] as a [`ServeStep`].
+fn serve_step(started: &mut Started, mountpoint: &Path, n_workers: usize, stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+    serve_root(started, mountpoint, n_workers, stop, ready)
+}
+
+/// The joins of a store process (`run_mount`): each later mount of the store
+/// starts with the values of the whole store of the first mount and the
+/// values of its own root (D3 of Phase 60), on its join thread, and is served
+/// there like the first mount.
+struct MountJoiner<A> {
+    app: A,
+    store: std::path::PathBuf,
+    /// The setup of the first mount: the values of the whole store.
+    base: StartArgs,
+    n_workers: usize,
+    /// `--workers` gave `n_workers` (else the default), for the record of a
+    /// joined mount (R2 of Phase 61).
+    workers_set: bool,
+    #[cfg(target_os = "macos")]
+    backend: crate::fuset_backend::FuseTBackend,
+    /// The FUSE-T version of this process, for the mounted line.
+    #[cfg(target_os = "macos")]
+    fuse_t_version: (u32, u32, u32),
+    /// macOS: `Some(bound)`: the answer to the client waits until the volume
+    /// appears (at most `bound`; then the no-volume error). `None`: the
+    /// answer goes when the serve step calls `ready`, as on Linux (the test
+    /// hosts, whose serve step makes no FUSE session).
+    #[cfg(target_os = "macos")]
+    appear_within: Option<Duration>,
+    serve: ServeStep,
+    /// The values of the whole store of this process ([`store_options`]).
+    own: Vec<crate::ctl::StoreOption>,
+}
+
+impl<A: MountServices> MountJoiner<A> {
+    /// The setup of a joined root: `base` with the values of `root`.
+    fn args_of(&self, root: crate::ctl::MountRoot) -> Result<StartArgs, String> {
+        let chunk_profile = root.chunk_profile.as_deref().map(crate::content::parse_chunk_profile).transpose()?;
+        Ok(StartArgs {
+            root: root.root,
+            commit: root.commit,
+            temp: root.temp,
+            tar: root.tar,
+            read_only: root.read_only,
+            follow_interval_secs: root.follow_interval_secs,
+            force_takeover: root.force_takeover,
+            // The client sends its branch; none with `--root` or `--commit`.
+            branch: root.branch,
+            hash: root.hash,
+            chunk_profile,
+            #[cfg(debug_assertions)]
+            test_panic_create: None,
+            ..self.base.clone()
+        })
+    }
+}
+
+impl<A: MountServices> Joiner for MountJoiner<A> {
+    /// Start the root with the host, answer the client with the lines of the
+    /// start when the mount is made, serve it, and at its end write
+    /// `ctl/mount-<id>.end` with the lines and the error that a single mount
+    /// prints after its session (Pitfall 3). Runtime lines of the root (the
+    /// lease) go to the stderr of the host, after `[<mount point>]`.
+    fn join(&self, host: &StoreHost, req: crate::store_host::JoinRequest, responder: crate::ctl::Responder) {
+        let crate::store_host::JoinRequest { mountpoint, root, client_pid, store_options } = req;
+        // D3: a value of the whole store that the mount gives must be the
+        // value of this process.
+        if let Err(e) = crate::store_host::check_store_options(&self.store, &self.own, &store_options) {
+            return responder.answer(Err(e), Vec::new());
+        }
+        let json = root.json;
+        let (out, kept) = collect_sink();
+        // A start that fails: the lines that it made go with the error, as
+        // notes (on stderr), so the client shows what a single mount shows.
+        let failed = |responder: crate::ctl::Responder, e: String| {
+            let notes = take_lines(&kept).into_iter().map(|l| l.text).collect();
+            responder.answer(Err(e), notes);
+        };
+        let mut args = match self.args_of(root) {
+            Ok(a) => a,
+            Err(e) => return failed(responder, e),
+        };
+        let tag = format!("[{}]", mountpoint.display());
+        args.lease.sink = Arc::new(move |line: &str| eprintln!("{tag} {line}"));
+        #[cfg(target_os = "macos")]
+        let started = start_in(&self.app, &self.store, &args, Some(&self.backend), HostRole::Joined(host), &out);
+        #[cfg(not(target_os = "macos"))]
+        let started = start_in(&self.app, &self.store, &args, None, HostRole::Joined(host), &out);
+        let mut started = match started {
+            Ok(s) => s,
+            Err(e) => return failed(responder, e.to_string()),
+        };
+        let (Some(id), Some(key)) = (started.mount_id().map(str::to_owned), started.host_key()) else {
+            started.stop();
+            return failed(responder, "the joined root has no entry in the store process".to_owned());
+        };
+        let lock = match crate::ctl::take_mount_lock(&self.app, &self.store, &id, &mountpoint) {
+            Ok(l) => l,
+            Err(e) => {
+                started.stop();
+                return failed(responder, format!("cannot take the lock of the mount in ctl/: {e}"));
+            }
+        };
+        // R1 of Phase 61: the ref link beside the lock, before the answer.
+        link_ref(&self.app, &self.store, &started, &lock, &out);
+        // R2 of Phase 61: the facts of the run in the record of the joined
+        // mount, as `run_mount` gives them to the first mount: the workers
+        // of this process (D3) and, on macOS, the FUSE-T version.
+        #[cfg(target_os = "macos")]
+        let fuse_t = Some(self.fuse_t_version);
+        #[cfg(not(target_os = "macos"))]
+        let fuse_t = None;
+        if let Err(e) = started.record_run_facts(self.n_workers, self.workers_set, fuse_t) {
+            out(Stream::Err, &run_facts_warning(e.kind()));
+        }
+        let stop = match SessionStop::new() {
+            Ok(s) => s,
+            Err(e) => {
+                started.stop();
+                lock.release();
+                return failed(responder, format!("cannot make the stop of the FUSE session: {e}"));
+            }
+        };
+        // A signal stops the store process (WR-04): this root ends before its
+        // session is made; its final commit runs in the stop.
+        if !host.set_session(key, mountpoint.clone(), stop.clone()) {
+            started.stop();
+            lock.release();
+            return failed(responder, crate::store_host::ending_text(&self.store));
+        }
+        // One answer for the client: when the mount is made (Linux: the
+        // session exists; macOS: the volume appeared), or the error after
+        // the session. The slot makes sure that only one of them answers.
+        let responder = Arc::new(Mutex::new(Some(responder)));
+        let take = |slot: &Mutex<Option<crate::ctl::Responder>>| slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let answer_mounted = {
+            let (slot, kept, id) = (Arc::clone(&responder), Arc::clone(&kept), id.clone());
+            move |line: String| {
+                if let Some(r) = take(&slot) {
+                    let mut lines = take_lines(&kept);
+                    lines.push(Line { stream: Stream::Out, text: line });
+                    r.answer(Ok(crate::ctl::Reply::Mounted { mount_id: id, lines }), Vec::new());
+                }
+            }
+        };
+        let client_gone = move || !crate::unmount::runs(i32::try_from(client_pid).unwrap_or(-1));
+        // WR-04: a signal that stops the store process after `set_session`
+        // but before the mount is made: the unmount of the signal stop found
+        // no mount, so the mount ends here, when it is made.
+        let stopping = {
+            let host = host.clone();
+            move || host.is_stopping()
+        };
+        // WR-05: after the answer, the client is watched while the session
+        // serves. When it ends (killed, or a signal before its handler), the
+        // store process unmounts this mount point and ends the session, as the
+        // end of the process of a mount did before Phase 60. No `.end` then.
+        let client_left = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let client_watch = {
+            let watch_stop = crate::stop::StopSignal::with_clock(started.fs.clock());
+            let (slot, left, mp, session) = (Arc::clone(&responder), Arc::clone(&client_left), mountpoint.clone(), stop.clone());
+            let armed = move || slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none();
+            let on_gone = move || {
+                left.store(true, std::sync::atomic::Ordering::SeqCst);
+                crate::unmount::try_soft_unmount(&mp);
+                session.stop();
+            };
+            match crate::store_host::spawn_client_watch(&watch_stop, client_pid, crate::store_host::CLIENT_POLL, armed, on_gone) {
+                Ok(h) => Some((watch_stop, h)),
+                Err(e) => {
+                    eprintln!("[{}] WARNING: cannot watch the client of the mount at {} ({e}); kill of the client does not end the mount", ts(), mountpoint.display());
+                    None
+                }
+            }
+        };
+        let mut answer_at_ready = Some(answer_mounted);
+        // macOS (Pattern 9): the volume of a FUSE-T session appears after
+        // the session serves, so the watcher of this mount point answers when
+        // it sees the volume, or ends the session after `appear_within`. It
+        // also ends the FUSE-T server of this mount point at its unmount (the
+        // session stop does not reach a FUSE-T session).
+        #[cfg(target_os = "macos")]
+        let watch = self.appear_within.zip(answer_at_ready.take_if(|_| self.appear_within.is_some())).map(|(within, answer_mounted)| {
+            let shutdown = crate::stop::StopSignal::with_clock(started.fs.clock());
+            let line = fskit_mounted_line(&mountpoint, self.backend, self.fuse_t_version);
+            let mp = mountpoint.clone();
+            let stopping = stopping.clone();
+            let on_mounted = move || {
+                // PD-15: the client is gone, or (WR-04) a signal stops the store
+                // process: the unmount ends the session (the watcher sees it and
+                // ends the server); no `.end`.
+                if client_gone() || stopping() {
+                    crate::unmount::try_soft_unmount(&mp);
+                } else {
+                    answer_mounted(line);
+                }
+            };
+            let h = crate::fuset_watch::spawn_unmount_watcher(&mountpoint, on_mounted, Some(within), Arc::clone(&shutdown));
+            (shutdown, h)
+        });
+        let served = {
+            let mut ready = || {
+                let Some(answer) = answer_at_ready.take() else { return };
+                // PD-15: the client that waits for this mount is gone, or
+                // (WR-04) a signal stops the store process: end the session at
+                // once; no `.end`.
+                if client_gone() || stopping() {
+                    stop.stop();
+                    crate::unmount::try_soft_unmount(&mountpoint);
+                    return;
+                }
+                answer(mounted_line(&mountpoint));
+            };
+            (self.serve)(&mut started, &mountpoint, self.n_workers, &stop, &mut ready)
+        };
+        #[cfg(target_os = "macos")]
+        let served = match watch {
+            Some((shutdown, h)) => {
+                shutdown.stop();
+                let seen = h.join().unwrap_or(true);
+                match served {
+                    Ok(()) if !seen => Err(std::io::Error::other(no_volume_text(&mountpoint, self.backend))),
+                    other => other,
+                }
+            }
+            None => served,
+        };
+        if let Some((watch_stop, h)) = client_watch {
+            watch_stop.stop();
+            let _ = h.join();
+        }
+        let report = started.stop();
+        // The lines of the end, in the order of `run_mount`: the notes of the
+        // stop, the line of a removed temp ref, and "SliceFS unmounted." when
+        // the session was served; then the error.
+        let mut lines = take_lines(&kept);
+        if let Some(text) = report.temp.as_ref().and_then(|end| temp_end_line(end, json)) {
+            lines.push(Line { stream: Stream::Out, text });
+        }
+        if served.is_ok() {
+            lines.push(Line { stream: Stream::Out, text: UNMOUNTED_LINE.to_owned() });
+        }
+        let error = match (served, report.result()) {
+            (Err(e), _) => Some(e.to_string()),
+            (Ok(()), Err(e)) => Some(e.to_string()),
+            (Ok(()), Ok(())) => None,
+        };
+        // No answer was given (no session was made, or the client is gone):
+        // the answer is the error; no `.end`.
+        if let Some(r) = take(&responder) {
+            lock.release();
+            let notes = lines.into_iter().map(|l| l.text).filter(|t| t != UNMOUNTED_LINE).collect();
+            let gone = || match host.is_stopping() {
+                true => crate::store_host::ending_text(&self.store),
+                false => format!("the client of this mount (pid {client_pid}) ended before the mount was made; the store process ended the mount"),
+            };
+            return r.answer(Err(error.unwrap_or_else(gone)), notes);
+        }
+        // WR-05: the client is gone; nobody reads a `.end`. The end goes to
+        // the log of the store process.
+        if client_left.load(std::sync::atomic::Ordering::SeqCst) {
+            let how = error.map_or_else(|| "with its final commit".to_owned(), |e| format!("with an error: {e}"));
+            eprintln!("[{}] the client of the mount at {} (pid {client_pid}) ended; the store process unmounted it, {how}", ts(), mountpoint.display());
+            lock.release();
+            return;
+        }
+        if let Err(e) = crate::ctl::write_mount_end(&self.app, &self.store, &id, &crate::ctl::MountEnd::new(error, lines)) {
+            eprintln!("[{}] WARNING: cannot write the end of the mount at {} into ctl/ ({e})", ts(), mountpoint.display());
+        }
+        lock.release();
+    }
+}
+
+/// Serve the root `started` at `mountpoint` until its session ends: the
+/// request pool and the retry thread (or the one file of a `--tar` view),
+/// then [`serve`]. `ready` runs when the mount is made. The first mount and
+/// each joined root of a store process use it.
+fn serve_root(started: &mut Started, mountpoint: &Path, n_workers: usize, session_stop: &SessionStop, ready: impl FnOnce()) -> std::io::Result<()> {
     // `--tar`: the session serves the one file of the tar view. Its requests
     // are a lookup, an attribute or a read of the view: no request pool and
     // no retry thread are started.
-    #[allow(unused_mut, reason = "only the macOS code changes mounted")]
-    let mut mounted = match started.tar.take() {
-        Some(tar) => serve(tar, mountpoint, &started.config, &session_stop),
+    match started.tar.take() {
+        Some(tar) => serve(tar, mountpoint, &started.config, session_stop, ready),
         None => {
             // The request pool: only for 2 or more workers (1 runs each
             // request on the reader thread). The retry thread for the requests
             // that meet a busy store starts with it, in both cases, and counts
             // its work in the record of the pool (the one record of the
             // mount). A spawn error is a mount error, and goes through the
-            // stop steps below.
+            // stop steps of the caller.
             let started_threads = (n_workers >= 2)
                 .then(|| crate::pool::Pool::with_clock(n_workers, started.fs.clock()))
                 .transpose()
@@ -1504,54 +2787,37 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
                     crate::fuse_callbacks::MountedFs::with_park(Arc::clone(&started.fs), pool, park),
                     mountpoint,
                     &started.config,
-                    &session_stop,
+                    session_stop,
+                    ready,
                 ),
                 Err(e) => Err(e),
             }
         }
-    };
-
-    #[cfg(target_os = "macos")]
-    {
-        unmount_watch_shutdown.stop();
-        let seen = unmount_watch.join().unwrap_or(true);
-        if mounted.is_ok() && !seen {
-            mounted = Err(std::io::Error::other(format!(
-                "the FUSE-T session ended, but no volume was mounted at {} (backend: {}). \
-                 If the FUSE-T extension is not enabled: {}",
-                mountpoint.display(),
-                selected_backend.as_mount_option().trim_start_matches("backend="),
-                crate::fuset_backend::ENABLE_FSKIT_HINT,
-            )));
-        }
     }
-
-    // mount has returned: the FUSE session ended (destroy() ran after a
-    // clean unmount). Stop the threads and release the locks, also when
-    // mount failed. The line of a removed temp ref comes before the error of
-    // the mount, so its final commit is printed in both cases.
-    let report = started.stop();
-    if let Some(line) = report.temp.as_ref().and_then(|end| temp_end_line(end, json)) {
-        println!("{line}");
-    }
-    mounted?;
-
-    print_lock_rows();
-
-    println!("SliceFS unmounted.");
-
-    // A failed final commit keeps every step above (the ref stays, the
-    // lines are printed), and the process exits with code 1.
-    report.result()
 }
 
 /// Mount `fs` at `mountpoint` and serve its requests until the session ends:
 /// the kernel ends the FUSE connection (the last reference to the mount is
 /// gone), or `stop` is set (#606). Then `destroy()` of `fs` has run. Blocks.
-fn serve<FS: fuser::Filesystem>(fs: FS, mountpoint: &Path, config: &Config, stop: &SessionStop) -> std::io::Result<()> {
-    let mut session = fuser::Session::new(fs, mountpoint, config)?;
+/// `ready` runs after the mount is made (`Session::new` returned) and before
+/// the session serves: on Linux the first mount prints its line there (on
+/// macOS the unmount watcher prints it when the volume appears), and a
+/// joined root answers its client there.
+fn serve<FS: fuser::Filesystem>(fs: FS, mountpoint: &Path, config: &Config, stop: &SessionStop, ready: impl FnOnce()) -> std::io::Result<()> {
+    let mut session = fuser::Session::new(fs, session_point(mountpoint), config)?;
+    ready();
     session.set_stop(stop.clone());
     session.run()
+}
+
+/// The mount point that a FUSE session gets: the canonical form of
+/// `mountpoint` (Pitfall 1 of Phase 60). FUSE-T drops a volume whose mount
+/// point goes through a link (/tmp is a link to /private/tmp) 1-2 s after the
+/// mount, because the kernel mount table holds the resolved path. A path that
+/// does not resolve stays as it was given (the mount then fails with its own
+/// error).
+fn session_point(mountpoint: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf())
 }
 
 /// A lock-stats build (feature `lock-stats`) prints one `lock_row` line per
@@ -1606,6 +2872,118 @@ mod tests {
         meta.link(1, "hello.txt", ino).unwrap();
         meta.commit().unwrap();
         meta.shutdown_wal().unwrap();
+    }
+
+    /// D-03 of Phase 64: the unmount limit of the signal stop comes from the
+    /// Config: 5 s by default, else `mount.unmount_limit` in seconds.
+    #[test]
+    fn the_unmount_limit_comes_from_the_config() {
+        assert_eq!(unmount_limit(&crate::Config::default()), Duration::from_secs(5));
+        let config = crate::Config::builder().mount_unmount_limit(9u64).build().unwrap();
+        assert_eq!(unmount_limit(&config), Duration::from_secs(9));
+    }
+
+    /// The fake end of the FUSE-T server of a stop test: it records each
+    /// mount point.
+    #[cfg(target_os = "macos")]
+    type Ends = Mutex<Vec<std::path::PathBuf>>;
+
+    /// A stop env with the programs `soft` and `force` (harmless ones:
+    /// `true`, `false`; IN-04 of the Phase 64 review) and, on macOS, the
+    /// fake tables and the recording end of the server.
+    fn test_env<'a>(
+        soft: &'a [crate::unmount::Program],
+        force: &'a [crate::unmount::Program],
+        #[cfg(target_os = "macos")] tables: &'a crate::fuset_watch::tests::FakeTables,
+        #[cfg(target_os = "macos")] end_server: &'a dyn Fn(&Path),
+    ) -> StopEnv<'a> {
+        StopEnv {
+            soft,
+            force,
+            #[cfg(target_os = "macos")]
+            tables,
+            #[cfg(target_os = "macos")]
+            end_server,
+        }
+    }
+
+    /// Phase 64: at a signal, a mount point that is not mounted counts as
+    /// unmounted when its unmount fails, also when no time is left for an
+    /// unmount program; the step after the limit on it returns and ends no
+    /// server. The programs are `false` (IN-04 of the review: no real
+    /// unmount program runs on the folder of the host).
+    #[test]
+    fn a_mount_point_that_is_not_mounted_counts_as_gone_at_a_signal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ample = || Duration::from_secs(30);
+        let fails: &[crate::unmount::Program] = &[("false", &[])];
+        #[cfg(target_os = "macos")]
+        let (tables, ends) = (crate::fuset_watch::tests::FakeTables::new(vec![(Some(vec![(b"/".to_vec(), [1, 2])]), Some(vec![[1, 2]]))]), Ends::default());
+        #[cfg(target_os = "macos")]
+        let end = |mp: &Path| ends.lock().unwrap().push(mp.to_path_buf());
+        let env = test_env(
+            fails,
+            fails,
+            #[cfg(target_os = "macos")]
+            &tables,
+            #[cfg(target_os = "macos")]
+            &end,
+        );
+        let mut memory = StopMemory::default();
+        assert!(unmount_or_gone_within(dir.path(), &ample, &mut memory, &env));
+        assert!(unmount_or_gone_within(dir.path(), &|| Duration::ZERO, &mut memory, &env));
+        force_after_limit(dir.path(), &ample, &mut memory, &env);
+        #[cfg(target_os = "macos")]
+        assert!(ends.lock().unwrap().is_empty(), "no server is ended for a gone mount");
+        assert!(dir.path().is_dir(), "the folder stays");
+        let works: &[crate::unmount::Program] = &[("true", &[])];
+        let env = test_env(
+            works,
+            works,
+            #[cfg(target_os = "macos")]
+            &tables,
+            #[cfg(target_os = "macos")]
+            &end,
+        );
+        assert!(unmount_or_gone_within(Path::new("/no/such/mount"), &ample, &mut StopMemory::default(), &env), "an unmount that works");
+    }
+
+    /// CR-01 and WR-01 of the Phase 64 review (macOS): the stop reads the id
+    /// of the volume before its first unmount. While an unmount hides the
+    /// volume from the mount table but the kernel list still has its id, the
+    /// mount is busy, not gone, and the step after the limit ends its FUSE-T
+    /// server. When the kernel list cannot be read, the mount is busy too.
+    /// It is gone only when the kernel list loses the id.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_volume_that_an_unmount_hides_is_busy_at_a_signal() {
+        let mp = Path::new("/private/tmp/slicefs-stop-test-b");
+        let (id, other) = ([7, 9], [1, 2]);
+        let shown = vec![(b"/".to_vec(), other), (mp.as_os_str().as_encoded_bytes().to_vec(), id)];
+        let hidden = vec![(b"/".to_vec(), other)];
+        let tables = crate::fuset_watch::tests::FakeTables::new(vec![
+            (Some(shown), Some(vec![other, id])),
+            (Some(hidden.clone()), Some(vec![other, id])),
+            (Some(hidden.clone()), None),
+            (Some(hidden.clone()), Some(vec![other, id])),
+            (Some(hidden.clone()), None),
+            (Some(hidden), Some(vec![other])),
+        ]);
+        let ends = Ends::default();
+        let end = |mp: &Path| ends.lock().unwrap().push(mp.to_path_buf());
+        let fails: &[crate::unmount::Program] = &[("false", &[])];
+        let env = test_env(fails, fails, &tables, &end);
+        let ample = || Duration::from_secs(30);
+        let memory = StopMemories::default();
+        assert!(!memory.with(mp, |m| unmount_or_gone_within(mp, &ample, m, &env)), "hidden, its id is listed: busy");
+        assert!(!memory.with(mp, |m| unmount_or_gone_within(mp, &ample, m, &env)), "no kernel list: busy");
+        memory.with(mp, |m| force_after_limit(mp, &ample, m, &env));
+        assert_eq!(*ends.lock().unwrap(), vec![mp.to_path_buf()], "the force step ends the server of the busy volume");
+        memory.with(mp, |m| force_after_limit(mp, &ample, m, &env));
+        assert_eq!(ends.lock().unwrap().len(), 2, "no kernel list: the force step ends the server too");
+        assert!(memory.with(mp, |m| unmount_or_gone_within(mp, &ample, m, &env)), "the id is gone from the list: gone");
+        // The table read before the first unmount, and one read for each check.
+        assert_eq!(tables.table_reads.load(std::sync::atomic::Ordering::SeqCst), 6);
     }
 
     #[test]
@@ -1986,6 +3364,75 @@ mod tests {
         start(&knowing(), store, args, None)
     }
 
+    /// PD-05: the FUSE options of a mount as words. FSName and a CUSTOM
+    /// `k=v` keep their values when they are tokens; another value gives
+    /// `custom`; the ACL adds `allow_other` or `allow_root`.
+    #[test]
+    fn the_fuse_options_of_a_record_are_words() {
+        let mut cfg = Config::default();
+        cfg.mount_options = vec![
+            MountOption::FSName("slicefs".to_owned()),
+            MountOption::CUSTOM("backend=fskit".to_owned()),
+            MountOption::CUSTOM("a value with spaces".to_owned()),
+            MountOption::Subtype("x/y".to_owned()),
+        ];
+        cfg.acl = SessionACL::All;
+        assert_eq!(fuse_option_words(&cfg), ["fsname=slicefs", "backend=fskit", "custom", "custom", "allow_other"]);
+        cfg.mount_options.clear();
+        cfg.acl = SessionACL::RootAndOwner;
+        assert_eq!(fuse_option_words(&cfg), ["allow_root"]);
+        let all = [
+            (MountOption::AutoUnmount, "auto_unmount"),
+            (MountOption::DefaultPermissions, "default_permissions"),
+            (MountOption::Dev, "dev"),
+            (MountOption::NoDev, "nodev"),
+            (MountOption::Suid, "suid"),
+            (MountOption::NoSuid, "nosuid"),
+            (MountOption::RO, "ro"),
+            (MountOption::RW, "rw"),
+            (MountOption::Exec, "exec"),
+            (MountOption::NoExec, "noexec"),
+            (MountOption::Atime, "atime"),
+            (MountOption::NoAtime, "noatime"),
+            (MountOption::DirSync, "dirsync"),
+            (MountOption::Sync, "sync"),
+            (MountOption::Async, "async"),
+        ];
+        for (o, w) in all {
+            assert_eq!(option_word(&o), w);
+        }
+    }
+
+    /// PD-05: the record takes the setup values of the mount and never a
+    /// name: the branch and the journal folder as given or not.
+    #[test]
+    fn the_record_has_the_setup_values_and_no_names() {
+        use crate::ctl::{AccessWord, BranchFrom, LocalDirFrom, PoolsWord, RefKindWord, WalWord};
+        let args = StartArgs {
+            allow_other: true,
+            wal_strategy: Some("no-wal".to_owned()),
+            commit_interval_secs: 7,
+            gc_interval_secs: 9,
+            zstd_level: 5,
+            meta_cache_size: Some(1 << 20),
+            branch: Some("branch-canary-Z1".to_owned()),
+            local_dir: Some(std::path::PathBuf::from("/tmp/localdir-canary")),
+            pools: Some(false),
+            temp: true,
+            ..StartArgs::default()
+        };
+        let rec = mount_record(&args, false, RefKindWord::Temp, crate::ctl::RoleWord::Joined, &build_mount_options(false, true, None));
+        assert_eq!((rec.access, rec.ref_kind, rec.wal_strategy), (AccessWord::ReadOnly, RefKindWord::Temp, WalWord::NoWal));
+        assert_eq!((rec.branch, rec.local_dir, rec.pools), (BranchFrom::Given, LocalDirFrom::Given, PoolsWord::Off));
+        assert_eq!((rec.commit_interval_secs, rec.gc_interval_secs, rec.zstd_level, rec.meta_cache_bytes), (7, 9, 5, 1 << 20));
+        assert!(rec.allow_other && rec.temp && !rec.tar);
+        let text = String::from_utf8(serde_json::to_vec(&rec).unwrap()).unwrap();
+        assert!(!text.contains("canary") && !text.contains('/'), "{text}");
+        let rec = mount_record(&StartArgs { wal_strategy: Some("periodic".to_owned()), pools: Some(true), ..StartArgs::default() }, true, RefKindWord::Branch, crate::ctl::RoleWord::First, &Config::default());
+        assert_eq!((rec.wal_strategy, rec.pools, rec.branch, rec.local_dir), (WalWord::Periodic, PoolsWord::On, BranchFrom::Host, LocalDirFrom::Default));
+        assert_eq!(mount_record(&StartArgs { wal_strategy: Some("flush-on-fsync".to_owned()), ..StartArgs::default() }, true, RefKindWord::Pin, crate::ctl::RoleWord::First, &Config::default()).wal_strategy, WalWord::FlushOnFsync);
+    }
+
     /// The start values of these tests: the commit timer with a short
     /// interval, so a mount that starts it does so.
     fn ro_args() -> StartArgs {
@@ -2056,7 +3503,7 @@ mod tests {
         assert!(s.config.mount_options.contains(&MountOption::RO), "the mount options have RO");
         // Record now, assert after the tree checks.
         let threads = [s.flusher_fs.is_some(), s.commit_timer.is_some()];
-        let lock = s.ctl_lock.is_some();
+        let lock = s.host.is_some();
         let mut got = Vec::new();
         read_all(&s.fs, 1, "", &mut got);
         got.sort();
@@ -2241,15 +3688,23 @@ mod tests {
         assert!(writer(&store).is_some(), "the lease names the writer of the branch");
         let err = start_known(&store, &ro_args()).err().expect("a second mount of the branch is refused").to_string();
         assert_eq!(err, crate::lease::busy_text(&host), "{err}");
-        // Another branch of this machine: the mounted lock refuses it, and the
-        // refusal leaves the requests of the live server alone.
+        // Phase 60 (Pitfall 7): another branch joins the store process of the
+        // mount and is accepted.
+        let other = StartArgs { branch: Some("other".into()), ..ro_args() };
+        let joined = start_in(&knowing(), &store, &other, None, HostRole::Joined(s.host().expect("a host")), &print_sink()).expect("another branch through the host is accepted");
+        // A bare start of a third branch beside the store process gets the
+        // F11 text, and the refusal leaves the requests of the live server
+        // alone.
         let request = store.join("ctl").join("probe.req");
         std::fs::write(&request, b"x").unwrap();
-        let other = StartArgs { branch: Some("other".into()), ..ro_args() };
-        let err = start_known(&store, &other).err().expect("a second mount on this machine is refused").to_string();
-        assert!(err.contains("held by another process"), "{err}");
+        let third = StartArgs { branch: Some("third".into()), ..ro_args() };
+        let err = start_known(&store, &third).err().expect("a bare start beside the store process is refused").to_string();
+        assert_eq!(err, format!("{}/ctl/mounted.lock is held by another process: another mount of this store runs on this machine", store.display()));
         assert!(request.exists(), "the refused mount did not clean ctl/");
         std::fs::remove_file(&request).unwrap();
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&joined.fs), None));
+        joined.stop();
+        assert!(crate::ctl::mount_live(&knowing(), &store), "the mounted lock is held while the first root runs");
         // A seed beside the mount makes a new root (a tag, OBJ-04 of plan
         // 49-07): it takes no branch, so the lease of the mount stays. The
         // fixture has the tag `base`; the seed adds the tag `beside`.
@@ -2326,12 +3781,13 @@ mod tests {
         let app = crate::App::builder(crate::Config::default()).known_flag("test-ro-feature").clock(manual.clone()).build().unwrap();
         let s = start(&app, &store, &args, None).expect("start");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
-        // The commit timer is in its wait for the tick at 10 s (the least
-        // deadline: the lease renew waits for 15 s).
+        // The threads are in their waits: the least deadline is the look of
+        // the lease renew thread at `gc/state` after one poll (2 s; #741), then
+        // the tick of the commit timer at 10 s and the renewal at 15 s.
         let hang_guard = std::time::Instant::now() + Duration::from_secs(10);
-        while manual.next_deadline() != Some(Duration::from_secs(10)) {
-            assert!(std::time::Instant::now() < hang_guard, "the commit timer is not in its wait: {:?}", manual.next_deadline());
-            // real time: event poll: the commit timer thread reaches its wait on the clock
+        while manual.next_deadline() != Some(storage_engine::Tuning::default().poll) {
+            assert!(std::time::Instant::now() < hang_guard, "the renew thread is not in its wait: {:?}", manual.next_deadline());
+            // real time: event poll: the renew thread reaches its wait on the clock
             std::thread::yield_now();
         }
         // An advance of zero moves no time: it returns when each tracked
@@ -2554,5 +4010,915 @@ mod tests {
         assert!(double.called_on("slicefs-ctl"), "the request thread uses its clone of the double");
         assert!(started.fs.shutdown(), "the final commit works");
         started.stop();
+    }
+
+    /// The hook of the R4 tests: the directory backend, and when a test arms
+    /// it, the first pack write of the armed thread waits `wait` on the clock
+    /// (a long replay; in sleeps of 1 s) or fails. It counts the renewals of a branch lease:
+    /// the swaps of `Space::Branch` on the renew thread.
+    struct ReplayHook {
+        clock: Arc<storage_engine::ManualClock>,
+        armed: Mutex<Option<std::thread::ThreadId>>,
+        wait: Duration,
+        fail: bool,
+        fired: std::sync::atomic::AtomicUsize,
+        renewals: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ReplayHook {
+        fn new(clock: &Arc<storage_engine::ManualClock>, wait: Duration, fail: bool) -> Arc<ReplayHook> {
+            Arc::new(ReplayHook { clock: Arc::clone(clock), armed: Mutex::new(None), wait, fail, fired: Default::default(), renewals: Default::default() })
+        }
+
+        /// Arm the hook for the calling thread.
+        fn arm(&self) {
+            *self.armed.lock().unwrap() = Some(std::thread::current().id());
+        }
+
+        fn fired(&self) -> usize {
+            self.fired.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn renewals(&self) -> usize {
+            self.renewals.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Before a pack write: the armed thread waits or fails once.
+        fn before_write(&self) -> storage::Result<()> {
+            let mut armed = self.armed.lock().unwrap();
+            if *armed != Some(std::thread::current().id()) {
+                return Ok(());
+            }
+            *armed = None;
+            drop(armed);
+            self.fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err(storage::StoreError::with(storage::ErrorKind::Io, "packs.write", "the hook of the test fails this write"));
+            }
+            // A loop of short clock sleeps, not one long sleep: the real-time
+            // cap of a sleep counts from its start, and on a busy machine the
+            // clock can need more real time than the cap to move `wait`.
+            let end = storage_engine::Clock::now(&*self.clock) + self.wait;
+            while storage_engine::Clock::now(&*self.clock) < end {
+                storage_engine::Clock::sleep(&*self.clock, Duration::from_secs(1));
+            }
+            Ok(())
+        }
+    }
+
+    impl crate::Backend for Arc<ReplayHook> {
+        fn scheme(&self) -> &str {
+            crate::DirBackend.scheme()
+        }
+
+        fn home_key(&self, at: &crate::Location) -> Vec<u8> {
+            crate::DirBackend.home_key(at)
+        }
+
+        fn connect(&self, at: &crate::Location, home: &Path) -> std::io::Result<crate::Parts> {
+            let inner = crate::DirBackend.connect_with(at, home, storage::FileSync::Skip)?;
+            Ok(crate::Parts {
+                packs: Arc::new(HookPacks { inner: inner.packs, hook: Arc::clone(self) }),
+                values: Arc::new(HookValues { inner: inner.values, hook: Arc::clone(self) }),
+                scratch: inner.scratch,
+            })
+        }
+    }
+
+    struct HookPacks {
+        inner: Arc<dyn storage::SharedPacks>,
+        hook: Arc<ReplayHook>,
+    }
+
+    impl storage::SharedPacks for HookPacks {
+        fn max_pack(&self) -> u64 {
+            self.inner.max_pack()
+        }
+        fn write(&self, name: storage::PackName, data: &[u8]) -> storage::Result<()> {
+            self.hook.before_write()?;
+            self.inner.write(name, data)
+        }
+        fn write_shared(&self, name: storage::PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
+            self.hook.before_write()?;
+            self.inner.write_shared(name, data)
+        }
+        fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.inner.read(name, off, buf)
+        }
+        fn remove(&self, names: &[storage::PackName]) -> storage::Result<()> {
+            self.inner.remove(names)
+        }
+        fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+            self.inner.each(f)
+        }
+        fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+            self.inner.snap_write(name, from)
+        }
+        fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.inner.snap_read(name, off, buf)
+        }
+        fn snap_copy(&self, name: storage::SnapName, to: &mut dyn FnMut(u64, &[u8]) -> storage::Result<()>) -> storage::Result<()> {
+            self.inner.snap_copy(name, to)
+        }
+        fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+            self.inner.snap_each(f)
+        }
+        fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+            self.inner.snap_remove(names)
+        }
+    }
+
+    struct HookValues {
+        inner: Arc<dyn storage::Values>,
+        hook: Arc<ReplayHook>,
+    }
+
+    impl storage::Values for HookValues {
+        fn get(&self, space: storage::Space, key: &str) -> storage::Result<Option<(Vec<u8>, storage::Version)>> {
+            self.inner.get(space, key)
+        }
+        fn swap(&self, space: storage::Space, key: &str, expected: Option<&storage::Version>, new: &[u8]) -> storage::Result<storage::Version> {
+            if space == storage::Space::Branch && std::thread::current().name() == Some("lease-renew") {
+                self.hook.renewals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.swap(space, key, expected, new)
+        }
+        fn remove(&self, space: storage::Space, key: &str) -> storage::Result<()> {
+            self.inner.remove(space, key)
+        }
+        fn remove_if(&self, space: storage::Space, key: &str, version: &storage::Version) -> storage::Result<()> {
+            self.inner.remove_if(space, key, version)
+        }
+        fn list(&self, space: storage::Space, prefix: &str, after: Option<&str>, limit: usize) -> storage::Result<Vec<(String, u64)>> {
+            self.inner.list(space, prefix, after, limit)
+        }
+    }
+
+    /// The lease times of the R4 tests: `expire` is short, so a replay
+    /// longer than it fits in a test.
+    fn r4_tuning() -> storage_engine::Tuning {
+        storage_engine::Tuning { renew: Duration::from_secs(10), poll: Duration::from_secs(1), expire: Duration::from_secs(60), ..storage_engine::Tuning::default() }
+    }
+
+    /// An `App` on `clock` with the lease times of the R4 tests, the hook and
+    /// the collector `rounds`.
+    fn r4_app(clock: &Arc<storage_engine::ManualClock>, hook: &Arc<ReplayHook>, rounds: &Arc<CountedRounds>) -> crate::App {
+        crate::App::builder(crate::Config::default())
+            .clock(clock.clone())
+            .tuning(r4_tuning())
+            .backend(Arc::new(Arc::clone(hook)))
+            .collector(Arc::clone(rounds) as Arc<dyn crate::collector::Collector>)
+            .build()
+            .unwrap()
+    }
+
+    /// The real collector, with a count of the rounds that ended and of the
+    /// leases that they ended.
+    #[derive(Default)]
+    struct CountedRounds {
+        ended: std::sync::atomic::AtomicUsize,
+        expired: std::sync::atomic::AtomicU64,
+    }
+
+    impl crate::collector::Collector for CountedRounds {
+        fn collect(&self, step: &crate::collector::CollectStep<'_>, opts: &storage_engine::CollectOptions) -> storage_engine::Result<storage_engine::Collected> {
+            let c = crate::collector::EngineCollector.collect(step, opts)?;
+            self.expired.fetch_add(c.expired, std::sync::atomic::Ordering::SeqCst);
+            self.ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(c)
+        }
+    }
+
+    /// A seeded store (tag `base`, branches `a` and `b`) in a new folder.
+    fn r4_store(app: &crate::App) -> (TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+        crate::test_flow::create_seed_clone(app, &store, &src, "base", None).unwrap();
+        for name in ["a", "b"] {
+            crate::roots::clone(app, &store, "base", Some(name), metadata::names::RefKind::Branch, false).unwrap();
+        }
+        (dir, store)
+    }
+
+    /// The bytes of the file of the write log of `b`.
+    fn r4_bytes() -> Vec<u8> {
+        (0..256 * 1024u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+    }
+
+    /// A crash of a writer of the branch `b`: a file in its write log, no
+    /// commit, and no stop (the journal lock ends as with a dead process).
+    fn crash_with_a_log(app: &crate::App, store: &Path) {
+        let (meta, io, log) = load_store_on(app, store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
+        let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+        let (ino, fh) = match handlers::handle_create(&fs, 1, "logged.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+            handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+            _ => panic!("create logged.bin"),
+        };
+        assert!(matches!(handlers::handle_write(&fs, fh, 0, &r4_bytes()), handlers::WriteResult::Ok(_)), "write logged.bin");
+        assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok), "release logged.bin");
+        fs.meta().flush_wal().unwrap();
+        drop(fs);
+        drop(log);
+    }
+
+    /// A line sink that keeps the lines.
+    fn kept_lines() -> (LineSink, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&lines);
+        (Arc::new(move |_, l: &str| into.lock().unwrap().push(l.to_owned())), lines)
+    }
+
+    /// The end of a root on a manual clock: `destroy` (the final commit), then
+    /// the stop on a helper while the clock moves (a stop can wait for a
+    /// collector round on the clock). True when the final commit worked. It
+    /// asserts nothing, so a test ends each root before its asserts and a red
+    /// assert leaves no thread that waits on the clock.
+    fn r4_end(clock: &Arc<storage_engine::ManualClock>, s: Started) -> bool {
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
+        let committed = s.fs.final_commit_ok();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            s.stop();
+            let _ = tx.send(());
+        });
+        clock.advance_until(Duration::from_secs(1), Duration::from_secs(600), || {
+            // real time: watchdog: the real-time pace of one pass of the advance_until poll; the poll ends when the stop has ended
+            !matches!(rx.recv_timeout(Duration::from_millis(20)), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+        });
+        committed
+    }
+
+    /// What `replay_keeps_its_lease` saw of root b.
+    struct SeenB {
+        replayed: Vec<String>,
+        bytes: Vec<u8>,
+        commit: Result<(), String>,
+        final_commit: bool,
+    }
+
+    /// R4 (Pitfall 1): root b joins the store process of root a, whose
+    /// collector runs a round each second, and replays a write log; the
+    /// replay waits three times `expire` on the clock. The lease of b is
+    /// renewed from its branch open on, so the commit after the replay works,
+    /// the rounds of the collector end and end no lease; b then commits again.
+    #[test]
+    fn replay_keeps_its_lease() {
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, 3 * r4_tuning().expire, false);
+        let rounds = Arc::new(CountedRounds::default());
+        let app = r4_app(&clock, &hook, &rounds);
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_log(&app, &store);
+        let gc_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let into = Arc::clone(&gc_lines);
+        let gc_sink: crate::lease::Sink = Arc::new(move |l: &str| into.lock().unwrap().push(l.to_owned()));
+        let args_a = StartArgs { branch: Some("a".into()), gc_interval_secs: 1, lease: LeaseSetup { sink: gc_sink, ..LeaseSetup::default() }, ..StartArgs::default() };
+        let a = start(&app, &store, &args_a, None).expect("root a");
+        let host = a.host().cloned().expect("the host of a");
+        let (out, lines) = kept_lines();
+        let args_b = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        // A panic in the start or in the checks of b must not leave root a
+        // (and its collector) waiting on the clock: it is caught, root a
+        // ends, and then it goes on.
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let started = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || {
+                hook.arm();
+                start_in(&app, &store, &args_b, None, HostRole::Joined(&host), &out)
+            });
+            let (ended, expired) = (rounds.ended.load(std::sync::atomic::Ordering::SeqCst), rounds.expired.load(std::sync::atomic::Ordering::SeqCst));
+            let seen = started.map_err(|e| e.to_string()).map(|b| {
+                let replayed = lines.lock().unwrap().iter().filter(|l| l.starts_with("Replayed ")).cloned().collect();
+                let bytes = read_file(&b.fs, 1, "logged.bin");
+                let commit = {
+                    let head = b.fs.hold_head();
+                    crate::commit_timer::commit_now(&b.fs, &b.fs.commit_gate(), Some("after the replay".into()), &head).map(|_| ()).map_err(|e| e.to_string())
+                };
+                let final_commit = r4_end(&clock, b);
+                SeenB { replayed, bytes, commit, final_commit }
+            });
+            (seen, ended, expired)
+        }));
+        r4_end(&clock, a);
+        drop(host);
+        let (seen, ended, expired) = run.unwrap_or_else(|e| std::panic::resume_unwind(e));
+        let gc_seen = gc_lines.lock().unwrap().clone();
+        assert_eq!(hook.fired(), 1, "the replay waited on the clock");
+        let seen = seen.unwrap_or_else(|e| panic!("the start of b after a long replay: {e}; lease and gc lines {gc_seen:?}"));
+        assert_eq!(seen.replayed.len(), 1, "{:?}", lines.lock().unwrap());
+        assert!(seen.replayed[0].contains("of the branch b ("), "{:?}", seen.replayed);
+        assert!(seen.bytes == r4_bytes(), "logged.bin reads back");
+        assert!(ended >= 2, "rounds of the collector ended beside the replay: {ended}; {gc_seen:?}");
+        assert_eq!(expired, 0, "no round ended a lease: {gc_seen:?}");
+        assert!(seen.commit.is_ok(), "b commits after the replay: {:?}", seen.commit);
+        assert!(seen.final_commit, "the final commit of b works");
+    }
+
+    /// R4: a start that fails after the branch open (a pack write of the
+    /// replay fails) renews nothing after its error: the clock moves past
+    /// five renew times and no renewal comes. Control: a start that works
+    /// renews in the same time.
+    #[test]
+    fn a_failed_start_renews_nothing() {
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, true);
+        let app = r4_app(&clock, &hook, &Arc::default());
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_log(&app, &store);
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let failed = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || {
+            hook.arm();
+            start(&app, &store, &args, None)
+        });
+        assert_eq!(hook.fired(), 1, "the hook failed a pack write of the replay");
+        let Err(e) = failed else { panic!("the start must fail") };
+        assert!(e.to_string().contains("replay"), "{e}");
+        let before = hook.renewals();
+        clock.advance(5 * r4_tuning().renew);
+        assert_eq!(hook.renewals(), before, "no renewal after a failed start");
+        // Control: the next start replays the log that stayed, and renews.
+        let s = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None)).expect("the next start");
+        assert_eq!(read_file(&s.fs, 1, "logged.bin"), r4_bytes());
+        let before = hook.renewals();
+        clock.advance(5 * r4_tuning().renew);
+        let renewed = hook.renewals() > before;
+        let committed = r4_end(&clock, s);
+        assert!(renewed, "a mount that runs renews");
+        assert!(committed, "the final commit works");
+    }
+}
+
+/// The lines and the end of a joined mount (plan 60-03, Pitfall 3): a test
+/// host with the real [`MountJoiner`] and a serve step with no FUSE session.
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+    use crate::ctl::{self, MountRoot};
+    use std::path::PathBuf;
+
+    /// Pitfall 1: each FUSE session gets the canonical mount point (a path
+    /// through a link gives its target, as /tmp gives /private/tmp); the
+    /// mounted line keeps the path as it was given.
+    #[test]
+    fn the_session_gets_the_canonical_mount_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let given = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &given).unwrap();
+        assert_eq!(session_point(&given), std::fs::canonicalize(&real).unwrap());
+        assert_eq!(mounted_line(&given), format!("SliceFS mounted at {}", given.display()));
+        // A path that does not resolve stays as it was given.
+        let gone = dir.path().join("gone");
+        assert_eq!(session_point(&gone), gone);
+    }
+
+    /// The text of a failed final commit ([`StopReport::result`]).
+    const FINAL_COMMIT_FAILED: &str = "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left";
+
+    /// The services on a manual clock that nobody moves.
+    fn app() -> crate::App {
+        crate::App::builder(crate::Config::default()).clock(storage_engine::ManualClock::new()).build().unwrap()
+    }
+
+    /// A seeded store (tag `base`, branches `a` and `b`) in a new folder.
+    fn seeded(app: &crate::App) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+        crate::test_flow::create_seed_clone(app, &store, &src, "base", None).unwrap();
+        for name in ["a", "b"] {
+            crate::roots::clone(app, &store, "base", Some(name), metadata::names::RefKind::Branch, false).unwrap();
+        }
+        (dir, store)
+    }
+
+    /// The end of a session: `destroy` (the final commit).
+    fn destroy(started: &Started) {
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&started.fs), None));
+    }
+
+    /// A serve step with no FUSE: the mount is made at once, then the session ends.
+    fn no_fuse(started: &mut Started, _mp: &Path, _n: usize, _stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+        ready();
+        destroy(started);
+        Ok(())
+    }
+
+    /// A serve step whose final commit fails.
+    fn failing_commit(started: &mut Started, _mp: &Path, _n: usize, _stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+        ready();
+        let (ino, fh) = match crate::handlers::handle_create(&started.fs, 1, "x.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+            crate::handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+            _ => panic!("create"),
+        };
+        assert!(matches!(crate::handlers::handle_write(&started.fs, fh, 0, b"not in a commit"), crate::handlers::WriteResult::Ok(_)));
+        assert!(matches!(crate::handlers::handle_release(&started.fs, ino, fh), crate::handlers::EmptyResult::Ok));
+        started.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
+        destroy(started);
+        Ok(())
+    }
+
+    /// The first root (branch `a`) of a host whose joins use `serve`.
+    fn host(app: &crate::App, store: &Path, serve: ServeStep) -> Started {
+        host_with(app, store, serve, StartArgs { branch: Some("a".into()), ..StartArgs::default() })
+    }
+
+    /// The first root of a host with the setup `base`.
+    fn host_with(app: &crate::App, store: &Path, serve: ServeStep, base: StartArgs) -> Started {
+        let joiner: Arc<dyn Joiner> = Arc::new(MountJoiner {
+            app: app.clone(),
+            store: store.to_path_buf(),
+            base: base.clone(),
+            n_workers: 1,
+            workers_set: false,
+            #[cfg(target_os = "macos")]
+            backend: crate::fuset_backend::FuseTBackend::Fskit,
+            #[cfg(target_os = "macos")]
+            fuse_t_version: (1, 2, 9),
+            #[cfg(target_os = "macos")]
+            appear_within: None,
+            serve,
+            own: wire(store_options(&MountOptions { start: base.clone(), ..MountOptions::default() }), false),
+        });
+        start_in(app, store, &base, None, HostRole::Own(Some(joiner)), &print_sink()).expect("the first root")
+    }
+
+    /// `ctl::join` of `root` at `mp`, with a bound that fails the test: the
+    /// lines of the start and what the end gave.
+    fn join(app: &crate::App, store: &Path, mp: &Path, root: MountRoot) -> (Vec<Line>, Result<ctl::Joined, String>) {
+        join_with(app, store, mp, root, Vec::new())
+    }
+
+    /// [`join`] with the given values of the whole store.
+    fn join_with(app: &crate::App, store: &Path, mp: &Path, root: MountRoot, given: Vec<ctl::StoreOption>) -> (Vec<Line>, Result<ctl::Joined, String>) {
+        std::fs::create_dir_all(mp).unwrap();
+        let mp = std::fs::canonicalize(mp).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (app, store, mp) = (app.clone(), store.to_path_buf(), mp.to_path_buf());
+        std::thread::spawn(move || {
+            let mut start = Vec::new();
+            let r = ctl::join(&app, &store, &mp, root, given, |_, lines| start = lines.to_vec()).map_err(|e| e.to_string());
+            let _ = tx.send((start, r));
+        });
+        rx.recv_timeout(Duration::from_secs(60)).expect("the join ended")
+    }
+
+    /// The full hash of the head commit of `name`.
+    fn head(app: &crate::App, store: &Path, name: &str) -> String {
+        crate::open::ref_map(app, store).unwrap().resolve(name, |_| true).unwrap().commit_key().to_hex()
+    }
+
+    fn out(text: &str) -> Line {
+        Line { stream: Stream::Out, text: text.to_owned() }
+    }
+
+    /// A single mount gives the same lines on the same streams as before:
+    /// the target line and the compression line on stdout, for a temp mount;
+    /// the read-only lines for a read-only mount of a branch. Nothing of a
+    /// start goes around the sink.
+    #[test]
+    fn a_single_mount_gives_its_lines_to_its_sink() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let (sink, kept) = collect_sink();
+        let args = StartArgs { commit: Some(head(&app, &store, "a")), temp: true, ..StartArgs::default() };
+        let s = start_in(&app, &store, &args, None, HostRole::Own(None), &sink).expect("a temp mount");
+        let lines = take_lines(&kept);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0].stream, Stream::Out);
+        assert!(lines[0].text.starts_with("Ref: ") && lines[0].text.ends_with(", writable."), "{lines:?}");
+        assert_eq!(lines[1], out("Compression of new data: zstd default level (the engine has no setting for none)."));
+        destroy(&s);
+        s.stop();
+        assert_eq!(take_lines(&kept), Vec::new(), "a clean end of a temp mount has no note");
+
+        let args = StartArgs { branch: Some("b".into()), read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() };
+        let s = start_in(&app, &store, &args, None, HostRole::Own(None), &sink).expect("a read-only mount");
+        assert!(s.host().is_none(), "a read-only mount alone is no store process");
+        assert!(!ctl::server_live(&app, &store) && !ctl::mount_live(&app, &store), "it takes no server.lock and no mounted.lock");
+        assert_eq!(
+            take_lines(&kept),
+            vec![
+                out("Chunk store: read-only."),
+                out("Read-only mount of branch b: it shows the commit that it opened."),
+                out("Compression of new data: zstd default level (the engine has no setting for none)."),
+            ]
+        );
+        destroy(&s);
+        s.stop();
+    }
+
+    /// A joined temp mount: the reply has the target line and the mounted
+    /// line; the end has the line of the removed temp ref (text, or JSON
+    /// with `--json`) and "SliceFS unmounted.", and no error.
+    #[test]
+    fn a_joined_temp_mount_gets_the_lines_of_a_single_mount() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host(&app, &store, no_fuse);
+        for json in [false, true] {
+            let mp = dir.path().join(format!("mp-{json}"));
+            let root = MountRoot { commit: Some(head(&app, &store, "b")), temp: true, json, ..MountRoot::default() };
+            let (start, end) = join(&app, &store, &mp, root);
+            let end = end.expect("the join ends clean");
+            assert_eq!(start.len(), 3, "{start:?}");
+            assert!(start[0].stream == Stream::Out && start[0].text.starts_with("Ref: ") && start[0].text.ends_with(", writable."), "{start:?}");
+            assert_eq!(start[1], out("Compression of new data: zstd default level (the engine has no setting for none)."));
+            assert_eq!(start[2], out(&mounted_line(&std::fs::canonicalize(&mp).unwrap())));
+            assert_eq!(end.error, None);
+            assert_eq!(end.lines.len(), 2, "{:?}", end.lines);
+            if json {
+                assert!(end.lines[0].text.contains(r#""removed":true"#), "{:?}", end.lines);
+            } else {
+                assert!(end.lines[0].text.starts_with("temp branch ") && end.lines[0].text.contains(" removed; final commit "), "{:?}", end.lines);
+            }
+            assert_eq!(end.lines[1], out(UNMOUNTED_LINE));
+        }
+        destroy(&a);
+        a.stop();
+    }
+
+    /// A joined root whose final commit fails: the end has
+    /// "SliceFS unmounted." and the error of `StopReport::result`, so the
+    /// client prints the line and exits with code 1.
+    #[test]
+    fn a_joined_root_whose_final_commit_fails_ends_with_the_error() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host(&app, &store, failing_commit);
+        let root = MountRoot { branch: Some("b".into()), ..MountRoot::default() };
+        let (start, end) = join(&app, &store, &dir.path().join("mp"), root);
+        let end = end.expect("the join reads its end");
+        assert_eq!(start.last(), Some(&out(&mounted_line(&std::fs::canonicalize(dir.path().join("mp")).unwrap()))));
+        assert_eq!(end.lines, vec![out(UNMOUNTED_LINE)]);
+        assert_eq!(end.error.as_deref(), Some(FINAL_COMMIT_FAILED));
+        destroy(&a);
+        a.stop();
+    }
+
+    fn given(name: &str, value: &str) -> ctl::StoreOption {
+        ctl::StoreOption { name: name.to_owned(), value: value.to_owned() }
+    }
+
+    /// D3 (PD-11) through the joiner of a store process started with
+    /// `--commit-interval 10`: a join that gives no value, or 10, runs; a
+    /// join that gives 30 is refused with the option, both values and the
+    /// advice, and adds no root.
+    #[test]
+    fn a_join_with_another_whole_store_value_is_refused() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host_with(&app, &store, no_fuse, StartArgs { branch: Some("a".into()), commit_interval_secs: 10, ..StartArgs::default() });
+        let host = a.host().cloned().unwrap();
+        let root = || MountRoot { branch: Some("b".into()), ..MountRoot::default() };
+        let (_, end) = join_with(&app, &store, &dir.path().join("m1"), root(), Vec::new());
+        assert_eq!(end.map(|e| e.error), Ok(None), "no value given: the join runs");
+        let (_, end) = join_with(&app, &store, &dir.path().join("m2"), root(), vec![given("--commit-interval", "10")]);
+        assert_eq!(end.map(|e| e.error), Ok(None), "the same value: the join runs");
+        let (start, end) = join_with(&app, &store, &dir.path().join("m3"), root(), vec![given("--commit-interval", "30")]);
+        assert_eq!(start, Vec::new());
+        assert_eq!(
+            end.unwrap_err(),
+            format!(
+                "this mount gives other values for options of the whole store than the store process of {} runs with:\n--commit-interval: the store process has 10, this mount has 30\ngive the same values, or leave these options out, or unmount the other mounts of the store first",
+                store.display()
+            )
+        );
+        assert_eq!(host.roots(), 1, "the refused join added no root");
+        // The joined root runs with the values of the whole store of the host.
+        let joiner = MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs { commit_interval_secs: 10, ..StartArgs::default() }, n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() };
+        assert_eq!(joiner.args_of(root()).unwrap().commit_interval_secs, 10);
+        destroy(&a);
+        a.stop();
+    }
+
+    /// PD-12: a `--read-only` mount joins a store process as a read-only root
+    /// of its own, with the lines of a read-only mount.
+    #[test]
+    fn a_read_only_mount_joins_the_store_process() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host(&app, &store, no_fuse);
+        let root = MountRoot { branch: Some("a".into()), read_only: true, follow_interval_secs: Some(0), ..MountRoot::default() };
+        let mp = dir.path().join("ro");
+        let (start, end) = join(&app, &store, &mp, root);
+        assert_eq!(
+            start,
+            vec![
+                out("Chunk store: read-only."),
+                out("Read-only mount of branch a: it shows the commit that it opened."),
+                out("Compression of new data: zstd default level (the engine has no setting for none)."),
+                out(&mounted_line(&std::fs::canonicalize(&mp).unwrap())),
+            ]
+        );
+        assert_eq!(end.map(|e| (e.lines, e.error)), Ok((vec![out(UNMOUNTED_LINE)], None)));
+        destroy(&a);
+        a.stop();
+    }
+
+    /// PD-15: when the client of a join is gone after its session is made,
+    /// the store process ends the session at once, writes no `.end`, and no
+    /// root of the join stays.
+    #[test]
+    fn a_join_whose_client_is_gone_leaves_no_root() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host(&app, &store, no_fuse);
+        let host = a.host().cloned().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        let mp = dir.path().join("gone");
+        std::fs::create_dir_all(&mp).unwrap();
+        let op = ctl::Op::Mount { mountpoint: std::fs::canonicalize(&mp).unwrap(), root: MountRoot { branch: Some("b".into()), ..MountRoot::default() }, client_pid: gone, store_options: Vec::new(), mnt_ns: None };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (app2, store2) = (app.clone(), store.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(ctl::send(&app2, &store2, op).map(|_| ()).map_err(|e| e.to_string()));
+        });
+        let err = rx.recv_timeout(Duration::from_secs(60)).expect("the request got an answer").unwrap_err();
+        assert_eq!(err, format!("the client of this mount (pid {gone}) ended before the mount was made; the store process ended the mount"));
+        assert_eq!(host.roots(), 1, "no root of the join stays");
+        let ctl_dir = host.dir().to_path_buf();
+        let ends: Vec<_> = std::fs::read_dir(&ctl_dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".end")).collect();
+        assert!(ends.is_empty(), "no .end is written");
+        destroy(&a);
+        a.stop();
+    }
+
+    /// A serve step in which a signal stops the store process after the
+    /// session stop is kept and before the mount is made (WR-04).
+    fn signal_before_ready(started: &mut Started, _mp: &Path, _n: usize, _stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+        let (sessions, _) = started.host().expect("a joined root").begin_stop();
+        assert_eq!(sessions.len(), 1, "the signal stop sees the session of the join");
+        ready();
+        destroy(started);
+        Ok(())
+    }
+
+    /// WR-04 of the Phase 60 review: a signal that stops the store process
+    /// between the keep of the session and the mount (the unmount of the
+    /// signal stop finds no mount yet) ends the mount at its ready step; the
+    /// client gets the text of a store process that ends, not a mount.
+    #[test]
+    fn a_signal_before_the_mount_is_made_ends_the_join() {
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let a = host(&app, &store, signal_before_ready);
+        let host = a.host().cloned().unwrap();
+        let (start, end) = join(&app, &store, &dir.path().join("mp"), MountRoot { branch: Some("b".into()), ..MountRoot::default() });
+        assert!(!start.iter().any(|l| l.text.starts_with("SliceFS mounted")), "no mounted line: {start:?}");
+        assert_eq!(end.map(|_| ()), Err(crate::store_host::ending_text(&store)));
+        assert_eq!(host.roots(), 1, "no root of the join stays");
+        destroy(&a);
+        a.stop();
+    }
+
+    /// PD-06 and PD-13 (b): the role of a mount. No store process: this
+    /// process mounts. A store process: join. `mounted.lock` held with no
+    /// server: the store process ends now (an error), but a `--read-only`
+    /// mount runs alone.
+    #[test]
+    fn the_role_of_a_mount_follows_the_locks_of_ctl() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        assert_eq!(choose_role(&app, &store, false).unwrap(), Role::Own);
+        let a = host(&app, &store, no_fuse);
+        assert_eq!(choose_role(&app, &store, false).unwrap(), Role::Join);
+        assert_eq!(choose_role(&app, &store, true).unwrap(), Role::Join, "a --read-only mount joins too");
+        destroy(&a);
+        a.stop();
+        let (_, server, mounted) = ctl::prepare(&app, &store).unwrap().into_parts();
+        drop(server);
+        assert_eq!(choose_role(&app, &store, false).unwrap_err().to_string(), crate::store_host::ending_text(&store));
+        assert_eq!(choose_role(&app, &store, true).unwrap(), Role::Own, "a --read-only mount runs alone");
+        drop(mounted);
+    }
+
+    /// The services of a store at a URL with the run folder `run` and the
+    /// local folder `local` (R8).
+    fn url_app(run: Option<&Path>, local: &Path) -> crate::App {
+        let mut c = crate::Config::builder().branch("b").local_dir(local);
+        if let Some(run) = run {
+            c = c.run_dir(run);
+        }
+        crate::App::new(c.build().unwrap()).unwrap()
+    }
+
+    /// R8: a store process of a store at a URL that `prepare` started with
+    /// `--local-dir` l1 is met by a mount with `--local-dir` l2: it joins
+    /// (and the D3 check then refuses the other `--local-dir`). `prepare`
+    /// makes the run folder and the folder of the store in it with mode 0700.
+    #[test]
+    fn a_mount_of_a_url_store_with_another_local_dir_joins() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let store = Path::new("s3://b/p");
+        let (l1, l2) = (url_app(Some(&run), &dir.path().join("l1")), url_app(Some(&run), &dir.path().join("l2")));
+        assert_eq!(choose_role(&l2, store, false).unwrap(), Role::Own);
+        let (ctl, server, mounted) = ctl::prepare(&l1, store).unwrap().into_parts();
+        assert_eq!(ctl.parent().unwrap().parent(), Some(run.as_path()));
+        for d in [&run, &ctl.parent().unwrap().to_path_buf(), &ctl] {
+            assert_eq!(std::fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700, "{}", d.display());
+        }
+        assert_eq!(choose_role(&l2, store, false).unwrap(), Role::Join);
+        assert_eq!(choose_role(&l2, store, true).unwrap(), Role::Join);
+        assert!(!dir.path().join("l1").exists() && !dir.path().join("l2").exists(), "no ctl/ in --local-dir");
+        drop((server, mounted));
+        // With no run folder, the old rule: one store process per --local-dir.
+        let (o1, o2) = (url_app(None, &dir.path().join("l1")), url_app(None, &dir.path().join("l2")));
+        std::fs::create_dir_all(o1.journal_dir(&crate::Location::Url { scheme: "s3".into(), bucket: "b".into(), prefix: "p".into() }, None)).unwrap();
+        let (_, server, mounted) = ctl::prepare(&o1, store).unwrap().into_parts();
+        assert_eq!(choose_role(&o2, store, false).unwrap(), Role::Own);
+        drop((server, mounted));
+    }
+
+    /// R8, the read path of v2.7.0: a live `server.lock` or `mounted.lock` in
+    /// the `ctl/` folder of the journal folder in `--local-dir` (a mount of an
+    /// older release) refuses a mount of the store at a URL; a free one does
+    /// not. With no run folder the place is the same and the note is due; a
+    /// store in a folder has no such place.
+    #[test]
+    fn an_older_mount_in_the_old_place_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (run, local) = (dir.path().join("run"), dir.path().join("l"));
+        let store = Path::new("s3://b/p");
+        let app = url_app(Some(&run), &local);
+        assert!(!ctl::check_old_place(&app, store).unwrap());
+        let at = crate::Location::Url { scheme: "s3".into(), bucket: "b".into(), prefix: "p".into() };
+        let old = app.journal_dir(&at, None).join(ctl::CTL_DIR);
+        std::fs::create_dir_all(&old).unwrap();
+        for name in [ctl::SERVER_LOCK, ctl::MOUNTED_LOCK] {
+            let file = std::fs::File::create(old.join(name)).unwrap();
+            assert!(!ctl::check_old_place(&app, store).unwrap(), "a free {name}");
+            file.try_lock().unwrap();
+            let e = ctl::check_old_place(&app, store).unwrap_err().to_string();
+            assert_eq!(e, format!("a mount of this store with no run folder (key run_dir) or by an older SliceFS runs on this machine (its control files are in {}); unmount that mount first, then mount again", old.display()));
+            drop(file);
+            assert!(!ctl::check_old_place(&app, store).unwrap(), "{name} freed");
+        }
+        assert!(ctl::check_old_place(&url_app(None, &local), store).unwrap(), "no run folder: the note");
+        assert!(!ctl::check_old_place(&app, &dir.path().join("store")).unwrap(), "a store in a folder");
+    }
+
+    /// PD-13 (a): a first mount that loses the race for the `ctl/` locks
+    /// gives way ([`start_first`] gives `None`) and shows none of the lines
+    /// of its start: the join that follows shows its own. With no other
+    /// store process the lines go to the sink.
+    #[test]
+    fn a_first_mount_that_loses_the_race_shows_no_lines() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host(&app, &store, no_fuse);
+        let (sink, kept) = collect_sink();
+        let joiner = || -> Arc<dyn Joiner> { Arc::new(MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs::default(), n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() }) };
+        let temp = StartArgs { commit: Some(head(&app, &store, "b")), temp: true, ..StartArgs::default() };
+        let lost = start_first(&app, &store, &temp, None, joiner(), &sink).expect("no error");
+        assert!(lost.is_none(), "the start gave way to the store process");
+        assert_eq!(take_lines(&kept), Vec::new(), "no line of the start that gave way");
+        destroy(&a);
+        a.stop();
+        let won = start_first(&app, &store, &StartArgs { branch: Some("b".into()), ..StartArgs::default() }, None, joiner(), &sink).expect("no error").expect("this start is the store process");
+        assert_eq!(take_lines(&kept), vec![out("Compression of new data: zstd default level (the engine has no setting for none).")]);
+        destroy(&won);
+        won.stop();
+    }
+
+    /// The commits of the ref `name`, newest first.
+    fn log_of(app: &crate::App, store: &Path, name: &str) -> Vec<(slicefs_traits::key::ObjectKey, metadata::commit::Commit)> {
+        let refs = crate::open::ref_map(app, store).unwrap();
+        let info = refs.resolve(name, |_| true).unwrap();
+        let mut commits = Vec::new();
+        refs.log(&info, &mut |item| {
+            if let metadata::names::LogItem::Commit(key, c) = item {
+                commits.push((key, c));
+            }
+            Ok(true)
+        })
+        .unwrap();
+        commits
+    }
+
+    /// E4 of Phase 61: [`start`] of a branch with no commit makes the
+    /// first commit of the branch before it returns: the branch is a ref at
+    /// once, its one commit has the empty root directory of the mount and no
+    /// parent. A branch that has a commit gets no new commit at the start.
+    #[test]
+    fn a_mount_of_a_new_branch_commits_its_empty_root() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let s = start(&app, &store, &StartArgs { branch: Some("fresh".into()), ..StartArgs::default() }, None).expect("a mount of a new branch");
+        let commits = log_of(&app, &store, "fresh");
+        assert_eq!(commits.len(), 1, "one commit, made by the start");
+        let (key, first) = &commits[0];
+        assert!(first.parents.is_empty() && first.message.is_none(), "{first:?}");
+        assert_eq!(head(&app, &store, "fresh"), key.to_hex(), "the head is the first commit");
+        assert_eq!(s.fs.meta().current_root(), Some(first.tree), "the tree of the head is the tree of the mount");
+        assert!(s.fs.meta().dir_is_empty(1).unwrap(), "an empty root directory");
+        assert!(!s.fs.meta().has_uncommitted_changes(), "nothing is left to commit");
+        destroy(&s);
+        s.stop();
+
+        let before = head(&app, &store, "a");
+        let s = start(&app, &store, &StartArgs { branch: Some("a".into()), ..StartArgs::default() }, None).expect("a mount of a branch with a commit");
+        assert_eq!(head(&app, &store, "a"), before, "no commit at the start");
+        assert_eq!(log_of(&app, &store, "a").len(), log_of(&app, &store, "base").len(), "the clone has only the commits of base");
+        destroy(&s);
+        s.stop();
+    }
+
+    /// The `ctl/` folder that [`links_at_serve`] looks at, and what it saw
+    /// there (R1). Only [`each_mount_has_its_ref_link_while_it_runs`] sets it.
+    static LINK_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static LINKS_SEEN: Mutex<Vec<ctl::LinkRead>> = Mutex::new(Vec::new());
+    static RECORDS_SEEN: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
+
+    /// A serve step with no FUSE that keeps the ref links of [`LINK_DIR`]
+    /// while the mount is served, then ends the session.
+    fn links_at_serve(started: &mut Started, _mp: &Path, _n: usize, _stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+        if let Some(dir) = LINK_DIR.lock().unwrap().clone() {
+            for entry in std::fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "ref") {
+                    LINKS_SEEN.lock().unwrap().extend(ctl::read_link(&path));
+                }
+                if path.extension().is_some_and(|e| e == "json") {
+                    RECORDS_SEEN.lock().unwrap().push(serde_json::from_slice(&std::fs::read(&path)?).unwrap());
+                }
+            }
+        }
+        ready();
+        destroy(started);
+        Ok(())
+    }
+
+    /// The ID text of the ref `name`.
+    fn ref_id(app: &crate::App, store: &Path, name: &str) -> Option<String> {
+        Some(crate::open::ref_map(app, store).unwrap().resolve(name, |_| true).unwrap().id.to_string())
+    }
+
+    /// R1 of Phase 61: the first mount, a joined mount and a read-only mount
+    /// alone each have the ref link `ctl/mount-<id>.ref` of their ref while
+    /// they run, beside their live lock; after the end of each, the link is
+    /// gone. The links name the ref by its ID and engine name, never in the
+    /// record that `slicefs report` reads.
+    #[test]
+    fn each_mount_has_its_ref_link_while_it_runs() {
+        use crate::ctl::{AccessWord, LinkRead, RefKindWord};
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let link = |name: &str, kind, access| LinkRead { ref_id: ref_id(&app, &store, name), engine_name: Some(name.to_owned()), kind: Some(kind), access: Some(access) };
+        // The first mount: its lock and its link, as `run_mount` takes them.
+        let a = host_with(&app, &store, links_at_serve, StartArgs { branch: Some("a".into()), ..StartArgs::default() });
+        let ctl_dir = ctl::ctl_dir_of(&app, &store).unwrap();
+        let lock_a = ctl::take_mount_lock(&app, &store, a.mount_id().unwrap(), &dir.path().join("ma")).unwrap();
+        link_ref(&app, &store, &a, &lock_a, &print_sink());
+        let live = ctl::live_mounts(&app, &store).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].link, Some(link("a", RefKindWord::Branch, AccessWord::ReadWrite)));
+        // A joined mount: its link is there while it is served.
+        *LINK_DIR.lock().unwrap() = Some(ctl_dir.clone());
+        let (_, end) = join(&app, &store, &dir.path().join("mb"), MountRoot { branch: Some("b".into()), ..MountRoot::default() });
+        assert!(end.unwrap().error.is_none());
+        *LINK_DIR.lock().unwrap() = None;
+        let mut seen = std::mem::take(&mut *LINKS_SEEN.lock().unwrap());
+        seen.sort_by(|x, y| x.engine_name.cmp(&y.engine_name));
+        assert_eq!(seen, vec![link("a", RefKindWord::Branch, AccessWord::ReadWrite), link("b", RefKindWord::Branch, AccessWord::ReadWrite)]);
+        // R2 (61-09): the record of the joined mount has its role and the
+        // run facts of this process; the first one has the role `first`.
+        let mut records = std::mem::take(&mut *RECORDS_SEEN.lock().unwrap());
+        records.sort_by_key(|r| r["role"].as_str().map(str::to_owned));
+        assert_eq!(records.iter().map(|r| r["role"].clone()).collect::<Vec<_>>(), [serde_json::json!("first"), serde_json::json!("joined")]);
+        assert_eq!((records[1]["workers"].clone(), records[1]["workers_from"].clone()), (serde_json::json!(1), serde_json::json!("default")));
+        #[cfg(target_os = "macos")]
+        assert_eq!((records[1]["backend"].clone(), records[1]["fuse_t_version"].clone()), (serde_json::json!("fskit"), serde_json::json!("1.2.9")));
+        let refs_left = || std::fs::read_dir(&ctl_dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "ref")).count();
+        assert_eq!(refs_left(), 1, "the link of the joined mount is gone after its end");
+        // No ref name in the records that `report` reads.
+        for rec in ctl::mount_records(&app, &store).unwrap() {
+            let ctl::RecordRead::Recorded(map) = rec else { panic!("a record") };
+            assert!(!serde_json::to_string(&map).unwrap().contains("\"a\""), "{map:?}");
+        }
+        lock_a.release();
+        destroy(&a);
+        a.stop();
+        assert_eq!(refs_left(), 0, "the release removes the link of the first mount");
+        // A read-only mount alone.
+        let args = StartArgs { branch: Some("b".into()), read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() };
+        let ro = start(&app, &store, &args, None).expect("a read-only mount alone");
+        let mark = count_read_only_alone(&app, &store, &dir.path().join("mro"), &mount_record(&args, false, RefKindWord::Branch, crate::ctl::RoleWord::Alone, &ro.config), &print_sink()).expect("its lock");
+        link_ref(&app, &store, &ro, &mark.lock, &print_sink());
+        let live = ctl::live_mounts(&app, &store).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].link, Some(link("b", RefKindWord::Branch, AccessWord::ReadOnly)));
+        mark.end();
+        assert!(ctl::live_mounts(&app, &store).unwrap().is_empty());
+        assert_eq!(refs_left(), 0, "the end of the read-only mount removes its link");
+        destroy(&ro);
+        ro.stop();
     }
 }

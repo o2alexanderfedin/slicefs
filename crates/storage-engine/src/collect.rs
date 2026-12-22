@@ -9,8 +9,9 @@ use crate::record::{
 };
 use crate::store::{GC_KEY, Refs, Store, Tuning};
 use crate::liveness::Verdict;
-use crate::pack_list::{commit_objects, commit_packs, list_of};
-use crate::snapshot::{Origin, SnapshotReader};
+use crate::pack_list::{ListReader, commit_objects, commit_packs, list_of};
+use crate::snapshot::{Origin, ROLE_INDEX_FILTER, ROLE_INDEX_RUN, SnapshotReader};
+use crate::store_index::{self, FilterTail, RunWriter};
 use crate::writer::{Writer, drop_marker, finish_tag};
 use object_core::ObjectId;
 use object_core::extsort::{
@@ -43,6 +44,37 @@ pub struct CollectOptions {
     /// of one sort. The packs that live commits name are in such a sort
     /// (D-10), so this bounds them too, whatever the length of the lists.
     pub sort_bytes: usize,
+    /// Build the store index at the end of a round (D7, D8): the shard and
+    /// filter objects of a new base from the places of all objects, then its
+    /// round manifest, last, and then the delete of the delta keys that the
+    /// base merged and of the older bases (see `store_index`). A round
+    /// builds when the store has no base, when it doomed a pack, when the
+    /// deltas pass a rebuild limit ([`CollectOptions::index_rebuild_part`],
+    /// [`CollectOptions::index_rebuild_keys`]), or when an object of a
+    /// listed pack has no place in a pack that the base or a delta names
+    /// (for example the packs of a writer that writes no delta: a v2.6.0 or
+    /// v2.7.0 writer). On by default: the first round of this build gives an
+    /// older store its index (D8).
+    pub index_build: bool,
+    /// The target size of one shard run of the store index (D4): the build
+    /// picks the shard bits so that a run is about this size.
+    pub index_shard_bytes: u64,
+    /// D7: a round rebuilds the base when the listed deltas hold at least
+    /// one part in so many of the bytes of the base runs (8: one eighth). 0
+    /// counts as 1.
+    pub index_rebuild_part: u64,
+    /// D7: a round rebuilds the base when it lists at least so many delta
+    /// keys. With 0, each round rebuilds.
+    pub index_rebuild_keys: usize,
+    /// The most delta keys whose objects a round keeps by name (steps 4
+    /// and 8), so the RAM of the round stays bounded (41 bytes for each key)
+    /// when a writer makes very many keys. The objects of the keys after it
+    /// follow the floor rule of snapshot objects with no name: an object of
+    /// a writer that has ended can go, and its key then names nothing (the
+    /// index is advisory: only a dedup is lost). Default 10,000: 10 times
+    /// the keys that one round merges, and far above `Tuning::index_keys_max`
+    /// (640), so that no delta that a branch open reads is left out.
+    pub index_keep_keys: usize,
 }
 
 impl Default for CollectOptions {
@@ -54,6 +86,12 @@ impl Default for CollectOptions {
             max_packs: 4096,
             tombstone_grace: Duration::from_secs(24 * 60 * 60),
             sort_bytes: SORT_CHUNK_BYTES,
+            // D8: the first round of this build gives a store its index.
+            index_build: true,
+            index_shard_bytes: store_index::SHARD_TARGET,
+            index_rebuild_part: 8,
+            index_rebuild_keys: 64,
+            index_keep_keys: 10 * store_index::DELTA_LIST,
         }
     }
 }
@@ -88,10 +126,72 @@ pub struct Collected {
     /// Snapshot objects that no live commit names and whose tail does not
     /// read. They stay: their writer is not known.
     pub snaps_damaged: u64,
+    /// Copies that step 9 read and checked before it doomed another copy of
+    /// the same object (#719), and those of them that were bad.
+    pub checked: u64,
+    pub bad_copies: u64,
     /// Reads of the pack list of a live commit (its list object, or the
     /// dictionary of its snapshot object) that gave damage (D-10). The list
     /// objects stay, and the commit is walked as any other commit.
     pub lists_damaged: u64,
+    /// What the round did with the store index.
+    pub index: IndexBuild,
+    /// The shards of the base that the round built (each has a run).
+    pub index_shards: u64,
+    /// The delta keys that the round listed at its start.
+    pub index_deltas: u64,
+    /// The delta keys that the new base merged: they were removed.
+    pub index_merged: u64,
+    /// The index objects that the round deleted after a build: the merged
+    /// deltas and the runs and filters of older bases.
+    pub index_deleted: u64,
+    /// Index objects and manifests that do not read. They stay.
+    pub index_damaged: u64,
+    /// The packs that hold an object which the base and the deltas do not
+    /// name (D7, owner answer of 2026-12-20). A count above 0 makes the
+    /// round build a new base. Counted only when no other rule of D7 builds.
+    pub index_uncovered: u64,
+    /// True when the store had more delta keys than
+    /// `CollectOptions::index_keep_keys`: the round kept the objects of the
+    /// first keys only.
+    pub index_keep_full: bool,
+    /// The index steps that failed (a LIST, a write of an index object, a
+    /// local scratch file). The index is advisory: the round went on and
+    /// deleted its doomed packs, and the next round tries again.
+    pub index_errors: u64,
+    /// The runs of the base that were gone or did not read in the coverage
+    /// check (WR-04 of the phase 57 review). Each makes the round build a new
+    /// base.
+    pub index_lost_runs: u64,
+}
+
+/// What a round did with the store index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IndexBuild {
+    /// No round came to the step of the store index (a busy collector, or
+    /// no collector).
+    #[default]
+    NotRun,
+    /// The build is off (`CollectOptions::index_build`).
+    Off,
+    /// The round wrote a new base and its manifest.
+    Built,
+    /// The store has a base and no delta, and the base names a place of
+    /// each object of the listed packs: no build is needed.
+    Current,
+    /// The store has a base, its deltas are below the rebuild limit, and
+    /// the base and the deltas name a place of each object of the listed
+    /// packs.
+    BelowLimit,
+    /// A manifest of the store has a version that this build does not know
+    /// (a newer build wrote it): no build, and no index object is deleted.
+    Foreign,
+    /// A manifest key has the last build number: no number is left for a
+    /// new base.
+    NoNumber,
+    /// The index step failed before it knew what to do
+    /// (`Collected::index_errors`). The round went on.
+    Failed,
 }
 
 /// What the live names are, in a size that does not grow with their count:
@@ -131,7 +231,7 @@ impl NamesDigest {
 /// An id and the kind of its object.
 const NODE: usize = ID + 1;
 /// An id, how good the pack is, the pack, the stored bytes.
-const PLACE: usize = ID + 9;
+const PLACE: usize = ID + 18;
 
 /// How good a pack is to be the one place of an object.
 const GOOD: u8 = 0;
@@ -320,7 +420,10 @@ fn round(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) 
         floors: HashMap::new(),
         snaps: Vec::new(),
         out: Collected::default(),
+        index_foreign: false,
+        index_keys: IndexKeys::default(),
         named_peak: 0,
+        bad: RoundBad::new(store),
     };
     let mut done = c.run();
     if matches!(done, Err(Error::Corrupt(_)))
@@ -424,9 +527,66 @@ struct Collector<'a> {
     /// The snapshot objects that step 3 listed.
     snaps: Vec<SnapName>,
     out: Collected,
+    /// A store index manifest has a version that this build does not know:
+    /// no build, and no run or filter object is collected.
+    index_foreign: bool,
+    /// The keys of the store index that step 3 listed before the packs.
+    index_keys: IndexKeys,
     /// The most names of named packs that the round held in RAM at one time
     /// (D-10). For tests.
     named_peak: usize,
+    /// The copies that this round found bad (#719).
+    bad: RoundBad,
+}
+
+/// The most bad copies that a round keeps in RAM. A bad copy is rare (it is
+/// damage), so this is far above a normal count. Past it, a bad copy is not
+/// noted, and step 9 keeps all condemned copies of its object.
+const MOST_BAD: usize = 1 << 16;
+
+/// The copies (an object in a pack) that a round read and found bad (#719),
+/// and copies that step 9 did not find in a pack that stays.
+/// Damage is a property of one copy, not of the id: another pack can have a
+/// good copy of the same object. A bad copy is never the copy that a live
+/// object counts for ([`holder`]) and never the copy that stays when step 9
+/// dooms another copy. The round does not delete a copy only because it is
+/// bad: its pack goes only by the normal rules.
+pub(crate) struct RoundBad {
+    set: HashSet<(ObjectId, PackName)>,
+    /// The most copies in `set`.
+    most: usize,
+    /// The bad copies of the process ([`Store::bad`]): a bad copy goes there
+    /// too, and a copy there counts as bad here.
+    store: crate::bad_copies::BadCopies,
+}
+
+impl RoundBad {
+    fn new(store: &Store) -> RoundBad {
+        RoundBad { set: HashSet::new(), most: MOST_BAD, store: store.bad.clone() }
+    }
+
+    /// Notes a copy whose bytes are wrong, also in [`Store::bad`]. False when
+    /// the set of the round is full: the copy is not noted.
+    fn bad(&mut self, id: ObjectId, pack: PackName) -> bool {
+        self.store.add(id, pack.key);
+        self.add(id, pack)
+    }
+
+    /// Notes a copy that is of no use in this round. False when the set is
+    /// full: the copy is not noted.
+    fn add(&mut self, id: ObjectId, pack: PackName) -> bool {
+        if self.set.len() >= self.most && !self.set.contains(&(id, pack)) {
+            return false;
+        }
+        self.set.insert((id, pack));
+        true
+    }
+
+    /// The copy of the object in the pack is known to be bad.
+    pub(crate) fn has(&self, id: &[u8; ID], pack: PackName) -> bool {
+        let id = ObjectId(*id);
+        (!self.set.is_empty() && self.set.contains(&(id, pack))) || self.store.has(&id, &pack.key)
+    }
 }
 
 /// The roots of a walk, in sort files: those that must read, and holds.
@@ -453,6 +613,65 @@ struct Kept {
     /// The snapshot objects and the list objects that a live commit, a lease
     /// (`committing`) or a hold names.
     snaps: HashSet<SnapName>,
+    /// The objects that a key of the store index names ([`Collector::keep_index`]).
+    index: HashSet<SnapName>,
+}
+
+impl Kept {
+    fn has(&self, name: &SnapName) -> bool {
+        self.snaps.contains(name) || self.index.contains(name)
+    }
+}
+
+/// The keys of the store index that a round lists before its list of the
+/// packs (research 3.4): a delta listed here names packs that were written
+/// before the pack list, so the places of the round have its entries, and a
+/// build of the round merges it.
+#[derive(Default)]
+struct IndexKeys {
+    /// The manifest keys whose value reads: key, build number, manifest.
+    manifests: Vec<(String, u64, store_index::Manifest)>,
+    /// The manifest keys whose value is of this version and does not read.
+    damaged: Vec<String>,
+    /// The highest build number of a manifest key, also of a key whose value
+    /// does not read.
+    top: Option<u64>,
+    /// The delta keys (at most [`store_index::DELTA_LIST`]) and the objects
+    /// that they name. Empty when the build is off.
+    deltas: Vec<(String, SnapName)>,
+}
+
+impl IndexKeys {
+    /// The base that a reader opens: the manifest of the highest number, when
+    /// it reads.
+    fn base(&self) -> Option<&store_index::Manifest> {
+        let top = self.top?;
+        self.manifests.iter().find(|m| m.1 == top).map(|m| &m.2)
+    }
+
+    /// True when the deltas pass the rebuild limit of D7. With no delta only
+    /// a key limit of 0 passes it.
+    fn past_limit(&self, o: &CollectOptions, base: &store_index::Manifest) -> bool {
+        if o.index_rebuild_keys == 0 {
+            return true;
+        }
+        if self.deltas.is_empty() {
+            return false;
+        }
+        let base_bytes: u64 = base.shards.iter().filter_map(|s| s.run).map(|r| r.len).sum();
+        let delta_bytes: u64 = self.deltas.iter().map(|d| d.1.len).sum();
+        self.deltas.len() >= o.index_rebuild_keys || delta_bytes.saturating_mul(o.index_rebuild_part.max(1)) >= base_bytes
+    }
+}
+
+/// What a read of the tail of a snapshot object gives.
+enum SnapLook {
+    /// It is gone.
+    Gone,
+    /// Its tail does not read.
+    Damaged,
+    /// Its origin and its role.
+    Read(Origin, u8),
 }
 
 /// The live set of a round.
@@ -469,6 +688,7 @@ impl Collector<'_> {
         self.expire()?;
         self.tombstones()?;
         self.clean_moved()?;
+        self.clean_bad_copies()?;
         // Step 3: the packs, and then the leases.
         let (mut packs, index, mut places) = self.packs()?;
         // Step 4.
@@ -490,6 +710,7 @@ impl Collector<'_> {
             peak = peak.max(named.buffered());
             Ok(())
         })?;
+        self.keep_index(&mut kept)?;
         // A sort that did not spill keeps its last buffer in RAM.
         let left = named.buffered();
         let named = named.finish()?;
@@ -511,9 +732,14 @@ impl Collector<'_> {
         let mut condemned = self.pick(&packs, &bytes);
         let snaps = self.unnamed_snaps(&kept)?;
         if condemned.is_empty() && snaps.is_empty() {
-            return Ok(());
+            // The first round on a clean store ends here, so the index is
+            // built here too (D8).
+            let indexed = self.index_round(&packs, &sorted, &[], &kept);
+            return self.index_failed(indexed);
         }
         let copied = self.copy(&packs, &mut condemned, &sorted, &live)?;
+        // The packs from here on are the copies of this round.
+        let made = packs.len();
         if !copied.is_empty() {
             places = self.sorter("places")?;
             let mut r = sorted.reader()?;
@@ -530,7 +756,7 @@ impl Collector<'_> {
                     frozen: false,
                 });
                 for (id, l) in entries {
-                    places.push(place(&id, GOOD, n, l.stored))?;
+                    places.push(place(&id, GOOD, n, &l))?;
                 }
             }
             sorted = places.finish()?;
@@ -566,6 +792,7 @@ impl Collector<'_> {
             }
             Ok(())
         })?;
+        self.keep_index(&mut kept)?;
         peak = peak.max(sort.buffered());
         self.named_peak = self.named_peak.max(peak);
         let mut frozen = vec![false; packs.len()];
@@ -589,13 +816,13 @@ impl Collector<'_> {
             self.mark(&mut live, seeds.sure, &packs, &index, true)?;
             self.mark(&mut live, seeds.held, &packs, &index, false)?;
             // Step 9.
-            let (doomed, moved) = self.decide(&packs, &condemned, &saved, &frozen, &sorted, &live)?;
+            let (doomed, moved) = self.decide(&packs, &condemned, &saved, &frozen, made, &sorted, &live)?;
             for (name, to) in moved {
                 self.write_moved(name, to)?;
             }
             // A snapshot object that a commit, a lease or a hold of step 8
             // names stays.
-            let snaps = snaps.into_iter().filter(|s| !kept.snaps.contains(s)).collect();
+            let snaps = snaps.into_iter().filter(|s| !kept.has(s)).collect();
             (doomed, snaps)
         } else {
             self.out.skipped += 1;
@@ -607,8 +834,467 @@ impl Collector<'_> {
         self.gc.doomed = doomed;
         self.gc.doomed_snaps = doomed_snaps;
         self.swap()?;
-        // Step 11.
+        // The index has no entry of a pack that the next step deletes.
+        let gone = self.gc.doomed.clone();
+        let indexed = self.index_round(&packs, &sorted, &gone, &kept);
+        self.index_failed(indexed)?;
+        // Step 11, also after an error of the index step.
         self.delete_doomed()
+    }
+
+    /// The store index is advisory (WR-03 of the phase 57 review): an error
+    /// of its step is counted in `Collected::index_errors`, and the round
+    /// goes on to its deletes. The doomed packs are in the state of step 10,
+    /// and the build reads the places of `sorted`, not the packs, so the
+    /// deletes do not need the index. A collector that was taken over, that
+    /// was asked to stop or whose lease is lost stops as before.
+    fn index_failed(&mut self, done: Result<()>) -> Result<()> {
+        match done {
+            Ok(()) => Ok(()),
+            Err(e @ (Error::CollectorBusy | Error::Stopped | Error::LeaseLost)) => Err(e),
+            Err(_) => {
+                self.out.index_errors += 1;
+                if self.out.index == IndexBuild::NotRun {
+                    self.out.index = IndexBuild::Failed;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Lists the keys of the store index, in step 3 before the list of the
+    /// packs (research 3.4): each manifest key with its value, and with the
+    /// build on, the delta keys (one LIST of at most
+    /// [`store_index::DELTA_LIST`]). A manifest of a version that this build
+    /// does not know sets `index_foreign`. A manifest of this version that
+    /// does not read is counted in `index_damaged`.
+    fn list_index(&mut self) -> Result<()> {
+        let store = self.store;
+        let mut keys = IndexKeys::default();
+        let mut found = Vec::new();
+        store.keys(Space::Index, store_index::MANIFEST_PREFIX, &mut |key, _| {
+            if let Some(n) = store_index::parse_manifest_key(&key) {
+                found.push((key, n));
+            }
+            Ok(())
+        })?;
+        for (key, n) in found {
+            // A key that was removed after the list is no manifest.
+            let Some((value, _)) = store.get(Space::Index, &key)? else { continue };
+            keys.top = keys.top.max(Some(n));
+            if store_index::Manifest::is_unknown_version(&value) {
+                self.index_foreign = true;
+                continue;
+            }
+            match store_index::Manifest::from_bytes(&value) {
+                Some(m) => keys.manifests.push((key, n, m)),
+                None => {
+                    self.out.index_damaged += 1;
+                    keys.damaged.push(key);
+                }
+            }
+        }
+        if self.o.index_build {
+            let list = || store.values.list(Space::Index, store_index::DELTA_PREFIX, None, store_index::DELTA_LIST);
+            keys.deltas = store
+                .again(list)?
+                .into_iter()
+                .filter_map(|(key, _)| store_index::parse_delta_key(&key).map(|name| (key, name)))
+                .collect();
+        }
+        self.index_keys = keys;
+        Ok(())
+    }
+
+    /// The objects that a key of the store index names stay: they are not
+    /// unnamed snapshot objects (the runs and filters of each manifest that
+    /// step 3 read, and the object of each delta key that is there now, from
+    /// a list of all delta keys). They pin no pack: nothing here reads their
+    /// dictionaries (research C5).
+    ///
+    /// The keys are not live names: they do not go to `NamesDigest` (research
+    /// C6). Each commit can make a delta key, so with them in the digest no
+    /// round would doom a pack.
+    fn keep_index(&mut self, kept: &mut Kept) -> Result<()> {
+        for (_, _, m) in &self.index_keys.manifests {
+            kept.index.extend(m.objects());
+        }
+        // At most `index_keep_keys` keys, in pages: the RAM and the LISTs of
+        // a round stay bounded however many keys there are.
+        let max = self.o.index_keep_keys;
+        let page_len = self.store.t.page.max(1);
+        let mut after: Option<String> = None;
+        let mut n = 0usize;
+        loop {
+            // Saturating: `usize::MAX` is a natural value for "no cap".
+            let want = max.saturating_sub(n).saturating_add(1).min(page_len);
+            let page = self.store.again(|| self.store.values.list(Space::Index, store_index::DELTA_PREFIX, after.as_deref(), want))?;
+            let end = page.len() < want;
+            after = page.last().map(|k| k.0.clone());
+            for (key, _) in page {
+                if n == max {
+                    self.out.index_keep_full = true;
+                    return Ok(());
+                }
+                n += 1;
+                kept.index.extend(store_index::parse_delta_key(&key));
+            }
+            if end {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The store index at the end of a round (D7, D8, research 3.4). With
+    /// `CollectOptions::index_build` on and no manifest of an unknown
+    /// version, a round builds a new base when the store has no base that
+    /// reads, when the round doomed a pack (`doomed`), when the deltas
+    /// that step 3 listed pass the rebuild limit, or when a listed pack has
+    /// an object that the base and the deltas do not name
+    /// ([`Collector::uncovered`]). A build writes the shard
+    /// and filter objects from the places of `sorted` and then the new
+    /// manifest, last; only then it removes the delta keys that step 3
+    /// listed and the manifest keys of the older bases, and then the objects
+    /// that those keys name ([`Collector::drop_merged`]). A delta that came
+    /// after the list of step 3 stays.
+    fn index_round(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, doomed: &[PackName], kept: &Kept) -> Result<()> {
+        if !self.o.index_build {
+            self.out.index = IndexBuild::Off;
+            return Ok(());
+        }
+        if self.index_foreign {
+            self.out.index = IndexBuild::Foreign;
+            return Ok(());
+        }
+        let keys = std::mem::take(&mut self.index_keys);
+        self.out.index_deltas = keys.deltas.len() as u64;
+        let rebuild = match keys.base() {
+            None => true,
+            Some(base) if !doomed.is_empty() || keys.past_limit(self.o, base) => true,
+            Some(base) => match self.uncovered(packs, sorted, base, &keys.deltas)? {
+                // A base run is gone or damaged (WR-04 of the phase 57
+                // review): rebuild without the coverage count.
+                None => {
+                    self.out.index_lost_runs += 1;
+                    true
+                }
+                Some(n) => {
+                    self.out.index_uncovered = n;
+                    n > 0
+                }
+            },
+        };
+        if !rebuild {
+            self.out.index = match keys.deltas.is_empty() {
+                true => IndexBuild::Current,
+                false => IndexBuild::BelowLimit,
+            };
+            // An older base that a round left (it ended after its manifest,
+            // before its deletes) goes now: no build must come first.
+            return self.drop_merged(&keys, false, keys.top, keys.base(), kept);
+        }
+        // A key of the last number leaves no number for a new manifest: no
+        // build (the manifest that is there stays the newest).
+        let Some(number) = keys.top.map_or(Some(self.gc.round), |n| n.checked_add(1)) else {
+            self.out.index = IndexBuild::NoNumber;
+            return Ok(());
+        };
+        let manifest = self.build_index(packs, sorted, doomed, number)?;
+        self.out.index = IndexBuild::Built;
+        self.out.index_shards = manifest.shards.iter().filter(|s| s.run.is_some()).count() as u64;
+        self.drop_merged(&keys, true, None, Some(&manifest), kept)
+    }
+
+    /// D7, owner answer of 2026-12-20 (finding F1 of plan 57-10): the packs
+    /// that hold an object which neither the base nor a delta names. Such a
+    /// pack comes from a writer that writes no delta (a v2.6.0 or v2.7.0
+    /// writer, a writer with `Tuning::store_index` off, or one that opened
+    /// before the first base), and each branch open that needs its objects
+    /// reads all pack tables until a new base names them.
+    ///
+    /// No index object holds a list of the packs that it covers, so the
+    /// packs come from the pack dictionaries of the runs of the base and of
+    /// the deltas that step 3 listed (one open and the dictionary pages of
+    /// each object; no location page). An object is named when one of its
+    /// places (durable for sure) is in a named pack. A pack counts when an
+    /// object with no named place has a place in it, and that place is not
+    /// of a live writer: a live writer writes its delta at its next commit,
+    /// and the packs of a writer that ends are looked at in a later round.
+    /// The places of `sorted` are those of the packs of step 3, so a pack
+    /// that came after the pack list is not looked at in this round.
+    ///
+    /// A commit between the key list of step 3 and the pack list has its
+    /// delta key before the swap that moves the floor of its writer
+    /// (`Writer::write_delta`), so when packs are left, the delta keys are
+    /// listed once more and the objects of the new keys are read too.
+    ///
+    /// A build names a place of each object that has a place durable for
+    /// sure, so after a build no object counts here and the next round does
+    /// not build again for this rule.
+    ///
+    /// `None` when a run of the base does not read to its end (WR-04 of the
+    /// phase 57 review). The count cannot see such a run: with more than one
+    /// shard, a pack of many objects has objects in most shards, so the runs
+    /// of the other shards name it. A delta that does not read names no pack
+    /// and is left to the count.
+    fn uncovered(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, base: &store_index::Manifest, listed: &[(String, SnapName)]) -> Result<Option<u64>> {
+        let order = by_name(packs);
+        let mut named = vec![false; packs.len()];
+        for name in base.shards.iter().filter_map(|s| s.run) {
+            if !self.cover(name, packs, &order, &mut named)? {
+                return Ok(None);
+            }
+        }
+        for name in listed.iter().map(|d| d.1) {
+            self.cover(name, packs, &order, &mut named)?;
+        }
+        let left = self.count_uncovered(packs, sorted, &named)?;
+        if left == 0 {
+            return Ok(Some(0));
+        }
+        let store = self.store;
+        let seen: HashSet<SnapName> = listed.iter().map(|d| d.1).collect();
+        let list = || store.values.list(Space::Index, store_index::DELTA_PREFIX, None, store_index::DELTA_LIST);
+        let fresh: Vec<SnapName> = store
+            .again(list)?
+            .into_iter()
+            .filter_map(|(key, _)| store_index::parse_delta_key(&key))
+            .filter(|name| !seen.contains(name))
+            .collect();
+        if fresh.is_empty() {
+            return Ok(Some(left));
+        }
+        for name in fresh {
+            self.cover(name, packs, &order, &mut named)?;
+        }
+        self.count_uncovered(packs, sorted, &named).map(Some)
+    }
+
+    /// Marks in `named` the listed packs that the pack dictionary of the
+    /// index object `name` names. An object that is gone, that does not
+    /// read or that is not a run or a delta (any writer can make a delta
+    /// key) names no pack. A dictionary that does not read to its end names
+    /// no pack either: a reader of that object finds no place in it. True
+    /// when the object read to its end as a run or a delta.
+    fn cover(&mut self, name: SnapName, packs: &[Pack], order: &[usize], named: &mut [bool]) -> Result<bool> {
+        self.beat()?;
+        let lost = |e: &Error| match e {
+            Error::Store(e) => matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound),
+            Error::Corrupt(_) => true,
+            _ => false,
+        };
+        let mut r = match ListReader::open(self.store, name) {
+            Ok(r) => r,
+            Err(e) if lost(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if r.role() != ROLE_INDEX_RUN {
+            return Ok(false);
+        }
+        let (mut at, mut hit) = (0, Vec::new());
+        loop {
+            let page = match r.next_page() {
+                Ok(Some(page)) => page,
+                Ok(None) => break,
+                Err(e) if lost(&e) => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            hit.extend(page.iter().filter_map(|p| listed_at(packs, order, &mut at, p)));
+        }
+        for n in hit {
+            named[n] = true;
+        }
+        Ok(true)
+    }
+
+    /// The packs of [`Collector::uncovered`] for the packs `named`: one pass
+    /// over the places of `sorted` (all places of an id are next to each
+    /// other). A place that is not durable for sure is left out, as a build
+    /// leaves it out.
+    fn count_uncovered(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, named: &[bool]) -> Result<u64> {
+        let mut found = vec![false; packs.len()];
+        let mut r = sorted.reader()?;
+        let mut id: Option<[u8; ID]> = None;
+        let mut known = false;
+        let mut good: Vec<usize> = Vec::new();
+        let mut end = |known: bool, good: &mut Vec<usize>| {
+            if !known {
+                for n in good.iter() {
+                    found[*n] = true;
+                }
+            }
+            good.clear();
+        };
+        let mut seen = 0u64;
+        while let Some(rec) = r.next_rec()? {
+            seen += 1;
+            if seen.is_multiple_of(4096) {
+                self.beat()?;
+            }
+            if rec[ID] == NOT_SURE {
+                continue;
+            }
+            let this: [u8; ID] = rec[..ID].try_into().expect("33 bytes");
+            if id != Some(this) {
+                end(known, &mut good);
+                (id, known) = (Some(this), false);
+            }
+            let n = u32::from_be_bytes(rec[ID + 1..ID + 5].try_into().expect("4 bytes")) as usize;
+            known |= named[n];
+            if rec[ID] == GOOD {
+                good.push(n);
+            }
+        }
+        end(known, &mut good);
+        Ok(found.iter().filter(|f| **f).count() as u64)
+    }
+
+    /// Writes one run object and one filter object for each shard from the
+    /// places of `sorted` (in the order of the ids, one run and one filter in
+    /// RAM at a time; the shard bits from the records of `sorted` and
+    /// `CollectOptions::index_shard_bytes`), without the packs of `doomed`
+    /// and the packs that are not durable for sure, and then the manifest of
+    /// build `number`, last. A build that fails leaves run objects that no
+    /// key names, which a later round collects (`unnamed_snaps`).
+    fn build_index(&mut self, packs: &[Pack], sorted: &SortedFile<PLACE>, doomed: &[PackName], number: u64) -> Result<store_index::Manifest> {
+        // The records are an upper bound of the entries (an id can have
+        // more than one place): a filter gets 10 bits or more for each id.
+        let bits = store_index::shard_bits(sorted.len(), self.o.index_shard_bytes);
+        let origins = self.writer.take_origins(2 << bits);
+        let built = self.write_index(packs, sorted, doomed, bits, &origins, number);
+        self.writer.release_origins(&origins);
+        built
+    }
+
+    fn write_index(
+        &mut self,
+        packs: &[Pack],
+        sorted: &SortedFile<PLACE>,
+        doomed: &[PackName],
+        bits: u8,
+        origins: &[Origin],
+        number: u64,
+    ) -> Result<store_index::Manifest> {
+        let store = self.store;
+        let gone: HashSet<PackName> = doomed.iter().copied().collect();
+        let mut next = origins.iter().copied();
+        let mut origin = || next.next().ok_or_else(|| corrupt("a store index build has no origin left"));
+        let mut runs = RunWriter::new(store, bits, &mut origin)?.with_filters(sorted.len());
+        let mut r = sorted.reader()?;
+        let mut last: Option<[u8; ID]> = None;
+        // #719: the first known bad copy of the id that is not yet pushed. It
+        // is the entry only when the id has no other copy (as `State::add` of
+        // a writer does), so a lookup never names a bad copy when a good one
+        // is there.
+        let mut fallback: Option<([u8; ID], PackName, Loc)> = None;
+        let mut seen = 0u64;
+        while let Some(rec) = r.next_rec()? {
+            seen += 1;
+            if seen.is_multiple_of(4096) {
+                self.beat()?;
+            }
+            // The best place of an id comes first.
+            let id: [u8; ID] = rec[..ID].try_into().expect("33 bytes");
+            if rec[ID] == NOT_SURE || last == Some(id) {
+                continue;
+            }
+            let pack = packs[u32::from_be_bytes(rec[ID + 1..ID + 5].try_into().expect("4 bytes")) as usize].name;
+            if gone.contains(&pack) {
+                continue;
+            }
+            if let Some((f, p, l)) = fallback.take_if(|f| f.0 != id) {
+                runs.push(ObjectId(f), p, l)?;
+            }
+            let loc = Loc {
+                pack: 0,
+                stored: u32_at(&rec, ID + 5),
+                off: u32_at(&rec, ID + 9),
+                raw: u32_at(&rec, ID + 13),
+                kind: rec[ID + 17],
+            };
+            if self.bad.has(&id, pack) {
+                fallback.get_or_insert((id, pack, loc));
+                continue;
+            }
+            fallback = None;
+            last = Some(id);
+            runs.push(ObjectId(id), pack, loc)?;
+        }
+        if let Some((f, p, l)) = fallback {
+            runs.push(ObjectId(f), p, l)?;
+        }
+        let manifest = runs.finish()?;
+        // The state proves that this collector still owns the round: one that
+        // was taken over writes no manifest over a newer round.
+        self.swap()?;
+        store_index::publish(store, number, &manifest)?;
+        Ok(manifest)
+    }
+
+    /// Removes the manifest keys that step 3 listed but for the one of build
+    /// `base` (after a build: all of them; they are older), with `merged` the
+    /// delta keys that step 3 listed, and then the objects that they name. A
+    /// manifest key that does not read goes too. A key goes first, so that a crash leaves an object that no key
+    /// names (a later round collects it), not a key with no object. Any
+    /// writer can make a key, so an object goes only when it reads as an
+    /// index object (a run or a delta for a delta key, a run or a filter for
+    /// a manifest) and no live commit names it (`kept`); any other object is
+    /// left to the rules of the round. One that does not read stays and is
+    /// counted in `index_damaged`. No condemn and doom pair is needed: a
+    /// reader that loses a run treats it as a miss (research A5).
+    ///
+    /// An object that the manifest which stays (`stays`: the base of
+    /// `base`, or the new manifest of a build) names stays too, also when an
+    /// older manifest or a delta key names it (WR-07 of the phase 57 review).
+    /// This build never shares an object between two bases, but a later
+    /// build of manifest version 1 can reuse an unchanged run, or make a
+    /// delta into a run of the base.
+    fn drop_merged(&mut self, keys: &IndexKeys, merged: bool, base: Option<u64>, stays: Option<&store_index::Manifest>, kept: &Kept) -> Result<()> {
+        let values = &*self.store.values;
+        let deltas = match merged {
+            true => &keys.deltas[..],
+            false => &[],
+        };
+        let old: Vec<&(String, u64, store_index::Manifest)> = keys.manifests.iter().filter(|m| Some(m.1) != base).collect();
+        if deltas.is_empty() && old.is_empty() && keys.damaged.is_empty() {
+            return Ok(());
+        }
+        for (key, _) in deltas {
+            self.store.again(|| values.remove(Space::Index, key))?;
+            self.out.index_merged += 1;
+        }
+        for key in old.iter().map(|m| &m.0).chain(&keys.damaged) {
+            self.store.again(|| values.remove(Space::Index, key))?;
+        }
+        self.beat()?;
+        let deltas = deltas.iter().map(|d| (d.1, false));
+        let objects = old.iter().flat_map(|m| m.2.objects()).map(|n| (n, true));
+        let mut out = Vec::new();
+        // The objects of the manifest that stays are seen already: they stay.
+        let mut seen: HashSet<SnapName> = stays.into_iter().flat_map(|m| m.objects()).collect();
+        for (name, filter_ok) in deltas.chain(objects) {
+            // Only a live commit, a lease or a hold protects it here: the
+            // index names it, and that is what goes.
+            if kept.snaps.contains(&name) || !seen.insert(name) {
+                continue;
+            }
+            match self.snap_look(name)? {
+                SnapLook::Read(_, ROLE_INDEX_RUN) => out.push(name),
+                SnapLook::Read(_, ROLE_INDEX_FILTER) if filter_ok => out.push(name),
+                SnapLook::Read(..) | SnapLook::Gone => {}
+                SnapLook::Damaged => self.out.index_damaged += 1,
+            }
+            self.beat()?;
+        }
+        for part in out.chunks(256) {
+            self.store.again(|| self.store.packs.snap_remove(part)).or_else(|e| match e.kind {
+                ErrorKind::Ambiguous => self.store.packs.snap_remove(part),
+                _ => Err(e),
+            })?;
+            self.out.index_deleted += part.len() as u64;
+            self.beat()?;
+        }
+        Ok(())
     }
 
     fn sorter<const N: usize>(&self, name: &'static str) -> Result<Sorter<N>> {
@@ -713,12 +1399,17 @@ impl Collector<'_> {
     fn unnamed_snaps(&mut self, kept: &Kept) -> Result<Vec<SnapName>> {
         let mut out = Vec::new();
         for name in std::mem::take(&mut self.snaps) {
-            if kept.snaps.contains(&name) {
+            if kept.has(&name) {
                 continue;
             }
-            let Some(origin) = self.snap_origin(name)? else {
+            let Some((origin, role)) = self.snap_origin(name)? else {
                 continue;
             };
+            // A manifest of an unknown version names run objects that this
+            // build cannot tell from unnamed ones.
+            if self.index_foreign && matches!(role, ROLE_INDEX_RUN | ROLE_INDEX_FILTER) {
+                continue;
+            }
             let floor = match self.floors.get(&origin.writer) {
                 Some(f) => *f,
                 None => {
@@ -735,9 +1426,24 @@ impl Collector<'_> {
         Ok(out)
     }
 
-    /// The origin in the tail of a snapshot object. `None`: it is gone, or
-    /// its tail does not read (counted in `snaps_damaged`).
-    fn snap_origin(&mut self, name: SnapName) -> Result<Option<Origin>> {
+    /// The origin in the tail of a snapshot object, and its role. `None`: it is gone, or
+    /// its tail does not read (counted in `snaps_damaged`). An object that is
+    /// not of the snapshot form can be a filter of the store index: its own
+    /// tail has the origin.
+    fn snap_origin(&mut self, name: SnapName) -> Result<Option<(Origin, u8)>> {
+        Ok(match self.snap_look(name)? {
+            SnapLook::Read(origin, role) => Some((origin, role)),
+            SnapLook::Gone => None,
+            SnapLook::Damaged => {
+                self.out.snaps_damaged += 1;
+                None
+            }
+        })
+    }
+
+    /// The origin and the role in the tail of a snapshot object or of a
+    /// filter of the store index, with no count.
+    fn snap_look(&self, name: SnapName) -> Result<SnapLook> {
         let store = self.store;
         let read = |off: u64, buf: &mut [u8]| -> Result<()> {
             let n = store.again(|| store.packs.snap_read(name, off, buf))?;
@@ -746,17 +1452,26 @@ impl Collector<'_> {
                 false => Err(corrupt(format_args!("the snapshot object {name} is short"))),
             }
         };
-        match SnapshotReader::open(read, name.len, store.hasher) {
-            Ok(object) => Ok(Some(object.origin())),
-            Err(Error::Store(e)) if e.kind == ErrorKind::NotFound => Ok(None),
-            Err(Error::Store(e)) if e.kind == ErrorKind::Corrupt => {
-                self.out.snaps_damaged += 1;
-                Ok(None)
-            }
-            Err(Error::Corrupt(_)) => {
-                self.out.snaps_damaged += 1;
-                Ok(None)
-            }
+        let damaged = |e: &Error| match e {
+            Error::Store(e) => e.kind == ErrorKind::Corrupt,
+            Error::Corrupt(_) => true,
+            _ => false,
+        };
+        let gone = |e: &Error| matches!(e, Error::Store(e) if e.kind == ErrorKind::NotFound);
+        let e = match SnapshotReader::open(read, name.len, store.hasher) {
+            Ok(object) => return Ok(SnapLook::Read(object.origin(), object.role())),
+            Err(e) => e,
+        };
+        if gone(&e) {
+            return Ok(SnapLook::Gone);
+        }
+        if !damaged(&e) {
+            return Err(e);
+        }
+        match FilterTail::read(read, name.len, store.hasher) {
+            Ok(tail) => Ok(SnapLook::Read(tail.origin, ROLE_INDEX_FILTER)),
+            Err(e) if gone(&e) => Ok(SnapLook::Gone),
+            Err(e) if damaged(&e) => Ok(SnapLook::Damaged),
             Err(e) => Err(e),
         }
     }
@@ -1231,6 +1946,9 @@ impl Collector<'_> {
     /// Step 3: the packs, the places of all objects, and an index of them.
     #[allow(clippy::type_complexity, reason = "three results of one walk")]
     fn packs(&mut self) -> Result<(Vec<Pack>, Index, Sorter<PLACE>)> {
+        // The keys of the store index before the packs: the packs of a
+        // listed delta are in the list below (research 3.4).
+        self.list_index()?;
         let mut listed = Vec::new();
         self.store.packs.each(&mut |l| {
             listed.push(l);
@@ -1304,7 +2022,7 @@ impl Collector<'_> {
                 };
                 packs[n].full = full_class(&this.store.t, &entries);
                 for (id, l) in entries {
-                    places.push(place(&id, good, n, l.stored))?;
+                    places.push(place(&id, good, n, &l))?;
                     let pack = n as u64;
                     index.add(id, Loc { pack, ..l })?;
                 }
@@ -1382,7 +2100,7 @@ impl Collector<'_> {
                     frozen: frozen[&name],
                 });
                 for (id, l) in entries {
-                    places.push(place(&id, OF_WRITER, n, l.stored))?;
+                    places.push(place(&id, OF_WRITER, n, &l))?;
                 }
                 Ok(())
             })?;
@@ -1406,6 +2124,7 @@ impl Collector<'_> {
             packs: packs.iter().map(|p| p.name).collect(),
             index,
             late: None,
+            bad: std::mem::replace(&mut self.bad, RoundBad::new(self.store)),
         };
         loop {
             // The nodes that were not read before.
@@ -1438,6 +2157,7 @@ impl Collector<'_> {
             }
             live.nodes.push(fresh.finish()?);
         }
+        self.bad = std::mem::replace(&mut reader.bad, RoundBad::new(self.store));
         live.ids.push(ids.finish()?);
         Ok(())
     }
@@ -1488,9 +2208,9 @@ impl Collector<'_> {
     ) -> Result<(Vec<u64>, u64)> {
         let mut bytes = vec![0u64; packs.len()];
         let mut missing = 0;
-        join(places, live, &mut |_, at| {
+        join(places, live, &mut |id, at| {
             let n = match full {
-                Some(full) => holder(packs, full, at),
+                Some(full) => holder(packs, full, at, &|n| self.bad.has(id, packs[n].name)),
                 None => at.first().map(|a| a.1),
             };
             match n {
@@ -1599,14 +2319,17 @@ impl Collector<'_> {
             let loc = table.as_ref().and_then(|t| t.1.get(&id)).copied();
             let stored = match loc {
                 Some(l) => read_stored(self.store, packs[n].name, &id, &l)?,
-                None => None,
+                None => Stored::Gone,
             };
-            let (Some(stored), Some(l)) = (stored, loc) else {
+            let (Stored::Good(stored), Some(l)) = (&stored, loc) else {
+                if matches!(stored, Stored::Bad) {
+                    self.bad.bad(id, packs[n].name);
+                }
                 bad.insert(n);
                 continue;
             };
             self.out.copied += stored.len() as u64;
-            self.writer.store_new(id, &stored, l.raw, l.kind, false)?;
+            self.writer.store_new(id, stored, l.raw, l.kind, false)?;
         }
         condemned.retain(|n| !bad.contains(n));
         self.writer.flush()?;
@@ -1621,41 +2344,73 @@ impl Collector<'_> {
     /// Step 9: the packs to doom, and where the live objects of them are. A
     /// pack that a lease saved or that a live snapshot commit names (`frozen`,
     /// by pack, from step 8) stays.
+    ///
+    /// #719: a copy of a live object is doomed only when another copy stays
+    /// that is good. Before a doom counts on a copy that stays, that copy is
+    /// read and checked ([`Collector::check_stays`]), except a copy that this
+    /// round made (`made`: the packs from this index on; [`Collector::copy`]
+    /// checked their bytes). A bad copy is noted, and the next look counts on
+    /// the next copy that stays. When no copy that stays is good, the best
+    /// condemned copy that is not known to be bad stays (its pack is not
+    /// doomed), and it is checked in the same way. Only live objects with a
+    /// copy in a doomed pack and a copy in a pack that stays are read:
+    /// duplicates, which are rare.
+    #[allow(clippy::too_many_arguments, reason = "the packs, their places and the live set of one round")]
     #[allow(clippy::type_complexity, reason = "the packs and their places")]
     fn decide(
-        &self,
+        &mut self,
         packs: &[Pack],
         condemned: &[usize],
         saved: &BTreeSet<PackName>,
         frozen: &[bool],
+        made: usize,
         places: &SortedFile<PLACE>,
         live: &Live,
     ) -> Result<(Vec<PackName>, BTreeMap<PackName, BTreeSet<PackName>>)> {
         let mut go: BTreeSet<usize> = condemned.iter().copied().collect();
         go.retain(|n| !saved.contains(&packs[*n].name) && !frozen[*n]);
         // A pack that stays counts for all objects, so more than one look can
-        // be needed until nothing changes. Each look can only let more stay.
+        // be needed until nothing changes. Each look can only let more stay,
+        // and each check can only note more bad copies.
         loop {
-            let before = go.len();
-            join(places, live, &mut |_, at| {
-                let stays = |n: &usize, good: u8| !go.contains(n) && good != NOT_SURE;
-                if !at.iter().any(|(good, n, _)| stays(n, *good)) {
-                    // The best one stays.
-                    if let Some((_, n, _)) = at.first() {
-                        go.remove(n);
+            loop {
+                let before = go.len();
+                let bad = &self.bad;
+                join(places, live, &mut |id, at| {
+                    let known_bad = |n: usize| bad.has(id, packs[n].name);
+                    let stays = |n: usize, good: u8| !go.contains(&n) && good != NOT_SURE && !known_bad(n);
+                    if !at.iter().any(|(good, n, _)| stays(*n, *good)) {
+                        // The best one that is not known to be bad stays. When
+                        // all are bad and one stays, nothing more stays.
+                        let all_go = at.iter().all(|a| go.contains(&a.1));
+                        let keep = at.iter().find(|a| !known_bad(a.1)).or(at.first().filter(|_| all_go));
+                        if let Some((_, n, _)) = keep {
+                            go.remove(n);
+                        }
                     }
+                    Ok(())
+                })?;
+                if go.len() == before {
+                    break;
                 }
-                Ok(())
-            })?;
-            if go.len() == before {
-                break;
+            }
+            match self.check_stays(packs, &go, made, places, live)? {
+                Checked::Good => break,
+                Checked::Bad => {}
+                Checked::Full => {
+                    // Too many bad copies to keep in RAM: doom nothing in this
+                    // round. The next round looks again.
+                    go.clear();
+                    break;
+                }
             }
         }
         let mut moved: BTreeMap<PackName, BTreeSet<PackName>> = BTreeMap::new();
-        join(places, live, &mut |_, at| {
+        let bad = &self.bad;
+        join(places, live, &mut |id, at| {
             let stays = at
                 .iter()
-                .find(|(g, n, _)| !go.contains(n) && *g != NOT_SURE);
+                .find(|(g, n, _)| !go.contains(n) && *g != NOT_SURE && !bad.has(id, packs[*n].name));
             for (_, n, _) in at {
                 if let (true, Some((_, to, _))) = (go.contains(n), stays) {
                     let to = packs[*to].name;
@@ -1665,6 +2420,83 @@ impl Collector<'_> {
             Ok(())
         })?;
         Ok((go.iter().map(|n| packs[*n].name).collect(), moved))
+    }
+
+    /// Step 9, #719 (see [`Collector::decide`]): for each live object with a
+    /// copy in `go`, reads and checks the copy that stays, in the order of
+    /// the packs (one read of a table for each pack).
+    fn check_stays(
+        &mut self,
+        packs: &[Pack],
+        go: &BTreeSet<usize>,
+        made: usize,
+        places: &SortedFile<PLACE>,
+        live: &Live,
+    ) -> Result<Checked> {
+        let mut need = self.sorter::<{ 4 + ID }>("check")?;
+        let mut any = false;
+        let bad = &self.bad;
+        join(places, live, &mut |id, at| {
+            if !at.iter().any(|a| go.contains(&a.1)) {
+                return Ok(());
+            }
+            let mut stays = at
+                .iter()
+                .filter(|(g, n, _)| !go.contains(n) && *g != NOT_SURE && !bad.has(id, packs[*n].name))
+                .map(|a| a.1);
+            // A copy of this round is good; with none, the first one that
+            // stays is checked.
+            let first = stays.next();
+            if first.is_some_and(|n| n >= made) || stays.any(|n| n >= made) {
+                return Ok(());
+            }
+            if let Some(n) = &first {
+                let mut rec = [0; 4 + ID];
+                rec[..4].copy_from_slice(&(*n as u32).to_be_bytes());
+                rec[4..].copy_from_slice(id);
+                need.push(rec)?;
+                any = true;
+            }
+            Ok(())
+        })?;
+        if !any {
+            return Ok(Checked::Good);
+        }
+        let need = need.finish()?;
+        let mut r = need.reader()?;
+        let mut table: Option<(usize, HashMap<ObjectId, Loc>)> = None;
+        let mut out = Checked::Good;
+        while let Some(rec) = r.next_rec()? {
+            let n = u32::from_be_bytes(rec[..4].try_into().expect("4 bytes")) as usize;
+            let id = ObjectId(rec[4..].try_into().expect("an id"));
+            if table.as_ref().is_none_or(|t| t.0 != n) {
+                let entries = self.store.table(packs[n].name)?.map(|t| t.entries).unwrap_or_default();
+                table = Some((n, entries.into_iter().collect()));
+                self.beat()?;
+            }
+            let loc = table.as_ref().and_then(|t| t.1.get(&id)).copied();
+            self.out.checked += 1;
+            let stored = match loc {
+                Some(l) => read_stored(self.store, packs[n].name, &id, &l)?,
+                None => Stored::Gone,
+            };
+            let noted = match stored {
+                Stored::Good(_) => continue,
+                Stored::Bad => {
+                    self.out.bad_copies += 1;
+                    self.bad.bad(id, packs[n].name)
+                }
+                // A pack that stays and does not have the copy: no place to
+                // count on in this round. It is noted as a bad one is, in this
+                // round only.
+                Stored::Gone => self.bad.add(id, packs[n].name),
+            };
+            if !noted {
+                return Ok(Checked::Full);
+            }
+            out = Checked::Bad;
+        }
+        Ok(out)
     }
 
     /// Says where the objects of a pack are, before it is doomed.
@@ -1688,6 +2520,40 @@ impl Collector<'_> {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// #719: the records of bad copies that scrub wrote. The record of a pack
+    /// that is gone is removed; the others go to [`Store::bad`], so the round
+    /// does not count on those copies. A key of another form is left alone.
+    /// The list is normally empty, and then nothing else is read.
+    fn clean_bad_copies(&mut self) -> Result<()> {
+        let mut records = Vec::new();
+        self.store.keys(Space::BadCopy, "", &mut |key, _| {
+            records.push(key);
+            Ok(())
+        })?;
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut there = HashSet::new();
+        self.store.packs.each(&mut |l| {
+            there.insert(l.name.key);
+            Ok(())
+        })?;
+        for key in records {
+            match crate::bad_copies::parse_record(&key) {
+                Some((id, pack)) if there.contains(&pack) => {
+                    self.store.bad.add(id, pack);
+                }
+                Some(_) => {
+                    let values = &self.store.values;
+                    self.store.again(|| values.remove(Space::BadCopy, &key))?;
+                }
+                None => {}
+            }
+            self.beat()?;
+        }
+        Ok(())
     }
 
     /// Removes the records of moved packs that no live commit can need. The
@@ -1764,7 +2630,18 @@ struct Full {
 /// 3. one that a live commit names. Two writers that stored equal objects
 ///    have two packs of equal length (K1): the one of the live commit stays;
 /// 4. the first one.
-fn holder(packs: &[Pack], full: &Full, at: &[(u8, usize, u32)]) -> Option<usize> {
+///
+/// A copy that is known to be bad (`bad`, #719) is never the holder while the
+/// object has another copy.
+fn holder(packs: &[Pack], full: &Full, at: &[(u8, usize, u32)], bad: &dyn Fn(usize) -> bool) -> Option<usize> {
+    // No allocation on the normal path: no copy is bad.
+    let good: Vec<(u8, usize, u32)>;
+    let at = if at.iter().any(|a| bad(a.1)) && !at.iter().all(|a| bad(a.1)) {
+        good = at.iter().copied().filter(|a| !bad(a.1)).collect();
+        &good[..]
+    } else {
+        at
+    };
     let best = at.first()?.0;
     let dead = |n: usize| packs[n].name.len.saturating_sub(full.bytes[n] + TAIL as u64);
     let rank = |n: usize| (dead(n), std::cmp::Reverse(packs[n].name.len), !full.named[n], n);
@@ -1778,18 +2655,30 @@ struct Nodes<'a> {
     index: &'a Index,
     /// The packs that came after step 3.
     late: Option<(Vec<PackName>, Index)>,
+    /// The copies that did not read right.
+    bad: RoundBad,
 }
 
 impl Nodes<'_> {
     /// `beat` shows that the collector lives.
     fn get(&mut self, id: &ObjectId, beat: &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>> {
-        let one = |packs: &[PackName], index: &Index| -> Result<Option<Vec<u8>>> {
+        let store = self.store;
+        let bad = &mut self.bad;
+        let mut read = |name: PackName, l: &Loc| -> Result<Option<Vec<u8>>> {
+            Ok(match read_stored(store, name, id, l)? {
+                Stored::Good(s) => check(&store.codecs, store.hasher, id, l, &s),
+                Stored::Bad => {
+                    bad.bad(*id, name);
+                    None
+                }
+                Stored::Gone => None,
+            })
+        };
+        let mut one = |packs: &[PackName], index: &Index| -> Result<Option<Vec<u8>>> {
             let Some(l) = index.find(id)? else {
                 return Ok(None);
             };
-            let name = packs[l.pack as usize];
-            let stored = read_stored(self.store, name, id, &l)?;
-            Ok(stored.and_then(|s| check(&self.store.codecs, self.store.hasher, id, &l, &s)))
+            read(packs[l.pack as usize], &l)
         };
         if let Some(d) = one(&self.packs, self.index)? {
             return Ok(d);
@@ -1817,8 +2706,7 @@ impl Nodes<'_> {
                 let pack = packs.len() as u64;
                 index.add(i, Loc { pack, ..l })?;
                 if i == *id && found.is_none() {
-                    let stored = read_stored(self.store, name, id, &l)?;
-                    found = stored.and_then(|s| check(&self.store.codecs, self.store.hasher, id, &l, &s));
+                    found = read(name, &l)?;
                 }
             }
             packs.push(name);
@@ -1867,21 +2755,40 @@ fn unreadable(id: &ObjectId) -> Error {
     ))
 }
 
-/// The stored bytes of an object, when they are right.
-fn read_stored(store: &Store, pack: PackName, id: &ObjectId, l: &Loc) -> Result<Option<Vec<u8>>> {
+/// What a read of one copy of an object gave.
+enum Stored {
+    /// The stored bytes, and they are right.
+    Good(Vec<u8>),
+    /// The bytes do not match the id: the copy is bad (#719).
+    Bad,
+    /// The pack is gone. That is no damage of the copy.
+    Gone,
+}
+
+/// What [`Collector::check_stays`] found.
+enum Checked {
+    /// Each copy that stays and was read is good.
+    Good,
+    /// Some were not: they are noted, and step 9 looks again.
+    Bad,
+    /// The set of bad copies is full.
+    Full,
+}
+
+/// Reads the stored bytes of an object and checks them.
+fn read_stored(store: &Store, pack: PackName, id: &ObjectId, l: &Loc) -> Result<Stored> {
     let mut buf = vec![0; l.stored as usize];
-    for _ in 0..3 {
+    for _ in 0..crate::reader::READS_OF_A_COPY {
         match store.again(|| store.packs.read(pack, u64::from(l.off), &mut buf)) {
             Ok(n) if n == buf.len() && check(&store.codecs, store.hasher, id, l, &buf).is_some() => {
-                return Ok(Some(buf));
+                return Ok(Stored::Good(buf));
             }
-            Err(e) if !matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => {
-                return Err(e.into());
-            }
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(Stored::Gone),
+            Err(e) if e.kind != ErrorKind::Corrupt => return Err(e.into()),
             _ => {}
         }
     }
-    Ok(None)
+    Ok(Stored::Bad)
 }
 
 fn node(id: &ObjectId, kind: u8) -> [u8; NODE] {
@@ -1891,12 +2798,18 @@ fn node(id: &ObjectId, kind: u8) -> [u8; NODE] {
     rec
 }
 
-fn place(id: &ObjectId, good: u8, pack: usize, stored: u32) -> [u8; PLACE] {
+/// The record of a place: the id, how good the pack is, the pack, the stored
+/// bytes (for the sorts of the round), and then the offset, the raw bytes and
+/// the kind (for the store index).
+fn place(id: &ObjectId, good: u8, pack: usize, l: &Loc) -> [u8; PLACE] {
     let mut rec = [0; PLACE];
     rec[..ID].copy_from_slice(&id.0);
     rec[ID] = good;
     rec[ID + 1..ID + 5].copy_from_slice(&(pack as u32).to_be_bytes());
-    rec[ID + 5..].copy_from_slice(&stored.to_le_bytes());
+    rec[ID + 5..ID + 9].copy_from_slice(&l.stored.to_le_bytes());
+    rec[ID + 9..ID + 13].copy_from_slice(&l.off.to_le_bytes());
+    rec[ID + 13..ID + 17].copy_from_slice(&l.raw.to_le_bytes());
+    rec[ID + 17] = l.kind;
     rec
 }
 
@@ -1962,6 +2875,198 @@ mod tests {
     use crate::conformance::{TestRefs, blob};
     use crate::pack::{Origin, object_id};
 
+    /// A collector that holds the state, as a round makes it.
+    fn collector<'a>(s: &'a Store, o: &'a CollectOptions, stop: &'a AtomicBool) -> Collector<'a> {
+        let writer = Writer::open_bare(s).unwrap();
+        let gc = acquire(s, writer.id()).unwrap();
+        Collector {
+            store: s,
+            refs: &TestRefs,
+            o,
+            stop,
+            gc: gc.0,
+            version: gc.1,
+            writer,
+            beaten: s.clock.now(),
+            watch: HashMap::new(),
+            writers: BTreeSet::new(),
+            floors: HashMap::new(),
+            snaps: Vec::new(),
+            out: Collected::default(),
+            index_foreign: false,
+            index_keys: IndexKeys::default(),
+            named_peak: 0,
+            bad: RoundBad::new(s),
+        }
+    }
+
+    /// Writes a pack of these objects (stored as they are) with this origin,
+    /// under the hash of its bytes.
+    fn put_objects(s: &Store, objs: &[&[u8]], origin: Origin) -> PackName {
+        let mut data = Vec::new();
+        let mut entries = Vec::new();
+        for obj in objs {
+            let loc = Loc {
+                pack: 0,
+                off: data.len() as u32,
+                stored: obj.len() as u32,
+                raw: obj.len() as u32,
+                kind: 0,
+            };
+            data.extend_from_slice(obj);
+            entries.push((object_id(obj), loc));
+        }
+        crate::pack::seal(&mut data, &entries, origin);
+        let name = PackName {
+            key: PackKey(crate::pack::key_of(s.hasher, &data).0),
+            len: data.len() as u64,
+        };
+        s.packs.write(name, &data).unwrap();
+        name
+    }
+
+    /// The packs that have a good copy of the object.
+    fn good_copies(s: &Store, id: &ObjectId) -> Vec<PackName> {
+        let mut names = Vec::new();
+        s.packs
+            .each(&mut |l| {
+                names.push(l.name);
+                Ok(())
+            })
+            .unwrap();
+        let mut good = Vec::new();
+        for name in names {
+            let entries = s.table(name).unwrap().map(|t| t.entries).unwrap_or_default();
+            for (i, l) in entries {
+                if i == *id && matches!(read_stored(s, name, id, &l).unwrap(), Stored::Good(_)) {
+                    good.push(name);
+                }
+            }
+        }
+        good
+    }
+
+    /// A live tree of these blobs: a node with a reference to each one.
+    fn live(s: &Store, blobs: &[&[u8]]) {
+        let w = Writer::open_branch(s, "b", &mut |_, _| Ok(())).unwrap();
+        let ids: Vec<ObjectId> = blobs.iter().map(|b| object_id(b)).collect();
+        let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+        let root = w.put_node(&crate::conformance::node(&ids), &refs).unwrap();
+        w.commit(root, 1, b"").unwrap();
+        w.close().unwrap();
+    }
+
+    /// #719, hazard 1. Object X has a bad copy in pack P, which the round does
+    /// not condemn, and a good copy in pack Q, which it condemns. The round
+    /// reads the copy in P before it dooms Q: P is bad, so Q stays. With no
+    /// damage, Q goes, after one read of the copy in P.
+    #[test]
+    fn a_bad_copy_is_never_the_copy_that_stays() {
+        for damaged in [true, false] {
+            let sim = Sim::new(1, |_, _| Fate::Go);
+            let s = store(&sim.outside());
+            let (x, f1, f2, dead) = (blob(1), blob(2), blob(3), blob(4));
+            let origin = |num| Origin { writer: WriterId(0x719), num };
+            let p = put_objects(&s, &[&x, &f1, &f2], origin(1));
+            let q = put_objects(&s, &[&x, &dead], origin(2));
+            if damaged {
+                sim.damage(p, 0);
+            }
+            live(&s, &[&x, &f1, &f2]);
+            let c = collect(&s, &TestRefs, &options()).unwrap();
+            let names = sim.pack_names();
+            assert!(names.contains(&p), "damaged {damaged}: P is not condemned");
+            assert_eq!(c.checked, 1, "damaged {damaged}: one read of the copy that stays");
+            assert_eq!(c.bad_copies, u64::from(damaged), "damaged {damaged}");
+            assert_eq!(names.contains(&q), damaged, "damaged {damaged}: Q stays only when P is bad");
+            assert!(!good_copies(&s, &object_id(&x)).is_empty(), "damaged {damaged}: a good copy of X stays");
+            // A second round keeps it too.
+            collect(&s, &TestRefs, &options()).unwrap();
+            assert!(!good_copies(&s, &object_id(&x)).is_empty(), "damaged {damaged}: after a second round");
+        }
+    }
+
+    /// #719, hazard 2. The round condemns both packs of X. When the bad copy
+    /// in P comes first, its copy fails and P stays; then Q is not doomed
+    /// because P stays. When Q comes first, X is copied from it. Each order
+    /// keeps a good copy of X and of the other live object of P.
+    #[test]
+    fn two_condemned_copies_keep_the_good_one_in_each_order() {
+        let mut orders = BTreeSet::new();
+        for k in 0..40 {
+            let sim = Sim::new(1, |_, _| Fate::Go);
+            let s = store(&sim.outside());
+            let (x, f1) = (blob(1), blob(2));
+            let origin = |num| Origin { writer: WriterId(0x719), num };
+            let p = put_objects(&s, &[&x, &f1, &blob(100 + k)], origin(1));
+            let q = put_objects(&s, &[&x, &blob(200 + k)], origin(2));
+            sim.damage(p, 0);
+            live(&s, &[&x, &f1]);
+            collect(&s, &TestRefs, &options()).unwrap();
+            orders.insert(p.key < q.key);
+            assert!(!good_copies(&s, &object_id(&x)).is_empty(), "k {k}: a good copy of X stays");
+            assert!(!good_copies(&s, &object_id(&f1)).is_empty(), "k {k}: f1 stays");
+            if orders.len() == 2 && k > 4 {
+                break;
+            }
+        }
+        assert_eq!(orders.len(), 2, "both orders of P and Q");
+    }
+
+    /// #719, cost: a round that copies the live objects of its condemned
+    /// packs reads no copy in step 9: its own copies are checked already.
+    #[test]
+    fn a_normal_copy_reads_nothing_more() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let s = store(&sim.outside());
+        let origin = |num| Origin { writer: WriterId(0x719), num };
+        let (a, b) = (blob(1), blob(2));
+        let p = put_objects(&s, &[&a, &blob(3)], origin(1));
+        let q = put_objects(&s, &[&b, &blob(4)], origin(2));
+        live(&s, &[&a, &b]);
+        let c = collect(&s, &TestRefs, &options()).unwrap();
+        assert!(c.copied > 0 && c.packs >= 2, "{c:?}");
+        assert_eq!((c.checked, c.bad_copies), (0, 0));
+        let names = sim.pack_names();
+        assert!(!names.contains(&p) && !names.contains(&q));
+        assert_eq!(good_copies(&s, &object_id(&a)).len(), 1);
+        assert_eq!(good_copies(&s, &object_id(&b)).len(), 1);
+    }
+
+    /// #719: past its limit, the set of bad copies notes nothing more, and
+    /// step 9 then dooms nothing in the round.
+    #[test]
+    fn a_full_set_of_bad_copies_dooms_nothing() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let s = store(&sim.outside());
+        let (x, f1, f2, dead) = (blob(1), blob(2), blob(3), blob(4));
+        let origin = |num| Origin { writer: WriterId(0x719), num };
+        let p = put_objects(&s, &[&x, &f1, &f2], origin(1));
+        let q = put_objects(&s, &[&x, &dead], origin(2));
+        // A dead pack, which a round dooms when the set has room.
+        let gone = put_objects(&s, &[&blob(5), &blob(6)], origin(3));
+        sim.damage(p, 0);
+        live(&s, &[&x, &f1, &f2]);
+        let (stop, o) = (AtomicBool::new(false), options());
+        let mut c = collector(&s, &o, &stop);
+        c.bad.most = 0;
+        assert!(!c.bad.add(object_id(&x), p), "no room");
+        c.run().unwrap();
+        c.free().unwrap();
+        c.writer.close().unwrap();
+        let names = sim.pack_names();
+        assert!(names.contains(&q) && names.contains(&gone), "nothing is doomed");
+        // The process knows the bad copy now: the next round, with room,
+        // does not read it again. The dead pack goes, and X keeps a good copy
+        // (in Q, or in a copy of it: the bad copy no longer counts for P, so P
+        // has dead bytes too).
+        assert!(s.bad.has(&object_id(&x), &p.key));
+        let c = collect(&s, &TestRefs, &options()).unwrap();
+        assert_eq!(c.bad_copies, 0);
+        assert!(!sim.pack_names().contains(&gone));
+        assert!(!good_copies(&s, &object_id(&x)).is_empty());
+    }
+
     /// Writes a pack of one object with this origin, under the hash of its
     /// bytes. `bad`: a pack whose table does not read.
     fn put_pack(s: &Store, origin: Origin, bad: bool) -> PackName {
@@ -2009,25 +3114,8 @@ mod tests {
         let above = put_pack(&s, origin(6), false);
         let bad_below = put_pack(&s, origin(3), true);
         let bad_above = put_pack(&s, origin(7), true);
-        let writer = Writer::open_bare(&s).unwrap();
-        let gc = acquire(&s, writer.id()).unwrap();
         let (stop, o) = (AtomicBool::new(false), options());
-        let mut c = Collector {
-            store: &s,
-            refs: &TestRefs,
-            o: &o,
-            stop: &stop,
-            gc: gc.0,
-            version: gc.1,
-            writer,
-            beaten: s.clock.now(),
-            watch: HashMap::new(),
-            writers: BTreeSet::new(),
-            floors: HashMap::new(),
-            snaps: Vec::new(),
-            out: Collected::default(),
-            named_peak: 0,
-        };
+        let mut c = collector(&s, &o, &stop);
         assert!(c.leases().unwrap().iter().all(|f| f.lease.id != x), "no list shows the lease");
         let (packs, _, _) = c.packs().unwrap();
         let look = |name: PackName| packs.iter().find(|p| p.name == name).unwrap().look;
@@ -2072,17 +3160,17 @@ mod tests {
             let named = (0..2).map(|n| n != at_copy).collect();
             let full = Full { bytes: vec![live; 2], named };
             let at = [(GOOD, 0, 100), (GOOD, 1, 100)];
-            assert_eq!(holder(&packs, &full, &at), Some(at_copy), "flip {flip}");
+            assert_eq!(holder(&packs, &full, &at, &|_| false), Some(at_copy), "flip {flip}");
             // A better class wins first.
             let at = [(GOOD, 1 - at_copy, 100), (OF_WRITER, at_copy, 100)];
-            assert_eq!(holder(&packs, &full, &at), Some(1 - at_copy), "flip {flip}");
+            assert_eq!(holder(&packs, &full, &at, &|_| false), Some(1 - at_copy), "flip {flip}");
         }
         // K1: two equal packs; the one that a live commit names wins.
         for named in [0, 1] {
             let packs = vec![pack(1, copy), pack(2, copy)];
             let full = Full { bytes: vec![live; 2], named: vec![named == 0, named == 1] };
             let at = [(GOOD, 0, 100), (GOOD, 1, 100)];
-            assert_eq!(holder(&packs, &full, &at), Some(named), "named {named}");
+            assert_eq!(holder(&packs, &full, &at, &|_| false), Some(named), "named {named}");
         }
         // Two small packs with only live objects, and their merge.
         let fits = |len: u64| len - TAIL as u64;
@@ -2097,10 +3185,21 @@ mod tests {
             let named = (0..3).map(|n| n != merge).collect();
             let full = Full { bytes, named };
             let at = [(GOOD, 0, 10), (GOOD, 1, 10), (GOOD, 2, 10)];
-            assert_eq!(holder(&packs, &full, &at), Some(merge), "flip {flip}");
+            assert_eq!(holder(&packs, &full, &at, &|_| false), Some(merge), "flip {flip}");
         }
         let none = Full { bytes: Vec::new(), named: Vec::new() };
-        assert_eq!(holder(&[], &none, &[]), None);
+        assert_eq!(holder(&[], &none, &[], &|_| false), None);
+        // #719: a copy that is known to be bad is never the holder, also when
+        // it is of a better class or has fewer dead bytes. When all copies are
+        // bad, the rule is as before.
+        let packs = vec![pack(1, copy), pack(2, source)];
+        let full = Full { bytes: vec![live; 2], named: vec![true, true] };
+        let at = [(GOOD, 0, 100), (GOOD, 1, 100)];
+        assert_eq!(holder(&packs, &full, &at, &|_| false), Some(0));
+        assert_eq!(holder(&packs, &full, &at, &|n| n == 0), Some(1));
+        let at = [(GOOD, 0, 100), (OF_WRITER, 1, 100)];
+        assert_eq!(holder(&packs, &full, &at, &|n| n == 0), Some(1));
+        assert_eq!(holder(&packs, &full, &at, &|_| true), Some(0));
     }
 
     /// Finding 5. Holds of commits that are gone: the collector lists the

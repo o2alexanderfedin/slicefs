@@ -1,0 +1,12 @@
+== images-in.sh commit=e30d7347 (code: 616afe3b) part=profile rounds=4 quick=0 date=2026-12-18T00:40:59Z
+HOST nproc=32 kernel=7.2.12-orbstack-00394-gbecdd6130068 mem_kib=16442636 load=1.13 1.77 1.90 1/786 28
+HOST slicefs=slicefs 2.7.0 store_profile=default(4/8/32) compression=default
+FS dir=/work type=overlayfs mount=overlay,overlay,rw,relatime,lowerdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20827/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19298/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19297/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19116/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/19115/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/12029/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/12028/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10759/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10758/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10757/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10756/fs:/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/10755/fs,upperdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20828/fs,workdir=/var/lib/docker/containerd/daemon/io.containerd.snapshotter.v1.overlayfs/snapshots/20828/work size=651G
+FS dir=/vol type=btrfs mount=/dev/vdb1[/docker/volumes/slicefs-orbimg-bench/_data],btrfs,,rw,noatime,nodatasum,nodatacow,ssd,discard,space_cache=v2,subvolid=256,subvol=/docker size=651G
+TOOLS tar (GNU tar) 1.34; x86_64
+== profile date=2026-12-18T00:41:00Z load=1.13
+TOOLS perf version 6.1.195
+PROF name=import units=24503 samples=29893
+PROF name=read_all_cold units=24503 samples=44454
+PROF name=start_cold units=1 samples=636
+done profile load=2.16

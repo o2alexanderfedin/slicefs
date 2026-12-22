@@ -1,0 +1,59 @@
+warning: unused workspace dependency `anyhow`
+  --> Cargo.toml:44:1
+   |
+44 | anyhow     = "1"
+   | ^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `anyhow`
+warning: unused workspace dependency `bincode`
+  --> Cargo.toml:31:1
+   |
+31 | bincode    = "2"
+   | ^^^^^^^
+   |
+help: consider removing the workspace dependency `bincode`
+warning: unused workspace dependency `criterion`
+  --> Cargo.toml:33:1
+   |
+33 | criterion  = { version = "0.5", features = ["html_reports"] }
+   | ^^^^^^^^^
+   |
+help: consider removing the workspace dependency `criterion`
+warning: unused workspace dependency `redb`
+  --> Cargo.toml:40:1
+   |
+40 | redb       = "3.1"
+   | ^^^^
+   |
+help: consider removing the workspace dependency `redb`
+warning: unused workspace dependency `tokio`
+  --> Cargo.toml:42:1
+   |
+42 | tokio      = { version = "1", features = ["full"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `tokio`
+build ids=100000000 in_ram=32768 cache=16777216 ms=445803 runs=9 files=9 file_bytes=5601660928 bytes_written=61937553408 heap_after=2160911
+pass layout=current pass=1 order=0 kind=hit ns_per_op=72882.6 reads_per_op=4.809 runs_checked=-
+pass layout=current pass=1 order=0 kind=miss ns_per_op=38248.3 reads_per_op=3.448 runs_checked=-
+pass layout=mapped pass=1 order=1 kind=hit ns_per_op=47441.0 reads_per_op=12.569 runs_checked=8.377
+pass layout=mapped pass=1 order=1 kind=miss ns_per_op=14925.9 reads_per_op=9.252 runs_checked=9.000
+pass layout=mapped-checked pass=1 order=2 kind=hit ns_per_op=96972.0 reads_per_op=12.569 runs_checked=8.377
+pass layout=mapped-checked pass=1 order=2 kind=miss ns_per_op=54643.1 reads_per_op=9.252 runs_checked=9.000
+pass layout=mapped-checked pass=2 order=0 kind=hit ns_per_op=120564.2 reads_per_op=12.569 runs_checked=8.377
+pass layout=mapped-checked pass=2 order=0 kind=miss ns_per_op=50402.1 reads_per_op=9.252 runs_checked=9.000
+pass layout=mapped pass=2 order=1 kind=hit ns_per_op=46070.7 reads_per_op=12.569 runs_checked=8.377
+pass layout=mapped pass=2 order=1 kind=miss ns_per_op=17201.8 reads_per_op=9.252 runs_checked=9.000
+pass layout=current pass=2 order=2 kind=hit ns_per_op=75938.5 reads_per_op=4.809 runs_checked=-
+pass layout=current pass=2 order=2 kind=miss ns_per_op=39639.5 reads_per_op=3.448 runs_checked=-
+pass layout=current pass=3 order=0 kind=hit ns_per_op=69440.1 reads_per_op=4.809 runs_checked=-
+pass layout=current pass=3 order=0 kind=miss ns_per_op=36679.7 reads_per_op=3.448 runs_checked=-
+pass layout=mapped pass=3 order=1 kind=hit ns_per_op=41356.4 reads_per_op=12.569 runs_checked=8.377
+pass layout=mapped pass=3 order=1 kind=miss ns_per_op=12780.3 reads_per_op=9.252 runs_checked=9.000
+pass layout=mapped-checked pass=3 order=2 kind=hit ns_per_op=93563.0 reads_per_op=12.569 runs_checked=8.377
+pass layout=mapped-checked pass=3 order=2 kind=miss ns_per_op=48155.5 reads_per_op=9.252 runs_checked=9.000
+ram layout=current heap=19622052 heap_per_id=0.196 mapped=0 mapped_per_id=0.000
+ram layout=mapped heap=2162143 heap_per_id=0.022 mapped=178008064 mapped_per_id=1.780
+ram layout=mapped-checked heap=2162143 heap_per_id=0.022 mapped=178008064 mapped_per_id=1.780
+INDEX-BENCH name=100000000-capped-r1 cap=114m cap_bytes=119537664 exit=0 oom_killed=false seconds=512 load_before=34.04,41.02,41.65 load_after=20.81,24.71,32.91

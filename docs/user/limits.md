@@ -127,7 +127,7 @@ For the details, see "Crash tests" in
 | Item | Limit |
 |---|---|
 | Size of one file | 1 TiB for a write or a truncate in a mount: past it, the request fails with `EFBIG`. `slicefs seed` copies a larger file without this check. In a mount, a write or a truncate past 1 TiB of such a file also fails. |
-| Chunk sizes (FastCDC) | 4/8/32 KiB (minimum, average, maximum) by default. `slicefs store create --chunk-profile` sets other sizes for a new store. A store keeps its sizes for its life. |
+| Chunk sizes (FastCDC) | 4/8/32 KiB (minimum, average, maximum) by default. `slicefs store create --chunk-profile` sets other sizes for a new store. A store keeps its sizes for its life. Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A profile with a MIN of 1024 or more gives one object for each chunk. |
 | Length of one name | 1 to 255 bytes. A name is bytes: it can be UTF-8 or not. It has no 0 byte and no `/`. |
 | New names on a writable mount | UTF-8 only. A name that is not UTF-8 gives `EINVAL` in create, mkdir, mknod, symlink (name and target), link, rename (both names), unlink and rmdir ([#555](https://github.com/o2alexanderfedin/slicefs/issues/555)). Thus a writable mount cannot remove or rename such a name from a seed. A read of such a name works. |
 | Metadata of one member of a tar archive (`slicefs import`) | 1 MiB (pax records, GNU long names) |
@@ -154,13 +154,62 @@ and `slicefs mount --help`.
 
 ### Mounts and refs
 
-- One mount per store at a time on one machine
-  ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). A second
-  mount of the same store on the same machine is refused while a mount runs.
-  The lock is a `flock` on the file `ctl/mounted.lock`. A `--read-only` mount
-  does not take this lock. On all machines, the lease of the branch is the
-  only fence of a writer. A second writer of the same branch is refused with
-  the busy text of the lease. There is one exception.
+- One store process per store on one machine
+  ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). The first
+  mount of a store becomes the store process. It holds the `flock` on the
+  file `ctl/mounted.lock`. A later mount of the same store joins it. The
+  store process serves at most 64 mounts. Each mount has its own root, and a
+  branch has one writable mount. On all machines, the lease of the branch is
+  the only fence of a writer. A second writer of the same branch is refused
+  with the busy text of the lease.
+- The first mount sets the options of the whole store: the options that set
+  how the store process runs (for example `--local-dir`, `--workers`,
+  `--commit-interval` and `--gc-interval`). A later mount with another value
+  for one of these options is refused. Each mount has its own root, its own
+  mount point, and its own values of `--read-only`, `--follow-interval`,
+  `--tar`, `--force-takeover`, `--hash` and `--chunk-profile`.
+- For a store at a URL (`s3://`), `--local-dir` is also an option of the
+  whole store. The `ctl/` folder of such a store is in the run folder of the
+  user (the key `run_dir`). This folder is the same for each `--local-dir`.
+  Thus there is one store process for each store and user on one machine.
+  While the store process runs, SliceFS refuses a mount of the store with a
+  different `--local-dir`. The mounts of a different user are in their own
+  store process. If there is no run folder (no key `run_dir`, no
+  `XDG_STATE_HOME` and no `HOME`), the old rule applies: one store process
+  for each `--local-dir`, and the mount prints a note. After an update from
+  v2.7.0, a mount of the older release must end before a new mount of the
+  same store starts. If it does not end, SliceFS refuses the new mount, and
+  the message tells you why.
+- GC runs beside all mounts of a store: the timer runs it, and `slicefs gc`
+  runs it. The collector round of the store engine is the cut (one
+  consistent view) of all writers of the store, on this machine and on other
+  machines. The cut includes the leases of the writers, the holds of tag and
+  pin mounts, and the branch heads. Thus a round frees nothing that a mounted
+  root uses. No root stops during a round.
+- A file that two roots write is stored one time only after the first root
+  commits it. An `fsync` syncs only the write log of the root. It puts no
+  data into the store. Thus a file that the first root has not committed can
+  be stored two times. A later GC removes the copy.
+- The memory of the store process increases with the number of roots. Each
+  root has its own dirty budget, metadata cache and index of places. The
+  memory for one file stays bounded.
+- A panic in one root stops the store process, and thus every root of the
+  store. At the next mount, each root replays its own write log.
+- A crash of the store process (for example `kill -9`) ends all its mounts.
+  At the next mount, each root replays its own write log. A root does not
+  replay the write log of a different root. A GC between the crash and the
+  next mount of a root does not cause a loss of data from the write log of
+  that root. The replay needs only the head of the branch and the write log.
+  A later `slicefs mount` that joined the store process ends with an error
+  when the store process ends. On Linux, run `umount -l` on its mount point
+  before the next mount at that mount point.
+- A `--read-only` mount with no store process runs alone in its own process.
+  It holds its own lock file in `ctl/`. `slicefs root list` and
+  `slicefs report` of this machine use that file. If the mount cannot make
+  that file, it prints a note. The note says that these two commands do not
+  show the mount. A program that embeds SliceFS can start a read-only mount
+  through `start()`. Such a mount has no lock file in `ctl/`.
+- There is one exception to the store process.
   A store that this release can only read (it has a `ro_compat` flag that this
   release does not know) mounts read-only with a shared `flock` on the store
   folder. Thus two such mounts can run at the same time. Such a mount writes

@@ -339,9 +339,31 @@ time. A new collector drops the condemned list and deletes the doomed packs.
    empty doomed list, and the next round tries again. The round counts as
    `skipped`.
 9. A condemned pack stays when a lease saved it, or when it has a live object
-   that no other good pack has. "Good" means: not condemned, and its table reads.
+   that no other good copy has. A good copy is in a pack that is not condemned
+   and whose table reads, and its bytes match its object ID. Before the
+   collector dooms a copy of a live object, it reads the copy that stays and
+   compares it with the object ID (#719). It does not read a copy that step 5
+   of this round made, because step 5 checked those bytes. When the copy that
+   stays is bad, the collector records it and checks the next copy that stays.
+   When no copy that stays is good, a good condemned copy stays, and its pack
+   is not doomed. A copy that the round knows is bad is never the copy that
+   stays. It is also never the copy that a live object counts for in step 5.
+   The collector does not delete a copy only because it is bad. Its pack goes
+   only by the normal rules. The collector reads only duplicates: live objects
+   that have one copy in a doomed pack and one copy in a pack that stays. Such
+   duplicates are rare. When more than 65536 copies in one round are bad, the
+   round dooms nothing.
 10. **Doom** the rest: swap. From here there is no way back.
 11. Delete the doomed packs. Then swap the doomed list to empty.
+
+**The store index.** In step 3, the collector lists the keys of the store index (`sindex/`) before the LIST of the packs. The objects that the keys name stay, and they pin no pack. In step 8, the keys are not live names. After step 10 and before the deletes of step 11, the collector builds a new base in these conditions:
+
+- The store has no base.
+- The collector dooms a pack.
+- The deltas pass a limit.
+- A listed pack has an object that the base and the deltas do not name.
+
+The collector writes the manifest key last. Then it removes the keys of the merged deltas and of the older base, and then their objects. See [store-index.md](store-index.md#gc-rules).
 
 Step 2 waits for each writer lease. The wait ends when the lease changes or counts as dead. Step 2 never waits for a hold (the lease of a reader). A hold keeps its commit while its record is there. Thus a round does not need the hold to change. The collector ends a dead hold in one of two ways. The proof of the same kernel (row 1) ends it at once. Otherwise the collector ends it when its own process saw the record unchanged for `expire`, over several rounds. The collector keeps this data in memory only, on its own clock. A new process starts with nothing. A collector that runs one round (a single `slicefs gc`) sees each hold for the first time. So it does not end a hold, unless row 1 proves that the owner is dead. A mount with `--gc-interval` and `slicefs gc --for` keep what they saw from one round to the next.
 
@@ -366,7 +388,11 @@ packs that read correctly.
 
 A hit notes its pack under the same lock, so no hit falls between 1 and 2.
 
+A mount of a store in a folder reads `gc/state` at each `poll` (2 s). When a round runs and the counter changes, the mount renews its lease at its next two reads. Thus steps 2 and 7 of a round beside the mount end in approximately two `poll`. They do not wait for the next fixed renewal (up to 15 s). When the counter does not change (the collector waits or died), the mount does no more extra renewals. A mount of a store at a URL does not read `gc/state` in this way, because each read is a paid request.
+
 **A new writer** creates its lease first, then reads `gc/state`, then lists packs.
+
+**A lazy writer** is a branch writer on a store with a store index. It creates its lease. It reads `gc/state`, the manifest key of the index and the delta keys. It lists no packs, and it reads no pack table at its open. A lookup finds the pack of an object through the deltas and the base. Then the writer reads the table of that pack one time before it uses the hit. A miss on a read, a `pin` or a `relocate` lists all packs one time. Each commit writes a delta of its new packs before the swap that names the commit. See [store-index.md](store-index.md#read-path).
 
 **A lean writer** (`Writer::open_lean`) lists no packs and reads no table of
 a pack at its open. Its order is:

@@ -2,7 +2,7 @@
 
 ## What This Is
 
-A general-purpose deduplicating filesystem built in Rust that uses content-addressable storage (CAS) with block-level deduplication to dramatically reduce storage consumption. It presents a full POSIX-compliant filesystem interface via FUSE (FUSE-T on macOS, libfuse on Linux; Windows deferred) and is designed with pluggable abstractions at every layer to support future distributed and decentralized topologies. Since v2.5 it keeps its data through one storage engine with a local directory backend and an optional S3 backend. Since v2.6 it has published releases with binaries, a Homebrew formula, `.deb` and `.rpm` packages and a Docker image.
+A general-purpose deduplicating filesystem built in Rust that uses content-addressable storage (CAS) with block-level deduplication to dramatically reduce storage consumption. It presents a full POSIX-compliant filesystem interface via FUSE (FUSE-T on macOS, libfuse on Linux; Windows deferred) and is designed with pluggable abstractions at every layer to support future distributed and decentralized topologies. Since v2.5 it keeps its data through one storage engine with a local directory backend and an optional S3 backend. Since v2.6 it has published releases with binaries, a Homebrew formula, `.deb` and `.rpm` packages and a Docker image. Since v2.7 store format 11 is frozen: each later release reads it.
 
 ## Core Value
 
@@ -10,40 +10,55 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ## Current State
 
-**Done:** v2.6 Correctness, test quality and release publishing (shipped 2026-12-15, releases `v2.6.0` and `v2.6.1`). Earlier: v2.5 (archived 2026-12-09, not tagged), v2.4 (archived 2026-12-02, not tagged), v2.3 (archived 2026-11-29, not tagged), v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0, v2.6.0, v2.6.1. Release tags come only from `release.yml` on `main`.
+**Done:** v2.8 Branch open at scale, several mounts, user kit (completed 2026-12-22, in `develop`, not released yet). Earlier: v2.7 (2026-12-17, release `v2.7.0`), v2.6 (2026-12-15, releases `v2.6.0` and `v2.6.1`), v2.5 (archived 2026-12-09, not tagged), v2.4 (archived 2026-12-02, not tagged), v2.3 (archived 2026-11-29, not tagged), v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0, v2.6.0, v2.6.1, v2.7.0. Release tags come only from `release.yml` on `main`.
 
-- Store format 11 (v2.6.0) is the base: each later release reads store format 11 and later, or converts it (#156, owner 2026-12-14).
+- Store format 11 (v2.6.0) is frozen: each later release reads store format 11 and later, or converts it (#156). A fixture store made by `v2.6.0` is read in CI on each PR; a build that cannot read it fails CI.
+- `seed` always makes a tag with a required `--name`; a repeat with the same name and tree changes nothing; `seed` into a path with no store is refused (`slicefs store create` makes a store).
+- Reads: one batched plan for each FUSE READ (at most 2 preads per pack), a `Buffers` pool injected through `App` (the `pools` key), the hash check in place, an iovec reply and a decoded-chunk slot for big chunks. A cold read costs about 73 syscalls and 2.3-3.8 ms of daemon CPU per MiB on Linux (target about 1 ms, not met; #657).
 - Storage engine of design C (ADR 0001) with the local backend `SharedDir` and the optional S3 backend. On a remote store, small files go into packs of about 8 MiB, and each seed, tag and explicit snapshot has one metadata object with a location table (#281). A fixed-commit read-only mount reads its metadata with one GET. A `.tar` view of a snapshot gives the same bytes each time.
 - The mount lock is the branch writer lease. A read-only mount of an `ro_compat` store writes a hold lease. A fork or an adopt never loses a pack to the collector (#325).
 - The GC policy is a `Collector` service of `App` (default and `NoCollector`). The chunk index RAM does not grow with the object count.
-- `slicefs` and `storage-engine` read time and wait only through the injected `Clock`. An in-process crash suite (two `App` hosts, seeded rounds) runs in `ci.yml` on each PR. Some tests still wait real time (VT-02, VT-03).
+- `slicefs` and `storage-engine` read time and wait only through the injected `Clock`. An in-process crash suite (two `App` hosts, seeded rounds) runs in `ci.yml` on each PR. No test waits a fixed real time; the CI gate `scripts/time-inventory.sh --gate` fails on each fixed wait in a test of the crates that it reads (chunk-store is out of its scope).
 - `release.yml`: macOS universal binary, musl and glibc Linux binaries (glibc is the recommended Linux build), version, `cargo audit` and smoke gates, safety reports, SBOM, provenance attestations, draft-then-publish. Distribution: Homebrew formula in this repository, `.deb`, `.rpm`, Docker image. The macOS binary is unsigned (#191 deferred to 2027-11-18).
-- `v2.6.1` adds `slicefs store create` (#622 step 1), the #621 seed fix and transition warnings for `seed` and import (#622, #623).
 - Composition root (ADR 0002): one `Config`, one `App`, one store factory; a public library crate `slicefs`.
 - macOS: FUSE-T 1.2+ with FSKit only. Linux: libfuse. Coverage floor 95.00% in CI.
+- Branch open (v2.8): an optional store index (`sindex/`, built by GC) makes `mount --branch` a fixed number of requests at any pack count; `root create` is bounded. Stores without the index use the full read; v2.6.0 and v2.7.0 read an indexed store.
+- Several mounts (v2.8): one store process per store hosts every mount of that store on one machine (`Op::Mount` join through `ctl/`, schema 1), with a gate, a write log and a lock for each root. GC runs while several roots are mounted (one collector per store process). Each root replays its own log after a crash. `unmount <mountpoint>` stops one mount; a signal unmounts all. `root list` has a `MOUNT` column (JSON schema 2). For `s3://` stores `ctl/` is in the run folder (`run_dir`, `SLICEFS_RUN_DIR`).
+- User kit (v2.8): `slicefs report` (no paths) and GitHub issue forms; a user guide under `docs/user` checked against `--help` in CI.
+- Programs built on SliceFS: slicecache (a peer-to-peer build cache) and an undisclosed build delivery system.
 
-## Current Milestone: v2.7 Stable format, seed CLI and faster reads
+## Current Milestone: v2.9 Release v2.8 and two operator fixes
 
-**Goal:** Lock in store format 11 so later releases can always read it, finish the `seed` / `store create` CLI change, and cut the daemon CPU of a cold read to about 1 ms per MiB. Each phase researches only when it needs to.
+**Goal:** Fix two operator faults that remain after v2.8, then publish the v2.8 work as release `v2.8.0`.
 
 **Target features:**
-- #156: store format 11 stays readable. A format-11 fixture store is read in CI; a "Stability" section in `docs/design/store-format.md` and the README.
-- #623, then the other steps of #622: `seed` always makes a tag, `--name` is required, repeats give the same result; `seed` into a path with no store is refused.
-- #648: Reads R1 (one plan per FUSE READ, `Buffers` pool, check in place, iovec reply, decoded-chunk slot), slice 2 of the pool layer in `docs/research/io-performance.md`; cold-read numbers measured again.
-- VT-02 and VT-03 (#632, #451, #466): the last real waits move to virtual time.
+- `slicefs gc` exits with a non-zero code when its store-index step fails (today it only writes a line).
+- Each unmount at the first stop signal gets a time limit, so one stuck unmount cannot block the other mounts or the exit.
+- Release `v2.8.0` from `main` through `release.yml`, with the Homebrew formula after it. Then the slicecache session is told that the release has #716, #719 and the v2.8 API changes.
+
+**Owner decisions (2026-12-22):** yes to all three. The fixes come first, so `v2.8.0` contains them.
 
 ## Next Milestone Goals
 
-- #156 first: store format 11 is frozen. Each later release reads it or converts it. A fixture store of format 11 is checked in CI.
-- #623: the incompatible `seed` change (`seed` always makes a tag, `--name` is required), after the release with the warning (`v2.6.1`). Then the other steps of #622.
-- #634: `--compression none` and a typed `Compression` API (v2.7; the PR is parked), and #635.
-- VT-02 and VT-03 (#632, #451, #466): move these tests and all other fixed real waits to virtual time.
-- #624, #625, #626: operator CLI items.
-- Open bugs #607 and #608.
+Open follow-ups after v2.9:
+
+- v2.8 follow-ups: #751 (how-to page for several mounts), #745 (`s3://` journal folder lacks the endpoint), flakes #744, #748, #749 (build cache in Docker), #738; review IN-02 (two collectors for a short time).
+
+- #657: the rest of the READ-01 gap: readahead in the daemon for big sequential batches (cold read about 73 syscalls per MiB against 24-32, and the 1 ms/MiB CPU target).
+- #654: write path W0: pooled `Bytes` ranges, fused chunk and hash, `pwritev` (owner approved 2026-12-15, after v2.7).
+- #688: one code path for the pools; `pools = false` becomes an idle cap of 0.
+- #685: spike of a weak index with a strong CLOCK tail for immutable caches.
+- #697, #698, #699, #700: release speed (reuse a green dry run, quick checks on the release PR), CI cache keys that a version bump does not change, and the crash-gate run filter.
+- Open flakes #683, #659, #665 (owner rule: a flake gets a fix or an issue the same day).
+- Carried: #634 and #635 (compression), #624, #625, #626 (operator CLI), bugs #607 and #608.
 - Tag ruleset 29175082 is disabled by owner decision. It stays off until the owner enables it.
 
 <details>
 <summary>Earlier milestone goals (archived)</summary>
+
+**v2.8:** Branch open that does not grow with the pack count (#709), several mounts of one store (#92), `slicefs report` and issue forms (#160), the user guide (#164), chunk-index layout measurement (#110). Completed 2026-12-22; 24/24 requirements, BOPEN-05 partly met (accepted).
+
+**v2.7:** Lock in store format 11 so later releases can always read it, finish the `seed` / `store create` CLI change, cut the daemon CPU of a cold read to about 1 ms per MiB, and move the last real waits to virtual time. Shipped as `v2.7.0`; the 1 ms/MiB target and the syscall target of READ-01 are not met (accepted; #657).
 
 **v2.6:** Fix every open correctness issue and the test-quality issues, move the GC policy into the composition root, add the remote object-store layout (#281), and publish a real release from `main` at the end. Shipped as `v2.6.0` and `v2.6.1`; VT-02 and VT-03 deferred.
 
@@ -143,13 +158,28 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - ✓ Release pipeline and distribution: binaries, gates, reports, SBOM, provenance, Homebrew, `.deb`, `.rpm`, Docker; real releases `v2.6.0` and `v2.6.1` from `main` (#178) — v2.6
 - ✓ Stale docs lines fixed (#398) — v2.6
 
+### Validated (v2.7)
+
+- ✓ Store format 11 frozen: a fixture store of `v2.6.0` is read in CI on each PR; a Stability section and the README promise (#156) — v2.7
+- ✓ `seed` always makes a tag with a required `--name`, a repeat is idempotent, `seed` without a store is refused (#623, #622) — v2.7
+- ✓ One batched plan for each FUSE READ, a `Buffers` pool through `App`, the check in place, an iovec reply, a decoded-chunk slot, cold-read rows measured again (#648) — v2.7 (READ-01 partly met: the syscall target is missed, accepted by the owner; rest in #657)
+- ✓ `storage-s3` tests on paused tokio time; the #390 tests on the manual clock or on events; a CI gate for fixed waits in tests (#632, #451, #466) — v2.7
+
+### Validated (v2.8)
+
+- ✓ Branch open does not grow with the pack count: optional store index, lazy pack tables, upload slots for large chunks (#709) — v2.8 (BOPEN-05 partly met, accepted by the owner)
+- ✓ `slicefs report` with no paths and GitHub issue forms (#160) — v2.8
+- ✓ User guide under `docs/user`, commands checked against `--help` (#164) — v2.8
+- ✓ Several mounts of one store at the same time: one store process, GC over all roots, replay per root, per-mount unmount, `root list` MOUNT column (#92) — v2.8
+- ✓ Chunk-index layout options measured; the #110 decision stays with the owner — v2.8
+
 ### Active
 
-- [ ] VT-02: `storage-s3` tests use paused tokio time, no real sleeps (#632) — moved from v2.6
-- [ ] VT-03: the #390 tests run on the manual clock; a real-time test waits for an event, not a fixed time (#451, #466) — moved from v2.6
-- [ ] Store format 11 read or conversion in each later release (#156)
-- [ ] `seed` always makes a tag with a required `--name`; `seed` without a store is refused (#623, #622)
-- [ ] Cold reads: one plan per FUSE READ with pooled reply buffers (#648)
+- [ ] `slicefs gc` fails (non-zero exit) when its store-index step fails — v2.9
+- [ ] A time limit for each unmount at the first stop signal — v2.9
+- [ ] Release `v2.8.0` through `release.yml` — v2.9
+- [ ] Cold reads: about 24-32 syscalls and about 1 ms of daemon CPU per MiB (#657) — rest of READ-01
+- [ ] Write path W0: fewer copies per byte written (#654)
 - [ ] Migration path between store formats (#155) — deferred until users need it
 
 ### Out of Scope
@@ -168,7 +198,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - FUSE-T is the macOS FUSE implementation (kext-free, uses NFS under the hood)
 - The `fuser` Rust crate provides cross-platform FUSE bindings
 - Rust workspace with a vendored, patched fuser; CI runs Linux tests in Docker (with pjdfstest, 4 workers) and macOS tests with FSKit mounts
-- About 159,000 lines of Rust in `crates/` after v2.6 (v2.6 changed 258 files in `crates/`: about 42,800 lines added, 6,100 removed). About 122,000 lines after v2.5 (v2.5 changed 308 files in `crates/`: about 54,900 lines added, 49,700 removed; the excluded lab `labs/storage-lab/` has about 59,000 lines more). About 117,000 lines after v2.4 (v2.3 and v2.4 together changed 116 files in `crates/`: about 27,000 lines added, 3,800 removed). About 82,000 lines after v2.2
+- About 171,000 lines of Rust in `crates/` after v2.7 (v2.7 changed 165 files in `crates/`: about 15,300 lines added, 2,600 removed). About 159,000 lines after v2.6 (v2.6 changed 258 files in `crates/`: about 42,800 lines added, 6,100 removed). About 122,000 lines after v2.5 (v2.5 changed 308 files in `crates/`: about 54,900 lines added, 49,700 removed; the excluded lab `labs/storage-lab/` has about 59,000 lines more). About 117,000 lines after v2.4 (v2.3 and v2.4 together changed 116 files in `crates/`: about 27,000 lines added, 3,800 removed). About 82,000 lines after v2.2
 - The architecture should anticipate distributed use but not build for it yet — clean interfaces at storage and metadata boundaries are the preparation
 
 ## Constraints
@@ -191,12 +221,12 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 | Custom sorted-run chunk index, not fjall (v2.1) | 1.37 vs 2.12 B/object, 9 ms vs 0.65 s open at 10M; fjall refuses a second-process open | ✓ Good |
 | Never hold a whole file in RAM (v2.1) | 1 GiB files must not cost 1 GiB of daemon memory | ✓ Good (VmHWM 165 MiB for a 4 GiB file) |
 | FastCDC stays 4/8/32 KiB (v2.1) | Size-class ideas parked until measured | ✓ Kept in v2.2; the profile is now per store; the benchmark recommends 8/32/128 KiB for a later default |
-| macOS worker default may be more than 1 (v2.2, Phase 18) | Spike S1 on FSKit CI: 2 requests in flight, 5 reply-order inversions, no errors | ⚠️ Revisit: the default stays 1; the macOS bench showed no gain (Phase 21) |
+| macOS worker default may be more than 1 (v2.2, Phase 18) | Spike S1 on FSKit CI: 2 requests in flight, 5 reply-order inversions, no errors | ✓ Changed in v2.7 (#647): the macOS default is half the CPUs, at most 4, after a bench on a 32-CPU Mac |
 | Keep `std::sync::RwLock` for the commit gate; release the gate before any wait (v2.2, Phase 18) | Spike S5: a new reader waits as long as the longest hold while a commit waits | ✓ Good; loom models of the gate pass (Phase 21.2) |
 | Stress harness with model check is the "done" test for the lock phases (v2.2, Phase 18) | Today's code fails it with free threads on one shared file | ✓ Good |
 | Fine-grained locks: parking_lot 0.12 shim with a debug rank checker; one `FileCell` per open inode; rebase and stream steps run unlocked under a per-file step token; log record appended under the apply locks (v2.2, Phase 19) | The harness passes with free threads on one file; six lock sites hold at most 262 us (macOS) and 1967 us (Linux); a step wait now has 10-15 s limits that give EIO | ✓ Good |
 | Dirty budget and flusher: writers wait for budget before any lock; one background flusher steps idle, expired or quiet files, one step per shared gate hold; `--dirty-budget` 64M, `--dirty-limit` min(32M, budget), `--dirty-idle` 5 s, `--dirty-expire` 30 s (v2.2, Phase 20) | No take-out of another file's state; all writers throttled with a commit waiting ends; Docker S7 with the flusher peaks at 287 MiB VmHWM under the 320 MiB cap | ✓ Good |
-| Worker pool: one FUSE reader, N workers by `--workers`; default 1 on macOS, `clamp(cpus/2, 1, 8)` on Linux; a worker panic aborts the daemon (v2.2, Phase 21) | 4 workers pass pjdfstest; reads 2.69x at 4 workers; writes flat past 2 workers (single pack appender) | ✓ Good; write scaling is open |
+| Worker pool: one FUSE reader, N workers by `--workers`; default 1 on macOS (half the CPUs, at most 4, since v2.7, #647), `clamp(cpus/2, 1, 8)` on Linux; a worker panic aborts the daemon (v2.2, Phase 21) | 4 workers pass pjdfstest; reads 2.69x at 4 workers; writes flat past 2 workers (single pack appender) | ✓ Good; write scaling is open |
 | Store header format 7 with compat, ro_compat and incompat flags; a new setting line always comes with a flag (v2.2, Phase 21.1) | Old releases must refuse or mount read-only what they do not understand | ✓ Good; the format freeze is an owner decision |
 | Safety gates run in the release gate, not on each PR (v2.2, Phase 21.2) | Owner decision (2026-11-26); the release must not ship with a failed gate | ✓ Good |
 | Chunk profile fixed per store at `seed`; default stays 4/8/32 KiB (v2.2, Phase 22) | A profile change is a store-format change; the owner decides the default | — Pending (the benchmark recommends 8/32/128 KiB) |
@@ -226,7 +256,13 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 | Store format 11 of v2.6.0 is the base for all later releases (owner, 2026-12-14) | First release with users; later releases read it or convert it (#156) | ✓ Done (Phase 52) |
 | Store format 11 frozen: fixture store-v11 made once by the v2.6.0 release binary; each later release reads it or converts it; CI checks it on each PR (Phase 52, 2026-12-15) | The promise of #156 in README and store-format.md; FMT-01..03 | ✓ Good |
 | Tag ruleset 29175082 disabled (owner, 2026-12-14) | GitHub refused the Actions app as a bypass actor on a personal-account repository | — Pending; off until the owner enables it |
-| No override for VT-02 and VT-03 at the v2.6 close (owner, 2026-12-15) | Tests must not wait real time | — Pending; next milestone (#632, #451, #466) |
+| No override for VT-02 and VT-03 at the v2.6 close (owner, 2026-12-15) | Tests must not wait real time | ✓ Done in v2.7 (Phase 56, PRs #693, #695) |
+| `seed` makes only tags, `--name` required, a repeat is idempotent; only `root create` makes a branch (v2.7, Phase 53) | A safe, repeatable seed for a program that embeds SliceFS (#623) | ✓ Good |
+| Read path R1: one plan for each FUSE READ, `Buffers` pool through `App`, check in place, iovec reply, decoded-chunk slot (v2.7, Phases 54, 55) | Fewer syscalls and copies for each MiB read; the hash check on read stays | ⚠️ Revisit: 73 syscalls per MiB against 24-32, 2.3-3.8 ms/MiB against about 1 ms (#657) |
+| `pools = off` keeps the decoded-chunk slot (v2.7, 55-07, reversible) | Without the slot, each 128 KiB READ decoded a whole 16 MiB chunk | ✓ Good; #688 makes it one code path |
+| Cold-read rows without a quiet machine: SliceFS and a direct read of the same file at the same time (owner, 2026-12-16) | No quiet machine is available | ✓ Good |
+| READ-01 accepted as partly met at the v2.7 close (owner, 2026-12-17) | One plan for each READ is in place; the syscall target needs readahead | — Pending; #657 |
+| VT-03 leftovers fixed before the release: `lock_wait_rows.rs` on virtual time, no `recv_timeout` fixed wait, the gate reads timed waits; stress harness A/B (owner, 2026-12-17) | Tests must not wait real time; a slower harness needs a cause | ✓ Done (PRs #693, #695; median pair ratio 0.976) |
 
 ## Evolution
 
@@ -247,4 +283,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-12-15 at the start of milestone v2.7*
+*Last updated: 2026-12-22 after the start of milestone v2.9*

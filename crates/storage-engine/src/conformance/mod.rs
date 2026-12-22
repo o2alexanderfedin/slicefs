@@ -1,5 +1,6 @@
 //! For tests: a store with faults, and a model with a checker.
 
+pub mod counting;
 pub mod log_home;
 pub mod model;
 pub mod sim;
@@ -55,6 +56,13 @@ pub fn condemn(store: &crate::Store, packs: &[PackName]) -> Result<()> {
     let gc = crate::record::Gc { owner: 77, seq: 1, round: 1, condemned: packs.to_vec(), ..crate::record::Gc::default() };
     storage::swap_sure(&*store.values, storage::Space::Gc, crate::store::GC_KEY, old.as_ref(), &gc.to_bytes())?;
     Ok(())
+}
+
+/// The packs that the state of the collector names as condemned now: a
+/// round is between its condemn (step 6) and its doom (step 10). Empty when
+/// no collector ran.
+pub fn condemned(store: &crate::Store) -> Result<Vec<PackName>> {
+    Ok(store.gc_state()?.map(|(g, _)| g.condemned).unwrap_or_default())
 }
 
 /// Random numbers from a seed.

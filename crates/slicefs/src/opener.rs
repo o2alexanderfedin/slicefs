@@ -41,8 +41,10 @@ impl StoreOpener for App {
     ///    error that names it. A store with no directory needs a local folder.
     /// 2. Connects (the backend makes the packs, the values and the scratch
     ///    folder).
-    /// 3. Sets the clock, the `Tuning`, the codecs (the zstd contexts) and
-    ///    the read buffers of this `App`; with `front`, calls
+    /// 3. Sets the clock, the `Tuning`, the codecs (the zstd contexts), the
+    ///    read buffers and the sibling set of the location (one for each
+    ///    location, see [`crate::AppBuilder::share_dedup`]) of this `App`;
+    ///    with `front`, calls
     ///    `ChunkStore::prepare` (hash, sizes of the profile, zstd level).
     /// 4. With `lease_proof`, sets the lease home in
     ///    [`HostPlaces::journal_dir`]. When the host ids do not read, the
@@ -61,6 +63,7 @@ impl StoreOpener for App {
         store.t = self.tuning().clone();
         store.codecs = self.codecs();
         store.buffers = self.buffers();
+        store.siblings = self.siblings(at);
         if let Some(front) = &mode.front {
             store = ChunkStore::prepare(store, front).map_err(io::Error::other)?;
         }
@@ -187,6 +190,20 @@ mod tests {
         assert_eq!(take_twice(Arc::clone(&off)), 0);
         assert_eq!(off.stats().pool.misses, 2);
         assert_eq!(off.slots().cap_bytes(), storage_engine::DEFAULT_SLOT_BYTES, "the key keeps the decoded-chunk slots");
+    }
+
+    /// MULTI-01: each open of one location gets the same sibling set, two
+    /// locations get two sets, and `share_dedup(false)` gives none.
+    #[test]
+    fn one_sibling_set_for_each_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (Location::Dir(dir.path().join("one")), Location::Dir(dir.path().join("two")));
+        let a = App::new(Config::default()).unwrap();
+        let set = |at: &Location| a.open_store(at, &OpenMode::bare()).unwrap().siblings.expect("a sibling set");
+        assert!(Arc::ptr_eq(&set(&one), &set(&one)), "two opens of one location share one set");
+        assert!(!Arc::ptr_eq(&set(&one), &set(&two)), "two locations have two sets");
+        let off = App::builder(Config::default()).share_dedup(false).build().unwrap();
+        assert!(off.open_store(&one, &OpenMode::bare()).unwrap().siblings.is_none(), "off: no set");
     }
 
     #[test]

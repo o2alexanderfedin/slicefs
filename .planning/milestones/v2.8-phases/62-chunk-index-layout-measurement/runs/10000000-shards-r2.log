@@ -1,0 +1,73 @@
+warning: unused workspace dependency `anyhow`
+  --> Cargo.toml:44:1
+   |
+44 | anyhow     = "1"
+   | ^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `anyhow`
+warning: unused workspace dependency `bincode`
+  --> Cargo.toml:31:1
+   |
+31 | bincode    = "2"
+   | ^^^^^^^
+   |
+help: consider removing the workspace dependency `bincode`
+warning: unused workspace dependency `criterion`
+  --> Cargo.toml:33:1
+   |
+33 | criterion  = { version = "0.5", features = ["html_reports"] }
+   | ^^^^^^^^^
+   |
+help: consider removing the workspace dependency `criterion`
+warning: unused workspace dependency `redb`
+  --> Cargo.toml:40:1
+   |
+40 | redb       = "3.1"
+   | ^^^^
+   |
+help: consider removing the workspace dependency `redb`
+warning: unused workspace dependency `tokio`
+  --> Cargo.toml:42:1
+   |
+42 | tokio      = { version = "1", features = ["full"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `tokio`
+store shards=16 backend=dir publish objects=61 bytes=560114176 requests=109
+store shards=16 backend=dir batch kind=hit size=1000 gets=3613 get_bytes=13218880 local_ms=70.148
+store shards=16 backend=dir batch kind=miss size=1000 gets=3898 get_bytes=14262064 local_ms=76.532
+store shards=16 backend=dir batch kind=hit size=100000 gets=88285 get_bytes=307528912 local_ms=4923.666
+store shards=16 backend=dir batch kind=miss size=100000 gets=94804 get_bytes=330162880 local_ms=5017.787
+store shards=16 backend=dir batch kind=hit size=1000 gets=2075 get_bytes=7266176 local_ms=60.108
+store shards=16 backend=dir batch kind=miss size=1000 gets=2102 get_bytes=7359920 local_ms=59.726
+store shards=16 backend=dir merge gets=4 get_bytes=35029504 puts=5 put_bytes=35004928 deletes=1 local_ms=334.121
+store shards=16 backend=dir batch kind=hit size=1000 gets=1040 get_bytes=3668912 local_ms=27.758
+store shards=16 backend=dir batch kind=miss size=1000 gets=1051 get_bytes=3707104 local_ms=17.939
+shard shards=16 ms=35223 runs_min=3 runs_max=4 runs_mean=3.812 bytes_written=4790462976 largest_file=29380608 hit_runs=3.593 miss_runs=3.813 hit_ns=23668.4 miss_ns=25723.4
+full_merge shard=0 runs_in=4 entries=624640 bytes_read=33886720 bytes_written=35004928 out_bytes=35004928 ms=253 hit_runs_before=3.77456279809221 hit_runs_after=0.9996820349761526 miss_runs_before=4.0 miss_runs_after=1.0
+store shards=64 backend=dir publish objects=237 bytes=561541248 requests=237
+store shards=64 backend=dir batch kind=hit size=1000 gets=3100 get_bytes=11553808 local_ms=65.807
+store shards=64 backend=dir batch kind=miss size=1000 gets=3339 get_bytes=12420432 local_ms=53.427
+store shards=64 backend=dir batch kind=hit size=100000 gets=87967 get_bytes=306620752 local_ms=3984.156
+store shards=64 backend=dir batch kind=miss size=100000 gets=94530 get_bytes=329380656 local_ms=4319.319
+store shards=64 backend=dir batch kind=hit size=1000 gets=1172 get_bytes=4086656 local_ms=43.150
+store shards=64 backend=dir batch kind=miss size=1000 gets=1170 get_bytes=4079712 local_ms=41.842
+store shards=64 backend=dir merge gets=3 get_bytes=8751104 puts=1 put_bytes=8726528 deletes=1 local_ms=73.941
+store shards=64 backend=dir batch kind=hit size=1000 gets=824 get_bytes=2874656 local_ms=20.230
+store shards=64 backend=dir batch kind=miss size=1000 gets=839 get_bytes=2926736 local_ms=16.060
+shard shards=64 ms=41067 runs_min=3 runs_max=6 runs_mean=3.703 bytes_written=4990415744 largest_file=7352320 hit_runs=3.484 miss_runs=3.704 hit_ns=17611.1 miss_ns=18205.0
+full_merge shard=0 runs_in=3 entries=155648 bytes_read=8443904 bytes_written=8726528 out_bytes=8726528 ms=55 hit_runs_before=2.7813664596273293 hit_runs_after=0.9975155279503105 miss_runs_before=3.0 miss_runs_after=1.0
+store shards=256 backend=dir publish objects=1086 bytes=567250176 requests=1086
+store shards=256 backend=dir batch kind=hit size=1000 gets=3052 get_bytes=11868256 local_ms=45.208
+store shards=256 backend=dir batch kind=miss size=1000 gets=3010 get_bytes=11701216 local_ms=51.267
+store shards=256 backend=dir batch kind=hit size=100000 gets=78319 get_bytes=274052656 local_ms=2947.927
+store shards=256 backend=dir batch kind=miss size=100000 gets=73896 get_bytes=258398352 local_ms=3106.077
+store shards=256 backend=dir batch kind=hit size=1000 gets=480 get_bytes=1674048 local_ms=26.911
+store shards=256 backend=dir batch kind=miss size=1000 gets=466 get_bytes=1624816 local_ms=26.749
+store shards=256 backend=dir merge gets=4 get_bytes=2216224 puts=1 put_bytes=2191648 deletes=1 local_ms=18.900
+store shards=256 backend=dir batch kind=hit size=1000 gets=492 get_bytes=1712592 local_ms=16.150
+store shards=256 backend=dir batch kind=miss size=1000 gets=480 get_bytes=1670928 local_ms=19.413
+shard shards=256 ms=54610 runs_min=3 runs_max=6 runs_mean=4.242 bytes_written=5897241088 largest_file=1847296 hit_runs=4.002 miss_runs=4.242 hit_ns=11462.0 miss_ns=11644.7
+full_merge shard=0 runs_in=4 entries=39040 bytes_read=2117920 bytes_written=2191648 out_bytes=2191648 ms=14 hit_runs_before=3.7524271844660193 hit_runs_after=0.9951456310679612 miss_runs_before=4.0 miss_runs_after=1.0
+INDEX-BENCH name=10000000-shards-r2 cap=free cap_bytes=0 exit=0 oom_killed=false seconds=184 load_before=41.82,34.66,32.74 load_after=50.27,41.64,36.05

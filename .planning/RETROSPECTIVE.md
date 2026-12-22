@@ -241,6 +241,79 @@
 ### Cost Observations
 - Notable: no cost figures were recorded for this milestone.
 
+## Milestone: v2.7 — Stable format, seed CLI and faster reads
+
+**Shipped:** 2026-12-17 (release `v2.7.0`)
+**Phases:** 5 | **Plans:** 39 of 39
+
+### What Was Built
+- A format-11 fixture store made by the `v2.6.0` binary, read in CI on each PR, and the written stability promise (#156).
+- `seed` makes only named tags, a repeat changes nothing, and `seed` into a path with no store is refused (#623, #622).
+- Reads R1: one batched plan for each FUSE READ, a `Buffers` pool through `App`, the hash check in place, an iovec reply and a decoded-chunk slot; the cold-read rows measured again (#648).
+- The last fixed real waits in tests moved to virtual time or to events, with a CI gate for fixed waits in tests (#632, #451, #466).
+
+### What Worked
+- The format-11 fixture landed first, so the rewrite of the read path ran with a guard for the stored bytes.
+- Phases 53, 54-55 and 56 ran in parallel after Phase 52; their code areas were separate.
+- Interleaved A/B runs on one busy host gave a clear answer for the stress harness (PR #695) where single runs on a loaded host did not.
+- The audit named each open item, and the owner decided each one in one pass before the release.
+
+### What Was Inefficient
+- No phase wrote a VERIFICATION.md, so the strict audit score was 0 satisfied, and the evidence had to come from the SUMMARY and REVIEW files.
+- READ-01 had a numeric target (24-32 syscalls per MiB) that one plan for each READ could not reach without readahead. The gap showed only at the last measurement (54-07).
+- The 55-04 and 55-05 measurements found real problems (macOS memory, slot hit rate, `pools = off` slowdown), so 55-07 was an extra plan with no PLAN file, and the measured rows are of the code before it.
+- The VT-03 leftovers (a lock-stats exception and a `recv_timeout` wait that the gate did not see) came back as release blockers after the phase was merged.
+
+### Patterns Established
+- A store-format promise is checked by a fixture made once by the release binary, not by a fixture that the current code makes.
+- A speed claim on a busy host is an interleaved A/B with pairs; the quiet-machine gate is not needed.
+- The time gate reads timed waits (`recv_timeout`, `wait_timeout`, `park_timeout`, tokio `timeout`), not only sleeps.
+
+### Key Lessons
+- Check a numeric target with a quick trace before the plan depends on it; a target that needs another mechanism (readahead) belongs in its own requirement.
+- Write a VERIFICATION.md for each phase, so that the audit score matches the evidence.
+- When a measurement finds a problem, plan the fix and measure the rows again after it.
+
+### Cost Observations
+- Notable: no cost figures were recorded for this milestone.
+
+## Milestone: v2.8 — Branch open at scale, several mounts, user kit
+
+**Completed:** 2026-12-22 (in `develop`, not released yet)
+**Phases:** 6 | **Plans:** 46 of 46
+
+### What Was Built
+- A store index (`sindex/`, built by GC) and lazy pack tables: `mount --branch` makes a fixed number of requests at 100 to 40,000 packs; `root create` is bounded; old binaries read an indexed store (#709).
+- Upload slots by a byte budget, so large-chunk packs do not wait behind the 2 ordinary slots (BOPEN-05, partly met).
+- `slicefs report` with no paths, GitHub issue forms, and a user guide under `docs/user` that CI checks against `--help` (#160, #164).
+- Several mounts of one store: one store process hosts all mounts on a machine, with a gate, log and lock for each root; GC over all roots; replay per root; per-mount unmount and signals; `root list` MOUNT column; one store process per `s3://` store (#92).
+- Measured chunk-index layout options (#110); the decision stays with the owner.
+
+### What Worked
+- Each phase wrote a VERIFICATION.md, so the audit had a 3-source check for all 24 requirements (the v2.7 lesson).
+- Splitting #92 into two phases with a GC guard in between kept data safe while the GC cut was built.
+- A code review with a fixer before the verifier caught 4 warnings in Phase 61 (signals, spaces in mount points, `lsof` limit, relative run folder).
+- Proof scripts (`multi-mount.sh`, `gc-cut.sh`) on Linux and FSKit CI rounds on macOS tested the real process boundaries, not only in-process models.
+
+### What Was Inefficient
+- Executors twice ended their turn on af:plain output and had to be resumed.
+- `each_step.rs` is slow (about 12 min alone on a Mac) and raises the CI job time.
+- The Linux build volume grew to 58 GB during one phase, and the build cache in Docker added new hangs (#748, #749).
+- Deferred items in a table could not be acknowledged by the GSD tool; they were rewritten as entries at the close.
+
+### Patterns Established
+- A one-way store change (the store index) ships optional, with a read path for stores without it and a check that older binaries read the new store.
+- A public API change of the library goes into an API-notes file per phase and into the PR text.
+- Per-root state (lock, log, gate) is keyed by root; the store process is the only host of shared services (collector, `ctl/`).
+
+### Key Lessons
+- Tell subagents to write af:plain output into the file and continue.
+- Write deferred items as entries (heading + status), not as a table.
+- Measure the CI job time on the PR run when a phase adds a slow test.
+
+### Cost Observations
+- Notable: no cost figures were recorded for this milestone.
+
 ## Cross-Milestone Trends
 
 | Milestone | Phases | Plans | Requirements superseded |
@@ -253,3 +326,5 @@
 | v2.4 | 6 | 47 | 0/32 |
 | v2.5 | 8 (4 closed by owner decision) | 69 | 4/40 superseded (+2 dropped, 1 moved) |
 | v2.6 | 8 | 93 | 0/31 (2 moved to the next milestone) |
+| v2.7 | 5 | 39 | 0/14 (READ-01 partly met, accepted) |
+| v2.8 | 6 | 46 | 0/24 (BOPEN-05 partly met, accepted) |

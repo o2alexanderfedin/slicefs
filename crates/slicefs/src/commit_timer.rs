@@ -168,25 +168,30 @@ pub fn spawn_commit_timer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
     use crate::filesystem::SliceFsFilesystem;
     use metadata::store::DictMetadataStore;
     use slicefs_traits::metadata::MetadataStore;
     use metadata::store_io::StoreIo;
-    use std::sync::Mutex;
+    use std::sync::{mpsc, Mutex};
     use storage_engine::ManualClock;
 
-    /// The real time that a test waits for an event of another thread.
-    const LIMIT: Duration = Duration::from_secs(10);
+    /// What the test sees of the timer pass while it holds the gate.
+    enum Seen {
+        /// The pass of the timer is at the gate (the pause hook
+        /// `CommitGateWait`): it waits there while the test holds the gate.
+        AtGate,
+        /// The `advance` of the test returned or panicked (its settle cap):
+        /// with no `AtGate` before it, the timer never tried a commit.
+        AdvanceEnded,
+    }
 
-    /// Wait (real time, bounded) until `f` is true. It is for an event of
-    /// another thread (the timer in its wait, a queued commit), not for time
-    /// on the clock: that moves only by `advance`.
-    fn until(what: &str, f: impl Fn() -> bool) {
-        let start = Instant::now();
-        while !f() {
-            assert!(start.elapsed() < LIMIT, "{what}: not seen in {LIMIT:?}");
-            std::thread::yield_now();
+    /// Sends `AdvanceEnded` when it is dropped: also when `advance` panics,
+    /// so the test does not wait for an event that never comes (#724).
+    struct AdvanceEnd(mpsc::Sender<Seen>);
+
+    impl Drop for AdvanceEnd {
+        fn drop(&mut self) {
+            let _ = self.0.send(Seen::AdvanceEnded);
         }
     }
 
@@ -214,16 +219,45 @@ mod tests {
             let h = spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), interval, stop.clone());
             fs.test_write(fh, 0, b"timer").unwrap();
             fs.test_release(ino, fh).unwrap();
-            until("the timer waits on the clock", || manual.next_deadline() == Some(interval));
+            // An advance of zero waits until the timer is in its first wait
+            // on the clock (#724: no real-time limit for that).
+            manual.advance(Duration::ZERO);
+            assert_eq!(manual.next_deadline(), Some(interval), "the timer waits on the clock");
+            let (seen_tx, seen) = mpsc::channel();
+            let at_gate = Mutex::new(seen_tx.clone());
+            fs.test_set_pause_hook(Some(Arc::new(move |at| {
+                if matches!(at, Pause::CommitGateWait) {
+                    let _ = at_gate.lock().unwrap().send(Seen::AtGate);
+                }
+            })));
             std::thread::scope(|sc| {
                 // The pass of the timer waits for the gate, and the advance
                 // waits for the pass: it returns after the commit.
-                let adv = sc.spawn(|| manual.advance(interval));
-                until("the timer tries a commit and waits for the gate", || fs.test_gate_exclusive_waiters() == 1);
+                let clock = &manual;
+                let adv = sc.spawn(move || {
+                    let _end = AdvanceEnd(seen_tx);
+                    clock.advance(interval);
+                });
+                // The test waits for the event, not for a time: the pass is
+                // at the gate, or the advance ended without it (a failure).
+                match seen.recv() {
+                    Ok(Seen::AtGate) => {}
+                    Ok(Seen::AdvanceEnded) | Err(_) => panic!("the advance ended, and the timer did not try a commit: {:?}", adv.join().err()),
+                }
+                // The hook runs just before the gate request: wait until the
+                // timer is queued for the exclusive gate. The state or the end
+                // of the advance ends this loop, not a time.
+                while fs.test_gate_exclusive_waiters() != 1 {
+                    if let Ok(Seen::AdvanceEnded) = seen.try_recv() {
+                        panic!("the advance ended, and the timer did not wait for the gate: {:?}", adv.join().err());
+                    }
+                    std::thread::yield_now();
+                }
                 assert!(fs.meta().current_root().is_none(), "commit must wait for the operation");
                 drop(op);
                 adv.join().unwrap();
             });
+            fs.test_set_pause_hook(None);
             h
         };
         assert!(!fs.meta().has_uncommitted_changes(), "the pass of the timer committed");
@@ -302,7 +336,9 @@ mod tests {
         let manual = ManualClock::new();
         let stop = crate::stop::StopSignal::with_clock(manual.clone());
         let h = spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), interval, stop.clone());
-        until("the timer waits on the clock", || manual.next_deadline() == Some(interval));
+        // An advance of zero waits until the timer is in its first wait.
+        manual.advance(Duration::ZERO);
+        assert_eq!(manual.next_deadline(), Some(interval), "the timer waits on the clock");
         // The advance waits for the pass. When the pass ends the loop, its
         // track ends: no wait of the timer is left on the clock.
         manual.advance(interval);

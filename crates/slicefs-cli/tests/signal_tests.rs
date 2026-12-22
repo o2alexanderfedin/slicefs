@@ -10,11 +10,7 @@ fn a_signal_calls_the_stop_callback_and_ignored_signals_stay_ignored() {
     unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
 
     let (tx, rx) = mpsc::channel();
-    slicefs_cli::signals::install(move |sig| {
-        tx.send(sig).unwrap();
-        true
-    })
-    .unwrap();
+    slicefs_cli::signals::install(move |sig| tx.send(sig).unwrap()).unwrap();
 
     unsafe { libc::raise(libc::SIGHUP) };
     unsafe { libc::raise(libc::SIGTERM) };

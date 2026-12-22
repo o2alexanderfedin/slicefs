@@ -3,7 +3,7 @@
 //! [`crate::run_main`] builds the one `Config` ([`crate::config_file::load`]) and the one
 //! `App`, and [`run`] gives the command to the function of its group:
 //! [`mount`] (mount, unmount), [`store`] (store create), [`offline`] (seed,
-//! import, gc, rehash, stats, scrub)
+//! import, gc, rehash, stats, scrub, report)
 //! and [`refs`] (root, pin). Each function gets the `App` and the `Config` as
 //! arguments.
 
@@ -24,6 +24,12 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
         Cmd::Store { cmd } => store::run(app, cmd, json),
         c => offline::run(app, config, c, json),
     }
+}
+
+/// Runs `slicefs report <store>` with the state of the config load
+/// ([`crate::config_file::load_report`]): `config.status` prints its word.
+pub fn report(app: &App, config: &Config, store: &std::path::Path, json: bool, config_status: crate::config_file::ConfigStatus) {
+    offline::report(app, config, store, json, config_status);
 }
 
 /// Prints the error `e` and exits with `code`: the line

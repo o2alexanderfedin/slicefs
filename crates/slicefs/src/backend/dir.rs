@@ -10,9 +10,17 @@ use std::path::Path;
 
 use crate::header::FORMAT_FILE;
 
-/// The directories that the engine makes when it opens a directory store, and
-/// `local` for its scratch space.
-pub const STORE_DIRS: [&str; 9] = ["pack", "snap", "name", "lease", "gc", "branch", "moved", "temp", "local"];
+/// The directories that the engine makes when it opens a directory store,
+/// `local` for its scratch space, `sindex` for the names of the store index,
+/// and `badcopy` for the records of bad copies (#719). The engine makes
+/// `sindex` and `badcopy` with their first key write only, so a store has
+/// them or not, and no open requires them ([`has_engine_spaces`]).
+pub const STORE_DIRS: [&str; 11] = ["pack", "snap", "name", "lease", "gc", "branch", "moved", "temp", "local", "sindex", "badcopy"];
+
+/// The entries of [`STORE_DIRS`] that a store can lack and still be a store:
+/// the scratch space, the folder of the store index, and the folder of the
+/// records of bad copies.
+const OPTIONAL_DIRS: [&str; 3] = ["local", "sindex", "badcopy"];
 
 /// The first line of the `FORMAT` file in `dir` (the header of an older
 /// SliceFS), from at most 256 bytes of the file. `None` when the file is not
@@ -48,7 +56,32 @@ pub fn has_name_or_branch(dir: &Path) -> bool {
 /// or the `FORMAT` file of an older store (the header check then refuses
 /// it). For `content::require_store`, before gc, rehash, stats and scrub.
 pub fn looks_like_store(dir: &Path) -> bool {
-    ["pack", "name", "branch"].iter().any(|d| dir.join(d).is_dir()) || dir.join(FORMAT_FILE).is_file()
+    matches!(probe_store(dir), Ok(true))
+}
+
+/// [`looks_like_store`] that keeps an access failure apart from "not a
+/// store" (review WR-04): `Ok(true)` when `dir` looks like a store, `Ok(false)`
+/// when each entry is not there (or a part of the path is not a directory),
+/// and the error when an entry cannot be checked, for example with no
+/// permission or a symlink loop. For `slicefs report`.
+///
+/// # Errors
+///
+/// The first error of a check that is not "not there".
+pub fn probe_store(dir: &Path) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    let mut failed = None;
+    for (name, want_dir) in [("pack", true), ("name", true), ("branch", true), (FORMAT_FILE, false)] {
+        match std::fs::metadata(dir.join(name)) {
+            Ok(m) if m.is_dir() == want_dir && (want_dir || m.is_file()) => return Ok(true),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    failed.map_or(Ok(false), Err)
 }
 
 /// True when each entry of `dir` is one of the [`STORE_DIRS`] (a directory)
@@ -71,12 +104,12 @@ pub fn only_engine_entries(dir: &Path) -> std::io::Result<bool> {
 }
 
 /// True when `dir` has each space directory that the engine makes when it
-/// opens a store (the [`STORE_DIRS`] but `local`). An open of such a
-/// directory makes no new directory in it. For `store create`: a store with
+/// opens a store (the [`STORE_DIRS`] but `local`, `sindex` and `badcopy`). An open of
+/// such a directory makes no new directory in it. For `store create`: a store with
 /// one more entry of its user (for example `.DS_Store` of macOS) is still a
 /// store.
 pub fn has_engine_spaces(dir: &Path) -> bool {
-    STORE_DIRS.iter().filter(|d| **d != "local").all(|d| dir.join(d).is_dir())
+    STORE_DIRS.iter().filter(|d| !OPTIONAL_DIRS.contains(d)).all(|d| dir.join(d).is_dir())
 }
 
 /// True when `dir` is not there or has no entry. For the target of a rehash:
@@ -130,6 +163,37 @@ pub fn space(path: &Path) -> Option<(u64, u64, u64, u32)> {
 mod tests {
     use super::*;
     use crate::header::FORMAT_FILE;
+
+    /// Review WR-04: a store, a folder that is not one, a path that is not
+    /// there or that is a file give `Ok`; a symlink loop and (for a user that
+    /// is not root) a folder with no permission give the error.
+    #[test]
+    fn probe_store_keeps_an_access_failure_apart() {
+        let d = tempfile::TempDir::new().unwrap();
+        assert!(!probe_store(d.path()).unwrap(), "an empty folder");
+        assert!(!probe_store(&d.path().join("missing").join("x")).unwrap(), "not there");
+        std::fs::write(d.path().join("afile"), b"x").unwrap();
+        assert!(!probe_store(&d.path().join("afile")).unwrap(), "a file");
+        std::fs::create_dir(d.path().join("name")).unwrap();
+        assert!(probe_store(d.path()).unwrap() && looks_like_store(d.path()));
+        let old = tempfile::TempDir::new().unwrap();
+        std::fs::write(old.path().join(FORMAT_FILE), b"x").unwrap();
+        assert!(probe_store(old.path()).unwrap(), "the FORMAT file of an old store");
+        let looped = d.path().join("loop");
+        std::os::unix::fs::symlink("loop", &looped).unwrap();
+        assert!(probe_store(&looped).is_err(), "a symlink loop is not 'no store'");
+        assert!(!looks_like_store(&looped));
+        // Root passes a mode check, so only another user sees the denial.
+        if crate::ctl::euid() != 0 {
+            let shut = d.path().join("shut");
+            std::fs::create_dir(&shut).unwrap();
+            std::fs::create_dir(shut.join("pack")).unwrap();
+            std::fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+            let got = probe_store(&shut).map_err(|e| e.kind());
+            std::fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+            assert_eq!(got, Err(std::io::ErrorKind::PermissionDenied));
+        }
+    }
 
     /// The old format line: the first line of the FORMAT file (at most 256
     /// bytes), `None` with no file; another read error is an error.
@@ -187,6 +251,14 @@ mod tests {
         std::fs::create_dir(d.path().join("name")).unwrap();
         std::fs::write(d.path().join("lock-name"), b"").unwrap();
         assert!(only_engine_entries(d.path()).unwrap());
+        // The folder of the store index and its lock file are engine entries.
+        std::fs::create_dir(d.path().join("sindex")).unwrap();
+        std::fs::write(d.path().join("lock-sindex"), b"").unwrap();
+        // The folder of the records of bad copies and its lock file are
+        // engine entries.
+        std::fs::create_dir(d.path().join("badcopy")).unwrap();
+        std::fs::write(d.path().join("lock-badcopy"), b"").unwrap();
+        assert!(only_engine_entries(d.path()).unwrap());
         for (entry, dir) in [("notes.txt", false), ("lock-mine", false), ("lock-pack", true), ("pack", false)] {
             let e = tempfile::tempdir().unwrap();
             if dir {
@@ -197,6 +269,28 @@ mod tests {
             assert!(!only_engine_entries(e.path()).unwrap(), "{entry} dir={dir}");
         }
         assert!(only_engine_entries(&d.path().join("missing")).is_err());
+    }
+
+    /// A store has the engine spaces when it has each one but `local`,
+    /// `sindex` and `badcopy`: a store of an older build has no `sindex/` and
+    /// no `badcopy/`, and it stays a store.
+    #[test]
+    fn a_store_has_the_engine_spaces_with_or_without_the_index_and_bad_copy_folders() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(!has_engine_spaces(d.path()));
+        for dir in ["pack", "snap", "name", "lease", "gc", "branch", "moved"] {
+            assert!(!has_engine_spaces(d.path()), "{dir} is missing");
+            std::fs::create_dir(d.path().join(dir)).unwrap();
+        }
+        assert!(!has_engine_spaces(d.path()), "temp is missing");
+        std::fs::create_dir(d.path().join("temp")).unwrap();
+        assert!(has_engine_spaces(d.path()), "no sindex/ and no local/");
+        std::fs::create_dir(d.path().join("sindex")).unwrap();
+        assert!(has_engine_spaces(d.path()), "with sindex/");
+        assert!(STORE_DIRS.contains(&"sindex"));
+        std::fs::create_dir(d.path().join("badcopy")).unwrap();
+        assert!(has_engine_spaces(d.path()), "with badcopy/");
+        assert!(STORE_DIRS.contains(&"badcopy"));
     }
 
     #[test]

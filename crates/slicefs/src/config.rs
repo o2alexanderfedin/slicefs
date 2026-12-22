@@ -27,6 +27,15 @@ pub struct HostConfig {
     /// `machine_id_file`: the file that names the machine id when the system
     /// has none.
     pub machine_id_file: Option<PathBuf>,
+    /// `run_dir`: the run folder of this user. It holds the `ctl/` folder of
+    /// each store at a URL, in a folder named by a digest of the store
+    /// location and its S3 endpoint, so every mount and command of one such
+    /// store on this machine finds one `ctl/` folder, whatever its
+    /// `--local-dir` (R8 of Phase 61). `None`: the `ctl/` folder of a store at
+    /// a URL is in its journal folder in `--local-dir` (the place of v2.7.0).
+    /// The command line fills the default (`$XDG_STATE_HOME/slicefs`, else
+    /// `$HOME/.local/state/slicefs`); the builder has none.
+    pub run_dir: Option<PathBuf>,
     /// `pools`: reuse memory between requests: the zstd contexts and the
     /// read buffers of the stores (`None`: on). The pools keep at most 16
     /// idle zstd contexts of each kind and at most 2 MiB of idle read
@@ -83,6 +92,9 @@ pub struct MountConfig {
     pub workers: Option<usize>,
     /// Seconds.
     pub follow_interval: Option<u64>,
+    /// Seconds. The time that a mount has at the first stop signal to
+    /// unmount before its FUSE session is stopped.
+    pub unmount_limit: Option<u64>,
 }
 
 /// The defaults of `slicefs gc`. `None`: the default of the flag.
@@ -137,6 +149,8 @@ impl ConfigBuilder {
         local_dir: host.local_dir: PathBuf;
         /// `machine_id_file`.
         machine_id_file: host.machine_id_file: PathBuf;
+        /// `run_dir`.
+        run_dir: host.run_dir: PathBuf;
         /// `pools` (`true`: on).
         pools: host.pools: bool;
         /// `s3.endpoint`.
@@ -173,6 +187,8 @@ impl ConfigBuilder {
         mount_workers: mount.workers: usize;
         /// `mount.follow_interval` (seconds).
         mount_follow_interval: mount.follow_interval: u64;
+        /// `mount.unmount_limit` (seconds).
+        mount_unmount_limit: mount.unmount_limit: u64;
         /// `gc.grace` (seconds).
         gc_grace: gc.grace: u64;
         /// `gc.name_grace` (seconds).
@@ -196,8 +212,22 @@ impl ConfigBuilder {
         if let Some(url) = &self.config.s3.endpoint {
             check_endpoint(url).map_err(|why| ConfigError { key: "s3.endpoint", why })?;
         }
+        if let Some(dir) = &self.config.host.run_dir {
+            check_run_dir(dir).map_err(|why| ConfigError { key: "run_dir", why })?;
+        }
         Ok(self.config)
     }
+}
+
+/// Refuses a relative run folder (WR-04 of the Phase 61 review): it would
+/// put the `ctl/` folder of a store at a URL in another place for each
+/// current folder, so two mounts of one store would start two store
+/// processes.
+pub fn check_run_dir(dir: &std::path::Path) -> Result<(), String> {
+    if dir.is_absolute() {
+        return Ok(());
+    }
+    Err(format!("{} is a relative path; give an absolute path, so that each command finds the same run folder", dir.display()))
 }
 
 /// Refuses an endpoint with a user name or a password in its URL: the text of
@@ -222,6 +252,7 @@ mod tests {
             .branch("b")
             .local_dir("/l")
             .machine_id_file("/m")
+            .run_dir("/r")
             .pools(false)
             .s3_endpoint("http://127.0.0.1:9000")
             .s3_region("r")
@@ -230,12 +261,19 @@ mod tests {
             .s3_ca_file("/ca")
             .mount_commit_interval(10u64)
             .mount_compression(6)
+            .mount_unmount_limit(9u64)
             .gc_name_grace(5u64)
             .build()
             .unwrap();
-        assert_eq!(c.host, HostConfig { branch: Some("b".into()), local_dir: Some("/l".into()), machine_id_file: Some("/m".into()), pools: Some(false) });
+        assert_eq!(c.host, HostConfig { branch: Some("b".into()), local_dir: Some("/l".into()), machine_id_file: Some("/m".into()), run_dir: Some("/r".into()), pools: Some(false) });
+        // The builder fills no run folder: a library Config keeps `ctl/` of
+        // a store at a URL in its `--local-dir` (R8).
+        assert_eq!(Config::builder().build().unwrap().host.run_dir, None);
+        // WR-04 of the Phase 61 review: a relative run folder is refused.
+        assert_eq!(Config::builder().run_dir("state").build().unwrap_err().key, "run_dir");
         assert_eq!(c.s3, S3Config { endpoint: Some("http://127.0.0.1:9000".into()), region: Some("r".into()), path_style: true, allow_http: true, ca_file: Some("/ca".into()) });
         assert_eq!((c.mount.commit_interval, c.mount.compression, c.gc.name_grace), (Some(10), Some(6), Some(5)));
+        assert_eq!(c.mount.unmount_limit, Some(9));
         assert_eq!(Config::builder().build().unwrap(), Config::default());
     }
 

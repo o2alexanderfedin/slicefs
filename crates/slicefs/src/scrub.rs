@@ -11,10 +11,11 @@
 //! ## How the check works
 //!
 //! Every read goes through a reader that holds the commit that it reads, also
-//! when the store is read-only for this release (the hold lease is the only
-//! record that it writes: lease records only, never data): a commit of a mount
-//! and a collector round, on this or another machine, do not free it while
-//! scrub runs. The head of
+//! when the store is read-only for this release (the hold lease is then the
+//! only record that it writes): a commit of a mount and a collector round, on
+//! this or another machine, do not free it while scrub runs. On a store that
+//! this release can write, scrub also writes a record of each bad copy that it
+//! found (`badcopy/`, #719). It never writes data. The head of
 //! the branch is the one that its front holds from the start to step 4.
 //!
 //! 1. Root nodes: the root node of the head tree (`live`) and of the tree of
@@ -468,7 +469,7 @@ fn scrub_with(
 ) -> Result<ScrubReport, Box<dyn std::error::Error>> {
     crate::content::require_store(app, store_path)?;
 
-    crate::header::check(app, store_path, crate::header::Want::Read)?;
+    let opened = crate::header::check(app, store_path, crate::header::Want::Read)?;
     // Every access holds, also a store that this release can only read: the
     // hold lease is the only record that such a reader writes (lease records
     // only, never data), and a collector of another machine respects it.
@@ -590,6 +591,15 @@ fn scrub_with(
     let mut objects = 0u64;
     for c in &commits {
         objects += verify_commit(&refs, c, hold, &scratch, &mut findings)?;
+    }
+    // #719: a durable record of each bad copy that the reads found (a copy is
+    // an object in one pack), so that a put of a mount does not count it as
+    // a hit, also before any read there. Only on a store that this release
+    // can write.
+    if opened.access == crate::header::Access::ReadWrite
+        && let Err(e) = refs.store().record_bad_copies()
+    {
+        findings.error(format!("the records of bad copies: {e}"));
     }
 
     // Step 3: the path pass of each root, only after damage, each through a
@@ -1399,6 +1409,100 @@ mod tests {
             }
         }
         panic!("no record of {id:?} could be damaged");
+    }
+
+    /// The bytes of the file `name` in the root directory, read through the
+    /// writer of a session. `None`: a read failed.
+    fn read_back(meta: &DictMetadataStore, cs: &ChunkStore, name: &str) -> Option<Vec<u8>> {
+        let ino = meta.lookup_name(1, name.as_bytes()).ok()?;
+        let manifest = meta.manifest_of(ino).ok()??;
+        let mut out = Vec::new();
+        for key in meta.manifest_entries(&manifest).ok()? {
+            out.extend(crate::content::get_all(cs, &key)?);
+        }
+        Some(out)
+    }
+
+    /// #719, the restore test of the issue, at crate level on a directory
+    /// store. Each `commit_with` is one mount. The damage is in the last chunk
+    /// of the file, or in its manifest (a metadata node). With `read`, the
+    /// read in the mount fails first; else a separate scrub finds the damage
+    /// first and writes its records, and the mount does not read the file
+    /// before `rm`. Then `rm` and `cp` of the same bytes, and the read works.
+    /// After two more mounts the read still works, from the writer and from a
+    /// read-only store. Then scrub is clean, gc ends with Ok, and a rehash
+    /// (dry run and real) of the store works.
+    fn restore(meta_node: bool, read: bool) {
+        let dir = new_store();
+        let store = dir.path();
+        let bytes = data(21, 300_000);
+        let key = commit_file(store, 1, "f", &bytes);
+        let bad = if meta_node {
+            let (cs, _, meta) = live_meta(store);
+            let ino = meta.lookup_name(1, b"f").unwrap();
+            let manifest = to_id(&meta.manifest_of(ino).unwrap().unwrap());
+            drop((cs, meta));
+            manifest
+        } else {
+            last_object(store, &key)
+        };
+        damage(store, &bad);
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        if !read {
+            let report = scrub_with(&app, store, true, CAPS, &mut || {}).unwrap();
+            assert_eq!(report.bad_objects, 1, "{report:?}");
+            assert!(store.join("badcopy").is_dir(), "scrub wrote a record");
+        }
+        commit_with(store, 2, |meta, cs| {
+            if read {
+                assert!(read_back(meta, cs, "f").is_none(), "the read fails");
+            }
+            meta.unlink_name(1, b"f").unwrap();
+            add_file(meta, cs, 1, "f", &bytes);
+            assert_eq!(read_back(meta, cs, "f").as_deref(), Some(&bytes[..]), "after rm and cp");
+        });
+        for mount in 0..2 {
+            commit_with(store, 3, |meta, cs| {
+                assert_eq!(read_back(meta, cs, "f").as_deref(), Some(&bytes[..]), "mount {mount}");
+            });
+            let (cs, _, meta) = live_meta(store);
+            assert_eq!(read_back(&meta, &cs, "f").as_deref(), Some(&bytes[..]), "read-only, mount {mount}");
+        }
+        let report = scrub_with(&app, store, true, CAPS, &mut || {}).unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        crate::gc::gc_report(&app, store, &crate::gc::GcOptions::default()).unwrap();
+        let (cs, _, meta) = live_meta(store);
+        assert_eq!(read_back(&meta, &cs, "f").as_deref(), Some(&bytes[..]), "after gc");
+        drop((cs, meta));
+        // Rehash works on this state of the store (a bad copy, a good copy,
+        // and with `read` false a record of the bad copy).
+        let to = dir.path().with_extension("rehashed");
+        crate::rehash::rehash_report_with(&app, &crate::rehash::RehashArgs::new(store, None, Some("sha256"), true), &mut |_| {}).unwrap();
+        crate::rehash::rehash_report_with(&app, &crate::rehash::RehashArgs::new(store, Some(&to), Some("sha256"), false), &mut |_| {}).unwrap();
+        let report = scrub_with(&app, &to, true, CAPS, &mut || {}).unwrap();
+        assert!(report.is_clean(), "{report:?}");
+        let _ = std::fs::remove_dir_all(&to);
+    }
+
+    #[test]
+    fn a_file_with_a_damaged_chunk_is_restored_by_rm_and_cp() {
+        restore(false, true);
+    }
+
+    #[test]
+    fn a_file_with_a_damaged_manifest_is_restored_by_rm_and_cp() {
+        restore(true, true);
+    }
+
+    /// Option B: scrub found the damage; no read in the mount before `rm`.
+    #[test]
+    fn a_damaged_chunk_that_scrub_found_is_restored_with_no_read() {
+        restore(false, false);
+    }
+
+    #[test]
+    fn a_damaged_manifest_that_scrub_found_is_restored_with_no_read() {
+        restore(true, false);
     }
 
     /// A use of the live root.

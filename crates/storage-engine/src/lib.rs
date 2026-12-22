@@ -8,6 +8,7 @@
 //! The protocol, and why it is safe, is in
 //! `docs/design/storage-many-writers.md`.
 
+pub mod bad_copies;
 mod branch_log;
 mod buffers;
 pub mod build;
@@ -31,15 +32,17 @@ pub mod snap_make;
 mod slots;
 mod snap_file;
 mod store;
+pub mod store_index;
 mod writer;
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
 
+pub use bad_copies::BadCopies;
 pub use branch_log::{BranchLog, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
 pub use buffers::{Buffers, BUFFER_CLASSES, DEFAULT_BUFFER_BYTES};
 pub use codecs::{CodecStats, Codecs, DEFAULT_CODECS};
-pub use collect::{CollectOptions, Collected, collect, collect_until};
+pub use collect::{CollectOptions, Collected, IndexBuild, collect, collect_until};
 pub use dedup::DedupMap;
 pub use error::{Error, Result};
 pub use fetch::Fetched;
@@ -58,5 +61,5 @@ pub use reader::{Reader, walk};
 pub use slots::{FetchClaim, Lookup, SharedChunk, SlotOwner, SlotStats, Slots, DEFAULT_SLOT_BYTES, DEFAULT_SLOT_CHUNKS};
 pub use record::Commit;
 pub use manual_clock::{ManualClock, SETTLE_CAP, SLEEP_CAP};
-pub use store::{Clock, HoldWatch, InScope, LoopTrack, Refs, SliceScope, Store, SystemClock, TICK, Tuning};
+pub use store::{Clock, HoldWatch, InScope, LoopTrack, Refs, Siblings, SliceScope, Store, SystemClock, TICK, Tuning};
 pub use writer::{Stream, Take, Writer};

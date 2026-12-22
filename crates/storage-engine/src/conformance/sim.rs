@@ -7,9 +7,13 @@
 //!
 //! A call can fail, lose its answer, or do its work later, also after the
 //! process of its actor has ended.
+//!
+//! Actors can be one process ([`Sim::one_process`]): a kill of one of them
+//! kills all of them, and their stores share one [`Siblings`] set (the
+//! writers of the roots of one store process).
 
 use super::Rng;
-use crate::store::Clock;
+use crate::store::{Clock, Siblings};
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -93,6 +97,8 @@ struct State {
     trace: Vec<String>,
     /// Values that no list shows, as `space/key` starts.
     hidden: Vec<(String, Duration)>,
+    /// The actors that are one process, and the sibling set of each.
+    processes: Vec<(Vec<usize>, Arc<Siblings>)>,
 }
 
 /// The store.
@@ -118,6 +124,17 @@ fn version(n: u64) -> Version {
 }
 
 impl State {
+    /// The process of the actor `id` ends: and with it each actor of the
+    /// same process ([`Sim::one_process`]).
+    fn kill(&mut self, id: usize) {
+        let same: Vec<usize> = self.processes.iter().find(|(ids, _)| ids.contains(&id)).map_or_else(|| vec![id], |(ids, _)| ids.clone());
+        for a in same {
+            if let Some(actor) = self.actors.get_mut(a) {
+                actor.killed = true;
+            }
+        }
+    }
+
     fn apply(&mut self, work: Work) -> Result<Version> {
         match work {
             Work::Write(name, data) => {
@@ -208,6 +225,7 @@ impl Sim {
                 plan: Box::new(plan),
                 trace: Vec::new(),
                 hidden: Vec::new(),
+                processes: Vec::new(),
             }),
             hasher: Mutex::new(DEFAULT_HASHER),
             wake: Condvar::new(),
@@ -229,6 +247,15 @@ impl Sim {
             sim: self.clone(),
             actor: None,
         })
+    }
+
+    /// The actors `ids` (the numbers that [`Sim::run`] gives them, from 0)
+    /// are one process: a kill of one kills all, and their stores
+    /// ([`Host::siblings`]) share the returned set. Call it before the run.
+    pub fn one_process(&self, ids: &[usize]) -> Arc<Siblings> {
+        let set = Arc::new(Siblings::default());
+        self.lock().processes.push((ids.to_vec(), Arc::clone(&set)));
+        set
     }
 
     /// Takes another plan.
@@ -360,6 +387,13 @@ impl Host {
         u128::from(s.rng.number()) << 64 | u128::from(s.rng.number())
     }
 
+    /// The sibling set of the process of this actor ([`Sim::one_process`]),
+    /// or `None` when the actor is a process of its own.
+    pub fn siblings(&self) -> Option<Arc<Siblings>> {
+        let id = self.actor?;
+        self.sim.lock().processes.iter().find(|(ids, _)| ids.contains(&id)).map(|(_, set)| Arc::clone(set))
+    }
+
     /// The process of this actor has ended.
     pub fn is_killed(&self) -> bool {
         let s = self.sim.lock();
@@ -404,7 +438,7 @@ impl Host {
         };
         match fate {
             Fate::Kill => {
-                s.actors[id].killed = true;
+                s.kill(id);
                 Err(killed())
             }
             Fate::Transient => Err(StoreError::new(ErrorKind::Transient, op)),
@@ -430,7 +464,7 @@ impl Host {
         let lost = |op| StoreError::with(ErrorKind::Ambiguous, op, "the answer is lost");
         let kill = |s: &mut State| {
             if let Some(id) = self.actor {
-                s.actors[id].killed = true;
+                s.kill(id);
             }
         };
         match fate {

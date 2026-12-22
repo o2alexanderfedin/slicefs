@@ -141,12 +141,18 @@ fn command(dir: &Path, tag: &str, json: bool, group: &str, sub: &str, store: &Pa
     client(dir, tag, &args)
 }
 
-/// The names in `ctl/` other than the two lock files.
+/// True for the name of a mount record file (`mount-*.json`), which a
+/// mount keeps in `ctl/` while it runs.
+fn is_mount_record(name: &str) -> bool {
+    name.starts_with("mount-") && name.ends_with(".json")
+}
+
+/// The names in `ctl/` other than the two lock files and the mount records.
 fn spool_files(store: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(store.join("ctl"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n != "server.lock" && n != "mounted.lock")
+        .filter(|n| n != "server.lock" && n != "mounted.lock" && !is_mount_record(n))
         .collect();
     names.sort();
     names
@@ -249,9 +255,15 @@ fn stale_spool_files_are_removed_at_mount_start() {
     std::fs::write(ctl.join(format!("{}.res", v7(3))), b"{}").unwrap();
     std::fs::write(ctl.join(format!("{}.req.tmp", v7(4))), b"{").unwrap();
     std::fs::write(ctl.join("junk"), b"x").unwrap();
+    // The record of a crashed mount (PD-05).
+    let stale = format!("mount-{}.json", "0".repeat(32));
+    std::fs::write(ctl.join(&stale), br#"{"schema":1}"#).unwrap();
 
     let started = mount(&store);
     assert_eq!(spool_files(&store), Vec::<String>::new(), "only server.lock stays");
+    let records: Vec<String> = std::fs::read_dir(&ctl).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| is_mount_record(n)).collect();
+    assert_eq!(records.len(), 1, "one record, of this mount: {records:?}");
+    assert_ne!(records[0], stale, "the stale record is removed");
     // A later request with a schema that the server does not know gets an
     // error reply and changes nothing. The server takes the requests in the
     // order of their IDs, so after this reply the planted request would have
@@ -439,9 +451,13 @@ fn an_unreadable_server_lock_is_named() {
     assert_eq!(segment_listing(&store), before, "a refused command writes nothing");
     assert_eq!(list.code, Some(0), "{}", list.stderr);
     // `root list` reads the engine names: it asks no mount, so it needs no
-    // server lock and says nothing about it.
+    // server lock. E2 of Phase 61: it reads the mount locks of `ctl/` for
+    // its MOUNT column; a `ctl/` that cannot be listed gives one note with
+    // the cause, and the list itself runs.
     assert!(list.stdout.contains(&slicefs_cli::host::default_branch().unwrap()), "{}", list.stdout);
-    assert!(list.stderr.is_empty(), "{}", list.stderr);
+    let notes: Vec<&str> = list.stderr.lines().collect();
+    assert_eq!(notes.len(), 1, "{}", list.stderr);
+    assert!(notes[0].starts_with("note: the MOUNT column is empty: the mounts of this machine cannot be read: ") && notes[0].contains("Not a directory"), "{}", list.stderr);
 }
 
 // ── root commit on a mounted store ───────────────────────────────────────────

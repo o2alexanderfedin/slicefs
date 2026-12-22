@@ -228,20 +228,40 @@ binary and has no `unsafe` in `src`.
   and every test that seeds or mounts a store (the branch of the host), in
   `cargo test` of the CI jobs `linux` and `macos`.
 
-### fuset_watch.rs: `getfsstat` in `is_mounted`
+### fuset_watch.rs: `getfsstat` in `mount_table`
 
 - **File and item**: `crates/slicefs/src/fuset_watch.rs`,
-  `is_mounted`. The module is `cfg(target_os = "macos")`.
-- **What it does**: reads the kernel mount table and compares each mount
-  point with the path.
-- **Safety argument**: The first call has a null buffer and returns only
+  `mount_table`. `is_mounted`, the unmount watcher and the signal stop
+  read the mount table through it. The module is
+  `cfg(target_os = "macos")`.
+- **What it does**: reads the kernel mount table. For each mount, it gets
+  the mount point and the file system id (`f_fsid`).
+- **Safety argument**: The first call has a null buffer. It returns only
   the count. The buffer is a `Vec` of `n + 8` zeroed `statfs` (all-zero is
   valid for this C struct). The size given to the kernel is the size of
-  that `Vec` in bytes, so the kernel writes at most that many entries. The
-  `Vec` is cut to the count that the second call returns. `f_mntonname` is
-  a fixed array that the kernel ends with a NUL, so `CStr::from_ptr` stays
-  inside the array.
+  that `Vec` in bytes. Thus, the kernel writes at most that many entries.
+  The code cuts the `Vec` to the count that the second call returns.
+  `f_mntonname` is a fixed array that the kernel ends with a NUL. Thus,
+  `CStr::from_ptr` stays inside the array. `fsid_t` is two `i32` values.
+  Thus, the `transmute` to `[i32; 2]` has the same size and layout.
 - **How it is tested**: `fuset_watch::tests::the_root_is_mounted_and_a_plain_directory_is_not`
+  in the CI job `macos`.
+
+### fuset_watch.rs: `sysctlbyname` in `mount_ids`
+
+- **File and item**: `crates/slicefs/src/fuset_watch.rs`, `mount_ids`.
+  The watcher and the signal stop use it.
+- **What it does**: reads the kernel list of mounts (the sysctl
+  `vfs.generic.vfsidlist`). It gets the file system id of each mount. A
+  mount stays in this list while an unmount of it runs. This is also true
+  when `getfsstat` does not show the mount.
+- **Safety argument**: The first call has a null buffer. It writes only
+  the size of the list into `len`. The buffer is a `Vec` of `[i32; 2]`. It
+  has room for 16 more entries than that size. The second call gets the
+  size of that `Vec` in bytes. Thus, the kernel writes at most that many
+  bytes. The kernel sets `len` to the number of bytes that it wrote. The
+  code cuts the `Vec` to that count.
+- **How it is tested**: `fuset_watch::tests::the_kernel_list_of_mounts_has_the_id_of_the_root`
   in the CI job `macos`.
 
 ### fuset_watch.rs: the `kill` of `spawn_unmount_watcher`
@@ -319,6 +339,60 @@ binary and has no `unsafe` in `src`.
   `only_the_server_of_the_mount_point_is_selected` and the two
   `test_kill_processes_at_mountpoint_*` tests, in the CI jobs `linux` and
   `macos`.
+
+### unmount.rs: `kill`, `proc_pidinfo` and `waitid` in `runs`
+
+- **File and item**: `crates/slicefs/src/unmount.rs`, `runs` and the macOS
+  `zombie` (three `unsafe` blocks), and the test
+  `runs_tells_live_zombie_and_gone_from_the_kernel` (one `unsafe` block).
+  `wait_exit` of `unmount` calls `runs` (CR-01 of the Phase 60 review).
+- **What it does**: `runs` sends signal 0 to one process. Signal 0 sends
+  nothing. It only checks that the process is there. On macOS, `zombie`
+  reads the state of the process with `proc_pidinfo(PROC_PIDTBSDINFO)`.
+  The test uses `waitid(WNOWAIT)` to wait until a child has exited. The
+  test does not reap the child.
+- **Safety argument**: `kill` takes two integers and touches no memory.
+  For a pid of 0 or less, `runs` gives false before the call. Thus it never
+  names a process group. `proc_pidinfo` gets a zeroed `proc_bsdinfo`
+  buffer and its size. The kernel writes at most that many bytes.
+  `assume_init` runs only when the call filled the whole struct. A zeroed
+  `proc_bsdinfo` (plain integers and byte arrays) is also valid.
+  `waitid` gets a zeroed `siginfo_t` buffer, and fills it.
+- **How it is tested**: `unmount::tests::runs_tells_live_zombie_and_gone_from_the_kernel`
+  (a live process, a zombie, a reaped child), in the CI jobs `linux` and
+  `macos`.
+
+### unmount.rs: `sysctl` in the macOS `argv_of`
+
+- **File and item**: `crates/slicefs/src/unmount.rs`, the macOS `argv_of`
+  (two `unsafe` blocks). `fuse_t_servers_of` calls it.
+  `kill_processes_at_mountpoint` and `own_servers` of `fuset_watch.rs`
+  also use it.
+- **What it does**: The first call reads `KERN_ARGMAX` into one `c_int`.
+  This value is the largest size of the arguments of a process. The second
+  call reads the `KERN_PROCARGS2` buffer of one process into a buffer of
+  that size. This buffer holds argc, the exec path, the argv strings and
+  then the environment. The safe function `procargs2_argv` then gets the
+  argv strings. The watcher of a root uses the last argument (the mount
+  point) to find the FUSE-T server of its own mount point (R5, review
+  IN-01). A suffix of the `ps` command line is not sufficient: with a space
+  in a mount point, the watcher can find the server of a different root.
+- **Safety argument**: Each call gets a pointer to a buffer and the size of
+  that buffer. The kernel writes a maximum of that number of bytes. Then it
+  sets the size to the number of bytes that it wrote. The first buffer is
+  one local `c_int` with its size. The second buffer is a `Vec<u8>` of
+  `KERN_ARGMAX` bytes. If that value is 0 or less, the function gives
+  `None` before the allocation. After the call, the function cuts the `Vec`
+  to the size that the kernel wrote. Thus the parser reads only bytes that
+  the kernel wrote. The calls set no value (a null pointer and 0). The
+  parser is safe code. It checks each index. A buffer of a different form
+  gives `None` and never a panic.
+- **How it is tested**: `unmount::tests::the_procargs2_parser_gives_argv_or_none`
+  (good and bad buffers, and each prefix of a good buffer),
+  `the_argv_of_a_child_reads_back_with_a_spaced_last_argument` (a real
+  child process with the last argument `x y`) and
+  `a_mount_point_with_a_space_chooses_only_its_own_server`, in the CI job
+  `macos`. On Linux, the same test reads `/proc/<pid>/cmdline`.
 
 ### backend/dir.rs: `statvfs` in `space`
 
@@ -631,6 +705,7 @@ These tools run by hand only. They are not part of the daemon.
 
 - `benchmarks/chunk-bench/src/main.rs`: a zeroed `rusage` and `getrusage`.
 - `benchmarks/index-bench/src/main.rs`: a counting `GlobalAlloc` that passes each call to `System`.
+- `benchmarks/index-bench/src/mapped.rs`: a read-only map of the run files that the bench itself wrote. It uses `mmap`, `madvise` (random access), `munmap`, `mincore` (resident bytes) and `sysconf` (page size). It makes one slice from the map. The map has the same length as the file. Nothing changes the file after the build. The map is removed in its `drop`, before the files are removed. The bench is run by hand.
 - `benchmarks/prolly-bench/src/main.rs`: a zeroed `rusage` and `getrusage` in one helper (`rusage`).
 
 ## Follow-ups
@@ -655,6 +730,7 @@ compares these lines with the code.
 
 - count: benchmarks/chunk-bench/src/main.rs 2
 - count: benchmarks/index-bench/src/main.rs 9
+- count: benchmarks/index-bench/src/mapped.rs 7
 - count: benchmarks/prolly-bench/src/main.rs 2
 - count: crates/metadata/src/store.rs 2
 - count: crates/metadata/tests/commit_bench.rs 1
@@ -671,10 +747,10 @@ compares these lines with the code.
 - count: crates/slicefs/src/alloc_tune.rs 23
 - count: crates/slicefs/src/backend/dir.rs 4
 - count: crates/slicefs/src/ctl.rs 1
-- count: crates/slicefs/src/fuset_watch.rs 1
+- count: crates/slicefs/src/fuset_watch.rs 2
 - count: crates/slicefs/src/host.rs 1
 - count: crates/slicefs/src/signals.rs 16
-- count: crates/slicefs/src/unmount.rs 1
+- count: crates/slicefs/src/unmount.rs 7
 - count: crates/storage-engine/src/liveness.rs 2
 - count: vendor/fuser/examples/passthrough_fork.rs 3
 - count: vendor/fuser/examples/simple.rs 3

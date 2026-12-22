@@ -10,7 +10,9 @@
 - ✅ **v2.4 Commits and refs** - Phases 31-36 (archived 2026-12-02; not tagged yet)
 - ✅ **v2.5 Storage backends** - Phases 37-43 (archived 2026-12-09; not tagged yet)
 - ✅ **v2.6 Correctness, test quality and release publishing** - Phases 44-51 (shipped 2026-12-15, releases `v2.6.0` and `v2.6.1`)
-- 🚧 **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (all phases merged; audit done, owner decisions pending)
+- ✅ **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (shipped 2026-12-17, release `v2.7.0`; [archive](milestones/v2.7-ROADMAP.md))
+- ✅ **v2.8 Branch open at scale, several mounts, user kit** - Phases 57-62 (completed 2026-12-22, not released yet; [archive](milestones/v2.8-ROADMAP.md))
+- 🚧 **v2.9 Release v2.8 and two operator fixes** - Phases 63-66 (in progress)
 
 ## Phases
 
@@ -246,132 +248,94 @@ Releases `v2.6.0` (run 49427295233) and `v2.6.1` (run 49493598917), both 2026-12
 
 </details>
 
-### 🚧 v2.7 Stable format, seed CLI and faster reads (Phases 52-56)
+<details>
+<summary>✅ v2.7 Stable format, seed CLI and faster reads (Phases 52-56) - SHIPPED 2026-12-17</summary>
 
-**Milestone goal:** Lock in store format 11 so that each later release can read it. Finish the `seed` and `store create` CLI change. Cut the daemon CPU of a cold read to about 1 ms per MiB.
+- [x] Phase 52: Format-11 fixture and stability promise (4/4 plans) — completed 2026-12-15
+- [x] Phase 53: Seed CLI: tag only, required name, idempotent (13/13 plans) — completed 2026-12-16
+- [x] Phase 54: Read plan and pooled buffers (7/7 plans) — completed 2026-12-15; READ-01 partly met and accepted by the owner, the rest in #657
+- [x] Phase 55: Decoded-chunk slot and cold-read measurement (7/7 plans) — completed 2026-12-16
+- [x] Phase 56: Virtual time leftovers (8/8 plans) — completed 2026-12-15; the VT-03 leftovers were fixed before the release (PRs #693, #695)
 
-**Order of work** (owner, 2026-12-15): #156 (format stability) is first. The CLI change (#623, #622) is required. The read work (#648) comes after #156, because the format-11 fixture guards the rewrite of the read path. It can run in parallel with the CLI work, because the code areas are separate. Virtual time (VT-02, VT-03) is independent.
+Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: override_closeout. Audit: 12/14 requirements met at `997afe7b` (gaps_found); owner decisions of 2026-12-17 accepted READ-01 as partly met and had the VT-03 leftovers fixed before the release; integration 9/9, flows 4/4. Full details: [`.planning/milestones/v2.7-ROADMAP.md`](milestones/v2.7-ROADMAP.md). Audit: [`.planning/milestones/v2.7-MILESTONE-AUDIT.md`](milestones/v2.7-MILESTONE-AUDIT.md).
 
-**Boundaries between phases:**
-- Phase 52 freezes format 11. It adds a fixture store made by `v2.6.0`, a CI check, and the written promise. It comes first.
-- Phase 53 changes `seed`. It has no code link to Phase 52. Owner order puts it after Phase 52. It can run in parallel with Phases 54 and 55.
-- Phase 54 is the read rewrite: one plan for each FUSE READ, the `Buffers` pool, the check in place and the iovec reply (`docs/research/io-performance.md`, 8.3 items 1 and 2, 8.5 step 2, 9.7 slice 2). Phase 55 adds the decoded-chunk slot (8.3 item 3). It then measures the cold-read rows again, so the numbers include every change of R1.
-- Phase 56 moves the last real waits to virtual time. It is independent.
+</details>
 
-**Not in this milestone:** `FOPEN_KEEP_CACHE` and the digest-to-root cache (R2), pool slices 3-6, the write path W0-W4, a change to the hash check on read (owner decision), a new store format or log record, and the migration script (#155).
+<details>
+<summary>✅ v2.8 Branch open at scale, several mounts, user kit (Phases 57-62) - COMPLETED 2026-12-22</summary>
 
-**Execution order:** Phase 52 runs first. After it, Phase 53, the chain 54 then 55, and Phase 56 can run in parallel. Phase 55 needs Phase 54.
+- [x] Phase 62: Chunk-index layout measurement (6/6 plans) — completed 2026-12-18 (#711)
+- [x] Phase 57: Branch open at scale (11/11 plans) — completed 2026-12-19 (#735); BOPEN-05 partly met and accepted by the owner
+- [x] Phase 58: Bug report command and issue templates (4/4 plans) — completed 2026-12-19 (#736)
+- [x] Phase 59: User guide (4/4 plans) — completed 2026-12-19 (#737)
+- [x] Phase 60: Several mounts: one process, per-root gate, log and lock (8/8 plans) — completed 2026-12-21 (#742)
+- [x] Phase 61: Several mounts: GC cut, crash replay, unmount and root list (13/13 plans) — completed 2026-12-22 (#750)
 
-**Research flags** (run `/gsd-plan-phase <N> --research-phase` only when the plan step needs it): Phase 52 (how to make a small fixture with the `v2.6.0` binary and keep it stable in git), Phase 54 (the leaf cursor, the extent join, the iovec patch of the vendored `fuser`, the buffer rules of 9.2). Skip for Phases 53, 55 and 56: the issues and the IO doc give the method.
+Not released yet (tags only through `release.yml` on `main`, with an owner OK). Closeout: override_closeout (5 deferred items of Phase 60 acknowledged, 2 resolved). Audit: tech_debt, 24/24 requirements (BOPEN-05 partial, accepted), integration 4/4, flows 1/1. Full details: [`.planning/milestones/v2.8-ROADMAP.md`](milestones/v2.8-ROADMAP.md). Audit: [`.planning/milestones/v2.8-MILESTONE-AUDIT.md`](milestones/v2.8-MILESTONE-AUDIT.md).
 
-- [x] **Phase 52: Format-11 fixture and stability promise** - a fixture store made by `v2.6.0` is read in CI on each PR, a build that cannot read it fails CI, and the "Stability" section and the README state the promise (#156) (4/4 plans) — completed 2026-12-15 (PR #651)
-- [x] **Phase 53: Seed CLI: tag only, required name, idempotent** - `seed` always makes a tag with a required `--name`, a repeat gives the same result, and `seed` into a path with no store is refused (#623, #622) (13/13 plans) — completed 2026-12-16 (PR #667)
-- [x] **Phase 54: Read plan and pooled buffers** - one batched plan for each FUSE READ, reply and extent buffers from a `Buffers` pool of `App`, the hash check in place, an iovec reply (#648) (7/7 plans) — completed 2026-12-15 (PRs #652, #660); READ-01 partly met: 73 syscalls per MiB, target 24-32
-- [x] **Phase 55: Decoded-chunk slot and cold-read measurement** - a chunk larger than the request is decoded and checked once, and the cold-read rows of the IO doc are measured again (#648) (7/7 plans) — completed 2026-12-16 (PR #689)
-- [x] **Phase 56: Virtual time leftovers** - `storage-s3` tests on paused tokio time, the #390 tests on the manual clock, no fixed real wait left (#632, #451, #466) (8/8 plans) — completed 2026-12-15 (PR #653); VT-03 has open owner items
+</details>
 
-### Phase 52: Format-11 fixture and stability promise
-**Goal**: Store format 11 of `v2.6.0` stays readable by each later release, and CI proves it on each PR.
-**Depends on**: Nothing (first phase)
-**Requirements**: FMT-01, FMT-02, FMT-03
+### 🚧 v2.9 Release v2.8 and two operator fixes (In Progress)
+
+**Milestone Goal:** Fix two operator faults that remain after v2.8, then publish the v2.8 work as release `v2.8.0`.
+
+- [x] **Phase 63: GC exit code** - `slicefs gc` exits non-zero when its store-index step fails (1/1 plans) — completed 2026-12-22 (#755)
+- [x] **Phase 64: Unmount time limit at the first signal** - one stuck unmount cannot block the other mounts or the exit (3/3 plans) — completed 2026-12-22
+- [ ] **Phase 65: Release v2.8.0** - version, notes, merge to `main`, `release.yml`, formula, tell slicecache
+- [ ] **Phase 66: LRU snapshot page cache (#573)** - often-used snapshot pages stay in the cache; fewer backend reads (added 2026-12-22, after the release)
+
+### Phase 63: GC exit code
+
+**Goal**: An operator or a script sees from the exit code of `slicefs gc` that its store-index step failed.
+**Depends on**: Phase 62
+**Requirements**: GCX-01, GCX-02, GCX-03
 **Success Criteria** (what must be TRUE):
-  1. A format-11 fixture store made by the `v2.6.0` release (files, a tag, a branch and a pack) is in the repository. CI mounts it read-only on each PR, and the bytes and hashes of its files match a stored manifest.
-  2. A build that cannot read the fixture fails CI. A test shows this with a deliberately broken read path. The rule for later changes is written next to the check: each format change after 11 needs a read path or a conversion, and a test against the fixture.
-  3. `docs/design/store-format.md` has a "Stability" section with the frozen format number 11, the release `v2.6.0` and the promise. The README states the promise in place of the "preview" note.
-**Plans**: 4/4 plans executed
+  1. A `slicefs gc` run whose index step fails (made to fail in a test with an injected fault) exits non-zero; the text and JSON output name the failed step and still show what was freed (GCX-01).
+  2. The background collector of a mount does not stop on a failed index step and tries again in the next round; the mount keeps running (GCX-02).
+  3. `docs/user` lists the exit codes of `slicefs gc` (GCX-03).
+**Plans**: 1/1 plans executed
 
 Plans:
-- [x] 52-01-PLAN.md — tracer: the fixture made once by `v2.6.0` (MANIFEST, SHA256SUMS, MAKE.md) and the in-process read of tag `v1` (wave 1)
-- [x] 52-02-PLAN.md — the full in-process check of every ref and a broken read path that fails it (wave 2)
-- [x] 52-03-PLAN.md — `fixture-v11.sh`: a read-only Linux FUSE mount of each ref in `run.sh` smoke and all (wave 2)
-- [x] 52-04-PLAN.md — the fixture README, the Stability section, the README promise and the user pages (wave 2)
+- [x] 63-01-PLAN.md — IndexStepFailed + exit code 3 for `slicefs gc` (injected snap_write fault in process and a read-only snap folder for the binary), outcome tests, docs/user exit codes
 
-### Phase 53: Seed CLI: tag only, required name, idempotent
-**Goal**: `seed` is safe to repeat: it always makes a tag with a name that you give, and it refuses a path with no store.
-**Depends on**: Phase 52 (owner order only; no code link)
-**Requirements**: CLI-01, CLI-02, CLI-03, CLI-04
+### Phase 64: Unmount time limit at the first signal
+
+**Goal**: At the first stop signal, a store process with several mounts ends in bounded time, also when one mount cannot unmount.
+**Depends on**: Phase 63
+**Requirements**: SIGU-01, SIGU-02, SIGU-03
 **Success Criteria** (what must be TRUE):
-  1. `slicefs seed STORE SRC --name N` makes tag N. Without `--name`, `seed` fails with a clear message. Only `root create` makes a branch.
-  2. A repeated `seed` follows the table of #623. Same name and same tree: exit 0, nothing made. Same name and another tree: exit 1. Another name and the same tree: a new tag and a note on stderr.
-  3. After `seed STORE SRC --name N` made tag N, the same command run 3 times changes nothing in the store (no new objects, refs or packs), exits 0 and prints the same text. A test compares runs 2 and 3 byte for byte, with the store file list.
-  4. `seed` into a path with no store fails with `no store; run slicefs store create`. The transition warnings of `v2.6.1` are gone.
-  5. The docs and the operator guide show the new commands.
-**Plans:** 13/13 plans executed
+  1. With two mounts and one that does not unmount (busy), the first signal ends the healthy mount with a final commit and stops the stuck session after the limit (SIGU-01).
+  2. The process writes one line for each mount that did not unmount in time, with its mount point (SIGU-02).
+  3. The limit is a config value from the composition root; the tests use virtual time; a second signal still ends the process at once (SIGU-03).
+**Plans**: 3/3 plans executed
 
 Plans:
-- [x] 53-01-PLAN.md — (wave 1) hash-only chunk-store front and `RefMap::look_tag`, each with its own tests
-- [x] 53-02-PLAN.md — (wave 1) `run.sh cli-test <file>`: one slicefs-cli test file in the Linux FUSE container
-- [x] 53-03-PLAN.md — (wave 2) tracer: hash-only pre-pass; a repeat of `seed --name N` writes nothing; the #623 table for seed; `--name` required
-- [x] 53-04-PLAN.md — (wave 3) `import` gets the same rules; hidden `store create --format-line`; the v2.6.1 warnings removed
-- [x] 53-05-PLAN.md — (wave 4) no store is refused; no branch path; required library name; public wrappers replaced by test-only `test_flow::create_seed_clone*` (feature `test-support`)
-- [x] 53-06-PLAN.md — (wave 5) tests A: seed semantics, tar view, CLI errors, layout (15 files)
-- [x] 53-07-PLAN.md — (wave 5) tests B: store settings, gc, collector, S3 (15 files)
-- [x] 53-08-PLAN.md — (wave 5) tests C: mounts, root commands, crash hosts (13 files)
-- [x] 53-09-PLAN.md — (wave 5) Docker scripts and the `seed-flow.sh` helper; run.sh smoke, verify, pjdfstest
-- [x] 53-10-PLAN.md — (wave 6) bench, macOS, power-loss, release image and measuring scripts (sources `seed-flow.sh`)
-- [x] 53-11-PLAN.md — (wave 5) docs and operator guide through af:plain and docs-check
-- [x] 53-12-PLAN.md — (wave 5) slicefs crate unit tests and the `embed` example on the new API
-- [x] 53-13-PLAN.md — (wave 7) phase gate: workspace build, clippy, inventories, full tests, coverage
+- [x] 64-01-PLAN.md — the stop with a limit: one worker per mount on the injected clock, the session stop after the limit, the line of each late mount, `MountConfig.unmount_limit` (default 5 s), tests on virtual time
+- [x] 64-02-PLAN.md — bounded unmount commands, lazy unmount (Linux) and forced unmount (macOS) after the limit, the key `mount.unmount_limit` (file and env, whole-store value), the Linux FUSE check of the busy mount and the second signal
+- [x] 64-03-PLAN.md — the FSKit check of the busy mount, and the docs (help, commands, config, troubleshooting with F55, README, install)
 
-### Phase 54: Read plan and pooled buffers
-**Goal**: Each FUSE READ is served from one batched plan, with pooled buffers, an in-place hash check and an iovec reply. The bytes and the hash check stay the same.
-**Depends on**: Phase 52 (the format-11 fixture guards the rewrite of the read path)
-**Requirements**: READ-01, READ-02, READ-03
+### Phase 65: Release v2.8.0
+
+**Goal**: Users and the programs that embed SliceFS can install `v2.8.0`.
+**Depends on**: Phase 64
+**Requirements**: REL-01, REL-02, REL-03, REL-04
 **Success Criteria** (what must be TRUE):
-  1. A FUSE READ joins the chunks of the request into 1-2 extents for each pack, limited to the request plus one chunk. A trace of a cold read shows about 24-32 syscalls and 3-4 copies per MiB (about 160 and 5 before).
-  2. Reply and extent buffers come from a `Buffers` pool that `App` injects, with a cap on idle bytes. A test shows that a reused buffer never returns bytes of another read.
-  3. The hash check runs on every read in place (no `to_vec`). Decompression writes into the reply buffer, and the reply goes out as an iovec. A stored chunk with one changed byte still fails the read.
-  4. Reads return the same bytes as before. The format-11 fixture check of Phase 52 passes on the new read path.
-**Plans**: 7/7 plans executed in 7 waves, one after the other (54-02 follows 54-01 only because both build `storage-engine` in one working tree). PR slices of 54-CONTEXT.md: slice 1 = 54-01, slice 2 = 54-02, slice 3 = 54-03 to 54-05, slice 4 = 54-06 and 54-07. Slices 3 and 4 land only after the Phase 52 fixture check is merged in `develop`.
+  1. All crates are at 2.8.0, `check-version.sh` passes, and the release notes cover v2.8 and Phases 63-64 (REL-01).
+  2. `release.yml` on `main` published `v2.8.0` with all its files (REL-02).
+  3. The formula and the README name v2.8.0 on `main` (REL-03).
+  4. The slicecache session has the message (REL-04).
+**Plans**: 1/1 plans executed
+- [x] 65-01-PLAN.md
 
-Plans:
-- [x] 54-01-PLAN.md — `Buffers` pool: byte pool with size classes and an idle cap, `Buffers` in `App` and on every store, the `pools` switch and stats, Poison stale-bytes test (READ-02)
-- [x] 54-02-PLAN.md — `pack::check_into` and `Codecs::decompress_into`, `check` as a wrapper, one-changed-byte test (READ-03)
-- [x] 54-03-PLAN.md — engine: one batched fetch per READ (`Fetched`, `Reader/Writer::get_many_into`, `ChunkStore::read_many_into`), pooled extents clamped by the caller, counting tests (READ-01, READ-02, READ-03)
-- [x] 54-04-PLAN.md — chunk-store: leaf cursor, `FileReader::read_into` and `ReadOut`, at most 2 preads per pack per READ, copy counters, `fork` (READ-01, READ-02, READ-03)
-- [x] 54-05-PLAN.md — slicefs: a second READ in flight forks a warm reader, Poison test under the file system, fixture check in process and on a FUSE mount (READ-01, READ-02)
-- [x] 54-06-PLAN.md — vendored fuser patch 6 `ReplyData::data_iov` and the iovec reply of the read callback, FUSE-T check (READ-03, READ-02)
-- [x] 54-07-PLAN.md — privileged bench mode `run.sh cold-read` (also used by 55-04), strace trace of a 256 MiB cold read and the measured syscall and copy rows in io-performance.md 8.2 (READ-01, READ-03)
+### Phase 66: LRU snapshot page cache (#573)
 
-### Phase 55: Decoded-chunk slot and cold-read measurement
-**Goal**: A chunk larger than the request is decoded and checked once, and the cold-read numbers show the full gain of R1.
-**Depends on**: Phase 54
-**Requirements**: READ-04, READ-05
+**Goal**: The page cache of `SnapFile` keeps the pages that lookups use often (for example the dictionary page), so a lean writer (`--dedup-from`) and other snapshot readers do fewer backend reads (on S3: fewer GETs).
+**Depends on**: Phase 65 (owner added it to v2.9 on 2026-12-22; it does not block the v2.8.0 release)
+**Requirements**: SNAPC-01, SNAPC-02
 **Success Criteria** (what must be TRUE):
-  1. On a store with large chunks (up to 16 MiB), READs that fall in one chunk decode and check it once, not once for each READ. A test or a counter shows this.
-  2. The cold-read rows of `docs/research/io-performance.md` are measured again: 3 rounds, 256 MiB, random and text data, with `pools` on and off.
-  3. Each row records the daemon CPU in ms/MiB and the peak RSS. The page compares them with the earlier rows and with the target of about 1 ms/MiB, and says whether the target is met. The numbers are recorded as measured.
-**Plans**: 7/7 plans executed (55-07 added for the review and measurement fixes). 55-01 to 55-03 are the slot; 55-04 to 55-06 are the measurement. The owner waived the quiet-machine gate on 2026-12-16: each row compares SliceFS with a direct read of the same file at the same time.
-**Quiet-machine gate**: Phases 53 and 56 must not run (no build, test, mount or benchmark in their worktrees) while 55-04 or 55-05 runs.
-
-Plans:
-- [x] 55-01-PLAN.md — storage-engine: `Slots` service inside `Buffers` (one owner per reader, global byte cap `DEFAULT_SLOT_BYTES` with LRU eviction, `SharedChunk`, stats, off with `pools = false`), `Fetched::into_parts` (READ-04)
-- [x] 55-02-PLAN.md — chunk-store: `FileReader` uses the slot for a chunk larger than the request (no fetch, hash or copy on a hit; a fork shares it), `ReadCounts::decodes`, decode-once, trust-policy, cap and Poison tests (READ-04)
-- [x] 55-03-PLAN.md — slicefs: one slot per inode shared by all its readers, two READs in flight decode once, drop on release and eviction, slot part of the `pools:` line, text of the `pools` key, Linux FUSE smoke (READ-04)
-- [x] 55-04-PLAN.md — Linux cold-read benchmark `cold-read.sh` in Docker (writer mount and fresh read-only mount, 4/8/32 KiB and 16 MiB chunks, after R1 and before the read plan) and its raw file (READ-05)
-- [x] 55-05-PLAN.md — first macOS FSKit cold-read baseline `cold-read-macos.sh` on the host (method stated) and its raw file (READ-05)
-- [x] 55-06-PLAN.md — `io-performance.md` 8.2b: the measured rows, the comparison with the earlier rows and the 1 ms/MiB target, the macOS baseline with its method (READ-05)
-- [x] 55-07 (SUMMARY only, no PLAN file) — fixes of the 55-04/55-05 findings and of the code review: the slot stays on with `pools = off`, 8 chunks per slot owner, one fetch per chunk with waiters, `MapBig` on macOS (READ-04, READ-05)
-
-### Phase 56: Virtual time leftovers
-**Goal**: No test waits a fixed real time. A test that stays on real time is one where real processes, signals or a FUSE mount are the point, and it waits for an event.
-**Depends on**: Nothing (independent)
-**Requirements**: VT-02, VT-03
-**Success Criteria** (what must be TRUE):
-  1. The `storage-s3` tests use `tokio::time::pause()` and `advance()`. They have no real sleep, and the retry back-off wait of about 420 ms in `tests/tls.rs` is gone (#632).
-  2. Each test in the #390 table runs on the manual clock in process through `App`. The fixed real waits of #451 (300 ms) and #466 (100 ms) are gone.
-  3. A test that stays on real time waits for an event, not for a fixed time. The Phase 45 gate allowance for fixed waits no longer applies.
-**Plans**: 8/8 plans executed
-
-Plans:
-- [x] 56-01-PLAN.md — `tls.rs` on paused tokio time (#632, VT-02); the #466 drain test on a manual-clock pool event (wave 1)
-- [x] 56-02-PLAN.md — `SliceFsFilesystem::ctl_state` (`CtlState`); the #451 test waits for `Stopping` (wave 1)
-- [x] 56-03-PLAN.md — events in place of fixed waits: `unmount.rs` lock test, `lock_wait_rows.rs` (window rows; stays on real time as an owner exception), the container-age poll of `fuse_mount_tests.rs` (wave 1)
-- [x] 56-04-PLAN.md — gate: event polls by enclosing loop with an exit, the explicit SPIKES table, the watchdog comment form (wave 1)
-- [x] 56-05-PLAN.md — the stress harness on the manual clock (clock-wait table); no fixed wait left in it; deadlock-detect `long_run` check (wave 2; after 56-04)
-- [x] 56-06-PLAN.md — re-tag the real-process and FUSE polls as event polls; slicefs-cli watchdog comments (wave 2; after 56-03, 56-04)
-- [x] 56-08-PLAN.md — `OP_TIME` calibrated from measured runs; virtual-time doc of the timed tests; 20 runs in a row (wave 3; after 56-05)
-- [x] 56-07-PLAN.md — the gate fails on every fixed wait; last comments; `clocks.md` and ADR 0002; the owner exception row (wave 4; after 56-01 to 56-06 and 56-08)
+  1. The snapshot page cache drops the least recently used page, not the oldest page; a `get` that hits a page makes it recent (SNAPC-01).
+  2. A test that counts backend reads shows fewer re-reads of the dictionary page than FIFO for the 4-page cache case of plan 49-16 (about 1,900 of 11,816 reads were re-reads); the memory of the cache stays bounded by its page count (SNAPC-02).
+**Plans**: TBD
 
 ## Progress
 
@@ -385,14 +349,6 @@ Plans:
 | v2.4 Commits and refs | 31-36 | 47 | Complete (archived, not tagged) | 2026-12-02 |
 | v2.5 Storage backends | 37-43 | 69 | Complete (archived, not tagged) | 2026-12-09 |
 | v2.6 Correctness, test quality and release publishing | 44-51 | 93 | Complete (releases v2.6.0, v2.6.1) | 2026-12-15 |
-| v2.7 Stable format, seed CLI and faster reads | 52-56 | 39/39 | Audit done, owner decisions pending | - |
-
-**Execution order:** Phase 52 runs first. Then Phase 53, the chain 54 then 55, and Phase 56 can run in parallel. Phase 55 needs Phase 54.
-
-| Phase | Plans Complete | Status | Completed |
-|-------|----------------|--------|-----------|
-| 52. Format-11 fixture and stability promise | 4/4 | Complete | 2026-12-15 |
-| 53. Seed CLI: tag only, required name, idempotent | 13/13 | Complete | 2026-12-16 |
-| 54. Read plan and pooled buffers | 7/7 | Complete (READ-01 partly met) | 2026-12-15 |
-| 55. Decoded-chunk slot and cold-read measurement | 7/7 | Complete | 2026-12-16 |
-| 56. Virtual time leftovers | 8/8 | Complete (VT-03 open owner items) | 2026-12-15 |
+| v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
+| v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (not released yet) | 2026-12-22 |
+| v2.9 Release v2.8 and two operator fixes | 63-66 | 4 | In progress | - |

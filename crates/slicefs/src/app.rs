@@ -2,11 +2,12 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use object_core::hash::ObjectHasher;
 use storage::FileSync;
-use storage_engine::{Buffers, Clock, Codecs, HostIds, Store, SystemClock, Tuning, DEFAULT_CODECS};
+use storage_engine::{Buffers, Clock, Codecs, HostIds, Siblings, Store, SystemClock, Tuning, DEFAULT_CODECS};
 
 use crate::backend::{Backend, DirBackend, DirBackendWith};
 use crate::collector::{Collector, EngineCollector};
@@ -39,8 +40,11 @@ pub trait HostPlaces {
     /// lease home and the journal of a branch are always this one folder.
     fn journal_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf;
     /// The folder of the control files of a mount: `ctl` in the store
-    /// directory, and `ctl` in [`HostPlaces::journal_dir`] for a store with no
-    /// directory.
+    /// directory. For a store with no directory (a URL): `ctl` in a folder of
+    /// the run folder of this user (`run_dir` of the config), named by a digest
+    /// of the store location and its S3 endpoint, the same for every `local`
+    /// (R8 of Phase 61); with no run folder, `ctl` in
+    /// [`HostPlaces::journal_dir`] (the place of v2.7.0).
     fn ctl_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf;
     /// The ids of this host for the proof of a lease: the base ids, and the
     /// machine id of `machine_id_file` of the config when they have none
@@ -100,6 +104,10 @@ struct Inner {
     file_sync: FileSync,
     /// The zstd contexts of every store.
     codecs: Arc<Codecs>,
+    /// One sibling set for each store location (its home key), given to
+    /// each store that this `App` opens there (MULTI-01). `None`: the
+    /// builder turned the sharing off. Only memory; a leaf lock.
+    siblings: Option<Mutex<HashMap<Vec<u8>, Arc<Siblings>>>>,
     /// The read buffers of every store.
     buffers: Arc<Buffers>,
 }
@@ -111,7 +119,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, codecs: None, buffers: None }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, codecs: None, buffers: None, share_dedup: true }
     }
 
     pub fn config(&self) -> &Config {
@@ -170,9 +178,61 @@ impl App {
     /// The whole folder of this machine that holds the journals: `local`, else
     /// `local_dir` of the config, else [`default_local_dir`]. The machine id
     /// file must be outside all of it.
+    /// The sibling set of the store at `at`: the same one for each open of
+    /// one location, `None` when the builder turned the sharing off
+    /// ([`AppBuilder::share_dedup`]).
+    pub(crate) fn siblings(&self, at: &Location) -> Option<Arc<Siblings>> {
+        let sets = self.inner.siblings.as_ref()?;
+        let key = self.home_key(at);
+        let mut sets = sets.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(Arc::clone(sets.entry(key).or_default()))
+    }
+
     fn machine_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf {
         self.local(local).map_or_else(|| default_local_dir(at), Path::to_path_buf)
     }
+
+    /// The bytes that name the `ctl/` folder of the store at `at` in the run
+    /// folder: the home key of the store, a 0 byte, then the S3 endpoint of
+    /// the config ([`normal_endpoint`]; none: AWS). One bucket and prefix on
+    /// two servers are two stores, so they get two folders.
+    fn ctl_key(&self, at: &Location) -> Vec<u8> {
+        let mut key = self.home_key(at);
+        key.push(0);
+        if let Some(url) = &self.inner.config.s3.endpoint {
+            key.extend_from_slice(normal_endpoint(url).as_bytes());
+        }
+        key
+    }
+}
+
+/// The S3 endpoint `url` in one form: the scheme and the host (with its
+/// port) in lower case, no port when it is the default port of the scheme
+/// (80 for `http`, 443 for `https`: IN-05 of the Phase 61 review), the rest
+/// as it is, no trailing `/`.
+pub(crate) fn normal_endpoint(url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    let (scheme, rest) = url.split_once("://").map_or(("", url), |(scheme, rest)| (scheme, rest));
+    let (host, path) = rest.split_once('/').map_or((rest, None), |(host, path)| (host, Some(path)));
+    let scheme = scheme.to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => Some(":80"),
+        "https" => Some(":443"),
+        _ => None,
+    };
+    let host = default_port.and_then(|port| host.strip_suffix(port)).unwrap_or(&host);
+    let mut out = String::new();
+    if !scheme.is_empty() {
+        out.push_str(&scheme);
+        out.push_str("://");
+    }
+    out.push_str(host);
+    if let Some(path) = path {
+        out.push('/');
+        out.push_str(path);
+    }
+    out
 }
 
 /// The journal folder of `at` when no local folder is given: `local` in the
@@ -202,9 +262,10 @@ impl HostPlaces for App {
     }
 
     fn ctl_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf {
-        match at {
-            Location::Dir(dir) => dir.join("ctl"),
-            Location::Url { .. } => self.journal_dir(at, local).join("ctl"),
+        match (at, &self.inner.config.host.run_dir) {
+            (Location::Dir(dir), _) => dir.join("ctl"),
+            (Location::Url { .. }, Some(run)) => run.join(location::digest_name(&self.ctl_key(at))).join("ctl"),
+            (Location::Url { .. }, None) => self.journal_dir(at, local).join("ctl"),
         }
     }
 
@@ -247,6 +308,7 @@ pub struct AppBuilder {
     file_sync: FileSync,
     codecs: Option<Arc<Codecs>>,
     buffers: Option<Arc<Buffers>>,
+    share_dedup: bool,
 }
 
 impl AppBuilder {
@@ -302,6 +364,16 @@ impl AppBuilder {
     /// `Buffers::none()` with the key `pools = off`). These win over the key.
     pub fn buffers(mut self, b: Arc<Buffers>) -> Self {
         self.buffers = Some(b);
+        self
+    }
+
+    /// Lets the writers of one store in this process find the durable packs
+    /// of each other (default: on). On: a file that two roots of one store
+    /// write is stored once after the data of the first root is durable
+    /// (MULTI-01). Off: each writer finds only its own places, so two roots
+    /// can store a file two times until the collector drops a copy.
+    pub fn share_dedup(mut self, on: bool) -> Self {
+        self.share_dedup = on;
         self
     }
 
@@ -367,6 +439,7 @@ impl AppBuilder {
                 file_sync: self.file_sync,
                 codecs,
                 buffers,
+                siblings: self.share_dedup.then(Mutex::default),
             }),
         })
     }
@@ -402,6 +475,55 @@ mod tests {
         let s3 = Location::Url { scheme: "s3".into(), bucket: "b".into(), prefix: "p".into() };
         assert_eq!(app(Some(&cfg)).ctl_dir(&s3, None).parent().unwrap().parent(), Some(cfg.as_path()));
         assert!(app(None).journal_dir(&s3, None).starts_with("/nonexistent"));
+    }
+
+    /// R8: with a run folder, `ctl/` of a store at a URL is
+    /// `<run folder>/<digest>/ctl` for every `--local-dir`; another prefix or
+    /// another S3 endpoint is another folder; the endpoint has one form; a
+    /// store in a folder keeps `<store>/ctl`.
+    #[test]
+    fn the_ctl_folder_of_a_url_store_is_keyed_by_the_store_not_by_the_local_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let with = |endpoint: Option<&str>| {
+            let mut c = Config::builder().branch("b").run_dir(run.clone());
+            if let Some(e) = endpoint {
+                c = c.s3_endpoint(e);
+            }
+            App::new(c.build().unwrap()).unwrap()
+        };
+        let url = |prefix: &str| Location::Url { scheme: "s3".into(), bucket: "b".into(), prefix: prefix.into() };
+        let (l1, l2) = (dir.path().join("l1"), dir.path().join("l2"));
+        let a = with(None);
+        let ctl = a.ctl_dir(&url("p"), Some(&l1));
+        assert_eq!(ctl, a.ctl_dir(&url("p"), Some(&l2)));
+        assert_eq!(ctl, a.ctl_dir(&url("p"), None));
+        assert_eq!(ctl.parent().unwrap().parent(), Some(run.as_path()));
+        assert_eq!(ctl.file_name().unwrap(), "ctl");
+        assert!(ctl.parent().unwrap().file_name().unwrap().to_string_lossy().starts_with("store-"));
+        assert_ne!(ctl, a.ctl_dir(&url("q"), Some(&l1)));
+        // Another endpoint, another folder; the endpoint has one form.
+        let e1 = with(Some("http://127.0.0.1:9000")).ctl_dir(&url("p"), Some(&l1));
+        assert_ne!(e1, ctl);
+        assert_ne!(e1, with(Some("http://127.0.0.1:9001")).ctl_dir(&url("p"), Some(&l1)));
+        assert_eq!(e1, with(Some("HTTP://127.0.0.1:9000/")).ctl_dir(&url("p"), Some(&l2)));
+        // IN-05 of the Phase 61 review: the default port of the scheme is
+        // the same endpoint as no port. (An endpoint with no scheme opens no
+        // store: the S3 client refuses it, so it gets no default scheme.)
+        assert_eq!(normal_endpoint("HTTPS://S3.Example.COM:443/Path/"), "https://s3.example.com/Path");
+        assert_eq!(normal_endpoint("http://h:80"), "http://h");
+        assert_eq!(normal_endpoint("https://[::1]:443/"), "https://[::1]");
+        assert_eq!(normal_endpoint("http://h:8080"), "http://h:8080");
+        assert_eq!(normal_endpoint("http://h:443"), "http://h:443");
+        assert_eq!(normal_endpoint("https://h:80"), "https://h:80");
+        assert_eq!(normal_endpoint("host:9000"), "host:9000");
+        assert_eq!(with(Some("http://h")).ctl_dir(&url("p"), Some(&l1)), with(Some("http://H:80/")).ctl_dir(&url("p"), Some(&l2)));
+        // A store in a folder keeps `ctl/` in its folder.
+        let store = dir.path().join("store");
+        assert_eq!(a.ctl_dir(&Location::Dir(store.clone()), Some(&l1)), store.join("ctl"));
+        // With no run folder, the place of v2.7.0: in the journal folder.
+        let old = app(Some(&l1));
+        assert_eq!(old.ctl_dir(&url("p"), None), old.journal_dir(&url("p"), None).join("ctl"));
     }
 
     #[test]

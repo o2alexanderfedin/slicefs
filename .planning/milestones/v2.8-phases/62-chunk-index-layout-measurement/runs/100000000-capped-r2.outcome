@@ -1,0 +1,1 @@
+INDEX-BENCH name=100000000-capped-r2 cap=114m cap_bytes=119537664 exit=0 oom_killed=false seconds=669 load_before=22.77,23.39,26.76 load_after=26.59,27.67,27.73

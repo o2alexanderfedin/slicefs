@@ -24,9 +24,10 @@ layout (format 11)" below.
 - `local/` is the default journal folder (`--local-dir`): it holds the
   write log of each branch on this machine.
 - `ctl/` is the request spool of a mount (see "The request spool").
-- A store `s3://BUCKET/PREFIX` has no directory. Its journal folder, its
-  `ctl/` folder and the file of its store lock are in the folder of the
-  store in `--local-dir`.
+- A store `s3://BUCKET/PREFIX` has no directory. Its journal folder and the
+  file of its store lock are in the folder of the store in `--local-dir`.
+  Its `ctl/` folder is in the run folder of the user (the key `run_dir`, see
+  "The request spool").
 - The first line of the header is `slicefs-store 11 ...`. Every format 11
   header has the incompat flags `refs` and `engine` (`ENGINE_FLAG`, release
   word `ENGINE_RELEASE`, now `v2.5`). A header with no `engine` flag, or
@@ -92,8 +93,10 @@ backends. The store root is the store directory, or `PREFIX/` of a store
 | Name | What it holds |
 |---|---|
 | `pack/<h2>/<hex>` | All packs of the store: small packs, ordinary packs and one-entry packs (see "Object classes" below). |
-| `snap/<h2>/<hex>` | The snapshot metadata objects (#281) and the pack-list objects of commits (#515). |
+| `snap/<h2>/<hex>` | The snapshot metadata objects (#281), the pack-list objects of commits (#515), and the objects of the store index (#709). |
 | `name/`, `lease/`, `gc/`, `branch/`, `moved/` | The values. The names and the key text are the same as in format 10. A `moved/` key is the `<hex>` of a pack (in format 10 it was `<writer>/<num>-<len>`). |
+| `badcopy/<pack hex>-<object hex>` | The records of bad copies (#719). There is one key for each copy that scrub found bad. The key is the key of the pack, `-`, and the ID of the object. Each part has 66 hex characters (133 characters in all). The value is empty. The engine makes the folder and its lock file `lock-badcopy` when it writes the first record, not when it opens a store. Thus a store can have no `badcopy/` folder. A writer reads all records when it opens and at each full refresh. After that, a put gives no hit on such a copy. An index build uses such a copy only when the store has no other copy of the object. The collector removes the record of a pack that is gone. Rehash does not copy the records. Releases v2.6.0 and v2.7.0 do not read the folder, and they do not change it (tested with `scripts/docker-linux-test/old-binaries.sh`). |
+| `sindex/m-<n:016x>`, `sindex/d-<hex>-<len:016x>` | The keys of the store index (#709). There is one manifest key for each build of the collector. There is one delta key for each commit of a writer that found a manifest. The objects that the keys name are in `snap/`. The folder is optional. The first key write makes the folder and its lock file `lock-sindex`. A store with no `sindex/` folder reads each pack table. Releases v2.6.0 and v2.7.0 do not read the folder, and they do not change it (tested with `scripts/docker-linux-test/old-binaries.sh`). See [store-index.md](store-index.md). |
 | the tag `sys/format` in `name/` | The header, as in format 10. The header has no new key. |
 
 - `<hex>` is the lowercase hex of the 33-byte tagged id. It has 66
@@ -143,8 +146,8 @@ a copy of a store does not copy them.
   - The store lock is a lock on the store directory. It is not a file.
 - S3 backend:
   - The folder of the store in `--local-dir`. It holds `store.lock`,
-    `scratch`, `ctl/`, and the same write log files as `local/` of a
-    directory store.
+    `scratch`, and the same write log files as `local/` of a directory store.
+  - The folder of the store in the run folder of the user. It holds `ctl/`.
 
 ### Old names
 
@@ -527,6 +530,8 @@ The role byte of the head (offset 13) tells its kind:
 | 2 | a page | the dictionary part; the node and the location parts are empty | pack key 33, pack length `u64` (41 bytes), sorted by pack key |
 | 1 | an index | the node part; the location and the dictionary parts are empty | one entry for each page, in the order of the packs: a node entry with id = the first pack key of the page (33), kind 0, length `u32` = 49, and these 49 bytes: the key of the page object 33, its length `u64`, its count of packs `u64` |
 
+Role 3 is a run or a delta of the store index. It has the same form, with version 1 in head byte 14. Role 4 is a filter of the store index. A filter has its own form: a tail of 68 bytes and the magic `slfsfilt`. [store-index.md](store-index.md) gives their bytes.
+
 - A list with one page is that page alone. A list with more pages is its
   index. An empty list has no object.
 - A page ends after a pack key when the last 4 bytes of the key (a
@@ -587,6 +592,8 @@ All integers are little endian.
 | lease (`lease/<id>`) | `slfslse2` | one lease |
 | state of the collector (`gc/state`) | `slfsgc01` | see "Gc" below |
 | moved pack (`moved/<hex>`) | `slfsmov1` | a pack list: the packs that hold the objects of the deleted pack now |
+
+A record of a bad copy (`badcopy/`) has an empty value and no magic. All its data is in its key.
 
 A tombstone of a tag or a branch is 24 bytes with no hash: `slfsdead` and
 a mark (`u128`). For a tag, it is the mark of the commit that was there. An empty lease value is a lease that
@@ -1013,25 +1020,42 @@ that the owner is dead.
 
 ## The request spool
 
-`ctl/` is the request spool of a mount (`crates/slicefs/src/ctl.rs`). Only
-`root commit` asks a live mount through it; the other ref commands need no
-mount. The folder is `ctl` in the store directory, and for a store
-`s3://BUCKET/PREFIX` it is `ctl` in the folder of the store in
-`--local-dir`.
+`ctl/` is the request spool of a mount (`crates/slicefs/src/ctl.rs`). Two
+requests go through it. `root commit` asks a live mount to commit. A later
+`slicefs mount` of the store asks the store process to add its mount (the
+request `mount`). The other ref commands need no mount. The folder is `ctl`
+in the store directory. For a store `s3://BUCKET/PREFIX`, the folder is
+`ctl` in a folder of the run folder of the user (the key `run_dir`; the
+default is `$XDG_STATE_HOME/slicefs`, else `$HOME/.local/state/slicefs`).
+The name of that folder is `store-` and a digest of the store location and
+of the S3 endpoint. Thus all mounts and commands of one such store on one
+machine use one `ctl/` folder, with any `--local-dir`. The journals stay in
+`--local-dir`. If there is no run folder, `ctl/` is in the folder of the
+store in `--local-dir`, as in v2.7.0. A mount of a store at a URL also
+examines the `ctl/` folder of that old place. If a mount of an older release
+holds `server.lock` or `mounted.lock` there, SliceFS refuses the new mount.
+All files of `ctl/` are local to one machine. No part of them goes into the
+shared store, and the store format does not change.
 
 - A writable mount, and a mount of a tag or a pin of a store that this
   release can write, make `ctl/` with mode 0700, or set that mode. A `ctl`
   that is not a directory, or whose owner is not the user of the mount,
   refuses the mount.
-- The mount refuses to start when a live mount of the store holds
-  `ctl/mounted.lock`. Then it removes every file in `ctl/` except the
-  regular files `server.lock` and `mounted.lock`, and takes both locks
-  exclusive. The open of a lock file follows no symlink.
-- `ctl/mounted.lock` is held from the start of the mount to the end of its
-  stop, after the writer gave back the lease of its branch. It fences no
-  writer: the lease does that. It tells `unmount` and `stats` that a mount of
-  this store runs on this machine. It also keeps a second mount of the store
-  (also of another branch) off this machine.
+- When a live mount of the store holds `ctl/mounted.lock`, a later
+  `slicefs mount` starts no second store process. It sends the request
+  `mount`. The first mount (the store process) removes every file in `ctl/`,
+  with these exceptions: the regular files `server.lock` and `mounted.lock`,
+  the lock files, the records and the ref links of live mounts, and each
+  `mount-<id>.end` that is less than one hour old (its client can still read
+  it). Then it takes
+  the two locks as exclusive locks. The open of a lock file follows no
+  symlink.
+- The store process holds `ctl/mounted.lock` from its start to the end of
+  the stop of its last mount, after the writers gave back the leases of
+  their branches. The lock fences no writer: the lease does that. It tells
+  `unmount`, `stats` and `report` that a store process of this store runs on
+  this machine. A later mount of the store finds the lock and joins the
+  store process.
 - The file contains the pid (process ID) of the mount, or nothing. When the
   mount takes the lock, it clears the file. Then a process that ends when
   its mount ends writes its pid and a line end into the file
@@ -1039,6 +1063,11 @@ mount. The folder is `ctl` in the store directory, and for a store
   command does this. A program that embeds SliceFS through
   `slicefs_cli::run_main` also does this. A program that runs on after its
   mount (a test, a host of mounts) writes no pid.
+- `unmount --store` first finds the lock `ctl/mount-<id>.lock` of the
+  mount point. After the unmount, it waits until that lock is free. If
+  `ctl/mounted.lock` is still held after that (the store process serves
+  other mounts), it does not wait for the store process. With one mount,
+  `mounted.lock` is free then, and the steps below apply.
 - `unmount --store` reads the pid while a mount holds the lock
   (`ctl::mount_pid`). When the lock is free, the content is old, and it reads
   no pid. After the unmount, it waits until the lock is free. Then it waits
@@ -1056,11 +1085,48 @@ mount. The folder is `ctl` in the store directory, and for a store
   `<id>.running` (the claim), runs the request, writes `<id>.res.tmp` (mode
   0600, made new, so a symlink is not followed), renames it to `<id>.res`,
   and removes `<id>.running`. The client reads `<id>.res` and removes it.
+- The request `mount` gives the root, the canonical mount point, the mount
+  namespace of the client, and the values that the mount gives for the
+  options of the whole store. The store process checks them and starts the
+  root on a thread of its own. It answers only when the mount is made
+  (Linux: the FUSE session exists; macOS: the volume appears, at most 30 s).
+  Until then, the client waits for the reply. An older release answers that
+  the request does not parse. The client then says that the store process
+  is an older release.
+- `ctl/mount-<id>.lock`: each mount of the store process (also the first
+  mount) holds an exclusive `flock` on this file while the mount runs. The
+  content of the file is the canonical mount point. `<id>` is the 32 hex
+  digits of the mount ID, the same as in the record `mount-<id>.json`.
+  `unmount --store` waits until this lock is free. A `--read-only` mount
+  with no store process also holds one, with its record. Thus `slicefs root
+  list` and `slicefs report` of this machine see it.
+- `ctl/mount-<id>.ref`: the ref of the mount, for `slicefs root list` of
+  this machine. Each mount that holds `mount-<id>.lock` writes this file
+  after its start. It writes the file before the mounted line or before the
+  answer to its join. The file is JSON with `schema` 1, `ref_id` (the ID of
+  the ref, or `null` if the note of the ref cannot be read), `engine_name`,
+  `kind` (`branch`, `tag`, `pin` or `temp`) and `access` (`read-write` or
+  `read-only`). The mount writes a new temporary file with mode 0600. Then it
+  renames that file. The first mount of a new store process keeps the file of
+  a live mount and removes all other `.ref` files. At its end, a mount
+  removes the file before it frees its lock. A reader does not follow a
+  symlink and reads a maximum of 64 KiB. It uses the file only while the lock
+  of the mount is held. The record `mount-<id>.json` does not name a ref, and
+  the store format does not change.
+- `ctl/mount-<id>.end`: when a joined mount ends, the store process writes
+  the lines and the error of its end into this file. Then it frees the lock.
+  The client that waits reads the file, prints the lines and removes the
+  file. Then it exits with the status of a single mount. When the client of
+  a joined mount has ended, the store process unmounts that mount. Each
+  second, it examines whether the client still runs. In this case, the store
+  process writes no `.end` file. The end goes to the log of the store process.
 - A request and a reply are JSON with `schema` 1. The server reads at most
   1 MiB of a request (`MAX_BODY`). No request file and no reply file is
   synced: they are not durable state.
-- A mount of a store that this release can only read, and a mount with
-  `--read-only`, make no `ctl/`.
+- A mount of a store that this release can only read makes no `ctl/`. A
+  `--read-only` mount with no store process makes `ctl/` with mode 0700 when
+  `ctl/` is not there. It takes no `server.lock` and no `mounted.lock`, and
+  it removes no file.
 - On a file system with no `flock`, the server takes no lock, so no client
   sees it (see [docs/user/limits.md](../user/limits.md)).
 
@@ -1710,6 +1776,7 @@ object. The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
     the test process (with no mount), in `cargo test --workspace` on Linux and on macOS.
   - `scripts/docker-linux-test/fixture-v11.sh` mounts each ref of the
     fixture read-only with Linux FUSE.
+- The objects and keys of the store index (#709) are optional. A store without them reads each pack table. Releases v2.6.0 and v2.7.0 keep them. Each later change of their bytes needs a read path or a conversion, as for each other part of format 11. See [store-index.md](store-index.md).
 
 ## Format policy
 
