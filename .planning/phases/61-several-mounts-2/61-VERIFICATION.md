@@ -2,7 +2,7 @@
 phase: 61-several-mounts-2
 verified: 2026-12-22T07:31:08Z
 status: passed
-score: 6/6 must-haves verified
+score: 6/6 must-haves verified (roadmap criteria; the 79 PLAN truths map to them or to named tests)
 covered_files: [".github/workflows/ci.yml",".github/workflows/macos-mounts.yml",".planning/phases/61-several-mounts-2/61-01-PLAN.md",".planning/phases/61-several-mounts-2/61-01-SUMMARY.md",".planning/phases/61-several-mounts-2/61-02-PLAN.md",".planning/phases/61-several-mounts-2/61-02-SUMMARY.md",".planning/phases/61-several-mounts-2/61-03-PLAN.md",".planning/phases/61-several-mounts-2/61-03-SUMMARY.md",".planning/phases/61-several-mounts-2/61-04-PLAN.md",".planning/phases/61-several-mounts-2/61-04-SUMMARY.md",".planning/phases/61-several-mounts-2/61-05-PLAN.md",".planning/phases/61-several-mounts-2/61-05-SUMMARY.md",".planning/phases/61-several-mounts-2/61-06-PLAN.md",".planning/phases/61-several-mounts-2/61-06-SUMMARY.md",".planning/phases/61-several-mounts-2/61-07-PLAN.md",".planning/phases/61-several-mounts-2/61-07-SUMMARY.md",".planning/phases/61-several-mounts-2/61-08-PLAN.md",".planning/phases/61-several-mounts-2/61-08-SUMMARY.md",".planning/phases/61-several-mounts-2/61-09-PLAN.md",".planning/phases/61-several-mounts-2/61-09-SUMMARY.md",".planning/phases/61-several-mounts-2/61-10-PLAN.md",".planning/phases/61-several-mounts-2/61-10-SUMMARY.md",".planning/phases/61-several-mounts-2/61-11-PLAN.md",".planning/phases/61-several-mounts-2/61-11-SUMMARY.md",".planning/phases/61-several-mounts-2/61-12-PLAN.md",".planning/phases/61-several-mounts-2/61-12-SUMMARY.md",".planning/phases/61-several-mounts-2/61-13-PLAN.md",".planning/phases/61-several-mounts-2/61-13-SUMMARY.md","crates/slicefs-cli/src/cli.rs","crates/slicefs-cli/src/cmd/mount.rs","crates/slicefs-cli/src/config_file.rs","crates/slicefs-cli/tests/crash_inproc/hosts.rs","crates/slicefs-cli/tests/crash_inproc/main.rs","crates/slicefs-cli/tests/crash_inproc/two_roots.rs","crates/slicefs-cli/tests/ctl_spool_tests.rs","crates/slicefs-cli/tests/follow_tests.rs","crates/slicefs-cli/tests/fuse_mount_tests.rs","crates/slicefs-cli/tests/report_tests.rs","crates/slicefs-cli/tests/s3_front_tests.rs","crates/slicefs-cli/tests/signal_tests.rs","crates/slicefs-cli/tests/store_spec_tests.rs","crates/slicefs/src/app.rs","crates/slicefs/src/collector.rs","crates/slicefs/src/config.rs","crates/slicefs/src/ctl.rs","crates/slicefs/src/fuset_watch.rs","crates/slicefs/src/gc.rs","crates/slicefs/src/mount.rs","crates/slicefs/src/pins.rs","crates/slicefs/src/report.rs","crates/slicefs/src/roots.rs","crates/slicefs/src/signals.rs","crates/slicefs/src/store_host.rs","crates/slicefs/src/unmount.rs","crates/storage-engine/src/conformance/mod.rs","crates/storage-engine/src/conformance/model.rs","crates/storage-engine/src/conformance/sim.rs","crates/storage-engine/tests/each_step.rs","crates/storage-engine/tests/model.rs","crates/storage-engine/tests/siblings.rs","docs/design/limits.md","docs/design/request-handling.md","docs/design/store-format.md","docs/design/unsafe-review.md","docs/user/README.md","docs/user/commands.md","docs/user/config.md","docs/user/limits.md","docs/user/quick-start.md","docs/user/reporting-bugs.facts","docs/user/reporting-bugs.md","docs/user/roots.md","docs/user/troubleshooting.facts","docs/user/troubleshooting.md","scripts/docker-linux-test/gc-cut.sh","scripts/docker-linux-test/multi-mount.sh","scripts/docker-linux-test/run.sh","scripts/docker-linux-test/two-machine.sh","scripts/docs-quick-start.py","scripts/macos-mount-test/multi-mount.sh","scripts/storage-inventory.sh","scripts/time-inventory.sh"]
 covered_digest: "v4:sha256:285268ea78c4fc817689148042eb910f25b2e0d3687941cb20d2b861f8d75ca5"
 behavior_unverified: 0
@@ -25,9 +25,10 @@ Evidence that I made myself on this host (macOS):
 - `cargo test -p slicefs --lib` with 6 named tests: `store_host::tests::gc_beside_two_roots_frees_nothing_they_use`, `store_host::tests::a_busy_mount_point_is_named`, `store_host::tests::a_new_branch_is_a_ref_at_once`, `roots::tests::the_mount_column_shows_the_mount_points_of_this_machine`, `report::tests::each_mount_with_a_live_lock_is_listed_with_its_role`, `signals::tests::a_second_signal_exits_while_the_first_stop_still_runs`. Result: 6 passed.
 - `cargo test -p slicefs-cli --test crash_inproc -- --exact two_roots_replay_their_own_logs gc_between_the_crash_and_the_remount_of_a`. Result: 2 passed.
 - `gh run view 50999397620` (macOS mounts, head SHA `ebe67ea620dc`): the step "Report check (fskit)" is success, and the step "Multi-mount check (fskit)" is success. The run itself is still in progress on its later step "Boost round trip (fskit)". That step is not a Phase 61 check. The two FSKit scripts have no SKIP path and no early `exit 0`. A failure prints `RESULT ...: FAIL` and exits 1. Thus a success of the step means PASS, not SKIP.
-- `verify.artifacts` and `verify.key-links` on each of the 13 PLAN files: 22 of 22 artifacts pass, and 18 of 18 key links are verified.
+- `verify.artifacts` and `verify.key-links` on each of the 13 PLAN files: 22 of 22 artifacts pass, and 19 of 19 key links are verified.
 - `docs-check.py summary` of 61-13-SUMMARY.md over `origin/develop..HEAD`: ok. The same check of 61-REVIEW.md over the review-fix range (`04f7631b..HEAD`): ok.
-- The debt-marker scan (`grep -E -w 'TBD|FIXME|XXX'`, and `TODO|HACK|todo!|unimplemented!`) on the added lines of the 56 changed files found no marker.
+- The debt-marker scan (`grep -E -w 'TBD|FIXME|XXX'` and `grep -E -w 'TODO|HACK|todo!|unimplemented!'`) on the added lines of the 56 changed files found no marker.
+- A second `cargo test -p slicefs --lib` run with 10 named tests for the extra PLAN truths (R1, R3, R4, R5, R8): `mount::tests::a_failed_start_renews_nothing`, `mount::tests::replay_keeps_its_lease`, `mount::join_tests::each_mount_has_its_ref_link_while_it_runs`, `mount::join_tests::an_older_mount_in_the_old_place_is_refused`, `store_host::tests::one_collector_per_store_process`, `the_collector_runs_on_when_the_first_root_ends`, `the_collector_stops_with_the_last_writable_root`, `a_bare_start_keeps_its_own_collector`, `unmount::tests::a_mount_point_with_a_space_chooses_only_its_own_server`, `app::tests::the_ctl_folder_of_a_url_store_is_keyed_by_the_store_not_by_the_local_dir`. Result: 10 passed.
 
 Evidence that the launch message reported (not run again by me): `cargo test --workspace` on macOS (3273 passed). `run.sh all`, `pjdfstest`, `verify` (4 workers), `crash-inproc` (18 seeds) and `cli-test`. `two-machine` with `s3-one-store-process` and `gc-cut`. Coverage 95.49 (floor 95.00). After the review fixes: `run.sh multi-mount` and `SLICEFS_WORKERS=4 run.sh verify`. The branch has no PR yet, so GitHub has no `ci.yml` run for `ebe67ea6`. The 61-REVIEW.md fix status records the same Linux runs after the fixes.
 
@@ -46,7 +47,26 @@ Evidence that the launch message reported (not run again by me): `cargo test --w
 
 **Score:** 6/6 truths verified (0 present but with no behavior proof).
 
-All six truths depend on behavior (GC safety, crash replay, unmount and signal order). Each one has a named behavioral test that I ran or that a reported gate runs, and I read the body of each such test. None rests only on the presence of code.
+All six truths depend on behavior (GC safety, crash replay, unmount and signal order). Each one has a named behavioral test that I ran or that a reported gate runs. I read the body of each cited test and script step: `multi-mount.sh` steps 5(a), 6, 7, 8 (also `signal-to-joined-client`) and 9, `gc-cut.sh`, and FSKit rounds 5 to 7. None rests only on the presence of code.
+
+### PLAN truths (79 in 13 plans)
+
+I printed the `must_haves.truths` of all 13 PLAN files. Each one maps to a roadmap criterion above, or to a named test or check that I saw.
+
+| Plans | Truths | Maps to |
+|---|---|---|
+| 61-01 | GC beside two written roots on Linux, guard gone, guard tests rewritten, docs without the guard, single root as before, FSKit steps | Truth 1; `multi-mount.sh` 5(a) body; grep of the guard names is empty; FSKit steps success at HEAD |
+| 61-02 | Model with a shared sibling set, sibling hits above 0, each-step runs, collector cases in `siblings.rs` | Truth 1 (engine tests listed there) |
+| 61-03 (R3) | One collector per store process, it lives while a writable root runs and stops with the last, a bare start keeps its own, GC beside writing roots on the manual clock | `one_collector_per_store_process`, `the_collector_runs_on_when_the_first_root_ends`, `the_collector_stops_with_the_last_writable_root`, `a_bare_start_keeps_its_own_collector`, `gc_beside_two_roots_frees_nothing_they_use` (all run: pass). IN-02 is an Info item below |
+| 61-04 (R4) | Renewal from the branch open, a failed start renews nothing, two-root crash tests, GC between the crash and the remount, Linux kill -9 | Truth 2; `replay_keeps_its_lease`, `a_failed_start_renews_nothing` (run: pass) |
+| 61-05, 61-06 | Unmount of one mount point, signals, busy names, second signal, signal to a joined client | Truths 3 and 4 |
+| 61-07 (E4, R1) | First commit at the start, `ctl/mount-<id>.ref` links | `a_new_branch_is_a_ref_at_once`, `each_mount_has_its_ref_link_while_it_runs` (run: pass); `multi-mount.sh` `new-branch-is-a-ref` |
+| 61-08 | MOUNT column, JSON `mounts`, `mounted` meaning, pin list | Truth 5 |
+| 61-09 | Report entries, roles, no paths, `mounts.scope` | Truth 6 |
+| 61-10 (R5) | FUSE-T server by exact argv, unsafe review, FSKit rounds, CI step time | `a_mount_point_with_a_space_chooses_only_its_own_server` (run: pass), `the_procargs2_parser_gives_argv_or_none`; FSKit steps success at HEAD |
+| 61-11 (R8) | `ctl/` of a URL store in the run folder, the old place is still checked, D3 refuses another `--local-dir`, no test writes into the user state folder | `the_ctl_folder_of_a_url_store_is_keyed_by_the_store_not_by_the_local_dir`, `an_older_mount_in_the_old_place_is_refused` (run: pass), `the_run_folder_has_a_key_and_a_default`; `two-machine` `s3-one-store-process` (reported) |
+| 61-12 (R7) | gc in another process beside the joined roots, files and scrub, then the pack is freed, folder and S3 | Truth 1 (`gc-cut.sh` body read) |
+| 61-13 | No stale text, af:plain table, all gates, schemas unchanged, FSKit on the final HEAD, wall times | grep for `unmount failed (busy?)`, `#740`, `more than one root is mounted` and `GC guard` in `docs/` and `crates/*/src` is empty; `docs-check.py summary` ok; no change to the format or schema constants in the diff; FSKit steps success at `ebe67ea6`; gates as reported; wall times in 61-13-SUMMARY.md |
 
 ### Owner decisions (61-CONTEXT.md and the memory note of 2026-12-21)
 
@@ -64,7 +84,7 @@ All six truths depend on behavior (GC safety, crash replay, unmount and signal o
 
 ### Key link verification
 
-`verify.key-links` on all 13 PLAN files: 18 of 18 links are verified (exit 0 for each plan). Links that I checked by hand: `mount.rs` `on_stop` -> `store_host::signal_stop` -> `signals::install`; `gc::gc_with` -> `collector::run_rounds_checked` with only the readers check; `roots` table -> `mounts_here` (ctl mount locks and `.ref` files); `report` -> `mounts_part` (lock IDs and records, no lock body and no `.ref`).
+`verify.key-links` on all 13 PLAN files: 19 of 19 links are verified (exit 0 for each plan). Links that I checked by hand: `mount.rs` `on_stop` -> `store_host::signal_stop` -> `signals::install`; `gc::gc_with` -> `collector::run_rounds_checked` with only the readers check; `roots` table -> `mounts_here` (ctl mount locks and `.ref` files); `report` -> `mounts_part` (lock IDs and records, no lock body and no `.ref`).
 
 ### Data-flow trace (level 4)
 
