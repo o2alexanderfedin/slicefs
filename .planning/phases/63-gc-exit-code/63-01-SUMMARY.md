@@ -65,13 +65,16 @@ The engine calls `snap_write` from `collect` only through `store_index` (the ind
 - clippy `-p slicefs -p slicefs-cli --all-targets -D warnings -D clippy::allow_attributes_without_reason`: clean (the only warnings come from the vendored `fuser`, as before).
 - docs-check selftest, pages and index: ok.
 - No-diff guard on crates/storage-engine, collector.rs and mount.rs: exit 0.
-- Coverage: not measured. The Docker coverage run of the whole workspace takes longer than the per-command time limit. Unit tests run every new production line: `IndexStepFailed` Display, both branches of `outcome`, and both branches of `gc_exit_code`.
+- Coverage: not measured. I did not start the instrumented Docker run of the whole workspace (`scripts/docker-linux-test/coverage.sh`, nextest on the full workspace). Facts: the script ignores `/(tests|benches|benchmarks|vendor|examples)/`, so `crates/slicefs-cli/tests/gc_cli_tests.rs` is not counted. The in-source `#[cfg(test)]` module of gc.rs is counted. The last gate passes on record were 95.36 to 95.53. Unit tests run every new production line: `IndexStepFailed` Display, both branches of `outcome`, and both branches of `gc_exit_code`. The test-only `FaultPacks` forwards some methods that no test of this plan calls (for example `snap_remove`). These are a few lines out of the whole workspace, so the effect on the 95.00 floor is very small, but no run measured it.
 
 ## Deviations from Plan
 
 None in behavior. Two small test details:
 - The skip note of the binary test does not repeat the test name, so the plan's grep count of 1 holds.
 - In the scripted multi-round test, each case also checks the end of the `store index:` line. For [Built, Failed], the line also ends with "failed in 1 round" (D-02).
+
+- Task 2 has `tdd="true"`. `outcome` came from Task 1, as the plan orders, so the new Task 2 tests passed on their first run. A RED step was not possible.
+- State queries: `state.advance-plan` returned `plan_position_unreadable`, and `state.update-progress` returned `no Progress: line found in STATE.md body`. The STATE.md body of milestone v2.9 has no plan-position line or Progress line in the form that these queries read. The metric row, the decision, the session and the frontmatter progress (1/1 plans) were written. `roadmap.update-plan-progress 63` marked 63-01 done (1/1 plans) and returned `complete: false`. I did not edit STATE.md by hand.
 
 The docs text went through af:plain (ASD-STE100) before it went into the files.
 
