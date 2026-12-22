@@ -37,6 +37,14 @@ To start, read the [user guide](docs/user/README.md). The [quick start](docs/use
   branch. A store is a local directory, or an S3 bucket (Amazon S3 or a server
   that speaks S3) in a build with the `s3` feature.
 
+## Built on SliceFS
+
+- [slicecache](https://github.com/o2alexanderfedin/slicecache): a build cache
+  with deduplication on the SliceFS chunk store. The machines share the cache
+  directly with each other (peer-to-peer). S3 is optional.
+- A distributed build delivery system with deduplication. It sends builds to
+  many machines. It keeps and sends each unique piece of data one time.
+
 ## Status
 
 - Store format 11 is frozen. Each later release reads a store of
