@@ -6,16 +6,16 @@ current_phase: 61
 current_phase_name: Several mounts, part 2
 current_plan: 13
 status: executing
-stopped_at: Completed 61-12-PLAN.md
-last_updated: "2026-12-22T03:12:01.803Z"
-last_activity: 2026-12-21
+stopped_at: Completed 61-13-PLAN.md
+last_updated: "2026-12-22T05:42:01.589Z"
+last_activity: 2026-12-22
 last_activity_desc: "61-03 done: one collector per store process (R3)"
-state_head: f103dae2a9d19492fa8db2395d103bd478695dfb
+state_head: bd35f5c89e2a3824ea197c595272d47668a4ed38
 progress:
   total_phases: 6
   completed_phases: 5
   total_plans: 46
-  completed_plans: 45
+  completed_plans: 46
   percent: 83
 ---
 
@@ -142,6 +142,7 @@ Last activity: 2026-12-22 — 61-12 done
 | Phase 61 P10 | 75 min | 3 tasks | 6 files |
 | Phase 61 P11 | 70 min | 3 tasks | 16 files |
 | Phase 61 P12 | 95 min | 2 tasks | 3 files |
+| Phase 61 P13 | 210 min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -297,6 +298,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 61]: 61-10: the FUSE-T server of a mount point is chosen by its exact last argv element (KERN_PROCARGS2 on macOS, /proc cmdline on Linux); a pid whose argv cannot be read is not chosen
 - [Phase 61]: 61-11: ctl/ of an s3:// store is <run_dir>/store-<digest of location and endpoint>/ctl; key run_dir (SLICEFS_RUN_DIR, no flag), default XDG_STATE_HOME/slicefs else HOME/.local/state/slicefs; with none the v2.7.0 place and a note; a live lock in the old place refuses
 - [Phase 61]: 61-12: R7 state made as A writes+fsyncs+deletes+commits p.bin (a pack no commit names), B writes the same bytes uncommitted (a sibling hit); packs reach the store only at a commit in this build; a test never kills a gc that cannot prove a lease dead
+- [Phase 61]: 61-13: origin/develop merged into the phase branch before the final gates
 
 ### Pending Todos
 
@@ -390,8 +392,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-22T03:12:00.768Z
-Stopped at: Completed 61-12-PLAN.md
+Last session: 2026-12-22T05:41:59.869Z
+Stopped at: Completed 61-13-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
