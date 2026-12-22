@@ -503,3 +503,68 @@ fn gc_after_a_killed_hold(via: &str) {
     let locks = std::fs::read_dir(slicefs::HostPlaces::journal_dir(&app, &slicefs::Location::Dir(store.clone()), None)).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(storage_engine::liveness::LOCK_PREFIX)).count();
     assert_eq!(locks, 0, "no lock file stays");
 }
+
+/// Gives back mode 0o755 to each folder of the `snap` tree, also when an
+/// assert fails, so that the temp dir can be removed.
+struct Writable(Vec<PathBuf>);
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        for d in &self.0 {
+            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+/// GCX-01 (D-03, D-06): the first gc after a seed builds the index base, and
+/// it writes its objects under `<store>/snap/`. With that tree read-only, only
+/// the index step fails: the binary prints its report and exits 3, as text and
+/// with `--json`. With the modes back, the next gc builds the index and exits 0.
+#[test]
+fn gc_exits_3_when_its_index_step_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"a").unwrap();
+    let store = dir.path().join("store");
+    slicefs_cli::test_flow::create_seed_clone(&common::app(None), &store, &src, "base", None).unwrap();
+
+    let snap = store.join("snap");
+    let mut dirs = vec![snap.clone()];
+    dirs.extend(std::fs::read_dir(&snap).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()));
+    let guard = Writable(dirs);
+    for d in &guard.0 {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    // A process that runs as root ignores the modes: then this test can not
+    // make the fault.
+    let probe = snap.join("probe");
+    if std::fs::create_dir(&probe).is_ok() {
+        std::fs::remove_dir(&probe).unwrap();
+        eprintln!("note: the exit-code test of a failed index step is skipped: this process ignores file modes (root)");
+        return;
+    }
+
+    let out = slicefs(&["gc".as_ref(), store.as_os_str()]);
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(3), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.lines().any(|l| l.starts_with("store index: no build; the index step failed in ")), "{stdout}");
+    assert!(stdout.lines().any(|l| l.starts_with("store disk usage: before ")), "{stdout}");
+    assert!(stderr.lines().any(|l| l.starts_with("slicefs gc error: gc: the store-index step failed")), "{stderr}");
+
+    let out = slicefs(&["--json".as_ref(), "gc".as_ref(), store.as_os_str()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    let line = stderr.lines().last().unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{line:?} is not JSON: {e}"));
+    let msg = v["error"].as_str().unwrap_or_else(|| panic!("no error field in {v}"));
+    assert!(msg.contains("store-index step") && !msg.contains('/'), "{msg}");
+
+    drop(guard);
+    let out = slicefs(&["gc".as_ref(), store.as_os_str()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stdout:\n{stdout}\nstderr:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.lines().any(|l| l.starts_with("store index: built ")), "{stdout}");
+}

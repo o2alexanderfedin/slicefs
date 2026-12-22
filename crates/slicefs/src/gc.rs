@@ -31,7 +31,10 @@
 //!
 //! Exit status 1 when a round shows a pack that does not read (`damaged`) or a
 //! live object that no pack has (`missing`); the other collector of a busy
-//! round is no error.
+//! round is no error. Exit status 3 ([`IndexStepFailed`]) when no round of the
+//! run built the store index and the index step of the last round failed;
+//! the lines of steps 2 to 5 come first. Damage wins: with damage and a failed
+//! index step, the status is 1.
 
 use std::path::Path;
 use std::time::Duration;
@@ -144,6 +147,35 @@ pub fn index_line(c: &storage_engine::Collected) -> String {
     line
 }
 
+/// The error of [`run_gc`] and [`gc_report`] when no round of the run built
+/// the store index and the index step of the last round failed. The rounds
+/// still deleted the packs that they chose. `slicefs gc` exits with status 3
+/// for it, and with status 1 for every other error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexStepFailed;
+
+impl std::fmt::Display for IndexStepFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("gc: the store-index step failed; the lines above say what gc freed, and the next gc tries the index step again")
+    }
+}
+
+impl std::error::Error for IndexStepFailed {}
+
+/// The end of a run from its sums: damaged packs or missing live objects
+/// first (exit status 1, `slicefs scrub`), then a failed index step
+/// ([`IndexStepFailed`]). A run that built the index in one round, or whose
+/// last round found it up to date or below the limit, is Ok.
+fn outcome(total: &storage_engine::Collected) -> Result<(), Box<dyn std::error::Error>> {
+    if total.damaged > 0 || total.missing > 0 {
+        return Err(format!("gc: {} packs do not read and {} live objects have no pack: run slicefs scrub", total.damaged, total.missing).into());
+    }
+    if total.index == storage_engine::IndexBuild::Failed {
+        return Err(Box::new(IndexStepFailed));
+    }
+    Ok(())
+}
+
 /// Run `slicefs gc` on the store at `store_path` with the services of `app`
 /// and print the report, a line at a time.
 ///
@@ -152,7 +184,10 @@ pub fn index_line(c: &storage_engine::Collected) -> String {
 /// Returns an error if:
 /// - The store is missing, or its header refuses a write.
 /// - A reader of this machine that holds the store lock runs on the store.
-/// - A round fails, or shows a damaged pack or a missing live object.
+/// - A round fails, or shows a damaged pack or a missing live object
+///   (`slicefs gc` exits with status 1; this wins over the next case).
+/// - No round built the store index and the index step of the last round
+///   failed: [`IndexStepFailed`] (`slicefs gc` exits with status 3).
 pub fn run_gc(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService + Sync), store_path: &Path, opts: &GcOptions) -> Result<(), Box<dyn std::error::Error>> {
     gc_with(app, store_path, opts, &mut |line| println!("{line}"))
 }
@@ -206,10 +241,7 @@ fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService + S
     let total = crate::collector::run_rounds_checked(&*app.collector(), &store, &opts.collect_options(), opts.stay, say, &check).map_err(|e| format!("gc: {e}"))?;
     say(&index_line(&total));
     say(&usage_line(before, store_usage(app, store_path)?));
-    if total.damaged > 0 || total.missing > 0 {
-        return Err(format!("gc: {} packs do not read and {} live objects have no pack: run slicefs scrub", total.damaged, total.missing).into());
-    }
-    Ok(())
+    outcome(&total)
 }
 
 /// Ends the lease of each branch whose writer is proven dead on this machine
@@ -230,8 +262,120 @@ fn end_dead_leases(refs: &metadata::names::RefMap) {
 
 #[cfg(test)]
 mod tests {
-    use super::index_line;
+    use super::{GcOptions, IndexStepFailed, gc_report, gc_with, index_line};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
     use storage_engine::{Collected, IndexBuild};
+
+    /// Directory packs whose `snap_write` fails while `fault` is on (the
+    /// objects of the index build); every other call goes to `inner`.
+    struct FaultPacks {
+        inner: Arc<dyn storage::SharedPacks>,
+        fault: Arc<AtomicBool>,
+    }
+
+    impl storage::SharedPacks for FaultPacks {
+        fn max_pack(&self) -> u64 {
+            self.inner.max_pack()
+        }
+        fn write(&self, name: storage::PackName, data: &[u8]) -> storage::Result<()> {
+            self.inner.write(name, data)
+        }
+        fn write_shared(&self, name: storage::PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
+            self.inner.write_shared(name, data)
+        }
+        fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.inner.read(name, off, buf)
+        }
+        fn remove(&self, names: &[storage::PackName]) -> storage::Result<()> {
+            self.inner.remove(names)
+        }
+        fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+            self.inner.each(f)
+        }
+        fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+            if self.fault.load(Ordering::SeqCst) {
+                return Err(storage::StoreError::new(storage::ErrorKind::Io, "a fault of the test"));
+            }
+            self.inner.snap_write(name, from)
+        }
+        fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.inner.snap_read(name, off, buf)
+        }
+        fn snap_copy(&self, name: storage::SnapName, to: &mut dyn FnMut(u64, &[u8]) -> storage::Result<()>) -> storage::Result<()> {
+            self.inner.snap_copy(name, to)
+        }
+        fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+            self.inner.snap_each(f)
+        }
+        fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+            self.inner.snap_remove(names)
+        }
+    }
+
+    /// The directory backend with [`FaultPacks`].
+    struct FaultBackend(Arc<AtomicBool>);
+
+    impl crate::Backend for FaultBackend {
+        fn scheme(&self) -> &str {
+            crate::DirBackend.scheme()
+        }
+
+        fn home_key(&self, at: &crate::Location) -> Vec<u8> {
+            crate::DirBackend.home_key(at)
+        }
+
+        fn connect(&self, at: &crate::Location, home: &Path) -> std::io::Result<crate::Parts> {
+            let inner = crate::DirBackend.connect_with(at, home, storage::FileSync::Skip)?;
+            Ok(crate::Parts { packs: Arc::new(FaultPacks { inner: inner.packs, fault: Arc::clone(&self.0) }), values: inner.values, scratch: inner.scratch })
+        }
+    }
+
+    /// GCX-01 (D-01, D-04, D-05, D-10): the first gc after a seed builds the
+    /// index base. With each `snap_write` failing, the run prints its lines
+    /// (expiry, rounds, the `store index:` line with the failed step, the disk
+    /// usage) and then ends with [`IndexStepFailed`]. With the fault gone, the
+    /// next gc builds the index. On a manual clock.
+    #[test]
+    fn a_failed_index_step_ends_gc_with_its_own_error_after_the_report() {
+        let fault = Arc::new(AtomicBool::new(false));
+        let clock = storage_engine::ManualClock::new();
+        let app = crate::App::builder(crate::Config::default()).clock(clock.clone()).backend(Arc::new(FaultBackend(Arc::clone(&fault)))).build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        let store = dir.path().join("store");
+        // The fault is off here: a commit writes its pack list with `snap_write`.
+        crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+        let poll = storage_engine::Tuning::default().poll;
+        let limit = Duration::from_secs(600);
+
+        fault.store(true, Ordering::SeqCst);
+        let mut lines = Vec::new();
+        let err = clock.drive(poll, limit, || gc_with(&app, &store, &GcOptions::default(), &mut |l| lines.push(l.to_owned()))).unwrap_err();
+        assert_eq!(err.downcast_ref::<IndexStepFailed>(), Some(&IndexStepFailed), "{err}");
+        let text = err.to_string();
+        assert!(text.contains("store-index step") && text.contains("next gc") && !text.contains('/'), "{text}");
+        let report = lines.join("\n");
+        assert!(lines[0].starts_with("expiry:"), "{report}");
+        assert!(lines.iter().any(|l| l.starts_with("gc: freed ")), "{report}");
+        let index: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].starts_with("store index: no build; the index step failed in ")).collect();
+        assert_eq!(index.len(), 1, "{report}");
+        let last = lines.len() - 1;
+        assert!(lines[last].starts_with("store disk usage: before ") && index[0] < last, "{report}");
+
+        // The public entry point has the same typed error.
+        let err = clock.drive(poll, limit, || gc_report(&app, &store, &GcOptions::default())).unwrap_err();
+        assert!(err.downcast_ref::<IndexStepFailed>().is_some(), "{err}");
+
+        // The next gc tries the index step again, and builds.
+        fault.store(false, Ordering::SeqCst);
+        let report = clock.drive(poll, limit, || gc_report(&app, &store, &GcOptions::default())).unwrap();
+        assert!(report.lines().any(|l| l.starts_with("store index: built ")), "{report}");
+    }
 
     /// One plain line for each outcome of the store index, with no path.
     #[test]
