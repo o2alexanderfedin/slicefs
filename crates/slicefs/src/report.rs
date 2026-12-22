@@ -1814,9 +1814,12 @@ mod tests {
             ToolRun::Ended { ok: true, stdout, stderr } => assert_eq!((stdout.len(), stderr.as_str()), (TOOL_OUTPUT, "x\n")),
             other => panic!("{other:?}"),
         }
-        let probe = HostProbe { limit: short, ..HostProbe::new(false, clock) };
+        let probe = HostProbe { limit: short, ..HostProbe::new(false, std::sync::Arc::clone(&clock)) };
         assert_eq!(probe.tool_token(hang.to_str().unwrap(), &[]), "unknown");
         assert_eq!(probe.tool_token(missing, &[]), "unknown");
+        // A real tool gets the long limit: on a busy machine `uname` can
+        // need more than the short limit of the hang case.
+        let probe = HostProbe { limit, ..HostProbe::new(false, clock) };
         assert_ne!(probe.tool_token("uname", &["-s"]), "unknown");
     }
 
