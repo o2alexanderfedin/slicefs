@@ -74,14 +74,19 @@ pub(crate) fn own_servers(ps: &str, parent: u32, points: &[String], argv: impl F
     crate::unmount::fuse_t_servers_of(&children, points, argv)
 }
 
+/// The time limit of the `ps` call of [`end_own_server`]. `ps` reads no
+/// mount, so it ends at once; the limit keeps the stop of a signal bounded.
+const PS_LIMIT: Duration = Duration::from_secs(2);
+
 /// Ends the `go-nfsv4` server of `path` that this process started, with
-/// SIGKILL. `why` goes into the log line.
-fn end_own_server(path: &Path, why: &str) {
-    let Ok(out) = std::process::Command::new("ps").args(["-axww", "-o", "pid=,ppid=,command="]).output() else {
+/// SIGKILL. `why` goes into the log line. Also the step after the limit of a
+/// signal stop (Phase 64), when a forced unmount left the volume mounted.
+pub(crate) fn end_own_server(path: &Path, why: &str) {
+    let crate::unmount::Ran::Out { out, .. } = crate::unmount::stdout_within(std::process::Command::new("ps").args(["-axww", "-o", "pid=,ppid=,command="]), PS_LIMIT) else {
         return;
     };
     let points = [path.to_string_lossy().into_owned()];
-    for pid in own_servers(&String::from_utf8_lossy(&out.stdout), std::process::id(), &points, crate::unmount::argv_of) {
+    for pid in own_servers(&String::from_utf8_lossy(&out), std::process::id(), &points, crate::unmount::argv_of) {
         eprintln!("[unmount-watch] {} {why}; ending FUSE-T server pid {pid}", path.display());
         crate::unmount::signal_pid(pid, libc::SIGKILL);
     }

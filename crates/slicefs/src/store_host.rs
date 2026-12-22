@@ -591,7 +591,7 @@ pub(crate) struct SignalStop {
 /// first root; `None` when its session has already ended). The rule of
 /// Phase 64 (D-01, in place of E3 of Phase 61): a mount that unmounts gets
 /// its session stop at once; a mount that is still busy at the limit is named
-/// ([`StopOps::late`]), its session is stopped, and [`StopOps::force`] runs.
+/// ([`StopOps::late`]), [`StopOps::force`] runs, and its session is stopped.
 /// So each session ends in bounded time, and `destroy` does its final commit.
 /// A signal after the first mount point ended does not try that mount point
 /// (Pitfall 4).
@@ -661,7 +661,8 @@ pub(crate) struct StopOps {
     /// True when the mount point is unmounted, or not mounted any more.
     pub(crate) unmount: UnmountOp,
     /// The step after the limit (Linux: a lazy unmount; macOS: a forced
-    /// unmount that ends the FUSE-T session).
+    /// unmount that ends the FUSE-T session). It runs before the session
+    /// stop of its mount, so it is done before the process can end.
     pub(crate) force: ForceOp,
     /// Names a mount that did not unmount within the limit (production
     /// prints its line). It runs before the session stop of that mount.
@@ -673,7 +674,8 @@ pub(crate) struct StopOps {
 /// unmount, and again every `times.poll` of `clock` while the mount is busy,
 /// until `times.limit`. A mount that unmounts gets its session stop at once.
 /// A mount that does not unmount within the limit is named ([`StopOps::late`],
-/// at most once), then its session is stopped, then [`StopOps::force`] runs.
+/// at most once), then [`StopOps::force`] runs, then its session is stopped:
+/// the end of a session can end the process, and nothing waits for a worker.
 /// The calling thread never joins a worker: it waits on `clock` until each
 /// worker reported, at most `limit + force`, and then names and stops each
 /// mount that did not report its unmount. Returns the late mount points, in
@@ -772,9 +774,13 @@ impl UnmountWorker {
             }
         };
         if !unmounted {
+            // The force before the session stop: the end of the session can
+            // end the process (nothing waits for this worker), so the step
+            // after the limit is done by then. The force is bounded by
+            // `bound`, so the session stop still comes in bounded time.
             name_late(&self.named, &*self.ops.late, &self.mp);
-            self.stop.stop();
             (self.ops.force)(&self.mp, &|| time_left(&*self.clock, self.bound));
+            self.stop.stop();
         }
         // An error: the stop thread has returned and takes no report.
         let _ = self.tx.send((self.index, unmounted));
@@ -1388,8 +1394,9 @@ mod tests {
         /// The mount point of each late call, and whether its session stop
         /// was already set at that call.
         late: Mutex<Vec<(PathBuf, bool)>>,
-        /// The mount point, the clock time and `left()` of each force.
-        force: Mutex<Vec<(PathBuf, Duration, Duration)>>,
+        /// The mount point, the clock time and `left()` of each force, and
+        /// whether its session stop was already set at that call.
+        force: Mutex<Vec<(PathBuf, Duration, Duration, bool)>>,
     }
 
     /// The mount points /m/a, /m/b and /m/c, each with a new session stop.
@@ -1408,17 +1415,16 @@ mod tests {
         let (c1, c2) = (clock.clone(), clock.clone());
         let (k1, k2, k3) = (Arc::clone(calls), Arc::clone(calls), Arc::clone(calls));
         let stops = mounts.to_vec();
+        let set = move |mp: &Path| stops.iter().any(|(p, s)| p == mp && s.is_stopped());
+        let set_late = set.clone();
         StopOps {
             unmount: Arc::new(move |mp, left| {
                 let now = c1.now();
                 k1.unmount.lock().unwrap().push((mp.to_path_buf(), now, left()));
                 unmount(mp, now)
             }),
-            force: Arc::new(move |mp, left| k2.force.lock().unwrap().push((mp.to_path_buf(), c2.now(), left()))),
-            late: Arc::new(move |mp| {
-                let set = stops.iter().any(|(p, s)| p == mp && s.is_stopped());
-                k3.late.lock().unwrap().push((mp.to_path_buf(), set));
-            }),
+            force: Arc::new(move |mp, left| k2.force.lock().unwrap().push((mp.to_path_buf(), c2.now(), left(), set(mp)))),
+            late: Arc::new(move |mp| k3.late.lock().unwrap().push((mp.to_path_buf(), set_late(mp)))),
         }
     }
 
@@ -1434,7 +1440,10 @@ mod tests {
 
     /// D-01, D-04, D-05 of Phase 64: the mounts that unmount get their
     /// session stop at once; the busy mount /m/b is tried again until the
-    /// limit, then named, then stopped, then forced.
+    /// limit, then named, then forced, then stopped. The force comes before
+    /// the session stop: the end of the session can end the process, so the
+    /// step after the limit must be done by then (on Linux, else the mount
+    /// point stays as a dead entry of the mount table).
     #[test]
     fn the_healthy_mounts_stop_at_once_and_a_busy_one_at_the_limit() {
         let clock = storage_engine::ManualClock::new();
@@ -1456,6 +1465,7 @@ mod tests {
         assert_eq!(force.len(), 1, "one force: {force:?}");
         assert_eq!(force[0].0, b, "the force is for b");
         assert!(force[0].1 >= TIMES.limit, "the force is at the limit or later: {:?}", force[0].1);
+        assert!(!force[0].3, "the force of b comes before its session stop");
         assert!(back >= TIMES.limit && back < TIMES.limit + TIMES.force, "the stop returns after the limit and before the bound: {back:?}");
     }
 

@@ -1942,14 +1942,22 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // Phase 64 (D-01, in place of E3 of Phase 61): each mount unmounts on
     // its own thread; a mount that is still busy at the limit of the Config
     // (`mount.unmount_limit`, default 5 s) is named on a line of its own,
-    // then its session is stopped and the step after the limit runs. The
-    // own mount point counts as done when its session has ended (the store
-    // process then serves only joined mounts), or when it is not mounted any
-    // more. Each line is printed before the session stop that can end the
+    // then the step after the limit runs, then its session is stopped. Each
+    // unmount program has the time left to the deadline of its step and is
+    // killed at it. The step after the limit: on Linux the lazy unmount, so
+    // no dead mount point stays; on macOS the forced unmount, which makes
+    // the unmount watcher end the FUSE-T server (the session stop does not
+    // reach a FUSE-T session), and when the volume is still mounted after
+    // it, the end of that server here. The own mount point counts as done
+    // when its session has ended (the store process then serves only joined
+    // mounts), or when it is not mounted any more. Each line and the step
+    // after the limit come before the session stop that can end the
     // process: nothing waits for the stop thread.
     let own_ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let mp = mountpoint.to_path_buf();
+        // Canonical, as the mount points of the joined roots and the mount
+        // table (the mount does not exist yet, so this reads no FUSE mount).
+        let mp = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
         let stop = session_stop.clone();
         let host = started.host().cloned();
         let own_ended = Arc::clone(&own_ended);
@@ -1961,10 +1969,8 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
             // its start ends when its start ends.
             let own = (!own_ended.load(std::sync::atomic::Ordering::SeqCst)).then(|| (mp.clone(), stop.clone()));
             let ops = crate::store_host::StopOps {
-                unmount: Arc::new(|mp, _left| unmount_or_gone(mp)),
-                force: Arc::new(|mp, _left| {
-                    let _ = crate::unmount::try_force_unmount(mp);
-                }),
+                unmount: Arc::new(|mp, left| unmount_or_gone_within(mp, left)),
+                force: Arc::new(|mp, left| force_after_limit(mp, left)),
                 late: Arc::new(move |mp| eprintln!("{}", crate::signals::late_text(sig, mp, limit))),
             };
             let times = crate::store_host::StopTimes::with_limit(limit);
@@ -2054,10 +2060,27 @@ pub(crate) fn unmount_limit(config: &crate::Config) -> Duration {
     config.mount.unmount_limit.map_or(crate::store_host::UNMOUNT_LIMIT, Duration::from_secs)
 }
 
-/// The unmount of a mount point at a signal: a soft unmount, or a mount
-/// point that the mount table no longer has (its session has ended).
-fn unmount_or_gone(mp: &Path) -> bool {
-    crate::unmount::try_soft_unmount(mp) || crate::unmount::in_mount_table(mp) == Some(false)
+/// The unmount of a mount point at a signal: a soft unmount whose programs
+/// have the time that `left` gives ([`crate::unmount::soft_unmount_within`]),
+/// or a mount point that the mount table no longer has (its session has
+/// ended).
+fn unmount_or_gone_within(mp: &Path, left: &crate::store_host::Left<'_>) -> bool {
+    crate::unmount::soft_unmount_within(mp, left) || crate::unmount::in_mount_table(mp) == Some(false)
+}
+
+/// The step after the limit of a signal stop (D-01 of Phase 64), with the
+/// time that `left` gives. Linux: the lazy unmount, so the mount point does
+/// not stay as a dead entry after the session stop. macOS: the forced
+/// unmount, which makes the unmount watcher end the FUSE-T server; when the
+/// volume is still mounted after it, the end of the FUSE-T server of this
+/// mount point here, so the channel reaches EOF, the session ends, and
+/// destroy makes the final commit.
+fn force_after_limit(mp: &Path, left: &crate::store_host::Left<'_>) {
+    let _forced = crate::unmount::force_unmount_within(mp, left);
+    #[cfg(target_os = "macos")]
+    if crate::unmount::in_mount_table(mp) == Some(true) {
+        crate::fuset_watch::end_own_server(mp, "did not unmount after the limit");
+    }
 }
 
 /// The role of a `slicefs mount` (D1, PD-06 and PD-13 of Phase 60).
@@ -2316,10 +2339,18 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
         json: opts.json,
     };
     let stop_point = mountpoint.clone();
+    // One deadline for all the unmount programs of this mount point (the
+    // signal + the limit), so together they never run past the limit. This
+    // path has no App clock: the clock of the process, from the signal on;
+    // the same `time_left` as the stop of the store process.
+    let limit = unmount_limit(&opts.config);
     let joined = crate::ctl::join(app, &opts.store, &mountpoint, root, wire(store_options(opts), true), move |_, lines| {
         print_lines(lines);
         let on_stop = move |sig| {
-            let busy = if unmount_or_gone(&stop_point) { Vec::new() } else { vec![stop_point.clone()] };
+            let clock = storage_engine::SystemClock::default();
+            let deadline = storage_engine::Clock::now(&clock).saturating_add(limit);
+            let left = || crate::store_host::time_left(&clock, deadline);
+            let busy = if unmount_or_gone_within(&stop_point, &left) { Vec::new() } else { vec![stop_point.clone()] };
             eprintln!("{}", crate::signals::stop_text(sig, &busy));
         };
         if let Err(e) = crate::signals::install(on_stop) {
@@ -2749,6 +2780,20 @@ mod tests {
         assert_eq!(unmount_limit(&crate::Config::default()), Duration::from_secs(5));
         let config = crate::Config::builder().mount_unmount_limit(9u64).build().unwrap();
         assert_eq!(unmount_limit(&config), Duration::from_secs(9));
+    }
+
+    /// Phase 64: at a signal, a mount point that the mount table does not
+    /// have counts as unmounted, also when no time is left for an unmount
+    /// program; the step after the limit on it returns (each program it
+    /// runs fails on a folder that is not mounted).
+    #[test]
+    fn a_mount_point_that_is_not_mounted_counts_as_gone_at_a_signal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ample = || Duration::from_secs(30);
+        assert!(unmount_or_gone_within(dir.path(), &ample));
+        assert!(unmount_or_gone_within(dir.path(), &|| Duration::ZERO));
+        force_after_limit(dir.path(), &ample);
+        assert!(dir.path().is_dir(), "the folder stays");
     }
 
     #[test]
