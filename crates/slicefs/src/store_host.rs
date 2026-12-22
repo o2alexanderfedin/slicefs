@@ -1473,6 +1473,91 @@ mod tests {
         assert_eq!(time_left(&*clock, deadline), Duration::ZERO);
     }
 
+    /// D-05 of Phase 64: a busy mount whose files close within the limit
+    /// unmounts on a later try; it is not late and gets no force.
+    #[test]
+    fn a_mount_that_becomes_free_unmounts_within_the_limit() {
+        let clock = storage_engine::ManualClock::new();
+        let mounts = three_mounts();
+        let calls = Arc::new(Calls::default());
+        let ops = fake_ops(&clock, &mounts, &calls, |mp, now| mp != Path::new("/m/b") || now >= Duration::from_secs(1));
+        let (late, back) = drive_stop(&clock, &mounts, &ops);
+        assert!(late.is_empty(), "no late mount: {late:?}");
+        assert!(calls.late.lock().unwrap().is_empty(), "no late line");
+        assert!(calls.force.lock().unwrap().is_empty(), "no force");
+        assert!(mounts.iter().all(|(_, s)| s.is_stopped()), "each session is stopped");
+        assert!(back < TIMES.limit, "the stop returns before the limit: {back:?}");
+    }
+
+    /// D-04, D-07 of Phase 64: the unmount of /m/b does not return (it
+    /// sleeps an hour on the clock). The other mounts stop at once, and the
+    /// stop returns at limit + force with b named and stopped. When the
+    /// unmount of b returns at last, its worker runs its end step with no
+    /// second late line, and ends.
+    #[test]
+    fn a_hanging_unmount_does_not_delay_the_other_mounts() {
+        let clock = storage_engine::ManualClock::new();
+        let mounts = three_mounts();
+        let calls = Arc::new(Calls::default());
+        let hang = clock.clone();
+        let ops = fake_ops(&clock, &mounts, &calls, move |mp, _| {
+            if mp != Path::new("/m/b") {
+                return true;
+            }
+            hang.sleep(Duration::from_secs(3600));
+            false
+        });
+        let (late, back) = drive_stop(&clock, &mounts, &ops);
+        let b = PathBuf::from("/m/b");
+        assert_eq!(back, TIMES.limit + TIMES.force, "the stop returns at the bound");
+        assert_eq!(late, vec![b.clone()]);
+        assert_eq!(*calls.late.lock().unwrap(), vec![(b.clone(), false)], "b is named once, before its session stop");
+        assert!(mounts.iter().all(|(_, s)| s.is_stopped()), "each session is stopped");
+        for mp in ["/m/a", "/m/c"] {
+            let first = calls.unmount.lock().unwrap().iter().find(|(p, ..)| p == Path::new(mp)).cloned().expect("an unmount");
+            assert_eq!(first.1, Duration::ZERO, "the unmount of {mp} is at once");
+        }
+        assert!(calls.force.lock().unwrap().is_empty(), "the worker of b still waits in its unmount");
+        clock.advance(Duration::from_secs(3600));
+        assert_eq!(calls.late.lock().unwrap().len(), 1, "no second late line");
+        let force = calls.force.lock().unwrap().clone();
+        assert_eq!(force.len(), 1, "one force: {force:?}");
+        assert_eq!((&force[0].0, force[0].2), (&b, Duration::ZERO), "the force of b, with no time left");
+        assert_eq!(clock.sleepers(), 0, "the worker of b has ended its sleep");
+    }
+
+    /// D-05 of Phase 64: each unmount gets the rest of the limit, and the
+    /// force gets the rest of limit + force (the cap of each command).
+    #[test]
+    fn the_unmount_gets_the_time_left_to_its_deadline() {
+        let clock = storage_engine::ManualClock::new();
+        let mounts = three_mounts();
+        let calls = Arc::new(Calls::default());
+        let ops = fake_ops(&clock, &mounts, &calls, |mp, _| mp != Path::new("/m/b"));
+        drive_stop(&clock, &mounts, &ops);
+        let unmounts: Vec<_> = calls.unmount.lock().unwrap().iter().filter(|(p, ..)| p == Path::new("/m/b")).cloned().collect();
+        assert!(unmounts.len() > 1, "b is tried again");
+        for (_, now, left) in &unmounts {
+            assert_eq!(*now + *left, TIMES.limit, "the unmount at {now:?} gets the rest of the limit");
+            assert!(*left <= TIMES.limit);
+        }
+        let force = calls.force.lock().unwrap().clone();
+        assert_eq!(force.len(), 1);
+        assert_eq!(force[0].1 + force[0].2, TIMES.limit + TIMES.force, "the force gets the rest of the bound");
+    }
+
+    /// A stop with no mount returns at once: no worker, no wait.
+    #[test]
+    fn a_stop_with_no_mount_returns_at_once() {
+        let clock = storage_engine::ManualClock::new();
+        let calls = Arc::new(Calls::default());
+        let ops = fake_ops(&clock, &[], &calls, |_, _| true);
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        assert!(stop_all(Vec::new(), &ops, &dyn_clock, TIMES).is_empty());
+        assert_eq!(clock.now(), Duration::ZERO, "the clock did not move");
+        assert!(calls.unmount.lock().unwrap().is_empty());
+    }
+
     /// WR-03 of the Phase 60 review: while one join of branch b is in its
     /// start (it holds the reservation, it has no registry entry yet), a
     /// second join of b is refused before its branch open, also with
