@@ -9,7 +9,7 @@
 
 `slicefs gc` (the one-shot command) exits with a non-zero code when the run ends with a failed store-index step. The GC inside a mount (`--gc-interval`, the background collector) does not change. The user docs say the exit codes of `slicefs gc`.
 
-Not in scope: a JSON report body for `slicefs gc` (it has none today), new exit-code numbers, changes to the engine round (`storage-engine/src/collect.rs`), the background collector.
+Not in scope: a JSON report body for `slicefs gc` (it has none today), exit-code numbers other than the new code 3 (D-03), changes to the engine round (`storage-engine/src/collect.rs`), the background collector.
 </domain>
 
 <decisions>
