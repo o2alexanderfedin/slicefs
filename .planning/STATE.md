@@ -4,18 +4,18 @@ milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 61
 current_phase_name: Several mounts, part 2
-current_plan: 10
+current_plan: 11
 status: executing
-stopped_at: Completed 61-09-PLAN.md
-last_updated: "2026-12-22T01:20:02.903Z"
+stopped_at: Completed 61-10-PLAN.md
+last_updated: "2026-12-22T02:22:20.562Z"
 last_activity: 2026-12-21
 last_activity_desc: "61-03 done: one collector per store process (R3)"
-state_head: f26c22229283ba15c71d9c7cdf98e8b9f7d24830
+state_head: eb66a3a51c5977eba65496804d0c9e53f7127753
 progress:
   total_phases: 6
   completed_phases: 5
   total_plans: 46
-  completed_plans: 42
+  completed_plans: 43
   percent: 83
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 61 (Several mounts, part 2) — EXECUTING
-Current Plan: 10
+Current Plan: 11
 Total Plans in Phase: 13
 Status: 61-01 done (tracer: gc beside two written roots on Linux, the Phase 60 guard removed, FSKit CI steps pass on a GitHub runner); 61-02 done (model, each-step and ManualClock proof with the shared writer set); 61-03 done (one collector per store process, GC beside writing roots on the ManualClock); MULTI-03 stays open until 61-12
 Last activity: 2026-12-21 — 61-03 done
@@ -139,6 +139,7 @@ Last activity: 2026-12-21 — 61-03 done
 | Phase 61 P07 | 75 min | 3 tasks | 12 files |
 | Phase 61 P08 | 35 min | 2 tasks | 8 files |
 | Phase 61 P09 | 40 min | 2 tasks | 9 files |
+| Phase 61 P10 | 75 min | 3 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -291,6 +292,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 61]: 61-07: the .ref ref_id comes from the note of the head; a note that does not read gives ref_id null (root list joins by engine name)
 - [Phase 61]: 61-08: root list joins a .ref link to its ref by ref ID, else by engine name; mounts sorted by printable mount point
 - [Phase 61]: 61-09: report lists a record when its own lock is held, or with no lock file while mounted.lock is held; mount.N.role first|joined|alone, unknown otherwise
+- [Phase 61]: 61-10: the FUSE-T server of a mount point is chosen by its exact last argv element (KERN_PROCARGS2 on macOS, /proc cmdline on Linux); a pid whose argv cannot be read is not chosen
 
 ### Pending Todos
 
@@ -384,8 +386,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-22T01:20:01.257Z
-Stopped at: Completed 61-09-PLAN.md
+Last session: 2026-12-22T02:22:19.305Z
+Stopped at: Completed 61-10-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
