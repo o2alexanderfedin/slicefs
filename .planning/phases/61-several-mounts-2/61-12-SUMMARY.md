@@ -15,9 +15,9 @@ affects: [61-13]
 actuals:
   tokens: 6355
   tasks: 2
-  commits: 2
+  commits: 5
 plan_head_before: 320926ba97867ef88e1000d4ca305fc865472612
-plan_head_after: f103dae2a9d19492fa8db2395d103bd478695dfb
+plan_head_after: e1f4ca8da5d4efa27255acb9442c043412e2d268
 tech-stack:
   added: []
   patterns:
@@ -31,7 +31,7 @@ key-files:
 decisions:
   - "The uncommitted durable pack of R7 (a) is made as: A writes p.bin, fsyncs, deletes it and commits; the commit stores the pack and no commit names its data. In this build a pack reaches the store only at a commit (an fsync syncs the write log), so the plan's form (bytes grow before a commit) cannot occur"
   - "b-sibling-hit is checked at the commit of B (growth below 1 MiB), and gc-keeps-pack checks that the bytes did not drop by 15 MiB across the three gc calls"
-  - "GC_BOUND: 12 s for a folder store (longest call 5 s), 60 s on the emulator (longest call 31 s)"
+  - "GC_BOUND: 30 s for a folder store (a call that frees something runs two rounds: 7 s measured, 6.5 s per round in the Phase 60 review; calls took 9 s with the host under load), 60 s on the emulator (longest call 31 s)"
 metrics:
   duration: about 95 min (wall time, the Docker runs and the spikes included)
   completed: 2026-12-22
@@ -47,6 +47,8 @@ metrics:
 |---|---|---|---|
 | 1 | gc-cut.sh on a folder store; run.sh mode and chains | e13207a5 | gc-cut.sh, run.sh |
 | 2 | The same proof on an `s3://` store on the S3 emulator | f103dae2 | two-machine.sh |
+| fix | The gc bound covers two rounds (30 s, basis in the header) | 1e54136c | gc-cut.sh |
+| fix | `stats` reads the small branch gc-a | e1f4ca8d | gc-cut.sh |
 
 ## Folder store (`timeout 2400 scripts/docker-linux-test/run.sh gc-cut`)
 
@@ -72,7 +74,7 @@ metrics:
 RESULT gc-cut: PASS
 ```
 
-gc times (folder store): gc-own-c 2 s, gc-other-c 3 s (from its start to its own exit), gc-other-1..3 4-5 s, gc-free-1 0-1 s. GC_BOUND 12 s (about twice 5 s). Two PASS runs: 120 s bound (measure) and 12 s bound (final).
+gc times (folder store): gc-own-c 2 s, gc-other-c 3 s (from its start to its own exit), gc-other-1..3 4-5 s, gc-free-1 0-1 s; with the host under load (the full CLI test set ran beside it) gc-other-1..3 took 9 s each and the script 93 s. GC_BOUND 30 s: a gc call that frees something runs two rounds (7 s in multi-mount.sh `gc-beside-two-roots`; 6.5 s per round in the Phase 60 review CR-02), about twice two such rounds. PASS runs: 120 s bound (measure), 12 s, and 30 s (final, under load).
 
 ## S3 emulator (`TREE=small STEP_TIMEOUT=1800 timeout 5400 scripts/docker-linux-test/two-machine.sh versitygw`)
 
@@ -95,9 +97,17 @@ TWO ok server=versitygw tree=small hash=9ff2326f... m1_peak_rss_mib=90 m2_peak_r
 
 GC_BOUND on the emulator: 60 s (about twice 31 s); first run with 120 s to measure (155 s wall, longest call 30 s), final run with 60 s.
 
+rustfs (`TREE=small ... two-machine.sh rustfs`, with the final scripts): exit 0, `RESULT gc-cut: PASS`, `TWO ok step=gc-cut`, `TWO ok server=rustfs tree=small ...`; gc calls 2, 6, 25, 29, 29, 11 s (under the 60 s bound). The Boost tree form of the driver (`TREE=boost`, the default of storage-s3.yml) was not run here: its gc-cut times are not measured.
+
 ## Control (macOS FSKit, by hand)
 
-The same unnamed pack with no write of B: `slicefs gc --grace 0` beside the mounted A freed it at once (`gc: freed 1 packs, 16901321 bytes`). So in gc-cut the pack stays only because of B's uncommitted sibling hit; gc-keeps-pack is a real check, not a property of A's mount.
+The same unnamed pack with no write of B, beside the mounted A: `slicefs gc --grace 0` freed it at once, both with the `--local-dir` of the mount (`gc: freed 1 packs, 16901321 bytes`) and with another `--local-dir` as in step 3 (`gc: freed 1 packs, 16902913 bytes`). So in gc-cut the pack stays because of B's uncommitted sibling hit, not because of A's mount; gc-keeps-pack is a real check. (The control ran on macOS, the test on Linux.)
+
+## Full test sets on the code of HEAD (after 61-10..12)
+
+- `cargo test -p slicefs --lib` in three bounded runs: 204 + 154 + 326 = 684 passed.
+- slicefs-cli, one cargo run per target (lib and bins, 82 test files, doc tests, `crash_inproc` and the examples): all 85 runs exit 0.
+- After both, `~/.local/state/slicefs` does not exist: no test wrote into the state folder of the user (the real `HOME` of this host).
 
 ## Time of the CI linux job (advisory 1)
 
@@ -113,7 +123,9 @@ gc-cut.sh adds 24 s to the `run.sh smoke` and `run.sh all` chains (folder store)
 
 **4. The small file of A is committed before the read-only mount starts**, so the read-only mount holds a commit with that file (the plan listed the mounts first).
 
-**5. Doc claim filed as an issue.** docs/user/limits.md says a file of two roots is stored once "after its commit or an `fsync`"; the fsync half does not hold (deviation 1): https://github.com/o2alexanderfedin/slicefs/issues/747
+**5. [Rule 1] `stats` reads the small branch gc-a.** `stats` also walks the tree of its branch; in the driver the host branch holds the copied tree (the Boost tree in storage-s3.yml), so its 60 s bound could pass. The physical bytes are store-wide. Commit e1f4ca8d; the folder run and the versitygw run passed again after it (gc calls 27-30 s on versitygw).
+
+**6. Doc claim filed as an issue.** docs/user/limits.md says a file of two roots is stored once "after its commit or an `fsync`"; the fsync half does not hold (deviation 1): https://github.com/o2alexanderfedin/slicefs/issues/747
 
 ## Known Stubs
 
@@ -130,4 +142,4 @@ No docs page changed in this plan.
 ## Self-Check: PASSED
 
 - Files: gc-cut.sh (new, executable), run.sh, two-machine.sh exist.
-- Commits: e13207a5, f103dae2 are ancestors of HEAD.
+- Commits: e13207a5, f103dae2, 1e54136c, e1f4ca8d (and the first SUMMARY commit 6f884d70) are ancestors of HEAD.

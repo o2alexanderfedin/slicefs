@@ -33,8 +33,8 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 Phase: 61 (Several mounts, part 2) — EXECUTING
 Current Plan: 13
 Total Plans in Phase: 13
-Status: 61-01 done (tracer: gc beside two written roots on Linux, the Phase 60 guard removed, FSKit CI steps pass on a GitHub runner); 61-02 done (model, each-step and ManualClock proof with the shared writer set); 61-03 done (one collector per store process, GC beside writing roots on the ManualClock); MULTI-03 stays open until 61-12
-Last activity: 2026-12-21 — 61-03 done
+Status: 61-01 done (tracer: gc beside two written roots on Linux, the Phase 60 guard removed, FSKit CI steps pass on a GitHub runner); 61-02 done (model, each-step and ManualClock proof with the shared writer set); 61-03 done (one collector per store process, GC beside writing roots on the ManualClock); 61-04..09 done; 61-10 done (exact FUSE-T server match, FSKit rounds of MULTI-06); 61-11 done (ctl/ of an s3:// store in the run folder, R8); 61-12 done (gc-cut.sh, the R7 proof on a folder store and on the S3 emulator; MULTI-03 complete); 61-13 (final gates) is next
+Last activity: 2026-12-22 — 61-12 done
 
 
 ## Performance Metrics
