@@ -35,7 +35,7 @@
 - [x] **MULTI-04**: After a crash with both roots mounted, each root replays its own write log and has its own state.
 - [x] **MULTI-05**: A second writable mount of the same root fails with a clear message. A read-only mount of a snapshot runs next to the writable mounts.
 - [ ] **MULTI-06**: The unmount of one mount point does not affect the others. A signal to the process unmounts all of them cleanly.
-- [ ] **MULTI-07**: `slicefs root list` shows which roots are mounted, and where.
+- [x] **MULTI-07**: `slicefs root list` shows which roots are mounted, and where.
 - [ ] **MULTI-08**: `slicefs report` lists each mount of the store process (role, root and run facts) and its mount options, without paths (RPT-02: the report has no user paths, so no mount point).
 
 ### Chunk index layout (#110, measurement only)
@@ -82,7 +82,7 @@
 | MULTI-03 | Phase 61 | Pending |
 | MULTI-04 | Phase 61 | Complete |
 | MULTI-06 | Phase 61 | Pending |
-| MULTI-07 | Phase 61 | Pending |
+| MULTI-07 | Phase 61 | Complete |
 | MULTI-08 | Phase 61 | Pending |
 | IDX-01 | Phase 62 | Complete |
 | IDX-02 | Phase 62 | Complete |

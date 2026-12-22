@@ -4,18 +4,18 @@ milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 61
 current_phase_name: Several mounts, part 2
-current_plan: 8
+current_plan: 9
 status: executing
-stopped_at: Completed 61-07-PLAN.md
-last_updated: "2026-12-22T01:08:10.347Z"
+stopped_at: Completed 61-08-PLAN.md
+last_updated: "2026-12-22T01:09:28.385Z"
 last_activity: 2026-12-21
 last_activity_desc: "61-03 done: one collector per store process (R3)"
-state_head: f203574009f43b17668146879d5b9fa2f16bc1e2
+state_head: 5e798505ddafd3b4304d472c3279beae5b8f7c90
 progress:
   total_phases: 6
   completed_phases: 5
   total_plans: 46
-  completed_plans: 40
+  completed_plans: 41
   percent: 83
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 61 (Several mounts, part 2) — EXECUTING
-Current Plan: 8
+Current Plan: 9
 Total Plans in Phase: 13
 Status: 61-01 done (tracer: gc beside two written roots on Linux, the Phase 60 guard removed, FSKit CI steps pass on a GitHub runner); 61-02 done (model, each-step and ManualClock proof with the shared writer set); 61-03 done (one collector per store process, GC beside writing roots on the ManualClock); MULTI-03 stays open until 61-12
 Last activity: 2026-12-21 — 61-03 done
@@ -137,6 +137,7 @@ Last activity: 2026-12-21 — 61-03 done
 | Phase 61 P05 | 35 min | 2 tasks | 10 files |
 | Phase 61 P06 | 40 min | 3 tasks | 10 files |
 | Phase 61 P07 | 75 min | 3 tasks | 12 files |
+| Phase 61 P08 | 35 min | 2 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -287,6 +288,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 61]: 61-06: signals::install takes a stop function that returns the busy mount points; signals::stop_text is the one literal (row F52)
 - [Phase 61]: 61-07: the first commit of a new branch runs in start_in after Arc::new(fs), through commit_timer::commit_now, with no message
 - [Phase 61]: 61-07: the .ref ref_id comes from the note of the head; a note that does not read gives ref_id null (root list joins by engine name)
+- [Phase 61]: 61-08: root list joins a .ref link to its ref by ref ID, else by engine name; mounts sorted by printable mount point
 
 ### Pending Todos
 
@@ -380,8 +382,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-22T01:08:09.035Z
-Stopped at: Completed 61-07-PLAN.md
+Last session: 2026-12-22T01:09:27.292Z
+Stopped at: Completed 61-08-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

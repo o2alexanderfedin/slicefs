@@ -112,6 +112,8 @@ The tests whose assertions changed for E4: `follow_tests::a_lost_hold_reads_as_i
 | docs/design/store-format.md | changed (the `.ref` bullet and the `prepare` exception list) | yes | ok |
 | docs/user/quick-start.md | changed (console output only: a `...` line and the new stats numbers; real output, no prose) | yes | ok |
 
+Only console output changed in this page; real output stays out of af:plain (61-07 Task 2), so no rewrite ran on it. `yes` marks that the af:plain rule holds for the page; `same-facts` ran on the before and after text.
+
 `pages` on all five pages, both facts checks: ok. `grep -c '#740' docs/user/troubleshooting.md`: 0.
 
 ## Deviations from Plan
