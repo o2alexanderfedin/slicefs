@@ -3,7 +3,7 @@ gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 status: Awaiting next milestone
-stopped_at: Phase 61 complete — all phases complete
+stopped_at: Milestone v2.8 complete
 last_updated: "2026-12-22T08:03:01.824Z"
 last_activity: 2026-12-22
 last_activity_desc: Milestone v2.8 completed and archived
@@ -24,7 +24,7 @@ current_phase: 61
 See: .planning/PROJECT.md (updated 2026-12-18)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 61 — Several mounts, part 2 (GC cut over all roots, crash replay, unmount and signals, root list)
+**Current focus:** Planning the next milestone (v2.8 complete 2026-12-22, not released yet)
 
 ## Current Position
 
