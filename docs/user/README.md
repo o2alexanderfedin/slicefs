@@ -263,7 +263,7 @@ If the run replayed a write log, the line `The source store was not changed.` is
 A store can be in an S3 bucket: give `s3://BUCKET/PREFIX` (or `s3://BUCKET`) in place of the store directory. An S3 store keeps the same objects and refs as a directory store.
 
 - The S3 code is in the cargo feature `s3`. The release binaries have it. A build without it refuses an S3 store: `s3:// stores need the s3 feature: build slicefs with --features s3`.
-- An S3 store needs `--local-dir DIR`, else the command stops: `an s3:// store needs --local-dir DIR: the write log and the temporary files of this machine are kept there`. The journals, the temporary files and the `ctl/` folder of a mount go into a folder of that store in `DIR`.
+- An S3 store needs `--local-dir DIR`, else the command stops: `an s3:// store needs --local-dir DIR: the write log and the temporary files of this machine are kept there`. The journals and the temporary files go into a folder of that store in `DIR`. The `ctl/` folder of a mount goes into the run folder of the user (the key `run_dir`, see [config.md](config.md)).
 - The login is the standard login of AWS: the variables `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, and so on. SliceFS never takes a key as an option.
 - The S3 server must support conditional writes (the headers `If-None-Match` and `If-Match`).
 

@@ -24,9 +24,10 @@ layout (format 11)" below.
 - `local/` is the default journal folder (`--local-dir`): it holds the
   write log of each branch on this machine.
 - `ctl/` is the request spool of a mount (see "The request spool").
-- A store `s3://BUCKET/PREFIX` has no directory. Its journal folder, its
-  `ctl/` folder and the file of its store lock are in the folder of the
-  store in `--local-dir`.
+- A store `s3://BUCKET/PREFIX` has no directory. Its journal folder and the
+  file of its store lock are in the folder of the store in `--local-dir`.
+  Its `ctl/` folder is in the run folder of the user (the key `run_dir`, see
+  "The request spool").
 - The first line of the header is `slicefs-store 11 ...`. Every format 11
   header has the incompat flags `refs` and `engine` (`ENGINE_FLAG`, release
   word `ENGINE_RELEASE`, now `v2.5`). A header with no `engine` flag, or
@@ -145,8 +146,8 @@ a copy of a store does not copy them.
   - The store lock is a lock on the store directory. It is not a file.
 - S3 backend:
   - The folder of the store in `--local-dir`. It holds `store.lock`,
-    `scratch`, `ctl/`, and the same write log files as `local/` of a
-    directory store.
+    `scratch`, and the same write log files as `local/` of a directory store.
+  - The folder of the store in the run folder of the user. It holds `ctl/`.
 
 ### Old names
 
@@ -1023,10 +1024,18 @@ that the owner is dead.
 requests go through it. `root commit` asks a live mount to commit. A later
 `slicefs mount` of the store asks the store process to add its mount (the
 request `mount`). The other ref commands need no mount. The folder is `ctl`
-in the store directory. For a store `s3://BUCKET/PREFIX`, it is `ctl` in the
-folder of the store in `--local-dir`. All files of `ctl/` are local to one
-machine. No part of them goes into the shared store, and the store format
-does not change.
+in the store directory. For a store `s3://BUCKET/PREFIX`, the folder is
+`ctl` in a folder of the run folder of the user (the key `run_dir`; the
+default is `$XDG_STATE_HOME/slicefs`, else `$HOME/.local/state/slicefs`).
+The name of that folder is `store-` and a digest of the store location and
+of the S3 endpoint. Thus all mounts and commands of one such store on one
+machine use one `ctl/` folder, with any `--local-dir`. The journals stay in
+`--local-dir`. If there is no run folder, `ctl/` is in the folder of the
+store in `--local-dir`, as in v2.7.0. A mount of a store at a URL also
+examines the `ctl/` folder of that old place. If a mount of an older release
+holds `server.lock` or `mounted.lock` there, SliceFS refuses the new mount.
+All files of `ctl/` are local to one machine. No part of them goes into the
+shared store, and the store format does not change.
 
 - A writable mount, and a mount of a tag or a pin of a store that this
   release can write, make `ctl/` with mode 0700, or set that mode. A `ctl`

@@ -59,6 +59,7 @@ The name of a variable is `SLICEFS_` and the name of the key in upper case, with
 | `branch` | `SLICEFS_BRANCH` | `--branch` | the host name |
 | `local_dir` | `SLICEFS_LOCAL_DIR` | `--local-dir` | `local` in the store directory |
 | `machine_id_file` | `SLICEFS_MACHINE_ID_FILE` | `--machine-id-file` | none |
+| `run_dir` | `SLICEFS_RUN_DIR` | none | `$XDG_STATE_HOME/slicefs`, else `$HOME/.local/state/slicefs` |
 | `pools` | `SLICEFS_POOLS` | `--pools` | `true` |
 | `s3.endpoint` | `SLICEFS_S3_ENDPOINT` | `--s3-endpoint` | AWS |
 | `s3.region` | `SLICEFS_S3_REGION` | `--s3-region` | the AWS chain |
@@ -93,6 +94,8 @@ The key `pools` takes `true` or `false`. With `true`, SliceFS keeps memory betwe
 The flag `--follow-interval` needs `--read-only`. The key `mount.follow_interval` applies only to a mount with `--read-only`. A writable mount ignores the key, and the key is not an error there.
 
 The variable `SLICEFS_MACHINE_ID_FILE` has the same function as in earlier releases. The page [The machine id](machine-id.md) tells you when SliceFS uses this file.
+
+The key `run_dir` is the run folder of the user. This key has no flag, and it is not a setting of a store. The run folder holds the `ctl/` folder of each store at a URL (`s3://`). SliceFS puts that `ctl/` folder in a folder whose name comes from a digest of the store location and of the S3 endpoint. Thus each mount and each command of such a store on this machine finds the same `ctl/` folder, also with a different `--local-dir`. The write logs of the branches stay in `--local-dir`. A store in a folder keeps `ctl/` in its folder. SliceFS makes the run folder and each new folder in it with mode 0700. If SliceFS cannot make the run folder, the mount stops with an error that names the folder and the key `run_dir`. If there is no `run_dir`, no `XDG_STATE_HOME` and no `HOME` (for example in a service), the `ctl/` folder of a store at a URL stays in its folder in `--local-dir`, as in v2.7.0. In that case, a mount of such a store prints a note.
 
 ## Settings that are not keys
 

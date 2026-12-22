@@ -168,6 +168,18 @@ and `slicefs mount --help`.
   for one of these options is refused. Each mount has its own root, its own
   mount point, and its own values of `--read-only`, `--follow-interval`,
   `--tar`, `--force-takeover`, `--hash` and `--chunk-profile`.
+- For a store at a URL (`s3://`), `--local-dir` is also an option of the
+  whole store. The `ctl/` folder of such a store is in the run folder of the
+  user (the key `run_dir`). This folder is the same for each `--local-dir`.
+  Thus there is one store process for each store and user on one machine.
+  While the store process runs, SliceFS refuses a mount of the store with a
+  different `--local-dir`. The mounts of a different user are in their own
+  store process. If there is no run folder (no key `run_dir`, no
+  `XDG_STATE_HOME` and no `HOME`), the old rule applies: one store process
+  for each `--local-dir`, and the mount prints a note. After an update from
+  v2.7.0, a mount of the older release must end before a new mount of the
+  same store starts. If it does not end, SliceFS refuses the new mount, and
+  the message tells you why.
 - GC runs beside all mounts of a store: the timer runs it, and `slicefs gc`
   runs it. The collector round of the store engine is the cut (one
   consistent view) of all writers of the store, on this machine and on other
