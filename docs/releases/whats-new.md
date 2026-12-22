@@ -2,6 +2,7 @@ This release reads and writes store format 11. This is the same format as `v2.6.
 
 ### Several mounts of one store
 
+- One store process now serves several mounts of one store (#92).
 - The first `slicefs mount` of a store on a machine becomes the store process of the store. A later `slicefs mount` of the same store sends a request to the store process. Then the store process also serves the new mount.
 - The later command stays in the foreground until its own mount ends. The store process ends after the last mount of the store ends. A store process serves a maximum of 64 mounts.
 - Each mount has its own root (`--branch`, `--root`, `--commit` or `--temp`) and its own mount point. Each mount also has its own values of `--read-only`, `--follow-interval`, `--tar`, `--force-takeover`, `--hash` and `--chunk-profile`.
@@ -15,6 +16,7 @@ This release reads and writes store format 11. This is the same format as `v2.6.
 - A mount of a branch with no commit now makes the first commit of the branch when the mount starts. Thus `root list` and `root commit` know the branch immediately.
 - `slicefs root list` and `slicefs pin list` have a new column, `MOUNT`. It shows the mount points of each ref on this machine, or `-`. Each JSON row has the new key `mounts`. The JSON `schema` stays 2.
 - A store at a URL (`s3://`): the new key `run_dir` (variable `SLICEFS_RUN_DIR`) sets the run folder. The default is `$XDG_STATE_HOME/slicefs`, then `$HOME/.local/state/slicefs`. The `ctl/` folder of the store goes into this run folder. Thus all mounts of one `s3://` store on one machine find one store process, also with different `--local-dir` values. With no run folder, `ctl/` stays in `--local-dir`, as in `v2.7.0`. Then the mount prints a note.
+- After an update from `v2.7.0`, let the mounts of the older release end before you start a mount of the same store with this release. A store process of an older release cannot add a mount. Thus this release refuses the new mount, and the message tells you why.
 - See `slicefs mount --help`, `docs/user/commands.md` and `docs/user/limits.md`.
 
 ### Stop at the first signal: `mount.unmount_limit`
@@ -27,7 +29,7 @@ This release reads and writes store format 11. This is the same format as `v2.6.
 
 ### Faster branch open: the store index
 
-- The collector now writes a store index in the folder `sindex/`. The index is a list of each object and the pack that has the object. With the index, a branch open does not read the table of each pack.
+- The collector now writes a store index in the folder `sindex/` (#709). The index is a list of each object and the pack that has the object. With the index, a branch open does not read the table of each pack.
 - On an older store, the first `slicefs gc` of this release builds the index. A mount with `--gc-interval` also builds it. After that, a writer writes a small delta at each commit. A later collector round merges the deltas.
 - `slicefs gc` prints one new line, `store index: ...`. The lines and their meanings are in `docs/user/roots.md`.
 - Measured with a test store and a backend that counts the requests: after one `slicefs gc`, the branch open of `mount --branch` made 6 requests. This was the same with about 100 packs and with about 5,000 packs. With no index, it made 109 and 5,010 requests. `root create` went from 117 and 5,018 requests to 19 and 22 to 24.
@@ -43,7 +45,7 @@ This release reads and writes store format 11. This is the same format as `v2.6.
 ### Journal: one disk sync for many callers
 
 - When several callers sync the write log at the same time, one disk sync now covers all of them (#716). A caller that comes during a disk sync waits for that sync. The next disk sync covers all the callers that wait.
-- Before the next disk sync, the journal can wait a short time for the callers of the last sync to come back. The wait is a maximum of 2 ms, or one eighth of the mean time of a disk sync. One caller alone never waits.
+- Before the next disk sync, the journal can wait a short time for the callers of the last sync to come back. The maximum wait is the smaller of two values: 2 ms, and one eighth of the mean time of a disk sync. One caller alone never waits.
 - A failed disk sync fails each caller that waits for it.
 - Measured on macOS (APFS), with 8 callers that each append and sync in a loop, median of 6 runs: 35.0 syncs/s before, and 126.2 syncs/s with the shared sync. In a second run, on a busier machine, the short wait increased the rate from 135.7 to 216.4 syncs/s. On Linux in Docker, the runs showed no gain and no loss.
 
@@ -72,14 +74,14 @@ This release reads and writes store format 11. This is the same format as `v2.6.
 
 ### `slicefs gc`: exit status 3
 
-- When the index step fails in one or more rounds of the run, `slicefs gc` now exits with status 3. Before, it exited with 0. It still prints its other lines first. The `store index:` line names the failed rounds.
+- When the index step fails in one or more rounds of the run, `slicefs gc` exits with status 3. It still prints its other lines first. The `store index:` line names the failed rounds.
 - Damaged packs or missing live objects still give exit status 1.
 - The collector of a mount does not change. A failed index step does not stop the mount, and the next round tries again.
 
 ### Fixes
 
 - macOS: an unmount of a busy FUSE-T volume can fail. Then the unmount watcher could stop the FUSE-T server of that volume, and the mount did not work after that. The cause: during a failed unmount, the macOS mount table does not show the volume for a short time. Now the watcher accepts that a volume is gone only when the kernel list of mounts also does not have it. This fix also applies to a failed `slicefs unmount` of a busy mount.
-- macOS: the unmount watcher now finds the FUSE-T server of a mount point by the exact mount point. Before, the watcher could find the wrong server when the name of one mount point ended with a space and the name of another mount point.
+- macOS: SliceFS now finds the FUSE-T server of a mount point by the exact mount point. Before, SliceFS could find the wrong server when the name of one mount point ended with a space and the name of another mount point.
 
 ### Changes for programs that embed SliceFS
 
@@ -89,6 +91,9 @@ Changes that can stop a build (crate `slicefs`, if no other crate is named):
 - `MountConfig` has a new field, `unmount_limit: Option<u64>` (seconds). `HostConfig` has a new field, `run_dir: Option<PathBuf>`. Add the fields to each struct literal, or use `..Default::default()`.
 - `gc::run_gc` and `gc::gc_report` need `Sync` on the app. `App` is `Sync`.
 - `storage-engine`: the trait method `LogHome::journal` takes two more arguments, a `storage::Gather` and a `JournalClock`.
+- `storage-engine`: `Tuning`, `CollectOptions` and `Collected` have new public fields (see below). Add the fields to each struct literal, or use `..Default::default()`.
+- `collector::ReaderCheck` now needs `Sync`.
+- `backend::dir::STORE_DIRS` now has 11 names. The new names are `sindex` and `badcopy`.
 
 New items:
 
@@ -97,6 +102,7 @@ New items:
 - `mount::start_with_lines`: the same as `mount::start`, but the mount writes its lines to a line sink.
 - `gc::IndexStepFailed`: the error of `gc::run_gc` when the index step failed. The command changes it to exit status 3.
 - The module `report`.
+- `App::share_dedup`, `backend::dir::probe_store` and `collector::run_rounds_checked`.
 - `storage-engine`: `Tuning` has these new fields: `large_seals_in_flight`, `large_seal_bytes_in_flight`, `background_uploads`, `store_index`, `index_keys_max`, `index_page_cache`, `index_filter_disk` and `journal_gather`. `CollectOptions` has the `index_*` fields. `Collected` has new counts: `checked`, `bad_copies` and the `index_*` counts.
 
 Changed behavior:
@@ -107,4 +113,9 @@ Changed behavior:
 
 ### Known limits
 
-The known limits of the release before this one stay. The full list is in `docs/user/limits.md`.
+This release removes two limits of the release before it:
+
+- One mount for each store on one machine (#92).
+- No final commit when Docker stops a busy mount (#608).
+
+The other known limits stay. The full list is in `docs/user/limits.md`.
