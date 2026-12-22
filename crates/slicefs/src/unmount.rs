@@ -15,7 +15,7 @@
 //!    until the daemon processes (found before the unmount) have exited.
 //!    Without `--store`, the lock of the one mount at the mount point
 //!    (`ctl/mount-<id>.lock`) comes from the open files of the daemons
-//!    (Linux: `/proc/<pid>/fd`; macOS: `lsof -p <pid> -Fn`). A store
+//!    (Linux: `/proc/<pid>/fd`; macOS: `lsof -b -p <pid> -Fn`, at most 5 s). A store
 //!    process that still serves other mounts after that lock is free is
 //!    not waited for, also at the unmount of its first mount point.
 //!    With `--store`, the daemon is the process whose pid the mount recorded
@@ -191,17 +191,22 @@ pub(crate) fn kill_processes_at_mountpoint(mountpoint: &Path) {
     let mp = mountpoint.to_string_lossy();
 
     // lsof +D recursively lists all processes with open files under the path.
-    if let Ok(output) = Command::new("lsof").arg("+D").arg(mp.as_ref()).output() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines().skip(1) {
-            // lsof output: COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 2
-                && let Ok(pid) = fields[1].parse::<i32>()
-            {
-                signal_pid(pid, libc::SIGTERM);
+    // It has a time limit (WR-03): it can stall on a mount that does not
+    // answer. lsof refuses -b with +D.
+    match stdout_within(Command::new("lsof").arg("+D").arg(mp.as_ref()), LSOF_LIMIT) {
+        Some(stdout) => {
+            let stdout = String::from_utf8_lossy(&stdout);
+            for line in stdout.lines().skip(1) {
+                // lsof output: COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields.len() >= 2
+                    && let Ok(pid) = fields[1].parse::<i32>()
+                {
+                    signal_pid(pid, libc::SIGTERM);
+                }
             }
         }
+        None => eprintln!("{}", lsof_no_answer_text(&format!("the processes with open files in {mp}"))),
     }
 
     // End the FUSE-T server of this mount point.
@@ -510,15 +515,61 @@ fn open_files(pid: i32) -> Vec<std::path::PathBuf> {
     dir.filter_map(Result::ok).filter_map(|e| std::fs::read_link(e.path()).ok()).collect()
 }
 
-/// The paths of the open files of `pid`: the `n` lines of `lsof -p <pid>
+/// The paths of the open files of `pid`: the `n` lines of `lsof -b -p <pid>
 /// -Fn` (the libc of this build has no call that gives the path of a file
 /// descriptor of another process). `lsof` shows nothing of a process of
-/// another user.
+/// another user. WR-03 of the Phase 61 review: `-b` keeps lsof from the
+/// kernel calls that can block on a mount that does not answer (a FUSE-T
+/// mount is an NFS mount), and the call has the time limit [`LSOF_LIMIT`].
+/// With no answer in that time, the list is empty and a line on stderr says
+/// so: the unmount then waits for each daemon of the mount point.
 #[cfg(not(target_os = "linux"))]
 fn open_files(pid: i32) -> Vec<std::path::PathBuf> {
-    match Command::new("lsof").args(["-n", "-P", "-w", "-p", &pid.to_string(), "-Fn"]).output() {
-        Ok(out) => lsof_names(&out.stdout),
-        Err(_) => Vec::new(),
+    match stdout_within(Command::new("lsof").args(["-b", "-n", "-P", "-w", "-p", &pid.to_string(), "-Fn"]), LSOF_LIMIT) {
+        Some(out) => lsof_names(&out),
+        None => {
+            eprintln!("{}", lsof_no_answer_text(&format!("the open files of the SliceFS daemon (pid {pid})")));
+            Vec::new()
+        }
+    }
+}
+
+/// The time limit of one `lsof` call of `unmount` (WR-03 of the Phase 61
+/// review).
+const LSOF_LIMIT: Duration = Duration::from_secs(5);
+
+/// The line when `lsof` gives no answer in [`LSOF_LIMIT`]: `what` is not
+/// known.
+fn lsof_no_answer_text(what: &str) -> String {
+    format!("Note: lsof gave no answer in {} s (a mount that does not answer?), so {what} are not known.", LSOF_LIMIT.as_secs())
+}
+
+/// The stdout of `cmd` (stdin and stderr: none), or `None` when it does not
+/// start or does not end within `limit`: then it is killed. A thread reads
+/// the stdout, so a large output cannot block the child; a child that does
+/// not end at the kill (a call that stalls in the kernel) is reaped on a
+/// thread of its own, so this call returns at the limit.
+fn stdout_within(cmd: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = stdout.read_to_end(&mut out);
+        let _ = tx.send(out);
+    });
+    match rx.recv_timeout(limit) {
+        Ok(out) => {
+            let _ = child.wait();
+            Some(out)
+        }
+        Err(_) => {
+            let _ = child.kill();
+            thread::spawn(move || child.wait());
+            None
+        }
     }
 }
 
@@ -1207,6 +1258,17 @@ mod tests {
         host.kill().unwrap();
         host.wait().unwrap();
         drop(held);
+    }
+
+    /// WR-03 of the Phase 61 review: a command that does not end within the
+    /// limit gives no output and is killed; a command that ends gives its
+    /// stdout.
+    #[test]
+    fn a_command_with_a_time_limit_gives_its_output_or_none() {
+        assert_eq!(stdout_within(Command::new("sleep").arg("60"), Duration::ZERO), None);
+        assert_eq!(stdout_within(Command::new("printf").arg("a\\nb"), Duration::from_secs(30)), Some(b"a\nb".to_vec()));
+        assert_eq!(stdout_within(&mut Command::new("/nonexistent/no-such-program"), Duration::from_secs(30)), None);
+        assert!(lsof_no_answer_text("x").starts_with("Note: lsof gave no answer in 5 s"));
     }
 
     /// E3 (61-05): the parser of `lsof -Fn` keeps the `n` lines only.

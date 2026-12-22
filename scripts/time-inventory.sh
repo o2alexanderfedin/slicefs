@@ -242,6 +242,7 @@ crates/slicefs/src/ctl[.]rs@join@thread::sleep[(]POLL[)]@other-process@the poll 
 crates/slicefs/src/header[.]rs@try_store_lock@Instant::now[(]|thread::sleep[(]LOCK_POLL[)]@other-process@the flock retry of store.lock that another process holds
 crates/slicefs/src/unmount[.]rs@run_unmount@thread::sleep[(]Duration::from_secs[(]1[)][)]@other-process@the pause after the kill of the processes that hold a mount
 crates/slicefs/src/unmount[.]rs@wait_exit|wait_store_free|wait_lock_free|wait_daemon@Instant::now[(]|[.]elapsed[(][)]|thread::sleep[(]EXIT_POLL[)]@other-process@the wait for daemon processes to end and to free their locks
+crates/slicefs/src/unmount[.]rs@stdout_within@recv_timeout[(]limit[)]@other-process@the time limit of an external command (lsof) that can stall on a mount that does not answer
 RULES_END
 
 # The cases of --self-test. Each case writes fixtures into a fresh tree that
