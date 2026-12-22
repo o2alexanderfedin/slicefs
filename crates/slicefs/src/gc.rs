@@ -31,10 +31,12 @@
 //!
 //! Exit status 1 when a round shows a pack that does not read (`damaged`) or a
 //! live object that no pack has (`missing`); the other collector of a busy
-//! round is no error. Exit status 3 ([`IndexStepFailed`]) when no round of the
-//! run built the store index and the index step of the last round failed;
-//! the lines of steps 2 to 5 come first. Damage wins: with damage and a failed
-//! index step, the status is 1.
+//! round is no error. Exit status 3 ([`IndexStepFailed`]) when the index step
+//! failed in any round of the run (`index_errors > 0`), also when another
+//! round built the index: a later round can delete packs after its rebuild
+//! failed, so an earlier build is no proof of a good index. The lines of steps
+//! 2 to 5 come first. Damage wins: with damage and a failed index step, the
+//! status is 1.
 
 use std::path::Path;
 use std::time::Duration;
@@ -147,9 +149,9 @@ pub fn index_line(c: &storage_engine::Collected) -> String {
     line
 }
 
-/// The error of [`run_gc`] and [`gc_report`] when no round of the run built
-/// the store index and the index step of the last round failed. The rounds
-/// still deleted the packs that they chose. `slicefs gc` exits with status 3
+/// The error of [`run_gc`] and [`gc_report`] when the store-index step failed
+/// in any round of the run. The rounds still deleted the packs that they
+/// chose. `slicefs gc` exits with status 3
 /// for it, and with status 1 for every other error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexStepFailed;
@@ -164,13 +166,13 @@ impl std::error::Error for IndexStepFailed {}
 
 /// The end of a run from its sums: damaged packs or missing live objects
 /// first (exit status 1, `slicefs scrub`), then a failed index step
-/// ([`IndexStepFailed`]). A run that built the index in one round, or whose
-/// last round found it up to date or below the limit, is Ok.
+/// in any round ([`IndexStepFailed`]). Only a run with no failed index step
+/// is Ok.
 fn outcome(total: &storage_engine::Collected) -> Result<(), Box<dyn std::error::Error>> {
     if total.damaged > 0 || total.missing > 0 {
         return Err(format!("gc: {} packs do not read and {} live objects have no pack: run slicefs scrub", total.damaged, total.missing).into());
     }
-    if total.index == storage_engine::IndexBuild::Failed {
+    if total.index_errors > 0 {
         return Err(Box::new(IndexStepFailed));
     }
     Ok(())
@@ -186,8 +188,8 @@ fn outcome(total: &storage_engine::Collected) -> Result<(), Box<dyn std::error::
 /// - A reader of this machine that holds the store lock runs on the store.
 /// - A round fails, or shows a damaged pack or a missing live object
 ///   (`slicefs gc` exits with status 1; this wins over the next case).
-/// - No round built the store index and the index step of the last round
-///   failed: [`IndexStepFailed`] (`slicefs gc` exits with status 3).
+/// - The store-index step failed in any round of the run:
+///   [`IndexStepFailed`] (`slicefs gc` exits with status 3).
 pub fn run_gc(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService + Sync), store_path: &Path, opts: &GcOptions) -> Result<(), Box<dyn std::error::Error>> {
     gc_with(app, store_path, opts, &mut |line| println!("{line}"))
 }
@@ -403,21 +405,28 @@ mod tests {
         assert_eq!(index_line(&cleaned), "store index: no build, the index is up to date; deleted 4 old index objects");
     }
 
-    /// D-09, D-07: the end of a run from its sums. Only a run whose index state
-    /// is `Failed` ends with [`IndexStepFailed`]; damage wins with its own
-    /// message (exit status 1), also when the index step failed too.
+    /// D-09, D-07, D-01 (review WR-02/WR-03): the end of a run from its sums.
+    /// Each run with a failed index step in any round ends with
+    /// [`IndexStepFailed`], whatever the index state is; damage wins with its
+    /// own message (exit status 1), also when the index step failed too.
     #[test]
     fn the_outcome_of_a_run_names_the_failed_index_step_and_lets_damage_win() {
         let c = |index, index_errors| Collected { index, index_errors, ..Collected::default() };
-        for errors in [1, 3] {
-            let err = outcome(&c(IndexBuild::Failed, errors)).unwrap_err();
+        for failed in [
+            c(IndexBuild::Failed, 1),
+            c(IndexBuild::Failed, 3),
+            c(IndexBuild::Built, 2),
+            c(IndexBuild::Current, 1),
+            c(IndexBuild::BelowLimit, 1),
+        ] {
+            let err = outcome(&failed).unwrap_err();
             assert_eq!(err.downcast_ref::<IndexStepFailed>(), Some(&IndexStepFailed));
             assert_eq!(err.to_string(), "gc: the store-index step failed; the lines above say what gc freed, and the next gc tries the index step again");
         }
         for ok in [
-            c(IndexBuild::Built, 2),
+            c(IndexBuild::Built, 0),
             c(IndexBuild::Current, 0),
-            c(IndexBuild::BelowLimit, 1),
+            c(IndexBuild::BelowLimit, 0),
             c(IndexBuild::NotRun, 0),
             c(IndexBuild::Off, 0),
             c(IndexBuild::Foreign, 0),
@@ -445,20 +454,22 @@ mod tests {
         }
     }
 
-    /// D-01, D-02: the rounds of one run. A run in which a later round found
-    /// the index up to date, or an earlier round built it, ends Ok; a run in
-    /// which every round failed the index step ends with [`IndexStepFailed`].
-    /// The `store index:` line names the rounds that failed. A round that
+    /// D-01, D-02 (review WR-02/WR-03): the rounds of one run. A run in which
+    /// any round failed the index step ends with [`IndexStepFailed`], also
+    /// when a later round found the index up to date or an earlier round
+    /// built it; only a run with no failed index step ends Ok. The
+    /// `store index:` line names the rounds that failed. A round that
     /// freed a pack worked, so the run goes on; the last round of each list
     /// did nothing, so the run ends there. On a manual clock.
     #[test]
-    fn only_a_run_that_never_built_and_failed_last_ends_with_the_index_error() {
+    fn a_run_with_a_failed_index_step_in_any_round_ends_with_the_index_error() {
         let worked = |index, index_errors| Collected { packs: 1, index, index_errors, ..Collected::default() };
         let idle = |index, index_errors| Collected { index, index_errors, ..Collected::default() };
         let once = "; the index step failed in 1 round, the next round tries again";
         let cases = [
-            ([worked(IndexBuild::Failed, 1), idle(IndexBuild::Current, 0)], false, "store index: no build, the index is up to date", once),
-            ([worked(IndexBuild::Built, 0), idle(IndexBuild::Failed, 1)], false, "store index: built ", once),
+            ([worked(IndexBuild::Failed, 1), idle(IndexBuild::Current, 0)], true, "store index: no build, the index is up to date", once),
+            ([worked(IndexBuild::Built, 0), idle(IndexBuild::Failed, 1)], true, "store index: built ", once),
+            ([worked(IndexBuild::Built, 0), idle(IndexBuild::Current, 0)], false, "store index: built ", ""),
             ([worked(IndexBuild::Failed, 1), idle(IndexBuild::Failed, 1)], true, "store index: no build", "; the index step failed in 2 rounds, the next round tries again"),
         ];
         for (rounds, fails, want, tail) in cases {
@@ -478,6 +489,7 @@ mod tests {
             assert_eq!(lines.iter().filter(|l| l.starts_with("gc: freed ")).count(), 2, "{report}");
             let index = lines.iter().find(|l| l.starts_with("store index: ")).unwrap_or_else(|| panic!("{report}"));
             assert!(index.starts_with(want) && index.ends_with(tail), "{index}");
+            assert!(!tail.is_empty() || !index.contains("failed"), "{index}");
             if !want.ends_with(' ') {
                 assert_eq!(index.len(), want.len() + tail.len(), "{index}");
             }
