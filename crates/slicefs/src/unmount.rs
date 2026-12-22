@@ -210,7 +210,7 @@ pub(crate) fn kill_processes_at_mountpoint(mountpoint: &Path) {
         points.push(c.to_string_lossy().into_owned()); // /tmp -> /private/tmp
     }
     if let Ok(out) = Command::new("ps").args(["-axww", "-o", "pid=,command="]).output() {
-        for pid in fuse_t_servers_of(&String::from_utf8_lossy(&out.stdout), &points) {
+        for pid in fuse_t_servers_of(&String::from_utf8_lossy(&out.stdout), &points, argv_of) {
             signal_pid(pid, libc::SIGKILL);
         }
     }
@@ -234,8 +234,14 @@ pub(crate) fn signal_pid(pid: i32, sig: libc::c_int) -> bool {
 }
 
 /// PIDs of the `go-nfsv4` processes in `ps -o pid=,command=` output whose
-/// last argument (the mount point) is one of `points`.
-pub(crate) fn fuse_t_servers_of(ps: &str, points: &[String]) -> Vec<i32> {
+/// last argument (the mount point) is one of `points`. The `ps` text only
+/// gives the candidates (the program name); the last argument comes from
+/// `argv` (the real argv of the process: [`argv_of`]), and it must be equal
+/// to a point (a trailing `/` is ignored on both sides). A suffix of the
+/// command line is not enough: the mount point `/w/p /w/q` ends with ` /w/q`,
+/// the mount point of another root (Pitfall 5, review IN-01). A pid whose
+/// argv cannot be read is not chosen.
+pub(crate) fn fuse_t_servers_of(ps: &str, points: &[String], argv: impl Fn(i32) -> Option<Vec<Vec<u8>>>) -> Vec<i32> {
     ps.lines()
         .filter_map(|line| {
             let (pid, cmd) = line.trim_start().split_once(' ')?;
@@ -243,18 +249,80 @@ pub(crate) fn fuse_t_servers_of(ps: &str, points: &[String]) -> Vec<i32> {
             if !prog.ends_with("/go-nfsv4") && prog != "go-nfsv4" {
                 return None;
             }
-            let cmd = cmd.trim_end().trim_end_matches('/');
-            points
-                .iter()
-                .any(|p| {
-                    let p = p.trim_end_matches('/');
-                    cmd.strip_suffix(p).is_some_and(|head| head.ends_with(' '))
-                })
-                .then(|| pid.parse().ok())
-                .flatten()
-                .filter(|&p| is_single_other_pid(p))
+            let pid: i32 = pid.parse().ok().filter(|&p| is_single_other_pid(p))?;
+            let args = argv(pid)?;
+            let last = trim_slashes(args.last()?);
+            points.iter().any(|p| trim_slashes(p.as_bytes()) == last).then_some(pid)
         })
         .collect()
+}
+
+/// `path` with the trailing `/` bytes removed.
+fn trim_slashes(path: &[u8]) -> &[u8] {
+    let end = path.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
+    &path[..end]
+}
+
+/// The argv strings of a `KERN_PROCARGS2` buffer (macOS): a native `int`
+/// argc, the exec path with its NUL, NUL padding, then argc NUL-terminated
+/// strings (the environment follows). `None` for a buffer that does not have
+/// this form: too short, a negative argc, or fewer NUL-terminated strings
+/// than argc. Safe code: every index is checked.
+pub(crate) fn procargs2_argv(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let (head, rest) = buf.split_first_chunk::<4>()?;
+    let argc = usize::try_from(i32::from_ne_bytes(*head)).ok()?;
+    let path_end = rest.iter().position(|&b| b == 0)?;
+    let mut at = rest[path_end..].iter().position(|&b| b != 0).map(|i| path_end + i)?;
+    let mut args = Vec::new();
+    for _ in 0..argc {
+        let len = rest[at..].iter().position(|&b| b == 0)?;
+        args.push(rest[at..at + len].to_vec());
+        at += len + 1;
+    }
+    Some(args)
+}
+
+/// The argv of process `pid` from the kernel (`sysctl` `KERN_PROCARGS2`),
+/// with the exact bytes of each argument, also of an argument with spaces.
+/// `None` when the kernel does not give it (a process that is gone, or of
+/// another user).
+#[cfg(target_os = "macos")]
+pub(crate) fn argv_of(pid: i32) -> Option<Vec<Vec<u8>>> {
+    let mut max: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    // SAFETY: `max` is one `c_int` and `size` says so; the kernel writes at
+    // most `size` bytes into it. No new value is set (null, 0).
+    let got = unsafe { libc::sysctl(mib.as_mut_ptr(), 2, (&raw mut max).cast(), &mut size, std::ptr::null_mut(), 0) };
+    if got != 0 || max <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; usize::try_from(max).ok()?];
+    let mut size = buf.len();
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // SAFETY: `buf` has `size` bytes, as the call is told; the kernel writes
+    // at most that many and sets `size` to the bytes it wrote. No new value
+    // is set (null, 0).
+    let got = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+    if got != 0 {
+        return None;
+    }
+    buf.truncate(size);
+    procargs2_argv(&buf)
+}
+
+/// The argv of process `pid` from `/proc/<pid>/cmdline` (NUL-separated).
+#[cfg(target_os = "linux")]
+pub(crate) fn argv_of(pid: i32) -> Option<Vec<Vec<u8>>> {
+    let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let line = line.strip_suffix(&[0]).unwrap_or(&line);
+    Some(line.split(|&b| b == 0).map(<[u8]>::to_vec).collect())
+}
+
+/// No argv source on this system: no server is chosen.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn argv_of(_pid: i32) -> Option<Vec<Vec<u8>>> {
+    None
 }
 
 // ── Force unmount ─────────────────────────────────────────────────────────────
@@ -741,6 +809,13 @@ mod tests {
         let _ = result; // Ok or Err — both acceptable (CI may have permissive umount)
     }
 
+    /// A test argv lookup: the argv of each pid from a table.
+    fn argv_table(table: &[(i32, &[&str])]) -> impl Fn(i32) -> Option<Vec<Vec<u8>>> {
+        let table: Vec<(i32, Vec<Vec<u8>>)> =
+            table.iter().map(|(pid, args)| (*pid, args.iter().map(|a| a.as_bytes().to_vec()).collect())).collect();
+        move |pid| table.iter().find(|(p, _)| *p == pid).map(|(_, args)| args.clone())
+    }
+
     #[test]
     fn only_the_server_of_the_mount_point_is_selected() {
         let ps = "  101 /usr/local/bin/go-nfsv4 --backend fskit /tmp/a/mnt\n\
@@ -748,9 +823,92 @@ mod tests {
                   103 /usr/local/bin/go-nfsv4 --backend smb /other/tmp/a/mnt\n\
                   104 vim /tmp/a/mnt\n\
                   105 go-nfsv4 --backend smb /private/tmp/a/mnt/\n";
+        let argv = argv_table(&[
+            (101, &["/usr/local/bin/go-nfsv4", "--backend", "fskit", "/tmp/a/mnt"]),
+            (102, &["/usr/local/bin/go-nfsv4", "--backend", "smb", "/tmp/a/mnt2"]),
+            (103, &["/usr/local/bin/go-nfsv4", "--backend", "smb", "/other/tmp/a/mnt"]),
+            (104, &["vim", "/tmp/a/mnt"]),
+            (105, &["go-nfsv4", "--backend", "smb", "/private/tmp/a/mnt/"]),
+        ]);
         let pts = vec!["/tmp/a/mnt".to_string(), "/private/tmp/a/mnt".to_string()];
-        assert_eq!(fuse_t_servers_of(ps, &pts), vec![101, 105]);
-        assert!(fuse_t_servers_of(ps, &["/nowhere".to_string()]).is_empty());
+        assert_eq!(fuse_t_servers_of(ps, &pts, &argv), vec![101, 105]);
+        assert!(fuse_t_servers_of(ps, &["/nowhere".to_string()], &argv).is_empty());
+    }
+
+    /// R5, Pitfall 5 (review IN-01): the mount point `/w/p /w/q` ends with
+    /// ` /w/q`, the mount point of another root. Only the exact last
+    /// argument chooses a server; a trailing `/` on either side still
+    /// matches; a pid whose argv cannot be read is not chosen.
+    #[test]
+    fn a_mount_point_with_a_space_chooses_only_its_own_server() {
+        let ps = "  201 /usr/local/bin/go-nfsv4 -r /w/p /w/q\n\
+                  202 /usr/local/bin/go-nfsv4 -r /w/q\n\
+                  203 /usr/local/bin/go-nfsv4 -r /w/q\n";
+        let argv = argv_table(&[
+            (201, &["/usr/local/bin/go-nfsv4", "-r", "/w/p /w/q"]),
+            (202, &["/usr/local/bin/go-nfsv4", "-r", "/w/q/"]),
+        ]);
+        assert_eq!(fuse_t_servers_of(ps, &["/w/q".to_string()], &argv), vec![202]);
+        assert_eq!(fuse_t_servers_of(ps, &["/w/q/".to_string()], &argv), vec![202]);
+        assert_eq!(fuse_t_servers_of(ps, &["/w/p /w/q".to_string()], &argv), vec![201]);
+        assert_eq!(fuse_t_servers_of(ps, &["/w/p /w/q/".to_string()], &argv), vec![201]);
+        assert!(fuse_t_servers_of(ps, &["/w/p".to_string()], &argv).is_empty());
+    }
+
+    /// The parser of a `KERN_PROCARGS2` buffer gives the argv list; a buffer
+    /// of another form gives none and never panics.
+    #[test]
+    fn the_procargs2_parser_gives_argv_or_none() {
+        fn blob(argc: i32, body: &[u8]) -> Vec<u8> {
+            let mut b = argc.to_ne_bytes().to_vec();
+            b.extend_from_slice(body);
+            b
+        }
+        let good = blob(3, b"/usr/local/bin/go-nfsv4\0\0\0\0go-nfsv4\0-x\0/w/p /w/q\0HOME=/h\0\0");
+        let want: Vec<Vec<u8>> = vec![b"go-nfsv4".to_vec(), b"-x".to_vec(), b"/w/p /w/q".to_vec()];
+        assert_eq!(procargs2_argv(&good), Some(want));
+        // Too short, a negative argc, an argc larger than the strings, no
+        // NUL end of the last argument, no exec path end.
+        assert_eq!(procargs2_argv(&[]), None);
+        assert_eq!(procargs2_argv(&[3, 0]), None);
+        assert_eq!(procargs2_argv(&blob(-1, b"/p\0a\0")), None);
+        assert_eq!(procargs2_argv(&blob(4, b"/p\0a\0b\0")), None);
+        assert_eq!(procargs2_argv(&blob(2, b"/p\0a\0b")), None);
+        assert_eq!(procargs2_argv(&blob(1, b"/p")), None);
+        assert_eq!(procargs2_argv(&blob(1, b"/p\0\0\0")), None);
+        for n in 0..good.len() {
+            let _ = procargs2_argv(&good[..n]);
+        }
+    }
+
+    /// On this host, the argv of a child whose last argument holds a space
+    /// reads back with that exact argument. `cat` echoes a line first, so
+    /// the child runs `cat` (its exec is done) before its argv is read; the
+    /// test ends the child by its pid.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_argv_of_a_child_reads_back_with_a_spaced_last_argument() {
+        use std::io::{BufRead, Write};
+        let mut child = Command::new("cat")
+            .args(["-", "x y"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"ready\n").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        let pid = i32::try_from(child.id()).unwrap();
+        let argv = argv_of(pid);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let argv = argv.expect("the argv of the child");
+        assert_eq!(argv.last().map(Vec::as_slice), Some(&b"x y"[..]));
+        assert_eq!(argv.len(), 3);
     }
 
     /// #196: a pid of 0, -1 or 1 (a process group, every process, init),
@@ -759,7 +917,8 @@ mod tests {
     fn fuse_t_servers_of_skips_pids_that_are_not_one_other_process() {
         let me = std::process::id();
         let ps = format!("0 /usr/local/bin/go-nfsv4 /mnt/a\n-1 go-nfsv4 /mnt/a\n1 go-nfsv4 /mnt/a\n{me} go-nfsv4 /mnt/a\n204 go-nfsv4 /mnt/a\n");
-        assert_eq!(fuse_t_servers_of(&ps, &["/mnt/a".to_string()]), vec![204]);
+        let any = |_pid: i32| Some(vec![b"go-nfsv4".to_vec(), b"/mnt/a".to_vec()]);
+        assert_eq!(fuse_t_servers_of(&ps, &["/mnt/a".to_string()], any), vec![204]);
         for bad in [0, -1, 1, me as i32] {
             assert!(!is_single_other_pid(bad), "{bad}");
             assert!(!signal_pid(bad, 0), "{bad}");

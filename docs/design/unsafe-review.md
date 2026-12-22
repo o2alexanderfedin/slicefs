@@ -342,6 +342,38 @@ binary and has no `unsafe` in `src`.
   (a live process, a zombie, a reaped child), in the CI jobs `linux` and
   `macos`.
 
+### unmount.rs: `sysctl` in the macOS `argv_of`
+
+- **File and item**: `crates/slicefs/src/unmount.rs`, the macOS `argv_of`
+  (two `unsafe` blocks). `fuse_t_servers_of` calls it.
+  `kill_processes_at_mountpoint` and `own_servers` of `fuset_watch.rs`
+  also use it.
+- **What it does**: The first call reads `KERN_ARGMAX` into one `c_int`.
+  This value is the largest size of the arguments of a process. The second
+  call reads the `KERN_PROCARGS2` buffer of one process into a buffer of
+  that size. This buffer holds argc, the exec path, the argv strings and
+  then the environment. The safe function `procargs2_argv` then gets the
+  argv strings. The watcher of a root uses the last argument (the mount
+  point) to find the FUSE-T server of its own mount point (R5, review
+  IN-01). A suffix of the `ps` command line is not sufficient: with a space
+  in a mount point, the watcher can find the server of a different root.
+- **Safety argument**: Each call gets a pointer to a buffer and the size of
+  that buffer. The kernel writes a maximum of that number of bytes. Then it
+  sets the size to the number of bytes that it wrote. The first buffer is
+  one local `c_int` with its size. The second buffer is a `Vec<u8>` of
+  `KERN_ARGMAX` bytes. If that value is 0 or less, the function gives
+  `None` before the allocation. After the call, the function cuts the `Vec`
+  to the size that the kernel wrote. Thus the parser reads only bytes that
+  the kernel wrote. The calls set no value (a null pointer and 0). The
+  parser is safe code. It checks each index. A buffer of a different form
+  gives `None` and never a panic.
+- **How it is tested**: `unmount::tests::the_procargs2_parser_gives_argv_or_none`
+  (good and bad buffers, and each prefix of a good buffer),
+  `the_argv_of_a_child_reads_back_with_a_spaced_last_argument` (a real
+  child process with the last argument `x y`) and
+  `a_mount_point_with_a_space_chooses_only_its_own_server`, in the CI job
+  `macos`. On Linux, the same test reads `/proc/<pid>/cmdline`.
+
 ### backend/dir.rs: `statvfs` in `space`
 
 - **File and item**: `crates/slicefs/src/backend/dir.rs`, `space` (two
@@ -698,7 +730,7 @@ compares these lines with the code.
 - count: crates/slicefs/src/fuset_watch.rs 1
 - count: crates/slicefs/src/host.rs 1
 - count: crates/slicefs/src/signals.rs 16
-- count: crates/slicefs/src/unmount.rs 5
+- count: crates/slicefs/src/unmount.rs 7
 - count: crates/storage-engine/src/liveness.rs 2
 - count: vendor/fuser/examples/passthrough_fork.rs 3
 - count: vendor/fuser/examples/simple.rs 3
