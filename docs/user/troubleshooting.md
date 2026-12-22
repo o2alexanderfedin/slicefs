@@ -93,10 +93,10 @@ Each line of `<lines>` names one option:
 Each mount has its own root (`--branch`, `--root`, `--commit` or `--temp`), its own mount point, and its own values of `--read-only`, `--follow-interval`, `--tar`, `--force-takeover`, `--hash` and `--chunk-profile`. The options that set how the store process runs are options of the whole store. The first mount sets them. The check compares only the values that the later mount gives: as a flag, as a `SLICEFS_*` variable or as a key of the configuration file. An option that the later mount does not give takes the value of the store process. Give the same value, remove the option, or unmount the other mounts of the store first. For a store at a URL, `--local-dir` is also an option of the whole store.
 
 ```text
-a mount of this store by an older SliceFS runs on this machine (its control files are in <folder>); unmount that mount first, then mount again
+a mount of this store with no run folder (key run_dir) or by an older SliceFS runs on this machine (its control files are in <folder>); unmount that mount first, then mount again
 ```
 
-SliceFS refuses a mount of a store at a URL. A mount of the same store by an older release runs on this machine. That release keeps the control files of the store in `--local-dir`. Unmount that mount, then mount again.
+SliceFS refuses a mount of a store at a URL. Another mount of the same store runs on this machine. That mount keeps the control files of the store in `--local-dir`. That mount is from an older release, or it has no run folder: no key `run_dir`, no `XDG_STATE_HOME` and no `HOME` (for example, in a service). Unmount that mount, then mount again. To prevent this problem, give each mount of the store the same run folder.
 
 ```text
 Note: no run folder (no key run_dir, no XDG_STATE_HOME and no HOME): the control files of this store are in its folder in --local-dir, so a mount of this store with another --local-dir starts its own store process.

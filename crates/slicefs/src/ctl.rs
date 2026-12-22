@@ -410,7 +410,8 @@ pub(crate) const NO_RUN_DIR_NOTE: &str = "Note: no run folder (no key run_dir, n
 /// The read path of the place of `ctl/` of v2.7.0 (R8): before a mount of
 /// a store at a URL, a live `server.lock` or `mounted.lock` in the `ctl/`
 /// folder of its journal folder in `--local-dir` is a mount of an older
-/// release; it refuses this mount, which would start a second store process
+/// release, or of this release with no run folder (IN-04 of the Phase 61
+/// review: a service with no `HOME`); it refuses this mount, which would start a second store process
 /// beside it. `Ok(true)` when the config has no run folder, so `ctl/` is still
 /// in that place (the caller prints [`NO_RUN_DIR_NOTE`]); `Ok(false)` else.
 pub(crate) fn check_old_place(places: &impl HostPlaces, store: &Path) -> Result<bool, Box<dyn Error>> {
@@ -421,7 +422,7 @@ pub(crate) fn check_old_place(places: &impl HostPlaces, store: &Path) -> Result<
         return Ok(true);
     }
     if [SERVER_LOCK, MOUNTED_LOCK].iter().any(|name| probe_file(&old.join(name)).is_live()) {
-        return Err(format!("a mount of this store by an older SliceFS runs on this machine (its control files are in {}); unmount that mount first, then mount again", old.display()).into());
+        return Err(format!("a mount of this store with no run folder (key run_dir) or by an older SliceFS runs on this machine (its control files are in {}); unmount that mount first, then mount again", old.display()).into());
     }
     Ok(false)
 }

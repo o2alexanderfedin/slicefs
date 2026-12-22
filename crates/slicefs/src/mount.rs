@@ -4484,7 +4484,7 @@ mod join_tests {
             assert!(!ctl::check_old_place(&app, store).unwrap(), "a free {name}");
             file.try_lock().unwrap();
             let e = ctl::check_old_place(&app, store).unwrap_err().to_string();
-            assert_eq!(e, format!("a mount of this store by an older SliceFS runs on this machine (its control files are in {}); unmount that mount first, then mount again", old.display()));
+            assert_eq!(e, format!("a mount of this store with no run folder (key run_dir) or by an older SliceFS runs on this machine (its control files are in {}); unmount that mount first, then mount again", old.display()));
             drop(file);
             assert!(!ctl::check_old_place(&app, store).unwrap(), "{name} freed");
         }
