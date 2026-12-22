@@ -31,9 +31,23 @@
 #    (sha256).
 # 7. signal-after-first-ended (plan 61-06, Pitfall 4): A and B on new mount
 #    points; `slicefs unmount <A>` with no --store; SIGTERM to process A ends
-#    B and A with status 0, and the log of A names no failed or busy unmount.
+#    B and A with status 0, and the log of A names no failed, busy or late
+#    unmount.
+# 8. signal-busy-limit (Phase 64, D-01, D-09; only in the mode signal-limit):
+#    A and B (--commit-interval 0, SLICEFS_MOUNT_UNMOUNT_LIMIT=2 for both: it
+#    is a value of the whole store) on new mount points, a file in each; a
+#    holder process has its working folder in B and keeps the file of B
+#    open. SIGTERM to process A ends B and A with status 0; the time from the
+#    signal to the end of A is 2 to 10 s; the log of A has the line
+#    "Signal 15: unmount, then a final commit." and exactly one line of a
+#    late mount, which names B ("Signal 15: <B> did not unmount in 2 s.");
+#    neither mount point is mounted (the forced unmount after the limit
+#    removed B); each root mounted alone (on a new mount point) prints no
+#    Replayed line and reads its file (sha256).
 #
-# usage: multi-mount.sh
+# usage: multi-mount.sh [signal-limit]
+#        With no argument: rounds 1-7. With signal-limit: the seed, the clone
+#        of b2 and round 8 only.
 # env:   SLICEFS   slicefs binary (default: target/release/slicefs)
 #        WORK      work dir (default: a new temp dir)
 # Each run makes a new run folder mm-<pid>-<random> (resolved with pwd -P, so
@@ -46,9 +60,21 @@
 # 120, and for each root alone a mount 30, a sum 10, an unmount 15 and an
 # exit 60), round 7 235 s (two mounts 60, two copies 40, one unmount 15, two
 # exits 120). The EXIT trap waits up to 20 s more: 1420 s, 24 min, the
-# timeout-minutes of the CI step. There is no skip result: with no FUSE-T or
-# no FSKit the script prints the reason and fails. The last line is
-# `RESULT multi-mount-fskit: PASS` or `RESULT multi-mount-fskit: FAIL`.
+# timeout-minutes of the CI step. The mode signal-limit has its own sum:
+# seed 30, clone 15, two mounts 60, two copies 40, the open file of the
+# holder 5, two exits 30, and for each root alone a mount 30, a sum 10, an
+# unmount 15 and an exit 15 (140): 320 s. The EXIT trap waits up to 20 s more
+# (two processes of 10 s each; the holder is ended with no wait): 340 s, the
+# 6 min of the CI step "Signal limit check (fskit)". There is no skip result:
+# with no FUSE-T or no FSKit the script prints the reason and fails. The last
+# line is `RESULT multi-mount-fskit: PASS` or `RESULT multi-mount-fskit: FAIL`
+# (mode signal-limit: `RESULT signal-limit-fskit: PASS` or `FAIL`).
+case "${1:-}" in
+  '') RN=multi-mount-fskit ;;
+  signal-limit) RN=signal-limit-fskit ;;
+  *) echo "usage: multi-mount.sh [signal-limit]" >&2; exit 2 ;;
+esac
+MODE=${1:-}
 B=${SLICEFS:-target/release/slicefs}
 . "$(dirname "$0")/../docker-linux-test/seed-flow.sh"
 export SLICEFS_BRANCH=main
@@ -61,16 +87,18 @@ W=$BASE/mm-$$-$RANDOM$RANDOM
 MB=$W/q-$RANDOM$RANDOM
 MA="$W/p $MB"
 MPS=("$MB" "$MA")
-mkdir -p "$W/seed" "$MA" "$MB" || { echo "RESULT multi-mount-fskit: FAIL"; exit 1; }
+mkdir -p "$W/seed" "$MA" "$MB" || { echo "RESULT $RN: FAIL"; exit 1; }
 echo "run dir: $W"
 echo seed-file > "$W/seed/seed.txt"
 
-fail() { echo "  FAIL: $*"; echo "RESULT multi-mount-fskit: FAIL"; exit 1; }
+fail() { echo "  FAIL: $*"; echo "RESULT $RN: FAIL"; exit 1; }
 
-PA=; PB=
+PA=; PB=; PH=
 # On each exit: unmount what this script mounted and stop the processes that
-# it started (only those).
+# it started (only those). The holder of round 8 goes first, with no wait, so
+# that its open file does not keep a mount busy.
 cleanup() {
+  [ -n "$PH" ] && kill -9 "$PH" 2>/dev/null
   for m in "${MPS[@]}"; do
     mounted "$m" && diskutil unmount force "$m" >/dev/null 2>&1
   done
@@ -109,12 +137,12 @@ wait_mounted() {
   tail -20 "$log"; fail "no volume at $dir in 30 s"
 }
 
-# wait_exit <pid> <name>: wait up to 60 s for the end of the process, then
-# check that its status is 0.
+# wait_exit <pid> <name> [secs]: wait up to secs (default 60) for the end of
+# the process, then check that its status is 0.
 wait_exit() {
-  local pid=$1 name=$2
-  for i in $(seq 1 300); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
-  kill -0 "$pid" 2>/dev/null && fail "process $name still runs 60 s after its unmount"
+  local pid=$1 name=$2 secs=${3:-60}
+  for i in $(seq 1 $((secs * 5))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+  kill -0 "$pid" 2>/dev/null && fail "process $name still runs $secs s after its unmount"
   wait "$pid"; local rc=$?
   [ $rc = 0 ] || fail "process $name ended with status $rc"
   echo "  $name-exit: ok"
@@ -134,12 +162,98 @@ same() {
   echo "  $3: ok"
 }
 
+# pair <tag> [mount option...]: A (main) and B (b2, joined) on new mount
+# points $MA and $MB, logs $W/<tag>-a.log and $W/<tag>-b.log, and a file of
+# random bytes in each ($W/<tag>-a.src at $MA/f.bin, the same for B).
+pair() {
+  local tag=$1; shift
+  MA=$W/$tag-a-$RANDOM; MB=$W/$tag-b-$RANDOM
+  # Round 5: mount points with a space (WR-02), as rounds 1-4.
+  [ "$tag" = u ] && { MB="$W/u-b $RANDOM"; MA="$W/u-p $MB"; }
+  MPS+=("$MA" "$MB")
+  mkdir -p "$MA" "$MB" || fail "$tag: mount points"
+  "$B" mount --store "$W/store" --backend fskit "$@" "$MA" </dev/null >"$W/$tag-a.log" 2>&1 &
+  PA=$!
+  wait_mounted "$MA" "$PA" "$W/$tag-a.log"
+  SLICEFS_BRANCH=b2 "$B" mount --store "$W/store" --backend fskit "$@" "$MB" </dev/null >"$W/$tag-b.log" 2>&1 &
+  PB=$!
+  wait_mounted "$MB" "$PB" "$W/$tag-b.log"
+  for m in a b; do
+    local mp=$MA; [ $m = b ] && mp=$MB
+    head -c 300000 /dev/urandom > "$W/$tag-$m.src"
+    limited 20 "$W/$tag-cp-$m.log" cp "$W/$tag-$m.src" "$mp/f.bin" || fail "$tag: write in $m"
+  done
+  echo "  $tag-mounted: ok"
+}
+
+# ms: the time now in milliseconds (date of macOS has no %N).
+ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+
+# 8. signal-busy-limit (Phase 64, D-01): a holder keeps a file of B open, so
+# the unmount of B does not work; B is stopped after the limit of 2 s.
+signal_busy_limit() {
+  export SLICEFS_MOUNT_UNMOUNT_LIMIT=2
+  pair busy --commit-interval 0
+  unset SLICEFS_MOUNT_UNMOUNT_LIMIT
+  rm -f "$W/busy-held"
+  (cd "$MB" && exec 3<"$MB/f.bin" && : > "$W/busy-held" && exec sleep 60) &
+  PH=$!
+  # Wait up to 5 s until the holder has the file open.
+  for i in $(seq 1 25); do [ -e "$W/busy-held" ] && break; sleep 0.2; done
+  [ -e "$W/busy-held" ] || fail "signal-busy-limit: the holder has no open file in B after 5 s"
+  echo "  busy-holder: ok"
+  local t0 t1
+  t0=$(ms)
+  kill -TERM "$PA"
+  wait_exit "$PB" busy-b 15; PB=
+  wait_exit "$PA" busy-a 15; PA=
+  t1=$(ms)
+  local took=$((t1 - t0))
+  echo "  limit stop time: $took ms (signal to the end of A)"
+  [ "$took" -ge 2000 ] && [ "$took" -le 10000 ] || fail "limit-stop-time ($took ms, want 2000-10000)"
+  echo "  limit-stop-time: ok"
+  grep -qx "Signal 15: unmount, then a final commit." "$W/busy-a.log" || { cat "$W/busy-a.log"; fail "signal-busy-limit: no line of the signal"; }
+  echo "  limit-signal-line: ok"
+  grep -F "did not unmount in" "$W/busy-a.log" | sed 's/^/  log: /'
+  grep -qF "Signal 15: $MB did not unmount in 2 s." "$W/busy-a.log" || { cat "$W/busy-a.log"; fail "signal-busy-limit: no late line of B"; }
+  echo "  limit-late-line: ok"
+  local n
+  n=$(grep -cF "did not unmount in" "$W/busy-a.log")
+  [ "$n" = 1 ] || { cat "$W/busy-a.log"; fail "limit-one-late-line ($n lines)"; }
+  echo "  limit-one-late-line: ok"
+  mounted "$MB" && fail "signal-busy-limit: B is still mounted after the exit"
+  mounted "$MA" && fail "signal-busy-limit: A is still mounted after the exit"
+  echo "  limit-no-mount-left: ok"
+  kill -9 "$PH" 2>/dev/null; wait "$PH" 2>/dev/null; PH=
+  local m br mp
+  for m in a b; do
+    br=main; [ $m = b ] && br=b2
+    mp=$W/busy-$m-alone-$RANDOM; MPS+=("$mp")
+    mkdir -p "$mp" || fail "signal-busy-limit: mount point"
+    SLICEFS_BRANCH=$br "$B" mount --store "$W/store" --backend fskit "$mp" </dev/null >"$W/busy-$m-alone.log" 2>&1 &
+    PA=$!
+    wait_mounted "$mp" "$PA" "$W/busy-$m-alone.log"
+    grep -q '^Replayed ' "$W/busy-$m-alone.log" && { cat "$W/busy-$m-alone.log"; fail "signal-busy-limit: $m replays a write log (no final commit)"; }
+    same "$W/busy-$m.src" "$mp/f.bin" busy-$m-final-commit
+    limited 15 "$W/busy-$m-unmount.log" "$B" unmount "$mp"; rc=$?
+    [ $rc = 0 ] || { cat "$W/busy-$m-unmount.log"; fail "signal-busy-limit: unmount of $m alone: status $rc"; }
+    wait_exit "$PA" busy-$m-alone 15; PA=
+  done
+  echo "  signal-busy-limit: ok"
+}
+
 { command -v go-nfsv4 >/dev/null 2>&1 || [ -x /usr/local/bin/go-nfsv4 ]; } || fail "FUSE-T is not installed (no go-nfsv4 on PATH or in /usr/local/bin)"
 [ -x "$B" ] || fail "no slicefs binary at $B"
 
 limited 30 "$W/seed.log" seed_flow "$B" "$W/store" "$W/seed" base main || { cat "$W/seed.log"; fail "seed"; }
 # The clone gives b2 the seed of the tag base.
 limited 15 "$W/clone.log" "$B" root clone "$W/store" base --name b2 || { cat "$W/clone.log"; fail "clone of b2"; }
+
+if [ "$MODE" = signal-limit ]; then
+  signal_busy_limit
+  echo "RESULT $RN: PASS"
+  exit 0
+fi
 
 # 1. A, then B through the store process of A.
 "$B" mount --store "$W/store" --backend fskit "$MA" </dev/null >"$W/a.log" 2>&1 &
@@ -195,30 +309,6 @@ limited 60 "$W/unmount-a.log" "$B" unmount --store "$W/store" "$MA"; rc=$?
 wait_exit "$PA" a; PA=
 mounted "$MA" && fail "A is still mounted"
 
-# pair <tag> [mount option...]: A (main) and B (b2, joined) on new mount
-# points $MA and $MB, logs $W/<tag>-a.log and $W/<tag>-b.log, and a file of
-# random bytes in each ($W/<tag>-a.src at $MA/f.bin, the same for B).
-pair() {
-  local tag=$1; shift
-  MA=$W/$tag-a-$RANDOM; MB=$W/$tag-b-$RANDOM
-  # Round 5: mount points with a space (WR-02), as rounds 1-4.
-  [ "$tag" = u ] && { MB="$W/u-b $RANDOM"; MA="$W/u-p $MB"; }
-  MPS+=("$MA" "$MB")
-  mkdir -p "$MA" "$MB" || fail "$tag: mount points"
-  "$B" mount --store "$W/store" --backend fskit "$@" "$MA" </dev/null >"$W/$tag-a.log" 2>&1 &
-  PA=$!
-  wait_mounted "$MA" "$PA" "$W/$tag-a.log"
-  SLICEFS_BRANCH=b2 "$B" mount --store "$W/store" --backend fskit "$@" "$MB" </dev/null >"$W/$tag-b.log" 2>&1 &
-  PB=$!
-  wait_mounted "$MB" "$PB" "$W/$tag-b.log"
-  for m in a b; do
-    local mp=$MA; [ $m = b ] && mp=$MB
-    head -c 300000 /dev/urandom > "$W/$tag-$m.src"
-    limited 20 "$W/$tag-cp-$m.log" cp "$W/$tag-$m.src" "$mp/f.bin" || fail "$tag: write in $m"
-  done
-  echo "  $tag-mounted: ok"
-}
-
 # 5. unmount-first-no-store: the first mount point unmounts alone.
 pair u
 limited 15 "$W/u-unmount-a.log" "$B" unmount "$MA"; rc=$?
@@ -269,6 +359,6 @@ kill -0 "$PA" 2>/dev/null || { tail -20 "$W/first-a.log"; fail "signal-after-fir
 kill -TERM "$PA"
 wait_exit "$PB" first-b; PB=
 wait_exit "$PA" first-a; PA=
-grep -q 'unmount failed\|are busy' "$W/first-a.log" && { grep 'Signal\|unmount' "$W/first-a.log"; fail "signal-after-first-ended: a failed or busy unmount"; }
+grep -q 'unmount failed\|are busy\|did not unmount in' "$W/first-a.log" && { grep 'Signal\|unmount' "$W/first-a.log"; fail "signal-after-first-ended: a failed, busy or late unmount"; }
 echo "  signal-after-first-ended: ok"
 echo "RESULT multi-mount-fskit: PASS"
