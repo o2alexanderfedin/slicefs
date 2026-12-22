@@ -228,20 +228,40 @@ binary and has no `unsafe` in `src`.
   and every test that seeds or mounts a store (the branch of the host), in
   `cargo test` of the CI jobs `linux` and `macos`.
 
-### fuset_watch.rs: `getfsstat` in `is_mounted`
+### fuset_watch.rs: `getfsstat` in `mount_table`
 
 - **File and item**: `crates/slicefs/src/fuset_watch.rs`,
-  `is_mounted`. The module is `cfg(target_os = "macos")`.
-- **What it does**: reads the kernel mount table and compares each mount
-  point with the path.
-- **Safety argument**: The first call has a null buffer and returns only
+  `mount_table`. `is_mounted`, the unmount watcher and the signal stop
+  read the mount table through it. The module is
+  `cfg(target_os = "macos")`.
+- **What it does**: reads the kernel mount table. For each mount, it gets
+  the mount point and the file system id (`f_fsid`).
+- **Safety argument**: The first call has a null buffer. It returns only
   the count. The buffer is a `Vec` of `n + 8` zeroed `statfs` (all-zero is
   valid for this C struct). The size given to the kernel is the size of
-  that `Vec` in bytes, so the kernel writes at most that many entries. The
-  `Vec` is cut to the count that the second call returns. `f_mntonname` is
-  a fixed array that the kernel ends with a NUL, so `CStr::from_ptr` stays
-  inside the array.
+  that `Vec` in bytes. Thus, the kernel writes at most that many entries.
+  The code cuts the `Vec` to the count that the second call returns.
+  `f_mntonname` is a fixed array that the kernel ends with a NUL. Thus,
+  `CStr::from_ptr` stays inside the array. `fsid_t` is two `i32` values.
+  Thus, the `transmute` to `[i32; 2]` has the same size and layout.
 - **How it is tested**: `fuset_watch::tests::the_root_is_mounted_and_a_plain_directory_is_not`
+  in the CI job `macos`.
+
+### fuset_watch.rs: `sysctlbyname` in `mount_ids`
+
+- **File and item**: `crates/slicefs/src/fuset_watch.rs`, `mount_ids`.
+  The watcher and the signal stop use it.
+- **What it does**: reads the kernel list of mounts (the sysctl
+  `vfs.generic.vfsidlist`). It gets the file system id of each mount. A
+  mount stays in this list while an unmount of it runs. This is also true
+  when `getfsstat` does not show the mount.
+- **Safety argument**: The first call has a null buffer. It writes only
+  the size of the list into `len`. The buffer is a `Vec` of `[i32; 2]`. It
+  has room for 16 more entries than that size. The second call gets the
+  size of that `Vec` in bytes. Thus, the kernel writes at most that many
+  bytes. The kernel sets `len` to the number of bytes that it wrote. The
+  code cuts the `Vec` to that count.
+- **How it is tested**: `fuset_watch::tests::the_kernel_list_of_mounts_has_the_id_of_the_root`
   in the CI job `macos`.
 
 ### fuset_watch.rs: the `kill` of `spawn_unmount_watcher`
@@ -727,7 +747,7 @@ compares these lines with the code.
 - count: crates/slicefs/src/alloc_tune.rs 23
 - count: crates/slicefs/src/backend/dir.rs 4
 - count: crates/slicefs/src/ctl.rs 1
-- count: crates/slicefs/src/fuset_watch.rs 1
+- count: crates/slicefs/src/fuset_watch.rs 2
 - count: crates/slicefs/src/host.rs 1
 - count: crates/slicefs/src/signals.rs 16
 - count: crates/slicefs/src/unmount.rs 7
