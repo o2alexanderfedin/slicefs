@@ -207,8 +207,22 @@ impl ConfigBuilder {
         if let Some(url) = &self.config.s3.endpoint {
             check_endpoint(url).map_err(|why| ConfigError { key: "s3.endpoint", why })?;
         }
+        if let Some(dir) = &self.config.host.run_dir {
+            check_run_dir(dir).map_err(|why| ConfigError { key: "run_dir", why })?;
+        }
         Ok(self.config)
     }
+}
+
+/// Refuses a relative run folder (WR-04 of the Phase 61 review): it would
+/// put the `ctl/` folder of a store at a URL in another place for each
+/// current folder, so two mounts of one store would start two store
+/// processes.
+pub fn check_run_dir(dir: &std::path::Path) -> Result<(), String> {
+    if dir.is_absolute() {
+        return Ok(());
+    }
+    Err(format!("{} is a relative path; give an absolute path, so that each command finds the same run folder", dir.display()))
 }
 
 /// Refuses an endpoint with a user name or a password in its URL: the text of
@@ -249,6 +263,8 @@ mod tests {
         // The builder fills no run folder: a library Config keeps `ctl/` of
         // a store at a URL in its `--local-dir` (R8).
         assert_eq!(Config::builder().build().unwrap().host.run_dir, None);
+        // WR-04 of the Phase 61 review: a relative run folder is refused.
+        assert_eq!(Config::builder().run_dir("state").build().unwrap_err().key, "run_dir");
         assert_eq!(c.s3, S3Config { endpoint: Some("http://127.0.0.1:9000".into()), region: Some("r".into()), path_style: true, allow_http: true, ca_file: Some("/ca".into()) });
         assert_eq!((c.mount.commit_interval, c.mount.compression, c.gc.name_grace), (Some(10), Some(6), Some(5)));
         assert_eq!(Config::builder().build().unwrap(), Config::default());

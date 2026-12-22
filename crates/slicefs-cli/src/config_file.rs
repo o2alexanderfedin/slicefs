@@ -52,6 +52,13 @@ fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
+/// The value of the key `run_dir`: an absolute path (WR-04 of the Phase 61
+/// review, [`slicefs::config::check_run_dir`]).
+fn absolute_run_dir(v: &OsStr) -> Result<PathBuf, String> {
+    let dir = PathBuf::from(v);
+    slicefs::config::check_run_dir(&dir).map(|()| dir)
+}
+
 /// Sets the parsed value `v` with the setter `f` of the builder.
 fn put<T>(b: &mut ConfigBuilder, v: Result<T, String>, f: fn(ConfigBuilder, T) -> ConfigBuilder) -> Result<(), String> {
     let v = v?;
@@ -64,7 +71,7 @@ pub static KEYS: &[Key] = &[
     Key { name: "branch", env: "SLICEFS_BRANCH", sub: None, arg: "branch", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::branch) },
     Key { name: "local_dir", env: "SLICEFS_LOCAL_DIR", sub: None, arg: "local_dir", set: |b, v| put(b, Ok(PathBuf::from(v)), ConfigBuilder::local_dir) },
     Key { name: "machine_id_file", env: "SLICEFS_MACHINE_ID_FILE", sub: None, arg: "machine_id_file", set: |b, v| put(b, Ok(PathBuf::from(v)), ConfigBuilder::machine_id_file) },
-    Key { name: "run_dir", env: "SLICEFS_RUN_DIR", sub: None, arg: NO_FLAG, set: |b, v| put(b, Ok(PathBuf::from(v)), ConfigBuilder::run_dir) },
+    Key { name: "run_dir", env: "SLICEFS_RUN_DIR", sub: None, arg: NO_FLAG, set: |b, v| put(b, absolute_run_dir(v), ConfigBuilder::run_dir) },
     Key { name: "pools", env: "SLICEFS_POOLS", sub: None, arg: "pools", set: |b, v| put(b, text(v).and_then(parse_pools), ConfigBuilder::pools) },
     Key { name: "s3.endpoint", env: "SLICEFS_S3_ENDPOINT", sub: None, arg: "s3_endpoint", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::s3_endpoint) },
     Key { name: "s3.region", env: "SLICEFS_S3_REGION", sub: None, arg: "s3_region", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::s3_region) },
@@ -236,9 +243,11 @@ const RUN_DIR_BASES: [&str; 2] = ["XDG_STATE_HOME", "HOME"];
 /// empty value is no value), so `ctl/` of a store at a URL stays in its
 /// journal folder in `--local-dir`. The state folder of the user, not a temp
 /// folder: the system cleans no file there by age, so the lock files of a long
-/// mount stay.
+/// mount stay. A relative value of a variable is no value (WR-04 of the Phase
+/// 61 review; the XDG rule for XDG_STATE_HOME): the run folder must not
+/// depend on the current folder.
 fn default_run_dir(vars: &HashMap<OsString, OsString>) -> Option<PathBuf> {
-    let var = |name: &str| vars.get(OsStr::new(name)).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let var = |name: &str| vars.get(OsStr::new(name)).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
     var("XDG_STATE_HOME").map(|state| state.join("slicefs")).or_else(|| var("HOME").map(|home| home.join(".local/state/slicefs")))
 }
 
@@ -544,6 +553,17 @@ mod tests {
         assert_eq!(run_dir(&["--config", &f, "stats", "/s"], &[("SLICEFS_RUN_DIR", "/r")]), Some(PathBuf::from("/r")));
         assert!(env_names().contains(&"SLICEFS_RUN_DIR"));
         assert!(!env_names().contains(&"HOME"), "the report names no other variable");
+        // WR-04 of the Phase 61 review: a relative run folder would put
+        // `ctl/` in another place for each current folder. The XDG rule: a
+        // relative XDG_STATE_HOME is ignored (and a relative HOME too); a
+        // relative key `run_dir` is an error that names its source and key.
+        assert_eq!(run_dir(&stats, &[("HOME", "/h"), ("XDG_STATE_HOME", "state")]), Some(PathBuf::from("/h/.local/state/slicefs")));
+        assert_eq!(run_dir(&stats, &[("HOME", "h"), ("XDG_STATE_HOME", "./x")]), None);
+        let e = run_os(&stats, env(&[("HOME", "/h"), ("SLICEFS_RUN_DIR", ".run")])).unwrap_err();
+        assert!(e.contains("SLICEFS_RUN_DIR") && e.contains("absolute"), "{e}");
+        let (_d, f) = file("run_dir = \"state\"\n");
+        let e = run_os(&["--config", &f, "stats", "/s"], env(&[])).unwrap_err();
+        assert!(e.contains("run_dir") && e.contains("absolute"), "{e}");
     }
 
     /// A key and its flag take the same values and give the same reasons.
