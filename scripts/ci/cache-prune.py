@@ -8,8 +8,9 @@ FILE is the output of `cargo metadata --no-deps --format-version 1` of the
 workspace that built TARGET. The script keeps the compiled dependencies and
 removes what the next run builds again in any case:
 
-  - in each profile folder (a folder with a .fingerprint folder, for example
-    target/debug, target/release, target/cov/debug):
+  - in each profile folder (a folder with a .fingerprint folder or a
+    .cargo-lock file, for example target/debug, target/release,
+    target/cov/debug):
       incremental/, examples/, the files at the top of the folder (the final
       binaries), the files in deps/ of the workspace targets and the
       executables in deps/ (test binaries), the folders in .fingerprint/ and
@@ -75,11 +76,14 @@ def remove(path):
 
 
 def profile_dirs(root):
-    """Folders up to three levels below root that have a .fingerprint folder."""
+    """Folders up to three levels below root that have a .fingerprint folder
+    or a .cargo-lock file. The build folder layout of cargo 1.100 has no
+    .fingerprint folder at the top (each build/<package>/<hash>/ has its own
+    fingerprint folder), but it has .cargo-lock."""
     out = []
     base = root.rstrip("/").count("/")
     for d, dirs, _ in os.walk(root):
-        if os.path.isdir(os.path.join(d, ".fingerprint")):
+        if os.path.isdir(os.path.join(d, ".fingerprint")) or os.path.isfile(os.path.join(d, ".cargo-lock")):
             out.append(d)
             dirs[:] = []
             continue
@@ -205,6 +209,9 @@ def self_test():
         "debug/build/aws-sdk-s3/%s/out/libaws_sdk_s3-%s.rlib" % (h, h),
         "debug/build/zstd-sys/%s/out/build_script_build-%s" % (h, h),
         "debug/build/zstd-sys/%s/out/build-script-build" % h,
+        # The build folder layout of cargo 1.100: no .fingerprint folder at the top.
+        "new/debug/.cargo-lock", "new/debug/build/serde/%s/out/libserde-%s.rlib" % (h, h),
+        "new/debug/build/serde/%s/fingerprint/lib-serde" % h,
     ]
     gone = [
         "debug/deps/libstorage-%s.rlib" % h, "debug/deps/libstorage-%s.rmeta" % h,
@@ -218,11 +225,15 @@ def self_test():
         "debug/build/storage/%s/out/libstorage-%s.rlib" % (h, h),
         "debug/build/fuser/%s/out/fuser-%s" % (h, h),
         "cov/fuse-profiles/a.profraw", "reg/src/x/lib.rs",
+        "new/debug/slicefs", "new/debug/incremental/a",
+        "new/debug/build/storage/%s/out/libstorage-%s.rlib" % (h, h),
+        "new/debug/build/fuser/%s/out/fuser-%s" % (h, h),
     ]
     execs = {"debug/deps/crash_inproc-%s" % h2, "debug/deps/fuser-%s" % h2, "debug/deps/slicefs-%s" % h,
              "debug/slicefs", "release/deps/slicefs-%s" % h,
              "debug/build/fuser/%s/out/fuser-%s" % (h, h), "debug/build/slicefs-cli/%s/out/crash_inproc-%s" % (h, h),
-             "debug/build/zstd-sys/%s/out/build_script_build-%s" % (h, h), "debug/build/zstd-sys/%s/out/build-script-build" % h}
+             "debug/build/zstd-sys/%s/out/build_script_build-%s" % (h, h), "debug/build/zstd-sys/%s/out/build-script-build" % h,
+             "new/debug/slicefs", "new/debug/build/fuser/%s/out/fuser-%s" % (h, h)}
     with tempfile.TemporaryDirectory() as tmp:
         os.makedirs(os.path.join(tmp, "release/.fingerprint"))
         os.makedirs(os.path.join(tmp, "cov/debug/.fingerprint"))
