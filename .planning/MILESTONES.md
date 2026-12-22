@@ -1,5 +1,26 @@
 # Milestones
 
+## v2.8 Branch open at scale, several mounts, user kit (Shipped: 2026-12-22)
+
+**Phases completed:** 6 phases, 46 plans, 18 tasks
+
+**Key accomplishments:**
+- `slicefs report <store>` prints the build (version, git commit, target, profile, features), the OS, the kernel, the FUSE stack (FUSE-T and FSKit on macOS; fuser, the fusermount helper and /dev/fuse on Linux), the names of the set variables, the store format, the logical bytes and the mount count. A test on a store full of canary names, data, refs and paths finds none of them in the output.
+- A bug report form that asks for the output of `slicefs report <store>`, the steps, the expected result and the actual result (all required), with a privacy warning and a required privacy checkbox; and a feature request form that asks for the problem and the proposal.
+- `slicefs report <store>` now prints the whole store part (location, format, hash, chunk sizes, the flags of each class, the flags this build does not know, access and the refusal word), every `slicefs stats` number, and the mounts part with `mounts.scope: locked-only`. `--json` prints the same facts as one JSON object. A test fixes the key list; the failure paths print no private text.
+- `docs/user/commands.md` holds the `--help` text of all 27 `slicefs` command paths under an af:plain intro, and the new `docs-check.py commands` mode, run in the macos CI job, fails with a diff and a regenerate line when the page and the program differ.
+- `docs/user/quick-start.md` walks from `store create` through a mount, two copied files, `ls`, the unmount and `slicefs stats` (File dedup ratio 2.00x). `scripts/docs-quick-start.py` runs every command of the page on Linux FUSE in Docker and compares the output, also at the end of `run.sh all` (CI) and `run.sh smoke`.
+- `docs/user/troubleshooting.md` covers a refused store format, a mount that does not start, a busy unmount and FUSE-T problems with 30 source-proved message quotes (the fact table is in `docs/user/troubleshooting.facts` and CI checks it), and `docs/user/reporting-bugs.md` tells how to run `slicefs report`, keep the mount messages, turn on `SLICEFS_FUSE_TRACE`, and what not to paste.
+- `docs-check.py index` keeps the guide index complete (every docs/user page listed, every listed page present, README.md links the index) and runs in the macos CI docs step; the index lists all 13 pages, and README.md, the bug report form and commands.md link the new pages, including a "Report a bug" section.
+- `index-bench layouts` measures the current layout, option 2 (mapped) and mapped-checked on the same run files with ids made one at a time; a 100M-id host run finished in 402 s with 2.2 MB heap after the build.
+- `index-bench layouts --shards 1,4,16,64,256` builds S shards with one map of in_ram / S entries each and the product merge rule, and gives per S the runs per shard, the runs a lookup checks, all bytes written, and the exact bytes of one full merge of shard 0.
+- `run.sh index-bench run <free|CAP> OUT NAME -- layouts ...` builds the release bench in Docker and runs one case in its own container, free or under a cgroup v2 memory limit with no swap; an OOM kill is a recorded outcome (exit 137, oom_killed=true) and the helper leaves no container or volume.
+- `index-bench layouts --store mem|dir|s3` puts the run files of each shard count as snapshot objects and gives the exact GETs, bytes and requests of cold lookup batches and of one merge, with a modelled time (local ms + requests x added latency, serial). The counts of `dir` and of a versitygw container are the same.
+- `layouts.sh all OUT` runs every case of the phase through Docker (free, capped by cgroup, shards), then the emulator confirmation at 10M, and writes tables.md. All 12 Linux cases (10M and 100M, 2 rounds) and both emulator runs ended with exit 0; no timeout, no OOM kill, no smaller size.
+- One new section of `docs/design/chunk-store.md` gives the measured numbers of IDX-01, IDX-02 and IDX-03 at 10M and 100M ids, the current layout as `index.rs` has it, and the method. It does not recommend an option. The owner decides on #110, and Phase 57 reads the numbers.
+
+---
+
 ## v2.7 Stable format, seed CLI and faster reads (Shipped: 2026-12-17)
 
 **Delivered:** Store format 11 is frozen and CI proves on each PR that the build reads it. `seed` always makes a named tag and is safe to repeat. Each FUSE READ is served from one batched plan with pooled buffers, a check in place, an iovec reply and a decoded-chunk slot. No test waits a fixed real time.

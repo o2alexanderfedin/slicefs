@@ -2,20 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
-current_phase: 61
-current_plan: Not started
-status: completed
+status: Awaiting next milestone
 stopped_at: Phase 61 complete — all phases complete
-last_updated: "2026-12-22T07:57:51.551Z"
+last_updated: "2026-12-22T08:03:01.824Z"
 last_activity: 2026-12-22
-last_activity_desc: Phase 61 complete
-state_head: a9d18234ce199e6ca1dff0fdebc341afdc5dd517
+last_activity_desc: Milestone v2.8 completed and archived
+state_head: 6d476c7b7cd982ed854a5ae0936f5c0e486bb038
 progress:
   total_phases: 6
   completed_phases: 6
   total_plans: 46
   completed_plans: 46
   percent: 100
+current_phase: 61
 ---
 
 # Project State
@@ -29,12 +28,10 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 
 ## Current Position
 
-Phase: 61
-Current Plan: Not started
-Total Plans in Phase: 13
-Status: All phases complete
-Last activity: 2026-12-21 — Phase 61 complete
-
+Phase: Milestone v2.8 complete
+Plan: —
+Status: Awaiting next milestone
+Last activity: 2026-12-22 — Milestone v2.8 completed and archived
 
 ## Performance Metrics
 
@@ -397,5 +394,5 @@ Resume file: None
 
 ## Operator Next Steps
 
-- Plan Phase 57 with `/gsd-plan-phase 57`. Research is likely needed (see the research flags in ROADMAP.md). To talk about the phase first, run `/gsd-discuss-phase 57`.
-- Phase 62 (#110, measurement only) is independent and can run in parallel with any phase.
+
+- Start the next milestone with /gsd-new-milestone

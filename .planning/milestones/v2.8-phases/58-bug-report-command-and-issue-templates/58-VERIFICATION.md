@@ -44,6 +44,10 @@ human_verification:
   - test: "After the merge to main, open New issue on GitHub and look at both forms."
     expected: "GitHub shows the Bug report and Feature request forms with their fields; the four bug fields and the privacy box are required."
     why_human: "GitHub renders issue forms only from the default branch. The YAML parses and has the form keys, but only GitHub can show that it accepts the forms."
+audit_acknowledged:
+  milestone: v2.8
+  at: 2026-12-22
+  status: human_needed
 ---
 
 # Phase 58: Bug report command and issue templates. Verification report
