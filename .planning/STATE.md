@@ -4,18 +4,18 @@ milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 61
 current_phase_name: Several mounts, part 2
-current_plan: 7
+current_plan: 8
 status: executing
-stopped_at: Completed 61-06-PLAN.md
-last_updated: "2026-12-22T00:01:08.482Z"
+stopped_at: Completed 61-07-PLAN.md
+last_updated: "2026-12-22T01:08:10.347Z"
 last_activity: 2026-12-21
 last_activity_desc: "61-03 done: one collector per store process (R3)"
-state_head: 35f86c8ee310418a0777fbcab0d041a95d1e1b84
+state_head: f203574009f43b17668146879d5b9fa2f16bc1e2
 progress:
   total_phases: 6
   completed_phases: 5
   total_plans: 46
-  completed_plans: 39
+  completed_plans: 40
   percent: 83
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 61 (Several mounts, part 2) — EXECUTING
-Current Plan: 7
+Current Plan: 8
 Total Plans in Phase: 13
 Status: 61-01 done (tracer: gc beside two written roots on Linux, the Phase 60 guard removed, FSKit CI steps pass on a GitHub runner); 61-02 done (model, each-step and ManualClock proof with the shared writer set); 61-03 done (one collector per store process, GC beside writing roots on the ManualClock); MULTI-03 stays open until 61-12
 Last activity: 2026-12-21 — 61-03 done
@@ -136,6 +136,7 @@ Last activity: 2026-12-21 — 61-03 done
 | Phase 61 P04 | 56 min | 3 tasks | 7 files |
 | Phase 61 P05 | 35 min | 2 tasks | 10 files |
 | Phase 61 P06 | 40 min | 3 tasks | 10 files |
+| Phase 61 P07 | 75 min | 3 tasks | 12 files |
 
 ## Accumulated Context
 
@@ -284,6 +285,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 61]: 61-04: two-root crash rounds live in crash_inproc (host A two mount-lite roots on one App and fault; host B mounts each root with the real start)
 - [Phase 61]: 61-05: with no --store, unmount does not wait for a store process only while it holds ctl/mounted.lock and has another held mount lock open
 - [Phase 61]: 61-06: signals::install takes a stop function that returns the busy mount points; signals::stop_text is the one literal (row F52)
+- [Phase 61]: 61-07: the first commit of a new branch runs in start_in after Arc::new(fs), through commit_timer::commit_now, with no message
+- [Phase 61]: 61-07: the .ref ref_id comes from the note of the head; a note that does not read gives ref_id null (root list joins by engine name)
 
 ### Pending Todos
 
@@ -377,8 +380,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-22T00:01:07.145Z
-Stopped at: Completed 61-06-PLAN.md
+Last session: 2026-12-22T01:08:09.035Z
+Stopped at: Completed 61-07-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
