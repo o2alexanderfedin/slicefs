@@ -14,6 +14,11 @@
 #             with status 1 and the text that names --local-dir and both values; root list with
 #             --local-dir /local2 shows both mount points; both unmount (R8 of Phase 61: the
 #             ctl/ folder of an s3:// store is in the run folder, the same for each --local-dir)
+#   gc-cut    m1 runs gc-cut.sh (R7 of Phase 61, MULTI-03) on the s3:// store of the run:
+#             slicefs gc in another process with --local-dir /local-gc beside two joined
+#             roots with an uncommitted sibling hit on a pack that no commit names, a
+#             read-only and a tag mount; every file reads back, scrub is clean, then GC
+#             frees the dropped pack (it must end with RESULT gc-cut: PASS)
 #   m2-read   m2 mounts the branch m1 read-only, compares the tree hash, and checks that a
 #             write fails with a read-only error
 #   kill      m1 writes and commits 20 files, starts a large write, and the host runs
@@ -229,6 +234,21 @@ guest_one() {
   echo "TWO ok step=s3-one-store-process"
 }
 
+# On m1: the named proof test of E1 (R7) on the s3:// store of the run. GC_BOUND is the
+# bound of one gc call on the emulator: 60 s, about twice the longest call measured on
+# versitygw (30 s; the whole gc-cut step took 155 s).
+guest_gc_cut() {
+  trap guest_cleanup EXIT
+  local rc=0
+  GC_STORE="$STORE" GC_ARGS="--s3-endpoint ${S3_ENDPOINT:-} --s3-path-style --s3-allow-http" GC_LOCAL=/local \
+    GC_OTHER_LOCAL=/local-gc GC_RUN_DIR="${SLICEFS_RUN_DIR:-/tmp/slicefs-run}" GC_BOUND=60 \
+    /dk/gc-cut.sh "$B" </dev/null >/tmp/gc-cut.log 2>&1 || rc=$?
+  cat /tmp/gc-cut.log
+  [ "$rc" = 0 ] && [ "$(tail -n 1 /tmp/gc-cut.log)" = "RESULT gc-cut: PASS" ] \
+    || { gfail gc-cut "gc-cut.sh ended with status $rc: $(grep 'FAIL' /tmp/gc-cut.log | head -n 3 | tr '\n' ' ')"; return 1; }
+  echo "TWO ok step=gc-cut"
+}
+
 # On m2: mount the branch m1 read-only, compare the hash, check that a write fails.
 guest_read() {
   trap guest_cleanup EXIT
@@ -338,6 +358,7 @@ guest_stats() {
 case "${1:-}" in
   guest-write) guest_write; exit $? ;;
   guest-one) guest_one; exit $? ;;
+  guest-gc-cut) guest_gc_cut; exit $? ;;
   guest-read) guest_read; exit $? ;;
   guest-kill) guest_kill; exit $? ;;
   guest-remount) guest_remount; exit $? ;;
@@ -412,6 +433,7 @@ main() {
   local w=$((45 - (SECONDS - start))); [ $w -le 0 ] || sleep "$w"
   gexec slicefs2m-m1 guest-write || die m1-copy "the step failed"
   gexec slicefs2m-m1 guest-one || die s3-one-store-process "the step failed"
+  gexec slicefs2m-m1 guest-gc-cut || die gc-cut "the step failed"
   gexec slicefs2m-m2 guest-read || die m2-read "the step failed"
 
   # The kill: m1 runs in the background; when it says that its write runs, the container is killed.
