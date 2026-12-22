@@ -52,7 +52,7 @@ metrics:
 | 1 | The MOUNT column and the `mounts` key | 8b3a5d93 | roots.rs, pins.rs, ctl.rs |
 | 2 | `root list` beside several mounts on Linux; help and docs | f2035740 | multi-mount.sh, cli.rs, commands.md, roots.md, README.md |
 
-The measured range d1c61d82..5e798505 has 3 commits: the two of this plan and the SUMMARY commit of 61-07 (078b73a1), made between them.
+The measured range d1c61d82..5e798505 has 3 commits: the two of this plan and the SUMMARY commit of 61-07 (5e798505), made between them.
 
 ## Tests
 
