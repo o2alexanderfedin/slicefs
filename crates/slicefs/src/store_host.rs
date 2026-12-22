@@ -42,11 +42,12 @@
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use fuser::SessionStop;
+use storage_engine::Clock;
 
 use crate::ctl::{self, MountRoot, Op, Responder, StoreOption};
 use crate::filesystem::{CtlState, SliceFsFilesystem};
@@ -600,6 +601,184 @@ pub(crate) fn signal_stop(host: Option<&StoreHost>, own: Option<(&Path, &Session
         }
     }
     SignalStop { busy, starting }
+}
+
+/// The default of `mount.unmount_limit`: the time that a mount has at the
+/// first stop signal to unmount before its FUSE session is stopped (D-03 of
+/// Phase 64). A whole stop then fits in the 10 s stop grace of Docker.
+#[allow(dead_code, reason = "the signal wiring of plan 64-01 task 2 uses it")]
+pub(crate) const UNMOUNT_LIMIT: Duration = Duration::from_secs(5);
+
+/// How often the stop tries the unmount of a busy mount again within the
+/// limit (D-05 of Phase 64). A busy unmount returns quickly, and the files
+/// can close within the limit.
+#[allow(dead_code, reason = "the signal wiring of plan 64-01 task 2 uses it")]
+pub(crate) const UNMOUNT_POLL: Duration = Duration::from_millis(200);
+
+/// The bound of the step after the limit ([`StopOps::force`]), and how much
+/// longer than the limit the stop thread waits for a mount.
+#[allow(dead_code, reason = "the signal wiring of plan 64-01 task 2 uses it")]
+pub(crate) const FORCE_LIMIT: Duration = Duration::from_secs(2);
+
+/// The time from now on `clock` to `deadline`; zero at and after it.
+#[allow(dead_code, reason = "the signal wiring of plan 64-01 task 2 uses it")]
+pub(crate) fn time_left(clock: &dyn Clock, deadline: Duration) -> Duration {
+    deadline.saturating_sub(clock.now())
+}
+
+/// The times of a signal stop ([`stop_all`]).
+#[allow(dead_code, reason = "the signal wiring of plan 64-01 task 2 uses it")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StopTimes {
+    /// The time that each mount has to unmount.
+    pub(crate) limit: Duration,
+    /// How often a busy unmount is tried again.
+    pub(crate) poll: Duration,
+    /// The bound of the step after the limit.
+    pub(crate) force: Duration,
+}
+
+impl StopTimes {
+    /// The limit `limit`, with [`UNMOUNT_POLL`] and [`FORCE_LIMIT`].
+    #[allow(dead_code, reason = "the signal wiring of plan 64-01 task 2 uses it")]
+    pub(crate) fn with_limit(limit: Duration) -> Self {
+        Self { limit, poll: UNMOUNT_POLL, force: FORCE_LIMIT }
+    }
+}
+
+/// The steps of a signal stop ([`stop_all`]), injectable for tests. `left`
+/// gives the time left to the deadline of the step on the clock of the stop.
+#[allow(dead_code, reason = "the signal wiring of plan 64-01 task 2 uses it")]
+#[derive(Clone)]
+pub(crate) struct StopOps {
+    /// True when the mount point is unmounted, or not mounted any more.
+    pub(crate) unmount: Arc<dyn Fn(&Path, &dyn Fn() -> Duration) -> bool + Send + Sync>,
+    /// The step after the limit (Linux: a lazy unmount; macOS: a forced
+    /// unmount that ends the FUSE-T session).
+    pub(crate) force: Arc<dyn Fn(&Path, &dyn Fn() -> Duration) + Send + Sync>,
+    /// Names a mount that did not unmount within the limit (production
+    /// prints its line). It runs before the session stop of that mount.
+    pub(crate) late: Arc<dyn Fn(&Path) + Send + Sync>,
+}
+
+/// The stop of each mount in `mounts` at the first signal (D-01, D-04, D-05
+/// and D-07 of Phase 64). Each mount gets its own worker thread: it tries the
+/// unmount, and again every `times.poll` of `clock` while the mount is busy,
+/// until `times.limit`. A mount that unmounts gets its session stop at once.
+/// A mount that does not unmount within the limit is named ([`StopOps::late`],
+/// at most once), then its session is stopped, then [`StopOps::force`] runs.
+/// The calling thread never joins a worker: it waits on `clock` until each
+/// worker reported, at most `limit + force`, and then names and stops each
+/// mount that did not report its unmount. Returns the late mount points, in
+/// the order of `mounts`.
+#[allow(dead_code, reason = "the signal wiring of plan 64-01 task 2 uses it")]
+pub(crate) fn stop_all(mounts: Vec<(PathBuf, SessionStop)>, ops: &StopOps, clock: &Arc<dyn Clock>, times: StopTimes) -> Vec<PathBuf> {
+    if mounts.is_empty() {
+        return Vec::new();
+    }
+    let deadline = clock.now().saturating_add(times.limit);
+    let bound = deadline.saturating_add(times.force);
+    let ticks = StopSignal::with_clock(Arc::clone(clock));
+    let done = StopSignal::with_clock(Arc::clone(clock));
+    let named: Vec<Arc<Mutex<bool>>> = mounts.iter().map(|_| Arc::new(Mutex::new(false))).collect();
+    let open = Arc::new(AtomicUsize::new(mounts.len()));
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, bool)>();
+    let mut started = 0usize;
+    for (index, ((mp, stop), named)) in mounts.iter().zip(&named).enumerate() {
+        let worker = UnmountWorker {
+            index,
+            mp: mp.clone(),
+            stop: stop.clone(),
+            named: Arc::clone(named),
+            ops: ops.clone(),
+            clock: Arc::clone(clock),
+            deadline,
+            bound,
+            poll: times.poll,
+            tx: tx.clone(),
+            open: Arc::clone(&open),
+            done: Arc::clone(&done),
+        };
+        started += usize::from(ticks.spawn_loop("slicefs-signal-unmount", move |signal| worker.run(signal)).is_ok());
+    }
+    drop(tx);
+    // A worker that cannot start never reports: its mount ends at the bound.
+    if started > 0 {
+        done.wait(time_left(&**clock, bound));
+    }
+    ticks.stop();
+    let mut unmounted = vec![false; mounts.len()];
+    for (index, ok) in rx.try_iter() {
+        if let Some(u) = unmounted.get_mut(index) {
+            *u |= ok;
+        }
+    }
+    let mut late = Vec::new();
+    for (((mp, stop), named), unmounted) in mounts.into_iter().zip(&named).zip(unmounted) {
+        if !unmounted {
+            name_late(named, &*ops.late, &mp);
+            stop.stop();
+            late.push(mp);
+        }
+    }
+    late
+}
+
+/// Calls `late` for `mp` when `named` is not set yet, and sets it. The lock
+/// is held over the call, so a session stop after this comes after the line.
+#[allow(dead_code, reason = "the signal wiring of plan 64-01 task 2 uses it")]
+fn name_late(named: &Mutex<bool>, late: &(dyn Fn(&Path) + Send + Sync), mp: &Path) {
+    let mut named = named.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !*named {
+        late(mp);
+        *named = true;
+    }
+}
+
+/// The worker of one mount in [`stop_all`]. It owns all that it uses, as it
+/// can run on after `stop_all` returned (an unmount that did not return).
+#[allow(dead_code, reason = "the signal wiring of plan 64-01 task 2 uses it")]
+struct UnmountWorker {
+    index: usize,
+    mp: PathBuf,
+    stop: SessionStop,
+    named: Arc<Mutex<bool>>,
+    ops: StopOps,
+    clock: Arc<dyn Clock>,
+    deadline: Duration,
+    bound: Duration,
+    poll: Duration,
+    tx: std::sync::mpsc::Sender<(usize, bool)>,
+    open: Arc<AtomicUsize>,
+    done: Arc<StopSignal>,
+}
+
+#[allow(dead_code, reason = "the signal wiring of plan 64-01 task 2 uses it")]
+impl UnmountWorker {
+    /// The unmount, tried again on `signal` until the deadline; then the end
+    /// step of a late mount; then the report.
+    fn run(self, signal: &StopSignal) {
+        let left = || time_left(&*self.clock, self.deadline);
+        let unmounted = loop {
+            if (self.ops.unmount)(&self.mp, &left) {
+                self.stop.stop();
+                break true;
+            }
+            if left().is_zero() || signal.wait(self.poll.min(left())) {
+                break false;
+            }
+        };
+        if !unmounted {
+            name_late(&self.named, &*self.ops.late, &self.mp);
+            self.stop.stop();
+            (self.ops.force)(&self.mp, &|| time_left(&*self.clock, self.bound));
+        }
+        // An error: the stop thread has returned and takes no report.
+        let _ = self.tx.send((self.index, unmounted));
+        if self.open.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.done.stop();
+        }
+    }
 }
 
 /// WR-05 of the Phase 60 review: the thread that watches the client process
@@ -1184,6 +1363,103 @@ mod tests {
         end(c);
         end(b);
         end(a);
+    }
+
+    /// The times of the stop tests: the limit 5 s, a try every 200 ms, 2 s
+    /// for the step after the limit.
+    const TIMES: StopTimes = StopTimes { limit: Duration::from_secs(5), poll: Duration::from_millis(200), force: Duration::from_secs(2) };
+
+    /// What the fake steps of a stop did, with the clock time of each call.
+    #[derive(Default)]
+    struct Calls {
+        /// The mount point, the clock time and `left()` of each unmount.
+        unmount: Mutex<Vec<(PathBuf, Duration, Duration)>>,
+        /// The mount point of each late call, and whether its session stop
+        /// was already set at that call.
+        late: Mutex<Vec<(PathBuf, bool)>>,
+        /// The mount point, the clock time and `left()` of each force.
+        force: Mutex<Vec<(PathBuf, Duration, Duration)>>,
+    }
+
+    /// The mount points /m/a, /m/b and /m/c, each with a new session stop.
+    fn three_mounts() -> Vec<(PathBuf, SessionStop)> {
+        ["/m/a", "/m/b", "/m/c"].into_iter().map(|mp| (PathBuf::from(mp), SessionStop::new().unwrap())).collect()
+    }
+
+    /// Fake steps that record each call in `calls`; `unmount(mp, now)` gives
+    /// the result of an unmount at clock time `now`.
+    fn fake_ops(
+        clock: &Arc<storage_engine::ManualClock>,
+        mounts: &[(PathBuf, SessionStop)],
+        calls: &Arc<Calls>,
+        unmount: impl Fn(&Path, Duration) -> bool + Send + Sync + 'static,
+    ) -> StopOps {
+        let (c1, c2) = (clock.clone(), clock.clone());
+        let (k1, k2, k3) = (Arc::clone(calls), Arc::clone(calls), Arc::clone(calls));
+        let stops = mounts.to_vec();
+        StopOps {
+            unmount: Arc::new(move |mp, left| {
+                let now = c1.now();
+                k1.unmount.lock().unwrap().push((mp.to_path_buf(), now, left()));
+                unmount(mp, now)
+            }),
+            force: Arc::new(move |mp, left| k2.force.lock().unwrap().push((mp.to_path_buf(), c2.now(), left()))),
+            late: Arc::new(move |mp| {
+                let set = stops.iter().any(|(p, s)| p == mp && s.is_stopped());
+                k3.late.lock().unwrap().push((mp.to_path_buf(), set));
+            }),
+        }
+    }
+
+    /// `stop_all` of `mounts` on `clock` in `drive`; the late mount points
+    /// and the clock time at the return.
+    fn drive_stop(clock: &Arc<storage_engine::ManualClock>, mounts: &[(PathBuf, SessionStop)], ops: &StopOps) -> (Vec<PathBuf>, Duration) {
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        clock.drive(Duration::from_millis(100), Duration::from_secs(60), || {
+            let late = stop_all(mounts.to_vec(), ops, &dyn_clock, TIMES);
+            (late, dyn_clock.now())
+        })
+    }
+
+    /// D-01, D-04, D-05 of Phase 64: the mounts that unmount get their
+    /// session stop at once; the busy mount /m/b is tried again until the
+    /// limit, then named, then stopped, then forced.
+    #[test]
+    fn the_healthy_mounts_stop_at_once_and_a_busy_one_at_the_limit() {
+        let clock = storage_engine::ManualClock::new();
+        let mounts = three_mounts();
+        let calls = Arc::new(Calls::default());
+        let ops = fake_ops(&clock, &mounts, &calls, |mp, _| mp != Path::new("/m/b"));
+        let (late, back) = drive_stop(&clock, &mounts, &ops);
+        let b = PathBuf::from("/m/b");
+        assert_eq!(late, vec![b.clone()], "only b is late");
+        assert_eq!(*calls.late.lock().unwrap(), vec![(b.clone(), false)], "b is named once, before its session stop");
+        assert!(mounts.iter().all(|(_, s)| s.is_stopped()), "each session is stopped");
+        let unmounts = calls.unmount.lock().unwrap().clone();
+        for mp in ["/m/a", "/m/c"] {
+            let first = unmounts.iter().find(|(p, ..)| p == Path::new(mp)).expect("an unmount");
+            assert_eq!(first.1, Duration::ZERO, "the unmount of {mp} is at once");
+        }
+        assert!(unmounts.iter().filter(|(p, ..)| *p == b).count() > 1, "the busy mount is tried again");
+        let force = calls.force.lock().unwrap().clone();
+        assert_eq!(force.len(), 1, "one force: {force:?}");
+        assert_eq!(force[0].0, b, "the force is for b");
+        assert!(force[0].1 >= TIMES.limit, "the force is at the limit or later: {:?}", force[0].1);
+        assert!(back >= TIMES.limit && back < TIMES.limit + TIMES.force, "the stop returns after the limit and before the bound: {back:?}");
+    }
+
+    /// `time_left` gives the rest before the deadline, and zero at and after it.
+    #[test]
+    fn time_left_is_zero_after_the_deadline() {
+        let clock = storage_engine::ManualClock::new();
+        let deadline = Duration::from_secs(5);
+        assert_eq!(time_left(&*clock, deadline), deadline);
+        clock.advance(Duration::from_secs(3));
+        assert_eq!(time_left(&*clock, deadline), Duration::from_secs(2));
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(time_left(&*clock, deadline), Duration::ZERO);
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(time_left(&*clock, deadline), Duration::ZERO);
     }
 
     /// WR-03 of the Phase 60 review: while one join of branch b is in its
