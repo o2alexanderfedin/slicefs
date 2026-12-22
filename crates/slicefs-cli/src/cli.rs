@@ -212,11 +212,16 @@ pub enum Cmd {
     /// process.
     ///
     /// SIGTERM, SIGINT or SIGHUP to the store process unmounts every mount of
-    /// the store on this machine. Each mount gets a final commit. If a mount
-    /// point is busy, the process names it. The other mounts still end. A
-    /// second signal stops the process at once. The mounts that still run get
-    /// no final commit. Their write logs replay at the next mount. A signal to
-    /// a later `slicefs mount` ends only the mount of that command.
+    /// the store on this machine. Each mount gets a final commit. Each mount
+    /// has 5 s to unmount. If a mount does not unmount in that time (for
+    /// example, because a program has a file open in it), the process stops
+    /// that mount. Its FUSE session ends, and the mount still gets its final
+    /// commit. The programs with open files in that mount get I/O errors. The
+    /// key `mount.unmount_limit` or the variable `SLICEFS_MOUNT_UNMOUNT_LIMIT`
+    /// sets the time. A second signal stops the process immediately. The
+    /// mounts that still run get no final commit. Their write logs replay at
+    /// the next mount. A signal to a later `slicefs mount` ends only the mount
+    /// of that command.
     Mount {
         /// Directory to mount the filesystem at.
         mountpoint: PathBuf,
