@@ -14,7 +14,7 @@ provides:
   - the mount help, commands.md, troubleshooting.md (row F52) and README.md on signals with several mounts
 affects: [61-10, 61-13]
 actuals:
-  tokens: 15000
+  tokens: 7067
   tasks: 3
   commits: 6
 plan_head_before: 35378f68bf04c82f80269c8d496fbfe927552214
@@ -103,7 +103,7 @@ The measured range 35378f68..35f86c8e has 6 commits: the four of this plan, and 
 
 `SLICEFS_WORKERS=4 run.sh verify`: rc 0, `Workers: 4 (set)`, `RESULT verify-phases: PASS`; its FUSET-05 part (`SIGTERM-exits`, `SIGINT-exits`, `SIGHUP-exits`, `-no-writer`, `-write-kept`): ok.
 
-Docs: `docs-check.py commands` (after `--write`), both facts checks (troubleshooting 49 rows, F52 included), `pages` on troubleshooting.md, README.md and commands.md, `inbound`, `index`: ok. `grep -c '^| F52 ' docs/user/troubleshooting.facts`: 1.
+Docs: `docs-check.py selftest` (SELFTEST ok), `stale` on the changed pages of 61-04..06 (0 terms, but commands.md: 4, the same 4 as before this phase), `commands` (after `--write`), both facts checks (troubleshooting 49 rows, F52 included), `pages` on troubleshooting.md, README.md and commands.md, `inbound`, `index`: ok. `grep -c '^| F52 ' docs/user/troubleshooting.facts`: 1.
 
 ## af:plain
 

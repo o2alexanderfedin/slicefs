@@ -15,7 +15,7 @@ provides:
   - docs/user/limits.md: what a crash of the store process does
 affects: [61-05, 61-06, 61-12, 61-13]
 actuals:
-  tokens: 21000
+  tokens: 11672
   tasks: 3
   commits: 4
 plan_head_before: d2de0fb220172fcad1b7e185db5e0dc6ca84eef3
@@ -96,6 +96,8 @@ Every gc-between round: `expired 1` (the dead lease of `crash`), then the mount 
   crash-scrub: ok
 ```
 
+Note: the GC of step 6 printed `expired 0` in both rounds (`gc: freed 1 packs, 1578 bytes; ...; expired 0; ...`); the script prints only the `gc:` lines, so the Linux log does not show which step ended the dead lease of main (the remount of B may have ended it first, as the same-kernel takeover). The proof that a GC ends the dead lease before the replay is the in-process test (`expired 1` in each gc-between round). The `run.sh multi-mount` run, as the verify run below, used the working tree, which then also had the uncommitted unmount code of 61-05 Task 1.
+
 `SLICEFS_WORKERS=4 run.sh verify`: rc 0, `Workers: 4 (set)`, `RESULT verify-phases: PASS`. The run used the working tree, which then also had the uncommitted unmount code of 61-05 Task 1. `storage-inventory.sh --gate` and `time-inventory.sh --gate`: ok for the files of this plan (the two new hits of the gate at that time were the 61-05 code; 61-05 classifies them). `docs-check.py pages docs/user/limits.md`, both facts checks, `inbound`, `index`: ok.
 
 ## af:plain
@@ -113,6 +115,10 @@ Every gc-between round: `expired 1` (the dead lease of `crash`), then the mount 
 **3. Step 6 uses `--commit-interval 0` for A and B** (the plan relied on the 30 s interval and a kill "within a few seconds"). With 0 there is no timed commit, so the replay check has no timing window.
 
 **4. [Rule 1] A flake of `replay_keeps_its_lease`, seen once, fixed the same day (5418a500).** In one run of `mount:: store_host:: lease::` beside a build, the test panicked: `ManualClock::sleep: ... waited 60s of real time for the clock to reach 180s (now 21s)`. Cause: the hook made one clock sleep of 180 s; the real-time cap of a sleep counts from its start, and on the busy machine the pump moved the clock only 21 s in 60 s. The hook now waits in sleeps of 1 s (as `HostFault::halt` does). The panic also left root a in a clock wait (the test hung until killed); the test now ends its roots before it asserts (catch_unwind). After the fix, three runs of the suites under load (one beside a Docker multi-mount run) passed. No timeout or cap was raised.
+
+## Requirement
+
+MULTI-04 is marked complete at this plan: its proof (the in-process suite and the Linux run) is here. 61-13 lists it too; the owner can move the tick.
 
 ## Known Stubs
 

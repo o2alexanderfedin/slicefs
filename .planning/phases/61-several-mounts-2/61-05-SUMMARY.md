@@ -15,7 +15,7 @@ provides:
   - the unsafe review entry of unmount::runs (a gap of Phase 60)
 affects: [61-06, 61-10, 61-13]
 actuals:
-  tokens: 16000
+  tokens: 9088
   tasks: 2
   commits: 3
 plan_head_before: 5418a5000e07527809a845dc47570245cc19ffc5
@@ -55,11 +55,12 @@ metrics:
 | 1 | Wait for one mount with no --store, through the open files of the daemon | 52ae12a2 | unmount.rs, ctl.rs, cli.rs, commands.md, storage-inventory.sh |
 | fix | Review entry and count for the unsafe code of runs | 1d790c5f | docs/design/unsafe-review.md |
 | 2 | The first mount point unmounts alone on Linux; the docs | 35378f68 | multi-mount.sh, troubleshooting.md, limits.md, README.md |
+| fix | With no --store, a held mount lock gives the daemon message | 87ecfe1e | unmount.rs |
 
 ## What changed
 
 - unmount.rs: `waits` with no store looks at the open files of each daemon that `daemons` found (`open_files`: Linux `read_dir("/proc/<pid>/fd")` and `read_link`; macOS `lsof -n -P -w -p <pid> -Fn`, parsed by `lsof_names`). `lock_in` keeps only names `mount-<32 hex>.lock` in a folder named `ctl` that a process holds and whose content is the canonical mount point. The pid that has it open is `Waits::host`.
-- `wait_daemon` waits for that lock (the F22 message names the lock path when there is no store). Then it does not wait for the daemon while `serves_others`: `ctl/mounted.lock` of that folder is held and the daemon has another held mount lock of that folder open. With `--store` the behavior is as before.
+- `wait_daemon` waits for that lock (with no store, a lock still held after 30 s gives the F34 message with the pid that holds it; see deviation 5). Then it does not wait for the daemon while `serves_others`: `ctl/mounted.lock` of that folder is held and the daemon has another held mount lock of that folder open. With `--store` the behavior is as before.
 - ctl.rs: `mount_lock_body`, `is_mount_lock_name` and `is_lock_of` (O_NOFOLLOW and O_NONBLOCK, regular file, 4 KiB cap, content); `mount_lock_of` uses `is_lock_of`.
 
 ## Tests
@@ -115,7 +116,7 @@ limits.md lost only a bullet (no new text); its neighbours were in the af:plain 
 
 **4. `run.sh test` ran from a separate git worktree at 35378f68,** so the 61-06 edits in the main tree could not enter that build.
 
-**5. The F22 message names the lock path when no store is given** (the literal is unchanged and occurs one time; its row is unchanged).
+**5. [Rule 1] Fix commit 87ecfe1e (after the plan range).** The first form gave the F22 message ("still in use 30 s later") with the lock path also with no `--store`, but troubleshooting.md says that this message comes only with `--store`. Now, with no `--store`, a lock that is still held after 30 s gives the F34 message (the daemon still runs) with the pid that holds the lock. Both literals are unchanged and occur one time. `unmount::` 26 tests, clippy and both inventory gates: ok after the fix.
 
 **6. A flake of another plan seen once:** issue #744 (see the Linux part).
 
@@ -130,4 +131,4 @@ None. T-61-09 (a planted file or symlink in the fd list) is mitigated: only regu
 ## Self-Check: PASSED
 
 - Files: the ten modified files exist.
-- Commits: 52ae12a2, 1d790c5f, 35378f68 are ancestors of HEAD.
+- Commits: 52ae12a2, 1d790c5f, 35378f68, 87ecfe1e are ancestors of HEAD.
