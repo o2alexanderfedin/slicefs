@@ -14,7 +14,8 @@
 #             with status 1 and the text that names --local-dir and both values; root list with
 #             --local-dir /local2 shows both mount points; both unmount (R8 of Phase 61: the
 #             ctl/ folder of an s3:// store is in the run folder, the same for each --local-dir)
-#   gc-cut    m1 runs gc-cut.sh (R7 of Phase 61, MULTI-03) on the s3:// store of the run:
+#   gc-cut    m1 runs gc-cut.sh (R7 of Phase 61, MULTI-03) on a second, small s3:// store of
+#             the run (s3://<bucket>/gc-<run>, only the tag base), not on the store with the tree:
 #             slicefs gc in another process with --local-dir /local-gc beside two joined
 #             roots with an uncommitted sibling hit on a pack that no commit names, a
 #             read-only and a tag mount; every file reads back, scrub is clean, then GC
@@ -234,13 +235,22 @@ guest_one() {
   echo "TWO ok step=s3-one-store-process"
 }
 
-# On m1: the named proof test of E1 (R7) on the s3:// store of the run. GC_BOUND is the
-# bound of one gc call on the emulator: 60 s, about twice the longest call measured on
-# versitygw (30 s; the whole gc-cut step took 155 s).
+# On m1: the named proof test of E1 (R7) on a second s3:// store of the run, gc-<run>, with
+# only the tag base (seed.txt). The store of the run is too large for the bounds of the step:
+# a gc round reads each node of each live root, and each object that it copies, with one
+# request at a time. On the Boost tree (77655 files, 232 MB, 51 packs) the first `slicefs gc`
+# took more than 20 min on rustfs (its first round about 12 min; 2026-12-22), so each gc call
+# of the step hit its bound. GC_BOUND is the bound of one gc call on the emulator: 60 s, about
+# twice the longest call measured on versitygw with a small store (30 s; the whole gc-cut step
+# took 155 s).
 guest_gc_cut() {
   trap guest_cleanup EXIT
-  local rc=0
-  GC_STORE="$STORE" GC_ARGS="--s3-endpoint ${S3_ENDPOINT:-} --s3-path-style --s3-allow-http" GC_LOCAL=/local \
+  local rc=0 gs="s3://$BUCKET/gc-${RUN_ID:-none}"
+  rm -rf /tmp/gc-seed; mkdir -p /tmp/gc-seed; echo seed-file >/tmp/gc-seed/seed.txt
+  sl() { "$B" "${G[@]}" "$@"; }
+  seed_flow sl "$gs" /tmp/gc-seed base - >/tmp/gc-seed.log 2>&1 \
+    || { gfail gc-cut "the seed of $gs: $(tail -n 3 /tmp/gc-seed.log | tr '\n' ' ')"; return 1; }
+  GC_STORE="$gs" GC_ARGS="--s3-endpoint ${S3_ENDPOINT:-} --s3-path-style --s3-allow-http" GC_LOCAL=/local \
     GC_OTHER_LOCAL=/local-gc GC_RUN_DIR="${SLICEFS_RUN_DIR:-/tmp/slicefs-run}" GC_BOUND=60 \
     /dk/gc-cut.sh "$B" </dev/null >/tmp/gc-cut.log 2>&1 || rc=$?
   cat /tmp/gc-cut.log
