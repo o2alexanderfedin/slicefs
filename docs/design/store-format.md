@@ -24,9 +24,10 @@ layout (format 11)" below.
 - `local/` is the default journal folder (`--local-dir`): it holds the
   write log of each branch on this machine.
 - `ctl/` is the request spool of a mount (see "The request spool").
-- A store `s3://BUCKET/PREFIX` has no directory. Its journal folder, its
-  `ctl/` folder and the file of its store lock are in the folder of the
-  store in `--local-dir`.
+- A store `s3://BUCKET/PREFIX` has no directory. Its journal folder and the
+  file of its store lock are in the folder of the store in `--local-dir`.
+  Its `ctl/` folder is in the run folder of the user (the key `run_dir`, see
+  "The request spool").
 - The first line of the header is `slicefs-store 11 ...`. Every format 11
   header has the incompat flags `refs` and `engine` (`ENGINE_FLAG`, release
   word `ENGINE_RELEASE`, now `v2.5`). A header with no `engine` flag, or
@@ -145,8 +146,8 @@ a copy of a store does not copy them.
   - The store lock is a lock on the store directory. It is not a file.
 - S3 backend:
   - The folder of the store in `--local-dir`. It holds `store.lock`,
-    `scratch`, `ctl/`, and the same write log files as `local/` of a
-    directory store.
+    `scratch`, and the same write log files as `local/` of a directory store.
+  - The folder of the store in the run folder of the user. It holds `ctl/`.
 
 ### Old names
 
@@ -1023,10 +1024,18 @@ that the owner is dead.
 requests go through it. `root commit` asks a live mount to commit. A later
 `slicefs mount` of the store asks the store process to add its mount (the
 request `mount`). The other ref commands need no mount. The folder is `ctl`
-in the store directory. For a store `s3://BUCKET/PREFIX`, it is `ctl` in the
-folder of the store in `--local-dir`. All files of `ctl/` are local to one
-machine. No part of them goes into the shared store, and the store format
-does not change.
+in the store directory. For a store `s3://BUCKET/PREFIX`, the folder is
+`ctl` in a folder of the run folder of the user (the key `run_dir`; the
+default is `$XDG_STATE_HOME/slicefs`, else `$HOME/.local/state/slicefs`).
+The name of that folder is `store-` and a digest of the store location and
+of the S3 endpoint. Thus all mounts and commands of one such store on one
+machine use one `ctl/` folder, with any `--local-dir`. The journals stay in
+`--local-dir`. If there is no run folder, `ctl/` is in the folder of the
+store in `--local-dir`, as in v2.7.0. A mount of a store at a URL also
+examines the `ctl/` folder of that old place. If a mount of an older release
+holds `server.lock` or `mounted.lock` there, SliceFS refuses the new mount.
+All files of `ctl/` are local to one machine. No part of them goes into the
+shared store, and the store format does not change.
 
 - A writable mount, and a mount of a tag or a pin of a store that this
   release can write, make `ctl/` with mode 0700, or set that mode. A `ctl`
@@ -1036,8 +1045,9 @@ does not change.
   `slicefs mount` starts no second store process. It sends the request
   `mount`. The first mount (the store process) removes every file in `ctl/`,
   with these exceptions: the regular files `server.lock` and `mounted.lock`,
-  the lock files and records of live mounts, and each `mount-<id>.end` that
-  is less than one hour old (its client can still read it). Then it takes
+  the lock files, the records and the ref links of live mounts, and each
+  `mount-<id>.end` that is less than one hour old (its client can still read
+  it). Then it takes
   the two locks as exclusive locks. The open of a lock file follows no
   symlink.
 - The store process holds `ctl/mounted.lock` from its start to the end of
@@ -1088,8 +1098,21 @@ does not change.
   content of the file is the canonical mount point. `<id>` is the 32 hex
   digits of the mount ID, the same as in the record `mount-<id>.json`.
   `unmount --store` waits until this lock is free. A `--read-only` mount
-  with no store process also holds one, with its record, thus the GC guard
-  counts it.
+  with no store process also holds one, with its record. Thus `slicefs root
+  list` and `slicefs report` of this machine see it.
+- `ctl/mount-<id>.ref`: the ref of the mount, for `slicefs root list` of
+  this machine. Each mount that holds `mount-<id>.lock` writes this file
+  after its start. It writes the file before the mounted line or before the
+  answer to its join. The file is JSON with `schema` 1, `ref_id` (the ID of
+  the ref, or `null` if the note of the ref cannot be read), `engine_name`,
+  `kind` (`branch`, `tag`, `pin` or `temp`) and `access` (`read-write` or
+  `read-only`). The mount writes a new temporary file with mode 0600. Then it
+  renames that file. The first mount of a new store process keeps the file of
+  a live mount and removes all other `.ref` files. At its end, a mount
+  removes the file before it frees its lock. A reader does not follow a
+  symlink and reads a maximum of 64 KiB. It uses the file only while the lock
+  of the mount is held. The record `mount-<id>.json` does not name a ref, and
+  the store format does not change.
 - `ctl/mount-<id>.end`: when a joined mount ends, the store process writes
   the lines and the error of its end into this file. Then it frees the lock.
   The client that waits reads the file, prints the lines and removes the

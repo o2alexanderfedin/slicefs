@@ -27,6 +27,7 @@ The mount writes to the branch of this host (see [Words on these pages](README.m
 $ slicefs mount --store ./store ./mnt
 Workers: 4 (default)
 Allocator: mmap threshold 131072 bytes (fixed)
+...
 Compression of new data: zstd level 3.
 ...
 SliceFS mounted at ./mnt
@@ -69,9 +70,9 @@ SliceFS Store Statistics
 ========================
 Logical bytes    : 1.12 MiB (1177790 bytes)
 Unique content   : 575.09 KiB (588895 bytes) (each distinct file content once)
-CAS bytes        : 68.23 KiB (69872 bytes) (3 packs)
+CAS bytes        : 68.80 KiB (70454 bytes) (4 packs)
 File dedup ratio : 2.00x (logical / unique content; whole-file duplicates)
-Overall ratio    : 16.86x (logical / CAS bytes; block dedup and format cost included)
+Overall ratio    : 16.72x (logical / CAS bytes; block dedup and format cost included)
 Content sharing  : 0 unique, 1 shared by 2, 0 shared by 3+
 Mounted          : no
 Store format     : 11

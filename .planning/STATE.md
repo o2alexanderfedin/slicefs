@@ -3,19 +3,19 @@ gsd_state_version: "1.0"
 milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 61
-current_phase_name: "Several mounts, part 2"
-current_plan: 0
-status: planning
-stopped_at: Phase 60 merged (#742)
-last_updated: "2026-12-21T08:26:40.170Z"
-last_activity: 2026-12-21
-last_activity_desc: "Phase 60 merged into develop (#742, 392f8fd6); #741 closed"
-state_head: 82d7548a2e996ebffd4f25bfedc1be10cef3193f
+current_phase_name: Several mounts, part 2
+current_plan: 13
+status: executing
+stopped_at: Completed 61-13-PLAN.md
+last_updated: "2026-12-22T05:42:01.589Z"
+last_activity: 2026-12-22
+last_activity_desc: "61-03 done: one collector per store process (R3)"
+state_head: bd35f5c89e2a3824ea197c595272d47668a4ed38
 progress:
   total_phases: 6
   completed_phases: 5
-  total_plans: 33
-  completed_plans: 33
+  total_plans: 46
+  completed_plans: 46
   percent: 83
 ---
 
@@ -30,11 +30,11 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 
 ## Current Position
 
-Phase: 60 (Several mounts, part 1) — EXECUTING
-Current Plan: 8
-Total Plans in Phase: 8
-Status: 60-01 done (ctl protocol); 60-02 done (store process tracer: StoreHost, start_in, role choice, joined client; run.sh multi-mount PASS, run.sh smoke exit 0); 60-03 done (join contract: start/end lines, D3 store options, --read-only joins, races, older release, host checks, unmount --store of one mount; run.sh multi-mount PASS); 60-04 done (MULTI-05 registry check, D4(a) commit routing; run.sh multi-mount PASS); 60-05 done (MULTI-02 tests, GC guard, read-only mount alone counted; run.sh multi-mount PASS); 60-06 done (stored once: sibling lookup, share_dedup; run.sh multi-mount PASS); 60-07 done (macOS FSKit two roots; FSKit multi-mount script PASS on this host); 60-08 done (docs, help, gates; all 8 plans of Phase 60 executed)
-Last activity: 2026-12-21 — 60-08 done; Phase 60 plans all executed (verification next)
+Phase: 61 (Several mounts, part 2) — EXECUTING
+Current Plan: 13
+Total Plans in Phase: 13
+Status: 61-01 done (tracer: gc beside two written roots on Linux, the Phase 60 guard removed, FSKit CI steps pass on a GitHub runner); 61-02 done (model, each-step and ManualClock proof with the shared writer set); 61-03 done (one collector per store process, GC beside writing roots on the ManualClock); 61-04..09 done; 61-10 done (exact FUSE-T server match, FSKit rounds of MULTI-06); 61-11 done (ctl/ of an s3:// store in the run folder, R8); 61-12 done (gc-cut.sh, the R7 proof on a folder store and on the S3 emulator; MULTI-03 complete); 61-13 (final gates) is next
+Last activity: 2026-12-22 — 61-12 done
 
 
 ## Performance Metrics
@@ -130,6 +130,19 @@ Last activity: 2026-12-21 — 60-08 done; Phase 60 plans all executed (verificat
 | Phase 60 P06 | 70min | 2 tasks | 9 files |
 | Phase 60 P07 | 45min | 2 tasks | 5 files |
 | Phase 60 P08 | 70min | 4 tasks | 15 files |
+| Phase 61 P01 | 24 min | 3 tasks | 11 files |
+| Phase 61 P02 | 39 min | 3 tasks | 6 files |
+| Phase 61 P03 | 12 min | 2 tasks | 5 files |
+| Phase 61 P04 | 56 min | 3 tasks | 7 files |
+| Phase 61 P05 | 35 min | 2 tasks | 10 files |
+| Phase 61 P06 | 40 min | 3 tasks | 10 files |
+| Phase 61 P07 | 75 min | 3 tasks | 12 files |
+| Phase 61 P08 | 35 min | 2 tasks | 8 files |
+| Phase 61 P09 | 40 min | 2 tasks | 9 files |
+| Phase 61 P10 | 75 min | 3 tasks | 6 files |
+| Phase 61 P11 | 70 min | 3 tasks | 16 files |
+| Phase 61 P12 | 95 min | 2 tasks | 3 files |
+| Phase 61 P13 | 210 min | 3 tasks | 7 files |
 
 ## Accumulated Context
 
@@ -271,6 +284,21 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 60]: 60-07: a joined root on macOS answers its client when its watcher sees the volume (MountJoiner.appear_within = 30 s; None in test hosts)
 - [Phase 60]: 60-08: F11 now documents a program that embeds SliceFS (start()) beside another mount; slicefs mount beside such a program gets F44 (does not add mounts)
 - [Phase 60]: 60-08: tests compare messages on the path /s so each format! literal occurs once (facts check)
+- [Phase 61]: 61-01: E1 applied, the engine round is the GC cut; the Phase 60 guard is removed everywhere; gc checks only readers each round
+- [Phase 61]: 61-02: engine proof of E1 with the shared writer set: sibling_run (58 hits over 12 seeds), each-step and four ManualClock cases; no engine bug
+- [Phase 61]: 61-03: one collector per store process (R3): a leaf-lock slot in StoreHost, CollectorUse RAII; the last writable root stops it before its renew thread
+- [Phase 61]: 61-04 R4: the renew thread of a branch writer starts at the branch open, before a write log replay; it is the renew thread of the root
+- [Phase 61]: 61-04: two-root crash rounds live in crash_inproc (host A two mount-lite roots on one App and fault; host B mounts each root with the real start)
+- [Phase 61]: 61-05: with no --store, unmount does not wait for a store process only while it holds ctl/mounted.lock and has another held mount lock open
+- [Phase 61]: 61-06: signals::install takes a stop function that returns the busy mount points; signals::stop_text is the one literal (row F52)
+- [Phase 61]: 61-07: the first commit of a new branch runs in start_in after Arc::new(fs), through commit_timer::commit_now, with no message
+- [Phase 61]: 61-07: the .ref ref_id comes from the note of the head; a note that does not read gives ref_id null (root list joins by engine name)
+- [Phase 61]: 61-08: root list joins a .ref link to its ref by ref ID, else by engine name; mounts sorted by printable mount point
+- [Phase 61]: 61-09: report lists a record when its own lock is held, or with no lock file while mounted.lock is held; mount.N.role first|joined|alone, unknown otherwise
+- [Phase 61]: 61-10: the FUSE-T server of a mount point is chosen by its exact last argv element (KERN_PROCARGS2 on macOS, /proc cmdline on Linux); a pid whose argv cannot be read is not chosen
+- [Phase 61]: 61-11: ctl/ of an s3:// store is <run_dir>/store-<digest of location and endpoint>/ctl; key run_dir (SLICEFS_RUN_DIR, no flag), default XDG_STATE_HOME/slicefs else HOME/.local/state/slicefs; with none the v2.7.0 place and a note; a live lock in the old place refuses
+- [Phase 61]: 61-12: R7 state made as A writes+fsyncs+deletes+commits p.bin (a pack no commit names), B writes the same bytes uncommitted (a sibling hit); packs reach the store only at a commit in this build; a test never kills a gc that cannot prove a lease dead
+- [Phase 61]: 61-13: origin/develop merged into the phase branch before the final gates
 
 ### Pending Todos
 
@@ -364,8 +392,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-21T08:26:39.234Z
-Stopped at: Completed 60-08-PLAN.md
+Last session: 2026-12-22T05:41:59.869Z
+Stopped at: Completed 61-13-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

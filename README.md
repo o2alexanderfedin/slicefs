@@ -182,11 +182,11 @@ $ slicefs pin add ./store --ref v1 --name keep-v1 --ttl 7d
 $ slicefs root clone ./store v1 --name dev
 01a2623b-338e-7a46-a883-4bcc64f7b2eb
 $ slicefs root list ./store
-ID          KIND    NAME     TARGET        PARENT        CREATED               EXPIRES               WRITER  FLAGS  PROPS
-01a2623b2   branch  main     abc4245b94eb  -             2026-12-10T23:12:55Z  -                     -       -      -
-01a2623b31  tag     v1       abc4245b94eb  01a2623b2fe2  2026-12-10T23:12:56Z  -                     -       -      -
-01a2623b32  pin     keep-v1  abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  2026-12-17T23:12:56Z  -       -      -
-01a2623b33  branch  dev      abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  -                     -       -      -
+ID          KIND    NAME     TARGET        PARENT        CREATED               EXPIRES               WRITER  FLAGS  MOUNT  PROPS
+01a2623b2   branch  main     abc4245b94eb  -             2026-12-10T23:12:55Z  -                     -       -      -      -
+01a2623b31  tag     v1       abc4245b94eb  01a2623b2fe2  2026-12-10T23:12:56Z  -                     -       -      -      -
+01a2623b32  pin     keep-v1  abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  2026-12-17T23:12:56Z  -       -      -      -
+01a2623b33  branch  dev      abc4245b94eb  01a2623b3169  2026-12-10T23:12:56Z  -                     -       -      -      -
 $ slicefs gc ./store
 expiry: no ended ref
 gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0; skipped 0

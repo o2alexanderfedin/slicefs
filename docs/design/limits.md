@@ -103,30 +103,31 @@ and the collector is in [storage-many-writers.md](storage-many-writers.md).
   `ctl/mount-<id>.lock`. A branch has one writable mount. The first mount
   sets the options of the whole store. A `--read-only` mount joins a store
   process that runs. With no store process, it runs alone in its own
-  process. It then holds its own `ctl/mount-<id>.lock` and record, thus the
-  GC guard counts it. A mount of a store that this release can only read (an
+  process. It then holds its own `ctl/mount-<id>.lock` and record. Thus
+  `slicefs root list` and `slicefs report` of this machine see it. A mount
+  of a store that this release can only read (an
   unknown `ro_compat` flag) makes no `ctl/` folder. It holds the store lock
   shared, so many such mounts can run together. On a file system with no
   `flock`, there is no lock.
-- **No GC beside two roots (interim).** `ctl::roots_here` counts the live
-  `ctl/mount-<id>.lock` files. While `ctl/mounted.lock` is held, it also
-  counts the records `ctl/mount-<id>.json`. When the count is more than one,
-  the timer of each root skips its GC round, and `slicefs gc` is refused.
-  The check runs again each `Tuning::poll` (2 s) while a round runs. When
-  the check fails, the round stops at its next safe point, and the store
-  stays whole. A join counts from the time that the store process accepts
-  it. GC is also refused when the count is not possible: `ctl/` cannot be
-  listed, a lock file in it cannot be opened or probed, or the file system
-  of `ctl/` has no `flock`. When there is no `ctl/` folder, the count is
-  zero, because each mount makes the folder before it serves. For a store at
-  a URL, `ctl/` is in the folder of `--local-dir`. Thus `slicefs gc` must use
-  the same `--local-dir` as the mounts of the store on this machine. The
-  count is local to one machine.
-- **Stored once after the data is durable.** The writers of the roots of one
-  store in one process find the durable packs of each other (the sibling
+- **GC beside all mounts.** The collector round of the store engine is the
+  cut (one consistent view) of all writers of the store, on this machine and
+  on other machines. The cut includes the leases of the writers, the holds of
+  tag and pin mounts, and the branch heads (see
+  [storage-many-writers.md](storage-many-writers.md#collect), section
+  "Collect"). The timer of a mount (`--gc-interval`) and `slicefs gc` run
+  their rounds while roots are mounted and write data. A round frees nothing
+  that a mounted root uses, and no root stops during a round. The only local
+  check is the readers check. This check runs before each round, and at each
+  `Tuning::poll` (2 s) while a round runs. It looks for a reader of this
+  machine that holds the store lock (a mount of a store that this release
+  can only read, or `rehash`). If the check finds one, the round stops at its
+  next safe point, and the store stays whole.
+- **Stored once after the commit.** The writers of the roots of one
+  store in one process find the packs of each other in the store (the sibling
   lookup of the store engine). A pack that is still in the memory of a
-  writer gives no hit. Thus a file that two roots write at the same time can
-  be stored two times. The collector removes the copy later.
+  writer gives no hit. An `fsync` syncs only the write log. It puts no data
+  into a pack. Thus a file that two roots write before the first root
+  commits it can be stored two times. The collector removes the copy later.
 - **One writer of a branch on all machines.** The lease of the writer is in
   the branch record. A second writer of the same branch gets `BranchBusy`.
   Two branches share no value, so their writers on other machines never wait

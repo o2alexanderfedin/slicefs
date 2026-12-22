@@ -3,7 +3,7 @@
 //! `MODEL_SEED=n` runs one seed and prints its calls. `MODEL_RUNS=n` sets how
 //! many seeds run.
 
-use storage_engine::conformance::model::{index_run, random_run, rates_of};
+use storage_engine::conformance::model::{index_run, random_run, rates_of, sibling_run};
 
 fn var(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.parse().ok()
@@ -82,4 +82,44 @@ fn the_store_index_loses_nothing_and_pins_nothing() {
     println!("index seeds 0..{runs}: {deltas} deltas, {builds} builds, {merged} deltas merged");
     assert!(bad.is_empty(), "seeds {bad:?}");
     assert!(deltas > 0 && builds > 0 && merged > 0, "{deltas} deltas, {builds} builds, {merged} merged");
+}
+
+/// E1 of Phase 61: two branch writers of one store process share one sibling
+/// set (cross-root dedup of the roots of a store process), beside tag
+/// writers, another branch writer, collectors, readers and the deleter, with
+/// the faults of each seed. Nothing published is lost, and nothing live is
+/// deleted. Over the seeds, commits name packs of the other writer of the
+/// process (the sibling lookup ran); else the runs prove nothing.
+/// `MODEL_SEED=n` runs one seed and prints its calls.
+#[test]
+fn nothing_published_is_lost_with_sibling_hits() {
+    if let Some(seed) = var("MODEL_SEED") {
+        let (wrong, sim, log) = sibling_run(seed, rates_of(seed));
+        sim.trace().iter().for_each(|l| println!("{l}"));
+        println!("seed {seed}: {} sibling hits", log.sibling_hits);
+        assert!(wrong.is_empty(), "seed {seed}: {wrong:#?}");
+        return;
+    }
+    let runs = var("MODEL_RUNS").unwrap_or(12);
+    let first = var("MODEL_FIRST").unwrap_or(0);
+    let (mut hits, mut published, mut rounds, mut removed) = (0, 0, 0, 0);
+    let mut bad = Vec::new();
+    for seed in first..first + runs {
+        let (wrong, _, log) = sibling_run(seed, rates_of(seed));
+        hits += log.sibling_hits;
+        published += log.published;
+        rounds += log.rounds;
+        removed += log.removed;
+        if !wrong.is_empty() {
+            println!("sibling seed {seed}: {wrong:#?}");
+            bad.push(seed);
+            if bad.len() >= 5 {
+                break;
+            }
+        }
+    }
+    println!("sibling seeds {first}..{}: {hits} sibling hits, {published} published, {rounds} rounds, {removed} packs removed", first + runs);
+    assert!(bad.is_empty(), "seeds {bad:?}");
+    assert!(hits > 0, "no commit named a pack of the other writer of its process: the sibling lookup did not run");
+    assert!(published > runs && rounds > 0 && removed > 0, "{published} published, {rounds} rounds, {removed} removed");
 }

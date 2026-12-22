@@ -586,6 +586,7 @@ fn report_lists_a_running_mount_without_private_data() {
             assert_eq!(v["mounts"].as_array().map(Vec::len), Some(1), "{stdout}");
             assert_eq!(m["recorded"], "yes", "{stdout}");
             assert_eq!(m["access"], "read-write", "{stdout}");
+            assert_eq!(m["role"], "first", "{stdout}");
             assert!(m["fuse_options"].as_array().is_some_and(|o| o.iter().any(|w| w == "fsname=slicefs")), "{stdout}");
             assert_eq!(v["stats"]["mounted"], true, "{stdout}");
             assert_json_keys(&v, "");
@@ -596,7 +597,7 @@ fn report_lists_a_running_mount_without_private_data() {
             assert_eq!(value(&stdout, "mount.1.access"), Some("read-write"), "{stdout}");
             assert!(value(&stdout, "mount.1.fuse_options").is_some_and(|o| o.split(',').any(|w| w == "fsname=slicefs")), "{stdout}");
             assert_eq!(value(&stdout, "stats.mounted"), Some("yes"), "{stdout}");
-            for (key, want) in [("mount.1.ref_kind", "branch"), ("mount.1.workers", "3"), ("mount.1.workers_from", "set"), ("mount.1.branch", "given"), ("mount.1.local_dir", "default")] {
+            for (key, want) in [("mount.1.role", "first"), ("mount.1.ref_kind", "branch"), ("mount.1.workers", "3"), ("mount.1.workers_from", "set"), ("mount.1.branch", "given"), ("mount.1.local_dir", "default")] {
                 assert_eq!(value(&stdout, key), Some(want), "{key}:\n{stdout}");
             }
             for (key, want) in [("mount.1.backend", "fskit"), ("mount.1.fuse_t_version", "1.2.9")] {

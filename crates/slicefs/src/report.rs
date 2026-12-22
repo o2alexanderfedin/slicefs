@@ -428,9 +428,10 @@ pub struct Report {
     pub config: ConfigPart,
     pub store: StorePart,
     pub stats: StatsPart,
-    /// The mounts of the store on this machine that hold `ctl/mounted.lock`;
-    /// `None` when that lock cannot be read (text `mounts: unknown`, JSON
-    /// `null`).
+    /// The mounts of the store on this machine: each mount whose
+    /// `ctl/mount-<id>.lock` is held, and a record with no lock file while
+    /// `ctl/mounted.lock` is held (R2 of Phase 61); `None` when the locks
+    /// cannot be read (text `mounts: unknown`, JSON `null`).
     pub mounts: Option<Vec<MountEntry>>,
     /// Which mounts the list can show: always [`MOUNTS_SCOPE`] (text
     /// `mounts.scope`).
@@ -440,11 +441,12 @@ pub struct Report {
     no_store: bool,
 }
 
-/// The value of `mounts.scope`: the list has only the mounts that hold the
-/// `ctl/` lock of the store. A `--read-only` mount, a follow mount and a
-/// mount of a store that this release can only read take no lock, so the
-/// list cannot show them. On a file system with no `flock` the lock probe
-/// finds no mount either (review IN-06).
+/// The value of `mounts.scope`: the list has only the mounts that hold a
+/// lock in `ctl/` of the store: the first mount, each joined mount and a
+/// `--read-only` mount alone (its own `mount-<id>.lock`). A mount of a store
+/// that this release can only read takes no lock, so the list cannot show
+/// it. On a file system with no `flock` the lock probe finds no mount either
+/// (review IN-06).
 pub const MOUNTS_SCOPE: &str = "locked-only";
 
 /// The `slicefs.*` facts: the build of the binary.
@@ -623,6 +625,7 @@ pub struct MountEntry {
 /// output. A key that the record does not have is left out.
 pub const MOUNT_KEYS: &[&str] = &[
     "slicefs_version",
+    "role",
     "ref_kind",
     "access",
     "fuse_options",
@@ -665,6 +668,9 @@ impl MountEntry {
             RecordRead::Unreadable => return MountEntry::bare("unreadable"),
             RecordRead::UnknownSchema => return MountEntry::bare("unknown-schema"),
         };
+        // R2 of Phase 61: a record with no role (of an older build) has the
+        // role `unknown`.
+        all.entry("role").or_insert_with(|| serde_json::Value::String(UNKNOWN.to_owned()));
         let mut options = serde_json::Map::new();
         for key in MOUNT_KEYS {
             match all.remove(*key) {
@@ -684,13 +690,14 @@ impl MountEntry {
 /// value that does not fit, for example a word of a newer release, is
 /// `unknown` (review WR-05).
 fn record_value(key: &str, v: serde_json::Value) -> serde_json::Value {
-    use crate::ctl::{AccessWord, BackendWord, BranchFrom, LocalDirFrom, PoolsWord, RefKindWord, WalWord, WorkersFrom};
+    use crate::ctl::{AccessWord, BackendWord, BranchFrom, LocalDirFrom, PoolsWord, RefKindWord, RoleWord, WalWord, WorkersFrom};
     use serde_json::Value;
     /// `v` when it is a word of the enum `T`.
     fn word<T: serde::de::DeserializeOwned>(v: Value) -> Option<Value> {
         (v.is_string() && serde_json::from_value::<T>(v.clone()).is_ok()).then_some(v)
     }
     let kept = match key {
+        "role" => word::<RoleWord>(v),
         "ref_kind" => word::<RefKindWord>(v),
         "access" => word::<AccessWord>(v),
         "workers_from" => word::<WorkersFrom>(v),
@@ -1023,11 +1030,16 @@ fn round2(x: f64) -> f64 {
     (x * 100.0).round() / 100.0
 }
 
-/// The mounts part: the probe of `ctl/mounted.lock` (one shared try, no
-/// wait), the records of `ctl/`, then the probe again. `None` when the lock
-/// or the folder cannot be read. A held lock with no record is one mount
-/// with `recorded: none` (starting, ending, an older release, or a failed
-/// record write). The report never waits on a mount.
+/// The mounts part (R2 of Phase 61): the probes of `ctl/mounted.lock` and
+/// of the `ctl/mount-<id>.lock` files (one shared try each, no wait), the
+/// records of `ctl/`, then the probes again. A mount is listed when its own
+/// lock is held (the first mount, a joined mount, a `--read-only` mount
+/// alone), or when its record has no lock file while `mounted.lock` is held
+/// (a bare start of a program that embeds SliceFS). A held lock with no
+/// record is one mount with `recorded: none` (starting, ending, an older
+/// release, or a failed record write). `None` when a lock or the folder
+/// cannot be read. The report never waits on a mount, and never reads a lock
+/// body or a ref link (no path, no ref name).
 fn mounts_part(places: &impl HostPlaces, store: &Path) -> Option<Vec<MountEntry>> {
     mounts_part_with(places, store, &mut || {})
 }
@@ -1036,25 +1048,37 @@ fn mounts_part(places: &impl HostPlaces, store: &Path) -> Option<Vec<MountEntry>
 /// listing (a test ends a mount there).
 fn mounts_part_with(places: &impl HostPlaces, store: &Path, between: &mut dyn FnMut()) -> Option<Vec<MountEntry>> {
     use crate::ctl::Server;
-    // A probe: `Some(true)` live, `Some(false)` no mount, `None` unknown.
+    // A probe: `Some(true)` live, `Some(false)` no store process, `None` unknown.
     let live = || match crate::ctl::mount_probe(places, store) {
         Server::Live => Some(true),
         Server::Absent => Some(false),
         Server::Unknown(_) => None,
     };
-    if !live()? {
+    let own = || crate::ctl::live_mount_locks(places, store).ok();
+    if !live()? && own()?.is_empty() {
         return Some(Vec::new());
     }
     between();
-    let records = crate::ctl::mount_records(places, store).ok()?;
-    // Review WR-06: nothing holds the lock between the probe and the
-    // listing. A stop removes its record, then frees the lock: a mount that
-    // ended in between shows no record and a free lock now, so it is no
+    let records = crate::ctl::mount_records_by_id(places, store).ok()?;
+    let lock_files = crate::ctl::mount_lock_ids(places, store).ok()?;
+    // Review WR-06: nothing holds the locks between the probe and the
+    // listing. A stop removes its record, then frees its lock: a mount that
+    // ended in between shows no record or a free lock now, so it is no
     // mount, not a mount with no record.
-    if !live()? {
-        return Some(Vec::new());
+    let (process, mut held) = (live()?, own()?);
+    held.sort();
+    let recorded: Vec<String> = records.iter().map(|(id, _)| id.clone()).collect();
+    let mut entries: Vec<MountEntry> = records
+        .into_iter()
+        .filter(|(id, _)| held.contains(id) || (process && !lock_files.contains(id)))
+        .map(|(_, read)| MountEntry::of(read))
+        .collect();
+    // A held lock of a mount with no record.
+    entries.extend(held.iter().filter(|id| !recorded.contains(id)).map(|_| MountEntry::bare("none")));
+    if entries.is_empty() && process {
+        entries.push(MountEntry::bare("none"));
     }
-    Some(if records.is_empty() { vec![MountEntry::bare("none")] } else { records.into_iter().map(MountEntry::of).collect() })
+    Some(entries)
 }
 
 /// The text lines of a report.
@@ -1413,6 +1437,82 @@ mod tests {
         drop(prepared);
     }
 
+    /// The text of the mounts part of the store `store`.
+    fn mounts_text_of(store: &Path) -> String {
+        let r = Report { mounts: mounts_part(&app(), store), mounts_scope: MOUNTS_SCOPE, ..Report::default() };
+        let mut t = Text::default();
+        mounts_text(&mut t, &r);
+        t.0
+    }
+
+    /// The record `rec` of the mount `id` in the `ctl/` folder `dir`.
+    fn record_as(dir: &Path, n: char, rec: &crate::ctl::MountRecord) -> String {
+        let id = n.to_string().repeat(32);
+        crate::ctl::write_mount_record_as(dir, &id, rec).unwrap();
+        id
+    }
+
+    /// R2 of Phase 61 (MULTI-08): the list has each record whose own
+    /// `mount-<id>.lock` is held, also with no `mounted.lock` (a read-only
+    /// mount alone, role `alone`); a record whose lock is free is not listed;
+    /// a record with no lock file counts only while `mounted.lock` is held (a
+    /// bare start, role `first`). A joined record has its role and its run
+    /// facts. A role word of another build, or no role, is `unknown`.
+    #[test]
+    fn each_mount_with_a_live_lock_is_listed_with_its_role() {
+        use crate::ctl::{MountRecord, RoleWord, WorkersFrom};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = tmp.path();
+        let dir = crate::ctl::ensure_dir(&app(), store).unwrap();
+        // A read-only mount alone (no store process) and a mount whose
+        // process ended with no release (a free lock).
+        let alone = MountRecord { role: RoleWord::Alone, access: crate::ctl::AccessWord::ReadOnly, ..MountRecord::sample() };
+        let a = record_as(&dir, '1', &alone);
+        let lock_a = crate::ctl::take_mount_lock(&app(), store, &a, Path::new("/m/ro")).unwrap();
+        let gone = record_as(&dir, '2', &MountRecord { role: RoleWord::Joined, ..MountRecord::sample() });
+        drop(crate::ctl::take_mount_lock(&app(), store, &gone, Path::new("/m/gone")).unwrap());
+        let text = mounts_text_of(store);
+        assert!(text.starts_with("mounts: 1\nmounts.scope: locked-only\nmount.1.recorded: yes\n"), "{text}");
+        assert!(text.lines().any(|l| l == "mount.1.role: alone"), "{text}");
+        // A store process: its first mount, a joined mount with the run
+        // facts, and a bare start (a record with no lock file).
+        let (_, _server, mounted) = crate::ctl::prepare(&app(), store).unwrap().into_parts();
+        let first = record_as(&dir, '3', &MountRecord::sample());
+        let lock_first = crate::ctl::take_mount_lock(&app(), store, &first, Path::new("/m/a")).unwrap();
+        let joined = MountRecord { role: RoleWord::Joined, workers: Some(4), workers_from: Some(WorkersFrom::Default), ..MountRecord::sample() };
+        let j = record_as(&dir, '4', &joined);
+        let lock_j = crate::ctl::take_mount_lock(&app(), store, &j, Path::new("/m/b")).unwrap();
+        record_as(&dir, '5', &MountRecord::sample());
+        let text = mounts_text_of(store);
+        let roles: Vec<&str> = text.lines().filter(|l| l.ends_with("role: first") || l.ends_with("role: joined") || l.ends_with("role: alone")).collect();
+        assert_eq!(roles, ["mount.1.role: alone", "mount.2.role: first", "mount.3.role: joined", "mount.4.role: first"], "{text}");
+        assert!(text.lines().any(|l| l == "mounts: 4") && text.lines().any(|l| l == "mount.3.workers: 4"), "{text}");
+        // The order of a stop: the record, then the lock. A mount that ends
+        // between the probe and the listing is no mount.
+        let mut lock_j = Some(lock_j);
+        let mut stop = || {
+            crate::ctl::remove_mount_record(&dir.join(format!("mount-{j}.json")));
+            lock_j.take().unwrap().release();
+        };
+        let list = mounts_part_with(&app(), store, &mut stop).unwrap();
+        assert_eq!(list.len(), 3, "the joined mount ended during the listing");
+        // A role word of another build, and a record with no role.
+        let mut odd = serde_json::to_value(MountRecord::sample()).unwrap();
+        odd["role"] = serde_json::json!("helper");
+        std::fs::write(dir.join(format!("mount-{}.json", "6".repeat(32))), serde_json::to_vec(&odd).unwrap()).unwrap();
+        odd.as_object_mut().unwrap().remove("role");
+        std::fs::write(dir.join(format!("mount-{}.json", "7".repeat(32))), serde_json::to_vec(&odd).unwrap()).unwrap();
+        let text = mounts_text_of(store);
+        assert!(text.lines().any(|l| l == "mount.4.role: unknown") && text.lines().any(|l| l == "mount.5.role: unknown"), "{text}");
+        // No path in the text or the JSON.
+        assert!(!text.contains("/m/"), "{text}");
+        let json = render_json(&Report { mounts: mounts_part(&app(), store), mounts_scope: MOUNTS_SCOPE, ..Report::default() });
+        assert!(!json.contains("/m/"), "{json}");
+        lock_first.release();
+        lock_a.release();
+        drop(mounted);
+    }
+
     /// PD-05 list form (Phases 60 and 61): two records under a held lock
     /// give `mounts: 2` with every key of each, in the order of
     /// [`MOUNT_KEYS`]; the same files with a free lock are stale and give
@@ -1442,7 +1542,7 @@ mod tests {
         want.extend(MOUNT_KEYS.iter().filter(|k| !matches!(**k, "workers" | "workers_from" | "backend" | "fuse_t_version")).map(|k| format!("mount.2.{k}")));
         want.push("mount.3.recorded".to_owned());
         assert_eq!(keys, want, "{}", t.0);
-        assert_eq!(MOUNT_KEYS.len(), 24, "the mount key list of the plan");
+        assert_eq!(MOUNT_KEYS.len(), 25, "the mount key list of the plans (61-09 added role)");
         for line in ["mounts: 3", "mount.1.workers: 4", "mount.1.workers_from: set", "mount.1.backend: fskit", "mount.1.fuse_t_version: 1.2.9", "mount.1.ref_kind: branch", "mount.1.access: read-write", "mount.1.fuse_options: fsname=slicefs,default_permissions", "mount.1.allow_other: no", "mount.1.wal_strategy: per-op", "mount.1.zstd_level: 3", "mount.1.branch: given", "mount.1.local_dir: default", "mount.1.pools: default", "mount.3.recorded: unreadable"] {
             assert!(t.0.lines().any(|l| l == line), "no {line:?} in:\n{}", t.0);
         }
@@ -1582,7 +1682,8 @@ mod tests {
         let older = serde_json::json!({ "schema": 1, "slicefs_version": "2.7.0", "ref_kind": "branch", "access": "read-write", "allow_other": false });
         let e = MountEntry::of(recorded(older));
         assert_eq!(e.recorded, "yes");
-        assert_eq!(serde_json::Value::Object(e.options), serde_json::json!({ "slicefs_version": "2.7.0", "ref_kind": "branch", "access": "read-write", "allow_other": false }));
+        // R2 of Phase 61: a record with no role has the role `unknown`.
+        assert_eq!(serde_json::Value::Object(e.options), serde_json::json!({ "slicefs_version": "2.7.0", "role": "unknown", "ref_kind": "branch", "access": "read-write", "allow_other": false }));
         // Newer: an unknown field, new words, a value of another type.
         let mut newer = serde_json::to_value(crate::ctl::MountRecord::sample()).unwrap();
         newer["wal_strategy"] = "group-commit".into();

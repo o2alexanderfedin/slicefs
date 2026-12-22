@@ -122,5 +122,5 @@ pub fn rm(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: &s
 pub fn list(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, json: bool) -> Result<(), Box<dyn Error>> {
     let refs = crate::open::ref_map(app, store)?;
     let infos = refs.list_all()?;
-    print_refs(&refs, &infos, |e| e.kind == RefKind::Pin, json)
+    print_refs(&refs, &infos, |e| e.kind == RefKind::Pin, &crate::roots::mounts_here(app, store), json)
 }

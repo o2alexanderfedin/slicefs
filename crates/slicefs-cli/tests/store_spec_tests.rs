@@ -21,6 +21,9 @@ fn slicefs(cwd: &Path, args: &[&str]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_slicefs"))
         .args(args)
         .current_dir(cwd)
+        // R8: the run folder of a store at a URL, never the state folder of
+        // the user.
+        .env("SLICEFS_RUN_DIR", cwd.join("run-dir"))
         .env("AWS_ACCESS_KEY_ID", "AKIAFAKEACCESSKEY0000")
         .env("AWS_SECRET_ACCESS_KEY", "fakesecretvalue/never/in/a/message")
         .env("AWS_REGION", "us-east-1")

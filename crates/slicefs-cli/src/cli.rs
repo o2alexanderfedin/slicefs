@@ -210,6 +210,13 @@ pub enum Cmd {
     /// A branch has one writable mount. When no store process of the store
     /// runs on this machine, a `--read-only` mount runs alone in its own
     /// process.
+    ///
+    /// SIGTERM, SIGINT or SIGHUP to the store process unmounts every mount of
+    /// the store on this machine. Each mount gets a final commit. If a mount
+    /// point is busy, the process names it. The other mounts still end. A
+    /// second signal stops the process at once. The mounts that still run get
+    /// no final commit. Their write logs replay at the next mount. A signal to
+    /// a later `slicefs mount` ends only the mount of that command.
     Mount {
         /// Directory to mount the filesystem at.
         mountpoint: PathBuf,
@@ -259,9 +266,10 @@ pub enum Cmd {
         #[arg(long, value_name = "SECS", default_value_t = crate::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS, value_parser = parse_secs)]
         commit_interval: u64,
         /// Run the engine collector in a thread of the mount every SECS
-        /// seconds (0: off). A round does what `slicefs gc` does, and it is
-        /// skipped with a note when another collector runs. Only a mount that
-        /// writes runs it.
+        /// seconds (0: off). A round does what `slicefs gc` does. When another
+        /// collector runs, the round is skipped with a note. Only a mount that
+        /// writes runs the collector. A store process with several mounts runs one
+        /// collector thread for all of them. The first mount sets the interval.
         #[arg(long, value_name = "SECS", default_value_t = 0, value_parser = parse_secs)]
         gc_interval: u64,
         /// Compression of new file data in this mount: `zstd`, `zstd:LEVEL`
@@ -389,13 +397,13 @@ pub enum Cmd {
     Unmount {
         /// Mountpoint to unmount.
         mountpoint: PathBuf,
-        /// Path to the SliceFS store (optional). With it, the command waits
-        /// until the mount at the mount point ends. When the store process
-        /// serves other mounts of the store, the command waits for this mount
-        /// only. Give this option when other mounts of the store run. Without
-        /// it, the unmount of the first mount of the store waits for the end
-        /// of the store process. That process continues to serve the other
-        /// mounts. The command stops the wait after 30 s.
+        /// Path to the SliceFS store (optional). Without this option, the command
+        /// finds the mount of the mount point in the open files of the daemon. Then
+        /// the command waits only for the end of that mount. This is also true for
+        /// the first mount point of a store process. The store process continues to
+        /// serve the other mounts of the store. With this option, the command also
+        /// uses the pid in the lock of the store. The command stops the wait after
+        /// 30 s.
         #[arg(long)]
         store: Option<PathBuf>,
     },
@@ -600,11 +608,13 @@ pub enum Cmd {
     /// reached, or when the stats part fails, the line `stats.status` is
     /// `timeout` or `error`, and the report shows the other facts.
     ///
-    /// A `--read-only` mount is in the list of mounts while a store process
-    /// of the store runs on this machine. Some mounts are not in the list of
-    /// mounts: a `--read-only` mount alone, a follow mount alone, a mount of
-    /// a store that this release can only read, and a mount of a store on a
-    /// file system with no file locks. The line
+    /// The list of mounts shows each mount of the store on this machine that
+    /// holds its lock in `ctl/`. This includes the first mount of the store
+    /// process, each mount that joined it, and a `--read-only` mount alone.
+    /// The line `mount.N.role` is `first`, `joined` or `alone`. The report
+    /// does not name a mount point. These mounts are not in the list of
+    /// mounts: a mount of a store that this release can only read, and a
+    /// mount of a store on a file system with no file locks. The line
     /// `mounts.scope: locked-only` tells you this.
     ///
     /// With `--json`, the command prints the same facts as one JSON object.
@@ -674,11 +684,18 @@ pub enum RootCmd {
     },
 
     /// List the refs of a store: ID prefix, kind, name, target commit,
-    /// parent, creation time, expiry and mounted.
+    /// parent, creation time, expiry, mounted, and the mount points on this
+    /// machine.
+    ///
+    /// `mounted` means that a writer holds the lease of the branch. This
+    /// writer can also be on a different machine. The column MOUNT shows the
+    /// mount points of the ref on this machine. It also shows the mount of a
+    /// tag, a pin and a `--read-only` mount.
     ///
     /// Takes no lock and asks no mount: it reads the engine names, so a ref
     /// that was made a moment ago is there. With `--json` it prints one object
-    /// with `schema`, full IDs and full commit hashes.
+    /// with `schema`, full IDs and full commit hashes. Each ref has the list
+    /// `mounts` (`mountpoint` and `access`).
     List {
         /// Path to the SliceFS block store directory.
         store: PathBuf,

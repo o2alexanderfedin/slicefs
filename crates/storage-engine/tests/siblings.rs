@@ -8,14 +8,15 @@
 //! real-time watchdog.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
 use storage::{Listed, PackName, SharedPacks};
-use storage_engine::conformance::{TestRefs, node};
+use storage_engine::conformance::{TestRefs, condemned, node};
 use storage_engine::conformance::model::options;
-use storage_engine::{Clock, ManualClock, ObjectId, Reader, Siblings, Store, Writer, collect, read_table};
+use storage_engine::{Clock, CollectOptions, Collected, Commit, ManualClock, ObjectId, Reader, Siblings, Store, Writer, collect, read_table};
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -207,4 +208,244 @@ fn a_closed_writer_leaves_the_set() {
     assert_eq!(siblings.len(), 1);
     b.close().unwrap();
     assert_eq!(siblings.len(), 0);
+}
+
+// ── Collector rounds beside sibling hits (Phase 61, E1) ─────────────────────
+
+/// The step of the clock while a round runs, and the most virtual time of one
+/// round (a round can wait `expire` for a lease that does not change).
+const STEP: Duration = Duration::from_secs(1);
+const ROUND: Duration = Duration::from_secs(3600);
+/// The time between two renewals of the writers beside a round.
+const RENEW: Duration = Duration::from_secs(5);
+
+/// The options of these rounds: a grace of 30 s, so that a condemn and a
+/// doom happen inside one round, and no merge of small packs, so that a pack
+/// goes only because nothing uses it.
+fn rounds() -> CollectOptions {
+    CollectOptions { grace: Duration::from_secs(30), small_packs: usize::MAX, ..options() }
+}
+
+/// One round of the collector, driven on `clock`. Beside it, a thread that
+/// the clock tracks calls `side` every [`RENEW`] until the round has ended
+/// (the renewals of the live writers; a round waits for them).
+fn round_beside(s: &Store, clock: &ManualClock, side: &(dyn Fn() + Sync)) -> Collected {
+    let stop = AtomicBool::new(false);
+    let ended = AtomicBool::new(false);
+    let (ready, started) = mpsc::channel();
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            let _track = s.clock.track("beside the round");
+            ready.send(()).unwrap();
+            while !stop.load(Ordering::SeqCst) {
+                s.clock.sleep(RENEW);
+                side();
+            }
+            ended.store(true, Ordering::SeqCst);
+        });
+        started.recv().unwrap();
+        let done = clock.drive(STEP, ROUND, || collect(s, &TestRefs, &rounds()).unwrap());
+        stop.store(true, Ordering::SeqCst);
+        clock.advance_until(STEP, ROUND, || ended.load(Ordering::SeqCst));
+        done
+    })
+}
+
+/// Rounds beside `side` until one frees and copies nothing (at most 6).
+fn rounds_until_idle(s: &Store, clock: &ManualClock, side: &(dyn Fn() + Sync)) {
+    for _ in 0..6 {
+        let c = round_beside(s, clock, side);
+        if c.packs == 0 && c.copied == 0 && c.skipped == 0 {
+            return;
+        }
+    }
+    panic!("the rounds did not become idle");
+}
+
+/// A root over `ids` that `w` puts.
+fn root_of(w: &Writer, ids: &[ObjectId]) -> ObjectId {
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|i| (*i, 0)).collect();
+    w.put_node(&node(ids), &refs).unwrap()
+}
+
+/// B commits a root over `id`; its commit names `pack`, and B reads every
+/// object of the commit with its bytes.
+fn b_commits(s: &Store, b: &Writer, id: ObjectId, x: &[u8], pack: PackName) -> Commit {
+    let root = root_of(b, &[id]);
+    let c = b.commit(root, 1, b"").unwrap();
+    assert!(storage_engine::pack_list::commit_pack_vec(s, &c).unwrap().contains(&pack), "the commit of B names the pack of A");
+    assert_eq!(b.get(&id).unwrap(), x, "B reads X");
+    assert_eq!(b.get(&root).unwrap(), node(&[id]), "B reads its root");
+    c
+}
+
+/// A reader of the branch `b` reads every object of its head.
+fn b_reads(s: &Store, id: ObjectId, x: &[u8]) {
+    let r = Reader::open_branch(s, "b", false).unwrap();
+    assert_eq!(r.get(&r.commit().root).unwrap(), node(&[id]));
+    assert_eq!(r.get(&id).unwrap(), x, "a reader of B reads X");
+    r.close().unwrap();
+}
+
+/// (a) A puts X and writes pack P; B puts X (a hit in P, noted). A commits a
+/// root with no X, so P is below its floor and no head names it. A round
+/// condemns P before B renews; B renews (it saves P) and then commits. P
+/// stays, the commit of B names it, and B reads X.
+#[test]
+fn a_condemn_after_a_sibling_hit_keeps_the_pack() {
+    let _dog = watchdog("a_condemn_after_a_sibling_hit_keeps_the_pack", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(&m, &clock, Some(Arc::new(Siblings::default())));
+    let (a, b) = two_writers(&s);
+    let x = noise(11, 2 << 10);
+    let id = a.put(&x).unwrap();
+    a.flush().unwrap();
+    let p = packs_with(&*m, &id);
+    assert_eq!(p.len(), 1, "X is in one pack of A");
+    assert_eq!(b.put(&x).unwrap(), id);
+    let y = a.put(&noise(12, 2 << 10)).unwrap();
+    a.commit(root_of(&a, &[y]), 1, b"").unwrap();
+    let saw = AtomicBool::new(false);
+    let side = || {
+        if condemned(&s).unwrap().contains(&p[0]) {
+            saw.store(true, Ordering::SeqCst);
+        }
+        a.renew().unwrap();
+        b.renew().unwrap();
+    };
+    round_beside(&s, &clock, &side);
+    assert!(saw.load(Ordering::SeqCst), "the round condemned P while B had its hit");
+    assert_eq!(packs_with(&*m, &id), p, "P stays: the lease of B saved it");
+    b_commits(&s, &b, id, &x, p[0]);
+    rounds_until_idle(&s, &clock, &side);
+    assert_eq!(packs_with(&*m, &id), p, "P stays: the head of B names it");
+    b_reads(&s, id, &x);
+    a.close().unwrap();
+    b.close().unwrap();
+}
+
+/// (b) As (a), but A ends after the hit of B: it closes (first run), or it
+/// stops to renew until its lease ends (second run: the rounds wait
+/// `expire` on the clock and end it). Rounds run until idle; then B commits.
+/// P stays while the head of B names it, and B reads X.
+#[test]
+fn the_hit_pack_stays_when_a_closes_or_dies() {
+    let _dog = watchdog("the_hit_pack_stays_when_a_closes_or_dies", LIMIT);
+    for dies in [false, true] {
+        let m = Arc::new(MemShared::new());
+        let clock = ManualClock::new();
+        let s = store(&m, &clock, Some(Arc::new(Siblings::default())));
+        let (a, b) = two_writers(&s);
+        let x = noise(21, 2 << 10);
+        let id = a.put(&x).unwrap();
+        a.flush().unwrap();
+        let p = packs_with(&*m, &id);
+        assert_eq!(b.put(&x).unwrap(), id);
+        let a = if dies {
+            Some(a)
+        } else {
+            a.close().unwrap();
+            None
+        };
+        let side = || b.renew().unwrap();
+        rounds_until_idle(&s, &clock, &side);
+        if let Some(a) = a {
+            assert!(a.renew().is_err(), "the rounds ended the lease of A");
+            drop(a);
+        }
+        assert_eq!(packs_with(&*m, &id), p, "P stays while B has its hit (dies: {dies})");
+        b_commits(&s, &b, id, &x, p[0]);
+        rounds_until_idle(&s, &clock, &side);
+        assert_eq!(packs_with(&*m, &id), p, "P stays: the head of B names it (dies: {dies})");
+        b_reads(&s, id, &x);
+        b.close().unwrap();
+    }
+}
+
+/// (c) A puts X in a commit, then commits a root with no X: P is dead. A
+/// round condemns P; B opens after the condemn and puts X: no hit in P (B
+/// read the condemned list at its open), so B writes its own copy. After the
+/// rounds P is gone, and B reads X from its own pack.
+#[test]
+fn a_writer_that_opens_after_the_condemn_gets_no_hit() {
+    let _dog = watchdog("a_writer_that_opens_after_the_condemn_gets_no_hit", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(&m, &clock, Some(Arc::new(Siblings::default())));
+    let a = Writer::open_branch(&s, "a", &mut |_, _| Ok(())).unwrap();
+    let x = noise(31, 2 << 10);
+    let id = a.put(&x).unwrap();
+    a.commit(root_of(&a, &[id]), 1, b"").unwrap();
+    let p = packs_with(&*m, &id);
+    assert_eq!(p.len(), 1, "X is in one pack of A");
+    let y = a.put(&noise(32, 2 << 10)).unwrap();
+    a.commit(root_of(&a, &[y]), 1, b"").unwrap();
+    let b: Mutex<Option<Writer>> = Mutex::new(None);
+    let side = || {
+        a.renew().unwrap();
+        let mut b = b.lock().unwrap();
+        match b.as_ref() {
+            Some(w) => w.renew().unwrap(),
+            None if condemned(&s).unwrap().contains(&p[0]) => {
+                let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+                assert_eq!(w.put(&x).unwrap(), id);
+                w.flush().unwrap();
+                *b = Some(w);
+            }
+            None => {}
+        }
+    };
+    round_beside(&s, &clock, &side);
+    let b = b.into_inner().unwrap().expect("B opened after the condemn of P");
+    let side = || {
+        a.renew().unwrap();
+        b.renew().unwrap();
+    };
+    rounds_until_idle(&s, &clock, &side);
+    let own = packs_with(&*m, &id);
+    assert_eq!(own.len(), 1, "one copy of X: the copy of B");
+    assert_ne!(own, p, "P is gone, and B wrote its own copy");
+    b_commits(&s, &b, id, &x, own[0]);
+    b_reads(&s, id, &x);
+    a.close().unwrap();
+    b.close().unwrap();
+}
+
+/// (d) A commits X (pack P); B puts X (a hit in P, noted); A deletes its
+/// file of X and commits, so P is dead for A. Rounds run before B commits: P
+/// stays (the lease of B saves it). B commits; after more rounds P still
+/// stays (the head of B names it), and B reads X.
+#[test]
+fn a_dead_pack_of_a_stays_while_b_has_a_noted_hit() {
+    let _dog = watchdog("a_dead_pack_of_a_stays_while_b_has_a_noted_hit", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(&m, &clock, Some(Arc::new(Siblings::default())));
+    let (a, b) = two_writers(&s);
+    let x = noise(41, 2 << 10);
+    let id = a.put(&x).unwrap();
+    a.commit(root_of(&a, &[id]), 1, b"").unwrap();
+    let p = packs_with(&*m, &id);
+    assert_eq!(p.len(), 1, "X is in one pack of A");
+    assert_eq!(b.put(&x).unwrap(), id);
+    let y = a.put(&noise(42, 2 << 10)).unwrap();
+    a.commit(root_of(&a, &[y]), 1, b"").unwrap();
+    let saw = AtomicBool::new(false);
+    let side = || {
+        if condemned(&s).unwrap().contains(&p[0]) {
+            saw.store(true, Ordering::SeqCst);
+        }
+        a.renew().unwrap();
+        b.renew().unwrap();
+    };
+    rounds_until_idle(&s, &clock, &side);
+    assert!(saw.load(Ordering::SeqCst), "a round condemned P, which is dead for A");
+    assert_eq!(packs_with(&*m, &id), p, "P stays: the lease of B saved it");
+    b_commits(&s, &b, id, &x, p[0]);
+    rounds_until_idle(&s, &clock, &side);
+    assert_eq!(packs_with(&*m, &id), p, "P stays: the head of B names it");
+    b_reads(&s, id, &x);
+    a.close().unwrap();
+    b.close().unwrap();
 }

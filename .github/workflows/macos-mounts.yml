@@ -91,12 +91,16 @@ jobs:
         run: scripts/macos-mount-test/report-check.sh
 
       # Phase 60 (MULTI-01): two roots of one store in one process on FSKit;
-      # the unmount of one root ends only its own FUSE-T server.
+      # the unmount of one root ends only its own FUSE-T server. Phase 61
+      # (MULTI-06, R5): a mount point with a space, the unmount of the first
+      # mount point with no --store, and SIGTERM to the store process.
       - name: Multi-mount check (fskit)
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        # Above the sum of the limits in the script, so the EXIT trap of the
-        # script unmounts before the step is stopped.
-        timeout-minutes: 8
+        # The sum of the bounded waits of the script (1400 s) and of its EXIT
+        # trap (20 s) is 1420 s, plus 0 s of build (the step runs the binary
+        # of the step "Build slicefs (release)"): 24 min, so the EXIT trap of
+        # the script unmounts before the step is stopped.
+        timeout-minutes: 24
         env:
           SLICEFS: target/release/slicefs
           WORK: ${{ runner.temp }}/work

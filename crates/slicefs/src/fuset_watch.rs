@@ -56,9 +56,11 @@ pub fn is_mounted(path: &Path) -> bool {
 
 /// PIDs of the `go-nfsv4` servers in `ps -axww -o pid=,ppid=,command=`
 /// output that are children of `parent` and whose last argument (the mount
-/// point) is one of `points`. The command lines go through the parser of
-/// [`crate::unmount::fuse_t_servers_of`].
-pub(crate) fn own_servers(ps: &str, parent: u32, points: &[String]) -> Vec<i32> {
+/// point) is one of `points`. The command lines go through
+/// [`crate::unmount::fuse_t_servers_of`], which compares the exact last
+/// argument from `argv` (the real argv: [`crate::unmount::argv_of`]), not a
+/// suffix of the command line (R5).
+pub(crate) fn own_servers(ps: &str, parent: u32, points: &[String], argv: impl Fn(i32) -> Option<Vec<Vec<u8>>>) -> Vec<i32> {
     let children: String = ps
         .lines()
         .filter_map(|line| {
@@ -69,7 +71,7 @@ pub(crate) fn own_servers(ps: &str, parent: u32, points: &[String]) -> Vec<i32> 
             (ppid.parse::<u32>().ok()? == parent).then(|| format!("{pid} {}\n", cmd.trim_start()))
         })
         .collect();
-    crate::unmount::fuse_t_servers_of(&children, points)
+    crate::unmount::fuse_t_servers_of(&children, points, argv)
 }
 
 /// Ends the `go-nfsv4` server of `path` that this process started, with
@@ -79,7 +81,7 @@ fn end_own_server(path: &Path, why: &str) {
         return;
     };
     let points = [path.to_string_lossy().into_owned()];
-    for pid in own_servers(&String::from_utf8_lossy(&out.stdout), std::process::id(), &points) {
+    for pid in own_servers(&String::from_utf8_lossy(&out.stdout), std::process::id(), &points, crate::unmount::argv_of) {
         eprintln!("[unmount-watch] {} {why}; ending FUSE-T server pid {pid}", path.display());
         crate::unmount::signal_pid(pid, libc::SIGKILL);
     }
@@ -152,24 +154,40 @@ mod tests {
     }
 
     /// Pitfall 1b: of the `go-nfsv4` servers in `ps` output, only the
-    /// children of this process whose command line ends with the mount
-    /// point are chosen: the server of another root of the same process,
-    /// and a server of another process at the same path, are kept.
+    /// children of this process whose last argument is the mount point are
+    /// chosen: the server of another root of the same process, and a server
+    /// of another process at the same path, are kept. The argv comes from a
+    /// test table here (the real one: `unmount::argv_of`).
     #[test]
     fn only_the_own_server_of_the_mount_point_is_chosen() {
         let ps = "  101    50 /usr/local/bin/go-nfsv4 -r --backend fskit /private/tmp/x/a\n\
                   102    50 /usr/local/bin/go-nfsv4 -r --backend fskit /private/tmp/x/b\n\
                   103    77 /usr/local/bin/go-nfsv4 -r --backend fskit /private/tmp/x/a\n\
-                  104    50 /bin/sleep 100 /private/tmp/x/a\n";
-        assert_eq!(own_servers(ps, 50, &["/private/tmp/x/a".to_owned()]), vec![101]);
-        assert_eq!(own_servers(ps, 50, &["/private/tmp/x/b".to_owned()]), vec![102]);
-        assert_eq!(own_servers(ps, 77, &["/private/tmp/x/a".to_owned()]), vec![103]);
-        assert!(own_servers(ps, 50, &["/private/tmp/x/c".to_owned()]).is_empty());
-        assert!(own_servers("garbage\n  12\n", 50, &["/private/tmp/x/a".to_owned()]).is_empty());
+                  104    50 /bin/sleep 100 /private/tmp/x/a\n\
+                  105    50 /usr/local/bin/go-nfsv4 -r --backend fskit /private/tmp/x/my  mount\n\
+                  106    50 /usr/local/bin/go-nfsv4 -r --backend fskit /private/tmp/x/p /private/tmp/x/b\n";
+        let last = |pid: i32| {
+            let point = match pid {
+                101 | 103 | 104 => "/private/tmp/x/a",
+                102 => "/private/tmp/x/b",
+                105 => "/private/tmp/x/my  mount",
+                106 => "/private/tmp/x/p /private/tmp/x/b",
+                _ => return None,
+            };
+            Some(vec![b"go-nfsv4".to_vec(), point.as_bytes().to_vec()])
+        };
+        let one = |p: &str| vec![p.to_owned()];
+        assert_eq!(own_servers(ps, 50, &one("/private/tmp/x/a"), last), vec![101]);
+        assert_eq!(own_servers(ps, 50, &one("/private/tmp/x/b"), last), vec![102]);
+        assert_eq!(own_servers(ps, 77, &one("/private/tmp/x/a"), last), vec![103]);
+        assert!(own_servers(ps, 50, &one("/private/tmp/x/c"), last).is_empty());
+        assert!(own_servers("garbage\n  12\n", 50, &one("/private/tmp/x/a"), last).is_empty());
         // A mount point with two spaces in a row keeps them.
-        let spaced = "  105    50 /usr/local/bin/go-nfsv4 -r --backend fskit /private/tmp/x/my  mount\n";
-        assert_eq!(own_servers(spaced, 50, &["/private/tmp/x/my  mount".to_owned()]), vec![105]);
-        assert!(own_servers(spaced, 50, &["/private/tmp/x/my mount".to_owned()]).is_empty());
+        assert_eq!(own_servers(ps, 50, &one("/private/tmp/x/my  mount"), last), vec![105]);
+        assert!(own_servers(ps, 50, &one("/private/tmp/x/my mount"), last).is_empty());
+        // R5: the mount point `.../p .../b` ends with ` .../b`; each root
+        // chooses only its own server.
+        assert_eq!(own_servers(ps, 50, &one("/private/tmp/x/p /private/tmp/x/b"), last), vec![106]);
     }
 
     /// A volume that never appears: with a bound, the watcher gives up when

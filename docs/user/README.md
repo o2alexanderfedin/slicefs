@@ -141,7 +141,7 @@ The rules of the tar view are in [tar-view.md](../design/tar-view.md).
 slicefs mount [OPTIONS] --store <STORE> <MOUNTPOINT>
 ```
 
-The mount writes the branch of this host, or the branch of `--branch`. If the branch has no commit, the mount makes the branch with an empty root directory. To mount another ref (a tag, a pin, or a commit), see [Mount a ref](roots.md#mount-a-ref).
+The mount writes the branch of this host, or the branch of `--branch`. If the branch has no commit, the mount makes the branch with an empty root directory. Then it commits the branch immediately. Thus `root list` and `root commit` see the branch from the start of the mount. To mount a different ref (a tag, a pin, or a commit), see [Mount a ref](roots.md#mount-a-ref).
 
 The command stays in the foreground until the unmount. It does these steps:
 
@@ -151,7 +151,7 @@ The command stays in the foreground until the unmount. It does these steps:
 4. It opens the branch and takes the writer lease of the branch (see [refs-overview.md](refs-overview.md#writer-leases)). If a crash left requests in the journal of the branch, the mount replays them and commits them.
 5. It prints `SliceFS mounted at <mountpoint>`. On macOS, this line also gives the backend and the FUSE-T version.
 
-A SIGTERM, a SIGINT (Ctrl+C) or a SIGHUP to the mount process unmounts the mount cleanly. A clean unmount makes a last commit and gives the lease back. Then the command prints `SliceFS unmounted.` and stops.
+A SIGTERM, a SIGINT (Ctrl+C) or a SIGHUP to the mount process unmounts the mount cleanly. A clean unmount makes a last commit and gives the lease back. Then the command prints `SliceFS unmounted.` and stops. A signal to the store process (the first mount of the store) unmounts every mount of the store on this machine in the same way. A signal to a later `slicefs mount` ends only the mount of that command.
 
 The most used options:
 
@@ -182,13 +182,13 @@ slicefs unmount [--store <STORE>] <MOUNTPOINT>
 The command does these steps:
 
 1. It tries a soft unmount: `fusermount3 -u`, then `fusermount -u`, then `umount`. If one works, it prints `Unmounted <mountpoint>`.
-2. If no soft unmount works, it reads the mount table of the kernel. If the table does not have the mount point, the command stops with an error, and it stops no process. Else it prints `Soft unmount failed -- killing processes...`. It sends SIGTERM to each process that has a file open below the mount point (it finds them with `lsof +D`). On macOS, it also stops the FUSE-T server of this mount point (and of no other mount point).
+2. If no soft unmount works, it reads the mount table of the kernel. If the table does not have the mount point, the command stops with an error, and it stops no process. Else it prints `Soft unmount failed -- killing processes...`. It sends SIGTERM to each process that has a file open below the mount point (it finds them with `lsof +D`). If `lsof` gives no answer in 5 s, the command prints a note and continues. On macOS, it also stops the FUSE-T server of this mount point (and of no other mount point).
 3. Then it tries a force unmount: on macOS `diskutil unmount force`, then `umount -f`; on Linux `fusermount3 -uz`, `fusermount -uz`, then `umount -l`. If one works, it prints `Force-unmounted <mountpoint>`.
-4. It waits until the mount process stops, at most 30 s. The mount process stops after its last commit and after it gives back the lease of its branch.
+4. It waits until the mount at the mount point ends, at most 30 s. A mount ends after its last commit and after it gives back the lease of its branch. If the mount process serves no other mount, the command also waits until that process stops.
 
 Step 2 stops the programs that use the mount. If possible, close them before you unmount.
 
-With `--store`, the command waits until no mount of this machine uses the store. This is the reliable form. Without `--store`, it waits for the `slicefs mount` processes whose command line has the mount point. A mount point that you gave in another form at the mount (for example a relative path) is not found.
+Without `--store`, the command finds the `slicefs mount` processes whose command line has the mount point. Then it looks in the open files of these processes to find the mount of the mount point. It waits only for that mount. If you gave the mount point in a different form at the mount (for example, a relative path), the command does not find it. With `--store`, the command also uses the pid in the lock of the store. This form is more reliable.
 
 Errors:
 
@@ -263,7 +263,7 @@ If the run replayed a write log, the line `The source store was not changed.` is
 A store can be in an S3 bucket: give `s3://BUCKET/PREFIX` (or `s3://BUCKET`) in place of the store directory. An S3 store keeps the same objects and refs as a directory store.
 
 - The S3 code is in the cargo feature `s3`. The release binaries have it. A build without it refuses an S3 store: `s3:// stores need the s3 feature: build slicefs with --features s3`.
-- An S3 store needs `--local-dir DIR`, else the command stops: `an s3:// store needs --local-dir DIR: the write log and the temporary files of this machine are kept there`. The journals, the temporary files and the `ctl/` folder of a mount go into a folder of that store in `DIR`.
+- An S3 store needs `--local-dir DIR`, else the command stops: `an s3:// store needs --local-dir DIR: the write log and the temporary files of this machine are kept there`. The journals and the temporary files go into a folder of that store in `DIR`. The `ctl/` folder of a mount goes into the run folder of the user (the key `run_dir`, see [config.md](config.md)).
 - The login is the standard login of AWS: the variables `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, and so on. SliceFS never takes a key as an option.
 - The S3 server must support conditional writes (the headers `If-None-Match` and `If-Match`).
 

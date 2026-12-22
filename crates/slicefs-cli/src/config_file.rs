@@ -29,11 +29,14 @@ pub struct Key {
     pub env: &'static str,
     /// The subcommand that has the flag (`None`: a global option).
     pub sub: Option<&'static str>,
-    /// The clap id of the flag.
+    /// The clap id of the flag ([`NO_FLAG`]: the key has no flag).
     pub arg: &'static str,
     /// Parses the value with the parse function of the flag and sets the key.
     pub set: fn(&mut ConfigBuilder, &OsStr) -> Result<(), String>,
 }
+
+/// The `arg` of a key with no flag (only the file and the variable).
+pub const NO_FLAG: &str = "";
 
 /// The value as text (all keys but the paths need text).
 fn text(v: &OsStr) -> Result<&str, String> {
@@ -49,6 +52,13 @@ fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
+/// The value of the key `run_dir`: an absolute path (WR-04 of the Phase 61
+/// review, [`slicefs::config::check_run_dir`]).
+fn absolute_run_dir(v: &OsStr) -> Result<PathBuf, String> {
+    let dir = PathBuf::from(v);
+    slicefs::config::check_run_dir(&dir).map(|()| dir)
+}
+
 /// Sets the parsed value `v` with the setter `f` of the builder.
 fn put<T>(b: &mut ConfigBuilder, v: Result<T, String>, f: fn(ConfigBuilder, T) -> ConfigBuilder) -> Result<(), String> {
     let v = v?;
@@ -61,6 +71,7 @@ pub static KEYS: &[Key] = &[
     Key { name: "branch", env: "SLICEFS_BRANCH", sub: None, arg: "branch", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::branch) },
     Key { name: "local_dir", env: "SLICEFS_LOCAL_DIR", sub: None, arg: "local_dir", set: |b, v| put(b, Ok(PathBuf::from(v)), ConfigBuilder::local_dir) },
     Key { name: "machine_id_file", env: "SLICEFS_MACHINE_ID_FILE", sub: None, arg: "machine_id_file", set: |b, v| put(b, Ok(PathBuf::from(v)), ConfigBuilder::machine_id_file) },
+    Key { name: "run_dir", env: "SLICEFS_RUN_DIR", sub: None, arg: NO_FLAG, set: |b, v| put(b, absolute_run_dir(v), ConfigBuilder::run_dir) },
     Key { name: "pools", env: "SLICEFS_POOLS", sub: None, arg: "pools", set: |b, v| put(b, text(v).and_then(parse_pools), ConfigBuilder::pools) },
     Key { name: "s3.endpoint", env: "SLICEFS_S3_ENDPOINT", sub: None, arg: "s3_endpoint", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::s3_endpoint) },
     Key { name: "s3.region", env: "SLICEFS_S3_REGION", sub: None, arg: "s3_region", set: |b, v| put(b, text(v).map(str::to_owned), ConfigBuilder::s3_region) },
@@ -188,7 +199,7 @@ fn load_with(matches: &ArgMatches, cli: &Cli, env: impl IntoIterator<Item = (OsS
             }
         }
     }
-    let vars: HashMap<OsString, OsString> = env.into_iter().filter(|(name, _)| KEYS.iter().any(|k| name == k.env)).collect();
+    let vars: HashMap<OsString, OsString> = env.into_iter().filter(|(name, _)| KEYS.iter().any(|k| name == k.env) || RUN_DIR_BASES.contains(&name.to_str().unwrap_or(""))).collect();
     for key in KEYS {
         if let Some(value) = vars.get(OsStr::new(key.env)).filter(|v| !v.is_empty())
             && let Err(why) = set_key(&mut b, key, value, lenient)
@@ -196,7 +207,7 @@ fn load_with(matches: &ArgMatches, cli: &Cli, env: impl IntoIterator<Item = (OsS
             fault(ConfigStatus::Invalid, format!("the variable {}: {why}", key.env))?;
         }
     }
-    for key in KEYS {
+    for key in KEYS.iter().filter(|k| k.arg != NO_FLAG) {
         let level = match key.sub {
             None => Some(matches),
             Some(sub) => matches.subcommand_matches(sub),
@@ -211,14 +222,33 @@ fn load_with(matches: &ArgMatches, cli: &Cli, env: impl IntoIterator<Item = (OsS
             fault(ConfigStatus::Invalid, format!("the option of the key {}: {why}", key.name))?;
         }
     }
-    let config = match b.build() {
+    let mut config = match b.build() {
         Ok(c) => c,
         Err(e) => {
             fault(ConfigStatus::Invalid, e.to_string())?;
             Config::default()
         }
     };
+    if config.host.run_dir.is_none() {
+        config.host.run_dir = default_run_dir(&vars);
+    }
     Ok((config, status))
+}
+
+/// The variables of the default of `run_dir`.
+const RUN_DIR_BASES: [&str; 2] = ["XDG_STATE_HOME", "HOME"];
+
+/// The default of the key `run_dir` (R8 of Phase 61): `$XDG_STATE_HOME/slicefs`,
+/// else `$HOME/.local/state/slicefs`; `None` with neither (a variable with an
+/// empty value is no value), so `ctl/` of a store at a URL stays in its
+/// journal folder in `--local-dir`. The state folder of the user, not a temp
+/// folder: the system cleans no file there by age, so the lock files of a long
+/// mount stay. A relative value of a variable is no value (WR-04 of the Phase
+/// 61 review; the XDG rule for XDG_STATE_HOME): the run folder must not
+/// depend on the current folder.
+fn default_run_dir(vars: &HashMap<OsString, OsString>) -> Option<PathBuf> {
+    let var = |name: &str| vars.get(OsStr::new(name)).filter(|v| !v.is_empty()).map(PathBuf::from).filter(|p| p.is_absolute());
+    var("XDG_STATE_HOME").map(|state| state.join("slicefs")).or_else(|| var("HOME").map(|home| home.join(".local/state/slicefs")))
 }
 
 /// The keys and values of the TOML file `path`, each value as text. A table
@@ -440,7 +470,10 @@ mod tests {
     #[test]
     fn other_variables_are_not_read() {
         let env = [("SLICEFS_FUSE_TRACE", "1"), ("SLICEFS_NO_SUCH_KEY", "garbage"), ("SLICEFS_TEST_HOOK", "x"), ("HOME", "/h")];
-        assert_eq!(run(&["stats", "/s"], &env), Ok(Config::default()));
+        // HOME gives only the default of `run_dir` (R8).
+        let mut want = Config::default();
+        want.host.run_dir = Some(PathBuf::from("/h/.local/state/slicefs"));
+        assert_eq!(run(&["stats", "/s"], &env), Ok(want));
         assert_eq!(run(&mount("/dev/null", &[]), &env).map(|c| c.mount), Ok(Default::default()));
     }
 
@@ -484,11 +517,12 @@ mod tests {
     }
 
     /// The key table: each variable name follows from the key name, each flag
-    /// is an argument of clap at its level, and there are 25 keys.
+    /// is an argument of clap at its level (or the key has no flag), and
+    /// there are 26 keys.
     #[test]
     fn the_key_table_matches_the_names_and_the_flags() {
         let cmd = Cli::command();
-        assert_eq!(KEYS.len(), 25);
+        assert_eq!(KEYS.len(), 26);
         for (i, key) in KEYS.iter().enumerate() {
             assert_eq!(key.env, format!("SLICEFS_{}", key.name.to_uppercase().replace('.', "_")));
             assert!(KEYS[..i].iter().all(|k| k.name != key.name), "{} twice", key.name);
@@ -496,8 +530,40 @@ mod tests {
                 None => &cmd,
                 Some(sub) => cmd.find_subcommand(sub).unwrap_or_else(|| panic!("no subcommand {sub}")),
             };
-            assert!(level.get_arguments().any(|a| a.get_id() == key.arg), "{}: no flag {}", key.name, key.arg);
+            assert!(key.arg == NO_FLAG || level.get_arguments().any(|a| a.get_id() == key.arg), "{}: no flag {}", key.name, key.arg);
         }
+    }
+
+    /// R8: the run folder is the key `run_dir` (file or variable), else
+    /// `$XDG_STATE_HOME/slicefs`, else `$HOME/.local/state/slicefs`, else
+    /// none; an empty variable is no value; other variables are not read.
+    #[test]
+    fn the_run_folder_has_a_key_and_a_default() {
+        let env = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect::<Vec<_>>();
+        let run_dir = |args: &[&str], pairs: &[(&str, &str)]| run_os(args, env(pairs)).unwrap().host.run_dir;
+        let stats = ["stats", "/s"];
+        assert_eq!(run_dir(&stats, &[]), None);
+        assert_eq!(run_dir(&stats, &[("HOME", "/h")]), Some(PathBuf::from("/h/.local/state/slicefs")));
+        assert_eq!(run_dir(&stats, &[("HOME", "/h"), ("XDG_STATE_HOME", "/x")]), Some(PathBuf::from("/x/slicefs")));
+        assert_eq!(run_dir(&stats, &[("HOME", "/h"), ("XDG_STATE_HOME", "")]), Some(PathBuf::from("/h/.local/state/slicefs")));
+        assert_eq!(run_dir(&stats, &[("HOME", ""), ("XDG_STATE_HOME", "")]), None);
+        assert_eq!(run_dir(&stats, &[("HOME", "/h"), ("SLICEFS_RUN_DIR", "/r")]), Some(PathBuf::from("/r")));
+        let (_d, f) = file("run_dir = \"/f\"\n");
+        assert_eq!(run_dir(&["--config", &f, "stats", "/s"], &[("HOME", "/h")]), Some(PathBuf::from("/f")));
+        assert_eq!(run_dir(&["--config", &f, "stats", "/s"], &[("SLICEFS_RUN_DIR", "/r")]), Some(PathBuf::from("/r")));
+        assert!(env_names().contains(&"SLICEFS_RUN_DIR"));
+        assert!(!env_names().contains(&"HOME"), "the report names no other variable");
+        // WR-04 of the Phase 61 review: a relative run folder would put
+        // `ctl/` in another place for each current folder. The XDG rule: a
+        // relative XDG_STATE_HOME is ignored (and a relative HOME too); a
+        // relative key `run_dir` is an error that names its source and key.
+        assert_eq!(run_dir(&stats, &[("HOME", "/h"), ("XDG_STATE_HOME", "state")]), Some(PathBuf::from("/h/.local/state/slicefs")));
+        assert_eq!(run_dir(&stats, &[("HOME", "h"), ("XDG_STATE_HOME", "./x")]), None);
+        let e = run_os(&stats, env(&[("HOME", "/h"), ("SLICEFS_RUN_DIR", ".run")])).unwrap_err();
+        assert!(e.contains("SLICEFS_RUN_DIR") && e.contains("absolute"), "{e}");
+        let (_d, f) = file("run_dir = \"state\"\n");
+        let e = run_os(&["--config", &f, "stats", "/s"], env(&[])).unwrap_err();
+        assert!(e.contains("run_dir") && e.contains("absolute"), "{e}");
     }
 
     /// A key and its flag take the same values and give the same reasons.
