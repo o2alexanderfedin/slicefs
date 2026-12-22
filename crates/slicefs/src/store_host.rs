@@ -639,7 +639,7 @@ pub(crate) struct StopTimes {
 
 impl StopTimes {
     /// The limit `limit`, with [`UNMOUNT_POLL`] and [`FORCE_LIMIT`].
-        pub(crate) fn with_limit(limit: Duration) -> Self {
+    pub(crate) fn with_limit(limit: Duration) -> Self {
         Self { limit, poll: UNMOUNT_POLL, force: FORCE_LIMIT }
     }
 }
@@ -669,6 +669,10 @@ pub(crate) struct StopOps {
     pub(crate) late: Arc<dyn Fn(&Path) + Send + Sync>,
 }
 
+/// How [`stop_all_by`] starts the worker thread of a mount on `ticks`:
+/// [`StopSignal::spawn_loop`] in production; a test can make it fail.
+type Spawn<'a> = dyn Fn(&Arc<StopSignal>, Box<dyn FnOnce(&StopSignal) + Send>) -> std::io::Result<()> + 'a;
+
 /// The stop of each mount in `mounts` at the first signal (D-01, D-04, D-05
 /// and D-07 of Phase 64). Each mount gets its own worker thread: it tries the
 /// unmount, and again every `times.poll` of `clock` while the mount is busy,
@@ -678,9 +682,15 @@ pub(crate) struct StopOps {
 /// the end of a session can end the process, and nothing waits for a worker.
 /// The calling thread never joins a worker: it waits on `clock` until each
 /// worker reported, at most `limit + force`, and then names and stops each
-/// mount that did not report its unmount. Returns the late mount points, in
-/// the order of `mounts`.
+/// mount that did not report its unmount. A mount whose worker thread cannot
+/// start gets the same steps on the calling thread (WR-02 of the Phase 64
+/// review). Returns the late mount points, in the order of `mounts`.
 pub(crate) fn stop_all(mounts: Vec<(PathBuf, SessionStop)>, ops: &StopOps, clock: &Arc<dyn Clock>, times: StopTimes) -> Vec<PathBuf> {
+    stop_all_by(mounts, ops, clock, times, &|ticks, body| ticks.spawn_loop("slicefs-signal-unmount", body).map(drop))
+}
+
+/// [`stop_all`], with the start of each worker thread by `spawn`.
+fn stop_all_by(mounts: Vec<(PathBuf, SessionStop)>, ops: &StopOps, clock: &Arc<dyn Clock>, times: StopTimes, spawn: &Spawn<'_>) -> Vec<PathBuf> {
     if mounts.is_empty() {
         return Vec::new();
     }
@@ -691,7 +701,8 @@ pub(crate) fn stop_all(mounts: Vec<(PathBuf, SessionStop)>, ops: &StopOps, clock
     let named: Vec<Arc<Mutex<bool>>> = mounts.iter().map(|_| Arc::new(Mutex::new(false))).collect();
     let open = Arc::new(AtomicUsize::new(mounts.len()));
     let (tx, rx) = std::sync::mpsc::channel::<(usize, bool)>();
-    let mut started = 0usize;
+    // The mounts whose worker thread did not start: this thread runs them.
+    let mut inline = Vec::new();
     for (index, ((mp, stop), named)) in mounts.iter().zip(&named).enumerate() {
         let worker = UnmountWorker {
             index,
@@ -707,25 +718,61 @@ pub(crate) fn stop_all(mounts: Vec<(PathBuf, SessionStop)>, ops: &StopOps, clock
             open: Arc::clone(&open),
             done: Arc::clone(&done),
         };
-        started += usize::from(ticks.spawn_loop("slicefs-signal-unmount", move |signal| worker.run(signal)).is_ok());
+        // The worker stays here until its thread takes it: a thread that
+        // does not start leaves it to this thread.
+        let slot = Arc::new(Mutex::new(Some(worker)));
+        let take = |slot: &Mutex<Option<UnmountWorker>>| slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let body_slot = Arc::clone(&slot);
+        let body: Box<dyn FnOnce(&StopSignal) + Send> = Box::new(move |signal| {
+            if let Some(worker) = take(&body_slot) {
+                worker.run(signal);
+            }
+        });
+        if spawn(&ticks, body).is_err()
+            && let Some(worker) = take(&slot)
+        {
+            inline.push(worker);
+            if open.fetch_sub(1, Ordering::SeqCst) == 1 {
+                done.stop();
+            }
+        }
     }
     drop(tx);
-    // A worker that cannot start never reports: its mount ends at the bound.
-    // The wait reads the clock every poll, as each worker does: so a clock
-    // that a test moves cannot run on to the bound between the last report
-    // and the wake of this thread (a woken wait of slices counts as waiting
-    // until its thread runs). The stop returns at most one poll after the
-    // last report.
-    if started > 0 {
-        loop {
+    let mut unmounted = vec![false; mounts.len()];
+    // This thread tries the unmount of each mount whose worker did not start
+    // every poll until the deadline, as a worker does; at the deadline each
+    // mount still busy is named, forced and stopped. Then it waits until
+    // each started worker reported, at most to the bound. The wait reads the
+    // clock every poll, as each worker does: so a clock that a test moves
+    // cannot run on to the bound between the last report and the wake of
+    // this thread (a woken wait of slices counts as waiting until its thread
+    // runs). The stop returns at most one poll after the last report.
+    loop {
+        inline.retain(|w: &UnmountWorker| {
+            let ok = (w.ops.unmount)(&w.mp, &|| time_left(&**clock, deadline));
+            if ok {
+                w.stop.stop();
+                unmounted[w.index] = true;
+            }
+            !ok
+        });
+        let to_deadline = time_left(&**clock, deadline);
+        if !inline.is_empty() && to_deadline.is_zero() {
+            for w in inline.drain(..) {
+                w.end_late();
+            }
+        }
+        if inline.is_empty() {
             let left = time_left(&**clock, bound);
             if left.is_zero() || done.wait(times.poll.min(left)) {
                 break;
             }
+        } else {
+            // Not `done`: it can be set already, and its wait would not wait.
+            ticks.wait(times.poll.min(to_deadline));
         }
     }
     ticks.stop();
-    let mut unmounted = vec![false; mounts.len()];
     for (index, ok) in rx.try_iter() {
         if let Some(u) = unmounted.get_mut(index) {
             *u |= ok;
@@ -784,19 +831,25 @@ impl UnmountWorker {
             }
         };
         if !unmounted {
-            // The force before the session stop: the end of the session can
-            // end the process (nothing waits for this worker), so the step
-            // after the limit is done by then. The force is bounded by
-            // `bound`, so the session stop still comes in bounded time.
-            name_late(&self.named, &*self.ops.late, &self.mp);
-            (self.ops.force)(&self.mp, &|| time_left(&*self.clock, self.bound));
-            self.stop.stop();
+            self.end_late();
         }
         // An error: the stop thread has returned and takes no report.
         let _ = self.tx.send((self.index, unmounted));
         if self.open.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.done.stop();
         }
+    }
+
+    /// The end of a mount that did not unmount within the limit: its line,
+    /// the step after the limit, its session stop. The force comes before
+    /// the session stop: the end of the session can end the process (nothing
+    /// waits for this worker), so the step after the limit is done by then.
+    /// The force is bounded by `bound`, so the session stop still comes in
+    /// bounded time.
+    fn end_late(&self) {
+        name_late(&self.named, &*self.ops.late, &self.mp);
+        (self.ops.force)(&self.mp, &|| time_left(&*self.clock, self.bound));
+        self.stop.stop();
     }
 }
 
@@ -1565,6 +1618,87 @@ mod tests {
         let force = calls.force.lock().unwrap().clone();
         assert_eq!(force.len(), 1);
         assert_eq!(force[0].1 + force[0].2, TIMES.limit + TIMES.force, "the force gets the rest of the bound");
+    }
+
+    /// `stop_all_by` of `mounts` on `clock` in `drive`, with a start of the
+    /// worker threads that fails for each start whose number (from 0)
+    /// `fails` gives; the late mount points and the clock time at the return.
+    fn drive_stop_failing(clock: &Arc<storage_engine::ManualClock>, mounts: &[(PathBuf, SessionStop)], ops: &StopOps, fails: impl Fn(usize) -> bool) -> (Vec<PathBuf>, Duration) {
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        let count = AtomicUsize::new(0);
+        let spawn = |ticks: &Arc<StopSignal>, body: Box<dyn FnOnce(&StopSignal) + Send>| {
+            if fails(count.fetch_add(1, Ordering::SeqCst)) {
+                return Err(std::io::Error::other("no thread"));
+            }
+            ticks.spawn_loop("slicefs-signal-unmount", body).map(drop)
+        };
+        clock.drive(Duration::from_millis(100), Duration::from_secs(60), || {
+            let late = stop_all_by(mounts.to_vec(), ops, &dyn_clock, TIMES, &spawn);
+            (late, dyn_clock.now())
+        })
+    }
+
+    /// WR-02 of the Phase 64 review: when no worker thread starts, the stop
+    /// thread unmounts each mount itself. Mounts that unmount get their
+    /// session stop at once: no late line, no force, no wait.
+    #[test]
+    fn mounts_with_no_worker_thread_unmount_at_once() {
+        let clock = storage_engine::ManualClock::new();
+        let mounts = three_mounts();
+        let calls = Arc::new(Calls::default());
+        let ops = fake_ops(&clock, &mounts, &calls, |_, _| true);
+        let (late, back) = drive_stop_failing(&clock, &mounts, &ops, |_| true);
+        assert!(late.is_empty(), "no late mount: {late:?}");
+        assert_eq!(back, Duration::ZERO, "no wait");
+        assert!(calls.late.lock().unwrap().is_empty(), "no late line");
+        assert!(calls.force.lock().unwrap().is_empty(), "no force");
+        assert!(mounts.iter().all(|(_, s)| s.is_stopped()), "each session is stopped");
+    }
+
+    /// WR-02: with no worker thread, a busy mount is tried again every poll
+    /// until the limit, as by a worker; then it is named once, forced with
+    /// the rest of the bound, and stopped, in that order. The free mounts
+    /// stop at once.
+    #[test]
+    fn a_busy_mount_with_no_worker_thread_is_tried_then_forced_at_the_limit() {
+        let clock = storage_engine::ManualClock::new();
+        let mounts = three_mounts();
+        let calls = Arc::new(Calls::default());
+        let ops = fake_ops(&clock, &mounts, &calls, |mp, _| mp != Path::new("/m/b"));
+        let (late, back) = drive_stop_failing(&clock, &mounts, &ops, |_| true);
+        let b = PathBuf::from("/m/b");
+        assert_eq!(late, vec![b.clone()], "only b is late");
+        assert_eq!(*calls.late.lock().unwrap(), vec![(b.clone(), false)], "b is named once, before its session stop");
+        let unmounts = calls.unmount.lock().unwrap().clone();
+        let tries: Vec<_> = unmounts.iter().filter(|(p, ..)| *p == b).collect();
+        assert_eq!(tries[0].1, Duration::ZERO, "the first try is at once");
+        assert!(tries.len() > 1, "b is tried again: {tries:?}");
+        for (_, now, left) in &tries {
+            assert_eq!(*now + *left, TIMES.limit, "each try gets the rest of the limit");
+        }
+        let force = calls.force.lock().unwrap().clone();
+        assert_eq!(force.len(), 1, "one force: {force:?}");
+        assert_eq!(force[0].0, b);
+        assert!(force[0].1 >= TIMES.limit, "the force is at the limit: {:?}", force[0].1);
+        assert_eq!(force[0].1 + force[0].2, TIMES.limit + TIMES.force, "the force gets the rest of the bound");
+        assert!(!force[0].3, "the force of b comes before its session stop");
+        assert!(mounts.iter().all(|(_, s)| s.is_stopped()), "each session is stopped");
+        assert!(back >= TIMES.limit && back <= TIMES.limit + TIMES.poll, "the stop returns at the limit: {back:?}");
+    }
+
+    /// WR-02: one worker thread does not start, and all mounts are free:
+    /// the stop does not wait to the bound for a report that never comes.
+    #[test]
+    fn a_worker_that_cannot_start_does_not_hold_the_stop() {
+        let clock = storage_engine::ManualClock::new();
+        let mounts = three_mounts();
+        let calls = Arc::new(Calls::default());
+        let ops = fake_ops(&clock, &mounts, &calls, |_, _| true);
+        let (late, back) = drive_stop_failing(&clock, &mounts, &ops, |n| n == 0);
+        assert!(late.is_empty(), "no late mount: {late:?}");
+        assert!(back <= TIMES.poll, "no wait to the bound: {back:?}");
+        assert!(calls.late.lock().unwrap().is_empty() && calls.force.lock().unwrap().is_empty());
+        assert!(mounts.iter().all(|(_, s)| s.is_stopped()), "each session is stopped");
     }
 
     /// A stop with no mount returns at once: no worker, no wait.
