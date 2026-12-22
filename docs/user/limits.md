@@ -186,10 +186,10 @@ and `slicefs mount --help`.
   machines. The cut includes the leases of the writers, the holds of tag and
   pin mounts, and the branch heads. Thus a round frees nothing that a mounted
   root uses. No root stops during a round.
-- A file that two roots write is stored one time only after the data of the
-  first root is durable (after its commit or an `fsync`). A file that is
-  only in the memory of the first root can be stored two times. A later GC
-  removes the copy.
+- A file that two roots write is stored one time only after the first root
+  commits it. An `fsync` syncs only the write log of the root. It puts no
+  data into the store. Thus a file that the first root has not committed can
+  be stored two times. A later GC removes the copy.
 - The memory of the store process increases with the number of roots. Each
   root has its own dirty budget, metadata cache and index of places. The
   memory for one file stays bounded.

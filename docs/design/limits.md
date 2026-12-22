@@ -122,11 +122,12 @@ and the collector is in [storage-many-writers.md](storage-many-writers.md).
   machine that holds the store lock (a mount of a store that this release
   can only read, or `rehash`). If the check finds one, the round stops at its
   next safe point, and the store stays whole.
-- **Stored once after the data is durable.** The writers of the roots of one
-  store in one process find the durable packs of each other (the sibling
+- **Stored once after the commit.** The writers of the roots of one
+  store in one process find the packs of each other in the store (the sibling
   lookup of the store engine). A pack that is still in the memory of a
-  writer gives no hit. Thus a file that two roots write at the same time can
-  be stored two times. The collector removes the copy later.
+  writer gives no hit. An `fsync` syncs only the write log. It puts no data
+  into a pack. Thus a file that two roots write before the first root
+  commits it can be stored two times. The collector removes the copy later.
 - **One writer of a branch on all machines.** The lease of the writer is in
   the branch record. A second writer of the same branch gets `BranchBusy`.
   Two branches share no value, so their writers on other machines never wait
