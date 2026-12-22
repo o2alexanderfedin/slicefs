@@ -897,6 +897,10 @@ pub fn store_options(opts: &MountOptions) -> Vec<StoreValue> {
         v("--dirty-expire", a.dirty.expire_secs.to_string(), c.mount.dirty_expire.is_some()),
         v("--meta-cache-size", a.meta_cache_size.unwrap_or(NODE_CACHE_BYTES).to_string(), c.mount.meta_cache_size.is_some()),
         v("--workers", opts.workers.unwrap_or_else(crate::pool::default_workers).to_string(), c.mount.workers.is_some()),
+        // Phase 64: the store process stops every mount of the store with its
+        // own limit, so a later mount that gives another one is refused (it
+        // has no flag: the name is the key).
+        v("mount.unmount_limit", unmount_limit(c).as_secs().to_string(), c.mount.unmount_limit.is_some()),
     ]
 }
 

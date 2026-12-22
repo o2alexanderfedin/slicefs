@@ -92,6 +92,7 @@ pub static KEYS: &[Key] = &[
     Key { name: "mount.meta_cache_size", env: "SLICEFS_MOUNT_META_CACHE_SIZE", sub: Some("mount"), arg: "meta_cache_size", set: |b, v| put(b, text(v).and_then(parse_meta_cache_bytes), ConfigBuilder::mount_meta_cache_size) },
     Key { name: "mount.workers", env: "SLICEFS_MOUNT_WORKERS", sub: Some("mount"), arg: "workers", set: |b, v| put(b, text(v).and_then(parse_workers), ConfigBuilder::mount_workers) },
     Key { name: "mount.follow_interval", env: "SLICEFS_MOUNT_FOLLOW_INTERVAL", sub: Some("mount"), arg: "follow_interval", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::mount_follow_interval) },
+    Key { name: "mount.unmount_limit", env: "SLICEFS_MOUNT_UNMOUNT_LIMIT", sub: Some("mount"), arg: NO_FLAG, set: |b, v| put(b, text(v).and_then(parse_secs_nonzero), ConfigBuilder::mount_unmount_limit) },
     Key { name: "gc.grace", env: "SLICEFS_GC_GRACE", sub: Some("gc"), arg: "grace", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::gc_grace) },
     Key { name: "gc.name_grace", env: "SLICEFS_GC_NAME_GRACE", sub: Some("gc"), arg: "name_grace", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::gc_name_grace) },
 ];
@@ -518,11 +519,11 @@ mod tests {
 
     /// The key table: each variable name follows from the key name, each flag
     /// is an argument of clap at its level (or the key has no flag), and
-    /// there are 26 keys.
+    /// there are 27 keys.
     #[test]
     fn the_key_table_matches_the_names_and_the_flags() {
         let cmd = Cli::command();
-        assert_eq!(KEYS.len(), 26);
+        assert_eq!(KEYS.len(), 27);
         for (i, key) in KEYS.iter().enumerate() {
             assert_eq!(key.env, format!("SLICEFS_{}", key.name.to_uppercase().replace('.', "_")));
             assert!(KEYS[..i].iter().all(|k| k.name != key.name), "{} twice", key.name);
@@ -589,6 +590,24 @@ mod tests {
             let by_file = run(&mount(&f, &[]), &[]).unwrap_err();
             assert!(by_file.contains(&why) && by_file.contains(name), "{name}: {by_file}");
         }
+    }
+
+    /// D-03 of Phase 64: `mount.unmount_limit` comes from the file and the
+    /// variable (the variable wins), in whole seconds, 1 or more; it has no
+    /// flag.
+    #[test]
+    fn the_unmount_limit_key_takes_whole_seconds() {
+        let (_d, f) = file("[mount]\nunmount_limit = 9\n");
+        assert_eq!(run(&mount(&f, &[]), &[]).unwrap().mount.unmount_limit, Some(9));
+        assert_eq!(run(&mount(&f, &[]), &[("SLICEFS_MOUNT_UNMOUNT_LIMIT", "3")]).unwrap().mount.unmount_limit, Some(3));
+        assert_eq!(run(&mount("/dev/null", &[]), &[]).unwrap().mount.unmount_limit, None);
+        let (_d, zero) = file("[mount]\nunmount_limit = 0\n");
+        let e = run(&mount(&zero, &[]), &[]).unwrap_err();
+        assert!(e.contains("mount.unmount_limit") && e.contains("not in 1-"), "{e}");
+        let e = run(&mount("/dev/null", &[]), &[("SLICEFS_MOUNT_UNMOUNT_LIMIT", "0")]).unwrap_err();
+        assert!(e.contains("SLICEFS_MOUNT_UNMOUNT_LIMIT") && e.contains("not in 1-"), "{e}");
+        assert!(run(&mount("/dev/null", &["--unmount-limit", "3"]), &[]).is_err(), "no flag");
+        assert!(env_names().contains(&"SLICEFS_MOUNT_UNMOUNT_LIMIT"));
     }
 
     /// `mount.follow_interval` needs `--read-only` as a flag; from the file

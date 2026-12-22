@@ -262,6 +262,11 @@ mod tests {
         // Two given values: two entries.
         let two = loaded(&[&base[..], &["--commit-interval", "30", "--gc-interval", "60"]].concat(), &[]);
         assert_eq!(given(&two), vec![("--commit-interval", "30".to_owned()), ("--gc-interval", "60".to_owned())]);
+        // Phase 64: the unmount limit of the signal stop is a value of the
+        // whole store (the store process stops every mount with its own).
+        assert_eq!(value(&none, "mount.unmount_limit"), "5", "the default of the store process");
+        let limit = loaded(&base, &[("SLICEFS_MOUNT_UNMOUNT_LIMIT", "7")]);
+        assert_eq!(given(&limit), vec![("mount.unmount_limit", "7".to_owned())]);
     }
 
     /// D3: the options of one root are never values of the whole store.
