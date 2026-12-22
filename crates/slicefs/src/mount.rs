@@ -1565,7 +1565,7 @@ pub(crate) fn start_in<A: MountServices>(
     // and pin commands (a host of its own), last. A failed spawn stops the
     // threads above, so a failed start leaves no thread.
     if let Some(host) = ctl {
-        match host.register(&started.fs, root_name, !own_host, mount_writable, started.mount_id.clone()) {
+        match host.register(&started.fs, root_name, !own_host, mount_writable) {
             Ok(key) => started.host = Some(HostLink { host: host.clone(), key }),
             Err(e) => {
                 started.stop();

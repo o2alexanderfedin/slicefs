@@ -1576,8 +1576,9 @@ pub(crate) fn live_mounts(places: &impl HostPlaces, store: &Path) -> std::io::Re
         .collect())
 }
 
-/// The `ctl/` folder of `store` on this machine, from `places`.
-#[allow(dead_code, reason = "61-08 and 61-09: root list and report find the mount files of a store here")]
+/// The `ctl/` folder of `store` on this machine, from `places` (the tests
+/// look at the mount files there).
+#[cfg(test)]
 pub(crate) fn ctl_dir_of(places: &impl HostPlaces, store: &Path) -> std::io::Result<PathBuf> {
     ctl_dir_in(places, store)
 }

@@ -222,9 +222,6 @@ struct Entry {
     /// The root writes (a branch with its lease); a tag, a pin, a temp
     /// view or a `--read-only` root does not.
     writable: bool,
-    /// The ID of the mount (`ctl/mount-<id>.*`).
-    #[allow(dead_code, reason = "61-08 and 61-09: root list and report match the mounts of the registry to their lock files")]
-    mount_id: Option<String>,
 }
 
 /// The refusal of a second writable mount of the root `name` (the engine
@@ -301,7 +298,7 @@ impl StoreHost {
     /// a root of a join; `writable`: a root that writes) to the registry and
     /// give `fs` its request lock. Refused when the host is ending. Returns
     /// the key of the entry.
-    pub(crate) fn register(&self, fs: &Arc<SliceFsFilesystem>, name: Option<String>, joined: bool, writable: bool, mount_id: Option<String>) -> Result<u64, String> {
+    pub(crate) fn register(&self, fs: &Arc<SliceFsFilesystem>, name: Option<String>, joined: bool, writable: bool) -> Result<u64, String> {
         let gate = Arc::new(RootGate::new(Arc::downgrade(&self.inner)));
         let key = {
             let mut r = self.reg();
@@ -310,7 +307,7 @@ impl StoreHost {
             }
             r.next_key += 1;
             let key = r.next_key;
-            r.roots.push(Entry { key, name, fs: Arc::downgrade(fs), gate: Arc::clone(&gate), session: None, mountpoint: None, joined, writable, mount_id });
+            r.roots.push(Entry { key, name, fs: Arc::downgrade(fs), gate: Arc::clone(&gate), session: None, mountpoint: None, joined, writable });
             key
         };
         fs.set_ctl_gate(gate);
