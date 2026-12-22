@@ -194,7 +194,7 @@ pub(crate) fn kill_processes_at_mountpoint(mountpoint: &Path) {
     // It has a time limit (WR-03): it can stall on a mount that does not
     // answer. lsof refuses -b with +D.
     match stdout_within(Command::new("lsof").arg("+D").arg(mp.as_ref()), LSOF_LIMIT) {
-        Some(stdout) => {
+        Ran::Out(stdout) => {
             let stdout = String::from_utf8_lossy(&stdout);
             for line in stdout.lines().skip(1) {
                 // lsof output: COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME
@@ -206,7 +206,9 @@ pub(crate) fn kill_processes_at_mountpoint(mountpoint: &Path) {
                 }
             }
         }
-        None => eprintln!("{}", lsof_no_answer_text(&format!("the processes with open files in {mp}"))),
+        // No lsof on this system: nothing to stop, as before WR-03.
+        Ran::NotStarted => {}
+        Ran::TimedOut => eprintln!("{}", lsof_no_answer_text(&format!("the processes with open files in {mp}"))),
     }
 
     // End the FUSE-T server of this mount point.
@@ -527,8 +529,9 @@ fn open_files(pid: i32) -> Vec<std::path::PathBuf> {
 #[cfg(not(target_os = "linux"))]
 fn open_files(pid: i32) -> Vec<std::path::PathBuf> {
     match stdout_within(Command::new("lsof").args(["-b", "-n", "-P", "-w", "-p", &pid.to_string(), "-Fn"]), LSOF_LIMIT) {
-        Some(out) => lsof_names(&out),
-        None => {
+        Ran::Out(out) => lsof_names(&out),
+        Ran::NotStarted => Vec::new(),
+        Ran::TimedOut => {
             eprintln!("{}", lsof_no_answer_text(&format!("the open files of the SliceFS daemon (pid {pid})")));
             Vec::new()
         }
@@ -545,16 +548,33 @@ fn lsof_no_answer_text(what: &str) -> String {
     format!("Note: lsof gave no answer in {} s (a mount that does not answer?), so {what} are not known.", LSOF_LIMIT.as_secs())
 }
 
-/// The stdout of `cmd` (stdin and stderr: none), or `None` when it does not
-/// start or does not end within `limit`: then it is killed. A thread reads
-/// the stdout, so a large output cannot block the child; a child that does
-/// not end at the kill (a call that stalls in the kernel) is reaped on a
-/// thread of its own, so this call returns at the limit.
-fn stdout_within(cmd: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+/// What [`stdout_within`] got from a command.
+#[derive(Debug, PartialEq, Eq)]
+enum Ran {
+    /// The command ended in time: its stdout.
+    Out(Vec<u8>),
+    /// The command did not start (for example, it is not installed).
+    NotStarted,
+    /// The command did not end in time, and was killed.
+    TimedOut,
+}
+
+/// The stdout of `cmd` (stdin and stderr: none). A command that does not end
+/// within `limit` is killed. A thread reads the stdout, so a large output
+/// cannot block the child; a child that does not end at the kill (a call
+/// that stalls in the kernel) is reaped on a thread of its own, so this call
+/// returns at the limit.
+fn stdout_within(cmd: &mut Command, limit: Duration) -> Ran {
     use std::io::Read;
     use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let Ok(mut child) = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+        return Ran::NotStarted;
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        thread::spawn(move || child.wait());
+        return Ran::NotStarted;
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let mut out = Vec::new();
@@ -564,12 +584,12 @@ fn stdout_within(cmd: &mut Command, limit: Duration) -> Option<Vec<u8>> {
     match rx.recv_timeout(limit) {
         Ok(out) => {
             let _ = child.wait();
-            Some(out)
+            Ran::Out(out)
         }
         Err(_) => {
             let _ = child.kill();
             thread::spawn(move || child.wait());
-            None
+            Ran::TimedOut
         }
     }
 }
@@ -1263,12 +1283,13 @@ mod tests {
 
     /// WR-03 of the Phase 61 review: a command that does not end within the
     /// limit gives no output and is killed; a command that ends gives its
-    /// stdout.
+    /// stdout; a command that is not there did not start.
     #[test]
     fn a_command_with_a_time_limit_gives_its_output_or_none() {
-        assert_eq!(stdout_within(Command::new("sleep").arg("60"), Duration::ZERO), None);
-        assert_eq!(stdout_within(Command::new("printf").arg("a\\nb"), Duration::from_secs(30)), Some(b"a\nb".to_vec()));
-        assert_eq!(stdout_within(&mut Command::new("/nonexistent/no-such-program"), Duration::from_secs(30)), None);
+        assert_eq!(stdout_within(Command::new("sleep").arg("60"), Duration::ZERO), Ran::TimedOut);
+        assert_eq!(stdout_within(Command::new("printf").arg("a\\nb"), Duration::from_secs(30)), Ran::Out(b"a\nb".to_vec()));
+        // A command that is not there did not start: no note of a time out.
+        assert_eq!(stdout_within(&mut Command::new("/nonexistent/no-such-program"), Duration::from_secs(30)), Ran::NotStarted);
         assert!(lsof_no_answer_text("x").starts_with("Note: lsof gave no answer in 5 s"));
     }
 
