@@ -4,18 +4,18 @@ milestone: v2.8
 milestone_name: Branch open at scale, several mounts, user kit
 current_phase: 61
 current_phase_name: Several mounts, part 2
-current_plan: 12
+current_plan: 13
 status: executing
-stopped_at: Completed 61-11-PLAN.md
-last_updated: "2026-12-22T02:32:41.767Z"
+stopped_at: Completed 61-12-PLAN.md
+last_updated: "2026-12-22T03:12:01.803Z"
 last_activity: 2026-12-21
 last_activity_desc: "61-03 done: one collector per store process (R3)"
-state_head: 83c518242135be881c60cc1f81d98ea7188e5804
+state_head: f103dae2a9d19492fa8db2395d103bd478695dfb
 progress:
   total_phases: 6
   completed_phases: 5
   total_plans: 46
-  completed_plans: 44
+  completed_plans: 45
   percent: 83
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 ## Current Position
 
 Phase: 61 (Several mounts, part 2) — EXECUTING
-Current Plan: 12
+Current Plan: 13
 Total Plans in Phase: 13
 Status: 61-01 done (tracer: gc beside two written roots on Linux, the Phase 60 guard removed, FSKit CI steps pass on a GitHub runner); 61-02 done (model, each-step and ManualClock proof with the shared writer set); 61-03 done (one collector per store process, GC beside writing roots on the ManualClock); MULTI-03 stays open until 61-12
 Last activity: 2026-12-21 — 61-03 done
@@ -141,6 +141,7 @@ Last activity: 2026-12-21 — 61-03 done
 | Phase 61 P09 | 40 min | 2 tasks | 9 files |
 | Phase 61 P10 | 75 min | 3 tasks | 6 files |
 | Phase 61 P11 | 70 min | 3 tasks | 16 files |
+| Phase 61 P12 | 95 min | 2 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -295,6 +296,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 61]: 61-09: report lists a record when its own lock is held, or with no lock file while mounted.lock is held; mount.N.role first|joined|alone, unknown otherwise
 - [Phase 61]: 61-10: the FUSE-T server of a mount point is chosen by its exact last argv element (KERN_PROCARGS2 on macOS, /proc cmdline on Linux); a pid whose argv cannot be read is not chosen
 - [Phase 61]: 61-11: ctl/ of an s3:// store is <run_dir>/store-<digest of location and endpoint>/ctl; key run_dir (SLICEFS_RUN_DIR, no flag), default XDG_STATE_HOME/slicefs else HOME/.local/state/slicefs; with none the v2.7.0 place and a note; a live lock in the old place refuses
+- [Phase 61]: 61-12: R7 state made as A writes+fsyncs+deletes+commits p.bin (a pack no commit names), B writes the same bytes uncommitted (a sibling hit); packs reach the store only at a commit in this build; a test never kills a gc that cannot prove a lease dead
 
 ### Pending Todos
 
@@ -388,8 +390,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-22T02:32:40.411Z
-Stopped at: Completed 61-11-PLAN.md
+Last session: 2026-12-22T03:12:00.768Z
+Stopped at: Completed 61-12-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
