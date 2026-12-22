@@ -182,7 +182,7 @@ slicefs unmount [--store <STORE>] <MOUNTPOINT>
 The command does these steps:
 
 1. It tries a soft unmount: `fusermount3 -u`, then `fusermount -u`, then `umount`. If one works, it prints `Unmounted <mountpoint>`.
-2. If no soft unmount works, it reads the mount table of the kernel. If the table does not have the mount point, the command stops with an error, and it stops no process. Else it prints `Soft unmount failed -- killing processes...`. It sends SIGTERM to each process that has a file open below the mount point (it finds them with `lsof +D`). On macOS, it also stops the FUSE-T server of this mount point (and of no other mount point).
+2. If no soft unmount works, it reads the mount table of the kernel. If the table does not have the mount point, the command stops with an error, and it stops no process. Else it prints `Soft unmount failed -- killing processes...`. It sends SIGTERM to each process that has a file open below the mount point (it finds them with `lsof +D`). If `lsof` gives no answer in 5 s, the command prints a note and continues. On macOS, it also stops the FUSE-T server of this mount point (and of no other mount point).
 3. Then it tries a force unmount: on macOS `diskutil unmount force`, then `umount -f`; on Linux `fusermount3 -uz`, `fusermount -uz`, then `umount -l`. If one works, it prints `Force-unmounted <mountpoint>`.
 4. It waits until the mount at the mount point ends, at most 30 s. A mount ends after its last commit and after it gives back the lease of its branch. If the mount process serves no other mount, the command also waits until that process stops.
 
