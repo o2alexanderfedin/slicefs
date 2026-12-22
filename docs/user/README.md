@@ -141,7 +141,7 @@ The rules of the tar view are in [tar-view.md](../design/tar-view.md).
 slicefs mount [OPTIONS] --store <STORE> <MOUNTPOINT>
 ```
 
-The mount writes the branch of this host, or the branch of `--branch`. If the branch has no commit, the mount makes the branch with an empty root directory. To mount another ref (a tag, a pin, or a commit), see [Mount a ref](roots.md#mount-a-ref).
+The mount writes the branch of this host, or the branch of `--branch`. If the branch has no commit, the mount makes the branch with an empty root directory. Then it commits the branch immediately. Thus `root list` and `root commit` see the branch from the start of the mount. To mount a different ref (a tag, a pin, or a commit), see [Mount a ref](roots.md#mount-a-ref).
 
 The command stays in the foreground until the unmount. It does these steps:
 

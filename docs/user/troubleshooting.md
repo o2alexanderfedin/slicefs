@@ -216,7 +216,7 @@ several roots of <store> are mounted; give the ref: slicefs root commit <store> 
 
 `root commit` with no ref commits the mounted branch. When several roots are mounted, the command does not know which branch to commit. Give the ref.
 
-A branch that a mount made, and that has no commit yet, is not a ref until its first commit. Until then, `root commit` cannot name the branch ([#740](https://github.com/o2alexanderfedin/slicefs/issues/740)). The branch gets its first commit from the commit timer of its mount, or at the unmount.
+When you mount a branch that has no commit, the mount makes the first commit of the branch at its start. Thus the branch is a ref from the start of its mount, and `root commit` can name it.
 
 ## FUSE-T problems (macOS)
 

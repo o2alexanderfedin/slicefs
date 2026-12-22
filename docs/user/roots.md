@@ -226,7 +226,7 @@ Notes on the third way:
 - `--root` with a branch and another `--branch` is refused: `--root names the branch <a> and --branch names <b>; give one of them`.
 - `--root` of a ref that does not exist is refused: `cannot mount <selector>: no ref matches "<selector>"`.
 - A store that this release can only read refuses `--root` and `--commit --temp`.
-- Without `--root`, the mount writes the branch of this host. The mount makes the branch if it is not there.
+- Without `--root`, the mount writes the branch of this host. If the branch is not there, the mount makes it. If the branch has no commit, the mount makes its first commit at the start, with an empty root directory. Thus `root list` and `root commit` see the branch from the start. If the mount fails after this first commit, the branch keeps this one commit.
 - A mount of a tag, a pin or a temp branch prints one line at its start: `Ref: <id> (<name>), tag, read-only.` or `Ref: <id> (-), temp, writable.` (`<name>` is `-` for a ref with no name).
 - A mount of a tag or a pin tells the kernel to keep these items with no expiry (a time to live of 365 days): the attributes, the names, the directory listings and the file data. The commit of a tag never changes. A second read of a file, a `stat` or an `ls` then sends no request to the mount. A test checked this on Linux FUSE. It was not tested on macOS with FUSE-T. The mount takes no store lock, and it writes only its hold lease. As the first mount of the store on this machine, it still takes `ctl/mounted.lock` of this machine.
 - A thread of the mount renews the hold of a tag or a pin. If the hold is lost, the mount prints `the hold on <name> is lost: reads of data that the collector freed fail with an error; unmount this mount`.
