@@ -1036,8 +1036,9 @@ does not change.
   `slicefs mount` starts no second store process. It sends the request
   `mount`. The first mount (the store process) removes every file in `ctl/`,
   with these exceptions: the regular files `server.lock` and `mounted.lock`,
-  the lock files and records of live mounts, and each `mount-<id>.end` that
-  is less than one hour old (its client can still read it). Then it takes
+  the lock files, the records and the ref links of live mounts, and each
+  `mount-<id>.end` that is less than one hour old (its client can still read
+  it). Then it takes
   the two locks as exclusive locks. The open of a lock file follows no
   symlink.
 - The store process holds `ctl/mounted.lock` from its start to the end of
@@ -1090,6 +1091,19 @@ does not change.
   `unmount --store` waits until this lock is free. A `--read-only` mount
   with no store process also holds one, with its record. Thus `slicefs root
   list` and `slicefs report` of this machine see it.
+- `ctl/mount-<id>.ref`: the ref of the mount, for `slicefs root list` of
+  this machine. Each mount that holds `mount-<id>.lock` writes this file
+  after its start. It writes the file before the mounted line or before the
+  answer to its join. The file is JSON with `schema` 1, `ref_id` (the ID of
+  the ref, or `null` if the note of the ref cannot be read), `engine_name`,
+  `kind` (`branch`, `tag`, `pin` or `temp`) and `access` (`read-write` or
+  `read-only`). The mount writes a new temporary file with mode 0600. Then it
+  renames that file. The first mount of a new store process keeps the file of
+  a live mount and removes all other `.ref` files. At its end, a mount
+  removes the file before it frees its lock. A reader does not follow a
+  symlink and reads a maximum of 64 KiB. It uses the file only while the lock
+  of the mount is held. The record `mount-<id>.json` does not name a ref, and
+  the store format does not change.
 - `ctl/mount-<id>.end`: when a joined mount ends, the store process writes
   the lines and the error of its end into this file. Then it frees the lock.
   The client that waits reads the file, prints the lines and removes the

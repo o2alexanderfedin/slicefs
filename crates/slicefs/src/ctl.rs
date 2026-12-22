@@ -305,14 +305,14 @@ pub(crate) fn prepare(places: &impl HostPlaces, store: &Path) -> Result<Prepared
     }
     let entries = std::fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
     // A mount that holds its `mount-<id>.lock` lives (a mount of another
-    // process, for example a read-only mount alone): its lock and its record
-    // stay (B1 of Phase 60).
+    // process, for example a read-only mount alone): its lock, its record
+    // and its ref link stay (B1 of Phase 60, R1 of Phase 61).
     let live: Vec<String> = entries
         .iter()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .filter_map(|e| mount_file_id(&e.file_name().to_string_lossy(), MOUNT_LOCK_SUFFIX).map(str::to_owned).filter(|_| probe_file(&e.path()).is_live()))
         .collect();
-    let keep = |name: &str| [MOUNT_LOCK_SUFFIX, RECORD_SUFFIX].iter().any(|suffix| mount_file_id(name, suffix).is_some_and(|id| live.iter().any(|l| l == id)));
+    let keep = |name: &str| [MOUNT_LOCK_SUFFIX, RECORD_SUFFIX, REF_SUFFIX].iter().any(|suffix| mount_file_id(name, suffix).is_some_and(|id| live.iter().any(|l| l == id)));
     // The `.end` of a joined mount that ended a moment ago: its client may
     // not have read it yet (it looks each `POLL`). Only an old `.end` goes
     // (WR-07 of the Phase 60 review).
@@ -1187,10 +1187,31 @@ pub(crate) struct MountLock {
 }
 
 impl MountLock {
-    /// Remove the lock file, then free the lock: a client that waits sees a
-    /// free lock or no file.
+    /// Remove the ref link ([`MountLock::write_link`]) and the lock file,
+    /// then free the lock: a client that waits sees a free lock or no file,
+    /// and a reader that sees a live lock finds its link or none.
     pub(crate) fn release(self) {
+        let _ = std::fs::remove_file(self.link_path());
         let _ = std::fs::remove_file(&self.path);
+    }
+
+    /// Write `ctl/mount-<id>.ref` of this lock: `link` as JSON, in a new temp
+    /// file with mode 0600, then a rename ([`write_file`]). R1 of Phase 61.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be written or renamed.
+    pub(crate) fn write_link(&self, link: &RefLink) -> std::io::Result<()> {
+        let path = self.link_path();
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+            return Err(std::io::Error::new(ErrorKind::InvalidInput, "not a lock path"));
+        };
+        write_file(dir, name, &serde_json::to_vec(link).map_err(std::io::Error::other)?)
+    }
+
+    /// `ctl/mount-<id>.ref` beside this lock.
+    fn link_path(&self) -> PathBuf {
+        self.path.with_extension(&REF_SUFFIX[1..])
     }
 }
 
@@ -1335,6 +1356,120 @@ fn probe_counted(path: &Path) -> std::io::Result<bool> {
 /// True when no process holds the lock file `path` (or it is gone).
 pub(crate) fn lock_free(path: &Path) -> bool {
     !probe_file(path).is_live()
+}
+
+// ── The ref of a mount (R1 of Phase 61) ───────────────────────────────────────
+//
+// Each mount that holds `ctl/mount-<id>.lock` also has `ctl/mount-<id>.ref`:
+// the ref that the mount shows, for `slicefs root list` of this machine. It is
+// a local file, as the rest of `ctl/`: nothing goes into the shared store, and
+// the record `mount-<id>.json` (which `slicefs report` reads) names no ref.
+
+/// The end of the name of the ref link of a mount.
+const REF_SUFFIX: &str = ".ref";
+/// The version of the ref link JSON.
+pub(crate) const REF_SCHEMA: u32 = 1;
+
+/// The body of `ctl/mount-<id>.ref`, as a mount writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RefLink {
+    /// [`REF_SCHEMA`].
+    pub schema: u32,
+    /// The ID of the ref in its text form (as `root list --json` prints it);
+    /// `None` (JSON `null`) when the mount cannot read it (a damaged note).
+    pub ref_id: Option<String>,
+    /// The name of the ref in the engine.
+    pub engine_name: String,
+    pub kind: RefKindWord,
+    pub access: AccessWord,
+}
+
+/// A `ctl/mount-<id>.ref` as read: a value that is missing, of a wrong type
+/// or a word that this build does not know is `None` (unknown), for that
+/// value only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LinkRead {
+    pub ref_id: Option<String>,
+    pub engine_name: Option<String>,
+    pub kind: Option<RefKindWord>,
+    pub access: Option<AccessWord>,
+}
+
+/// Read the ref link `path`: opened with `O_NOFOLLOW` and `O_NONBLOCK`, a
+/// regular file of at most [`MAX_RECORD`] bytes, a JSON object with `schema`
+/// [`REF_SCHEMA`]. Else `None`.
+pub(crate) fn read_link(path: &Path) -> Option<LinkRead> {
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut body = Vec::new();
+    if file.take(MAX_RECORD + 1).read_to_end(&mut body).is_err() || body.len() as u64 > MAX_RECORD {
+        return None;
+    }
+    let Ok(serde_json::Value::Object(link)) = serde_json::from_slice(&body) else { return None };
+    if link.get("schema").and_then(serde_json::Value::as_u64) != Some(u64::from(REF_SCHEMA)) {
+        return None;
+    }
+    let text = |key: &str| link.get(key).and_then(serde_json::Value::as_str).map(str::to_owned);
+    let word = |key: &str| link.get(key).cloned();
+    Some(LinkRead {
+        ref_id: text("ref_id"),
+        engine_name: text("engine_name"),
+        kind: word("kind").and_then(|v| serde_json::from_value(v).ok()),
+        access: word("access").and_then(|v| serde_json::from_value(v).ok()),
+    })
+}
+
+/// A live mount of a store on this machine: a held `ctl/mount-<id>.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MountHere {
+    /// The mount ID.
+    pub id: String,
+    /// The mount point: the content of the lock file with no line end
+    /// (`None`: the content does not read, see [`lock_body`]).
+    pub mountpoint: Option<PathBuf>,
+    /// The ref link of the mount (`None`: none yet, or it does not read).
+    pub link: Option<LinkRead>,
+}
+
+/// The content of the lock file `path` with no line end: opened with
+/// `O_NOFOLLOW` and `O_NONBLOCK`, a regular file, at most 4 KiB (the rules of
+/// [`is_lock_of`]).
+fn lock_body(path: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut body = Vec::new();
+    if file.take(MAX_MOUNT_LOCK + 1).read_to_end(&mut body).is_err() || body.len() as u64 > MAX_MOUNT_LOCK {
+        return None;
+    }
+    let body = body.strip_suffix(b"\n")?;
+    (!body.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(body)))
+}
+
+/// Each live mount of `store` on this machine ([`live_mount_locks`]), with
+/// its mount point and its ref link, in the order of the mount IDs. A link
+/// counts only with a live lock: a `.ref` whose lock is free is not listed.
+///
+/// # Errors
+///
+/// As [`live_mount_locks`].
+#[cfg_attr(not(test), allow(dead_code, reason = "61-08: root list reads the live mounts with their ref links"))]
+pub(crate) fn live_mounts(places: &impl HostPlaces, store: &Path) -> std::io::Result<Vec<MountHere>> {
+    let dir = ctl_dir_in(places, store)?;
+    let mut ids = live_mount_locks(places, store)?;
+    ids.sort();
+    Ok(ids
+        .into_iter()
+        .map(|id| {
+            let mountpoint = lock_body(&dir.join(format!("{RECORD_PREFIX}{id}{MOUNT_LOCK_SUFFIX}")));
+            let link = read_link(&dir.join(format!("{RECORD_PREFIX}{id}{REF_SUFFIX}")));
+            MountHere { id, mountpoint, link }
+        })
+        .collect())
 }
 
 /// The `ctl/` folder of `store` on this machine, from `places`.
@@ -2166,6 +2301,102 @@ mod tests {
         let err = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap_err();
         assert_eq!(err, format!("the store process of {} ended before this mount ended; the next mount of this root replays its write log", store.display()));
         drop(lock);
+    }
+
+    /// A ref link of a mount (R1).
+    fn link(name: &str, kind: RefKindWord, access: AccessWord) -> RefLink {
+        RefLink { schema: REF_SCHEMA, ref_id: Some(format!("id-of-{name}")), engine_name: name.to_owned(), kind, access }
+    }
+
+    /// The link as the reader gives it back.
+    fn read_back(l: &RefLink) -> LinkRead {
+        LinkRead { ref_id: l.ref_id.clone(), engine_name: Some(l.engine_name.clone()), kind: Some(l.kind), access: Some(l.access) }
+    }
+
+    /// R1: the ref link of a mount reads back with the values that the mount
+    /// wrote; the file has mode 0600 and no temp file stays (a new file,
+    /// then a rename). A ref ID that the mount cannot read stays unknown.
+    /// The release removes the link and the lock.
+    #[test]
+    fn the_ref_link_of_a_mount_reads_back() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = tmp.path();
+        let (dir, _server, mounted) = prepare(&app(), store).unwrap().into_parts();
+        let lock = take_mount_lock(&app(), store, &mid('1'), Path::new("/m/a")).unwrap();
+        let l = link("main", RefKindWord::Branch, AccessWord::ReadWrite);
+        lock.write_link(&l).unwrap();
+        let path = dir.join(format!("mount-{}.ref", mid('1')));
+        assert_eq!(read_link(&path), Some(read_back(&l)));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(!dir.join(format!("mount-{}.ref.tmp", mid('1'))).exists(), "no temp file stays");
+        let unknown = RefLink { ref_id: None, ..link("tag1", RefKindWord::Tag, AccessWord::ReadOnly) };
+        lock.write_link(&unknown).unwrap();
+        assert_eq!(read_link(&path), Some(read_back(&unknown)), "the second write replaces the first");
+        assert_eq!(read_link(&path).unwrap().ref_id, None, "an ID that the mount cannot read stays unknown");
+        lock.release();
+        assert!(!path.exists() && !dir.join(format!("mount-{}.lock", mid('1'))).exists(), "the release removes the link and the lock");
+        drop(mounted);
+    }
+
+    /// R1, T-61-13: the reader of a ref link gives none for a symlink, a file
+    /// over the cap, another `schema`, no `schema` and a body that is not a
+    /// JSON object; a word that it does not know, or a value of a wrong
+    /// type, is unknown for that value only.
+    #[test]
+    fn a_bad_ref_link_reads_as_none_or_unknown() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let at = |name: &str, body: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        let good = at("good.ref", br#"{"schema":1,"ref_id":"r","engine_name":"main","kind":"branch","access":"read-write"}"#);
+        std::os::unix::fs::symlink(&good, dir.join("link.ref")).unwrap();
+        assert!(read_link(&dir.join("link.ref")).is_none(), "a symlink is not followed");
+        let big = serde_json::to_vec(&serde_json::json!({"schema": 1, "engine_name": "x".repeat(MAX_RECORD as usize)})).unwrap();
+        assert!(read_link(&at("big.ref", &big)).is_none(), "over the cap");
+        assert!(read_link(&at("s2.ref", br#"{"schema":2,"engine_name":"main"}"#)).is_none(), "another schema");
+        assert!(read_link(&at("s0.ref", br#"{"engine_name":"main"}"#)).is_none(), "no schema");
+        assert!(read_link(&at("bad.ref", b"not json")).is_none(), "no JSON");
+        assert!(read_link(&at("arr.ref", b"[1]")).is_none(), "no JSON object");
+        let odd = read_link(&at("odd.ref", br#"{"schema":1,"ref_id":7,"engine_name":"main","kind":"shelf","access":"sometimes","extra":true}"#)).unwrap();
+        assert_eq!(odd, LinkRead { ref_id: None, engine_name: Some("main".to_owned()), kind: None, access: None });
+    }
+
+    /// R1: `prepare` of a new store process keeps the ref link of a live
+    /// mount and removes the link of a free lock and a link with no lock.
+    /// The list of live mounts has the mount point and the link of each live
+    /// lock; a link whose lock is free is not listed.
+    #[test]
+    fn a_ref_link_lives_with_its_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = tmp.path();
+        let (dir, server, mounted) = prepare(&app(), store).unwrap().into_parts();
+        let live = take_mount_lock(&app(), store, &mid('1'), Path::new("/m/a\u{1b}b")).unwrap();
+        let l = link("main", RefKindWord::Branch, AccessWord::ReadWrite);
+        live.write_link(&l).unwrap();
+        let ended = take_mount_lock(&app(), store, &mid('2'), Path::new("/m/b")).unwrap();
+        ended.write_link(&link("b2", RefKindWord::Branch, AccessWord::ReadWrite)).unwrap();
+        // The lock of mount 2 is free (its process ended with no release).
+        drop(ended);
+        // A link with no lock file.
+        std::fs::write(dir.join(format!("mount-{}.ref", mid('3'))), br#"{"schema":1,"engine_name":"x"}"#).unwrap();
+        let mounts = live_mounts(&app(), store).unwrap();
+        assert_eq!(mounts, vec![MountHere { id: mid('1'), mountpoint: Some(PathBuf::from("/m/a\u{1b}b")), link: Some(read_back(&l)) }]);
+        drop((server, mounted));
+        let (_dir, _server, _mounted) = prepare(&app(), store).unwrap().into_parts();
+        assert!(dir.join(format!("mount-{}.ref", mid('1'))).exists(), "the link of a live mount stays");
+        for gone in [mid('2'), mid('3')] {
+            assert!(!dir.join(format!("mount-{gone}.ref")).exists(), "the link of a free or missing lock goes");
+        }
+        // A live lock with no link yet: listed with no link.
+        let bare = take_mount_lock(&app(), store, &mid('4'), Path::new("/m/c")).unwrap();
+        let mounts = live_mounts(&app(), store).unwrap();
+        assert_eq!(mounts.len(), 2);
+        assert_eq!((mounts[1].mountpoint.as_deref(), &mounts[1].link), (Some(Path::new("/m/c")), &None));
+        bare.release();
+        live.release();
     }
 
     /// The live mount locks of a store: a held lock is listed; a lock file

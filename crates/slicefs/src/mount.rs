@@ -964,6 +964,10 @@ pub struct Started {
     /// `ctl/` lock or the write failed. [`Started::stop`] removes it before the
     /// root leaves its host.
     mount_record: Option<(std::path::PathBuf, crate::ctl::MountRecord)>,
+    /// The ref of the root for its link `ctl/mount-<id>.ref` (R1 of Phase
+    /// 61): the engine name, the kind and the access. `None` for a mount of a
+    /// store that this release can only read (it takes no `ctl/` lock).
+    link_root: Option<(String, crate::ctl::RefKindWord, crate::ctl::AccessWord)>,
 }
 
 /// What [`Started::stop`] did. The caller may ignore it: a mount that is not
@@ -1499,6 +1503,12 @@ pub(crate) fn start_in<A: MountServices>(
         (None, None, None) => None,
     };
     // The follower: after the renew thread, so a view that it makes is renewed.
+    // The ref of the root for its link in `ctl/` (R1): also the branch of a
+    // read-only mount, which has no lease and no hold of its own here.
+    let link_root = matches!(access, header::Access::ReadWrite)
+        .then(|| root_name.clone().or_else(|| follow_setup.as_ref().map(|(src, _)| src.branch().to_owned())))
+        .flatten()
+        .map(|name| (name, ref_kind, if mount_writable { crate::ctl::AccessWord::ReadWrite } else { crate::ctl::AccessWord::ReadOnly }));
     let follower = match follow_setup {
         Some((src, following)) if !following.interval().is_zero() => Some(crate::follow::Follower::start(src, following, args.lease.sink.clone())?),
         _ => None,
@@ -1544,6 +1554,7 @@ pub(crate) fn start_in<A: MountServices>(
         host: None,
         mount_id,
         mount_record: record,
+        link_root,
     };
     record_guard.0 = None;
     // The entry of the root in the host, then the request thread of the root
@@ -1662,6 +1673,7 @@ impl Started {
             host,
             mount_id: _,
             mount_record,
+            link_root: _,
         } = self;
         // A stop with no shutdown (a crash) joins the request thread here;
         // after a clean unmount destroy() did it already. Then the flusher:
@@ -1884,6 +1896,10 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         },
         _ => None,
     };
+    // R1 of Phase 61: the ref link of the mount beside its lock.
+    if let Some(lock) = own_lock.as_ref().or(alone.as_ref().map(|m| &m.lock)) {
+        link_ref(app, store_path, &started, lock, &print_sink());
+    }
 
     // ── Mount + startup log ────────────────────────────────────────────────────
 
@@ -2104,7 +2120,7 @@ fn start_first<A: MountServices>(
 /// The lock and the record in `ctl/` of a read-only mount alone (PD-19c of
 /// Phase 60, B1): `slicefs root list` and `slicefs report` of this machine see it.
 pub(crate) struct AloneMark {
-    lock: crate::ctl::MountLock,
+    pub(crate) lock: crate::ctl::MountLock,
     record: std::path::PathBuf,
 }
 
@@ -2146,6 +2162,34 @@ pub(crate) fn count_read_only_alone(places: &impl HostPlaces, store: &Path, moun
 /// `ctl/`, with the cause `e`.
 pub(crate) fn alone_note(e: &dyn std::fmt::Display) -> String {
     format!("note: slicefs root list and slicefs report of this machine do not show this read-only mount: {e}")
+}
+
+/// R1 of Phase 61: write the ref link `ctl/mount-<id>.ref` of the root of
+/// `started` beside its mount lock `lock`, after the start (E4 made a new
+/// branch a ref) and before the mounted line or the answer of the join. The
+/// ID of the ref comes from the note of its head; a note that does not read
+/// gives a link with no ID (`root list` then joins by the engine name). A
+/// failure is one note on `out` ([`link_note`]): the mount goes on, and
+/// `root list` shows no mount point for it.
+fn link_ref<A: MountServices>(app: &A, store: &Path, started: &Started, lock: &crate::ctl::MountLock, out: &LineSink) {
+    let Some((name, kind, access)) = started.link_root.clone() else { return };
+    let ref_id = crate::open::ref_map(app, store).ok().and_then(|refs| {
+        let head = match kind {
+            crate::ctl::RefKindWord::Branch | crate::ctl::RefKindWord::Temp => refs.store().branch(&name),
+            crate::ctl::RefKindWord::Tag | crate::ctl::RefKindWord::Pin => refs.store().tag(&name),
+        };
+        head.ok().and_then(|c| metadata::names::Props::decode(&c.note).ok()).map(|p| p.id.to_string())
+    });
+    let link = crate::ctl::RefLink { schema: crate::ctl::REF_SCHEMA, ref_id, engine_name: name, kind, access };
+    if let Err(e) = lock.write_link(&link) {
+        out(Stream::Err, &link_note(&e));
+    }
+}
+
+/// The note of a mount that cannot write its ref link into `ctl/`, with the
+/// cause `e`.
+pub(crate) fn link_note(e: &dyn std::fmt::Display) -> String {
+    format!("note: slicefs root list of this machine does not show the mount point of this mount: {e}")
 }
 
 /// Make the mount point when it is not there, and refuse a mount point that
@@ -2360,6 +2404,8 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
                 return failed(responder, format!("cannot take the lock of the mount in ctl/: {e}"));
             }
         };
+        // R1 of Phase 61: the ref link beside the lock, before the answer.
+        link_ref(&self.app, &self.store, &started, &lock, &out);
         let stop = match SessionStop::new() {
             Ok(s) => s,
             Err(e) => {
@@ -4412,5 +4458,84 @@ mod join_tests {
         assert_eq!(log_of(&app, &store, "a").len(), log_of(&app, &store, "base").len(), "the clone has only the commits of base");
         destroy(&s);
         s.stop();
+    }
+
+    /// The `ctl/` folder that [`links_at_serve`] looks at, and what it saw
+    /// there (R1). Only [`each_mount_has_its_ref_link_while_it_runs`] sets it.
+    static LINK_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static LINKS_SEEN: Mutex<Vec<ctl::LinkRead>> = Mutex::new(Vec::new());
+
+    /// A serve step with no FUSE that keeps the ref links of [`LINK_DIR`]
+    /// while the mount is served, then ends the session.
+    fn links_at_serve(started: &mut Started, _mp: &Path, _n: usize, _stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
+        if let Some(dir) = LINK_DIR.lock().unwrap().clone() {
+            for entry in std::fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|e| e == "ref") {
+                    LINKS_SEEN.lock().unwrap().extend(ctl::read_link(&path));
+                }
+            }
+        }
+        ready();
+        destroy(started);
+        Ok(())
+    }
+
+    /// The ID text of the ref `name`.
+    fn ref_id(app: &crate::App, store: &Path, name: &str) -> Option<String> {
+        Some(crate::open::ref_map(app, store).unwrap().resolve(name, |_| true).unwrap().id.to_string())
+    }
+
+    /// R1 of Phase 61: the first mount, a joined mount and a read-only mount
+    /// alone each have the ref link `ctl/mount-<id>.ref` of their ref while
+    /// they run, beside their live lock; after the end of each, the link is
+    /// gone. The links name the ref by its ID and engine name, never in the
+    /// record that `slicefs report` reads.
+    #[test]
+    fn each_mount_has_its_ref_link_while_it_runs() {
+        use crate::ctl::{AccessWord, LinkRead, RefKindWord};
+        let app = app();
+        let (dir, store) = seeded(&app);
+        let link = |name: &str, kind, access| LinkRead { ref_id: ref_id(&app, &store, name), engine_name: Some(name.to_owned()), kind: Some(kind), access: Some(access) };
+        // The first mount: its lock and its link, as `run_mount` takes them.
+        let a = host_with(&app, &store, links_at_serve, StartArgs { branch: Some("a".into()), ..StartArgs::default() });
+        let ctl_dir = ctl::ctl_dir_of(&app, &store).unwrap();
+        let lock_a = ctl::take_mount_lock(&app, &store, a.mount_id().unwrap(), &dir.path().join("ma")).unwrap();
+        link_ref(&app, &store, &a, &lock_a, &print_sink());
+        let live = ctl::live_mounts(&app, &store).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].link, Some(link("a", RefKindWord::Branch, AccessWord::ReadWrite)));
+        // A joined mount: its link is there while it is served.
+        *LINK_DIR.lock().unwrap() = Some(ctl_dir.clone());
+        let (_, end) = join(&app, &store, &dir.path().join("mb"), MountRoot { branch: Some("b".into()), ..MountRoot::default() });
+        assert!(end.unwrap().error.is_none());
+        *LINK_DIR.lock().unwrap() = None;
+        let mut seen = std::mem::take(&mut *LINKS_SEEN.lock().unwrap());
+        seen.sort_by(|x, y| x.engine_name.cmp(&y.engine_name));
+        assert_eq!(seen, vec![link("a", RefKindWord::Branch, AccessWord::ReadWrite), link("b", RefKindWord::Branch, AccessWord::ReadWrite)]);
+        let refs_left = || std::fs::read_dir(&ctl_dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "ref")).count();
+        assert_eq!(refs_left(), 1, "the link of the joined mount is gone after its end");
+        // No ref name in the records that `report` reads.
+        for rec in ctl::mount_records(&app, &store).unwrap() {
+            let ctl::RecordRead::Recorded(map) = rec else { panic!("a record") };
+            assert!(!serde_json::to_string(&map).unwrap().contains("\"a\""), "{map:?}");
+        }
+        lock_a.release();
+        destroy(&a);
+        a.stop();
+        assert_eq!(refs_left(), 0, "the release removes the link of the first mount");
+        // A read-only mount alone.
+        let args = StartArgs { branch: Some("b".into()), read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() };
+        let ro = start(&app, &store, &args, None).expect("a read-only mount alone");
+        let mark = count_read_only_alone(&app, &store, &dir.path().join("mro"), &mount_record(&args, false, RefKindWord::Branch, &ro.config), &print_sink()).expect("its lock");
+        link_ref(&app, &store, &ro, &mark.lock, &print_sink());
+        let live = ctl::live_mounts(&app, &store).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].link, Some(link("b", RefKindWord::Branch, AccessWord::ReadOnly)));
+        mark.end();
+        assert!(ctl::live_mounts(&app, &store).unwrap().is_empty());
+        assert_eq!(refs_left(), 0, "the end of the read-only mount removes its link");
+        destroy(&ro);
+        ro.stop();
     }
 }
