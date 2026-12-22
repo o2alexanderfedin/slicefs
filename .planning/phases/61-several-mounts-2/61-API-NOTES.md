@@ -25,4 +25,10 @@ Output changes (added items only):
 12. `slicefs root list` and `pin list` have a new `MOUNT` column. Each JSON row has a new key, `mounts`. The JSON `schema` stays 2.
 13. `slicefs report` has a new key, `mount.N.role` (`first`, `joined`, `alone`). It also lists a `--read-only` mount alone.
 
+Changes from the fixes of the code review:
+
+14. `signals::install` now takes an `FnOnce` stop function. An `FnMut` stop function also builds. The stop function runs one time, on its own thread. A second signal stops the process immediately, also while the stop function runs.
+15. `config::ConfigBuilder::build` refuses a relative `run_dir`. The error names the key `run_dir`. The new function `config::check_run_dir(dir)` does the same check.
+16. The default port of the S3 endpoint does not change the `ctl/` folder of a store at a URL. `http://h` and `http://h:80` give the same folder.
+
 The store format (11), the ctl schema (1) and the JSON schema (2) do not change.
