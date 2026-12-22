@@ -4,17 +4,17 @@ milestone: v2.9
 milestone_name: Release v2.8 and two operator fixes
 current_phase_name: defining requirements
 status: planning
-stopped_at: Completed 64-03-PLAN.md
-last_updated: "2026-12-22T14:28:20.981Z"
+stopped_at: "Completed 65-01-PLAN.md (prep: version, notes, gates; tsan failed once, #761)"
+last_updated: "2026-12-22T17:21:38.659Z"
 last_activity: 2026-12-22
 last_activity_desc: Milestone v2.9 started
-state_head: 665fb9705cf6a4098147fc58be7272a78642606d
+state_head: f2d84126d0032aae9ec886100a548c7ba1ca56b5
 progress:
   total_phases: 4
   completed_phases: 2
-  total_plans: 4
-  completed_plans: 4
-  percent: 0
+  total_plans: 5
+  completed_plans: 5
+  percent: 50
 ---
 
 # Project State
@@ -398,8 +398,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-22T14:28:20.908Z
-Stopped at: Completed 64-03-PLAN.md
+Last session: 2026-12-22T17:21:37.980Z
+Stopped at: Completed 65-01-PLAN.md (prep: version, notes, gates; tsan failed once, #761)
 Resume file: None
 
 ## Operator Next Steps

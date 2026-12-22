@@ -1,103 +1,121 @@
-This release reads and writes store format 11, the same format as `v2.6.0` and `v2.6.1`. It reads the stores of these releases with no conversion. The seed and import commands change in a way that breaks old scripts: see "Changed: `seed` and `import`".
+This release reads and writes store format 11. This is the same format as `v2.6.0` and `v2.7.0`. This release reads the stores of these releases with no conversion. A store can now have two new folders: `sindex/` (the store index) and `badcopy/` (the records of bad copies). The binaries of `v2.6.0` and `v2.7.0` still work on a store that has these folders. A test did these steps with each of the two binaries: `root create`, `root clone`, a branch write, `scrub`, `gc` and `rehash --dry-run`. These older binaries do not read the two folders, and they do not change them.
 
-### Store format 11 is frozen
+### Several mounts of one store
 
-- Store format 11 is frozen. Each later release reads a store of format 11 that `v2.6.0` made, or converts it with a documented command.
-- There is no promise that a later release writes format 11. A later release can write a later format.
-- The official `v2.6.0` release binary made a test store of format 11 one time. The repository keeps this store as a fixture (a fixed test store) in `crates/slicefs/tests/fixtures/store-v11`.
-- Each PR (pull request) runs two checks of the fixture. A test reads each ref of the fixture in the test process. A Linux script mounts each ref read-only with FUSE and compares each file with its SHA-256 value. When a check fails, the reader must be fixed, not the fixture.
-- See `docs/design/store-format.md`, section "Stability", and `docs/user/upgrade.md`.
+- One store process now serves several mounts of one store (#92).
+- The first `slicefs mount` of a store on a machine becomes the store process of the store. A later `slicefs mount` of the same store sends a request to the store process. Then the store process also serves the new mount.
+- The later command stays in the foreground until its own mount ends. The store process ends after the last mount of the store ends. A store process serves a maximum of 64 mounts.
+- Each mount has its own root (`--branch`, `--root`, `--commit` or `--temp`) and its own mount point. Each mount also has its own values of `--read-only`, `--follow-interval`, `--tar`, `--force-takeover`, `--hash` and `--chunk-profile`.
+- The other options are options of the whole store. Examples: `--local-dir`, `--workers`, `--commit-interval`, `--gc-interval` and `mount.unmount_limit`. The first mount sets these options. When a later mount gives a different value, SliceFS refuses the mount. The message names the option and the two values.
+- A commit of one root does not stop the writes to another root. When two roots write the same data, the store keeps the data one time.
+- A branch has one writable mount. SliceFS refuses a second writable mount of the same branch, also with `--force-takeover`. The message names the mount point of the first mount. A tag, a pin or a `--read-only` mount can run next to the writable mounts.
+- `slicefs gc` and the collector of `--gc-interval` run while several roots are mounted. One store process runs one collector thread for all its writable roots.
+- After a crash of the store process, each root replays its own write log.
+- `slicefs unmount <mountpoint>` waits only for the mount at that mount point. The other mounts of the store process continue.
+- While two or more roots of the store are mounted, SliceFS refuses `slicefs root commit` with no ref. Give the ref.
+- A mount of a branch with no commit now makes the first commit of the branch when the mount starts. Thus `root list` and `root commit` know the branch immediately.
+- `slicefs root list` and `slicefs pin list` have a new column, `MOUNT`. It shows the mount points of each ref on this machine, or `-`. Each JSON row has the new key `mounts`. The JSON `schema` stays 2.
+- A store at a URL (`s3://`): the new key `run_dir` (variable `SLICEFS_RUN_DIR`) sets the run folder. The default is `$XDG_STATE_HOME/slicefs`, then `$HOME/.local/state/slicefs`. The `ctl/` folder of the store goes into this run folder. Thus all mounts of one `s3://` store on one machine find one store process, also with different `--local-dir` values. With no run folder, `ctl/` stays in `--local-dir`, as in `v2.7.0`. Then the mount prints a note.
+- After an update from `v2.7.0`, let the mounts of the older release end before you start a mount of the same store with this release. A store process of an older release cannot add a mount. Thus this release refuses the new mount, and the message tells you why.
+- See `slicefs mount --help`, `docs/user/commands.md` and `docs/user/limits.md`.
 
-### Changed: `seed` and `import`
+### Stop at the first signal: `mount.unmount_limit`
 
-This change breaks scripts that use the old forms. The v2.6.1 warnings are gone, because the old forms are refused now.
+- At the first SIGTERM, SIGINT or SIGHUP, the store process unmounts each mount. Each mount gets its final commit.
+- Each mount has a time limit to unmount. The new key `mount.unmount_limit` (variable `SLICEFS_MOUNT_UNMOUNT_LIMIT`, no flag) sets this limit in whole seconds. The default is 5 s. The key is an option of the whole store.
+- A mount can still be busy at the limit, for example when a program has a file open in it. Then SliceFS writes one line that names the mount point. SliceFS removes the mount point (Linux: a lazy unmount; macOS: a forced unmount) and stops the FUSE session of that mount. The mount still gets its final commit. The programs with open files in that mount get I/O errors.
+- Before, a busy mount continued to run until a second signal. In Docker, a busy mount then got no final commit, because Docker stops a container 10 s after its stop signal (#608). The limit does not include the final commit. On a store in a folder, the final commit is normally fast, and the full stop now ends in these 10 s. On a store at a URL (`s3://`), the final commit uploads the last pack. This can take more time. Then give the container a longer stop timeout, for example `docker stop -t 60`.
+- A second signal still stops the process immediately. The mounts that still run get no final commit.
 
-- `--name NAME` is necessary for `seed` and `import`. A command line with no `--name` is a usage error (exit code 2).
-- `seed` and `import` refuse a path with no store, and make nothing there (no directory and no header): `slicefs seed error: no store at STORE; run slicefs store create STORE` (exit code 1). For `import`, the text starts with `slicefs import error:`.
-- `seed` makes only a tag, and never a branch. The global option `--branch` has no effect on `seed`. Only `slicefs root create` and `slicefs root clone` make a branch.
-- `--hash`, `--chunk-profile` and `--boundary-salt` are options of `slicefs store create` only. The hidden test option `--format-line` is also an option of `store create` only. `seed` and `import` use the settings of the store.
-- You can run the same `seed` or `import` again. The result depends on the tag `NAME` and on the tree:
+### Faster branch open: the store index
 
-| Case | stdout | stderr | Exit code |
-|---|---|---|---|
-| The tag `NAME` has the same tree | `ID NAME` | `note: tag NAME exists with the same tree; nothing was made` | 0 |
-| The tag `NAME` has another tree | nothing | `slicefs seed error: tag NAME is taken by another tree` | 1 |
-| The tag `NAME` is deleted while the command runs | nothing | `slicefs seed error: the tag NAME was deleted while this command ran; nothing was made` | 1 |
-| There is no tag `NAME`, and an older tag `OTHER` has the same tree | `ID NAME` of the new tag | `note: the tree is the same as tag OTHER` | 0 |
+- The collector now writes a store index in the folder `sindex/` (#709). The index is a list of each object and the pack that has the object. With the index, a branch open does not read the table of each pack.
+- On an older store, the first `slicefs gc` of this release builds the index. A mount with `--gc-interval` also builds it. After that, a writer writes a small delta at each commit. A later collector round merges the deltas.
+- `slicefs gc` prints one new line, `store index: ...`. The lines and their meanings are in `docs/user/roots.md`.
+- Measured with a test store and a backend that counts the requests: after one `slicefs gc`, the branch open of `mount --branch` made 6 requests. This was the same with about 100 packs and with about 5,000 packs. With no index, it made 109 and 5,010 requests. `root create` went from 117 and 5,018 requests to 19 and 22 to 24.
+- The index does not contain a pack that an older binary wrote. Until the next index build, a branch open that needs an object of such a pack reads the table of each pack. The next `slicefs gc` builds a new index.
 
-In the first three rows, the command writes nothing into the store. A repeat reads all of the source again and computes its tree, because it must know the tree.
+### Large chunks: uploads in the background
 
-What to change in a script:
+- A chunk of 1 MiB or more goes into a pack of its own. A write of such a chunk now returns when its pack is ready in memory. The writer uploads these packs on its own threads. A commit still returns only when each pack is durable.
+- A budget of 32 MiB for each writer sets the number of these uploads at the same time: 32 uploads for 1 MiB chunks, 8 for 4 MiB chunks, 2 for 16 MiB chunks.
+- The help of `--chunk-profile` (`store create`, `mount` and `rehash`) now says this: a profile with a MIN of 1024 KiB or more gives one object for each chunk.
+- Measured: the first commit of 1 GiB, with 40 ms for each request, profile 256/1024/4096 against the default 4/8/32. With one writing thread, the large-chunk profile took 0.59 times the time of the default profile. With 4 threads, it took 1.40 times (range 1.02 to 1.73, 6 rounds). The target was below 1.5 times. With 4 threads, only some rounds met the target.
 
-```sh
-slicefs store create STORE
-slicefs seed STORE SOURCE_DIR --name NAME
-slicefs root clone STORE NAME --name BRANCH
-```
+### Journal: one disk sync for many callers
 
-Give the store settings to `store create`, not to `seed`. Make a branch with `root clone` when a writable mount needs one. The full rules are in `docs/user/README.md`, in the section "Copy a directory tree into a store".
+- When several callers sync the write log at the same time, one disk sync now covers all of them (#716). A caller that comes during a disk sync waits for that sync. The next disk sync covers all the callers that wait.
+- Before the next disk sync, the journal can wait a short time for the callers of the last sync to come back. The maximum wait is the smaller of two values: 2 ms, and one eighth of the mean time of a disk sync. One caller alone never waits.
+- A failed disk sync fails each caller that waits for it.
+- Measured on macOS (APFS), with 8 callers that each append and sync in a loop, median of 6 runs: 35.0 syncs/s before, and 126.2 syncs/s with the shared sync. In a second run, on a busier machine, the short wait increased the rate from 135.7 to 216.4 syncs/s. On Linux in Docker, the runs showed no gain and no loss.
 
-### Reads: one read plan for each READ
+### Bad copies: you can restore a damaged file
 
-- A FUSE READ request of a committed file now makes one read plan. The plan reads the near objects of one pack with one read into a pooled buffer (a buffer that SliceFS keeps and uses again).
-- SliceFS checks the hash of an object where it lies in the buffer. It decompresses a compressed object directly into a pooled buffer. Each object that SliceFS reads from a pack is still checked.
-- The reply to the kernel is a list of slices of these buffers (an iovec). SliceFS does not copy the data into one reply buffer.
-- When a second READ comes to a file while the first READ is busy, the second READ uses a copy of the state of the first reader. It does not read the tree nodes again.
-- The bytes of each reply are the same as before. The slicefs tests pass, the Linux FUSE smoke test with the check of the format-11 fixture passes, and a large copy on a macOS FUSE-T mount passes.
-- Measured in Linux Docker, one run for each row, 256 MiB cold read: the system calls of the daemon went from 202.7 to 73.8 for each MiB (random data), and from 192.3 to 72.9 for each MiB (text). The target was about 24 to 32, and it is not met. The data copies went from 5 to 3.14 for each MiB (random data) and from 5 to 4.14 for each MiB (text). The speed numbers of the read plan and the slot together are in the next section.
+- A copy is one stored instance of an object in a pack.
+- Before, you could delete a damaged file and copy it back from a backup, but a read of the new file still gave an I/O error. SliceFS found the object in the store, so it did not write the good bytes again (#719).
+- Now a write does not use a copy that is known to be bad. It stores the bytes again. When a read finds a bad copy, it tries another copy of the object.
+- `slicefs scrub` writes one record for each bad copy that it finds, in the folder `badcopy/` of the store. A mount reads these records when it starts. The garbage collector removes a record when the pack of the copy is gone.
+- The garbage collector never keeps only the bad copy of a live object. Before it deletes a copy, it reads the copy that stays.
+- The restore steps are in `docs/user/scrub.md`. Run scrub first. Then delete the damaged file, and copy it back. Use a mount of this release: `v2.6.0` and `v2.7.0` do not read the records.
 
-### Memory pools: the key `pools`
+### `slicefs report` and the user guide
 
-- A new configuration key `pools` (flag `--pools`, variable `SLICEFS_POOLS`) is `true` by default. With `true`, SliceFS keeps the zstd contexts (the work memory of the zstd compression) and the read buffers between requests and uses them again. SliceFS keeps a maximum of 16 idle zstd contexts of each kind, and a maximum of 2 MiB of idle read buffers.
-- With `false`, SliceFS makes a new zstd context and a new read buffer for each use. Use `false` only to compare the speed. The two values write the same bytes to the store, and reads give the same bytes.
-- At unmount, the daemon writes one more line, `pools:`, with the counts of the pools.
-- See `docs/user/config.md`.
+- `slicefs report <store>` prints the facts for a bug report:
+  - the version and the git commit;
+  - the OS and the kernel;
+  - the FUSE library and its version;
+  - the store format and its flags;
+  - the numbers of `slicefs stats`;
+  - the options of each mount of the store on this machine.
+- `--json` prints the same facts as one JSON object. The output has no file names, no file data and no user paths.
+- The GitHub repository has a bug report form and a feature request form.
+- New pages in `docs/user/`: `quick-start.md`, `commands.md` (the `--help` text of each command), `troubleshooting.md` and `reporting-bugs.md`. `docs/user/README.md` lists all pages.
+- CI checks that `commands.md` is equal to `--help`. CI also checks that each message that `troubleshooting.md` quotes is in the source.
 
-### macOS: more request workers by default
+### `slicefs gc`: exit status 3
 
-- On macOS, the default number of request workers is now half the CPUs, with a maximum of 4. Before, it was 1. Linux does not change: half the CPUs, with a maximum of 8.
-- `--workers` (variable `SLICEFS_MOUNT_WORKERS`) still sets the number.
-
-### Reads: the decoded-chunk slot
-
-- When a chunk is larger than a READ request, SliceFS fetches, decodes and checks the chunk one time. Then it keeps the chunk in the decoded-chunk slot for the next READ requests of the file. A chunk is one part of a file in the store.
-- A file keeps its last 8 chunks. All files together keep a maximum of 64 MiB. SliceFS frees the slot of a file at the last close of the file.
-- The slot works with `pools = true` and with `pools = false`.
-- When two READ requests need the same chunk and the chunk is not in the slot, they share one fetch. Thus a READ can wait for the fetch of another READ, but only for a chunk that it also needs.
-- The `pools:` line at unmount now also gives the hits and the misses of the slot.
-- With the default chunk profile (4/8/32 KiB), the chunks are smaller than a READ of 128 KiB. Thus the gain of the slot is small with the default profile. The slot helps with large chunks, for example with `--chunk-profile 1024/4096/16384`.
-
-Measured on Linux in Docker, read-only mount, `pools = true`, 3 rounds, files of 256 MiB, median of the rounds. The host was not quiet. Each SliceFS read had a direct read of the same file immediately before it. "Before" is the read path before the read plan of this release. "After" includes the read plan and the slot.
-
-| Chunks | Data | Before | After |
-|---|---|---|---|
-| 16 MiB | random | 71 MiB/s, 15.8 ms/MiB | 537 MiB/s, 2.4 ms/MiB |
-| 16 MiB | text | 34 MiB/s, 31.3 ms/MiB | 376 MiB/s, 4.2 ms/MiB |
-| 4/8/32 KiB (default) | random | 594 MiB/s, 2.4 ms/MiB | 590 MiB/s, 2.3 ms/MiB |
-| 4/8/32 KiB (default) | text | 399 MiB/s, 4.2 ms/MiB | 456 MiB/s, 3.5 ms/MiB |
-
-- The ms/MiB value is the CPU time of the daemon for each MiB of data. The target was about 1 ms/MiB. It is not met.
-- The MiB/s differences of the default profile are smaller than the noise between rounds (about 25%).
-- All rows and the method are in `docs/research/io-performance.md`, section 8.2b.
-
-### macOS: read memory and slot hits
-
-- On macOS, the memory of the daemon grew with the size of the file that it read, because the allocator kept freed big blocks. Now the `slicefs` binary on macOS maps each block above 1152 KiB with `mmap`, and unmaps it when it frees the block. A read of 2 GiB now has a peak of 89 MiB (276 MiB before). A read of 4 GiB has a peak of 99 MiB.
-- This `mmap` rule also applies to big blocks of the write path. Its effect on the write speed was not measured.
-- On macOS, the hit rate of the slot went from 39% to 82%.
-
-### Tests on virtual time
-
-- The tests do not wait for a fixed real time now. Each test wait is on an event, a bounded poll, or a manual clock. The stress tests run on a manual clock.
-- A CI (continuous integration) check fails on each fixed wait in a test. The check also finds a constant `recv_timeout`, a condvar wait, `park_timeout`, a tokio `timeout` on real time, and a loop that only the time ends. See `docs/design/clocks.md`.
-- The stress tests on the manual clock took about 1.2 times as long as before, because they made more commits. Now each timed run sets its commit interval. One-file mode keeps the commit at each 250 ms, because there the requests wait for a commit. Measured as an interleaved A/B on one host (8 pairs): the stress binary takes the same time as before the manual clock (median pair ratio 0.976).
-- The lock rows of the `lock-stats` build now use the clock of the store. In a test on a manual clock, the rows are in virtual time. Thus a test finds a lock that a thread holds across a pause, also in a release build.
+- When the index step fails in one or more rounds of the run, `slicefs gc` exits with status 3. It still prints its other lines first. The `store index:` line names the failed rounds.
+- Damaged packs or missing live objects still give exit status 1.
+- The collector of a mount does not change. A failed index step does not stop the mount, and the next round tries again.
 
 ### Fixes
 
-- `slicefs rehash SRC DST`: after a crash at the end of the copy, the same command again did not always finish the copy. A power-loss test found this at 9 of 115 crash points (#686). Now the run closes the branch of the copy before it writes the done tag. A rerun into a done copy also removes what an older build left. The power-loss test passes at all 115 points.
-- macOS: the allocator of the `slicefs` binary stops the process when an `munmap` call fails. Before, a debug build could panic in the free of a block. A release build did not have this problem. The code review of the allocator found no other problem. See `docs/design/unsafe-review.md`.
+- macOS: an unmount of a busy FUSE-T volume can fail. Then the unmount watcher could stop the FUSE-T server of that volume, and the mount did not work after that. The cause: during a failed unmount, the macOS mount table does not show the volume for a short time. Now the watcher accepts that a volume is gone only when the kernel list of mounts also does not have it. This fix also applies to a failed `slicefs unmount` of a busy mount.
+- macOS: SliceFS now finds the FUSE-T server of a mount point by the exact mount point. Before, SliceFS could find the wrong server when the name of one mount point ended with a space and the name of another mount point.
+
+### Changes for programs that embed SliceFS
+
+Changes that can stop a build (crate `slicefs`, if no other crate is named):
+
+- `signals::install`: the stop function is now `FnOnce(c_int)`, and it returns nothing. It runs one time, on its own thread. It prints its own lines (`signals::stop_text`, `signals::late_text`). In `v2.7.0`, it was `FnMut(c_int) -> bool`.
+- `MountConfig` has a new field, `unmount_limit: Option<u64>` (seconds). `HostConfig` has a new field, `run_dir: Option<PathBuf>`. Add the fields to each struct literal, or use `..Default::default()`.
+- `gc::run_gc` and `gc::gc_report` need `Sync` on the app. `App` is `Sync`.
+- `storage-engine`: the trait method `LogHome::journal` takes two more arguments, a `storage::Gather` and a `JournalClock`.
+- `storage-engine`: `Tuning`, `CollectOptions` and `Collected` have new public fields (see below). Add the fields to each struct literal, or use `..Default::default()`.
+- `collector::ReaderCheck` now needs `Sync`.
+- `backend::dir::STORE_DIRS` now has 11 names. The new names are `sindex` and `badcopy`.
+
+New items:
+
+- `ConfigBuilder::mount_unmount_limit(u64)`, `ConfigBuilder::run_dir` and `config::check_run_dir`. `ConfigBuilder::build` refuses a relative `run_dir`.
+- `signals::stop_text` and `signals::late_text`: the lines of the first signal and of a late mount.
+- `mount::start_with_lines`: the same as `mount::start`, but the mount writes its lines to a line sink.
+- `gc::IndexStepFailed`: the error of `gc::run_gc` when the index step failed. The command changes it to exit status 3.
+- The module `report`.
+- `AppBuilder::share_dedup`, `backend::dir::probe_store` and `collector::run_rounds_checked`.
+- `storage-engine`: `Tuning` has these new fields: `large_seals_in_flight`, `large_seal_bytes_in_flight`, `background_uploads`, `store_index`, `index_keys_max`, `index_page_cache`, `index_filter_disk` and `journal_gather`. `CollectOptions` has the `index_*` fields. `Collected` has new counts: `checked`, `bad_copies` and the `index_*` counts.
+
+Changed behavior:
+
+- A config that a program builds in code has no run folder. To get one store process for each `s3://` store, set `run_dir`.
+- `mount::start` of a branch with no commit makes the first commit of the branch immediately.
+- GC runs while two or more roots of one store are mounted.
 
 ### Known limits
 
-The known limits of the release before this one stay. The full list is in `docs/user/limits.md`.
+This release removes two limits of the release before it:
+
+- One mount for each store on one machine (#92).
+- In Docker, a busy mount got no final commit at a stop (#608). Now it gets its final commit. For a store at a URL (`s3://`), read about the stop timeout in the section on `mount.unmount_limit`.
+
+The other known limits stay. The full list is in `docs/user/limits.md`.
