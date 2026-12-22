@@ -182,6 +182,53 @@ Failure scenario: the first `slicefs mount s3://b/p /m/a` runs in `~/x`, and a s
 **Issue:** "Host A" is two independent mount-lite roots on one `App` and one fault. It has no `StoreHost`, no join, no shared sibling set and no shared collector. Host B also mounts each root alone. So `two_roots_replay_their_own_logs` shows that each journal replays only its own log, but it does not exercise the replay of a joined root in a store process after a crash of that process. That path is covered only by `mount.rs` `replay_keeps_its_lease` (no crash) and by `multi-mount.sh` step 6 (real kill, Linux only).
 **Fix:** Change the module doc and the test names to say "two writers of one App". You can also add one round where host B mounts `crash` first and then joins `crash-b` through `start_in(.., HostRole::Joined(..))`.
 
+## Fix status
+
+Fixed on 2026-12-22 on `gsd/phase-61-several-mounts-2` (scope: all Warnings, Info items IN-01 and IN-03 to IN-06; IN-02 only if simple). One commit for each finding, plus docs commits.
+
+| Finding | Status | Commit(s) | Test |
+|---|---|---|---|
+| WR-01 | fixed | ffd981bb | `signals::tests::a_second_signal_exits_while_the_first_stop_still_runs` (red before the fix: the second signal timed out); Linux `multi-mount.sh` `second-signal-exits-at-once` ok |
+| WR-02 | fixed | 22d44b96 | `unmount::tests::a_mount_point_with_a_space_finds_only_its_own_daemon` (red before the fix); Linux `multi-mount.sh` step 9 (new); macOS FSKit round 5 now uses mount points with a space and checks that the last unmount returns after its process exited |
+| WR-03 | fixed | 809e357f, d08bf25b (docs) | `unmount::tests::a_command_with_a_time_limit_gives_its_output_or_none`; the lsof open-files test passes with `-b` on macOS |
+| WR-04 | fixed | be81161b | `the_run_folder_has_a_key_and_a_default` and `the_builder_sets_each_key` (red before the fix) |
+| IN-01 | fixed | f3da5f23 | clippy (no dead code) |
+| IN-02 | not fixed (documented) | - | - |
+| IN-03 | fixed | 1e3e0d3f | none (the sink of a joined root writes to stderr; a test cannot read it) |
+| IN-04 | fixed | 1dd3dc2b, 6079c552 (fact row F54) | `an_older_mount_in_the_old_place_is_refused`; `docs-check facts` of troubleshooting ok |
+| IN-05 | fixed | 545012e7 | `the_ctl_folder_of_a_url_store_is_keyed_by_the_store_not_by_the_local_dir` (red before the fix) |
+| IN-06 | fixed (docs only) | dfc7069d | - |
+
+Notes:
+
+- WR-01: the stop of the first signal runs on its own thread (started with the handlers), so the reader of the signal pipe exits at the second signal also while an unmount does not end. The reviewer also proposed a time limit for each unmount command. That is not done: E3 needs only the exit at the second signal, and a limit would also stop a slow unmount that works.
+- WR-02: the candidates still come from the program name in `ps`; the subcommand and the mount point come from the real argv (`argv_of`, the R5 reader).
+- WR-03: `lsof -b -p` and `lsof +D` run with a 5 s limit; lsof refuses `-b` with `+D`. With no answer, a note goes to stderr; the unmount then waits for each daemon of the mount point. The time inventory lists the new wait as other-process.
+- WR-04: a relative `run_dir` (file or variable) is a config error that names its source; `ConfigBuilder::build` also refuses it (new `config::check_run_dir`). A relative `XDG_STATE_HOME` (the XDG rule) or `HOME` is ignored. A relative path made absolute at load time would still depend on the current folder, so it is refused, not resolved.
+- IN-02 is not fixed. The fix would make `use_collector` wait until the stopping collector thread ends, and that thread waits for a running GC round. So a joined mount would wait for a GC round (minutes on S3) before it starts. In the short window today, the engine `gc/state` owner makes the second collector skip with `BUSY_NOTE`, so no data is at risk.
+- IN-05: an endpoint with no scheme gets no default scheme: the S3 client refuses it, so it opens no store.
+- IN-06: the test names stay, because `ci.yml` runs them by exact name.
+- 61-API-NOTES.md has items 14 to 16 for these changes (af:plain).
+- After the push: `macos-mounts.yml` on the branch for "Multi-mount check (fskit)" (round 5 now uses mount points with a space) and "Report check (fskit)".
+
+Checks on the final tree (macOS host and Linux Docker):
+
+- `scripts/safety/clippy.sh` (RUST_STABLE=stable, macOS): ok, unsafe count ok (37 files, 180 tokens).
+- `storage-inventory.sh` and `time-inventory.sh`: self-test and gate ok.
+- `cargo test -p slicefs --lib`: 687 passed. `slicefs-cli` lib, `signal_tests`, `store_spec_tests`: ok.
+- `run.sh multi-mount`: PASS (228 ok lines, no FAIL).
+- `SLICEFS_WORKERS=4 run.sh verify`: PASS (67 ok lines, no FAIL). The first run hung in the build: the sccache server of the build cache ran `rustc +stable`, and rustup waited on a toolchain download (no CPU for 10 min). This is not from these fixes. The rerun with `SLICEFS_CACHE_VOL=` (cache off) passed.
+- Linux clippy: the Docker image has no clippy. The Linux build of the fixes showed one dead-code warning, `procargs2_argv` (R5, before these fixes); 93482758 gives it the dead-code allow off macOS, and the Linux build then has no warning in `crates/`.
+- docs-check: `selftest`, `index`, `commands target/debug/slicefs`, `pages`, `inbound`, `stale` (0), `facts` (troubleshooting, reporting-bugs), `same-facts` for each af:plain text, `summary` of this file: ok.
+
+## af:plain
+
+| file | kind | af:plain | same-facts |
+|---|---|---|---|
+| docs/user/config.md | changed (WR-04: a relative run_dir) | yes | ok |
+| docs/user/README.md | changed (WR-03: the 5 s limit of lsof) | yes | ok |
+| docs/user/troubleshooting.md | changed (IN-04: the new refusal text) | yes | ok |
+
 ---
 
 _Reviewed: 2026-12-22T06:00:43Z_
