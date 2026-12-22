@@ -28,9 +28,9 @@ metrics:
 actuals:
   tokens: 9000
   tasks: 4
-  commits: 7
+  commits: 9
 plan_head_before: 126c0abec382dba07a382eedfb6f8d1ef0fd22d9
-plan_head_after: f2d84126PLACEHOLDER
+plan_head_after: 728936e627a8811eeebe60183de920f49882a7a4
 ---
 
 # Phase 65 Plan 01: v2.8.0 prep (version, release text, local gates) Summary
@@ -48,6 +48,7 @@ Workspace version 2.8.0 in 15 crates and `Cargo.lock`, a fact-checked af:plain r
 | bac0935a | docs(65-01): the unmount limit does not bound the final commit |
 | ef117461 | docs(65-01): summary of the v2.8.0 prep: version, release text, gates |
 | f2d84126 | docs(65-01): release text: the #608 limit line agrees with the stop section |
+| 728936e6 | docs(65-01): summary update, Linux clippy, AppBuilder::share_dedup name |
 
 ## check-version.sh
 
