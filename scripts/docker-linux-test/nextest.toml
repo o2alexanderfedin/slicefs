@@ -2,5 +2,7 @@
 # --config-file). The run is as long as its longest test if that test starts
 # late, so the slow tests start first.
 [[profile.default.overrides]]
-filter = 'binary(scrub_walk_memory_tests) | test(=tests::order_independence) | test(=file::tests::the_key_is_the_key_of_the_whole_data_for_any_write_sizes_and_steps)'
+# The each-step cases with siblings (Phase 61) take 76-166 s each in plain and
+# in instrumented builds; storage-engine is near the end of the test list.
+filter = 'binary(scrub_walk_memory_tests) | test(=tests::order_independence) | test(=file::tests::the_key_is_the_key_of_the_whole_data_for_any_write_sizes_and_steps) | (binary(each_step) & test(/sibling/))'
 priority = 100
