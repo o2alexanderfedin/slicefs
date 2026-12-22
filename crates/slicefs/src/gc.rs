@@ -262,7 +262,7 @@ fn end_dead_leases(refs: &metadata::names::RefMap) {
 
 #[cfg(test)]
 mod tests {
-    use super::{GcOptions, IndexStepFailed, gc_report, gc_with, index_line};
+    use super::{GcOptions, IndexStepFailed, gc_report, gc_with, index_line, outcome};
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -401,5 +401,90 @@ mod tests {
         );
         let cleaned = Collected { index_deleted: 4, ..c(IndexBuild::Current) };
         assert_eq!(index_line(&cleaned), "store index: no build, the index is up to date; deleted 4 old index objects");
+    }
+
+    /// D-09, D-07: the end of a run from its sums. Only a run whose index state
+    /// is `Failed` ends with [`IndexStepFailed`]; damage wins with its own
+    /// message (exit status 1), also when the index step failed too.
+    #[test]
+    fn the_outcome_of_a_run_names_the_failed_index_step_and_lets_damage_win() {
+        let c = |index, index_errors| Collected { index, index_errors, ..Collected::default() };
+        for errors in [1, 3] {
+            let err = outcome(&c(IndexBuild::Failed, errors)).unwrap_err();
+            assert_eq!(err.downcast_ref::<IndexStepFailed>(), Some(&IndexStepFailed));
+            assert_eq!(err.to_string(), "gc: the store-index step failed; the lines above say what gc freed, and the next gc tries the index step again");
+        }
+        for ok in [
+            c(IndexBuild::Built, 2),
+            c(IndexBuild::Current, 0),
+            c(IndexBuild::BelowLimit, 1),
+            c(IndexBuild::NotRun, 0),
+            c(IndexBuild::Off, 0),
+            c(IndexBuild::Foreign, 0),
+            c(IndexBuild::NoNumber, 0),
+        ] {
+            assert!(outcome(&ok).is_ok(), "{ok:?}");
+        }
+        let damaged = Collected { damaged: 1, ..c(IndexBuild::Failed, 1) };
+        let err = outcome(&damaged).unwrap_err();
+        assert!(err.downcast_ref::<IndexStepFailed>().is_none());
+        assert_eq!(err.to_string(), "gc: 1 packs do not read and 0 live objects have no pack: run slicefs scrub");
+        let missing = Collected { missing: 2, ..c(IndexBuild::Failed, 1) };
+        let err = outcome(&missing).unwrap_err();
+        assert!(err.downcast_ref::<IndexStepFailed>().is_none());
+        assert_eq!(err.to_string(), "gc: 0 packs do not read and 2 live objects have no pack: run slicefs scrub");
+    }
+
+    /// A collector that ignores its step and gives the next scripted round,
+    /// then empty rounds.
+    struct Scripted(std::sync::Mutex<std::collections::VecDeque<Collected>>);
+
+    impl crate::collector::Collector for Scripted {
+        fn collect(&self, _step: &crate::collector::CollectStep<'_>, _opts: &storage_engine::CollectOptions) -> storage_engine::Result<Collected> {
+            Ok(self.0.lock().unwrap().pop_front().unwrap_or_default())
+        }
+    }
+
+    /// D-01, D-02: the rounds of one run. A run in which a later round found
+    /// the index up to date, or an earlier round built it, ends Ok; a run in
+    /// which every round failed the index step ends with [`IndexStepFailed`].
+    /// The `store index:` line names the rounds that failed. A round that
+    /// freed a pack worked, so the run goes on; the last round of each list
+    /// did nothing, so the run ends there. On a manual clock.
+    #[test]
+    fn only_a_run_that_never_built_and_failed_last_ends_with_the_index_error() {
+        let worked = |index, index_errors| Collected { packs: 1, index, index_errors, ..Collected::default() };
+        let idle = |index, index_errors| Collected { index, index_errors, ..Collected::default() };
+        let once = "; the index step failed in 1 round, the next round tries again";
+        let cases = [
+            ([worked(IndexBuild::Failed, 1), idle(IndexBuild::Current, 0)], false, "store index: no build, the index is up to date", once),
+            ([worked(IndexBuild::Built, 0), idle(IndexBuild::Failed, 1)], false, "store index: built ", once),
+            ([worked(IndexBuild::Failed, 1), idle(IndexBuild::Failed, 1)], true, "store index: no build", "; the index step failed in 2 rounds, the next round tries again"),
+        ];
+        for (rounds, fails, want, tail) in cases {
+            let clock = storage_engine::ManualClock::new();
+            let scripted = Scripted(std::sync::Mutex::new(rounds.into_iter().collect()));
+            let app = crate::App::builder(crate::Config::default()).clock(clock.clone()).collector(Arc::new(scripted)).build().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("a.txt"), b"a").unwrap();
+            let store = dir.path().join("store");
+            crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+            let mut lines = Vec::new();
+            let poll = storage_engine::Tuning::default().poll;
+            let done = clock.drive(poll, Duration::from_secs(600), || gc_with(&app, &store, &GcOptions::default(), &mut |l| lines.push(l.to_owned())));
+            let report = lines.join("\n");
+            assert_eq!(lines.iter().filter(|l| l.starts_with("gc: freed ")).count(), 2, "{report}");
+            let index = lines.iter().find(|l| l.starts_with("store index: ")).unwrap_or_else(|| panic!("{report}"));
+            assert!(index.starts_with(want) && index.ends_with(tail), "{index}");
+            if !want.ends_with(' ') {
+                assert_eq!(index.len(), want.len() + tail.len(), "{index}");
+            }
+            match done {
+                Ok(()) => assert!(!fails, "{report}"),
+                Err(e) => assert!(fails && e.downcast_ref::<IndexStepFailed>().is_some(), "{e}\n{report}"),
+            }
+        }
     }
 }
