@@ -72,12 +72,12 @@ Lists the refs of a store, in the order of their IDs. `--kind branch|tag|pin|tem
 
 ```
 $ slicefs root list <store>
-ID          KIND    NAME     TARGET        PARENT        CREATED               EXPIRES               WRITER  FLAGS  PROPS
-01a24d45b   branch  host-a   539d79a625d0  -             2026-12-06T21:32:22Z  -                     -       -      -
-01a24d45e3  branch  feature  f27e3979751b  -             2026-12-06T21:32:35Z  -                     -       -      -
-01a24d45e5  tag     base     539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  -                     -       -      -
-01a24d45e6  tag     v1       539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  -                     -       -      -
-01a24d45e8  pin     keepme   539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  2026-12-13T21:32:36Z  -       -      -
+ID          KIND    NAME     TARGET        PARENT        CREATED               EXPIRES               WRITER  FLAGS  MOUNT  PROPS
+01a24d45b   branch  host-a   539d79a625d0  -             2026-12-06T21:32:22Z  -                     -       -      -      -
+01a24d45e3  branch  feature  f27e3979751b  -             2026-12-06T21:32:35Z  -                     -       -      -      -
+01a24d45e5  tag     base     539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  -                     -       -      -      -
+01a24d45e6  tag     v1       539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  -                     -       -      -      -
+01a24d45e8  pin     keepme   539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  2026-12-13T21:32:36Z  -       -      -      -
 ```
 
 | Column | Value |
@@ -90,12 +90,13 @@ ID          KIND    NAME     TARGET        PARENT        CREATED               E
 | `CREATED` | The creation time, in UTC. |
 | `EXPIRES` | The end time, in UTC, or `-`. |
 | `WRITER` | The first 12 hex digits of the ID of the writer that has the lease of the branch, or `-`. |
-| `FLAGS` | `mounted` when a writer has the lease. `damaged` when the note of the ref does not read. |
+| `FLAGS` | `mounted` when a writer has the lease. This writer can also be on a different machine. `damaged` when the note of the ref cannot be read. |
+| `MOUNT` | The mount points of the ref on this machine, joined by `, `, or `-`. The column shows each mount of this machine that holds its lock in `ctl/`. This includes a mount of a tag or a pin, and a `--read-only` mount. |
 | `PROPS` | The free properties, as `key=value`. |
 
 A control character in a name or a property is shown as an escape. `root list` shows the lease record. A writer that died shows as the writer and as `mounted`. This stays until an open of the branch, a command or the collector ends its lease (see [refs-overview.md](refs-overview.md#dead-leases-and-the-commands)).
 
-With `--json` (`slicefs --json root list <store>`), the command prints one object with `schema` (the value is 2) and a list `refs`. A row has `id`, `id_short`, `kind`, `name`, `engine_name`, `target` (the whole commit hash), `parent`, `created_at`, `expires_at`, `mounted`, `writer` (the whole ID or `null`), `damaged` and `props`.
+With `--json` (`slicefs --json root list <store>`), the command prints one object with `schema` (the value is 2) and a list `refs`. A row has `id`, `id_short`, `kind`, `name`, `engine_name`, `target` (the whole commit hash), `parent`, `created_at`, `expires_at`, `mounted`, `mounts`, `writer` (the whole ID or `null`), `damaged` and `props`. `mounts` is a list of the mounts of the ref on this machine. Each mount has `mountpoint` and `access` (`read-write` or `read-only`). If the ref has no mount on this machine, the list is empty.
 
 ## `slicefs root clone <store> <source> [--name N] [--kind branch|tag]`
 
@@ -182,7 +183,7 @@ Makes a pin at a commit and prints the ID of the pin. A pin keeps its commit and
 
 ## `slicefs pin list <store>`
 
-Lists the pins, with the columns of `root list`. With `--json`, the output is the same as that of `root list`.
+Lists the pins, with the columns of `root list`, also `MOUNT`. With `--json`, the output is the same as the output of `root list`.
 
 ## `slicefs pin rm <store> <pin>`
 

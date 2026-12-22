@@ -23,6 +23,12 @@
 #    b9 (no clone first) makes the first commit of b9 at its start; before
 #    any timed commit, `root list` shows b9, `root commit <store> b9 -m
 #    <msg>` exits 0 and `root log` of b9 shows the message.
+#    root-list-mounts (plan 61-08, E2, MULTI-07): with A, B, a joined mount
+#    of the tag base and a joined --read-only mount of main, `root list`
+#    shows each mount point in the MOUNT column of its ref, and the JSON
+#    `mounts` of each ref has the mount points with their access; `schema`
+#    is 2, `mounted` of b2 is true and of base false. After the unmount of B
+#    (step 3), b2 shows `-` and an empty `mounts` list, and is not `mounted`.
 # 2d. Stored once (plan 60-06): after A commits a 16 MiB file, B writes the
 #    same bytes and commits; the pack bytes grow by less than 1 MiB.
 # 5 (a). GC beside two written roots (plan 61-01, E1): A writes and commits an
@@ -193,6 +199,33 @@ if timeout -s KILL 20 $B root log $R/store b9 </dev/null 2>&1 | grep -q first-re
 step b9-unmount-store 15 $B unmount --store $R/store $R/b9
 wait_exit $PN 10 b9; PN=
 wait_gone $R/b9
+# E2 (plan 61-08): the MOUNT column and the JSON key `mounts` of root list.
+$B mount --store $R/store --root base $R/tag </dev/null > $R/tag2.log 2>&1 &
+PT=$!
+wait_mounted $R/tag $R/tag2.log
+$B mount --store $R/store --read-only --follow-interval 0 $R/ro </dev/null > $R/ro2.log 2>&1 &
+PR=$!
+wait_mounted $R/ro $R/ro2.log
+timeout -s KILL 20 $B root list $R/store </dev/null > $R/list.txt 2>&1; rc=$?
+timeout -s KILL 20 $B --json root list $R/store </dev/null > $R/list.json 2> $R/list-json.err; rcj=$?
+cat $R/list.txt
+# mount_cell NAME: the MOUNT cell of the row whose NAME is NAME (the text
+# from the start of the header word MOUNT to the start of PROPS).
+mount_cell(){ awk -v name="$1" 'NR == 1 { s = index($0, "  MOUNT") + 2; e = index($0, "  PROPS") + 2 } NR > 1 && $3 == name { c = substr($0, s, e - s); sub(/ +$/, "", c); print c }' $R/list.txt; }
+if [ $rc = 0 ] && [ "$(mount_cell main)" = "$R/a, $R/ro" ] && [ "$(mount_cell b2)" = "$R/b" ] && [ "$(mount_cell base)" = "$R/tag" ]; then echo "  root-list-mounts: ok"; else fail "root-list-mounts (status $rc; main '$(mount_cell main)', b2 '$(mount_cell b2)', base '$(mount_cell base)')"; fi
+mounts_of(){ jq -c --arg n "$1" '[.refs[] | select(.name == $n) | .mounts[] | [.mountpoint, .access]]' $R/list.json; }
+mounted_of(){ jq -r --arg n "$1" '.refs[] | select(.name == $n) | .mounted' $R/list.json; }
+if [ $rcj = 0 ] && [ "$(jq .schema $R/list.json)" = 2 ] \
+  && [ "$(mounts_of main)" = "[[\"$R/a\",\"read-write\"],[\"$R/ro\",\"read-only\"]]" ] \
+  && [ "$(mounts_of base)" = "[[\"$R/tag\",\"read-only\"]]" ] \
+  && [ "$(mounted_of b2)" = true ] && [ "$(mounted_of base)" = false ]; then echo "  root-list-mounts-json: ok"; else fail "root-list-mounts-json (status $rcj; main $(mounts_of main), base $(mounts_of base), b2 mounted $(mounted_of b2))"; cat $R/list-json.err; fi
+jq -c '.refs[] | {name, mounted, mounts}' $R/list.json
+step list-tag-unmount 15 $B unmount --store $R/store $R/tag
+wait_exit $PT 10 list-tag; PT=
+wait_gone $R/tag
+step list-ro-unmount 15 $B unmount --store $R/store $R/ro
+wait_exit $PR 10 list-ro; PR=
+wait_gone $R/ro
 
 # 2d. Stored once (plan 60-06, MULTI-01, D4(c)): A writes a 16 MiB file of
 # random bytes and commits it, so its data is durable; B then writes the same
@@ -252,6 +285,10 @@ step scrub-after-gc 60 $B scrub $R/store
 step b-unmount-store 15 $B unmount --store $R/store $R/b
 wait_exit $PB 10 b; PB=
 wait_gone $R/b
+# E2 (plan 61-08): after the unmount of B, b2 has no mount point and no writer.
+timeout -s KILL 20 $B root list $R/store </dev/null > $R/list.txt 2>&1
+timeout -s KILL 20 $B --json root list $R/store </dev/null > $R/list.json 2>/dev/null
+if [ "$(mount_cell b2)" = - ] && [ "$(mounts_of b2)" = "[]" ] && [ "$(mounted_of b2)" = false ] && [ "$(mount_cell main)" = "$R/a" ]; then echo "  root-list-after-b: ok"; else fail "root-list-after-b (b2 '$(mount_cell b2)' $(mounts_of b2) $(mounted_of b2), main '$(mount_cell main)')"; cat $R/list.txt; fi
 check_files a $R/a
 step a-new-file 10 bash -c "echo after > $R/a/after.txt && [ \"\$(cat $R/a/after.txt)\" = after ]"
 timeout -s KILL 60 $B gc $R/store </dev/null > $R/gc-one-root.log 2>&1; rc=$?

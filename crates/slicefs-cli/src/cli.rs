@@ -682,11 +682,18 @@ pub enum RootCmd {
     },
 
     /// List the refs of a store: ID prefix, kind, name, target commit,
-    /// parent, creation time, expiry and mounted.
+    /// parent, creation time, expiry, mounted, and the mount points on this
+    /// machine.
+    ///
+    /// `mounted` means that a writer holds the lease of the branch. This
+    /// writer can also be on a different machine. The column MOUNT shows the
+    /// mount points of the ref on this machine. It also shows the mount of a
+    /// tag, a pin and a `--read-only` mount.
     ///
     /// Takes no lock and asks no mount: it reads the engine names, so a ref
     /// that was made a moment ago is there. With `--json` it prints one object
-    /// with `schema`, full IDs and full commit hashes.
+    /// with `schema`, full IDs and full commit hashes. Each ref has the list
+    /// `mounts` (`mountpoint` and `access`).
     List {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
