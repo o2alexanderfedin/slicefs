@@ -207,17 +207,27 @@ impl App {
 }
 
 /// The S3 endpoint `url` in one form: the scheme and the host (with its
-/// port) in lower case, the rest as it is, no trailing `/`.
+/// port) in lower case, no port when it is the default port of the scheme
+/// (80 for `http`, 443 for `https`: IN-05 of the Phase 61 review), the rest
+/// as it is, no trailing `/`.
 pub(crate) fn normal_endpoint(url: &str) -> String {
     let url = url.trim_end_matches('/');
     let (scheme, rest) = url.split_once("://").map_or(("", url), |(scheme, rest)| (scheme, rest));
     let (host, path) = rest.split_once('/').map_or((rest, None), |(host, path)| (host, Some(path)));
+    let scheme = scheme.to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => Some(":80"),
+        "https" => Some(":443"),
+        _ => None,
+    };
+    let host = default_port.and_then(|port| host.strip_suffix(port)).unwrap_or(&host);
     let mut out = String::new();
     if !scheme.is_empty() {
-        out.push_str(&scheme.to_ascii_lowercase());
+        out.push_str(&scheme);
         out.push_str("://");
     }
-    out.push_str(&host.to_ascii_lowercase());
+    out.push_str(host);
     if let Some(path) = path {
         out.push('/');
         out.push_str(path);
@@ -497,8 +507,17 @@ mod tests {
         assert_ne!(e1, ctl);
         assert_ne!(e1, with(Some("http://127.0.0.1:9001")).ctl_dir(&url("p"), Some(&l1)));
         assert_eq!(e1, with(Some("HTTP://127.0.0.1:9000/")).ctl_dir(&url("p"), Some(&l2)));
-        assert_eq!(normal_endpoint("HTTPS://S3.Example.COM:443/Path/"), "https://s3.example.com:443/Path");
+        // IN-05 of the Phase 61 review: the default port of the scheme is
+        // the same endpoint as no port. (An endpoint with no scheme opens no
+        // store: the S3 client refuses it, so it gets no default scheme.)
+        assert_eq!(normal_endpoint("HTTPS://S3.Example.COM:443/Path/"), "https://s3.example.com/Path");
+        assert_eq!(normal_endpoint("http://h:80"), "http://h");
+        assert_eq!(normal_endpoint("https://[::1]:443/"), "https://[::1]");
+        assert_eq!(normal_endpoint("http://h:8080"), "http://h:8080");
+        assert_eq!(normal_endpoint("http://h:443"), "http://h:443");
+        assert_eq!(normal_endpoint("https://h:80"), "https://h:80");
         assert_eq!(normal_endpoint("host:9000"), "host:9000");
+        assert_eq!(with(Some("http://h")).ctl_dir(&url("p"), Some(&l1)), with(Some("http://H:80/")).ctl_dir(&url("p"), Some(&l2)));
         // A store in a folder keeps `ctl/` in its folder.
         let store = dir.path().join("store");
         assert_eq!(a.ctl_dir(&Location::Dir(store.clone()), Some(&l1)), store.join("ctl"));
