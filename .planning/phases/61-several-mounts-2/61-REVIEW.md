@@ -190,7 +190,7 @@ Fixed on 2026-12-22 on `gsd/phase-61-several-mounts-2` (scope: all Warnings, Inf
 |---|---|---|---|
 | WR-01 | fixed | ffd981bb | `signals::tests::a_second_signal_exits_while_the_first_stop_still_runs` (red before the fix: the second signal timed out); Linux `multi-mount.sh` `second-signal-exits-at-once` ok |
 | WR-02 | fixed | 22d44b96 | `unmount::tests::a_mount_point_with_a_space_finds_only_its_own_daemon` (red before the fix); Linux `multi-mount.sh` step 9 (new); macOS FSKit round 5 now uses mount points with a space and checks that the last unmount returns after its process exited |
-| WR-03 | fixed | 809e357f, d08bf25b (docs) | `unmount::tests::a_command_with_a_time_limit_gives_its_output_or_none`; the lsof open-files test passes with `-b` on macOS |
+| WR-03 | fixed | 809e357f, 3209ea94 (a missing lsof prints no time-out note), d08bf25b (docs) | `unmount::tests::a_command_with_a_time_limit_gives_its_output_or_none`; the lsof open-files test passes with `-b` on macOS |
 | WR-04 | fixed | be81161b | `the_run_folder_has_a_key_and_a_default` and `the_builder_sets_each_key` (red before the fix) |
 | IN-01 | fixed | f3da5f23 | clippy (no dead code) |
 | IN-02 | not fixed (documented) | - | - |
@@ -203,7 +203,7 @@ Notes:
 
 - WR-01: the stop of the first signal runs on its own thread (started with the handlers), so the reader of the signal pipe exits at the second signal also while an unmount does not end. The reviewer also proposed a time limit for each unmount command. That is not done: E3 needs only the exit at the second signal, and a limit would also stop a slow unmount that works.
 - WR-02: the candidates still come from the program name in `ps`; the subcommand and the mount point come from the real argv (`argv_of`, the R5 reader).
-- WR-03: `lsof -b -p` and `lsof +D` run with a 5 s limit; lsof refuses `-b` with `+D`. With no answer, a note goes to stderr; the unmount then waits for each daemon of the mount point. The time inventory lists the new wait as other-process.
+- WR-03: `lsof -b -p` and `lsof +D` run with a 5 s limit; lsof refuses `-b` with `+D`. With no answer in time, a note goes to stderr; the unmount then waits for each daemon of the mount point. A system with no lsof gets no note, as before. The time inventory lists the new wait as other-process.
 - WR-04: a relative `run_dir` (file or variable) is a config error that names its source; `ConfigBuilder::build` also refuses it (new `config::check_run_dir`). A relative `XDG_STATE_HOME` (the XDG rule) or `HOME` is ignored. A relative path made absolute at load time would still depend on the current folder, so it is refused, not resolved.
 - IN-02 is not fixed. The fix would make `use_collector` wait until the stopping collector thread ends, and that thread waits for a running GC round. So a joined mount would wait for a GC round (minutes on S3) before it starts. In the short window today, the engine `gc/state` owner makes the second collector skip with `BUSY_NOTE`, so no data is at risk.
 - IN-05: an endpoint with no scheme gets no default scheme: the S3 client refuses it, so it opens no store.
@@ -216,8 +216,9 @@ Checks on the final tree (macOS host and Linux Docker):
 - `scripts/safety/clippy.sh` (RUST_STABLE=stable, macOS): ok, unsafe count ok (37 files, 180 tokens).
 - `storage-inventory.sh` and `time-inventory.sh`: self-test and gate ok.
 - `cargo test -p slicefs --lib`: 687 passed. `slicefs-cli` lib, `signal_tests`, `store_spec_tests`: ok.
-- `run.sh multi-mount`: PASS (228 ok lines, no FAIL).
-- `SLICEFS_WORKERS=4 run.sh verify`: PASS (67 ok lines, no FAIL). The first run hung in the build: the sccache server of the build cache ran `rustc +stable`, and rustup waited on a toolchain download (no CPU for 10 min). This is not from these fixes. The rerun with `SLICEFS_CACHE_VOL=` (cache off) passed.
+- Linux (Docker, cache off): `cargo test -p slicefs --lib -- unmount:: signals:: config:: app::` 43 passed; `slicefs-cli` lib `config_file::` 21 passed.
+- `run.sh multi-mount`: PASS (228 ok lines, no FAIL), also again on the final code (cache off).
+- `SLICEFS_WORKERS=4 run.sh verify`: PASS (67 ok lines, no FAIL), also again on the final code. The first run hung in the build: the sccache server of the build cache ran `rustc +stable`, and rustup waited on a toolchain download (no CPU for 10 min). This is not from these fixes; filed as #749. The runs with `SLICEFS_CACHE_VOL=` (cache off) passed.
 - Linux clippy: the Docker image has no clippy. The Linux build of the fixes showed one dead-code warning, `procargs2_argv` (R5, before these fixes); 93482758 gives it the dead-code allow off macOS, and the Linux build then has no warning in `crates/`.
 - docs-check: `selftest`, `index`, `commands target/debug/slicefs`, `pages`, `inbound`, `stale` (0), `facts` (troubleshooting, reporting-bugs), `same-facts` for each af:plain text, `summary` of this file: ok.
 
