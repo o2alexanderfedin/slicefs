@@ -273,6 +273,7 @@ fn trim_slashes(path: &[u8]) -> &[u8] {
 /// strings (the environment follows). `None` for a buffer that does not have
 /// this form: too short, a negative argc, or fewer NUL-terminated strings
 /// than argc. Safe code: every index is checked.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS reads KERN_PROCARGS2; Linux reads /proc/<pid>/cmdline, and only the tests use this there"))]
 pub(crate) fn procargs2_argv(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
     let (head, rest) = buf.split_first_chunk::<4>()?;
     let argc = usize::try_from(i32::from_ne_bytes(*head)).ok()?;
