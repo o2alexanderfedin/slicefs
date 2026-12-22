@@ -106,6 +106,11 @@ In step 5 (b), the `--read-only` mount of main alone: `report-ro-alone: ok` (`mo
 
 Docs: `docs-check.py commands --write target/debug/slicefs`, then `commands`: ok. `same-facts` (reporting-bugs.md), `pages`, both facts checks (reporting-bugs: 18 rows, R18 new; troubleshooting: ok), `selftest`, `inbound`, `index`: ok. `stale` on the pages of 61-07..09: 0 terms, except roots.md 3 and commands.md 4, the same counts as before this phase.
 
+## Phase checks at the end of 61-09 (HEAD 843262f0)
+
+- `run.sh smoke`: rc 0 (mt-linux, dedup-probe, roots-smoke, `RESULT multi-mount: PASS`, tag-cache, raw-names, tar-view, fixture-v11, `SELFTEST ok`, `quick-start: 9 commands run and compared, ok`). This is the first smoke run that exits 0 for 61-07 Task 1; the run at 7d31c9d7 stopped at the quick-start compare (61-07 deviation 1).
+- `cargo test -p slicefs-cli --no-fail-fast`: 88 test results; one failure, `ctl_spool_tests::an_unreadable_server_lock_is_named`: it asserted an empty stderr of `root list` with `ctl/` as a file, but 61-08 gives one note there by plan. Fix commit 7567a1fb (a 61-08 fix): the test expects the one note; `ctl_spool_tests` 12 passed. Every other suite passed.
+
 ## af:plain
 
 | file | kind | af:plain | same-facts |

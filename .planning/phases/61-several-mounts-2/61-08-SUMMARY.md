@@ -105,6 +105,8 @@ Only console output changed in this page; real output stays out of af:plain (61-
 
 **3. TDD order:** the roots tests were written together with the code.
 
+**4. [Rule 1] Found after the plan, fixed in 7567a1fb:** `ctl_spool_tests::an_unreadable_server_lock_is_named` asserted that `root list` prints nothing on stderr when `ctl` is a file. `root list` now gives one note there (the MOUNT column cannot be read), as this plan says. The test expects that note. The CLI suites of this plan did not include ctl_spool_tests; the full `cargo test -p slicefs-cli` run at the end of 61-09 found it.
+
 ## Known Stubs
 
 None.
