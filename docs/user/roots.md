@@ -369,7 +369,7 @@ After all rounds, the command prints one `store index:` line:
 
 A round with no build can delete an older index that an earlier round did not delete. Then the line ends with `; deleted <k> old index objects`. When an index object does not read, the line ends with `; <d> damaged index objects kept`. These objects stay in the store.
 
-When the index step of a round fails (for example, a write of an index object or of a local scratch file fails), the line ends with `; the index step failed in <n> rounds, the next round tries again`. The index only helps to find objects. Thus the round still deletes the packs that it chose. When no round of the run built the index and the index step of the last round failed, `slicefs gc` exits with status 3. A later round can build the index, or find that it is up to date or below the rebuild limit. Then the exit status is 0, and the line still gives the number of rounds that failed. See [Exit status of `slicefs gc`](#exit-status-of-slicefs-gc).
+When the index step of a round fails (for example, a write of an index object or of a local scratch file fails), the line ends with `; the index step failed in <n> rounds, the next round tries again`. The index only helps to find objects. Thus the round still deletes the packs that it chose. When the index step fails in one or more rounds of the run, `slicefs gc` exits with status 3. This is also true when a different round built the index or found that it is up to date. The reason: a later round can delete packs after its index build fails. Then the index can name packs that are not in the store. See [Exit status of `slicefs gc`](#exit-status-of-slicefs-gc).
 
 - `--grace SECS` is the time between the choice of a pack and its delete. The default is 0.
 - `--name-grace SECS` is the time that a deleted name stays taken, on the clock of the process. The default is 24 hours. A new process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. The process runs for that time (use `--for SECS`). Or you give a smaller value.
@@ -384,10 +384,10 @@ A pin keeps its commit through every collector run, also when the branch that ma
 
 | Code | What it means |
 |---|---|
-| 0 | gc worked. The code is also 0 when the index step failed in a round and a later round built the index or found that it is up to date. |
+| 0 | gc worked, and the index step did not fail in a round. |
 | 1 | The command was refused or failed. The code is also 1 when a pack does not read or a live object has no pack. Then the message is `gc: <n> packs do not read and <m> live objects have no pack: run slicefs scrub`, and you must run `slicefs scrub`. When the index step also failed, the code is 1, not 3. |
 | 2 | The command line is wrong. |
-| 3 | The store-index step failed. gc still deleted the packs that it chose. The lines above the message say what gc freed. The next gc tries the index step again. The message is `gc: the store-index step failed; the lines above say what gc freed, and the next gc tries the index step again`. |
+| 3 | The store-index step failed in one or more rounds. gc still deleted the packs that it chose. The report on stdout says what gc freed. The next gc tries the index step again. The message is `gc: the store-index step failed; the report on stdout says what gc freed, and the next gc tries the index step again`. |
 
 With `--json`, the message is one JSON object `{"error": "..."}` on stderr.
 
