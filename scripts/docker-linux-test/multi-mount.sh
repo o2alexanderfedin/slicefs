@@ -29,6 +29,11 @@
 #    `mounts` of each ref has the mount points with their access; `schema`
 #    is 2, `mounted` of b2 is true and of base false. After the unmount of B
 #    (step 3), b2 shows `-` and an empty `mounts` list, and is not `mounted`.
+#    report-mounts (plan 61-09, R2, MULTI-08): with A, B and the joined
+#    --read-only mount of main, `slicefs report` has `mounts: 3`, the roles
+#    first, joined, joined, a `mount.N.workers` line for each, and no path of
+#    the run (report-no-path). In 5 (b), the --read-only mount of main alone
+#    gives `mounts: 1` and `mount.1.role: alone`.
 # 2d. Stored once (plan 60-06): after A commits a 16 MiB file, B writes the
 #    same bytes and commits; the pack bytes grow by less than 1 MiB.
 # 5 (a). GC beside two written roots (plan 61-01, E1): A writes and commits an
@@ -223,6 +228,13 @@ jq -c '.refs[] | {name, mounted, mounts}' $R/list.json
 step list-tag-unmount 15 $B unmount --store $R/store $R/tag
 wait_exit $PT 10 list-tag; PT=
 wait_gone $R/tag
+# R2 (plan 61-09): one report entry for each mount, with its role, no path.
+timeout -s KILL 60 $B report $R/store </dev/null > $R/report3.txt 2>&1; rc=$?
+roles=$(grep -E '^mount\.[0-9]+\.role: ' $R/report3.txt | sed 's/^.*: //' | sort | tr '\n' ' ')
+nworkers=$(grep -cE '^mount\.[0-9]+\.workers: [0-9]+$' $R/report3.txt)
+if [ $rc = 0 ] && grep -qx 'mounts: 3' $R/report3.txt && [ "$roles" = "first joined joined " ] && [ "$nworkers" = 3 ]; then echo "  report-mounts: ok"; else fail "report-mounts (status $rc; roles '$roles', workers lines $nworkers)"; grep -E '^mount' $R/report3.txt; fi
+if [ $rc = 0 ] && ! grep -qF "$R" $R/report3.txt; then echo "  report-no-path: ok"; else fail "report-no-path"; grep -F "$R" $R/report3.txt; fi
+grep -E '^mounts|^mount\.[0-9]+\.(recorded|role|ref_kind|access|workers|workers_from):' $R/report3.txt
 step list-ro-unmount 15 $B unmount --store $R/store $R/ro
 wait_exit $PR 10 list-ro; PR=
 wait_gone $R/ro
@@ -321,6 +333,8 @@ mkdir -p $R/ro $R/ro2
 $B mount --store $R/store --read-only --follow-interval 0 $R/ro </dev/null > $R/ro-alone.log 2>&1 &
 PR=$!
 wait_mounted $R/ro $R/ro-alone.log
+timeout -s KILL 60 $B report $R/store </dev/null > $R/report-alone.txt 2>&1; rc=$?
+if [ $rc = 0 ] && grep -qx 'mounts: 1' $R/report-alone.txt && grep -qx 'mount.1.role: alone' $R/report-alone.txt && ! grep -qF "$R" $R/report-alone.txt; then echo "  report-ro-alone: ok"; else fail "report-ro-alone (status $rc)"; grep -E '^mount' $R/report-alone.txt; fi
 SLICEFS_BRANCH=b2 $B mount --store $R/store $R/b </dev/null > $R/b-after-ro.log 2>&1 &
 PB=$!
 wait_mounted $R/b $R/b-after-ro.log

@@ -1185,10 +1185,12 @@ bad value of an option on the command line is still a usage error before the rep
 The stats part has a time limit of 2 minutes. When the limit is reached, or when the stats part
 fails, the line `stats.status` is `timeout` or `error`, and the report shows the other facts.
 
-A `--read-only` mount is in the list of mounts while a store process of the store runs on this
-machine. Some mounts are not in the list of mounts: a `--read-only` mount alone, a follow mount
-alone, a mount of a store that this release can only read, and a mount of a store on a file system
-with no file locks. The line `mounts.scope: locked-only` tells you this.
+The list of mounts shows each mount of the store on this machine that holds its lock in `ctl/`. This
+includes the first mount of the store process, each mount that joined it, and a `--read-only` mount
+alone. The line `mount.N.role` is `first`, `joined` or `alone`. The report does not name a mount
+point. These mounts are not in the list of mounts: a mount of a store that this release can only
+read, and a mount of a store on a file system with no file locks. The line `mounts.scope:
+locked-only` tells you this.
 
 With `--json`, the command prints the same facts as one JSON object.
 
