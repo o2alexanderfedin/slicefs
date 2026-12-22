@@ -4,16 +4,16 @@ milestone: v2.9
 milestone_name: Release v2.8 and two operator fixes
 current_phase_name: defining requirements
 status: planning
-stopped_at: Completed 64-02-PLAN.md
-last_updated: "2026-12-22T13:59:01.289Z"
+stopped_at: Completed 64-03-PLAN.md
+last_updated: "2026-12-22T14:28:20.981Z"
 last_activity: 2026-12-22
 last_activity_desc: Milestone v2.9 started
-state_head: bcee53931c4d397bf2bec499f5a242429f81c2d8
+state_head: 665fb9705cf6a4098147fc58be7272a78642606d
 progress:
   total_phases: 4
   completed_phases: 0
   total_plans: 3
-  completed_plans: 2
+  completed_plans: 3
   percent: 0
 ---
 
@@ -142,6 +142,7 @@ Last activity: 2026-12-22 — Milestone v2.9 started
 | Phase 61 P13 | 210 min | 3 tasks | 7 files |
 | Phase 64 P01 | 50 min (approx.) | 3 tasks | 5 files |
 | Phase 64 P02 | about 2 h | 3 tasks | 7 files |
+| Phase 64 P03 | 25 min | 3 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -303,6 +304,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 64]: 64-02: a late mount runs the step after the limit (lazy unmount on Linux) before its session stop, so the process cannot exit before it
 - [Phase 64]: 64-02: mount.unmount_limit (file/env, no flag) is a value of the whole store; a later mount with another limit is refused
 - [Phase 64]: 64-02: the stop thread of stop_all waits poll by poll, so a test clock cannot run past the last report (Linux flake fix)
+- [Phase 64]: The FUSE-T unmount watcher takes a volume as gone only when sysctl vfs.generic.vfsidlist no longer has its fsid: getfsstat hides a mount while a failed unmount of a busy volume runs
 
 ### Pending Todos
 
@@ -396,8 +398,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-22T13:59:01.194Z
-Stopped at: Completed 64-02-PLAN.md
+Last session: 2026-12-22T14:28:20.908Z
+Stopped at: Completed 64-03-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

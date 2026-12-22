@@ -14,9 +14,9 @@
 
 ### Unmount time limit at the first signal
 
-- [ ] **SIGU-01**: At the first stop signal (SIGTERM, SIGINT or SIGHUP), each unmount of the store process has a time limit. When the limit is over, the process stops the FUSE session of that mount and goes on with the other mounts.
-- [ ] **SIGU-02**: The process writes one line for each mount that did not unmount in time, with its mount point. It still does the final commit of each root whose session ended.
-- [ ] **SIGU-03**: The limit comes from the composition root (config, injectable) and the tests use virtual time. A second signal still ends the process at once.
+- [x] **SIGU-01**: At the first stop signal (SIGTERM, SIGINT or SIGHUP), each unmount of the store process has a time limit. When the limit is over, the process stops the FUSE session of that mount and goes on with the other mounts.
+- [x] **SIGU-02**: The process writes one line for each mount that did not unmount in time, with its mount point. It still does the final commit of each root whose session ended.
+- [x] **SIGU-03**: The limit comes from the composition root (config, injectable) and the tests use virtual time. A second signal still ends the process at once.
 
 ### Release v2.8.0
 
@@ -45,9 +45,9 @@
 | GCX-01 | Phase 63 | Pending |
 | GCX-02 | Phase 63 | Pending |
 | GCX-03 | Phase 63 | Pending |
-| SIGU-01 | Phase 64 | Pending |
-| SIGU-02 | Phase 64 | Pending |
-| SIGU-03 | Phase 64 | Pending |
+| SIGU-01 | Phase 64 | Complete |
+| SIGU-02 | Phase 64 | Complete |
+| SIGU-03 | Phase 64 | Complete |
 | REL-01 | Phase 65 | Pending |
 | REL-02 | Phase 65 | Pending |
 | REL-03 | Phase 65 | Pending |
