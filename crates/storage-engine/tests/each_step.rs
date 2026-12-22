@@ -222,16 +222,20 @@ fn a_writer_of_deltas() {
 /// E1 of Phase 61: each fate at each call of the first branch writer of a
 /// store process whose second branch writer shares its sibling set. A kill
 /// ends both writers (one process).
+/// A short run takes every third pair (600 of the 1800 runs; the coverage
+/// job of a release has a fixed time); all pairs: `EACH_STEP_SEEDS=2`.
 #[test]
 fn a_writer_with_a_sibling() {
-    each_with(BRANCH, 1, Mode::Siblings);
+    each_with(BRANCH, 3, Mode::Siblings);
 }
 
 /// E1 of Phase 61: each fate at each call of the second branch writer of the
 /// store process.
+/// A short run takes every third pair (234 of the 702 runs); all pairs:
+/// `EACH_STEP_SEEDS=2`.
 #[test]
 fn a_second_writer_with_a_sibling() {
-    each_with(BRANCH_2, 1, Mode::Siblings);
+    each_with(BRANCH_2, 3, Mode::Siblings);
 }
 
 /// E1 of Phase 61: one fault at each call of a collector beside the two
