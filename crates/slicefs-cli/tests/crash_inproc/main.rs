@@ -445,8 +445,37 @@ const ROUNDS: u64 = 20;
 /// nothing waits on the clock of the round, and the count of open file
 /// descriptors after the last round is at most the count after round 2. No
 /// wall-clock value is asserted (D-08); the real time is printed.
+///
+/// The rounds run in a child process of their own (#756): `/dev/fd` lists
+/// the descriptors of the whole process, and the other tests of this binary
+/// run in parallel threads of the same process, so in this process the
+/// count also has their descriptors. The child runs only
+/// [`halted_host_rounds_child`].
 #[test]
 fn a_halted_host_settles_the_clock_and_ends() {
+    let _dog = watchdog("a_halted_host_settles_the_clock_and_ends", WATCHDOG);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "halted_host_rounds_child", "--ignored", "--nocapture", "--test-threads", "1"])
+        .env(HALTED_CHILD, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    eprint!("{stderr}");
+    assert!(out.status.success(), "the rounds in the child process failed: {}", out.status);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"), "the child process ran no round");
+}
+
+/// The variable that makes [`halted_host_rounds_child`] run its rounds.
+const HALTED_CHILD: &str = "CRASH_INPROC_HALTED_CHILD";
+
+/// The rounds of [`a_halted_host_settles_the_clock_and_ends`], in a process
+/// with no other test (#756).
+#[test]
+#[ignore = "runs as the child of a_halted_host_settles_the_clock_and_ends, with CRASH_INPROC_HALTED_CHILD set"]
+fn halted_host_rounds_child() {
+    if std::env::var_os(HALTED_CHILD).is_none() {
+        return;
+    }
     let mut fds = Vec::new();
     for i in 0..ROUNDS {
         // A watchdog for each round: a round that hangs fails the test.
