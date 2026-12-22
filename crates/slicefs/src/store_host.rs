@@ -1913,7 +1913,7 @@ mod tests {
         end(s);
     }
 
-    /// E4 of Phase 61 (#740): a joined root of a new branch is a ref right
+    /// E4 of Phase 61: a joined root of a new branch is a ref right
     /// after its start, with no move of the clock (its commit timer waits
     /// far beyond the test): the ref map has it, a `root commit` request that
     /// names it commits it, and its log has the first commit of the start and

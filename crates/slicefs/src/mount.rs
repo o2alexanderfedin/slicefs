@@ -1171,7 +1171,7 @@ pub(crate) fn start_in<A: MountServices>(
     let mut fixed = false;
     // The kind of the ref that the mount opens, for its record (PD-05).
     let mut ref_kind = crate::ctl::RefKindWord::Branch;
-    // E4 of Phase 61 (#740): the branch of this mount has no commit yet; the
+    // E4 of Phase 61: the branch of this mount has no commit yet; the
     // start makes its first commit below.
     let mut new_branch = false;
     // `--tar`: the file system of the tar view (no tree file system is served).
@@ -1463,7 +1463,7 @@ pub(crate) fn start_in<A: MountServices>(
     }
     let fs = Arc::new(fs);
 
-    // E4 of Phase 61 (#740): a branch with no commit gets its first commit
+    // E4 of Phase 61: a branch with no commit gets its first commit
     // now, with the empty root directory that the mount shows and the note of
     // a new branch, before any thread, the entry in the host or the answer to
     // a join: from here on the branch is a ref, so `root list` shows it and
@@ -4530,7 +4530,7 @@ mod join_tests {
         commits
     }
 
-    /// E4 of Phase 61 (#740): [`start`] of a branch with no commit makes the
+    /// E4 of Phase 61: [`start`] of a branch with no commit makes the
     /// first commit of the branch before it returns: the branch is a ref at
     /// once, its one commit has the empty root directory of the mount and no
     /// parent. A branch that has a commit gets no new commit at the start.
