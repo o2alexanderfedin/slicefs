@@ -18,10 +18,12 @@
 #        GC_RUN_DIR      the run folder of R8 (SLICEFS_RUN_DIR; default: a new
 #                        folder of the run, so no test writes into the state
 #                        folder of a user)
-#        GC_BOUND        the bound of one gc call in seconds (default 12: about
-#                        twice the longest call measured on a folder store in
-#                        Docker, 5 s; the S3 step of two-machine.sh gives its
-#                        own measured bound)
+#        GC_BOUND        the bound of one gc call in seconds (default 30: a call
+#                        that frees something runs two rounds; two rounds took
+#                        7 s in Docker (multi-mount.sh, gc-beside-two-roots),
+#                        and one round 6.5 s in the Phase 60 review (CR-02);
+#                        about twice two such rounds. The S3 step of
+#                        two-machine.sh gives its own measured bound)
 # In this build the data of a root that did not commit is durable only in its
 # write log (an fsync syncs the log); packs reach the store at a commit. So the
 # uncommitted durable pack of R7 (a) is made as: A writes p.bin, fsyncs it,
@@ -71,7 +73,7 @@ read -ra GA <<< "${GC_ARGS:-}"
 LOC=(); [ -n "${GC_LOCAL:-}" ] && LOC=(--local-dir "$GC_LOCAL")
 OTHER=${GC_OTHER_LOCAL:-$R/other-local}
 export SLICEFS_RUN_DIR=${GC_RUN_DIR:-$R/run}
-GC_BOUND=${GC_BOUND:-12}
+GC_BOUND=${GC_BOUND:-30}
 MIB=1048576
 T0=$SECONDS
 F=0; PA=; PB=; PC=; PR=; PT=; PL=; PG=
