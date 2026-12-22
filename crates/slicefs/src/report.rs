@@ -1318,7 +1318,7 @@ mod tests {
         assert_eq!(parse_helper_version("fusermount3 version: 3.14.0\n").as_deref(), Some("3.14.0"));
         assert_eq!(parse_helper_version("fusermount version: 2.9.9").as_deref(), Some("2.9.9"));
         assert_eq!(parse_helper_version("garbage"), None);
-        assert_eq!(parse_helper_version("fusermount3 version: /home/x"), None);
+        assert_eq!(parse_helper_version("fusermount3 version: /opt/x"), None);
     }
 
     #[test]
