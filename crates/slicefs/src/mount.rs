@@ -549,7 +549,7 @@ pub fn build_mount_options(
 /// The record of the options of a mount (PD-05): typed values only. The
 /// run fields (`workers`, `backend`, `fuse_t_version`) are `None`:
 /// [`Started::record_run_facts`] fills them.
-fn mount_record(args: &StartArgs, writable: bool, ref_kind: crate::ctl::RefKindWord, config: &Config) -> crate::ctl::MountRecord {
+fn mount_record(args: &StartArgs, writable: bool, ref_kind: crate::ctl::RefKindWord, role: crate::ctl::RoleWord, config: &Config) -> crate::ctl::MountRecord {
     use crate::ctl::{AccessWord, BranchFrom, LocalDirFrom, PoolsWord, WalWord};
     let wal_strategy = match parse_wal_config(args.wal_strategy.as_deref()) {
         WalConfig::PerOp => WalWord::PerOp,
@@ -560,6 +560,7 @@ fn mount_record(args: &StartArgs, writable: bool, ref_kind: crate::ctl::RefKindW
     crate::ctl::MountRecord {
         schema: crate::ctl::RECORD_SCHEMA,
         slicefs_version: env!("CARGO_PKG_VERSION").to_owned(),
+        role,
         ref_kind,
         access: if writable { AccessWord::ReadWrite } else { AccessWord::ReadOnly },
         fuse_options: fuse_option_words(config),
@@ -1393,7 +1394,10 @@ pub(crate) fn start_in<A: MountServices>(
     // The ID of the mount: the name of its record and of its files in `ctl/`.
     let mount_id = ctl.as_ref().map(|_| crate::ctl::new_mount_id()).transpose()?;
     let record = ctl.as_ref().zip(mount_id.as_deref()).and_then(|(host, id)| {
-        let rec = mount_record(args, mount_writable, ref_kind, &config);
+        // R2 of Phase 61: the root that opens its own host is the first
+        // mount of its store process (also a bare start); else it joined.
+        let role = if own_host { crate::ctl::RoleWord::First } else { crate::ctl::RoleWord::Joined };
+        let rec = mount_record(args, mount_writable, ref_kind, role, &config);
         match crate::ctl::write_mount_record_as(host.dir(), id, &rec) {
             Ok(path) => Some((path, rec)),
             Err(e) => {
@@ -1837,6 +1841,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         store: store_path.to_path_buf(),
         base: args.clone(),
         n_workers,
+        workers_set: workers.is_some(),
         #[cfg(target_os = "macos")]
         backend: selected_backend,
         #[cfg(target_os = "macos")]
@@ -1873,12 +1878,12 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     #[cfg(not(target_os = "macos"))]
     let fuse_t = None;
     if let Err(e) = started.record_run_facts(n_workers, workers.is_some(), fuse_t) {
-        eprintln!("[{}] WARNING: cannot add the workers to the mount record in ctl/ ({}); slicefs report shows them as not known", ts(), e.kind());
+        eprintln!("{}", run_facts_warning(e.kind()));
     }
     // PD-19c (B1): a read-only mount alone holds its own lock and record in
     // `ctl/`, so `slicefs root list` and `slicefs report` of this machine see it.
     let alone = (started.host().is_none() && args.read_only && started.access == header::Access::ReadWrite)
-        .then(|| count_read_only_alone(app, store_path, mountpoint, &mount_record(args, false, crate::ctl::RefKindWord::Branch, &started.config), &print_sink()))
+        .then(|| count_read_only_alone(app, store_path, mountpoint, &mount_record(args, false, crate::ctl::RefKindWord::Branch, crate::ctl::RoleWord::Alone, &started.config), &print_sink()))
         .flatten();
     // The lock of this mount in `ctl/` (PD-05 of Phase 60), with the mount
     // point as content. The first mount writes no `.end`: its own process
@@ -2186,6 +2191,12 @@ fn link_ref<A: MountServices>(app: &A, store: &Path, started: &Started, lock: &c
     }
 }
 
+/// The warning of a mount whose record in `ctl/` cannot take the facts of
+/// the run ([`Started::record_run_facts`]), with the kind of the error.
+fn run_facts_warning(kind: std::io::ErrorKind) -> String {
+    format!("[{}] WARNING: cannot add the workers to the mount record in ctl/ ({kind}); slicefs report shows them as not known", ts())
+}
+
 /// The note of a mount that cannot write its ref link into `ctl/`, with the
 /// cause `e`.
 pub(crate) fn link_note(e: &dyn std::fmt::Display) -> String {
@@ -2319,6 +2330,9 @@ struct MountJoiner<A> {
     /// The setup of the first mount: the values of the whole store.
     base: StartArgs,
     n_workers: usize,
+    /// `--workers` gave `n_workers` (else the default), for the record of a
+    /// joined mount (R2 of Phase 61).
+    workers_set: bool,
     #[cfg(target_os = "macos")]
     backend: crate::fuset_backend::FuseTBackend,
     /// The FUSE-T version of this process, for the mounted line.
@@ -2406,6 +2420,16 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         };
         // R1 of Phase 61: the ref link beside the lock, before the answer.
         link_ref(&self.app, &self.store, &started, &lock, &out);
+        // R2 of Phase 61: the facts of the run in the record of the joined
+        // mount, as `run_mount` gives them to the first mount: the workers
+        // of this process (D3) and, on macOS, the FUSE-T version.
+        #[cfg(target_os = "macos")]
+        let fuse_t = Some(self.fuse_t_version);
+        #[cfg(not(target_os = "macos"))]
+        let fuse_t = None;
+        if let Err(e) = started.record_run_facts(self.n_workers, self.workers_set, fuse_t) {
+            out(Stream::Err, &run_facts_warning(e.kind()));
+        }
         let stop = match SessionStop::new() {
             Ok(s) => s,
             Err(e) => {
@@ -3118,16 +3142,16 @@ mod tests {
             temp: true,
             ..StartArgs::default()
         };
-        let rec = mount_record(&args, false, RefKindWord::Temp, &build_mount_options(false, true, None));
+        let rec = mount_record(&args, false, RefKindWord::Temp, crate::ctl::RoleWord::Joined, &build_mount_options(false, true, None));
         assert_eq!((rec.access, rec.ref_kind, rec.wal_strategy), (AccessWord::ReadOnly, RefKindWord::Temp, WalWord::NoWal));
         assert_eq!((rec.branch, rec.local_dir, rec.pools), (BranchFrom::Given, LocalDirFrom::Given, PoolsWord::Off));
         assert_eq!((rec.commit_interval_secs, rec.gc_interval_secs, rec.zstd_level, rec.meta_cache_bytes), (7, 9, 5, 1 << 20));
         assert!(rec.allow_other && rec.temp && !rec.tar);
         let text = String::from_utf8(serde_json::to_vec(&rec).unwrap()).unwrap();
         assert!(!text.contains("canary") && !text.contains('/'), "{text}");
-        let rec = mount_record(&StartArgs { wal_strategy: Some("periodic".to_owned()), pools: Some(true), ..StartArgs::default() }, true, RefKindWord::Branch, &Config::default());
+        let rec = mount_record(&StartArgs { wal_strategy: Some("periodic".to_owned()), pools: Some(true), ..StartArgs::default() }, true, RefKindWord::Branch, crate::ctl::RoleWord::First, &Config::default());
         assert_eq!((rec.wal_strategy, rec.pools, rec.branch, rec.local_dir), (WalWord::Periodic, PoolsWord::On, BranchFrom::Host, LocalDirFrom::Default));
-        assert_eq!(mount_record(&StartArgs { wal_strategy: Some("flush-on-fsync".to_owned()), ..StartArgs::default() }, true, RefKindWord::Pin, &Config::default()).wal_strategy, WalWord::FlushOnFsync);
+        assert_eq!(mount_record(&StartArgs { wal_strategy: Some("flush-on-fsync".to_owned()), ..StartArgs::default() }, true, RefKindWord::Pin, crate::ctl::RoleWord::First, &Config::default()).wal_strategy, WalWord::FlushOnFsync);
     }
 
     /// The start values of these tests: the commit timer with a short
@@ -4130,6 +4154,7 @@ mod join_tests {
             store: store.to_path_buf(),
             base: base.clone(),
             n_workers: 1,
+            workers_set: false,
             #[cfg(target_os = "macos")]
             backend: crate::fuset_backend::FuseTBackend::Fskit,
             #[cfg(target_os = "macos")]
@@ -4285,7 +4310,7 @@ mod join_tests {
         );
         assert_eq!(host.roots(), 1, "the refused join added no root");
         // The joined root runs with the values of the whole store of the host.
-        let joiner = MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs { commit_interval_secs: 10, ..StartArgs::default() }, n_workers: 1, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() };
+        let joiner = MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs { commit_interval_secs: 10, ..StartArgs::default() }, n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() };
         assert_eq!(joiner.args_of(root()).unwrap().commit_interval_secs, 10);
         destroy(&a);
         a.stop();
@@ -4404,7 +4429,7 @@ mod join_tests {
         let (_dir, store) = seeded(&app);
         let a = host(&app, &store, no_fuse);
         let (sink, kept) = collect_sink();
-        let joiner = || -> Arc<dyn Joiner> { Arc::new(MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs::default(), n_workers: 1, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() }) };
+        let joiner = || -> Arc<dyn Joiner> { Arc::new(MountJoiner { app: app.clone(), store: store.clone(), base: StartArgs::default(), n_workers: 1, workers_set: false, #[cfg(target_os = "macos")] backend: crate::fuset_backend::FuseTBackend::Fskit, #[cfg(target_os = "macos")] fuse_t_version: (1, 2, 9), #[cfg(target_os = "macos")] appear_within: None, serve: no_fuse, own: Vec::new() }) };
         let temp = StartArgs { commit: Some(head(&app, &store, "b")), temp: true, ..StartArgs::default() };
         let lost = start_first(&app, &store, &temp, None, joiner(), &sink).expect("no error");
         assert!(lost.is_none(), "the start gave way to the store process");
@@ -4464,6 +4489,7 @@ mod join_tests {
     /// there (R1). Only [`each_mount_has_its_ref_link_while_it_runs`] sets it.
     static LINK_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
     static LINKS_SEEN: Mutex<Vec<ctl::LinkRead>> = Mutex::new(Vec::new());
+    static RECORDS_SEEN: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
 
     /// A serve step with no FUSE that keeps the ref links of [`LINK_DIR`]
     /// while the mount is served, then ends the session.
@@ -4473,6 +4499,9 @@ mod join_tests {
                 let path = entry?.path();
                 if path.extension().is_some_and(|e| e == "ref") {
                     LINKS_SEEN.lock().unwrap().extend(ctl::read_link(&path));
+                }
+                if path.extension().is_some_and(|e| e == "json") {
+                    RECORDS_SEEN.lock().unwrap().push(serde_json::from_slice(&std::fs::read(&path)?).unwrap());
                 }
             }
         }
@@ -4513,6 +4542,14 @@ mod join_tests {
         let mut seen = std::mem::take(&mut *LINKS_SEEN.lock().unwrap());
         seen.sort_by(|x, y| x.engine_name.cmp(&y.engine_name));
         assert_eq!(seen, vec![link("a", RefKindWord::Branch, AccessWord::ReadWrite), link("b", RefKindWord::Branch, AccessWord::ReadWrite)]);
+        // R2 (61-09): the record of the joined mount has its role and the
+        // run facts of this process; the first one has the role `first`.
+        let mut records = std::mem::take(&mut *RECORDS_SEEN.lock().unwrap());
+        records.sort_by_key(|r| r["role"].as_str().map(str::to_owned));
+        assert_eq!(records.iter().map(|r| r["role"].clone()).collect::<Vec<_>>(), [serde_json::json!("first"), serde_json::json!("joined")]);
+        assert_eq!((records[1]["workers"].clone(), records[1]["workers_from"].clone()), (serde_json::json!(1), serde_json::json!("default")));
+        #[cfg(target_os = "macos")]
+        assert_eq!((records[1]["backend"].clone(), records[1]["fuse_t_version"].clone()), (serde_json::json!("fskit"), serde_json::json!("1.2.9")));
         let refs_left = || std::fs::read_dir(&ctl_dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "ref")).count();
         assert_eq!(refs_left(), 1, "the link of the joined mount is gone after its end");
         // No ref name in the records that `report` reads.
@@ -4527,7 +4564,7 @@ mod join_tests {
         // A read-only mount alone.
         let args = StartArgs { branch: Some("b".into()), read_only: true, follow_interval_secs: Some(0), ..StartArgs::default() };
         let ro = start(&app, &store, &args, None).expect("a read-only mount alone");
-        let mark = count_read_only_alone(&app, &store, &dir.path().join("mro"), &mount_record(&args, false, RefKindWord::Branch, &ro.config), &print_sink()).expect("its lock");
+        let mark = count_read_only_alone(&app, &store, &dir.path().join("mro"), &mount_record(&args, false, RefKindWord::Branch, crate::ctl::RoleWord::Alone, &ro.config), &print_sink()).expect("its lock");
         link_ref(&app, &store, &ro, &mark.lock, &print_sink());
         let live = ctl::live_mounts(&app, &store).unwrap();
         assert_eq!(live.len(), 1);

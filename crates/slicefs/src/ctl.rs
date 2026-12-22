@@ -56,8 +56,9 @@
 //! A mount that holds `mounted.lock` also writes one record file
 //! `ctl/mount-<32 hex>.json` (PD-05, [`MountRecord`]): its options as typed
 //! values (numbers, flags, fixed words), with no path, no ref name and no host
-//! or user name. `slicefs report` lists the records ([`mount_records`]), and
-//! only while `mounted.lock` is held. The mount start writes the record after
+//! or user name. `slicefs report` lists the records
+//! ([`mount_records_by_id`]) of the mounts whose own lock is held, and a
+//! record with no lock file while `mounted.lock` is held. The mount start writes the record after
 //! [`prepare`] ([`write_mount_record`]); `Started::stop` removes it before it
 //! frees the lock ([`remove_mount_record`]); [`prepare`] removes a stale one
 //! of a crashed mount with the other files. [`serve_once`] takes only
@@ -964,6 +965,17 @@ pub(crate) enum WorkersFrom {
     Default,
 }
 
+/// The role of a mount in `ctl/` (R2 of Phase 61): the first mount of a
+/// store process (also a bare start of a program that embeds SliceFS), a
+/// mount that joined a store process, or a `--read-only` mount alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum RoleWord {
+    First,
+    Joined,
+    Alone,
+}
+
 /// The FUSE-T backend of a macOS mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -986,6 +998,8 @@ pub(crate) struct MountRecord {
     pub schema: u32,
     /// The version of the SliceFS that runs the mount.
     pub slicefs_version: String,
+    /// The role of the mount ([`RoleWord`]).
+    pub role: RoleWord,
     pub ref_kind: RefKindWord,
     pub access: AccessWord,
     /// The FUSE mount options, as words (`fsname=slicefs`, `ro`).
@@ -1026,6 +1040,7 @@ impl MountRecord {
         MountRecord {
             schema: RECORD_SCHEMA,
             slicefs_version: "2.7.0".to_owned(),
+            role: RoleWord::First,
             ref_kind: RefKindWord::Branch,
             access: AccessWord::ReadWrite,
             fuse_options: vec!["fsname=slicefs".to_owned(), "default_permissions".to_owned()],
@@ -1053,7 +1068,7 @@ impl MountRecord {
     }
 }
 
-/// What [`mount_records`] found in one record file.
+/// What [`mount_records_by_id`] found in one record file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RecordRead {
     /// The record parsed: its JSON object, with `schema`
@@ -1130,7 +1145,20 @@ pub(crate) fn remove_mount_record(path: &Path) {
 /// # Errors
 ///
 /// The `ctl/` folder cannot be listed.
+#[cfg(test)]
 pub(crate) fn mount_records(places: &impl HostPlaces, store: &Path) -> std::io::Result<Vec<RecordRead>> {
+    Ok(mount_records_by_id(places, store)?.into_iter().map(|(_, r)| r).collect())
+}
+
+/// The records of the `ctl/` folder of `store` with the mount ID of each:
+/// the regular files named `mount-<32 hex>.json` (no symlink), in the order
+/// of their names. A record counts only with a live lock of its mount, or
+/// with no lock file while `mounted.lock` is held (`slicefs report`).
+///
+/// # Errors
+///
+/// The `ctl/` folder cannot be listed.
+pub(crate) fn mount_records_by_id(places: &impl HostPlaces, store: &Path) -> std::io::Result<Vec<(String, RecordRead)>> {
     let dir = ctl_dir_in(places, store)?;
     let mut names = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
@@ -1142,7 +1170,28 @@ pub(crate) fn mount_records(places: &impl HostPlaces, store: &Path) -> std::io::
         }
     }
     names.sort();
-    Ok(names.iter().map(|n| read_record(&dir.join(n))).collect())
+    Ok(names.iter().filter_map(|n| Some((mount_file_id(n, RECORD_SUFFIX)?.to_owned(), read_record(&dir.join(n))))).collect())
+}
+
+/// The ID of each `ctl/mount-<id>.lock` file of `store`, held or free
+/// (regular files only). No `ctl/` folder: none.
+///
+/// # Errors
+///
+/// `ctl/` cannot be listed.
+pub(crate) fn mount_lock_ids(places: &impl HostPlaces, store: &Path) -> std::io::Result<Vec<String>> {
+    let dir = ctl_dir_in(places, store)?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e.collect::<std::io::Result<Vec<_>>>()?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(entries
+        .iter()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter_map(|n| mount_file_id(&n, MOUNT_LOCK_SUFFIX).map(str::to_owned))
+        .collect())
 }
 
 /// Read and parse the record file `path`: at most [`MAX_RECORD`] bytes,
