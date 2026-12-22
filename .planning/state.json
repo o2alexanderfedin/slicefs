@@ -1,43 +1,12 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v2.8 — Branch open at scale, several mounts, user kit",
-  "phases": [
-    {
-      "number": "57",
-      "name": "Branch open at scale",
-      "status": "in_progress"
-    },
-    {
-      "number": "58",
-      "name": "Bug report command and issue templates",
-      "status": "in_progress"
-    },
-    {
-      "number": "59",
-      "name": "User guide",
-      "status": "in_progress"
-    },
-    {
-      "number": "60",
-      "name": "Several mounts: one process, per-root gate, log and lock",
-      "status": "in_progress"
-    },
-    {
-      "number": "61",
-      "name": "Several mounts: GC cut, crash replay, unmount and root list",
-      "status": "complete"
-    },
-    {
-      "number": "62",
-      "name": "Chunk-index layout measurement",
-      "status": "in_progress"
-    }
-  ],
+  "milestone": "v2.9",
+  "phases": [],
   "next": {
-    "command": "/gsd-progress",
-    "label": "Show progress",
-    "reason": "Unsure of state — showing progress"
+    "command": "/gsd-discuss-phase",
+    "label": "Discuss the first phase",
+    "reason": "Project initialized — plan your first phase"
   },
-  "updated_at": "2026-12-22T08:03:01.865Z"
+  "updated_at": "2026-12-22T09:39:21.573Z"
 }
