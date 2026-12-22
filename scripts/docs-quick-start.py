@@ -95,9 +95,9 @@ MASKS = [
 # ratio to about 2.00x.
 TOLERANT = [
     (r"^CAS bytes\s*: .*\((?P<n>\d+) bytes\)", 0.01,
-     "page 69872 bytes (the run of plan 59-02); the planning probe gave 69867 and 69866 bytes (the packed size differs by a few bytes); the pack count stays exact"),
+     "page 70454 bytes, 4 packs (the run of plan 61-07: the first commit of the new branch at the mount start adds one small pack; before it 69872 bytes, 3 packs, plan 59-02, and probes of 69867 and 69866 bytes); the packed size differs by a few bytes; the pack count stays exact"),
     (r"^Overall ratio\s*: (?P<n>\d+\.\d+)x", 0.01,
-     "page 16.86x; 1177790 / 69866 bytes of the probe is 16.86x too (logical bytes / CAS bytes, so it follows the CAS bytes)"),
+     "page 16.72x; 1177790 / 70454 bytes is 16.72x (logical bytes / CAS bytes, so it follows the CAS bytes)"),
 ]
 
 
