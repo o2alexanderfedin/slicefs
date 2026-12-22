@@ -553,9 +553,14 @@ fn sha256_16mib_chunks_on_s3_stay_below_512mib() {
 /// environment (the standard chain), the server and the local directory from
 /// the options.
 fn slicefs(lane: &Lane, local: &Path, args: &[&str]) -> std::process::Output {
+    // The run folder of the child (R8: `ctl/` of a store at a URL): a temp
+    // folder next to `local`, never the state folder of the user.
+    let mut run = local.as_os_str().to_owned();
+    run.push(".run");
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"))
         .args(["--local-dir", local.to_str().unwrap(), "--s3-endpoint", &lane.endpoint, "--s3-region", "us-east-1", "--s3-path-style", "--s3-allow-http"])
         .args(args)
+        .env("SLICEFS_RUN_DIR", run)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

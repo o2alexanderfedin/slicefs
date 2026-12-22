@@ -8,6 +8,12 @@
 # Steps (each prints "TWO ok step=<name> ..."):
 #   m1-copy   m1 makes the store s3://sf/<run> on the emulator (store create, seed --name base,
 #             root clone --name m1), mounts its branch (the host name, m1), copies the tree, compares the tree hash with the source, unmounts
+#   s3-one-store-process  m1 mounts its branch with --local-dir /local (the store process) and a
+#             clone of base with --local-dir /local at a second mount point: it joins (its
+#             process holds no /dev/fuse); a third mount with --local-dir /local2 is refused
+#             with status 1 and the text that names --local-dir and both values; root list with
+#             --local-dir /local2 shows both mount points; both unmount (R8 of Phase 61: the
+#             ctl/ folder of an s3:// store is in the run folder, the same for each --local-dir)
 #   m2-read   m2 mounts the branch m1 read-only, compares the tree hash, and checks that a
 #             write fails with a read-only error
 #   kill      m1 writes and commits 20 files, starts a large write, and the host runs
@@ -33,6 +39,8 @@
 #      SLICEFS_CARGO_VOL  the cargo registry volume (default slicefs-cargo)
 #      CARGO_BUILD_JOBS   passed to cargo when set
 #      STEP_TIMEOUT  seconds for one docker exec step (default 3000)
+# Each slicefs call in a container gets SLICEFS_RUN_DIR, a folder of the run in /tmp of the
+# container (the run folder of R8), never the state folder of a user.
 # The script ends with every container of the project stopped and removed by name.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
@@ -172,6 +180,55 @@ guest_write() {
   echo "TWO ok step=m1-copy files=$(find "$src" -type f | wc -l) copy_s=$((SECONDS - t0)) hash=$h0"
 }
 
+# On m1: one store process for one s3:// store, whatever --local-dir a mount gives (R8).
+ONE_B=/mnt/sf-one-b
+ONE_C=/mnt/sf-one-c
+PB_ONE=
+one_cleanup() {
+  if [ -n "$PB_ONE" ]; then kill -9 "$PB_ONE" 2>/dev/null || true; fi
+  umount -l "$ONE_B" 2>/dev/null || true
+  umount -l "$ONE_C" 2>/dev/null || true
+}
+guest_one() {
+  trap 'guest_cleanup; one_cleanup' EXIT
+  local i rc G2 list
+  G2=(--s3-endpoint "${S3_ENDPOINT:-}" --s3-path-style --s3-allow-http --local-dir /local2)
+  for i in one-b one-c; do
+    timeout -s KILL 120 "$B" "${G[@]}" root clone "$STORE" base --name "$i" >/tmp/one-clone.log 2>&1 \
+      || { gfail s3-one-store-process "root clone $i: $(tail -n 2 /tmp/one-clone.log | head -c 300 | tr '\n' ' ')"; return 1; }
+  done
+  mount_bg /tmp/one-a.log || return 1
+  mkdir -p "$ONE_B" "$ONE_C"
+  "$B" "${G[@]}" mount --store "$STORE" --branch one-b "$ONE_B" </dev/null >/tmp/one-b.log 2>&1 &
+  PB_ONE=$!
+  for i in $(seq 1 1200); do
+    mountpoint -q "$ONE_B" && break
+    kill -0 "$PB_ONE" 2>/dev/null || break
+    sleep 0.05
+  done
+  mountpoint -q "$ONE_B" || { gfail s3-one-store-process "no second mount point in 60 s: $(tail -n 5 /tmp/one-b.log | tr '\n' ' ')"; return 1; }
+  if ls -l "/proc/$PB_ONE/fd" 2>/dev/null | grep -q '/dev/fuse'; then
+    gfail s3-one-store-process "the second mount holds /dev/fuse: it is a second store process"; return 1
+  fi
+  rc=0
+  timeout -s KILL 60 "$B" "${G2[@]}" mount --store "$STORE" --branch one-c "$ONE_C" </dev/null >/tmp/one-c.log 2>&1 || rc=$?
+  [ "$rc" = 1 ] || { gfail s3-one-store-process "a mount with --local-dir /local2 ended with status $rc, want 1: $(tail -n 3 /tmp/one-c.log | tr '\n' ' ')"; return 1; }
+  grep -qF -- '--local-dir: the store process has /local, this mount has /local2' /tmp/one-c.log \
+    || { gfail s3-one-store-process "the refusal does not name --local-dir and both values: $(tail -n 3 /tmp/one-c.log | tr '\n' ' ')"; return 1; }
+  mountpoint -q "$ONE_C" && { gfail s3-one-store-process "the refused mount is mounted"; return 1; }
+  list=$(timeout -s KILL 60 "$B" "${G2[@]}" root list "$STORE" 2>&1) || { gfail s3-one-store-process "root list with --local-dir /local2: $list"; return 1; }
+  echo "$list" | grep -qF "$MNT" && echo "$list" | grep -qF "$ONE_B" \
+    || { gfail s3-one-store-process "root list with --local-dir /local2 does not show both mount points: $(echo "$list" | tr '\n' ' ')"; return 1; }
+  timeout -s KILL 60 "$B" "${G[@]}" unmount "$ONE_B" >/tmp/one-b-unmount.log 2>&1 \
+    || { gfail s3-one-store-process "unmount of $ONE_B: $(tail -n 2 /tmp/one-b-unmount.log | tr '\n' ' ')"; return 1; }
+  for i in $(seq 1 120); do kill -0 "$PB_ONE" 2>/dev/null || break; sleep 0.5; done
+  kill -0 "$PB_ONE" 2>/dev/null && { gfail s3-one-store-process "the second mount did not exit in 60 s"; return 1; }
+  wait "$PB_ONE" || { PB_ONE=; gfail s3-one-store-process "the second mount ended with an error status"; return 1; }
+  PB_ONE=
+  unmount_wait || return 1
+  echo "TWO ok step=s3-one-store-process"
+}
+
 # On m2: mount the branch m1 read-only, compare the hash, check that a write fails.
 guest_read() {
   trap guest_cleanup EXIT
@@ -280,6 +337,7 @@ guest_stats() {
 # A step of the in-container work, for the driver.
 case "${1:-}" in
   guest-write) guest_write; exit $? ;;
+  guest-one) guest_one; exit $? ;;
   guest-read) guest_read; exit $? ;;
   guest-kill) guest_kill; exit $? ;;
   guest-remount) guest_remount; exit $? ;;
@@ -332,7 +390,7 @@ gexec() {
   local c=$1; shift
   timeout "${STEP_TIMEOUT:-3000}" docker exec -e B="$BINDIR/slicefs" -e STORE_TOOL="$BINDIR/slicefs-store" -e RUN_ID="$RUN_ID" \
     -e S3_ENDPOINT="http://$S3_HOST:$S3_PORT" -e TREE="$TREE" -e BOOST_VERSION="${BOOST_VERSION:-1_85_0}" \
-    -e STEP_TIMEOUT="${STEP_TIMEOUT:-3000}" "$c" unshare -m --propagation private /dk/two-machine.sh "$@" </dev/null
+    -e STEP_TIMEOUT="${STEP_TIMEOUT:-3000}" -e SLICEFS_RUN_DIR="/tmp/slicefs-run-$RUN_ID" "$c" unshare -m --propagation private /dk/two-machine.sh "$@" </dev/null
 }
 
 main() {
@@ -353,6 +411,7 @@ main() {
   # Both containers must be 45 s old before the first mount (see run.sh).
   local w=$((45 - (SECONDS - start))); [ $w -le 0 ] || sleep "$w"
   gexec slicefs2m-m1 guest-write || die m1-copy "the step failed"
+  gexec slicefs2m-m1 guest-one || die s3-one-store-process "the step failed"
   gexec slicefs2m-m2 guest-read || die m2-read "the step failed"
 
   # The kill: m1 runs in the background; when it says that its write runs, the container is killed.
