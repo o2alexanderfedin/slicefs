@@ -1590,7 +1590,12 @@ fn at_the_budget_a_hot_file_is_stepped() {
 fn dirty_total_stays_bounded_with_parallel_writers() {
     const WRITERS: u64 = 4;
     const FILE: usize = 8 * MIB;
-    const WRITES_EACH: usize = 200;
+    // Under TSan (scripts/safety/tsan.sh sets SLICEFS_TSAN) each write is
+    // many times slower, and 200 writes took most of the watchdog (#761).
+    // 50 writes each still add 4 x 50 x 32 KiB = 6.25 MiB to the 3.6 MiB
+    // that the files start with, far above the 4 MiB budget, so the
+    // throttle and the flusher work as in the full run.
+    let writes_each: usize = if std::env::var_os("SLICEFS_TSAN").is_some() { 50 } else { 200 };
     let _dog = watchdog(Duration::from_secs(60));
     let (fs, _dir, _clock) = fresh_fs();
     fs.test_set_dirty_limit(2 * MIB);
@@ -1614,7 +1619,7 @@ fn dirty_total_stays_bounded_with_parallel_writers() {
                 let (fs, max_total, max_growth) = (&fs, &max_total, &max_growth);
                 s.spawn(move || {
                     let mut x = 0x9E37_79B9_7F4A_7C15_u64 ^ m.file;
-                    for _ in 0..WRITES_EACH {
+                    for _ in 0..writes_each {
                         x ^= x << 13;
                         x ^= x >> 7;
                         x ^= x << 17;
