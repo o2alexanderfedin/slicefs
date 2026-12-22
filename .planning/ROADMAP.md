@@ -12,7 +12,7 @@
 - ✅ **v2.6 Correctness, test quality and release publishing** - Phases 44-51 (shipped 2026-12-15, releases `v2.6.0` and `v2.6.1`)
 - ✅ **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (shipped 2026-12-17, release `v2.7.0`; [archive](milestones/v2.7-ROADMAP.md))
 - ✅ **v2.8 Branch open at scale, several mounts, user kit** - Phases 57-62 (completed 2026-12-22, not released yet; [archive](milestones/v2.8-ROADMAP.md))
-- 🚧 **v2.9 Release v2.8 and two operator fixes** - Phases 63-65 (in progress)
+- 🚧 **v2.9 Release v2.8 and two operator fixes** - Phases 63-66 (in progress)
 
 ## Phases
 
@@ -282,6 +282,7 @@ Not released yet (tags only through `release.yml` on `main`, with an owner OK). 
 - [ ] **Phase 63: GC exit code** - `slicefs gc` exits non-zero when its store-index step fails
 - [ ] **Phase 64: Unmount time limit at the first signal** - one stuck unmount cannot block the other mounts or the exit
 - [ ] **Phase 65: Release v2.8.0** - version, notes, merge to `main`, `release.yml`, formula, tell slicecache
+- [ ] **Phase 66: LRU snapshot page cache (#573)** - often-used snapshot pages stay in the cache; fewer backend reads (added 2026-12-22, after the release)
 
 ### Phase 63: GC exit code
 
@@ -320,6 +321,16 @@ Plans:
   4. The slicecache session has the message (REL-04).
 **Plans**: TBD
 
+### Phase 66: LRU snapshot page cache (#573)
+
+**Goal**: The page cache of `SnapFile` keeps the pages that lookups use often (for example the dictionary page), so a lean writer (`--dedup-from`) and other snapshot readers do fewer backend reads (on S3: fewer GETs).
+**Depends on**: Phase 65 (owner added it to v2.9 on 2026-12-22; it does not block the v2.8.0 release)
+**Requirements**: SNAPC-01, SNAPC-02
+**Success Criteria** (what must be TRUE):
+  1. The snapshot page cache drops the least recently used page, not the oldest page; a `get` that hits a page makes it recent (SNAPC-01).
+  2. A test that counts backend reads shows fewer re-reads of the dictionary page than FIFO for the 4-page cache case of plan 49-16 (about 1,900 of 11,816 reads were re-reads); the memory of the cache stays bounded by its page count (SNAPC-02).
+**Plans**: TBD
+
 ## Progress
 
 | Milestone | Phases | Plans | Status | Shipped |
@@ -334,4 +345,4 @@ Plans:
 | v2.6 Correctness, test quality and release publishing | 44-51 | 93 | Complete (releases v2.6.0, v2.6.1) | 2026-12-15 |
 | v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
 | v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (not released yet) | 2026-12-22 |
-| v2.9 Release v2.8 and two operator fixes | 63-65 | 0 | In progress | - |
+| v2.9 Release v2.8 and two operator fixes | 63-66 | 0 | In progress | - |
