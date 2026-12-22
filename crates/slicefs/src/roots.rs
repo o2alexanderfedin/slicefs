@@ -108,10 +108,61 @@ struct RefRow<'a> {
     created_at: u64,
     expires_at: Option<u64>,
     mounted: bool,
+    /// The mounts of the ref on this machine (E2 of Phase 61): also of a tag,
+    /// a pin and a `--read-only` mount; empty when none.
+    mounts: Vec<MountRow>,
     /// The writer that holds the lease of the branch (none: free).
     writer: Option<String>,
     damaged: Option<&'a str>,
     props: &'a BTreeMap<String, String>,
+}
+
+/// One mount of a ref on this machine, in the JSON of `root list`.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+struct MountRow {
+    /// The mount point, in its printable form ([`printable`]).
+    mountpoint: String,
+    /// `read-write`, `read-only`, or `unknown` (a link of another release).
+    access: &'static str,
+}
+
+/// The mounts of `store` on this machine ([`crate::ctl::live_mounts`]), for
+/// the `MOUNT` column of `root list` and `pin list`. A `ctl/` that cannot be
+/// read gives no mounts and a note on stderr: the list itself does not fail.
+pub(crate) fn mounts_here(places: &impl HostPlaces, store: &Path) -> Vec<crate::ctl::MountHere> {
+    match crate::ctl::live_mounts(places, store) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("note: the MOUNT column is empty: the mounts of this machine cannot be read: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// The mounts in `here` of the ref `e`, sorted by mount point: a link with
+/// a ref ID matches by the ID, a link with none by the engine name. A mount
+/// with no mount point or no link is not shown.
+fn mounts_of(e: &RefInfo, here: &[crate::ctl::MountHere]) -> Vec<MountRow> {
+    let id = e.id.to_string();
+    let mut rows: Vec<MountRow> = here
+        .iter()
+        .filter_map(|m| {
+            let link = m.link.as_ref()?;
+            let matches = match &link.ref_id {
+                Some(r) => *r == id,
+                None => link.engine_name.as_deref() == Some(e.engine_name.as_str()),
+            };
+            let at = m.mountpoint.as_ref().filter(|_| matches)?;
+            let access = match link.access {
+                Some(crate::ctl::AccessWord::ReadWrite) => "read-write",
+                Some(crate::ctl::AccessWord::ReadOnly) => "read-only",
+                None => "unknown",
+            };
+            Some(MountRow { mountpoint: printable(&at.to_string_lossy()), access })
+        })
+        .collect();
+    rows.sort_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
+    rows
 }
 
 #[derive(Serialize)]
@@ -123,7 +174,16 @@ struct RefList<'a> {
 /// Print the refs of `infos` (sorted by ID) for which `keep` is true. The
 /// shortest prefix is over ALL refs, before the filter, so a prefix that is
 /// shown always picks one ref.
-pub(crate) fn print_refs(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInfo) -> bool, json: bool) -> Result<(), Box<dyn Error>> {
+pub(crate) fn print_refs(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInfo) -> bool, here: &[crate::ctl::MountHere], json: bool) -> Result<(), Box<dyn Error>> {
+    for line in ref_lines(refs, infos, keep, here, json)? {
+        print_line(format_args!("{line}"))?;
+    }
+    Ok(())
+}
+
+/// The lines of [`print_refs`]: the JSON, or the table. `here` is the list
+/// of the mounts of this machine ([`mounts_here`]).
+fn ref_lines(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInfo) -> bool, here: &[crate::ctl::MountHere], json: bool) -> Result<Vec<String>, Box<dyn Error>> {
     let lens = short_prefix_lens(infos);
     let shown: Vec<(&RefInfo, usize)> = infos.iter().zip(lens).filter(|(e, _)| keep(e)).collect();
     let writers: Vec<Option<storage_engine::WriterId>> = shown.iter().map(|(e, _)| refs.writer(e)).collect();
@@ -144,16 +204,18 @@ pub(crate) fn print_refs(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInf
                 created_at: e.props.created_at,
                 expires_at: e.props.expires,
                 mounted,
+                mounts: mounts_of(e, here),
                 writer: writer.map(|w| w.to_string()),
                 damaged: e.damaged.as_deref(),
                 props: &e.props.user,
             })
             .collect();
-        print_line(format_args!("{}", serde_json::to_string_pretty(&RefList { schema: JSON_SCHEMA, refs: rows })?))?;
-        return Ok(());
+        return Ok(vec![serde_json::to_string_pretty(&RefList { schema: JSON_SCHEMA, refs: rows })?]);
     }
 
-    let mut rows: Vec<[String; 10]> = vec![["ID", "KIND", "NAME", "TARGET", "PARENT", "CREATED", "EXPIRES", "WRITER", "FLAGS", "PROPS"].map(str::to_owned)];
+    // E2 of Phase 61: MOUNT between FLAGS and PROPS (PROPS is free text, so
+    // it stays last).
+    let mut rows: Vec<[String; 11]> = vec![["ID", "KIND", "NAME", "TARGET", "PARENT", "CREATED", "EXPIRES", "WRITER", "FLAGS", "MOUNT", "PROPS"].map(str::to_owned)];
     for (((e, len), &mounted), writer) in shown.iter().zip(&mounted).zip(&writers) {
         let mut flags = Vec::new();
         if mounted {
@@ -164,6 +226,7 @@ pub(crate) fn print_refs(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInf
         }
         let props: Vec<String> = e.props.user.iter().map(|(k, v)| format!("{}={}", printable(k), printable(v))).collect();
         let dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
+        let mounts: Vec<String> = mounts_of(e, here).into_iter().map(|m| m.mountpoint).collect();
         rows.push([
             e.id.hex()[..*len].to_owned(),
             e.kind.name().to_owned(),
@@ -174,15 +237,17 @@ pub(crate) fn print_refs(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInf
             e.props.expires.map_or_else(|| "-".to_owned(), utc),
             writer.map_or_else(|| "-".to_owned(), |w| w.to_string()[..WRITER_SHORT].to_owned()),
             dash(flags.join(" ")),
+            dash(mounts.join(", ")),
             dash(props.join(" ")),
         ]);
     }
-    let mut widths = [0usize; 10];
+    let mut widths = [0usize; 11];
     for row in &rows {
         for (w, cell) in widths.iter_mut().zip(row) {
             *w = (*w).max(cell.chars().count());
         }
     }
+    let mut lines = Vec::new();
     for row in &rows {
         let mut line = String::new();
         for (i, cell) in row.iter().enumerate() {
@@ -192,9 +257,9 @@ pub(crate) fn print_refs(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInf
                 line.extend(std::iter::repeat_n(' ', pad));
             }
         }
-        print_line(format_args!("{line}"))?;
+        lines.push(line);
     }
-    Ok(())
+    Ok(lines)
 }
 
 // ── The clock and the open of the refs ────────────────────────────────────────
@@ -838,7 +903,7 @@ fn tar_of_commit(io: metadata::store_io::StoreIo, engine: &storage_engine::Commi
 pub fn list(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, kind: Option<RefKind>, json: bool) -> Result<(), Box<dyn Error>> {
     let refs = crate::open::ref_map(app, store)?;
     let infos = refs.list_all()?;
-    print_refs(&refs, &infos, |e| kind.is_none_or(|k| e.kind == k), json)
+    print_refs(&refs, &infos, |e| kind.is_none_or(|k| e.kind == k), &mounts_here(app, store), json)
 }
 
 #[cfg(test)]
@@ -874,5 +939,122 @@ pub(crate) mod tests {
     fn set_and_unset_are_refused_with_the_text_of_the_owner_decision() {
         let e = refuse_set().unwrap_err().to_string();
         assert_eq!(e, "not supported on this store: properties are written once, when the ref is made");
+    }
+
+    /// The services on a manual clock that nobody moves.
+    fn app() -> crate::App {
+        crate::App::builder(crate::Config::default()).clock(storage_engine::ManualClock::new()).build().unwrap()
+    }
+
+    /// A seeded store (tag `base`, branches `a` and `b`, the pin `p1` of
+    /// `base`) in a new folder.
+    fn seeded(app: &crate::App) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+        crate::test_flow::create_seed_clone(app, &store, &src, "base", None).unwrap();
+        for name in ["a", "b"] {
+            clone(app, &store, "base", Some(name), RefKind::Branch, false).unwrap();
+        }
+        crate::pins::add(app, &store, None, Some("base"), Some("p1"), None, false).unwrap();
+        (dir, store)
+    }
+
+    /// A live mount of the ref `name` at `mp` (a lock that the test holds,
+    /// with its ref link), as a mount of this machine writes it.
+    fn mount_here(app: &crate::App, store: &Path, n: char, mp: &str, name: &str, kind: crate::ctl::RefKindWord, access: crate::ctl::AccessWord) -> crate::ctl::MountLock {
+        crate::ctl::ensure_dir(app, store).unwrap();
+        let refs = crate::open::ref_map(app, store).unwrap();
+        let info = refs.resolve(name, |_| true).unwrap();
+        let lock = crate::ctl::take_mount_lock(app, store, &n.to_string().repeat(32), Path::new(mp)).unwrap();
+        lock.write_link(&crate::ctl::RefLink { schema: crate::ctl::REF_SCHEMA, ref_id: Some(info.id.to_string()), engine_name: info.engine_name, kind, access }).unwrap();
+        lock
+    }
+
+    /// The table of `root list` (all kinds) with the mounts of this machine.
+    fn table(app: &crate::App, store: &Path, keep: impl Fn(&RefInfo) -> bool) -> Vec<String> {
+        let refs = crate::open::ref_map(app, store).unwrap();
+        ref_lines(&refs, &refs.list_all().unwrap(), keep, &mounts_here(app, store), false).unwrap()
+    }
+
+    /// The JSON of `root list` with the mounts of this machine.
+    fn json(app: &crate::App, store: &Path, keep: impl Fn(&RefInfo) -> bool) -> serde_json::Value {
+        let refs = crate::open::ref_map(app, store).unwrap();
+        let lines = ref_lines(&refs, &refs.list_all().unwrap(), keep, &mounts_here(app, store), true).unwrap();
+        serde_json::from_str(&lines.concat()).unwrap()
+    }
+
+    /// The cell of the column `col` in the row whose NAME is `name`: the
+    /// text from the start of the header word to the start of the next one.
+    fn cell(lines: &[String], name: &str, col: &str) -> String {
+        let h = &lines[0];
+        let start = h.find(&format!("  {col}")).unwrap() + 2;
+        let next = h[start + col.len()..].find(|c: char| c != ' ').map(|i| start + col.len() + i);
+        let row = lines.iter().skip(1).find(|l| l.split_whitespace().nth(2) == Some(name)).unwrap();
+        row.get(start..next.unwrap_or(row.len()).min(row.len())).unwrap_or("").trim().to_owned()
+    }
+
+    /// E2 of Phase 61 (MULTI-07): `root list` has the column MOUNT between
+    /// FLAGS and PROPS with the mount points of each ref on this machine
+    /// (also of a tag, a pin and a read-only mount), `-` for none, and the
+    /// JSON key `mounts` with the mount point and the access; `schema` stays
+    /// 2. A link whose lock is free is not shown; a control character in a
+    /// mount point is shown in its printable form. `pin list` has the same
+    /// column and key.
+    #[test]
+    fn the_mount_column_shows_the_mount_points_of_this_machine() {
+        use crate::ctl::{AccessWord, RefKindWord};
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = mount_here(&app, &store, '1', "/m/a", "a", RefKindWord::Branch, AccessWord::ReadWrite);
+        let ro = mount_here(&app, &store, '2', "/m/ro", "a", RefKindWord::Branch, AccessWord::ReadOnly);
+        let tag = mount_here(&app, &store, '3', "/m/t\u{1b}x", "base", RefKindWord::Tag, AccessWord::ReadOnly);
+        let pin = mount_here(&app, &store, '4', "/m/p", "p1", RefKindWord::Pin, AccessWord::ReadOnly);
+        // A mount of b whose process ended with no release: its lock is free.
+        drop(mount_here(&app, &store, '5', "/m/gone", "b", RefKindWord::Branch, AccessWord::ReadWrite));
+        let lines = table(&app, &store, |_| true);
+        let words = |line: &str| line.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(words(&lines[0]), ["ID", "KIND", "NAME", "TARGET", "PARENT", "CREATED", "EXPIRES", "WRITER", "FLAGS", "MOUNT", "PROPS"]);
+        assert_eq!(cell(&lines, "a", "MOUNT"), "/m/a, /m/ro");
+        assert_eq!(cell(&lines, "base", "MOUNT"), "/m/t\\u{1b}x");
+        assert_eq!(cell(&lines, "base", "FLAGS"), "-", "a tag mount is not `mounted`");
+        assert_eq!(cell(&lines, "b", "MOUNT"), "-");
+        let v = json(&app, &store, |_| true);
+        assert_eq!(v["schema"], 2);
+        let row = |name: &str| v["refs"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().clone();
+        assert_eq!(row("a")["mounts"], serde_json::json!([{"mountpoint": "/m/a", "access": "read-write"}, {"mountpoint": "/m/ro", "access": "read-only"}]));
+        assert_eq!(row("base")["mounts"], serde_json::json!([{"mountpoint": "/m/t\\u{1b}x", "access": "read-only"}]));
+        assert_eq!(row("b")["mounts"], serde_json::json!([]));
+        assert_eq!(row("a")["mounted"], false, "no writer holds the lease of a: `mounted` is the lease, not the MOUNT column");
+        // `pin list`: the same column and key.
+        let pins = table(&app, &store, |e| e.kind == RefKind::Pin);
+        assert_eq!(words(&pins[0]), words(&lines[0]), "the columns of root list");
+        assert_eq!(cell(&pins, "p1", "MOUNT"), "/m/p");
+        let pv = json(&app, &store, |e| e.kind == RefKind::Pin);
+        assert_eq!(pv["refs"][0]["mounts"], serde_json::json!([{"mountpoint": "/m/p", "access": "read-only"}]));
+        for lock in [a, ro, tag, pin] {
+            lock.release();
+        }
+        assert_eq!(cell(&table(&app, &store, |_| true), "a", "MOUNT"), "-", "after the end of the mounts");
+    }
+
+    /// Pitfall 6 of Phase 61: a leased branch with no mount on this machine
+    /// (a writer of another machine, or of another `--local-dir`) shows
+    /// `mounted` and MOUNT `-`.
+    #[test]
+    fn a_lease_with_no_local_mount_shows_no_mount_point() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        // A writer of b with no mount lock in `ctl/` of this machine.
+        let s = crate::mount::start(&app, &store, &crate::mount::StartArgs { branch: Some("b".into()), ..crate::mount::StartArgs::default() }, None).unwrap();
+        let lines = table(&app, &store, |_| true);
+        assert_eq!(cell(&lines, "b", "FLAGS"), "mounted");
+        assert_eq!(cell(&lines, "b", "MOUNT"), "-");
+        let v = json(&app, &store, |_| true);
+        let b = v["refs"].as_array().unwrap().iter().find(|r| r["name"] == "b").unwrap().clone();
+        assert_eq!((b["mounted"].clone(), b["mounts"].clone()), (serde_json::json!(true), serde_json::json!([])));
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(std::sync::Arc::clone(&s.fs), None));
+        s.stop();
     }
 }

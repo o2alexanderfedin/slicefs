@@ -1457,7 +1457,6 @@ fn lock_body(path: &Path) -> Option<PathBuf> {
 /// # Errors
 ///
 /// As [`live_mount_locks`].
-#[cfg_attr(not(test), allow(dead_code, reason = "61-08: root list reads the live mounts with their ref links"))]
 pub(crate) fn live_mounts(places: &impl HostPlaces, store: &Path) -> std::io::Result<Vec<MountHere>> {
     let dir = ctl_dir_in(places, store)?;
     let mut ids = live_mount_locks(places, store)?;
@@ -1488,7 +1487,6 @@ pub(crate) fn ctl_dir_of(places: &impl HostPlaces, store: &Path) -> std::io::Res
 ///
 /// `ctl/` cannot be listed, a lock file cannot be opened or probed, or the
 /// file system of `ctl/` has no `flock` ([`probe_counted`]).
-#[cfg_attr(not(test), allow(dead_code, reason = "61-08 and 61-09: root list and report read the live mount locks"))]
 pub(crate) fn live_mount_locks(places: &impl HostPlaces, store: &Path) -> std::io::Result<Vec<String>> {
     let dir = ctl_dir_in(places, store)?;
     let entries = match std::fs::read_dir(&dir) {
