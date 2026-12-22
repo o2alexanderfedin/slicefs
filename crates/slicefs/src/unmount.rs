@@ -622,28 +622,33 @@ fn wait_store_free(places: &impl HostPlaces, store: &Path, limit: Duration) -> b
 /// daemon also has another mount lock open ([`serves_others`]).
 fn wait_daemon(places: &impl HostPlaces, mountpoint: &Path, store: Option<&Path>, waits: &Waits) -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
-    let (held, what) = match (&waits.mount_lock, store) {
-        (Some(lock), _) => (!wait_lock_free(lock, EXIT_WAIT), store.map_or_else(|| lock.display().to_string(), |s| s.display().to_string())),
-        (None, Some(s)) => (!wait_store_free(places, s, EXIT_WAIT), s.display().to_string()),
-        (None, None) => (false, String::new()),
-    };
-    if held {
-        return Err(format!(
-            "{} is unmounted, but {} is still in use {} s later: the SliceFS daemon has not exited. \
-             Wait for the daemon, or end it.",
-            mountpoint.display(),
-            what,
-            EXIT_WAIT.as_secs()
-        )
-        .into());
+    if let Some(store) = store {
+        let free = match &waits.mount_lock {
+            Some(lock) => wait_lock_free(lock, EXIT_WAIT),
+            None => wait_store_free(places, store, EXIT_WAIT),
+        };
+        if !free {
+            return Err(format!(
+                "{} is unmounted, but {} is still in use {} s later: the SliceFS daemon has not exited. \
+                 Wait for the daemon, or end it.",
+                mountpoint.display(),
+                store.display(),
+                EXIT_WAIT.as_secs()
+            )
+            .into());
+        }
     }
+    // Without `store`, a lock of the mount (found in the open files of the
+    // daemon) that is still held after the wait gives the message of the
+    // daemon that holds it, as a daemon that still runs.
+    let lock_held = store.is_none() && waits.mount_lock.as_ref().is_some_and(|lock| !wait_lock_free(lock, EXIT_WAIT));
     let serving = match (&waits.mount_lock, store) {
         (Some(_), Some(s)) => crate::ctl::mount_live(places, s),
         (Some(lock), None) => waits.host.is_some_and(|pid| serves_others(pid, lock)),
         (None, _) => false,
     };
     let daemons: Vec<i32> = waits.daemons.iter().copied().filter(|&p| !(serving && Some(p) == waits.host)).collect();
-    let left = wait_exit(&daemons, EXIT_WAIT.saturating_sub(t.elapsed()));
+    let left = if lock_held { waits.host.into_iter().collect() } else { wait_exit(&daemons, EXIT_WAIT.saturating_sub(t.elapsed())) };
     if !left.is_empty() {
         return Err(format!(
             "{} is unmounted, but the SliceFS daemon (pid {:?}) still runs {} s later. Wait for it, or end it.",
