@@ -24,7 +24,7 @@ This release reads and writes store format 11. This is the same format as `v2.6.
 - At the first SIGTERM, SIGINT or SIGHUP, the store process unmounts each mount. Each mount gets its final commit.
 - Each mount has a time limit to unmount. The new key `mount.unmount_limit` (variable `SLICEFS_MOUNT_UNMOUNT_LIMIT`, no flag) sets this limit in whole seconds. The default is 5 s. The key is an option of the whole store.
 - A mount can still be busy at the limit, for example when a program has a file open in it. Then SliceFS writes one line that names the mount point. SliceFS removes the mount point (Linux: a lazy unmount; macOS: a forced unmount) and stops the FUSE session of that mount. The mount still gets its final commit. The programs with open files in that mount get I/O errors.
-- Before, a busy mount continued to run until a second signal. In Docker, a busy mount then got no final commit, because Docker stops a container 10 s after its stop signal (#608). With the default of 5 s, the full stop now ends in these 10 s.
+- Before, a busy mount continued to run until a second signal. In Docker, a busy mount then got no final commit, because Docker stops a container 10 s after its stop signal (#608). The limit does not include the final commit. On a store in a folder, the final commit is normally fast, and the full stop now ends in these 10 s. On a store at a URL (`s3://`), the final commit uploads the last pack. This can take more time. Then give the container a longer stop timeout, for example `docker stop -t 60`.
 - A second signal still stops the process immediately. The mounts that still run get no final commit.
 
 ### Faster branch open: the store index
