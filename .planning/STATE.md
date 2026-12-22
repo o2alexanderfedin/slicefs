@@ -1,20 +1,16 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.8
-milestone_name: Branch open at scale, several mounts, user kit
-status: Awaiting next milestone
-stopped_at: Milestone v2.8 complete
-last_updated: "2026-12-22T08:03:01.824Z"
+milestone: v2.9
+milestone_name: Release v2.8 and two operator fixes
+status: planning
+last_updated: "2026-12-22T09:39:21.565Z"
 last_activity: 2026-12-22
-last_activity_desc: Milestone v2.8 completed and archived
-state_head: 6d476c7b7cd982ed854a5ae0936f5c0e486bb038
 progress:
-  total_phases: 6
-  completed_phases: 6
-  total_plans: 46
-  completed_plans: 46
-  percent: 100
-current_phase: 61
+  total_phases: 0
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -28,10 +24,11 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 
 ## Current Position
 
-Phase: Milestone v2.8 complete
+Phase: Not started (defining requirements)
 Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-12-22 — Milestone v2.8 completed and archived
+Status: Defining requirements
+Last activity: 2026-12-22 — Milestone v2.9 started
+
 
 ## Performance Metrics
 

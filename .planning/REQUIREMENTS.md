@@ -1,0 +1,57 @@
+# Requirements: SliceFS v2.9
+
+**Defined:** 2026-12-22
+**Core Value:** see `.planning/PROJECT.md`
+**Owner decisions (2026-12-22):** yes to the gc exit code, yes to a time limit for each unmount at the first signal, yes to the release of v2.8 through `release.yml`. The two fixes come before the release.
+
+## v2.9 Requirements
+
+### GC exit code
+
+- [ ] **GCX-01**: When the store-index step of `slicefs gc` fails, the command exits with a non-zero code. The output still says what the GC freed and which step failed. The JSON output (schema 2) has a field for the failed step.
+- [ ] **GCX-02**: The index step of the GC inside a mount (the background collector) does not change: a failed step is logged, and the next round tries again. Only the `slicefs gc` command changes its exit code.
+- [ ] **GCX-03**: The user docs (`docs/user`) say which exit codes `slicefs gc` has, and that the next GC tries the index step again.
+
+### Unmount time limit at the first signal
+
+- [ ] **SIGU-01**: At the first stop signal (SIGTERM, SIGINT or SIGHUP), each unmount of the store process has a time limit. When the limit is over, the process stops the FUSE session of that mount and goes on with the other mounts.
+- [ ] **SIGU-02**: The process writes one line for each mount that did not unmount in time, with its mount point. It still does the final commit of each root whose session ended.
+- [ ] **SIGU-03**: The limit comes from the composition root (config, injectable) and the tests use virtual time. A second signal still ends the process at once.
+
+### Release v2.8.0
+
+- [ ] **REL-01**: The workspace version is 2.8.0, and `docs/releases/whats-new.md` describes the changes since v2.7.0, with GCX and SIGU.
+- [ ] **REL-02**: `develop` is merged into `main` through a PR with green checks, and `release.yml` on `main` publishes `v2.8.0` (binaries, image, SBOM, notes). Tag ruleset 29175082 stays disabled.
+- [ ] **REL-03**: The Homebrew formula and the README release lines name v2.8.0, through a PR after the release.
+- [ ] **REL-04**: The slicecache session is told that `v2.8.0` has #716, #719 and the v2.8 API changes.
+
+## Out of Scope
+
+| Feature | Reason |
+|---------|--------|
+| Performance issues (#657, #654, #713, #717 and others) | Not in this milestone; candidates for the next one |
+| v2.8 follow-ups #751, #745 and the flakes | Kept as issues; not needed for the release |
+| A non-zero exit of the background collector | GCX-02: the mount must keep running |
+
+## Traceability
+
+| Requirement | Phase | Status |
+|-------------|-------|--------|
+| GCX-01 | Phase 63 | Pending |
+| GCX-02 | Phase 63 | Pending |
+| GCX-03 | Phase 63 | Pending |
+| SIGU-01 | Phase 64 | Pending |
+| SIGU-02 | Phase 64 | Pending |
+| SIGU-03 | Phase 64 | Pending |
+| REL-01 | Phase 65 | Pending |
+| REL-02 | Phase 65 | Pending |
+| REL-03 | Phase 65 | Pending |
+| REL-04 | Phase 65 | Pending |
+
+**Coverage:**
+- v2.9 requirements: 10 total
+- Mapped to phases: 10
+- Unmapped: 0 ✓
+
+---
+*Requirements defined: 2026-12-22*
