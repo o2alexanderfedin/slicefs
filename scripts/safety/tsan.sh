@@ -75,6 +75,8 @@ HOST=$(rustc +"$NIGHTLY" -vV </dev/null | sed -n 's/^host: //p')
 [ -n "$HOST" ] || { echo "TSAN FAILED: no host triple from rustc -vV"; exit 1; }
 # With an explicit --target, RUSTFLAGS do not reach build scripts and proc macros.
 export RUSTFLAGS="-Zsanitizer=thread"
+# Tests with a large load make it smaller under TSan, with the same check (#761).
+export SLICEFS_TSAN=1
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}/tsan"
 TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1"
 [ -f "$SUPP" ] && TSAN_OPTIONS="$TSAN_OPTIONS suppressions=$SUPP"
