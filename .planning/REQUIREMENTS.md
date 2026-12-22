@@ -8,7 +8,7 @@
 
 ### GC exit code
 
-- [ ] **GCX-01**: When the store-index step of `slicefs gc` fails, the command exits with a non-zero code. The output still says what the GC freed and which step failed. The JSON output (schema 2) has a field for the failed step.
+- [ ] **GCX-01**: When the store-index step of `slicefs gc` fails, the command exits with a non-zero code. The output still says what the GC freed and which step failed. With `--json`, the error object `{"error": "..."}` names the failed step (`slicefs gc` has no JSON report body).
 - [ ] **GCX-02**: The index step of the GC inside a mount (the background collector) does not change: a failed step is logged, and the next round tries again. Only the `slicefs gc` command changes its exit code.
 - [ ] **GCX-03**: The user docs (`docs/user`) say which exit codes `slicefs gc` has, and that the next GC tries the index step again.
 
