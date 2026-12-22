@@ -104,9 +104,10 @@ These fixes answer 63-REVIEW.md. The orchestrator made the decisions, and they c
 Tests after the fixes:
 - `cargo test -p slicefs --lib`: 690 passed (`gc` filter: 10 passed).
 - `cargo test -p slicefs-cli --lib`: 85 passed.
-- slicefs-cli test files: gc_cli 10 (+1 ignored, as before), gc_clock 1, collector 12, lease 18 (+1 ignored, as before), store_header 23, collector_wiring 5, engine_layout 17, fixed_commit_mount 3, mount_roots 11, raw_objects 6, seed_existing 9, crash_inproc 54. All passed. No existing test needed a change: none of them has a failed index step in a successful run.
+- slicefs-cli test files: gc_cli 10 (+1 ignored, as before), gc_clock 1, collector 12, lease 18 (+1 ignored, as before), store_header 23, collector_wiring 5, engine_layout 17, fixed_commit_mount 3, mount_roots 11, raw_objects 6, rehash 69, seed_existing 9, crash_inproc 54. All passed. No existing test needed a change: none of them has a failed index step in a successful run.
 - slicefs `branch_open_gets` 3 and `store_v11_fixture` 8 passed.
 - clippy `-p slicefs -p slicefs-cli --all-targets -D warnings -D clippy::allow_attributes_without_reason`: clean (only the vendored `fuser` warnings, as before).
 - docs-check selftest, pages and index: ok.
+- The built binary prints the `Exit status:` block (0, 1, 2, 3) in `slicefs gc --help`.
 - No-diff guard on crates/storage-engine, collector.rs and mount.rs against origin/develop: no diff.
 - REQUIREMENTS.md GCX-01 ("When the store-index step of `slicefs gc` fails, the command exits with code 3") already agrees with the new rule, so it did not change.
