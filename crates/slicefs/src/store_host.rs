@@ -711,8 +711,18 @@ pub(crate) fn stop_all(mounts: Vec<(PathBuf, SessionStop)>, ops: &StopOps, clock
     }
     drop(tx);
     // A worker that cannot start never reports: its mount ends at the bound.
+    // The wait reads the clock every poll, as each worker does: so a clock
+    // that a test moves cannot run on to the bound between the last report
+    // and the wake of this thread (a woken wait of slices counts as waiting
+    // until its thread runs). The stop returns at most one poll after the
+    // last report.
     if started > 0 {
-        done.wait(time_left(&**clock, bound));
+        loop {
+            let left = time_left(&**clock, bound);
+            if left.is_zero() || done.wait(times.poll.min(left)) {
+                break;
+            }
+        }
     }
     ticks.stop();
     let mut unmounted = vec![false; mounts.len()];
@@ -1466,7 +1476,7 @@ mod tests {
         assert_eq!(force[0].0, b, "the force is for b");
         assert!(force[0].1 >= TIMES.limit, "the force is at the limit or later: {:?}", force[0].1);
         assert!(!force[0].3, "the force of b comes before its session stop");
-        assert!(back >= TIMES.limit && back < TIMES.limit + TIMES.force, "the stop returns after the limit and before the bound: {back:?}");
+        assert!(back >= TIMES.limit && back <= TIMES.limit + TIMES.poll, "the stop returns at most one poll after the limit: {back:?}");
     }
 
     /// `time_left` gives the rest before the deadline, and zero at and after it.
@@ -1496,7 +1506,8 @@ mod tests {
         assert!(calls.late.lock().unwrap().is_empty(), "no late line");
         assert!(calls.force.lock().unwrap().is_empty(), "no force");
         assert!(mounts.iter().all(|(_, s)| s.is_stopped()), "each session is stopped");
-        assert!(back < TIMES.limit, "the stop returns before the limit: {back:?}");
+        let free = Duration::from_secs(1);
+        assert!(back <= free + TIMES.poll, "the stop returns at most one poll after the unmount of b at 1 s: {back:?}");
     }
 
     /// D-04, D-07 of Phase 64: the unmount of /m/b does not return (it
