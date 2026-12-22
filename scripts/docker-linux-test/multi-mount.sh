@@ -532,6 +532,16 @@ ended $PA 30 first-ended-a-exit; PA=
 if grep -q 'unmount failed\|are busy\|did not unmount in' $R/sig-first-a.log; then fail signal-after-first-ended; grep 'Signal' $R/sig-first-a.log; else echo "  signal-after-first-ended: ok"; fi
 wait_gone $R/b
 alone first-ended-b-final b2 b $R/sig-first-b.src no
+# hold_b NAME: a process (PH) with its folder in B and a file of B open
+# keeps B busy. The signal comes only after the holder wrote its marker, so
+# an unmount cannot come before the file is open (WR-03 of the Phase 64
+# review); bound 5 s.
+hold_b(){
+  rm -f $R/held
+  (cd $R/b && exec 3<$R/b/sig-b.bin && : > $R/held && exec sleep 60) &
+  PH=$!
+  for i in $(seq 25); do [ -e $R/held ] && break; sleep .2; done
+  if [ -e $R/held ]; then echo "  $1-holder-ready: ok"; else fail "$1-holder-ready (the holder has no open file in B after 5 s)"; fi; }
 # signal-busy-limit (Phase 64, D-01, D-09): a process with a file open in B
 # keeps B busy; B is stopped after the limit of 2 s.
 export SLICEFS_MOUNT_UNMOUNT_LIMIT=2
@@ -539,8 +549,7 @@ sig_mounts sig-limit
 unset SLICEFS_MOUNT_UNMOUNT_LIMIT
 step limit-a-write 10 bash -c "head -c 300000 /dev/urandom > $R/sig-limit-a.src && cp $R/sig-limit-a.src $R/a/sig-a.bin"
 step limit-b-write 30 bash -c "head -c 300000 /dev/urandom > $R/sig-limit-b.src && dd if=$R/sig-limit-b.src of=$R/b/sig-b.bin conv=fsync status=none"
-(cd $R/b && exec 3<$R/b/sig-b.bin && exec sleep 60) &
-PH=$!
+hold_b limit
 T0=$(date +%s%N)
 kill -TERM $PA
 ended $PB 20 limit-b-client-exit; PB=
@@ -563,8 +572,7 @@ export SLICEFS_MOUNT_UNMOUNT_LIMIT=60
 sig_mounts sig-second
 unset SLICEFS_MOUNT_UNMOUNT_LIMIT
 step second-b-write 30 bash -c "head -c 300000 /dev/urandom > $R/sig-second-b.src && dd if=$R/sig-second-b.src of=$R/b/sig-b.bin conv=fsync status=none"
-(cd $R/b && exec 3<$R/b/sig-b.bin && exec sleep 60) &
-PH=$!
+hold_b second
 kill -TERM $PA
 wait_gone $R/a
 if kill -0 $PA 2>/dev/null; then echo "  second-store-waits-for-b: ok"; else fail second-store-waits-for-b; fi
