@@ -30,7 +30,7 @@ decisions:
   - "SignalStop.late is read only by tests; production prints each late line through StopOps::late (dead_code expect with reason on non-test builds)"
   - "Type aliases Left, UnmountOp, ForceOp for the StopOps closures (clippy type_complexity)"
 metrics:
-  duration: 50 min
+  duration: about 50 min (no start time was recorded)
   completed: 2026-12-22
 estimate:
   tokens: 140000
@@ -57,7 +57,7 @@ At the first stop signal, the store process now unmounts each mount on its own t
 
 ## Tests
 
-- RED (Task 1): the tests did not compile before the code existed: `cannot find function stop_all`, `time_left`, `type StopOps`, `StopTimes`, `trait Clock` (11 errors).
+- RED evidence for Task 1 only: the tests did not compile before the code existed: `cannot find function stop_all`, `time_left`, `type StopOps`, `StopTimes`, `trait Clock` (11 errors). For Task 2, I wrote the tests and the code together, so no failing run was seen. The four tests of Task 3 passed on their first run against the Task 1 engine, so no fix was needed.
 - New in `store_host::tests` (all on a `ManualClock` with `drive`, no real sleep):
   `the_healthy_mounts_stop_at_once_and_a_busy_one_at_the_limit`, `time_left_is_zero_after_the_deadline`, `a_busy_joined_mount_is_stopped_after_the_limit` (rewrite of `a_busy_mount_point_is_named`; the E3 assert "the busy session goes on" is gone), `a_signal_after_the_first_root_ended_stops_the_others` (new signature), `a_mount_that_becomes_free_unmounts_within_the_limit`, `a_hanging_unmount_does_not_delay_the_other_mounts`, `the_unmount_gets_the_time_left_to_its_deadline`, `a_stop_with_no_mount_returns_at_once`.
 - New: `signals::tests::the_line_of_a_late_mount_names_it`, `mount::tests::the_unmount_limit_comes_from_the_config`; `config::tests::the_builder_sets_each_key` also checks `mount.unmount_limit`.
@@ -65,9 +65,9 @@ At the first stop signal, the store process now unmounts each mount on its own t
 - `cargo test -p slicefs --lib` (whole lib): 695 passed.
 - `cargo test -p slicefs-cli --test signal_tests`: 1 passed.
 - clippy `-p slicefs -p slicefs-cli --all-targets -- -D warnings -D clippy::allow_attributes_without_reason`: exit 0. The only warnings come from the vendored `fuser`, as before.
-- `cargo check --workspace --all-targets`: ok after Tasks 1 and 2.
+- `cargo check --workspace --all-targets`: exit 0 after Task 1, and again at HEAD 2eda15be with the status read directly (the Task 2 run went through a `grep`, so its status was not seen).
 - `scripts/time-inventory.sh --gate`: exit 0 after each task.
-- `scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md`: ok (the `stop_text` literals are byte-identical; F52 still matches).
+- `scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md`: exit 0 after Task 2 and again at HEAD 2eda15be. The `stop_text` literals are byte-identical, and F52 still matches.
 - Flakes: none seen.
 - Coverage: not measured (the Docker coverage run is not part of this plan). Unit tests run each new production branch of `stop_all`, the worker, `name_late`, `time_left`, `late_text` and `unmount_limit`. Two paths have no test: a worker spawn that fails (the `if started > 0` skip, and the bound wait with a missing report), and the production closures in `run_mount`. No test of this plan runs them.
 
@@ -86,6 +86,12 @@ At the first stop signal, the store process now unmounts each mount on its own t
 4. **Worker after the bound.** In `UnmountWorker::run`, a `ticks.wait` that returns "stopped" goes straight to the end step, with no extra unmount try. `ticks` is stopped only at the bound, after the deadline, so that path is the same as the plan's "deadline passed, or ticks stopped".
 5. **Commit guard.** The generic executor guard allows only `agent-*` worktree branches. The launcher named `gsd/phase-64-unmount-limit`, which is not protected, so I committed there. No re-home.
 
+## Open items for plans 64-02 and 64-03
+
+- **Old E3 rule in the Linux multi-mount check.** In `scripts/docker-linux-test/multi-mount.sh`, the step block `signal-busy-named` (lines 522-537) still expects the busy line (`these mount points are busy: ...`) from the store process. The store process does not print that line now. Plan 64-02 names this block and replaces it (`signal-busy-limit`, `second-signal-during-limit`). Until then, `run.sh multi-mount` fails at that step. This plan did not run it. No other test in `crates/slicefs-cli/tests` asserts the busy line of a store process.
+- **Order of the session stop and the force step on Linux (risk for 64-02).** A late worker calls `stop.stop()` and then `force` (the lazy unmount), in the order the plan sets. On Linux, the session stop lets the main thread do the final commit and exit, and nothing waits for the worker. So the process can exit before the lazy unmount runs, and the mount point can stay as a dead "Transport endpoint is not connected" entry, which D-01 wants to prevent. The Linux check of 64-02 must look for that mount point after the exit.
+- **Requirements.** SIGU-01, SIGU-02 and SIGU-03 are not marked complete. Plans 64-02 and 64-03 list the same requirements, and they are done only when those plans are done.
+
 ## Known Stubs
 
 None. `force` and `unmount` do not use `left` yet. Plan 64-02 bounds each command with it, as the plan says.
@@ -93,6 +99,12 @@ None. `force` and `unmount` do not use `left` yet. Plan 64-02 bounds each comman
 ## Threat Flags
 
 None. No new endpoint, file access or trust boundary. T-64-01 to T-64-04 are handled as the plan says. T-64-02 is tested by `a_hanging_unmount_does_not_delay_the_other_mounts`. T-64-03 is tested by the late hook, which records whether the session stop was already set. T-64-04 is tested by `the_line_of_a_late_mount_names_it`.
+
+## State updates
+
+- `roadmap.update-plan-progress 64`: updated (1 of 3 summaries).
+- `state.record-metric`, `state.add-decision` (two decisions), `state.record-session`: done.
+- `state.advance-plan`: refused (`plan_position_unreadable`: STATE.md has no `Plan: N of M` line). `state.update-progress`: skipped (no `Progress:` line in the body). I did not edit STATE.md by hand.
 
 ## Self-Check: PASSED
 

@@ -2,14 +2,18 @@
 gsd_state_version: "1.0"
 milestone: v2.9
 milestone_name: Release v2.8 and two operator fixes
+current_phase_name: defining requirements
 status: planning
-last_updated: "2026-12-22T09:39:21.565Z"
+stopped_at: Completed 64-01-PLAN.md
+last_updated: "2026-12-22T12:40:53.933Z"
 last_activity: 2026-12-22
+last_activity_desc: Milestone v2.9 started
+state_head: d0b42f33e9b92fb07344d139a7fb7b616153da66
 progress:
-  total_phases: 0
+  total_phases: 4
   completed_phases: 0
-  total_plans: 0
-  completed_plans: 0
+  total_plans: 3
+  completed_plans: 1
   percent: 0
 ---
 
@@ -136,6 +140,7 @@ Last activity: 2026-12-22 — Milestone v2.9 started
 | Phase 61 P11 | 70 min | 3 tasks | 16 files |
 | Phase 61 P12 | 95 min | 2 tasks | 3 files |
 | Phase 61 P13 | 210 min | 3 tasks | 7 files |
+| Phase 64 P01 | 50 min (approx.) | 3 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -292,6 +297,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 61]: 61-11: ctl/ of an s3:// store is <run_dir>/store-<digest of location and endpoint>/ctl; key run_dir (SLICEFS_RUN_DIR, no flag), default XDG_STATE_HOME/slicefs else HOME/.local/state/slicefs; with none the v2.7.0 place and a note; a live lock in the old place refuses
 - [Phase 61]: 61-12: R7 state made as A writes+fsyncs+deletes+commits p.bin (a pack no commit names), B writes the same bytes uncommitted (a sibling hit); packs reach the store only at a commit in this build; a test never kills a gc that cannot prove a lease dead
 - [Phase 61]: 61-13: origin/develop merged into the phase branch before the final gates
+- [Phase 64]: 64-01: a mount whose unmount worker cannot start ends at the bound (limit + force), as planned
+- [Phase 64]: 64-01: SignalStop.late is read only by tests; production prints each late line through StopOps::late
 
 ### Pending Todos
 
@@ -385,8 +392,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-22T05:41:59.869Z
-Stopped at: Phase 61 complete — all phases complete
+Last session: 2026-12-22T12:40:53.851Z
+Stopped at: Completed 64-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
