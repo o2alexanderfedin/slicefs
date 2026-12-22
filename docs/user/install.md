@@ -119,7 +119,7 @@ docker rm slicefs
 
 Known limits:
 
-- When a process has a file open in the mount, SIGTERM cannot unmount it. Docker then kills the mount after the stop timeout (10 s by default). The last commit is not made, and the lease of the branch stays. The write log keeps the data. The next writable mount of the branch on the same host takes the branch at once and replays the write log. Close the files before you stop the container. See [#608](https://github.com/o2alexanderfedin/slicefs/issues/608).
+- When a process has a file open in the mount, SIGTERM cannot unmount it immediately. The mount then waits up to 5 s (the key `mount.unmount_limit`, or the variable `SLICEFS_MOUNT_UNMOUNT_LIMIT` in the container). Then it removes the mount point with a lazy unmount, stops its FUSE session, makes the last commit, gives back the lease of the branch, prints `SliceFS unmounted.` and exits with code 0. This fits in the stop timeout of Docker (10 s by default). The process with the open file gets I/O errors. In earlier releases, Docker killed the mount in this case, and the last commit was not made (see [#608](https://github.com/o2alexanderfedin/slicefs/issues/608)).
 - Do not stop the mount with `slicefs unmount` from another process, for example `docker exec slicefs slicefs unmount /mnt/slicefs`. The mount point is removed, but the mount process does not exit and makes no last commit. See [#607](https://github.com/o2alexanderfedin/slicefs/issues/607).
 
 Many containers have no machine id. To learn what this changes after a crash, see [The machine id](machine-id.md).

@@ -106,6 +106,20 @@ jobs:
           WORK: ${{ runner.temp }}/work
         run: scripts/macos-mount-test/multi-mount.sh
 
+      # Phase 64 (D-01, D-09): a busy joined mount ends after the unmount
+      # limit through the forced unmount, with its final commit.
+      - name: Signal limit check (fskit)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        # The sum of the bounded waits of the mode signal-limit (320 s) and
+        # of its EXIT trap (20 s) is 340 s, plus 0 s of build (the step runs
+        # the binary of the step "Build slicefs (release)"): 6 min, so the
+        # EXIT trap of the script unmounts before the step is stopped.
+        timeout-minutes: 6
+        env:
+          SLICEFS: target/release/slicefs
+          WORK: ${{ runner.temp }}/work
+        run: scripts/macos-mount-test/multi-mount.sh signal-limit
+
       - name: Boost round trip (${{ matrix.backend }})
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:

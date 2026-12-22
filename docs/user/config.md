@@ -80,6 +80,7 @@ The name of a variable is `SLICEFS_` and the name of the key in upper case, with
 | `mount.meta_cache_size` | `SLICEFS_MOUNT_META_CACHE_SIZE` | `--meta-cache-size` | `64M` |
 | `mount.workers` | `SLICEFS_MOUNT_WORKERS` | `--workers` | Half the CPUs: 1 to 8 on Linux, 1 to 4 on macOS |
 | `mount.follow_interval` | `SLICEFS_MOUNT_FOLLOW_INTERVAL` | `--follow-interval` | `10` |
+| `mount.unmount_limit` | `SLICEFS_MOUNT_UNMOUNT_LIMIT` | none | `5` |
 | `gc.grace` | `SLICEFS_GC_GRACE` | `slicefs gc --grace` | `0` |
 | `gc.name_grace` | `SLICEFS_GC_NAME_GRACE` | `slicefs gc --name-grace` | `86400` |
 
@@ -92,6 +93,8 @@ The flag `--noatime` can only set the value on. To set it off, use `mount.noatim
 The key `pools` takes `true` or `false`. With `true`, SliceFS keeps memory between requests and uses it again. This memory contains the zstd contexts (the work memory of the zstd compression) and the read buffers. SliceFS keeps a maximum of 16 idle zstd contexts of each kind. SliceFS keeps a maximum of 2 MiB of idle read buffers. With `false`, SliceFS makes a new zstd context and a new read buffer for each use. Use `false` only to compare the speed. The key does not control the decoded-chunk slot. The slot is memory that keeps the last checked chunks of a file (a maximum of 8). A chunk is one part of a file in the store. With the two values, SliceFS reads and checks a chunk one time in two cases: the chunk is larger than a read request, or a read request ends in the chunk. Then SliceFS keeps the chunk for the next read requests of that file. With `false`, the slot keeps the chunk in a new buffer. All files together keep a maximum of 64 MiB in their slots. Usually, SliceFS removes the slot of a file when the last handle of the file is closed. The two values write the same bytes to the store. Reads also give the same bytes with the two values.
 
 The flag `--follow-interval` needs `--read-only`. The key `mount.follow_interval` applies only to a mount with `--read-only`. A writable mount ignores the key, and the key is not an error there.
+
+The key `mount.unmount_limit` is the time in whole seconds (1 or more) that each mount of a store process has to unmount after the first SIGTERM, SIGINT or SIGHUP. If a mount is still busy at the end of this time, SliceFS writes one line that names the mount point. Then SliceFS removes the mount point (Linux: a lazy unmount; macOS: a forced unmount) and stops the FUSE session of that mount. The mount still gets its final commit. The programs with open files in that mount get I/O errors. This key has no flag. It is a setting of the whole store. If a later mount gives a different value, the mount is refused. With the default of 5 s, a full stop ends in the 10 s stop timeout of Docker.
 
 The variable `SLICEFS_MACHINE_ID_FILE` has the same function as in earlier releases. The page [The machine id](machine-id.md) tells you when SliceFS uses this file.
 

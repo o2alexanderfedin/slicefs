@@ -92,6 +92,9 @@ pub struct MountConfig {
     pub workers: Option<usize>,
     /// Seconds.
     pub follow_interval: Option<u64>,
+    /// Seconds. The time that a mount has at the first stop signal to
+    /// unmount before its FUSE session is stopped.
+    pub unmount_limit: Option<u64>,
 }
 
 /// The defaults of `slicefs gc`. `None`: the default of the flag.
@@ -184,6 +187,8 @@ impl ConfigBuilder {
         mount_workers: mount.workers: usize;
         /// `mount.follow_interval` (seconds).
         mount_follow_interval: mount.follow_interval: u64;
+        /// `mount.unmount_limit` (seconds).
+        mount_unmount_limit: mount.unmount_limit: u64;
         /// `gc.grace` (seconds).
         gc_grace: gc.grace: u64;
         /// `gc.name_grace` (seconds).
@@ -256,6 +261,7 @@ mod tests {
             .s3_ca_file("/ca")
             .mount_commit_interval(10u64)
             .mount_compression(6)
+            .mount_unmount_limit(9u64)
             .gc_name_grace(5u64)
             .build()
             .unwrap();
@@ -267,6 +273,7 @@ mod tests {
         assert_eq!(Config::builder().run_dir("state").build().unwrap_err().key, "run_dir");
         assert_eq!(c.s3, S3Config { endpoint: Some("http://127.0.0.1:9000".into()), region: Some("r".into()), path_style: true, allow_http: true, ca_file: Some("/ca".into()) });
         assert_eq!((c.mount.commit_interval, c.mount.compression, c.gc.name_grace), (Some(10), Some(6), Some(5)));
+        assert_eq!(c.mount.unmount_limit, Some(9));
         assert_eq!(Config::builder().build().unwrap(), Config::default());
     }
 

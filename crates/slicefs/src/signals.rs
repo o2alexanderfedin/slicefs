@@ -6,8 +6,11 @@
 //! point of the process the same way as `slicefs unmount`, then sets the
 //! stop of its FUSE session (#606: a copy of the mount in another mount namespace keeps the
 //! kernel connection open after the unmount). The session then ends, so
-//! `destroy()` does the final commit and seals the pack. A second signal
-//! ends the process at once, also while `on_stop` still runs.
+//! `destroy()` does the final commit and seals the pack. In the store
+//! process, a mount that does not unmount within the limit (default 5 s,
+//! `mount.unmount_limit`) is named on a line of its own ([`late_text`]), and
+//! its session is stopped all the same (Phase 64). A second signal ends the
+//! process at once, also while `on_stop` still runs.
 //!
 //! This uses a handler and not a blocked signal mask: child processes keep
 //! a mask (the FUSE-T server must still stop on SIGTERM), but exec resets a
@@ -15,8 +18,9 @@
 //! background job) stays ignored.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::Duration;
 
 /// The signals that end a mount.
 pub const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
@@ -90,9 +94,13 @@ fn cloexec_pipe() -> io::Result<[libc::c_int; 2]> {
     Ok(fds)
 }
 
-/// The line of the first signal: with no busy mount point, the unmount of
-/// every mount started; else the busy mount points (printable form) and what
-/// a second signal does (E3 of Phase 61).
+/// The line of the first signal. With no busy mount point: the unmount of
+/// every mount started. The store process always prints this form (Phase
+/// 64): a mount that does not unmount within the limit gets a line of its
+/// own later ([`late_text`]). With busy mount points: the busy mount points
+/// (printable form) and what a second signal does (E3 of Phase 61). Only the
+/// client of a joined mount prints this form, when the first unmount of its
+/// mount point fails.
 pub fn stop_text(sig: libc::c_int, busy: &[PathBuf]) -> String {
     if busy.is_empty() {
         return format!("Signal {sig}: unmount, then a final commit.");
@@ -103,17 +111,30 @@ pub fn stop_text(sig: libc::c_int, busy: &[PathBuf]) -> String {
     )
 }
 
+/// The line of a mount that did not unmount within `limit` at the signal
+/// `sig` (D-02 of Phase 64): its FUSE session stops now, with its final
+/// commit. The mount point is in printable form.
+pub fn late_text(sig: libc::c_int, mountpoint: &Path, limit: Duration) -> String {
+    let mp = crate::roots::printable(&mountpoint.to_string_lossy());
+    let secs = limit.as_secs();
+    format!(
+        "Signal {sig}: {mp} did not unmount in {secs} s. Its FUSE session stops now, and its final commit follows. Programs with open files in it get I/O errors."
+    )
+}
+
 /// Install the handlers and start the threads that serve them.
 ///
-/// `on_stop(sig)` runs once, on the first signal: it starts the unmount of
-/// each mount of the process and returns the mount points that are busy
-/// (empty: every unmount started). Then [`stop_text`] is printed. On the next
-/// signal, the process exits with `128 + sig` and no final commit, also while
-/// `on_stop` still runs (an unmount that does not end). Call this only once
-/// in a process.
+/// `on_stop(sig)` runs once, on the first signal: it unmounts each mount of
+/// the process and prints its own lines ([`stop_text`], [`late_text`]). It
+/// prints each line before the session stop that can end the process, as
+/// nothing waits for the thread that runs it. In the store process, a mount
+/// that is still busy at the limit has its session stopped after the limit
+/// (Phase 64). On the next signal, the process exits with `128 + sig` and no
+/// final commit, also while `on_stop` still runs (an unmount that does not
+/// end). Call this only once in a process.
 pub fn install<F>(on_stop: F) -> io::Result<()>
 where
-    F: FnOnce(libc::c_int) -> Vec<PathBuf> + Send + 'static,
+    F: FnOnce(libc::c_int) + Send + 'static,
 {
     let fds = cloexec_pipe()?;
     PIPE_WRITE.store(fds[1], Ordering::SeqCst);
@@ -150,7 +171,7 @@ where
 /// signal in the pipe.
 fn start<F, E>(read_fd: libc::c_int, on_stop: F, mut exit: E) -> io::Result<()>
 where
-    F: FnOnce(libc::c_int) -> Vec<PathBuf> + Send + 'static,
+    F: FnOnce(libc::c_int) + Send + 'static,
     E: FnMut(libc::c_int) + Send + 'static,
 {
     let (first, first_rx) = std::sync::mpsc::channel::<libc::c_int>();
@@ -159,8 +180,7 @@ where
     std::thread::Builder::new().name("signal-stop".into()).spawn(move || {
         // An error: the reader ended with no signal.
         if let Ok(sig) = first_rx.recv() {
-            let busy = on_stop(sig);
-            eprintln!("{}", stop_text(sig, &busy));
+            on_stop(sig);
         }
     })?;
     std::thread::Builder::new().name("signals".into()).spawn(move || {
@@ -220,6 +240,19 @@ mod tests {
         assert!(text.contains("send the signal again to exit at once with no final commit"), "{text}");
     }
 
+    /// D-02 of Phase 64: the line of a late mount names the mount point in
+    /// printable form, and the limit in seconds.
+    #[test]
+    fn the_line_of_a_late_mount_names_it() {
+        let text = late_text(15, Path::new("/m/b"), Duration::from_secs(5));
+        assert!(text.starts_with("Signal 15: /m/b did not unmount in 5 s."), "{text}");
+        assert!(text.contains("final commit") && text.contains("I/O errors"), "{text}");
+        let text = late_text(2, Path::new("/m/c\nd"), Duration::from_secs(9));
+        assert!(text.starts_with("Signal 2: /m/c"), "{text}");
+        assert!(text.contains(" in 9 s."), "{text}");
+        assert!(!text.contains('\n'), "a control character is shown in printable form: {text}");
+    }
+
     /// WR-01 of the Phase 61 review (E3): the stop of the first signal does
     /// not run on the thread that reads the signals. So while that stop still
     /// waits (an unmount that does not end), a second signal exits at once.
@@ -237,7 +270,6 @@ mod tests {
         let stop = move |sig| {
             entered_tx.send(sig).unwrap();
             let _ = released.recv();
-            Vec::new()
         };
         start(read.as_raw_fd(), stop, move |code| exit_tx.send(code).unwrap()).unwrap();
         write.write_all(&[libc::SIGTERM as u8]).unwrap();

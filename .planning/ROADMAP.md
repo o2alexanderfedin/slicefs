@@ -279,8 +279,8 @@ Not released yet (tags only through `release.yml` on `main`, with an owner OK). 
 
 **Milestone Goal:** Fix two operator faults that remain after v2.8, then publish the v2.8 work as release `v2.8.0`.
 
-- [ ] **Phase 63: GC exit code** - `slicefs gc` exits non-zero when its store-index step fails
-- [ ] **Phase 64: Unmount time limit at the first signal** - one stuck unmount cannot block the other mounts or the exit
+- [x] **Phase 63: GC exit code** - `slicefs gc` exits non-zero when its store-index step fails (1/1 plans) — completed 2026-12-22 (#755)
+- [x] **Phase 64: Unmount time limit at the first signal** - one stuck unmount cannot block the other mounts or the exit (3/3 plans) — completed 2026-12-22
 - [ ] **Phase 65: Release v2.8.0** - version, notes, merge to `main`, `release.yml`, formula, tell slicecache
 - [ ] **Phase 66: LRU snapshot page cache (#573)** - often-used snapshot pages stay in the cache; fewer backend reads (added 2026-12-22, after the release)
 
@@ -307,7 +307,12 @@ Plans:
   1. With two mounts and one that does not unmount (busy), the first signal ends the healthy mount with a final commit and stops the stuck session after the limit (SIGU-01).
   2. The process writes one line for each mount that did not unmount in time, with its mount point (SIGU-02).
   3. The limit is a config value from the composition root; the tests use virtual time; a second signal still ends the process at once (SIGU-03).
-**Plans**: TBD
+**Plans**: 3/3 plans executed
+
+Plans:
+- [x] 64-01-PLAN.md — the stop with a limit: one worker per mount on the injected clock, the session stop after the limit, the line of each late mount, `MountConfig.unmount_limit` (default 5 s), tests on virtual time
+- [x] 64-02-PLAN.md — bounded unmount commands, lazy unmount (Linux) and forced unmount (macOS) after the limit, the key `mount.unmount_limit` (file and env, whole-store value), the Linux FUSE check of the busy mount and the second signal
+- [x] 64-03-PLAN.md — the FSKit check of the busy mount, and the docs (help, commands, config, troubleshooting with F55, README, install)
 
 ### Phase 65: Release v2.8.0
 
@@ -345,4 +350,4 @@ Plans:
 | v2.6 Correctness, test quality and release publishing | 44-51 | 93 | Complete (releases v2.6.0, v2.6.1) | 2026-12-15 |
 | v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
 | v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (not released yet) | 2026-12-22 |
-| v2.9 Release v2.8 and two operator fixes | 63-66 | 0 | In progress | - |
+| v2.9 Release v2.8 and two operator fixes | 63-66 | 4 | In progress | - |
