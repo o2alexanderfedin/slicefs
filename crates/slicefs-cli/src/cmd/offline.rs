@@ -109,8 +109,11 @@ mod tests {
     /// A failed store-index step gives 3; damage and every other error give 1.
     #[test]
     fn gc_exit_code_tells_the_index_step_from_other_errors() {
-        let index: Box<dyn std::error::Error> = Box::new(crate::gc::IndexStepFailed);
+        let index: Box<dyn std::error::Error> = Box::new(crate::gc::IndexStepFailed::default());
         assert_eq!(gc_exit_code(&*index), 3);
+        // gc_report fills the report of the error; the downcast still finds it.
+        let reported: Box<dyn std::error::Error> = Box::new(crate::gc::IndexStepFailed { report: "expiry: no ended ref".to_owned() });
+        assert_eq!(gc_exit_code(&*reported), 3);
         let damage: Box<dyn std::error::Error> = "gc: 1 packs do not read and 0 live objects have no pack: run slicefs scrub".into();
         assert_eq!(gc_exit_code(&*damage), 1);
         let io: Box<dyn std::error::Error> = Box::new(std::io::Error::other("x"));

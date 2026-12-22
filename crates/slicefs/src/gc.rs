@@ -153,12 +153,17 @@ pub fn index_line(c: &storage_engine::Collected) -> String {
 /// in any round of the run. The rounds still deleted the packs that they
 /// chose. `slicefs gc` exits with status 3
 /// for it, and with status 1 for every other error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IndexStepFailed;
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexStepFailed {
+    /// The report lines of the run, joined with `\n`, as [`gc_report`] gives
+    /// them on success (review WR-01). Empty from [`run_gc`], which printed
+    /// them on stdout. The text of the error does not have them.
+    pub report: String,
+}
 
 impl std::fmt::Display for IndexStepFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("gc: the store-index step failed; the lines above say what gc freed, and the next gc tries the index step again")
+        f.write_str("gc: the store-index step failed; the report on stdout says what gc freed, and the next gc tries the index step again")
     }
 }
 
@@ -173,7 +178,7 @@ fn outcome(total: &storage_engine::Collected) -> Result<(), Box<dyn std::error::
         return Err(format!("gc: {} packs do not read and {} live objects have no pack: run slicefs scrub", total.damaged, total.missing).into());
     }
     if total.index_errors > 0 {
-        return Err(Box::new(IndexStepFailed));
+        return Err(Box::new(IndexStepFailed::default()));
     }
     Ok(())
 }
@@ -198,11 +203,19 @@ pub fn run_gc(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService 
 ///
 /// # Errors
 ///
-/// See [`run_gc`].
+/// See [`run_gc`]. An [`IndexStepFailed`] has the lines in its `report`.
 pub fn gc_report(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService + Sync), store_path: &Path, opts: &GcOptions) -> Result<String, Box<dyn std::error::Error>> {
     let mut lines = Vec::new();
-    gc_with(app, store_path, opts, &mut |line| lines.push(line.to_owned()))?;
-    Ok(lines.join("\n"))
+    match gc_with(app, store_path, opts, &mut |line| lines.push(line.to_owned())) {
+        Ok(()) => Ok(lines.join("\n")),
+        Err(e) => match e.downcast::<IndexStepFailed>() {
+            Ok(mut failed) => {
+                failed.report = lines.join("\n");
+                Err(failed)
+            }
+            Err(e) => Err(e),
+        },
+    }
 }
 
 fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService + Sync), store_path: &Path, opts: &GcOptions, say: &mut dyn FnMut(&str)) -> Result<(), Box<dyn std::error::Error>> {
@@ -358,9 +371,9 @@ mod tests {
         fault.store(true, Ordering::SeqCst);
         let mut lines = Vec::new();
         let err = clock.drive(poll, limit, || gc_with(&app, &store, &GcOptions::default(), &mut |l| lines.push(l.to_owned()))).unwrap_err();
-        assert_eq!(err.downcast_ref::<IndexStepFailed>(), Some(&IndexStepFailed), "{err}");
+        assert_eq!(err.downcast_ref::<IndexStepFailed>(), Some(&IndexStepFailed::default()), "{err}");
         let text = err.to_string();
-        assert!(text.contains("store-index step") && text.contains("next gc") && !text.contains('/'), "{text}");
+        assert!(text.contains("store-index step") && text.contains("report on stdout") && text.contains("next gc") && !text.contains('/'), "{text}");
         let report = lines.join("\n");
         assert!(lines[0].starts_with("expiry:"), "{report}");
         assert!(lines.iter().any(|l| l.starts_with("gc: freed ")), "{report}");
@@ -369,9 +382,15 @@ mod tests {
         let last = lines.len() - 1;
         assert!(lines[last].starts_with("store disk usage: before ") && index[0] < last, "{report}");
 
-        // The public entry point has the same typed error.
+        // The public entry point has the same typed error, and the error has
+        // the report lines (review WR-01); its text does not.
         let err = clock.drive(poll, limit, || gc_report(&app, &store, &GcOptions::default())).unwrap_err();
-        assert!(err.downcast_ref::<IndexStepFailed>().is_some(), "{err}");
+        assert_eq!(err.to_string(), text);
+        let failed = err.downcast_ref::<IndexStepFailed>().unwrap_or_else(|| panic!("{err}"));
+        let got: Vec<&str> = failed.report.lines().collect();
+        assert!(got[0].starts_with("expiry:"), "{}", failed.report);
+        assert_eq!(got.iter().filter(|l| l.starts_with("store index: no build; the index step failed in ")).count(), 1, "{}", failed.report);
+        assert!(got[got.len() - 1].starts_with("store disk usage: before "), "{}", failed.report);
 
         // The next gc tries the index step again, and builds.
         fault.store(false, Ordering::SeqCst);
@@ -420,8 +439,8 @@ mod tests {
             c(IndexBuild::BelowLimit, 1),
         ] {
             let err = outcome(&failed).unwrap_err();
-            assert_eq!(err.downcast_ref::<IndexStepFailed>(), Some(&IndexStepFailed));
-            assert_eq!(err.to_string(), "gc: the store-index step failed; the lines above say what gc freed, and the next gc tries the index step again");
+            assert_eq!(err.downcast_ref::<IndexStepFailed>(), Some(&IndexStepFailed::default()));
+            assert_eq!(err.to_string(), "gc: the store-index step failed; the report on stdout says what gc freed, and the next gc tries the index step again");
         }
         for ok in [
             c(IndexBuild::Built, 0),
