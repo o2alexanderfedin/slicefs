@@ -15,7 +15,7 @@ provides:
   - 61-API-NOTES.md (the public API changes for a program that embeds SliceFS)
 affects: [phase PR]
 actuals:
-  tokens: 9000
+  tokens: 6910
   tasks: 3
   commits: 9
 plan_head_before: d0cdc2acd1e4c115f85be5fef2f485762d588699
@@ -75,7 +75,7 @@ The phase PR closes #740.
 | `scripts/safety/clippy.sh` (macOS, 1.100.0) | 0 | 36 s | CLIPPY result=ok |
 | `cargo test -q --workspace` (macOS; ran beside the Docker chain) | 0 | 3018 s | 211 test binaries, 3273 passed, 0 failed, 31 ignored |
 | `run.sh all` | 0 | 1033 s | 212 test results ok (workspace tests and fuser lib: 896 s, with a cold build in the new target volume of #739); smoke scripts 137 s: `RESULT multi-mount: PASS`, `RESULT gc-cut: PASS`, fixture-v11 ok, quick-start 9 commands ok |
-| `run.sh pjdfstest` | 0 | 973 s | Files=237, Tests=8792, Result: PASS; the tests took 205 s, the rest was the first release build in the new target volume, beside the macOS tests |
+| `run.sh pjdfstest` | 0 | 973 s | Files=237, Tests=8792, Result: PASS; the tests took 205 s (wallclock line). The rest is likely the first release build in the new target volume, beside the macOS tests (`cargo build -q` prints no build lines, so the log does not show it) |
 | `SLICEFS_WORKERS=4 run.sh verify` (CI form) | 0 | 269 s | `Workers: 4 (set)` (3 lines); RESULT panic-replay: PASS; RESULT verify-phases: PASS; no FAIL |
 | `SLICEFS_CRASH_SEEDS=18 run.sh crash-inproc --exact crash_rounds the_fixed_seeds_hit_every_kind_of_stop two_roots_replay_their_own_logs gc_between_the_crash_and_the_remount_of_a --nocapture` (CI form) | 0 | 65 s | 4 passed; 18 rounds in 1.03 s of real time |
 | `run.sh cli-test fuse_mount_tests` | 0 | 71 s | 6 passed |
@@ -104,7 +104,7 @@ In the develop log of 50956898208, multi-mount.sh took 12 s and the whole smoke 
 
 **Measured on this host (local, not CI):** multi-mount.sh 59 s and gc-cut.sh 23 s inside `run.sh all` (folder store, no other heavy job at that time); gc-cut.sh 140 s on the S3 emulator. The phase added three sibling cases to `crates/storage-engine/tests/each_step.rs` (61-02). That binary took 164 s in the Docker `run.sh all`, 361 s in the macOS workspace run, and 712 s alone on macOS. Its 8 older tests alone took 193 s on macOS, so the three new cases make the binary about 3.7 times slower.
 
-**Projection (not measured):** each_step on CI about 35 s x 3.7 = 130 s, about 95 s more on each job. With multi-mount.sh (+47 s), gc-cut.sh (+23 s) and the other new tests (about +30 s), the linux job is about 1043 + 195 = 1240 s (69 % of 1800 s) and the macOS job about 975 + 125 = 1100 s (61 %). Neither job is above 1440 s (80 %) in this projection. The risk is each_step on macOS: if the macOS runner scales like this host and not like the develop ratio, the macOS job can pass 1440 s. Check the times of the PR run.
+**Projection (not measured):** each_step on CI about 35 s x 3.7 = 130 s, about 95 s more on each job. With multi-mount.sh (+47 s) and gc-cut.sh (+23 s), which are local times added to a CI baseline, and the other new tests (about +30 s), the linux job is about 1043 + 195 = 1240 s (69 % of 1800 s) and the macOS job about 975 + 125 = 1100 s (61 %). Neither job is above 1440 s (80 %) in this projection. The risk is each_step on macOS: if the macOS runner scales like this host and not like the develop ratio, the macOS job can pass 1440 s. Check the times of the PR run.
 
 **macOS mounts run of this head:** "Multi-mount check (fskit)" 18 s against its 24 min limit (1 %); "Report check (fskit)" 3 s against 8 min.
 
@@ -158,8 +158,8 @@ Each row comes from the af:plain table of its plan SUMMARY (61-01 to 61-11). The
 
 ## Observations
 
-- In the pjdfstest build, sccache printed once: "no answer from the server, compiling locally instead ... the sccache server closed the connection without replying". The build went on and passed. It is the build cache of #739 under load, not SliceFS code.
-- No test failed, and no flake was seen.
+- In the pjdfstest build, sccache printed once: "no answer from the server, compiling locally instead ... the sccache server closed the connection without replying". The build went on without the cache and passed. The line was not in any other Docker run of this plan. The cause is not known; filed the same day as https://github.com/o2alexanderfedin/slicefs/issues/748.
+- No test failed.
 
 ## Known Stubs
 
