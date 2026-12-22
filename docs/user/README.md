@@ -151,7 +151,7 @@ The command stays in the foreground until the unmount. It does these steps:
 4. It opens the branch and takes the writer lease of the branch (see [refs-overview.md](refs-overview.md#writer-leases)). If a crash left requests in the journal of the branch, the mount replays them and commits them.
 5. It prints `SliceFS mounted at <mountpoint>`. On macOS, this line also gives the backend and the FUSE-T version.
 
-A SIGTERM, a SIGINT (Ctrl+C) or a SIGHUP to the mount process unmounts the mount cleanly. A clean unmount makes a last commit and gives the lease back. Then the command prints `SliceFS unmounted.` and stops. A signal to the store process (the first mount of the store) unmounts every mount of the store on this machine in the same way. A signal to a later `slicefs mount` ends only the mount of that command.
+A SIGTERM, a SIGINT (Ctrl+C) or a SIGHUP to the mount process unmounts the mount cleanly. A clean unmount makes a last commit and gives the lease back. Then the command prints `SliceFS unmounted.` and stops. A signal to the store process (the first mount of the store) unmounts every mount of the store on this machine in the same way. A signal to a later `slicefs mount` ends only the mount of that command. Each mount has 5 s to unmount (the key `mount.unmount_limit`). A mount that does not unmount in that time is stopped, and it still gets its last commit. The programs with open files in that mount get I/O errors.
 
 The most used options:
 
