@@ -324,7 +324,8 @@ Plans:
   2. `release.yml` on `main` published `v2.8.0` with all its files (REL-02).
   3. The formula and the README name v2.8.0 on `main` (REL-03).
   4. The slicecache session has the message (REL-04).
-**Plans**: TBD
+**Plans**: 1/1 plans executed
+- [x] 65-01-PLAN.md
 
 ### Phase 66: LRU snapshot page cache (#573)
 

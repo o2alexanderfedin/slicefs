@@ -102,7 +102,7 @@ New items:
 - `mount::start_with_lines`: the same as `mount::start`, but the mount writes its lines to a line sink.
 - `gc::IndexStepFailed`: the error of `gc::run_gc` when the index step failed. The command changes it to exit status 3.
 - The module `report`.
-- `App::share_dedup`, `backend::dir::probe_store` and `collector::run_rounds_checked`.
+- `AppBuilder::share_dedup`, `backend::dir::probe_store` and `collector::run_rounds_checked`.
 - `storage-engine`: `Tuning` has these new fields: `large_seals_in_flight`, `large_seal_bytes_in_flight`, `background_uploads`, `store_index`, `index_keys_max`, `index_page_cache`, `index_filter_disk` and `journal_gather`. `CollectOptions` has the `index_*` fields. `Collected` has new counts: `checked`, `bad_copies` and the `index_*` counts.
 
 Changed behavior:
