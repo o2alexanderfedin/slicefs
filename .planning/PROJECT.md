@@ -27,11 +27,21 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - User kit (v2.8): `slicefs report` (no paths) and GitHub issue forms; a user guide under `docs/user` checked against `--help` in CI.
 - Programs built on SliceFS: slicecache (a peer-to-peer build cache) and an undisclosed build delivery system.
 
+## Current Milestone: v2.9 Release v2.8 and two operator fixes
+
+**Goal:** Fix two operator faults that remain after v2.8, then publish the v2.8 work as release `v2.8.0`.
+
+**Target features:**
+- `slicefs gc` exits with a non-zero code when its store-index step fails (today it only writes a line).
+- Each unmount at the first stop signal gets a time limit, so one stuck unmount cannot block the other mounts or the exit.
+- Release `v2.8.0` from `main` through `release.yml`, with the Homebrew formula after it. Then the slicecache session is told that the release has #716, #719 and the v2.8 API changes.
+
+**Owner decisions (2026-12-22):** yes to all three. The fixes come first, so `v2.8.0` contains them.
+
 ## Next Milestone Goals
 
-Not defined yet (`/gsd-new-milestone`). Open follow-ups after v2.8:
+Open follow-ups after v2.9:
 
-- A release of v2.8 from `main` through `release.yml` (owner OK needed); tell the slicecache session when a release has #716, #719 and the v2.8 API changes.
 - v2.8 follow-ups: #751 (how-to page for several mounts), #745 (`s3://` journal folder lacks the endpoint), flakes #744, #748, #749 (build cache in Docker), #738; review IN-02 (two collectors for a short time).
 
 - #657: the rest of the READ-01 gap: readahead in the daemon for big sequential batches (cold read about 73 syscalls per MiB against 24-32, and the 1 ms/MiB CPU target).
@@ -165,6 +175,9 @@ Not defined yet (`/gsd-new-milestone`). Open follow-ups after v2.8:
 
 ### Active
 
+- [ ] `slicefs gc` fails (non-zero exit) when its store-index step fails — v2.9
+- [ ] A time limit for each unmount at the first stop signal — v2.9
+- [ ] Release `v2.8.0` through `release.yml` — v2.9
 - [ ] Cold reads: about 24-32 syscalls and about 1 ms of daemon CPU per MiB (#657) — rest of READ-01
 - [ ] Write path W0: fewer copies per byte written (#654)
 - [ ] Migration path between store formats (#155) — deferred until users need it
@@ -270,4 +283,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-12-22 after milestone v2.8*
+*Last updated: 2026-12-22 after the start of milestone v2.9*
