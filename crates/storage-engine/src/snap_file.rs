@@ -151,3 +151,103 @@ impl SnapFile {
         Ok(SnapFile { reader })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PageCache;
+    use std::sync::Arc;
+
+    /// A page of `n` bytes with the hash `h` (the cache does not check the
+    /// hash against the bytes; the reader does that before the put).
+    fn page(n: usize, h: u8) -> ([u8; 16], Arc<Vec<u8>>) {
+        ([h; 16], Arc::new(vec![h; n]))
+    }
+
+    fn put(c: &PageCache, off: u64, n: usize) {
+        let (h, p) = page(n, off as u8);
+        c.put(off, h, p);
+    }
+
+    fn has(c: &PageCache, off: u64) -> bool {
+        c.get(off, &[off as u8; 16]).is_some()
+    }
+
+    /// SNAPC-01: a hit makes a page recent, so a new page drops the page
+    /// used least recently, not the oldest page.
+    #[test]
+    fn a_hit_keeps_a_page() {
+        let c = PageCache::new(30);
+        for off in 1..=3 {
+            put(&c, off, 10);
+        }
+        assert!(has(&c, 1));
+        put(&c, 4, 10);
+        assert!(has(&c, 1), "the page used last stays");
+        assert!(!has(&c, 2), "the page used least recently goes");
+        assert!(has(&c, 3) && has(&c, 4));
+        assert_eq!(c.bytes(), 30);
+    }
+
+    /// With no hits the pages go in the order of their puts.
+    #[test]
+    fn pages_go_in_use_order() {
+        let c = PageCache::new(30);
+        for off in 1..=5 {
+            put(&c, off, 10);
+        }
+        assert!(!has(&c, 1) && !has(&c, 2));
+        // The gets of 3, 4 and 5 leave 3 as the page used least recently.
+        assert!(has(&c, 3) && has(&c, 4) && has(&c, 5));
+        put(&c, 6, 20);
+        assert!(!has(&c, 3) && !has(&c, 4), "two pages make room for one of 20 bytes");
+        assert!(has(&c, 5) && has(&c, 6));
+        assert_eq!(c.bytes(), 30);
+    }
+
+    /// The bytes stay at or below the limit, and a page longer than the limit
+    /// is not kept (and drops nothing).
+    #[test]
+    fn the_cache_keeps_its_byte_limit() {
+        let c = PageCache::new(25);
+        for off in 0..100 {
+            put(&c, off, 1 + (off as usize * 7) % 13);
+            assert!(c.bytes() <= 25, "{} bytes", c.bytes());
+        }
+        let before = c.bytes();
+        put(&c, 1000, 26);
+        assert!(!has(&c, 1000), "a page longer than the limit is not kept");
+        assert_eq!(c.bytes(), before);
+        put(&c, 1001, 25);
+        assert!(has(&c, 1001), "a page of the limit is kept");
+        assert_eq!(c.bytes(), 25);
+    }
+
+    /// D-03: a page comes back only for the hash of its index entry, and a
+    /// get with another hash does not make it recent.
+    #[test]
+    fn a_wrong_hash_is_a_miss() {
+        let c = PageCache::new(20);
+        put(&c, 1, 10);
+        put(&c, 2, 10);
+        assert!(c.get(1, &[9; 16]).is_none());
+        put(&c, 3, 10);
+        assert!(!has(&c, 1), "the miss did not make page 1 recent");
+        assert!(has(&c, 2) && has(&c, 3));
+    }
+
+    /// A second put of a kept offset (two threads that missed the same page)
+    /// counts its bytes one time and makes the page recent.
+    #[test]
+    fn a_second_put_of_a_page_counts_once() {
+        let c = PageCache::new(30);
+        put(&c, 1, 10);
+        put(&c, 2, 10);
+        put(&c, 1, 10);
+        assert_eq!(c.bytes(), 20);
+        put(&c, 3, 10);
+        put(&c, 4, 10);
+        assert!(has(&c, 1), "the second put made page 1 recent");
+        assert!(!has(&c, 2));
+        assert_eq!(c.bytes(), 30);
+    }
+}
