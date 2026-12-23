@@ -20,7 +20,7 @@ use object_core::ObjectId;
 use pools::PooledBuf;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
 
 struct Known {
@@ -132,7 +132,7 @@ struct Hold {
 pub struct Reader {
     store: Store,
     commit: Commit,
-    known: Mutex<Known>,
+    known: RwLock<Known>,
     hold: Option<Mutex<Hold>>,
     /// Reads every pack, not one commit: an object that is not there is Missing.
     every: bool,
@@ -148,6 +148,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 const LOOKS: usize = 8;
 
 impl Reader {
+    // Independent lookups share a consistent index and pack list. Relocation
+    // and alternate-copy publication still replace state exclusively.
+    fn known_read(&self) -> std::sync::RwLockReadGuard<'_, Known> {
+        self.known.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn known_write(&self) -> std::sync::RwLockWriteGuard<'_, Known> {
+        self.known.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A reader of the commit of a tag. With `hold` the collector keeps the
     /// commit until the reader is closed, also when the tag is deleted; the
     /// caller calls [`Reader::renew`]. With no hold a long read can end with
@@ -255,7 +265,7 @@ impl Reader {
         let snap = commit.snap.map(|name| Snap::new(store, name));
         let r = Reader {
             store: store.clone(),
-            known: Mutex::new(Known {
+            known: RwLock::new(Known {
                 index: Index::new(scratch, store.t.index_in_ram, store.t.index_cache),
                 packs: Vec::new(),
                 gone: HashSet::new(),
@@ -274,7 +284,7 @@ impl Reader {
                 // reader); the list is read one page at a time.
                 None => commit_pack_vec(store, &r.commit)?,
             };
-            r.load(&mut lock(&r.known), packs)?;
+            r.load(&mut r.known_write(), packs)?;
         }
         Ok(r)
     }
@@ -397,7 +407,7 @@ impl Reader {
         if let Some(snap) = &self.snap {
             return Ok(snap.place(id)?.map(|(_, l)| l.raw));
         }
-        Ok(lock(&self.known).index.find(id)?.map(|l| l.raw))
+        Ok(self.known_read().index.find(id)?.map(|l| l.raw))
     }
 
     /// The reader has a hold, and its lease is still there. False with no hold.
@@ -410,7 +420,7 @@ impl Reader {
         if let Some(snap) = &self.snap {
             return Ok(snap.place(id)?.is_some());
         }
-        Ok(lock(&self.known).index.find(id)?.is_some())
+        Ok(self.known_read().index.find(id)?.is_some())
     }
 
     /// The lease of the hold is still there. True with no hold: then nobody
@@ -520,7 +530,7 @@ impl Places for Reader {
         // #719: a place that [`Places::others`] found. Only a process that
         // knows a bad copy looks.
         if !self.store.bad.is_empty()
-            && let Some(p) = lock(&self.known).alt.get(id)
+            && let Some(p) = self.known_read().alt.get(id)
         {
             return Ok(Some(*p));
         }
@@ -528,7 +538,7 @@ impl Places for Reader {
             let Some((pack, loc)) = snap.place(id)? else {
                 return Ok(None);
             };
-            let known = lock(&self.known);
+            let known = self.known_read();
             if !known.gone.contains(&pack) {
                 return Ok(Some((pack, loc)));
             }
@@ -536,14 +546,14 @@ impl Places for Reader {
             let found = known.index.find(id)?;
             return Ok(found.map(|l| (known.packs[l.pack as usize], l)));
         }
-        let known = lock(&self.known);
+        let known = self.known_read();
         let found = known.index.find(id)?;
         Ok(found.map(|l| (known.packs[l.pack as usize], l)))
     }
 
     fn relocate(&self, gone: &[PackName]) -> Result<bool> {
         let moved = self.moved(gone)?;
-        let mut known = lock(&self.known);
+        let mut known = self.known_write();
         known.gone.extend(gone.iter().copied());
         self.load(&mut known, moved)
     }
@@ -557,7 +567,7 @@ impl Places for Reader {
         let usable = |p: &(PackName, Loc), id: &ObjectId| !bad.has(id, &p.0.key);
         // The index of a plain commit first: it can have another place.
         let mut found: Vec<Option<(PackName, Loc)>> = {
-            let known = lock(&self.known);
+            let known = self.known_read();
             let mut found = Vec::new();
             for id in ids {
                 let at = known.index.find(id)?.map(|l| (known.packs[l.pack as usize], l));
@@ -596,7 +606,7 @@ impl Places for Reader {
             })?;
         }
         // Later reads of these objects go to the new places.
-        let mut known = lock(&self.known);
+        let mut known = self.known_write();
         for (id, p) in ids.iter().zip(&found) {
             if let Some(p) = p
                 && (known.alt.len() < MOST_OTHERS || known.alt.contains_key(id))
