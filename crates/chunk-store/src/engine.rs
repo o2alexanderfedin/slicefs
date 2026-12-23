@@ -519,6 +519,20 @@ impl ChunkStore {
         self.put_with(0, data, |w| w.put(data))
     }
 
+    pub(crate) fn put_chunks(&self, block: Arc<Vec<u8>>, ranges: &[std::ops::Range<usize>]) -> Result<Vec<ObjectId>> {
+        if !matches!(&self.engine, Engine::Write(_)) {
+            return ranges.iter().map(|r| self.put(&block[r.clone()])).collect();
+        }
+        assert_none_at_least(Rank::Store);
+        self.check_write()?;
+        crate::note_progress();
+        let ids = self.with_writer(|w| w.put_chunks(block, ranges))?;
+        self.puts.fetch_add(ids.len() as u64, Ordering::Relaxed);
+        self.put_bytes.fetch_add(ranges.iter().map(|r| r.len() as u64).sum(), Ordering::Relaxed);
+        crate::note_progress();
+        Ok(ids)
+    }
+
     /// Stores an object of `kind`, and records its links. Kind 0 is a plain
     /// [`ChunkStore::put`]. For each other kind the links are
     /// `refs.refs(kind, data)`, with the `Refs` that the front got at open (the
