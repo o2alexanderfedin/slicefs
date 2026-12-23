@@ -609,7 +609,9 @@ pub(crate) fn signal_stop(
 
 /// The default of `mount.unmount_limit`: the time that a mount has at the
 /// first stop signal to unmount before its FUSE session is stopped (D-03 of
-/// Phase 64). A whole stop then fits in the 10 s stop grace of Docker.
+/// Phase 64). The final commit comes after this limit and has no limit of
+/// its own: a stop fits in the 10 s stop grace of Docker only when the commit
+/// is fast, as on a directory store (an S3 store can need more, #760).
 pub(crate) const UNMOUNT_LIMIT: Duration = Duration::from_secs(5);
 
 /// How often the stop tries the unmount of a busy mount again within the
