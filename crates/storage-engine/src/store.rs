@@ -218,7 +218,8 @@ pub struct Tuning {
     /// one or two in a round of the collector, so the bound is this value
     /// times the live indexes.
     pub index_cache: usize,
-    /// How many requests run at the same time when tables are read.
+    /// How many requests run at the same time when tables or GC payloads are read.
+    /// GC payload waves also cap this at 32 and bound their bytes; 1 is serial.
     pub parallel: usize,
     /// The most bytes of a gap between two objects of a pack that one read
     /// joins. For a READ batch (`get_many_into`) it is also the most gap
