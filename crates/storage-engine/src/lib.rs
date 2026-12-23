@@ -39,7 +39,7 @@ mod writer;
 pub mod conformance;
 
 pub use bad_copies::BadCopies;
-pub use branch_log::{BranchLog, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
+pub use branch_log::{BranchLog, BranchRecord, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
 pub use buffers::{Buffers, BUFFER_CLASSES, DEFAULT_BUFFER_BYTES};
 pub use codecs::{CodecStats, Codecs, DEFAULT_CODECS};
 pub use collect::{CollectOptions, Collected, IndexBuild, collect, collect_until};
