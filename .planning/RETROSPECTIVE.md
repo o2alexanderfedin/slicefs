@@ -314,6 +314,42 @@
 ### Cost Observations
 - Notable: no cost figures were recorded for this milestone.
 
+## Milestone: v2.9 — Release v2.8 and two operator fixes
+
+**Completed:** 2026-12-23 (release `v2.8.0` published 2026-12-23 from `main`)
+**Phases:** 4 | **Plans:** 6 of 6
+
+### What Was Built
+- `slicefs gc` exits with code 3 when its store-index step fails; the collector of a mount tries again in the next round (#755).
+- A time limit for each unmount at the first stop signal (`mount.unmount_limit`, default 5 s), one line for each late mount, the FUSE-T watcher fix on macOS (#759; #608 fixed).
+- Release `v2.8.0` from `main` through `release.yml`, then the Homebrew formula and README; slicecache told about #716, #719 and the v2.8 API changes.
+- An LRU page cache for snapshot files: the dictionary page stays in the cache (#784, #573). In `develop`, not in `v2.8.0`.
+- Faster crash tests off OrbStack: the 45 s container wait runs only on OrbStack (#780).
+
+### What Worked
+- The two operator fixes went in before the release, so the first release with several mounts has them.
+- Each failed release run got a cause and a fix PR, not a rerun: cache prune and a join flake (#766), the gc-cut S3 store (#767), a home-folder path in a test literal (#770), the coverage time (#774, #777).
+- Virtual time in the unmount-limit tests kept them fast and stable; the live Linux and FSKit checks covered the real stop.
+
+### What Was Inefficient
+- Five release runs failed before `v2.8.0`. Most causes were visible before the run (a path literal, the coverage time, the cache prune) and a pre-run check could catch them (#771, #776, #778).
+- The coverage job went over its limit while the floor passed; the owner raised the limit to 15 min as an exception.
+- Phase 65 has one plan file; the merge to `main`, the release run and the formula steps have no plan or summary, so the audit is their only record. Phases 65 and 66 have no VERIFICATION.md.
+- The slicecache message went to three possible sessions; no reply confirmed it (REL-04 caveat).
+
+### Patterns Established
+- A release phase lists each failed release run with its cause and its fix PR.
+- A work item that the owner adds after the release (Phase 66) is marked "in `develop`, next release" in each record.
+- An exit code of its own for each failure class that a script must tell apart (gc code 3 against code 1, data damage).
+
+### Key Lessons
+- Run the release-blocking checks (home-folder paths, coverage time, cache key) before the release run, not in it.
+- Give each step of a release phase a plan and a summary, also the steps outside the repository (merge, run, formula).
+- Run gsd-verifier on each phase, also a release phase, so the audit does not need to verify it.
+
+### Cost Observations
+- Notable: no cost figures were recorded for this milestone.
+
 ## Cross-Milestone Trends
 
 | Milestone | Phases | Plans | Requirements superseded |
@@ -328,3 +364,4 @@
 | v2.6 | 8 | 93 | 0/31 (2 moved to the next milestone) |
 | v2.7 | 5 | 39 | 0/14 (READ-01 partly met, accepted) |
 | v2.8 | 6 | 46 | 0/24 (BOPEN-05 partly met, accepted) |
+| v2.9 | 4 | 6 | 0/12 (REL-04 with a caveat) |
