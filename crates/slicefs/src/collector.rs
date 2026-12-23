@@ -210,6 +210,20 @@ pub fn round_line(c: &Collected) -> String {
     )
 }
 
+/// The payload reads of a round, excluding table, lease and other metadata I/O.
+pub fn io_line(c: &Collected) -> String {
+    let m = c.mark_io;
+    let p = c.copy_io;
+    let v = c.verify_io;
+    format!(
+        "gc I/O: mark {} reads, {} bytes, {} retries, {} ms; copy {} reads, {} bytes, {} retries, {} ms; verify {} reads, {} bytes, {} retries, {} ms; peak reserved {} bytes",
+        m.reads, m.bytes, m.retries, m.time.as_millis(),
+        p.reads, p.bytes, p.retries, p.time.as_millis(),
+        v.reads, v.bytes, v.retries, v.time.as_millis(),
+        m.peak.max(p.peak).max(v.peak)
+    )
+}
+
 /// True when a round changed the store (it freed, copied, ended a dead lease
 /// or freed a name), or skipped because a name changed during it (#325). The
 /// next round can then find more.
@@ -282,9 +296,15 @@ pub fn run_rounds_checked(
             }
             Round::Done(c) => {
                 say(&round_line(&c));
+                if c.mark_io.reads + c.copy_io.reads + c.verify_io.reads > 0 {
+                    say(&io_line(&c));
+                }
                 all.packs += c.packs;
                 all.bytes += c.bytes;
                 all.copied += c.copied;
+                all.mark_io.add(c.mark_io);
+                all.copy_io.add(c.copy_io);
+                all.verify_io.add(c.verify_io);
                 all.expired += c.expired;
                 all.tombstones += c.tombstones;
                 all.skipped += c.skipped;
@@ -395,7 +415,12 @@ fn collect_loop(collector: &dyn Collector, store: &Store, every: Duration, opts:
         let (done, stopped_by) = guarded(&store.clock, store.t.poll, check, Some(stop), |flag| collect_with(collector, store, opts, flag));
         match done {
             // A round that did nothing says nothing: it comes every few seconds.
-            Ok(c) if worked(&c) || c.damaged > 0 || c.missing > 0 => sink(&round_line(&c)),
+            Ok(c) if worked(&c) || c.damaged > 0 || c.missing > 0 => {
+                sink(&round_line(&c));
+                if c.mark_io.reads + c.copy_io.reads + c.verify_io.reads > 0 {
+                    sink(&io_line(&c));
+                }
+            }
             Ok(_) => {}
             Err(Error::Stopped) if stop.is_stopped() => return,
             Err(Error::Stopped) => {
