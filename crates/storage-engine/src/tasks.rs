@@ -16,6 +16,9 @@ static LIMIT: LazyLock<usize> = LazyLock::new(memory_limit);
 fn memory_limit() -> usize {
     #[allow(unused_mut)]
     let mut mib = setting("SLICEFS_IO_MIB", 0).min(4096);
+    if mib == 0 {
+        return 0;
+    }
     #[cfg(target_os = "linux")]
     for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.high"] {
         if let Some(bytes) = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<usize>().ok()) {
@@ -28,6 +31,34 @@ fn memory_limit() -> usize {
 /// Zero (the default) leaves all existing paths in place.
 pub fn enabled() -> bool {
     *LIMIT != 0
+}
+
+// Limit new helper GETs after throttling or transient failures. In-flight
+// requests keep their reservations. The foreground request is independent.
+struct ReadDepth {
+    target: usize,
+    clean: usize,
+}
+
+impl ReadDepth {
+    fn observe(&mut self, congested: bool, cap: usize) {
+        if congested {
+            self.target = (self.target / 2).max(1);
+            self.clean = 0;
+        } else {
+            self.clean += 1;
+            if self.clean >= 16 {
+                self.target = (self.target + 1).min(cap);
+                self.clean = 0;
+            }
+        }
+    }
+}
+
+static DEPTH: Mutex<ReadDepth> = Mutex::new(ReadDepth { target: 2, clean: 0 });
+
+pub(crate) fn read_feedback(congested: bool) {
+    DEPTH.lock().unwrap().observe(congested, READ.max);
 }
 
 static USED: AtomicUsize = AtomicUsize::new(0);
@@ -43,7 +74,7 @@ pub struct Charge {
 }
 
 fn claim(used: &AtomicUsize, limit: usize, n: usize) -> bool {
-    used.fetch_update(Relaxed, Relaxed, |v| v.checked_add(n).filter(|&next| next <= limit)).is_ok()
+    used.try_update(Relaxed, Relaxed, |v| v.checked_add(n).filter(|&next| next <= limit)).is_ok()
 }
 
 /// Never block a demand request waiting for optional memory.
@@ -89,6 +120,8 @@ struct Queue {
 pub(crate) struct Pool {
     state: Mutex<Queue>,
     ready: Condvar,
+    // Process-wide retirement is independent of any one mount or its lifetime.
+    clock: crate::SystemClock,
     max: usize,
 }
 
@@ -129,7 +162,12 @@ impl Pool {
         let (tx, rx) = mpsc::sync_channel(1);
         let mut q = self.state.lock().unwrap();
         // Never queue work behind a full set of blocked callers.
-        if q.active + q.pending.len() >= self.max {
+        let cap = if std::ptr::eq(self, &*READ) {
+            self.max.min(DEPTH.lock().unwrap().target)
+        } else {
+            self.max
+        };
+        if q.active + q.pending.len() >= cap {
             return None;
         }
         if q.active + q.pending.len() >= q.live {
@@ -148,7 +186,8 @@ impl Pool {
         let mut q = self.state.lock().unwrap();
         loop {
             while q.pending.is_empty() {
-                let (guard, timeout) = self.ready.wait_timeout(q, Duration::from_secs(60)).unwrap();
+                let scope = crate::SliceScope::new(&self.clock);
+                let (guard, timeout) = self.ready.wait_timeout(q, scope.slice(Duration::from_secs(60))).unwrap();
                 q = guard;
                 if timeout.timed_out() && q.pending.is_empty() {
                     q.live -= 1;
@@ -166,18 +205,35 @@ impl Pool {
     }
 }
 
+fn io_limit() -> usize {
+    DEPTH.lock().unwrap().target.min(READ.max)
+}
+
 /// Snapshot for diagnostics. The cap covers additional payload, not RSS.
 pub fn stats() -> String {
     let cpu = CPU.state.lock().unwrap();
     let io = READ.state.lock().unwrap();
-    format!("io_limit={} io_used={} io_peak={} io_denied={} cpu_live={} cpu_tasks={} read_live={} read_tasks={} ordinary_uploads={} handoffs={}",
+    format!("io_limit={} io_used={} io_peak={} io_denied={} cpu_live={} cpu_tasks={} read_live={} read_tasks={} ordinary_uploads={} handoffs={} read_target={}",
         *LIMIT, USED.load(Relaxed), PEAK.load(Relaxed), MISSES.load(Relaxed),
-        cpu.live, cpu.started, io.live, io.started, UPLOADS.load(Relaxed), HANDOFFS.load(Relaxed))
+        cpu.live, cpu.started, io.live, io.started, UPLOADS.load(Relaxed), HANDOFFS.load(Relaxed), io_limit())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_cut_depth_and_recovery_needs_clean_runs() {
+        let mut d = ReadDepth { target: 8, clean: 15 };
+        d.observe(true, 8);
+        assert_eq!(d.target, 4);
+        for _ in 0..15 { d.observe(false, 8); }
+        assert_eq!(d.target, 4);
+        d.observe(false, 8);
+        assert_eq!(d.target, 5);
+        for _ in 0..10 { d.observe(true, 8); }
+        assert_eq!(d.target, 1);
+    }
 
     #[test]
     fn weighted_admission_rejects_overflow_and_oversize() {
