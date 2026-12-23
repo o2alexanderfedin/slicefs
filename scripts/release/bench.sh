@@ -114,7 +114,7 @@ run_bench() { # ARCHIVE OUT_DIR
     -e IMAGE_OS="${ImageOS:-}" slicefs-release-bench \
     unshare -m --propagation private bash -c '
       set -e
-      w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w
+      case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac
       cpu=$(sed -n "s/^model name[[:space:]]*: //p" /proc/cpuinfo | head -n 1)
       echo "Linux $(uname -m), ${IMAGE_OS:-local host}, $(nproc) CPUs, ${cpu:-unknown CPU}" > /out/runner.txt
       bash /dk/dedup-probe.sh /bin-under-test/slicefs > /out/dedup.log 2>&1
