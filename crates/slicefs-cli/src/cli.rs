@@ -8,8 +8,7 @@
 //! - `gc`       — run the ref expiry pass and the engine collector
 //! - `rehash`   — write a copy of a store with another hash or chunk profile
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
-//! - `scrub`    — check every stored object and list the files that a bad
-//!   object damages
+//! - `scrub`    — check objects reachable from current refs and list affected files
 //! - `report`   — print facts for a bug report, with no file names, file
 //!   data or paths
 //! - `root`     — `root list` shows the refs of a store (branches, tags,
@@ -39,7 +38,7 @@ Exit status:
 /// after the options). `docs/user/scrub.md` has the same block.
 pub const SCRUB_EXIT_HELP: &str = "\
 Exit status:
-  0    the store is clean
+  0    no damage found in the checked roots
   1    damage found: a bad object, or a metadata node that cannot be read
   2    scrub could not run: no store, a refused header, a hold that is
        lost, or no temp folder below <store>/local
@@ -223,17 +222,15 @@ pub enum Cmd {
     /// runs on this machine, a `--read-only` mount runs alone in its own
     /// process.
     ///
-    /// SIGTERM, SIGINT or SIGHUP to the store process unmounts every mount of
-    /// the store on this machine. Each mount gets a final commit. Each mount
-    /// has 5 s to unmount. If a mount does not unmount in that time (for
-    /// example, because a program has a file open in it), the process stops
-    /// that mount. Its FUSE session ends, and the mount still gets its final
-    /// commit. The programs with open files in that mount get I/O errors. The
-    /// key `mount.unmount_limit` or the variable `SLICEFS_MOUNT_UNMOUNT_LIMIT`
-    /// sets the time. A second signal stops the process immediately. The
-    /// mounts that still run get no final commit. Their write logs replay at
-    /// the next mount. A signal to a later `slicefs mount` ends only the mount
-    /// of that command.
+    /// SIGTERM, SIGINT or SIGHUP to the store process requests a clean unmount of every
+    /// mount of the store on this machine. Each mount has 5 s to unmount before SliceFS
+    /// attempts forced teardown and a final commit. A busy macOS FSKit mount may remain
+    /// mounted after exit (issue #786). Programs using a stopped mount get I/O errors.
+    /// The key `mount.unmount_limit` or the variable `SLICEFS_MOUNT_UNMOUNT_LIMIT` sets
+    /// the wait, not the final commit deadline. A second signal stops the process
+    /// immediately. The mounts that still run get no final commit. Recorded writes
+    /// replay at the next mount. A signal to a later `slicefs mount` ends only the
+    /// mount of that command.
     Mount {
         /// Directory to mount the filesystem at.
         mountpoint: PathBuf,
@@ -301,10 +298,10 @@ pub enum Cmd {
         /// store to another hash.
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
         hash: Option<String>,
-        /// Refuse the mount when the store has another chunk profile
-        /// (MIN/AVG/MAX in KiB, MAX at most 16384, for example 16/64/256).
-        /// Default: the profile that the store records. A mount does not
-        /// make a store, so it never sets the profile: `slicefs seed` does.
+        /// Refuse the mount when the store has another chunk profile (MIN/AVG/MAX in
+        /// KiB, MAX at most 16384, for example 16/64/256). Default: the profile that
+        /// the store records. A mount does not make a store, so it never sets the
+        /// profile: `slicefs store create` does.
         ///
         /// Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A
         /// profile with a MIN of 1024 or more gives one object for each chunk.
@@ -589,12 +586,13 @@ pub enum Cmd {
         store: PathBuf,
     },
 
-    /// Check every stored object and list the files that a bad object damages.
+    /// Check objects reachable from current refs and list affected files.
     ///
-    /// It reads each object of the live root and of each ref once and
-    /// checks its CRC and its hash. When it finds damage, it walks the
-    /// directories again and prints the paths that use each bad object. On a
-    /// mounted store, writes that are not committed yet are not checked.
+    /// It checks the CRC and hash of objects reachable from the live root and each ref,
+    /// once per distinct commit subject to bounded traversal caches. It does not scan
+    /// every physical pack or redundant copy. When it finds damage, it walks the
+    /// directories again and prints the paths that use each bad object. On a mounted
+    /// store, writes that are not committed yet are not checked.
     #[command(after_help = SCRUB_EXIT_HELP)]
     Scrub {
         /// Path to the SliceFS block store directory.
@@ -694,8 +692,9 @@ pub enum RootCmd {
     Create {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
-        /// A name for the branch (not empty, no leading `-`, no control
-        /// character, at most 255 bytes, not the text of an ID).
+        /// A name for the branch (not empty, no leading `-`, no control character, at
+        /// most 255 bytes, not the text of an ID); encoded backend key at most 240
+        /// bytes.
         #[arg(long, allow_hyphen_values = true)]
         name: Option<String>,
     },
@@ -767,8 +766,9 @@ pub enum RootCmd {
         /// 6 hex digits.
         #[arg(value_name = "SOURCE", allow_hyphen_values = true)]
         source: String,
-        /// A name for the clone (not empty, no leading `-`, no control
-        /// character, at most 255 bytes, not the text of an ID).
+        /// A name for the clone (not empty, no leading `-`, no control character, at
+        /// most 255 bytes, not the text of an ID); encoded backend key at most 240
+        /// bytes.
         #[arg(long, allow_hyphen_values = true)]
         name: Option<String>,
         /// The kind of the clone.
@@ -918,8 +918,9 @@ pub enum StoreCmd {
         /// `sha256`.
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
         hash: Option<String>,
-        /// The FastCDC chunk sizes: MIN/AVG/MAX in KiB, powers of two, MAX
-        /// at most 16384 (16 MiB; for example 16/64/256). Default 4/8/32.
+        /// The FastCDC chunk sizes: MIN/AVG/MAX in KiB, powers of two,
+        /// MIN < AVG < MAX, MAX at most 16384 (16 MiB; for example 16/64/256).
+        /// Default 4/8/32.
         ///
         /// Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A
         /// profile with a MIN of 1024 or more gives one object for each chunk.
