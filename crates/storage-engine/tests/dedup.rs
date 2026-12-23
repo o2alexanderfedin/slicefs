@@ -602,6 +602,10 @@ fn lookups(n: usize, below: u64) -> impl Iterator<Item = u64> {
 /// (measured before Phase 66).
 const FIFO_READS: u64 = 11_816;
 
+/// The reads of the dictionary page again in the mixed lookups of 49-16 with
+/// the FIFO page cache (measured before Phase 66).
+const FIFO_DICT_AGAIN: u32 = 1_965;
+
 /// D-9 (T-49-37): a base of 200 location pages (pages of 4 KiB) and a page
 /// cache of 4 pages. 10,000 random lookups (half of ids that the base has)
 /// keep the cache at most 4 pages, and every found pack is right. SNAPC-02:
@@ -703,6 +707,7 @@ fn the_dictionary_page_stays_in_the_cache() {
     eprintln!("10,000 mixed lookups: {found} found, {mixed} reads, {mixed_dict} of the dictionary page ({again} again, {too_soon} after fewer than 3 lookups that did not use it)");
     assert_eq!(at_dict, 1, "found lookups read the dictionary page one time");
     assert_eq!(too_soon, 0, "the dictionary page is read again only after 3 lookups that did not use it");
+    assert!(again < FIFO_DICT_AGAIN, "{again} reads of the dictionary page again, FIFO made {FIFO_DICT_AGAIN}");
 }
 
 /// D-9, D-10: objects of the large class (1 MiB and 16 MiB, each a pack of

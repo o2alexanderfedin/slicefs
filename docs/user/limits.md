@@ -315,9 +315,6 @@ object damages. See [Check a store with scrub](scrub.md).
 - [#566](https://github.com/o2alexanderfedin/slicefs/issues/566): each put
   makes a new zstd context. This uses most of the time of a seed, so
   `seed --jobs` gives only a small gain.
-- [#573](https://github.com/o2alexanderfedin/slicefs/issues/573): the page
-  cache of a snapshot object drops the oldest page first. A page that each
-  lookup uses can be read again: on S3, one more GET.
 - [#557](https://github.com/o2alexanderfedin/slicefs/issues/557) and
   [#569](https://github.com/o2alexanderfedin/slicefs/issues/569): some lists
   get larger with the count of packs in the store: the packs of a snapshot
