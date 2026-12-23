@@ -182,6 +182,8 @@ pub struct CollectIo {
     pub retries: u64,
     /// Elapsed time of read waves, on the store clock.
     pub time: Duration,
+    /// Elapsed time of the whole phase, including planning and applying results.
+    pub phase_time: Duration,
     /// Peak payload reservation of one wave; excludes existing sort/index/writer buffers.
     pub peak: u64,
 }
@@ -193,6 +195,7 @@ impl CollectIo {
         self.bytes += other.bytes;
         self.retries += other.retries;
         self.time += other.time;
+        self.phase_time += other.phase_time;
         self.peak = self.peak.max(other.peak);
     }
 }
@@ -753,10 +756,14 @@ impl Collector<'_> {
             self.out.frozen += 1;
             self.out.frozen_bytes += p.name.len;
         }
+        let mark_start = self.store.clock.now();
         self.mark(&mut live, seeds.sure, &packs, &index, true)?;
+        self.out.mark_io.phase_time += self.store.clock.now().saturating_sub(mark_start);
         let mut sorted = places.finish()?;
         let (_, missing) = self.count(&packs, &sorted, &live, None)?;
+        let mark_start = self.store.clock.now();
         self.mark(&mut live, seeds.held, &packs, &index, false)?;
+        self.out.mark_io.phase_time += self.store.clock.now().saturating_sub(mark_start);
         // Step 5.
         let full = self.full(&packs, &sorted, &live)?;
         let (bytes, _) = self.count(&packs, &sorted, &live, Some(&full))?;
@@ -769,7 +776,9 @@ impl Collector<'_> {
             let indexed = self.index_round(&packs, &sorted, &[], &kept);
             return self.index_failed(indexed);
         }
+        let copy_start = self.store.clock.now();
         let copied = self.copy(&packs, &mut condemned, &sorted, &live)?;
+        self.out.copy_io.phase_time += self.store.clock.now().saturating_sub(copy_start);
         // The packs from here on are the copies of this round.
         let made = packs.len();
         if !copied.is_empty() {
@@ -845,8 +854,10 @@ impl Collector<'_> {
         // next round tries again.
         let again = self.live_names_digest()?;
         let (doomed, doomed_snaps) = if again == first {
+            let mark_start = self.store.clock.now();
             self.mark(&mut live, seeds.sure, &packs, &index, true)?;
             self.mark(&mut live, seeds.held, &packs, &index, false)?;
+            self.out.mark_io.phase_time += self.store.clock.now().saturating_sub(mark_start);
             // Step 9.
             let (doomed, moved) = self.decide(&packs, &condemned, &saved, &frozen, made, &sorted, &live)?;
             for (name, to) in moved {
@@ -2511,7 +2522,10 @@ impl Collector<'_> {
                     break;
                 }
             }
-            match self.check_stays(packs, &go, made, places, live)? {
+            let check_start = self.store.clock.now();
+            let checked = self.check_stays(packs, &go, made, places, live)?;
+            self.out.verify_io.phase_time += self.store.clock.now().saturating_sub(check_start);
+            match checked {
                 Checked::Good => break,
                 Checked::Bad => {}
                 Checked::Full => {
@@ -3470,6 +3484,63 @@ mod tests {
         for obj in live_objs {
             assert!(!good_copies(&s, &object_id(obj)).is_empty());
         }
+    }
+
+    /// The shared engine returns decoded nodes, original stored copies and
+    /// empty verified results; a missing pack is not a bad copy.
+    #[test]
+    fn gc_ranges_preserve_stored_encoding_and_gone_semantics() {
+        let sim = Sim::new(2, |_, _| Fate::Go);
+        let mut s = store(&sim.outside());
+        s.t.parallel = 4;
+        s.t.read_bytes = RANGE_BYTES;
+        let raw = vec![19u8; 4096];
+        let stored = crate::pack::compress(&s.codecs, &raw, 1).expect("compressible");
+        let plain = vec![37u8; 1024];
+        let a = Loc { pack: 0, off: 0, stored: stored.len() as u32, raw: raw.len() as u32, kind: 1 };
+        let b = Loc { pack: 0, off: stored.len() as u32, stored: plain.len() as u32, raw: plain.len() as u32, kind: 0 };
+        let mut pack = stored.clone();
+        pack.extend_from_slice(&plain);
+        let ia = object_id(&raw);
+        let ib = object_id(&plain);
+        crate::pack::seal(&mut pack, &[(ia, a), (ib, b)], Origin { writer: WriterId(9), num: 1 });
+        let name = PackName { key: PackKey(crate::pack::key_of(s.hasher, &pack).0), len: pack.len() as u64 };
+        s.packs.write(name, &pack).unwrap();
+        let jobs = vec![ReadJob { pack: name, id: ia, loc: a, token: 0 }, ReadJob { pack: name, id: ib, loc: b, token: 1 }];
+        let ranges = plan_ranges(&s.t, jobs);
+        assert_eq!(ranges.len(), 1);
+        for (mode, expected) in [(ReadMode::Node, &raw), (ReadMode::Copy, &stored)] {
+            let (got, io) = read_range(&s, &ranges[0], mode).unwrap();
+            assert_eq!(io.reads, 1);
+            assert!(matches!(&got[0].1, Stored::Good(data) if data == expected));
+            assert!(matches!(&got[1].1, Stored::Good(data) if data == &plain));
+        }
+        s.packs.remove(&[name]).unwrap();
+        let (got, io) = read_range(&s, &ranges[0], ReadMode::Verify).unwrap();
+        assert_eq!(io.reads, 1);
+        assert!(got.iter().all(|(_, r)| matches!(r, Stored::Gone)));
+    }
+
+    /// A stop observed during a parallel wave returns no results to apply.
+    #[test]
+    fn gc_wave_stop_discards_results() {
+        let sim = Sim::new(3, |_, _| Fate::Go);
+        let mut s = store(&sim.outside());
+        s.t.parallel = 4;
+        let a = put_objects(&s, &[b"a"], Origin { writer: WriterId(9), num: 1 });
+        let b = put_objects(&s, &[b"b"], Origin { writer: WriterId(9), num: 2 });
+        let jobs = [a, b].into_iter().map(|pack| {
+            let (id, loc) = s.table(pack).unwrap().unwrap().entries[0];
+            ReadJob { pack, id, loc, token: 0 }
+        }).collect();
+        let ranges = plan_ranges(&s.t, jobs);
+        assert_eq!(ranges.len(), 2);
+        let mut beats = 0;
+        let got = read_wave(&s, &ranges, ReadMode::Node, &mut || {
+            beats += 1;
+            if beats > 1 { Err(Error::Stopped) } else { Ok(()) }
+        });
+        assert!(matches!(got, Err(Error::Stopped)));
     }
 
     /// #719, hazard 1. Object X has a bad copy in pack P, which the round does
