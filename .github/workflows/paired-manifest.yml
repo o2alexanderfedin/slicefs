@@ -1,0 +1,55 @@
+name: Manifest root control
+on:
+  push:
+    branches: [bench/manifest-roots-806]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - uses: actions/checkout@v4
+        with:
+          ref: 97b2e3b0b4fc30d5d84d01d99013dc4d2de0a99b
+          path: baseline
+          persist-credentials: false
+      - name: Identify runner and FUSE
+        run: |
+          uname -sr
+          nproc
+          df -hT "$RUNNER_TEMP"
+          ls -l /dev/fuse
+          rustc --version
+          which fusermount3 || which fusermount
+      - name: Build release and measure
+        if: hashFiles('scripts/paired_manifest.py') != ''
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libfuse-dev pkg-config
+          git diff 8034ffc569b99c0eb0b867a9f228aac49c69d8eb d23bb788c888ff529cf49b59f9d11eac386d586c -- crates/slicefs/src/filesystem.rs > "$RUNNER_TEMP/manifest.patch"
+          test -s "$RUNNER_TEMP/manifest.patch"
+          cp -a baseline candidate
+          (cd candidate && git apply "$RUNNER_TEMP/manifest.patch")
+          for build in baseline candidate; do
+            (cd "$build"
+             sed -i '/self.read_object("read", \&key, start, /i\                static PROFILE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("RANGE_PROFILE").is_some()); if *PROFILE { eprintln!("RANGE {len}"); }' crates/storage-s3/src/shared.rs
+             grep -F 'RANGE_PROFILE' crates/storage-s3/src/shared.rs
+             cargo build --release --locked -p slicefs-cli --features s3)
+          done
+          sha256sum candidate/target/release/slicefs baseline/target/release/slicefs
+          python3 -m venv "$RUNNER_TEMP/bench-env"
+          source "$RUNNER_TEMP/bench-env/bin/activate"
+          pip install -q 'boto3>=1.36,<2'
+          pip freeze
+          export AWS_ACCESS_KEY_ID=storage-access-key AWS_SECRET_ACCESS_KEY=storage-secret-key AWS_REGION=us-east-1
+          docker run --rm -d --name sf-bench -p 127.0.0.1:19000:9000 -v /data \
+            -e RUSTFS_ACCESS_KEY="$AWS_ACCESS_KEY_ID" -e RUSTFS_SECRET_KEY="$AWS_SECRET_ACCESS_KEY" \
+            -e RUSTFS_CONSOLE_ENABLE=false rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c /data
+          trap 'docker stop sf-bench' EXIT
+          for i in {1..60}; do curl -s -o /dev/null http://127.0.0.1:19000/ && break; sleep 1; done
+          python3 -u scripts/paired_manifest.py candidate/release/slicefs "$RUNNER_TEMP" baseline/target/release/slicefs
