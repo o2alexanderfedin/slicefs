@@ -2056,11 +2056,12 @@ impl SliceFsFilesystem {
     /// with direct I/O: the pages of a file belong to its inode, and a handle
     /// must not read the pages that a newer open of another commit made. A
     /// mount of one fixed commit keeps the pages of a file over opens
-    /// (`FOPEN_KEEP_CACHE`). Every other mount: no flag.
+    /// (`FOPEN_KEEP_CACHE`). A read-only branch with polling disabled also
+    /// holds one view until unmount. Its directory and attribute TTLs stay short.
     pub fn open_flags(&self) -> fuser::FopenFlags {
         if self.is_following() {
             fuser::FopenFlags::FOPEN_DIRECT_IO
-        } else if self.fixed {
+        } else if self.fixed || (self.read_only && self.follow.is_some()) {
             fuser::FopenFlags::FOPEN_KEEP_CACHE
         } else {
             fuser::FopenFlags::empty()
@@ -3799,8 +3800,11 @@ impl SliceFsFilesystem {
         // Called in the hold that applies the write (with the cell locked).
         let log = |lsn: &mut Option<Lsn>, at: u64| {
             if let Some(time) = time {
-                let op = crate::oplog::Op::Write { ino: cell.ino, offset: at, data: data.to_vec() };
-                *lsn = self.log_append(crate::oplog::Record { time, op });
+                *lsn = if self.replaying.load(Ordering::Relaxed) {
+                    None
+                } else {
+                    self.meta.log_append(crate::oplog::encode_write(time, cell.ino, at, data))
+                };
             }
         };
         let mut end = offset.saturating_add(data.len() as u64);
