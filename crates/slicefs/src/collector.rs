@@ -216,10 +216,10 @@ pub fn io_line(c: &Collected) -> String {
     let p = c.copy_io;
     let v = c.verify_io;
     format!(
-        "gc I/O: mark {} reads, {} bytes, {} retries, {} ms; copy {} reads, {} bytes, {} retries, {} ms; verify {} reads, {} bytes, {} retries, {} ms; peak reserved {} bytes",
-        m.reads, m.bytes, m.retries, m.time.as_millis(),
-        p.reads, p.bytes, p.retries, p.time.as_millis(),
-        v.reads, v.bytes, v.retries, v.time.as_millis(),
+        "gc I/O: mark {} reads, {} bytes, {} retries, {} read ms / {} phase ms; copy {} reads, {} bytes, {} retries, {} read ms / {} phase ms; verify {} reads, {} bytes, {} retries, {} read ms / {} phase ms; peak reserved {} bytes",
+        m.reads, m.bytes, m.retries, m.time.as_millis(), m.phase_time.as_millis(),
+        p.reads, p.bytes, p.retries, p.time.as_millis(), p.phase_time.as_millis(),
+        v.reads, v.bytes, v.retries, v.time.as_millis(), v.phase_time.as_millis(),
         m.peak.max(p.peak).max(v.peak)
     )
 }
