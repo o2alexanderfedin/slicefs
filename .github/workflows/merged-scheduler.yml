@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 7
+          fetch-depth: 12
       - uses: actions/checkout@v4
         with:
           ref: 7dc79bd7bed30570badb79b5031939c09aa64222
