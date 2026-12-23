@@ -52,4 +52,4 @@ jobs:
             -e RUSTFS_CONSOLE_ENABLE=false rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c /data
           trap 'docker stop sf-bench' EXIT
           for i in {1..60}; do curl -s -o /dev/null http://127.0.0.1:19000/ && break; sleep 1; done
-          python3 -u scripts/paired_manifest.py candidate/release/slicefs "$RUNNER_TEMP" baseline/target/release/slicefs
+          python3 -u scripts/paired_manifest.py candidate/target/release/slicefs "$RUNNER_TEMP" baseline/target/release/slicefs
