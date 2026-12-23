@@ -11,8 +11,8 @@
 - ✅ **v2.5 Storage backends** - Phases 37-43 (archived 2026-12-09; not tagged yet)
 - ✅ **v2.6 Correctness, test quality and release publishing** - Phases 44-51 (shipped 2026-12-15, releases `v2.6.0` and `v2.6.1`)
 - ✅ **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (shipped 2026-12-17, release `v2.7.0`; [archive](milestones/v2.7-ROADMAP.md))
-- ✅ **v2.8 Branch open at scale, several mounts, user kit** - Phases 57-62 (completed 2026-12-22, not released yet; [archive](milestones/v2.8-ROADMAP.md))
-- 🚧 **v2.9 Release v2.8 and two operator fixes** - Phases 63-66 (in progress)
+- ✅ **v2.8 Branch open at scale, several mounts, user kit** - Phases 57-62 (completed 2026-12-22, release `v2.8.0` on 2026-12-23 through v2.9; [archive](milestones/v2.8-ROADMAP.md))
+- ✅ **v2.9 Release v2.8 and two operator fixes** - Phases 63-66 (completed 2026-12-23, release `v2.8.0`; [archive](milestones/v2.9-ROADMAP.md))
 
 ## Phases
 
@@ -271,76 +271,21 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
 - [x] Phase 60: Several mounts: one process, per-root gate, log and lock (8/8 plans) — completed 2026-12-21 (#742)
 - [x] Phase 61: Several mounts: GC cut, crash replay, unmount and root list (13/13 plans) — completed 2026-12-22 (#750)
 
-Not released yet (tags only through `release.yml` on `main`, with an owner OK). Closeout: override_closeout (5 deferred items of Phase 60 acknowledged, 2 resolved). Audit: tech_debt, 24/24 requirements (BOPEN-05 partial, accepted), integration 4/4, flows 1/1. Full details: [`.planning/milestones/v2.8-ROADMAP.md`](milestones/v2.8-ROADMAP.md). Audit: [`.planning/milestones/v2.8-MILESTONE-AUDIT.md`](milestones/v2.8-MILESTONE-AUDIT.md).
+Released as `v2.8.0` on 2026-12-23 through milestone v2.9 (tagged by `release.yml` on `main`). Closeout: override_closeout (5 deferred items of Phase 60 acknowledged, 2 resolved). Audit: tech_debt, 24/24 requirements (BOPEN-05 partial, accepted), integration 4/4, flows 1/1. Full details: [`.planning/milestones/v2.8-ROADMAP.md`](milestones/v2.8-ROADMAP.md). Audit: [`.planning/milestones/v2.8-MILESTONE-AUDIT.md`](milestones/v2.8-MILESTONE-AUDIT.md).
 
 </details>
 
-### 🚧 v2.9 Release v2.8 and two operator fixes (In Progress)
+<details>
+<summary>✅ v2.9 Release v2.8 and two operator fixes (Phases 63-66) - COMPLETED 2026-12-23</summary>
 
-**Milestone Goal:** Fix two operator faults that remain after v2.8, then publish the v2.8 work as release `v2.8.0`.
+- [x] Phase 63: GC exit code (1/1 plans) — completed 2026-12-22 (#755)
+- [x] Phase 64: Unmount time limit at the first signal (3/3 plans) — completed 2026-12-22 (#759)
+- [x] Phase 65: Release v2.8.0 (1/1 plans) — completed 2026-12-23 (#762-#783)
+- [x] Phase 66: LRU snapshot page cache (#573) (1/1 plans) — completed 2026-12-23 (#784)
 
-- [x] **Phase 63: GC exit code** - `slicefs gc` exits non-zero when its store-index step fails (1/1 plans) — completed 2026-12-22 (#755)
-- [x] **Phase 64: Unmount time limit at the first signal** - one stuck unmount cannot block the other mounts or the exit (3/3 plans) — completed 2026-12-22
-- [x] **Phase 65: Release v2.8.0** - version, notes, merge to `main`, `release.yml`, formula, tell slicecache (1/1 plans) — completed 2026-12-23, v2.8.0 released (#762-#783)
-- [x] **Phase 66: LRU snapshot page cache (#573)** - often-used snapshot pages stay in the cache; fewer backend reads (added 2026-12-22, after the release) (1/1 plans) — completed 2026-12-23
+Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 63 and 64. Phase 66 is in `develop` and ships in the next release. Audit: tech_debt, 12/12 requirements (REL-04 with a caveat), integration 5/5, flows 2/2; the owner accepted the tech debt. Full details: [`.planning/milestones/v2.9-ROADMAP.md`](milestones/v2.9-ROADMAP.md). Audit: [`.planning/milestones/v2.9-MILESTONE-AUDIT.md`](milestones/v2.9-MILESTONE-AUDIT.md).
 
-### Phase 63: GC exit code
-
-**Goal**: An operator or a script sees from the exit code of `slicefs gc` that its store-index step failed.
-**Depends on**: Phase 62
-**Requirements**: GCX-01, GCX-02, GCX-03
-**Success Criteria** (what must be TRUE):
-  1. A `slicefs gc` run whose index step fails (made to fail in a test with an injected fault) exits non-zero; the text and JSON output name the failed step and still show what was freed (GCX-01).
-  2. The background collector of a mount does not stop on a failed index step and tries again in the next round; the mount keeps running (GCX-02).
-  3. `docs/user` lists the exit codes of `slicefs gc` (GCX-03).
-**Plans**: 1/1 plans executed
-
-Plans:
-- [x] 63-01-PLAN.md — IndexStepFailed + exit code 3 for `slicefs gc` (injected snap_write fault in process and a read-only snap folder for the binary), outcome tests, docs/user exit codes
-
-### Phase 64: Unmount time limit at the first signal
-
-**Goal**: At the first stop signal, a store process with several mounts ends in bounded time, also when one mount cannot unmount.
-**Depends on**: Phase 63
-**Requirements**: SIGU-01, SIGU-02, SIGU-03
-**Success Criteria** (what must be TRUE):
-  1. With two mounts and one that does not unmount (busy), the first signal ends the healthy mount with a final commit and stops the stuck session after the limit (SIGU-01).
-  2. The process writes one line for each mount that did not unmount in time, with its mount point (SIGU-02).
-  3. The limit is a config value from the composition root; the tests use virtual time; a second signal still ends the process at once (SIGU-03).
-**Plans**: 3/3 plans executed
-
-Plans:
-- [x] 64-01-PLAN.md — the stop with a limit: one worker per mount on the injected clock, the session stop after the limit, the line of each late mount, `MountConfig.unmount_limit` (default 5 s), tests on virtual time
-- [x] 64-02-PLAN.md — bounded unmount commands, lazy unmount (Linux) and forced unmount (macOS) after the limit, the key `mount.unmount_limit` (file and env, whole-store value), the Linux FUSE check of the busy mount and the second signal
-- [x] 64-03-PLAN.md — the FSKit check of the busy mount, and the docs (help, commands, config, troubleshooting with F55, README, install)
-
-### Phase 65: Release v2.8.0
-
-**Goal**: Users and the programs that embed SliceFS can install `v2.8.0`.
-**Depends on**: Phase 64
-**Requirements**: REL-01, REL-02, REL-03, REL-04
-**Success Criteria** (what must be TRUE):
-  1. All crates are at 2.8.0, `check-version.sh` passes, and the release notes cover v2.8 and Phases 63-64 (REL-01).
-  2. `release.yml` on `main` published `v2.8.0` with all its files (REL-02).
-  3. The formula and the README name v2.8.0 on `main` (REL-03).
-  4. The slicecache session has the message (REL-04).
-**Plans**: 1/1 plans executed
-
-Plans:
-- [x] 65-01-PLAN.md — v2.8.0 released (#762-#783)
-
-### Phase 66: LRU snapshot page cache (#573)
-
-**Goal**: The page cache of `SnapFile` keeps the pages that lookups use often (for example the dictionary page), so a lean writer (`--dedup-from`) and other snapshot readers do fewer backend reads (on S3: fewer GETs).
-**Depends on**: Phase 65 (owner added it to v2.9 on 2026-12-22; it does not block the v2.8.0 release)
-**Requirements**: SNAPC-01, SNAPC-02
-**Success Criteria** (what must be TRUE):
-  1. The snapshot page cache drops the least recently used page, not the oldest page; a `get` that hits a page makes it recent (SNAPC-01).
-  2. A test that counts backend reads shows fewer re-reads of the dictionary page than FIFO for the 4-page cache case of plan 49-16 (about 1,900 of 11,816 reads were re-reads); the memory of the cache stays bounded by its page count (SNAPC-02).
-**Plans**: 1/1 plans executed
-
-Plans:
-- [x] 66-01-PLAN.md — LRU `PageCache` of `SnapFile` (slab use-order list) and its unit tests, the per-offset read count of the 49-16 base with a 4-page cache
+</details>
 
 ## Progress
 
@@ -355,5 +300,5 @@ Plans:
 | v2.5 Storage backends | 37-43 | 69 | Complete (archived, not tagged) | 2026-12-09 |
 | v2.6 Correctness, test quality and release publishing | 44-51 | 93 | Complete (releases v2.6.0, v2.6.1) | 2026-12-15 |
 | v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
-| v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (not released yet) | 2026-12-22 |
-| v2.9 Release v2.8 and two operator fixes | 63-66 | 6 | In progress | - |
+| v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (release v2.8.0, through v2.9) | 2026-12-22 |
+| v2.9 Release v2.8 and two operator fixes | 63-66 | 6 | Complete (release v2.8.0; Phase 66 in the next release) | 2026-12-23 |

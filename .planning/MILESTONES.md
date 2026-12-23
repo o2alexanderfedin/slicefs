@@ -1,5 +1,23 @@
 # Milestones
 
+## v2.9 Release v2.8 and two operator fixes (Shipped: 2026-12-23)
+
+**Delivered:** Two operator fixes, then the v2.8 work as release `v2.8.0` from `main` through `release.yml`. After the release, an LRU page cache for snapshot files (in `develop`, ships in the next release).
+
+**Phases completed:** 4 phases (63 to 66), 6 plans (the merge to `main`, the release run and the formula of Phase 65 have no plan files; the audit is their record).
+**Requirements:** 12 of 12 met (REL-04 with a caveat: no reply confirms that the slicecache session got the message).
+**Audit:** `.planning/milestones/v2.9-MILESTONE-AUDIT.md` (status tech_debt, integration 5/5, flows 2/2; the owner accepted the tech debt).
+**Git:** 117 commits (93 without merges) from `de24bcc7` (start of v2.9) to `95d05900`; 95 files changed, 6,098 lines added, 531 removed (`crates/`: 32 files, 2,213 added, 229 removed). Timeline: 2026-12-22 to 2026-12-23.
+
+**Key accomplishments:**
+- `slicefs gc` exits with code 3 when its store-index step fails; the output still says what GC freed and names the failed step. The background collector of a mount does not change and tries again in the next round (#755).
+- At the first stop signal, each unmount has a time limit (`mount.unmount_limit`, default 5 s, from the config; tests on virtual time). A late mount gets one line with its mount point, the other mounts end with a final commit, and a second signal still ends the process at once. The fix also covers the FUSE-T watcher on macOS (#759; #608 fixed).
+- Release `v2.8.0` published on 2026-12-23 by `release.yml` on `main` (run 51217764567, all 43 jobs green, 13 assets, image `ghcr.io/o2alexanderfedin/slicefs:v2.8.0`), with the Homebrew formula and README after it. Five release runs failed before it; each cause got a fix: the cargo cache prune and a join test flake (#766), the gc-cut test on its own small S3 store (#767), a home-folder path in a test literal (#770), and the coverage job time (#774, and #777 with the owner's 15-minute limit).
+- The snapshot page cache of `SnapFile` drops the least recently used page, not the oldest. In the 4-page case of plan 49-16 the dictionary page is read once in 10,000 lookups (FIFO: 2,464), and all reads go down from 11,816 to 10,493 (#784, #573). In `develop`; not in `v2.8.0`.
+- Crash tests are faster off OrbStack: the 45 s container wait runs only on OrbStack (#780, part 1 of #779).
+
+---
+
 ## v2.8 Branch open at scale, several mounts, user kit (Shipped: 2026-12-22)
 
 **Phases completed:** 6 phases, 46 plans, 18 tasks
