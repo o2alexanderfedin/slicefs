@@ -4,17 +4,17 @@ milestone: v2.9
 milestone_name: Release v2.8 and two operator fixes
 current_phase_name: defining requirements
 status: planning
-stopped_at: "Completed 65-01-PLAN.md (prep: version, notes, gates; tsan failed once, #761)"
-last_updated: "2026-12-22T17:21:38.659Z"
+stopped_at: "Completed 66-01-PLAN.md (LRU snapshot page cache, #573)"
+last_updated: "2026-12-23T03:47:16.824Z"
 last_activity: 2026-12-22
 last_activity_desc: Milestone v2.9 started
-state_head: f2d84126d0032aae9ec886100a548c7ba1ca56b5
+state_head: 752172aae5513482d859df4351a2c0e3558bdd2d
 progress:
   total_phases: 4
-  completed_phases: 2
-  total_plans: 5
-  completed_plans: 5
-  percent: 50
+  completed_phases: 4
+  total_plans: 6
+  completed_plans: 6
+  percent: 100
 ---
 
 # Project State
@@ -28,10 +28,10 @@ See: .planning/PROJECT.md (updated 2026-12-18)
 
 ## Current Position
 
-Phase: Not started (defining requirements)
-Plan: —
-Status: Defining requirements
-Last activity: 2026-12-22 — Milestone v2.9 started
+Phase: 66 (LRU snapshot page cache, #573) — complete
+Plan: 66-01 complete (1/1)
+Status: All v2.9 phases (63-66) complete; next: milestone audit and close
+Last activity: 2026-12-23 — Phase 66 executed (LRU PageCache of SnapFile, SNAPC-01/02)
 
 
 ## Performance Metrics
@@ -305,6 +305,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 64]: 64-02: mount.unmount_limit (file/env, no flag) is a value of the whole store; a later mount with another limit is refused
 - [Phase 64]: 64-02: the stop thread of stop_all waits poll by poll, so a test clock cannot run past the last report (Linux flake fix)
 - [Phase 64]: The FUSE-T unmount watcher takes a volume as gone only when sysctl vfs.generic.vfsidlist no longer has its fsid: getfsstat hides a mount while a failed unmount of a busy volume runs
+- [Phase 66]: 66-01: SnapFile PageCache is LRU with its own slab list in snap_file.rs (not shared with index::PageCache); a second put of a kept offset replaces the page and counts its bytes once
 
 ### Pending Todos
 
@@ -398,8 +399,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-22T17:21:37.980Z
-Stopped at: Completed 65-01-PLAN.md (prep: version, notes, gates; tsan failed once, #761)
+Last session: 2026-12-23T03:47:14.121Z
+Stopped at: Completed 66-01-PLAN.md (LRU snapshot page cache, #573)
 Resume file: None
 
 ## Operator Next Steps
