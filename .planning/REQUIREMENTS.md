@@ -13,7 +13,7 @@
 
 - [ ] **EVID-01**: Each source of EIO or `Busy` on the write, flusher, release, replay and commit paths has an always-on counter, visible in `slicefs stats`. The sources are: slot wait, step wait, step tries, request deadline, gate deadline and parked-queue space.
 - [ ] **EVID-02**: One S7 run on current code (seed `1795492903707110156`, 4 writers x 2 GiB, flusher on, Docker Linux, stderr and counters kept) is recorded. It names the source of each EIO and flusher error, and splits the commit time into gate, cut and finish (`cs.sync`, journal sync, `commit_branch`).
-- [ ] **EVID-03**: A red test shows whether replay loses data when its final release meets a busy store (`oplog.rs` `Replayer::finish` and `Truncate` drop the release error). If the loss is real, a separate bug issue is opened.
+- [x] **EVID-03**: A red test shows whether replay loses data when its final release meets a busy store (`oplog.rs` `Replayer::finish` and `Truncate` drop the release error). If the loss is real, a separate bug issue is opened. Done 2026-12-23: the loss was real (#792); fixed by #793 and released in v2.8.1.
 - [ ] **EVID-04**: A red test shows whether a busy manifest-page put can install a ZERO digest. If it can, a separate bug issue is opened.
 
 ### Stall limit (STALL)
@@ -38,7 +38,7 @@
 ### Release, replay, commit (REL, #422)
 
 - [ ] **REL-01**: A `release` on a busy store keeps its dirty data and finishes it later through the retry queue. The handle is freed once. Only the finalize step runs again, in order per inode, with no request deadline.
-- [ ] **REL-02**: Write-log replay at mount waits on a busy store and does not stop. A record whose inode could not be finished is not marked as replayed.
+- [ ] **REL-02**: Write-log replay at mount waits on a busy store and does not stop. A record whose inode could not be finished is not marked as replayed. Partly done 2026-12-23 (#793, v2.8.1): a failed release now stops the replay and nothing is marked as replayed. Still open: the wait on a busy store (today the mount start fails).
 - [ ] **REL-03**: `root commit`, the commit after replay and the final commit at unmount try again on a busy store, outside the exclusive gate. A crash test shows that a whole-commit retry after a made cut is safe.
 
 ### Step fallback (STEP, #655)
@@ -93,7 +93,7 @@
 |-------------|-------|--------|
 | EVID-01 | Phase 67 | Pending |
 | EVID-02 | Phase 67 | Pending |
-| EVID-03 | Phase 67 | Pending |
+| EVID-03 | Phase 67 | Complete (#793) |
 | EVID-04 | Phase 67 | Pending |
 | STALL-01 | Phase 68 | Pending |
 | STALL-02 | Phase 68 | Pending |
@@ -106,7 +106,7 @@
 | ENG-02 | Phase 70 | Pending |
 | ENG-03 | Phase 70 | Pending |
 | REL-01 | Phase 71 | Pending |
-| REL-02 | Phase 71 | Pending |
+| REL-02 | Phase 71 | Partial (#793) |
 | REL-03 | Phase 71 | Pending |
 | STEP-01 | Phase 72 | Pending |
 | STEP-02 | Phase 72 | Pending |
