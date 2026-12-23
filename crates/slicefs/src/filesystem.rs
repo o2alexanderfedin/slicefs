@@ -1964,7 +1964,12 @@ impl SliceFsFilesystem {
             let store = io.store();
             (store.codecs(), store.buffers())
         };
-        format!("pools: {} buffers {} slots {}", codecs.stats(), buffers.stats(), buffers.slots().stats())
+        let extra = if storage_engine::tasks::enabled() {
+            format!(" {}", storage_engine::tasks::stats())
+        } else {
+            String::new()
+        };
+        format!("pools: {} buffers {}{} slots {}", codecs.stats(), buffers.stats(), extra, buffers.slots().stats())
     }
 
     /// True if a test hook fails this rebase step (see `test_fail_steps`).
