@@ -40,4 +40,4 @@ jobs:
              cargo build --release --locked -p slicefs-cli)
           done
           sha256sum candidate/target/release/slicefs baseline/target/release/slicefs
-          python3 -u scripts/mixed_wal.py candidate/release/slicefs "$RUNNER_TEMP" baseline/target/release/slicefs
+          python3 -u scripts/mixed_wal.py candidate/target/release/slicefs "$RUNNER_TEMP" baseline/target/release/slicefs
