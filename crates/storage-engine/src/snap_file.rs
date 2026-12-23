@@ -12,7 +12,7 @@
 //!
 //! Both forms keep the pages that lookups read in a [`PageCache`], after the
 //! check and the unpack, up to [`Tuning::snapshot_cache`] bytes. The lock of
-//! the cache covers only its map: a miss reads with no lock held, so the
+//! the cache covers its map and its use order, and no read: a miss reads with no lock held, so the
 //! lookups of many threads run at the same time. Two threads that miss the
 //! same page can both read it; that is allowed.
 //!
@@ -134,9 +134,8 @@ impl Kept {
     fn remove(&mut self, off: u64) {
         if let Some(i) = self.map.remove(&off) {
             self.unlink(i);
-            if let Some(page) = self.slots[i].page.take() {
-                self.bytes -= page.len();
-            }
+            let page = self.slots[i].page.take().expect("a used slot has a page");
+            self.bytes -= page.len();
             self.free.push(i);
         }
     }
@@ -327,6 +326,61 @@ mod tests {
         put(&c, 3, 10);
         assert!(!has(&c, 1), "the miss did not make page 1 recent");
         assert!(has(&c, 2) && has(&c, 3));
+    }
+
+    /// The slots, the map, the free list and the use order agree: each used
+    /// slot is in the map and in the order once, each other slot is free, and
+    /// the slots are at most the pages that the limit can hold.
+    fn check_slots(c: &PageCache, most_pages: usize) {
+        let kept = c.lock();
+        assert_eq!(kept.map.len() + kept.free.len(), kept.slots.len(), "each slot is used or free");
+        assert!(kept.slots.len() <= most_pages, "{} slots for at most {most_pages} pages", kept.slots.len());
+        let nil = super::NIL;
+        let (mut i, mut prev, mut seen, mut bytes) = (kept.head, nil, 0, 0);
+        while i != nil {
+            assert_eq!(kept.slots[i].prev, prev, "the back link of slot {i}");
+            assert_eq!(kept.map.get(&kept.slots[i].off), Some(&i), "slot {i} is in the map");
+            bytes += kept.slots[i].page.as_ref().expect("a slot in the order has a page").len();
+            seen += 1;
+            assert!(seen <= kept.map.len(), "the order has no loop");
+            prev = i;
+            i = kept.slots[i].next;
+        }
+        assert_eq!(prev, kept.tail);
+        assert_eq!(seen, kept.map.len(), "each page is in the order");
+        assert_eq!(bytes, kept.bytes);
+        for &f in &kept.free {
+            assert!(kept.slots[f].page.is_none(), "free slot {f} has no page");
+        }
+    }
+
+    /// WR-01 of the review: after many puts, hits and evictions, the slot
+    /// list does not grow past the pages that the limit holds (the free slots
+    /// are used again), and its links agree with the map.
+    #[test]
+    fn the_slots_are_used_again_and_stay_linked() {
+        let c = PageCache::new(40);
+        for round in 0..500u64 {
+            let off = (round * 7) % 23;
+            put(&c, off, 1 + (round as usize % 4) * 3);
+            if round % 3 == 0 {
+                let _ = has(&c, (round * 5) % 23);
+            }
+            check_slots(&c, 40);
+        }
+    }
+
+    /// IN-03 of the review: a put of another page (another hash and length)
+    /// at a kept offset replaces the old page and its byte count.
+    #[test]
+    fn a_new_page_at_a_kept_offset_replaces_the_old_one() {
+        let c = PageCache::new(30);
+        put(&c, 1, 10);
+        c.put(1, [7; 16], Arc::new(vec![7; 15]));
+        assert!(c.get(1, &[7; 16]).is_some_and(|p| p.len() == 15), "the new page is kept");
+        assert!(!has(&c, 1), "the old hash is a miss");
+        assert_eq!(c.bytes(), 15);
+        check_slots(&c, 30);
     }
 
     /// A second put of a kept offset (two threads that missed the same page)

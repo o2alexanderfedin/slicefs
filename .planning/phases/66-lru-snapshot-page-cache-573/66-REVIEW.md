@@ -12,7 +12,7 @@ findings:
   info: 4
   total: 6
   necessity: 1
-status: issues_found
+status: resolved
 ---
 
 # Phase 66: Code Review Report
@@ -119,3 +119,13 @@ D-02 lets the planner copy the code. But a later fix in one copy (for example th
 _Reviewed: 2026-12-23T04:30:00Z_
 _Reviewer: Claude (gsd-code-reviewer)_
 _Depth: standard_
+
+
+## Resolution (2026-12-23)
+
+- WR-01: fixed. `check_slots` asserts used+free = slots, slots <= pages of the limit, the links, the map and the bytes; `the_slots_are_used_again_and_stay_linked` runs 500 puts/hits. Without `free.push(i)` the test fails (checked).
+- WR-02: fixed. `remove` uses `.expect("a used slot has a page")`, as `index.rs` does.
+- IN-01: kept (D-02 allows a copy; key and page types differ).
+- IN-02: kept; the LRU checks (`at_dict == 1`, `too_soon == 0`) are the tests, the FIFO numbers are history.
+- IN-03: fixed. `a_new_page_at_a_kept_offset_replaces_the_old_one`.
+- IN-04: fixed. The comments in `snap_file.rs` and `snapshot.rs` say the lock covers the map and the use order, and no read.
