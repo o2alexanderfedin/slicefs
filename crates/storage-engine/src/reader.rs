@@ -704,10 +704,11 @@ pub(crate) fn read_located_into(
         let mut gone: Vec<(PackName, Vec<usize>)> = Vec::new();
         // The ids whose copy was bad, and that pack.
         let mut bad: Vec<(usize, PackName)> = Vec::new();
+        let mut pending = start_reads(store, &places, limit, each, left);
         for (pack, at) in places {
             let mut join = Join { limit, each, left: &mut left };
             let mut failed = Vec::new();
-            if !read_pack_into(store, pack, &at, ids, &mut join, &mut ext, &mut out, &mut dec, &mut failed)? {
+            if !read_pack_into(store, pack, &at, ids, &mut join, &mut ext, &mut out, &mut dec, &mut failed, pending.remove(&pack))? {
                 gone.push((pack, at.into_iter().map(|(_, i)| i).collect()));
             }
             bad.extend(failed.into_iter().map(|i| (i, pack)));
@@ -831,6 +832,58 @@ struct Extent {
 /// next put, and reads another copy (#719).
 pub(crate) const READS_OF_A_COPY: usize = 2;
 
+// Planning and execution use exactly the same gap accounting.
+fn run(at: &[(Loc, usize)], from: usize, join: &mut Join<'_>) -> (u64, usize, usize) {
+        let first = u64::from(at[from].0.off);
+        let mut end = at[from].0.end();
+        let mut to = from + 1;
+        while to < at.len() {
+            let l = &at[to].0;
+            let gap = u64::from(l.off).saturating_sub(end);
+            // A repeated id (the same place) adds no byte to the read.
+            if l.end() > end && (gap > join.each.min(*join.left) || l.end() - first > join.limit) {
+                break;
+            }
+            *join.left -= gap;
+            end = end.max(l.end());
+            to += 1;
+        }
+        (first, (end - first) as usize, to)
+}
+
+type PendingRead = crate::tasks::Ticket<storage::Result<Vec<u8>>>;
+
+// Start only the first extent of each additional pack. The owner reads the
+// first pack and verifies all results in the original order. A missing pack
+// never starts a second range. The ordinary retry still bypasses the ticket.
+fn start_reads(store: &Store, places: &BTreeMap<PackName, Vec<(Loc, usize)>>, limit: u64, each: u64, mut left: u64)
+    -> BTreeMap<PackName, PendingRead>
+{
+    let mut pending = BTreeMap::new();
+    if places.len() < 2 || store.t.parallel < 2 || !crate::tasks::enabled() {
+        return pending;
+    }
+    for (i, (&pack, at)) in places.iter().take(store.t.parallel.min(32)).enumerate() {
+        let mut join = Join { limit, each, left: &mut left };
+        let mut from = 0;
+        while from < at.len() {
+            let (first, len, to) = run(at, from, &mut join);
+            if i > 0 && from == 0 && len <= 2 << 20 {
+                let s = store.clone();
+                let Some(task) = crate::tasks::READ.submit(len, move || {
+                    let mut bytes = vec![0; len];
+                    let n = s.again(|| s.packs.read(pack, first, &mut bytes))?;
+                    bytes.truncate(n);
+                    Ok::<_, storage::StoreError>(bytes)
+                }) else { return pending };
+                pending.insert(pack, task);
+            }
+            from = to;
+        }
+    }
+    pending
+}
+
 /// Reads objects of one pack into the extent buffer of the round. A read
 /// joins the next object when the gap before it fits in the join rule and
 /// the read stays at most `join.limit` bytes. False: the pack is gone. An
@@ -848,24 +901,11 @@ fn read_pack_into(
     out: &mut Fetching,
     dec: &mut Decode,
     bad: &mut Vec<usize>,
+    mut pending: Option<PendingRead>,
 ) -> Result<bool> {
     let mut from = 0;
     while from < at.len() {
-        let first = u64::from(at[from].0.off);
-        let mut end = at[from].0.end();
-        let mut to = from + 1;
-        while to < at.len() {
-            let l = &at[to].0;
-            let gap = u64::from(l.off).saturating_sub(end);
-            // A repeated id (the same place) adds no byte to the read.
-            if l.end() > end && (gap > join.each.min(*join.left) || l.end() - first > join.limit) {
-                break;
-            }
-            *join.left -= gap;
-            end = end.max(l.end());
-            to += 1;
-        }
-        let len = (end - first) as usize;
+        let (first, len, to) = run(at, from, join);
         // One wrong read is no damage.
         let mut left: Vec<&(Loc, usize)> = at[from..to].iter().collect();
         for _ in 0..READS_OF_A_COPY {
@@ -873,7 +913,17 @@ fn read_pack_into(
             // keeps its own checked bytes, which do not change.
             let base = ext.buf.len();
             let area = ext.buf.area(len);
-            let n = match store.again(|| store.packs.read(pack, first, area)) {
+            let read = match pending.take() {
+                Some(task) => {
+                    let (data, _charge) = task.take();
+                    data.map(|bytes| {
+                        area[..bytes.len()].copy_from_slice(&bytes);
+                        bytes.len()
+                    })
+                }
+                None => store.again(|| store.packs.read(pack, first, area)),
+            };
+            let n = match read {
                 Err(e) if e.kind == ErrorKind::NotFound => return Ok(false),
                 r => r?,
             };
