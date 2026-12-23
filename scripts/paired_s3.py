@@ -65,7 +65,7 @@ if not __debug__:
 endpoint = "http://127.0.0.1:19000"
 bucket = "slicefs-test"
 client = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1",
-                      config=Config(s3={"addressing_style":"path_style"},signature_version="s3v4",
+                      config=Config(s3={"addressing_style":"path"},signature_version="s3v4",
                                     request_checksum_calculation="when_required",
                                     response_checksum_validation="when_required"))
 client.create_bucket(Bucket=bucket)
