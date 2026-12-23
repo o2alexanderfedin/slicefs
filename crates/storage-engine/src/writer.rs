@@ -1357,11 +1357,13 @@ impl Writer {
         for &i in &misses[..local] {
             let data = &block[ranges[i].clone()];
             let z = pack::compress(&self.store.codecs, data, level);
+            self.check_upload_error()?;
             self.accept_chunk(ids[i], data, false, z.as_deref())?;
         }
         if let Some(task) = helper {
             let (results, _charge) = task.take();
             for (&i, z) in misses[split..].iter().zip(results) {
+                self.check_upload_error()?;
                 self.accept_chunk(ids[i], &block[ranges[i].clone()], false, z.as_deref())?;
             }
         }
@@ -1400,7 +1402,6 @@ impl Writer {
     }
 
     fn accept_chunk(&self, id: ObjectId, data: &[u8], node: bool, z: Option<&[u8]>) -> Result<()> {
-        self.check_upload_error()?;
         let (stored, kind) = match z {
             Some(z) => (z, 1),
             None => (data, 0),
@@ -1412,7 +1413,7 @@ impl Writer {
             n if n < t.small_object_max => Class::Small,
             _ => Class::Ordinary,
         };
-        self.store_in(class, id, stored, data.len() as u32, kind, true)
+        self.store_in(class, id, stored, data.len() as u32, kind, true, crate::tasks::enabled())
     }
 
     /// The object is in a pack of the dedup map, of a base snapshot or of the
@@ -1864,13 +1865,13 @@ impl Writer {
         kind: u8,
         dedup: bool,
     ) -> Result<()> {
-        self.store_in(Class::Ordinary, id, stored, raw, kind, dedup)
+        self.store_in(Class::Ordinary, id, stored, raw, kind, dedup, false)
     }
 
     /// Adds stored bytes to the open pack of `class`, or to a sealed pack of
-    /// its own for a large object. A full pack is uploaded here, with no lock
-    /// held. The error of that upload is the error of this call, but the
-    /// object stays and the pack waits for the next `flush`.
+    /// its own for a large object. Only foreground puts may hand off
+    /// multi-object packs. Background errors go through the flush fence.
+    #[allow(clippy::too_many_arguments, reason = "object location and upload policy")]
     fn store_in(
         &self,
         class: Class,
@@ -1879,6 +1880,7 @@ impl Writer {
         raw: u32,
         kind: u8,
         dedup: bool,
+        handoff: bool,
     ) -> Result<()> {
         let t = &self.store.t;
         let limit = match class {
@@ -1972,7 +1974,7 @@ impl Writer {
                 // Reuse the existing flight sequence, error latch, panic
                 // recovery and flush fence. The additional lease also covers
                 // a retry copy with a fresh origin after an ambiguous PUT.
-                job = if t.background_uploads && crate::tasks::enabled()
+                job = if t.background_uploads && handoff
                     && let Some(charge) = crate::tasks::upload(sealed.data.capacity().saturating_add(sealed.data.len()))
                 {
                     sealed._charge = Some(charge);
