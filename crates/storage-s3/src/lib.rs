@@ -19,6 +19,7 @@
 mod answer;
 pub mod clock;
 mod shared;
+mod windows;
 
 use answer::{failed, Failed, Why};
 pub use clock::TokioClock;
@@ -109,6 +110,7 @@ pub struct S3Store {
     /// Random bytes of this handle, for the marks.
     nonce: [u8; 16],
     marks: AtomicU64,
+    windows: windows::Windows,
 }
 
 /// HTTP and TLS: one client for the store and for the login chain, and if it
@@ -404,6 +406,7 @@ impl S3Store {
             page: c.page,
             nonce,
             marks: AtomicU64::new(0),
+            windows: windows::Windows::default(),
         })
     }
 
