@@ -284,7 +284,3 @@ writer.
 - Version 1 has no extended attributes and no socket entries.
 - A writable mount refuses a new name that is not UTF-8 (#555). A tag mount
   and `mount --tar` read such names.
-- The page cache of a snapshot object drops the oldest page first (FIFO,
-  first in, first out). A lookup in a large snapshot object can thus read a
-  page again, for example the dictionary page. On S3 each such read is one
-  more GET (#573).

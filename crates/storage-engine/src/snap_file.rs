@@ -22,7 +22,7 @@
 use crate::error::{Result, corrupt};
 use crate::snapshot::SnapshotReader;
 use crate::store::Store;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::{Scratch, SnapName, TempScratch};
@@ -44,17 +44,102 @@ fn first_read(len: u64) -> u64 {
 pub(crate) type SnapRead = Box<dyn Fn(u64, &mut [u8]) -> Result<()> + Send + Sync>;
 
 /// The pages of one object after their check and unpack, by offset, up to a
-/// byte limit. The oldest page goes first when a new one does not fit.
+/// byte limit. The page used least recently goes first when a new one does
+/// not fit (#573): a page that every lookup uses, such as the dictionary
+/// page, stays. The use order is a list in a slab, as in the page cache of
+/// the index (#496), so a hit takes one lock, one hash lookup and a few
+/// index writes.
 pub(crate) struct PageCache {
     max: usize,
     kept: Mutex<Kept>,
 }
 
-#[derive(Default)]
+/// No slot.
+const NIL: usize = usize::MAX;
+
+/// A kept page and its place in the use order.
+struct Slot {
+    off: u64,
+    hash: [u8; 16],
+    /// None when the slot is free.
+    page: Option<Arc<Vec<u8>>>,
+    /// The slot used before this one.
+    prev: usize,
+    /// The slot used after this one.
+    next: usize,
+}
+
+/// The pages, and their use order as a list through the slots. The slots
+/// are at most the pages that the limit holds at one time.
 struct Kept {
-    pages: HashMap<u64, ([u8; 16], Arc<Vec<u8>>)>,
-    order: VecDeque<u64>,
+    map: HashMap<u64, usize>,
+    slots: Vec<Slot>,
+    /// The free slots.
+    free: Vec<usize>,
+    /// The slot used least recently.
+    head: usize,
+    /// The slot used last.
+    tail: usize,
     bytes: usize,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Kept { map: HashMap::new(), slots: Vec::new(), free: Vec::new(), head: NIL, tail: NIL, bytes: 0 }
+    }
+}
+
+impl Kept {
+    /// Takes a slot out of the use order.
+    fn unlink(&mut self, i: usize) {
+        let (prev, next) = (self.slots[i].prev, self.slots[i].next);
+        match prev {
+            NIL => self.head = next,
+            p => self.slots[p].next = next,
+        }
+        match next {
+            NIL => self.tail = prev,
+            n => self.slots[n].prev = prev,
+        }
+    }
+
+    /// Puts a slot at the end of the use order.
+    fn push_back(&mut self, i: usize) {
+        self.slots[i].prev = self.tail;
+        self.slots[i].next = NIL;
+        match self.tail {
+            NIL => self.head = i,
+            t => self.slots[t].next = i,
+        }
+        self.tail = i;
+    }
+
+    fn insert(&mut self, off: u64, hash: [u8; 16], page: Arc<Vec<u8>>) {
+        self.bytes += page.len();
+        let slot = Slot { off, hash, page: Some(page), prev: NIL, next: NIL };
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.slots[i] = slot;
+                i
+            }
+            None => {
+                self.slots.push(slot);
+                self.slots.len() - 1
+            }
+        };
+        self.push_back(i);
+        self.map.insert(off, i);
+    }
+
+    fn remove(&mut self, off: u64) {
+        if let Some(i) = self.map.remove(&off) {
+            self.unlink(i);
+            if let Some(page) = self.slots[i].page.take() {
+                self.bytes -= page.len();
+            }
+            self.free.push(i);
+        }
+    }
 }
 
 impl PageCache {
@@ -66,32 +151,41 @@ impl PageCache {
         self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The page at `off` whose index entry has the hash `hash`.
+    /// The page at `off` whose index entry has the hash `hash`. A hit makes
+    /// the page the one used last; a page with another hash is a miss and
+    /// keeps its place.
     pub(crate) fn get(&self, off: u64, hash: &[u8; 16]) -> Option<Arc<Vec<u8>>> {
-        let kept = self.lock();
-        let (h, page) = kept.pages.get(&off)?;
-        (h == hash).then(|| Arc::clone(page))
+        let mut kept = self.lock();
+        let i = *kept.map.get(&off)?;
+        if kept.slots[i].hash != *hash {
+            return None;
+        }
+        if kept.tail != i {
+            kept.unlink(i);
+            kept.push_back(i);
+        }
+        kept.slots[i].page.clone()
     }
 
-    /// Keeps a page. A page longer than the limit is not kept.
+    /// Keeps a page as the one used last, after the pages used least
+    /// recently make room. A page longer than the limit is not kept. A page
+    /// at a kept offset (two threads that missed it) takes its place.
     pub(crate) fn put(&self, off: u64, hash: [u8; 16], page: Arc<Vec<u8>>) {
-        let n = page.len();
-        if n > self.max {
+        if page.len() > self.max {
             return;
         }
         let mut kept = self.lock();
-        if kept.pages.contains_key(&off) {
-            return;
-        }
-        while kept.bytes + n > self.max {
-            let Some(old) = kept.order.pop_front() else { break };
-            if let Some((_, p)) = kept.pages.remove(&old) {
-                kept.bytes -= p.len();
+        kept.remove(off);
+        // Room first, so the slots are at most the pages of the limit.
+        while kept.bytes + page.len() > self.max {
+            let old = kept.head;
+            if old == NIL {
+                break;
             }
+            let o = kept.slots[old].off;
+            kept.remove(o);
         }
-        kept.pages.insert(off, (hash, page));
-        kept.order.push_back(off);
-        kept.bytes += n;
+        kept.insert(off, hash, page);
     }
 
     /// The bytes of the kept pages.
