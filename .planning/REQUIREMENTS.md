@@ -56,8 +56,8 @@
 | SNAPC-02 | Phase 66 | Complete |
 
 **Coverage:**
-- v2.9 requirements: 10 total
-- Mapped to phases: 10
+- v2.9 requirements: 12 total
+- Mapped to phases: 12
 - Unmapped: 0 ✓
 
 ---
