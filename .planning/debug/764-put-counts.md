@@ -11,12 +11,12 @@ hypothesis: CONFIRMED (see reasoning_checkpoint)
 next_action: human verify (CI of a PR with f8ec35f8); then archive to resolved/ and add the knowledge-base entry
 
 reasoning_checkpoint:
-  hypothesis: "The counted call itself writes the pack-list objects of its commit (D-10): one page per run of keys up to a cut key, plus an index when there is more than one page. A cut is a pack key whose last 4 bytes are 0 under mask 4095, and a pack key is the hash of the pack, whose tail holds the random writer id. So the page count, and the puts, change from run to run. Test 1 (root create, 3-pack list of a new branch) got 2 pages + index = +2 puts at about 1/2048 per root create; test 2 (first commit after the snapshot commit of the tag rewrites every page of a 6,001-pack list) has 1 + Poisson(1.47) pages, puts > 8 at about 1.5 %."
+  hypothesis: "The counted call itself writes the pack-list objects of its commit (D-10): one page per run of keys up to a cut key, plus an index when there is more than one page. A cut is a pack key whose last 4 bytes are 0 under mask 4095, and a pack key is the hash of the pack, whose tail holds the random writer id. So the page count, and the puts, change from run to run. Test 1 (root create, 2-pack list of a new branch: its new pack and one old pack) got 2 pages + index = +2 puts at about 1/4096 per root create (about 1/2048 per test run); test 2 (first commit after the snapshot commit of the tag rewrites every page of a 6,001-pack list) has 1 + Poisson(1.47) pages, puts > 8 at about 1.5 %."
   confirming_evidence:
     - "trace: every counted put is on the test thread; the variable puts are snap_write role 2 (page) and role 1 (index)"
     - "200 runs of test 2: puts histogram matches 2 + P + (P>1) with P-1 ~ Poisson(packs/4096) at both sizes; never 4; 3/200 fail"
     - "test 1 with cut_one_in = 2: puts 3 or 5 at each size, the CI signature (5 vs 3) in 2 of 4 runs; extra puts role 2 + role 1"
-    - "200 runs of test 2 under load (16 parallel + 16 busy loops): 1,728 counted puts, 0 from another thread"
+    - "traced runs under load (16 parallel + 16 busy loops): 1,728 (test 2) + 252 + 96 (test 1) = 2,076 counted puts, 0 from another thread"
   falsification_test: "a counted put from a thread other than the test thread, or a run where puts != 2 + objects of the new commit's pack list"
   fix_rationale: "the extra puts are a legitimate part of the call (the commit must write its list); their number is a function of the random keys, so the test must compute it from the list (commit_objects) and assert the identity, not a fixed bound or equality across stores"
   blind_spots: "the root create CI failure was not reproduced at the default cut (rate about 1 in 1,000 runs); reproduced only with cut_one_in = 2"
@@ -82,11 +82,27 @@ started: seen 2026-12-22 and 2026-12-23 in CI
   found: 32 of 32 root creates puts 3; the list always has 2 packs (the new pack of ~564 B and one old pack: 1,138 B at 100 files, 131,071 B at 5,000 files, the tree nodes of the seed); 0 of 96 counted puts from another thread
   implication: only the first of the 2 keys can cut: about 1/4096 per root create, about 1/2048 per test run
 
+- timestamp: 2026-12-22
+  checked: first default-cut load run of the fixed test 1 (filter `root_create`: 3 tests in each of 16 processes, plus 16 busy loops)
+  found: 16 of 16 exit=124: the harness limit of 280 s (timeout in run_one.sh) killed them; no assertion failed (no panic in any log); both sizes had printed list_objects=1
+  implication: an overload of the harness, not a test failure; the rerun with the flat test only passed 16 of 16
+
+- timestamp: 2026-12-22
+  checked: fixed test 2, 200 runs under load
+  found: 200 of 200 pass; two runs had puts 9 and 11 at others=5000 (the old `puts <= 8` fails these) and passed
+  implication: the fix holds on the cases that failed before, not only by chance of 200 green runs
+
 ## Resolution
 
 root_cause: "the number of pack-list objects (D-10) that a commit writes depends on the random pack keys (writer id in the pack tail), and both tests assert a fixed count (test 1: equal puts at two stores; test 2: puts <= 8)"
 fix: "both tests assert the exact identity puts == 1 pack + 1 store-index delta + the objects of the pack list of the new commit (pack_list::commit_objects, read after the count window); test 1 compares puts minus the list objects across sizes and the list packs across sizes; two deterministic variants with cut_one_in = 1 (multi-page lists on every run)"
-verification: "test 2 fixed: 200/200 pass under load (old: 3/200 unloaded, 2/200 loaded fail); test 1 fixed with cut_one_in = 2 under load: 32/32 pass where 15/32 would fail the old equality (old code: 2/4 and 16/32 fail); new variants pass; test 1 fixed at the default cut under load: 16/16 pass; full test files pass (4 + 18); clippy -D warnings clean on both crates. Not verified: test 1 at the default cut in the multi-page case (about 1 run in 2,000); covered by the cut_one_in = 2 runs and the cut_one_in = 1 variant"
-commit: f8ec35f8
+verification:
+  target_test: { result: pass, note: "test 2: 200/200 under load, incl. puts 9 and 11; test 1 at cut_one_in = 2 under load: 32/32, 15 of them fail the old equality; test 1 at the default cut under load: 16/16; the multi-page case of test 1 at the default cut (about 1 run in 2,000) was not reproduced" }
+  mutation_check: { result: pass, note: "Stryker does not apply (Rust, no cargo-mutants installed); manual mutant at the fix site (2 + list -> 2 + 1) in first_commit_puts_are_the_node_the_delta_and_the_list fails deterministically", mutant_killed: true }
+  no_op_deletion: { result: pass, deletion_justified_by_rca: true, note: "the bound puts <= 8 and the cross-size equality of puts are replaced by a stricter exact identity; nothing is removed from product code" }
+  adjacent_tests: { result: pass, suites_run: [crates/slicefs/tests/branch_open_gets.rs (4), crates/storage-engine/tests/store_index_writer.rs (18), clippy -D warnings on storage-engine and slicefs tests] }
+  revert_and_reconfirm: { result: pass, bug_returned_on_revert: true, fixed_on_reapply: true, note: "old assertions: test 2 3/200 and 2/200 fail; test 1 at cut_one_in = 2: 2/4 and 16/32 fail; old bound on the new cut_one_in = 1 variant: fails (puts 25 > 8); new code: 0 fail in all of these" }
+  guardrail_verdict: accepted
+commit: f8ec35f8 (fix), plus a wording commit
 oracle_type: specified (exact put identity derived from the D-10 list format)
 files_changed: [crates/slicefs/tests/branch_open_gets.rs, crates/storage-engine/tests/store_index_writer.rs]
