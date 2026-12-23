@@ -43,7 +43,8 @@ use std::io::{self, Read};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use crate::disk::Stages;
 
 /// The bytes of a version, before its value.
 const VERSION: usize = 24;
@@ -62,16 +63,21 @@ const OPEN_PACKS: usize = 64;
 /// path). A handle that nobody uses any more leaves the map at the next call.
 static HANDLES: Mutex<Option<HashMap<PathBuf, Weak<SharedDir>>>> = Mutex::new(None);
 
+struct Cached {
+    file: Arc<File>,
+    used: AtomicUsize,
+}
+
 /// The store of a directory.
 pub struct SharedDir {
     dir: PathBuf,
     /// The last sync failed. Nobody knows what is durable.
     broken: AtomicBool,
-    /// The threads of this process write packs one at a time.
-    packs: Mutex<()>,
-    /// The open pack files, the last used one at the end. A pack never changes,
-    /// so an open file stays right until the pack is removed.
-    open: Mutex<Vec<(PackKey, Arc<File>)>>,
+    /// Private file staging is bounded. Publication still takes lock-pack.
+    packs: Stages,
+    open: RwLock<HashMap<PackKey, Cached>>,
+    opening: [Mutex<()>; 16],
+    invalidations: AtomicUsize,
     /// The calls of [`SharedDir::pack_file`]: each [`OPEN_PACKS`]th one looks
     /// for open files of removed packs.
     uses: AtomicUsize,
@@ -146,8 +152,10 @@ impl SharedDir {
         Ok(SharedDir {
             dir: dir.to_path_buf(),
             broken: AtomicBool::new(false),
-            packs: Mutex::new(()),
-            open: Mutex::new(Vec::new()),
+            packs: Stages::configured(),
+            open: RwLock::new(HashMap::with_capacity(OPEN_PACKS)),
+            opening: std::array::from_fn(|_| Mutex::new(())),
+            invalidations: AtomicUsize::new(0),
             uses: AtomicUsize::new(0),
             sync,
             mode,
@@ -195,25 +203,36 @@ impl SharedDir {
         [last, new]
     }
 
-    /// The open file of a pack. It can have its final name between two looks.
-    ///
-    /// A pack that another handle removed (another process: `slicefs gc`) stays
-    /// on the disk while a file of it is open here. So each [`OPEN_PACKS`]th
-    /// call, and each open of a new file, closes the cached files of packs
-    /// that have no name any more ([`SharedDir::close_removed`]).
+    /// Peak simultaneous pack writes, peak admitted payload bytes, and the
+    /// count of admissions that waited since this handle opened.
+    pub fn pack_write_stats(&self) -> (usize, usize, u64) {
+        self.packs.stats()
+    }
+
+    fn cached(&self, key: PackKey, stamp: usize) -> Option<Arc<File>> {
+        let open = self.open.read().unwrap_or_else(|e| e.into_inner());
+        let entry = open.get(&key)?;
+        entry.used.fetch_max(stamp, Ordering::Relaxed);
+        Some(entry.file.clone())
+    }
+
+    /// Hits share a read lock. Only an actual miss takes an open stripe.
+    /// A miss and every 64th call still check for external unlinks.
     fn pack_file(&self, name: PackKey) -> io::Result<Arc<File>> {
-        if self.uses.fetch_add(1, Ordering::Relaxed) % OPEN_PACKS == OPEN_PACKS - 1 {
+        let stamp = self.uses.fetch_add(1, Ordering::Relaxed);
+        let periodic = stamp % OPEN_PACKS == OPEN_PACKS - 1;
+        if periodic {
             self.close_removed();
         }
-        {
-            let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(at) = open.iter().position(|(n, _)| *n == name) {
-                let used = open.remove(at);
-                let file = used.1.clone();
-                open.push(used);
-                return Ok(file);
-            }
+        if let Some(file) = self.cached(name, stamp) {
+            return Ok(file);
         }
+        let stripe = usize::from(name.0[1]) % self.opening.len();
+        let _opening = self.opening[stripe].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(file) = self.cached(name, stamp) {
+            return Ok(file);
+        }
+        let epoch = self.invalidations.load(Ordering::Acquire);
         let [last, new] = self.paths(name);
         let mut file = File::open(&last);
         for other in [&new, &last] {
@@ -222,31 +241,66 @@ impl SharedDir {
             }
         }
         let file = Arc::new(file?);
-        self.close_removed();
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        // Another thread can have opened it meanwhile.
-        if let Some((_, other)) = open.iter().find(|(n, _)| *n == name) {
-            return Ok(other.clone());
+        if !periodic {
+            self.close_removed();
         }
-        if open.len() >= OPEN_PACKS {
-            open.remove(0);
+        let mut open = self.open.write().unwrap_or_else(|e| e.into_inner());
+        // A same-handle remove may have finished both forget calls during
+        // the open. The in-flight reader can finish but must not repin it.
+        if self.invalidations.load(Ordering::Acquire) != epoch {
+            return Ok(file);
         }
-        open.push((name, file.clone()));
+        let victim = if open.len() >= OPEN_PACKS {
+            let oldest = open.iter().min_by_key(|(_, e)| e.used.load(Ordering::Relaxed))
+                .map(|(key, _)| *key).expect("full descriptor cache");
+            open.remove(&oldest)
+        } else {
+            None
+        };
+        open.insert(name, Cached { file: file.clone(), used: AtomicUsize::new(stamp) });
+        drop(open);
+        drop(victim);
         Ok(file)
     }
 
-    /// Closes the cached files of packs that have no name in the directory any
-    /// more (a link count of 0): their disk space is free when the last file is
-    /// closed. A file that cannot be looked at is closed too.
+    /// Take weak references so a scan never pins a whole discarded cache.
+    /// Only remove the exact descriptor checked, even if its key was reused.
     fn close_removed(&self) {
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        open.retain(|(_, f)| f.metadata().is_ok_and(|m| m.nlink() > 0));
+        let mut check: Vec<_> = {
+            let open = self.open.read().unwrap_or_else(|e| e.into_inner());
+            open.iter().map(|(&key, e)| (key, Arc::downgrade(&e.file))).collect()
+        };
+        check.retain(|(_, weak)| weak.upgrade().is_some_and(|file| {
+            !file.metadata().is_ok_and(|m| m.nlink() > 0)
+        }));
+        if check.is_empty() {
+            return;
+        }
+        let mut retired = Vec::with_capacity(check.len());
+        let mut open = self.open.write().unwrap_or_else(|e| e.into_inner());
+        for (key, checked) in check {
+            if open.get(&key).is_some_and(|e| Weak::ptr_eq(&checked, &Arc::downgrade(&e.file))) {
+                retired.push(open.remove(&key));
+            }
+        }
+        drop(open);
+        drop(retired);
     }
 
-    /// Closes the files of packs, for a pack that is removed or written again.
     fn forget(&self, names: &[PackKey]) {
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        open.retain(|(n, _)| !names.contains(n));
+        if names.is_empty() {
+            return;
+        }
+        let mut retired = Vec::with_capacity(names.len().min(OPEN_PACKS));
+        let mut open = self.open.write().unwrap_or_else(|e| e.into_inner());
+        self.invalidations.fetch_add(1, Ordering::Release);
+        for key in names {
+            if let Some(entry) = open.remove(key) {
+                retired.push(entry);
+            }
+        }
+        drop(open);
+        drop(retired);
     }
 
     /// Makes a `<h2>` directory of `pack` or `snap`. Its name is durable
@@ -325,21 +379,34 @@ impl SharedDir {
         synced.map_err(|e| StoreError::with(ErrorKind::Ambiguous, op, e))
     }
 
+    fn check_pack_health(&self) -> io::Result<()> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(io::Error::other("an earlier sync failed; open again"));
+        }
+        Ok(())
+    }
+
     /// Writes a pack once: a key that is there already gives `AlreadyExists`
     /// and changes nothing.
     fn write_pack(&self, key: PackKey, data: &[u8]) -> io::Result<()> {
-        let _turn = self.packs.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = self.packs.enter(data.len());
+        self.check_pack_health()?;
         let [last, new] = self.paths(key);
         let dir = last.parent().expect("pack/<h2>").to_path_buf();
         let part = self.dir.join("temp").join(format!("{key}{PART}"));
         let file = new_locked(&part)?;
+        let mut owns_part = true;
         let moved = (|| {
             file.write_all_at(data, 0)?;
             self.synced(&file)?;
             // One writer at a time looks for the key, moves the pack and syncs
             // the directory, also between processes.
             let _lock = self.lock("pack")?;
-            for path in [&last, &new] {
+            // A peer could have failed a sync while we staged this pack.
+            self.check_pack_health()?;
+            // Older writers may rename .new to final after releasing the
+            // lock. Look at .new first so the key cannot slip between checks.
+            for path in [&new, &last] {
                 match fs::symlink_metadata(path) {
                     Err(e) if missing(&e) => {}
                     Err(e) => return Err(e),
@@ -348,17 +415,19 @@ impl SharedDir {
             }
             self.make_sub(&dir)?;
             fs::rename(&part, &new)?;
-            self.sync_dir(&dir)
+            // A second writer may now own a fresh .part at the old path.
+            owns_part = false;
+            self.sync_dir(&dir)?;
+            // Not synced. A lost final rename leaves a durable .new.
+            fs::rename(&new, &last)
         })();
-        if moved.is_err() {
+        if moved.is_err() && owns_part {
             match fs::remove_file(&part) {
                 Err(e) if !missing(&e) => return Err(e),
                 _ => {}
             }
         }
-        moved?;
-        // Not synced. When it is lost, the pack still is there as `.new`.
-        fs::rename(&new, &last)
+        moved
     }
 
     fn value(&self, space: Space, key: &str) -> PathBuf {
@@ -748,6 +817,125 @@ mod tests {
     }
 
     #[test]
+    fn cold_readers_share_a_descriptor_and_unlink_does_not_break_a_live_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SharedDir::with_sync(dir.path(), |_| Ok(())).unwrap();
+        let p = name(7, 4);
+        store.write(p, b"test").unwrap();
+        let start = std::sync::Barrier::new(8);
+        let files = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                start.wait();
+                store.pack_file(p.key).unwrap()
+            })).collect();
+            readers.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert!(files.iter().all(|f| Arc::ptr_eq(f, &files[0])));
+        SharedPacks::remove(&store, &[p]).unwrap();
+        assert_eq!(store.pack_file(p.key).unwrap_err().kind(), io::ErrorKind::NotFound);
+        let mut data = [0; 4];
+        files[0].read_exact_at(&mut data, 0).unwrap();
+        assert_eq!(&data, b"test");
+    }
+
+    #[test]
+    fn cache_retains_recently_used_descriptors_when_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SharedDir::with_sync(dir.path(), |_| Ok(())).unwrap();
+        for n in 0..=OPEN_PACKS as u64 {
+            store.write(name(n, 1), &[1]).unwrap();
+        }
+        for n in 0..OPEN_PACKS as u64 {
+            store.pack_file(name(n, 1).key).unwrap();
+        }
+        store.pack_file(name(0, 1).key).unwrap();
+        store.pack_file(name(OPEN_PACKS as u64, 1).key).unwrap();
+        let open = store.open.read().unwrap();
+        assert!(open.contains_key(&name(0, 1).key));
+        assert!(!open.contains_key(&name(1, 1).key));
+        assert_eq!(open.len(), OPEN_PACKS);
+    }
+
+    // Pause private file syncs without ever holding the publication lock.
+    // Only the workers in this test install a hook.
+    #[test]
+    fn two_stages_overlap_and_a_failed_peer_blocks_publication() {
+        use std::cell::RefCell;
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        type Pause = (Sender<()>, Receiver<bool>);
+        thread_local! { static PAUSE: RefCell<Option<Pause>> = const { RefCell::new(None) }; }
+        fn sync(_: &File) -> io::Result<()> {
+            if let Some((ready, go)) = PAUSE.with(|p| p.borrow_mut().take()) {
+                ready.send(()).unwrap();
+                if !go.recv().unwrap_or(false) {
+                    return Err(io::Error::other("injected private sync failure"));
+                }
+            }
+            Ok(())
+        }
+        for fail in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = SharedDir::with_sync(dir.path(), sync).unwrap();
+            store.packs = Stages::new(2, 8);
+            let store = &store;
+            std::thread::scope(|scope| {
+                let (ready, arrived) = channel();
+                let start = |i| {
+                    let (go, wait) = channel();
+                    let signal = ready.clone();
+                    let job = scope.spawn(move || {
+                        PAUSE.with(|p| *p.borrow_mut() = Some((signal, wait)));
+                        store.write(name(i, 4), b"data")
+                    });
+                    (go, job)
+                };
+                let (one, a) = start(1);
+                let (two, b) = start(2);
+                for _ in 0..2 {
+                    arrived.recv_timeout(std::time::Duration::from_secs(30)).expect("both stages must enter");
+                }
+                assert_eq!(store.pack_write_stats(), (2, 8, 0));
+                // GC cannot reclaim either live part.
+                SharedPacks::remove(store, &[]).unwrap();
+                assert_eq!(files(dir.path()), 2);
+                one.send(!fail).unwrap();
+                assert_eq!(a.join().unwrap().is_err(), fail);
+                two.send(true).unwrap();
+                assert_eq!(b.join().unwrap().is_err(), fail);
+            });
+            assert_eq!(files(dir.path()), if fail { 0 } else { 2 });
+            if !fail {
+                let mut found = all(store);
+                found.sort_unstable();
+                assert_eq!(found, [(1, true), (2, true)]);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_duplicate_key_never_overwrites_the_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SharedDir::with_sync(dir.path(), |_| Ok(())).unwrap();
+        store.packs = Stages::new(2, 8);
+        let p = name(12, 4);
+        let gate = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| { gate.wait(); store.write(p, b"aaaa") });
+            gate.wait();
+            let b = store.write(p, b"bbbb");
+            (a.join().unwrap(), b)
+        });
+        let mut out = [0; 4];
+        assert_eq!(store.read(p, 0, &mut out).unwrap(), 4);
+        match (a, b) {
+            (Ok(()), Err(e)) => { assert_eq!(e.kind, ErrorKind::AlreadyExists); assert_eq!(&out, b"aaaa"); }
+            (Err(e), Ok(())) => { assert_eq!(e.kind, ErrorKind::AlreadyExists); assert_eq!(&out, b"bbbb"); }
+            _ => panic!("expected one winner"),
+        }
+        assert_eq!(files(dir.path()), 1);
+    }
+
+    #[test]
     fn the_cache_of_open_files_stays_bounded_and_forgets_removed_packs() {
         let dir = tempfile::tempdir().unwrap();
         // No sync: each pack is in a new `<h2>` directory, and the cache does
@@ -757,12 +945,12 @@ mod tests {
         for n in &names {
             d.write(*n, &[9; 64]).unwrap();
             assert_eq!(d.read(*n, 0, &mut [0; 8]).unwrap(), 8);
-            assert!(d.open.lock().unwrap().len() <= OPEN_PACKS);
+            assert!(d.open.read().unwrap().len() <= OPEN_PACKS);
         }
-        assert_eq!(d.open.lock().unwrap().len(), OPEN_PACKS);
+        assert_eq!(d.open.read().unwrap().len(), OPEN_PACKS);
         let last = *names.last().unwrap();
         SharedPacks::remove(&d, &[last]).unwrap();
-        assert!(d.open.lock().unwrap().iter().all(|(n, _)| *n != last.key));
+        assert!(d.open.read().unwrap().iter().all(|(n, _)| *n != last.key));
     }
 
     /// WR-05 of the Phase 41 review: a pack that another handle (another
@@ -778,7 +966,7 @@ mod tests {
         }
         assert_eq!(here.read(gone, 0, &mut [0; 8]).unwrap(), 8);
         assert_eq!(here.read(other, 0, &mut [0; 8]).unwrap(), 8);
-        let cached = |d: &SharedDir, n: PackName| d.open.lock().unwrap().iter().any(|(m, _)| *m == n.key);
+        let cached = |d: &SharedDir, n: PackName| d.open.read().unwrap().iter().any(|(m, _)| *m == n.key);
         assert!(cached(&here, gone));
         SharedPacks::remove(&there, &[gone]).unwrap();
         // The open of a new file closes it.
