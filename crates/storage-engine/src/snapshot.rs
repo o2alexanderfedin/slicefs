@@ -1050,7 +1050,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
 
     /// Keeps the pages that lookups read, after their check and unpack, up to
     /// `bytes` in all. A lookup of a kept page reads nothing; the lock of the
-    /// cache covers only its map.
+    /// cache covers its map and its use order, and no read.
     pub fn with_cache(mut self, bytes: usize) -> Self {
         self.cache = Some(crate::snap_file::PageCache::new(bytes));
         self

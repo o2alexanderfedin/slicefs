@@ -674,8 +674,9 @@ has at most `Tuning::snapshot_whole_max` bytes (64 MiB by default). The
 reader opens a large object with one ranged GET. It reads no pack table of
 the commit (`decision one-get = snapshot-object`). It keeps the pages that
 it read in a page cache of `Tuning::snapshot_cache` bytes (64 MiB by
-default). It holds no lock over a backend read. The cache drops the oldest page first
-(FIFO), so a page that each lookup uses can be read again (#573).
+default). It holds no lock over a backend read. When the cache is full, it removes the page
+that was used least recently (LRU). Thus a page that each lookup uses, such as
+the dictionary page, stays in the cache (#573).
 
 A snapshot tag that `publish_from_with_snapshot` makes from a held plain
 commit (a commit with no snapshot object) obeys the same rule.

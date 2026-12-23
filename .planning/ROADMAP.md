@@ -281,8 +281,8 @@ Not released yet (tags only through `release.yml` on `main`, with an owner OK). 
 
 - [x] **Phase 63: GC exit code** - `slicefs gc` exits non-zero when its store-index step fails (1/1 plans) — completed 2026-12-22 (#755)
 - [x] **Phase 64: Unmount time limit at the first signal** - one stuck unmount cannot block the other mounts or the exit (3/3 plans) — completed 2026-12-22
-- [ ] **Phase 65: Release v2.8.0** - version, notes, merge to `main`, `release.yml`, formula, tell slicecache
-- [ ] **Phase 66: LRU snapshot page cache (#573)** - often-used snapshot pages stay in the cache; fewer backend reads (added 2026-12-22, after the release)
+- [x] **Phase 65: Release v2.8.0** - version, notes, merge to `main`, `release.yml`, formula, tell slicecache (1/1 plans) — completed 2026-12-23, v2.8.0 released (#762-#783)
+- [x] **Phase 66: LRU snapshot page cache (#573)** - often-used snapshot pages stay in the cache; fewer backend reads (added 2026-12-22, after the release) (1/1 plans) — completed 2026-12-23
 
 ### Phase 63: GC exit code
 
@@ -325,7 +325,9 @@ Plans:
   3. The formula and the README name v2.8.0 on `main` (REL-03).
   4. The slicecache session has the message (REL-04).
 **Plans**: 1/1 plans executed
-- [x] 65-01-PLAN.md
+
+Plans:
+- [x] 65-01-PLAN.md — v2.8.0 released (#762-#783)
 
 ### Phase 66: LRU snapshot page cache (#573)
 
@@ -335,7 +337,10 @@ Plans:
 **Success Criteria** (what must be TRUE):
   1. The snapshot page cache drops the least recently used page, not the oldest page; a `get` that hits a page makes it recent (SNAPC-01).
   2. A test that counts backend reads shows fewer re-reads of the dictionary page than FIFO for the 4-page cache case of plan 49-16 (about 1,900 of 11,816 reads were re-reads); the memory of the cache stays bounded by its page count (SNAPC-02).
-**Plans**: TBD
+**Plans**: 1/1 plans executed
+
+Plans:
+- [x] 66-01-PLAN.md — LRU `PageCache` of `SnapFile` (slab use-order list) and its unit tests, the per-offset read count of the 49-16 base with a 4-page cache
 
 ## Progress
 
@@ -351,4 +356,4 @@ Plans:
 | v2.6 Correctness, test quality and release publishing | 44-51 | 93 | Complete (releases v2.6.0, v2.6.1) | 2026-12-15 |
 | v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
 | v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (not released yet) | 2026-12-22 |
-| v2.9 Release v2.8 and two operator fixes | 63-66 | 4 | In progress | - |
+| v2.9 Release v2.8 and two operator fixes | 63-66 | 6 | In progress | - |

@@ -27,8 +27,8 @@
 
 ### LRU snapshot page cache (#573, added 2026-12-22)
 
-- [ ] **SNAPC-01**: The page cache of `SnapFile` (crates/storage-engine/src/snap_file.rs) drops the least recently used page; a hit makes a page recent. The cache keeps its page limit.
-- [ ] **SNAPC-02**: A test counts the backend reads and shows that an often-used page (the dictionary page) is not read again while lookups use it, in the 4-page cache case of plan 49-16.
+- [x] **SNAPC-01**: The page cache of `SnapFile` (crates/storage-engine/src/snap_file.rs) drops the least recently used page; a hit makes a page recent. The cache keeps its page limit.
+- [x] **SNAPC-02**: A test counts the backend reads and shows that an often-used page (the dictionary page) is not read again while lookups use it, in the 4-page cache case of plan 49-16.
 
 ## Out of Scope
 
@@ -52,8 +52,8 @@
 | REL-02 | Phase 65 | Pending |
 | REL-03 | Phase 65 | Pending |
 | REL-04 | Phase 65 | Pending |
-| SNAPC-01 | Phase 66 | Pending |
-| SNAPC-02 | Phase 66 | Pending |
+| SNAPC-01 | Phase 66 | Complete |
+| SNAPC-02 | Phase 66 | Complete |
 
 **Coverage:**
 - v2.9 requirements: 10 total
