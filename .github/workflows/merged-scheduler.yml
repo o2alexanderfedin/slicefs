@@ -1,0 +1,43 @@
+name: Merged scheduler WAL control
+on:
+  push:
+    branches: [bench/merged-scheduler-wal]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 7
+      - uses: actions/checkout@v4
+        with:
+          ref: 7dc79bd7bed30570badb79b5031939c09aa64222
+          path: baseline
+          persist-credentials: false
+      - name: Identify runner and FUSE
+        run: |
+          uname -sr
+          nproc
+          df -hT "$RUNNER_TEMP"
+          ls -l /dev/fuse
+          rustc --version
+          which fusermount3 || which fusermount
+      - name: Build release and measure
+        if: hashFiles('scripts/mixed_wal.py') != ''
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libfuse-dev pkg-config
+          git diff 8034ffc569b99c0eb0b867a9f228aac49c69d8eb 793aca748da826ab8610f1f4fb497056637ad3ca -- crates/metadata crates/storage-engine > "$RUNNER_TEMP/manifest.patch"
+          test -s "$RUNNER_TEMP/manifest.patch"
+          cp -a baseline candidate
+          (cd candidate && git apply "$RUNNER_TEMP/manifest.patch")
+          for build in baseline candidate; do
+            (cd "$build"
+             cargo build --release --locked -p slicefs-cli)
+          done
+          sha256sum candidate/target/release/slicefs baseline/target/release/slicefs
+          python3 -u scripts/mixed_wal.py candidate/release/slicefs "$RUNNER_TEMP" baseline/target/release/slicefs
