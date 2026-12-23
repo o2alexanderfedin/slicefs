@@ -239,6 +239,10 @@ impl SharedPacks for S3Store {
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> Result<usize> {
         let key = self.shared_pack(name);
         if storage_engine::tasks::enabled() && off < name.len && !buf.is_empty() {
+            if buf.len() == 38 {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| eprintln!("TRACE38 {}", std::backtrace::Backtrace::force_capture()));
+            }
             eprintln!("DEMAND {} {off} {}", name.len, buf.len());
             return self.windows.read(name, off, buf, |start, out| {
                 let len = (name.len - start).min(out.len() as u64) as usize;
