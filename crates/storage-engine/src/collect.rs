@@ -7,7 +7,7 @@ use crate::pack::{ENTRY, ID, Loc, TAIL, Table, check, object_id, u32_at};
 use crate::record::{
     Branch, Commit, Gc, Lease, TOMBSTONE, Tag, Tomb, moved_from_bytes, moved_to_bytes,
 };
-use crate::store::{GC_KEY, Refs, SliceScope, Store, Tuning};
+use crate::store::{GC_KEY, Refs, Store, Tuning};
 use crate::liveness::Verdict;
 use crate::pack_list::{ListReader, commit_objects, commit_packs, list_of};
 use crate::snapshot::{Origin, ROLE_INDEX_FILTER, ROLE_INDEX_RUN, SnapshotReader};
@@ -3137,9 +3137,9 @@ fn read_range(store: &Store, range: &ReadRange, mode: ReadMode) -> Result<(ReadR
     Ok((out, io))
 }
 
-/// The workers are scoped read-only tasks. During a wait the *coordinator*
-/// renews ownership and observes stop, and all workers end before return.
-/// Clock-based condvar slices also work with the injected manual clock.
+/// The workers are scoped read-only tasks. After each finished range the
+/// *coordinator* renews ownership and observes stop, and all workers end
+/// before return.
 fn read_wave(
     store: &Store,
     ranges: &[ReadRange],
@@ -3175,10 +3175,11 @@ fn read_wave(
         let mut held = Vec::new();
         while held.len() < ranges.len() {
             let mut guard = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.is_empty() {
-                let wait = SliceScope::new(&*store.clock);
-                let (g, _) = ready.wait_timeout(guard, wait.slice(store.t.renew.min(Duration::from_millis(100)))).unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard = g;
+            // Wait for real I/O, not for time: each worker notifies when it
+            // ends, so the coordinator beats after each range, as the serial
+            // path does. A clock wait here would let a test clock move.
+            while guard.is_empty() {
+                guard = ready.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             held.extend(guard.drain(..));
             drop(guard);
