@@ -69,6 +69,7 @@ impl<B> Cursor<B> {
                 if t.pos == t.data.len() {
                     self.tail = None;
                 }
+                tasks::note_window_hit();
                 return Ok(size);
             }
             // Never splice a partial cached prefix onto a failed demand GET.
@@ -77,6 +78,7 @@ impl<B> Cursor<B> {
         let width = (MIN << self.run.saturating_sub(2).min(3)).max(size);
         let grant = (self.run >= 2 && size >= 4096 && width > size).then(|| reserve(width)).flatten();
         if let Some(charge) = grant {
+            tasks::note_window_get();
             let mut data = vec![0; width];
             let n = get(off, &mut data)?;
             data.truncate(n);

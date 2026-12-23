@@ -66,6 +66,18 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 static MISSES: AtomicUsize = AtomicUsize::new(0);
 static HANDOFFS: AtomicUsize = AtomicUsize::new(0);
 static UPLOADS: AtomicUsize = AtomicUsize::new(0);
+static WINDOW_GETS: AtomicUsize = AtomicUsize::new(0);
+static WINDOW_HITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one S3 pack GET that a read window made wider than the demand.
+pub fn note_window_get() {
+    WINDOW_GETS.fetch_add(1, Relaxed);
+}
+
+/// Counts one read that a window tail served with no GET.
+pub fn note_window_hit() {
+    WINDOW_HITS.fetch_add(1, Relaxed);
+}
 
 /// Additional modeled payload bytes. Keep this with the last live result.
 pub struct Charge {
@@ -213,9 +225,10 @@ fn io_limit() -> usize {
 pub fn stats() -> String {
     let cpu = CPU.state.lock().unwrap();
     let io = READ.state.lock().unwrap();
-    format!("io_limit={} io_used={} io_peak={} io_denied={} cpu_live={} cpu_tasks={} read_live={} read_tasks={} ordinary_uploads={} handoffs={} read_target={}",
+    format!("io_limit={} io_used={} io_peak={} io_denied={} cpu_live={} cpu_tasks={} read_live={} read_tasks={} ordinary_uploads={} handoffs={} read_target={} window_gets={} window_hits={}",
         *LIMIT, USED.load(Relaxed), PEAK.load(Relaxed), MISSES.load(Relaxed),
-        cpu.live, cpu.started, io.live, io.started, UPLOADS.load(Relaxed), HANDOFFS.load(Relaxed), io_limit())
+        cpu.live, cpu.started, io.live, io.started, UPLOADS.load(Relaxed), HANDOFFS.load(Relaxed), io_limit(),
+        WINDOW_GETS.load(Relaxed), WINDOW_HITS.load(Relaxed))
 }
 
 #[cfg(test)]

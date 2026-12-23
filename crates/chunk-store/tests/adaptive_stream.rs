@@ -37,5 +37,10 @@ fn adaptive_stream_boundaries() {
         assert_eq!(reader.read(&store, 0, bytes.len()).unwrap(), bytes);
         root
     };
-    assert_eq!(write(4093), write(1 << 20));
+    let small = write(4093);
+    // With small writes the held bytes never reach 128 KiB: no helper task ran.
+    assert!(storage_engine::tasks::stats().split_whitespace().any(|p| p == "cpu_tasks=0"));
+    assert_eq!(small, write(1 << 20));
+    // The large writes used the batch path.
+    assert!(!storage_engine::tasks::stats().split_whitespace().any(|p| p == "cpu_tasks=0"));
 }
