@@ -115,7 +115,7 @@ src_same() { local d; for d in pack snap name branch; do diff -r $W/base/$d "$1/
 
 # --- The reference runs: the source (the base) and a clean run under the
 # shim with no kill, which counts the sync-type calls and makes the copy.
-w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w   # FUSE gotcha of Docker, see scripts/docker-linux-test/run.sh
+case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac   # FUSE gotcha of Docker, see scripts/docker-linux-test/run.sh
 # The current root: the tree of src1 with the changes of src2, written
 # through a mount of main (a seed adds a new tag, not a change of the branch).
 sm_up $W/base || die "mount of the base"

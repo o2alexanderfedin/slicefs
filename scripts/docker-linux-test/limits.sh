@@ -423,7 +423,7 @@ fi
 docker run --rm --name "$C" --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
   "${MOUNTS[@]}" "${ENVS[@]}" "${NETARGS[@]}" ${SERVER_ENV[@]+"${SERVER_ENV[@]}"} -w /src slicefs-fusetest \
   unshare -m --propagation private bash -c "$BUILD || exit 1
-    w=\$((45 - SECONDS)); [ \$w -le 0 ] || sleep \$w
+    case \$(uname -r) in *orbstack*) w=\$((45 - SECONDS)); [ \$w -le 0 ] || sleep \$w;; esac
     export B=/target/release/slicefs STORE_TOOL=/target/release/slicefs-store
     exec /dk/limits.sh guest" </dev/null 2>&1 | tee "$OUT"
 rc=${PIPESTATUS[0]}

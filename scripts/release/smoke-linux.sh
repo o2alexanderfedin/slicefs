@@ -49,7 +49,7 @@ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=u
   unshare -m --propagation private bash -c '
     set -e
     bash /rel/check-binary.sh /bin-under-test/slicefs "$VERSION"
-    w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w
+    case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac
     bash /dk/mt-linux.sh /bin-under-test/slicefs' </dev/null 2>&1 | tee "$tmp/smoke.log" || rc=$?
 
 [ "$rc" = 0 ] || die "the mount smoke failed (exit $rc) for $base in $image"

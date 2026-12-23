@@ -98,7 +98,7 @@ if [ "${COVERAGE_REPORT_ONLY:-0}" != 1 ]; then
   B="$CARGO_TARGET_DIR/debug/slicefs"
   [ -x "$B" ] || { echo "coverage: no instrumented binary at $B"; exit 2; }
   # The container must be 45 s old before the first mount (see run.sh).
-  w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w
+  case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac
   mkdir -p "$SIDE"
   rc=0
   LLVM_PROFILE_FILE="$SIDE/$(basename "$LLVM_PROFILE_FILE")" bash "$HERE/mt-linux.sh" "$B" || rc=$?
