@@ -99,7 +99,7 @@ R=/tmp/run
 mkdir -p $R/src $R/mnt
 head -c 100000 /dev/urandom > $R/src/seed.bin
 head -c 100000 /dev/urandom > $R/new.bin
-w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w
+case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac
 F=0
 step() { local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >/dev/null 2>&1; then echo "  $n: ok"; else echo "  $n: FAIL"; F=1; fi; }

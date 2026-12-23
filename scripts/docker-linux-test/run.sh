@@ -4,8 +4,10 @@
 # Commands run in a private mount namespace (unshare): OrbStack briefly holds
 # mounts of brand-new containers, which otherwise keeps the FUSE connection
 # alive after unmount and makes the daemon hang on exit. unshare alone is not
-# enough for the first ~40 s of a container's life, so smoke/verify wait until the
-# container is 45 s old before the first mount (the cargo build counts).
+# enough for the first ~40 s of a container's life, so on OrbStack smoke/verify wait
+# until the container is 45 s old before the first mount (the cargo build counts).
+# Other Docker hosts (the GitHub runners) skip the wait: the kernel name
+# (uname -r) has no 'orbstack' (#779).
 # Usage: scripts/docker-linux-test/run.sh [smoke|test|all|verify|pjdfstest]   (default: all)
 #        scripts/docker-linux-test/run.sh roots-smoke   (a tag mount refuses a write; a --commit --temp mount prints its unmount line; a live root commit and root create on a writable mount; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh multi-mount   (MULTI-01, MULTI-03, MULTI-04, MULTI-06, MULTI-07, MULTI-08: a later mount of another branch joins the store process of the first mount, one process serves both and each mount shows its own files; GC beside two written roots keeps every file; after a kill -9 of the store process each root replays its own write log; the first mount point unmounts alone and a signal unmounts all mounts; root list shows the mounts and report lists them with no path; by hand, and in CI through all and smoke)
@@ -63,17 +65,17 @@ RUN=(docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt appar
   -e POOL_BENCH_QUICK -e POOL_BENCH_N -e POOL_BENCH_ROUNDS -e POOL_BENCH_EXTRA -e POOL_BENCH_SNAP -e POOL_BENCH_WORKERS
   -e COVERAGE_FLOOR -e COVERAGE_REPORT_ONLY -e CARGO_BUILD_JOBS -e SLICEFS_CRASH_SEEDS -e SLICEFS_CRASH_SEED -e INDEXED ${CACHE[@]+"${CACHE[@]}"} slicefs-fusetest unshare -m --propagation private)
 case "${1:-all}" in
-  smoke) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs && /dk/roots-smoke.sh /target/debug/slicefs && /dk/multi-mount.sh /target/debug/slicefs && /dk/gc-cut.sh /target/debug/slicefs && /dk/tag-cache.sh /target/debug/slicefs && /dk/raw-names.sh /target/debug/slicefs && /dk/tar-view.sh /target/debug/slicefs && /dk/fixture-v11.sh /target/debug/slicefs && python3 -I /src/scripts/docs-quick-start.py --self-test && timeout -k 30 300 python3 -I /src/scripts/docs-quick-start.py /target/debug/slicefs /src/docs/user/quick-start.md' ;;
+  smoke) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs && /dk/roots-smoke.sh /target/debug/slicefs && /dk/multi-mount.sh /target/debug/slicefs && /dk/gc-cut.sh /target/debug/slicefs && /dk/tag-cache.sh /target/debug/slicefs && /dk/raw-names.sh /target/debug/slicefs && /dk/tar-view.sh /target/debug/slicefs && /dk/fixture-v11.sh /target/debug/slicefs && python3 -I /src/scripts/docs-quick-start.py --self-test && timeout -k 30 300 python3 -I /src/scripts/docs-quick-start.py /target/debug/slicefs /src/docs/user/quick-start.md' ;;
   test)  "${RUN[@]}" bash -c 'cargo test -q --workspace && rm -rf /tmp/fuser && cp -r vendor/fuser /tmp/fuser && cd /tmp/fuser && cargo test -q --lib' ;;
-  all)   "${RUN[@]}" bash -c 'cargo test -q --workspace && (rm -rf /tmp/fuser && cp -r vendor/fuser /tmp/fuser && cd /tmp/fuser && cargo test -q --lib) && cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs && /dk/roots-smoke.sh /target/debug/slicefs && /dk/multi-mount.sh /target/debug/slicefs && /dk/gc-cut.sh /target/debug/slicefs && /dk/tag-cache.sh /target/debug/slicefs && /dk/raw-names.sh /target/debug/slicefs && /dk/tar-view.sh /target/debug/slicefs && /dk/fixture-v11.sh /target/debug/slicefs && python3 -I /src/scripts/docs-quick-start.py --self-test && timeout -k 30 300 python3 -I /src/scripts/docs-quick-start.py /target/debug/slicefs /src/docs/user/quick-start.md' ;;
-  roots-smoke) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/roots-smoke.sh /target/debug/slicefs' ;;
-  multi-mount) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/multi-mount.sh /target/debug/slicefs' ;;
-  gc-cut) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/gc-cut.sh /target/debug/slicefs' ;;
-  tag-cache) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/tag-cache.sh /target/debug/slicefs' ;;
-  raw-names) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/raw-names.sh /target/debug/slicefs' ;;
-  tar-view) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/tar-view.sh /target/debug/slicefs' ;;
-  fixture-v11) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/fixture-v11.sh /target/debug/slicefs' ;;
-  quick-start) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && python3 -I /src/scripts/docs-quick-start.py --self-test && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && timeout -k 30 300 python3 -I /src/scripts/docs-quick-start.py /target/debug/slicefs /src/docs/user/quick-start.md' ;;
+  all)   "${RUN[@]}" bash -c 'cargo test -q --workspace && (rm -rf /tmp/fuser && cp -r vendor/fuser /tmp/fuser && cd /tmp/fuser && cargo test -q --lib) && cargo build -q -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs && /dk/roots-smoke.sh /target/debug/slicefs && /dk/multi-mount.sh /target/debug/slicefs && /dk/gc-cut.sh /target/debug/slicefs && /dk/tag-cache.sh /target/debug/slicefs && /dk/raw-names.sh /target/debug/slicefs && /dk/tar-view.sh /target/debug/slicefs && /dk/fixture-v11.sh /target/debug/slicefs && python3 -I /src/scripts/docs-quick-start.py --self-test && timeout -k 30 300 python3 -I /src/scripts/docs-quick-start.py /target/debug/slicefs /src/docs/user/quick-start.md' ;;
+  roots-smoke) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/roots-smoke.sh /target/debug/slicefs' ;;
+  multi-mount) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/multi-mount.sh /target/debug/slicefs' ;;
+  gc-cut) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/gc-cut.sh /target/debug/slicefs' ;;
+  tag-cache) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/tag-cache.sh /target/debug/slicefs' ;;
+  raw-names) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/raw-names.sh /target/debug/slicefs' ;;
+  tar-view) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/tar-view.sh /target/debug/slicefs' ;;
+  fixture-v11) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/fixture-v11.sh /target/debug/slicefs' ;;
+  quick-start) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && python3 -I /src/scripts/docs-quick-start.py --self-test && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && timeout -k 30 300 python3 -I /src/scripts/docs-quick-start.py /target/debug/slicefs /src/docs/user/quick-start.md' ;;
   old-binaries)
     # The old-binary probe of the store index (Phase 57) and of the records of
     # bad copies (#719): the release binaries
@@ -104,7 +106,7 @@ case "${1:-all}" in
       echo "old-binaries: $TAG ok ($TAR matches SHA256SUMS)"
     done
     # The cargo build and the script have their own limits inside the container: a limit on the host would stop only the docker client.
-    "${RUN[@]}" bash -c 'timeout 1500 cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && timeout 1200 /dk/old-binaries.sh /target/debug/slicefs /src/target/old-binaries "$@"' _ ${1:+"/src/$1"} ;;
+    "${RUN[@]}" bash -c 'timeout 1500 cargo build -q -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && timeout 1200 /dk/old-binaries.sh /target/debug/slicefs /src/target/old-binaries "$@"' _ ${1:+"/src/$1"} ;;
   seed-root) "${RUN[@]}" bash -c 'cargo test -q -p slicefs-cli --test seed_facts_tests -- --include-ignored' ;;
   cli-test)
     # One test file of slicefs-cli (for example the Linux-only fuse_mount_tests or
@@ -115,17 +117,17 @@ case "${1:-all}" in
     if [ -z "$name" ] || [[ "$name" == *[!A-Za-z0-9_]* ]]; then
       echo "usage: $0 cli-test <test-file> [test-args ...]   (test-file: letters, digits and _ only)" >&2; exit 2
     fi
-    shift; "${RUN[@]}" bash -c 'cargo test -q -p slicefs-cli --test "$1" --no-run && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && cargo test -q -p slicefs-cli --test "$1" -- "${@:2}"' _ "$name" ${@+"$@"} ;;
-  verify) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/verify-phases.sh /target/debug/slicefs' ;;
+    shift; "${RUN[@]}" bash -c 'cargo test -q -p slicefs-cli --test "$1" --no-run && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && cargo test -q -p slicefs-cli --test "$1" -- "${@:2}"' _ "$name" ${@+"$@"} ;;
+  verify) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/verify-phases.sh /target/debug/slicefs' ;;
   coverage) "${RUN[@]}" bash /dk/coverage.sh ;;
-  pjdfstest) "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/pjdfstest.sh /target/release/slicefs' ;;
-  bigwrite) shift; "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/bigwrite.sh /target/release/slicefs "$@"' _ ${@+"$@"} ;;
-  s1) "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli --example s1_probe && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && WORK=/tmp/s1 /src/scripts/macos-mount-test/s1-overlap.sh /target/release/examples/s1_probe' ;;
+  pjdfstest) "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/pjdfstest.sh /target/release/slicefs' ;;
+  bigwrite) shift; "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/bigwrite.sh /target/release/slicefs "$@"' _ ${@+"$@"} ;;
+  s1) "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli --example s1_probe && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && WORK=/tmp/s1 /src/scripts/macos-mount-test/s1-overlap.sh /target/release/examples/s1_probe' ;;
   s4)
     # --privileged only if the fusectl mount fails with SYS_ADMIN alone (see s4-waiting.sh).
-    shift; "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/s4-waiting.sh /target/release/slicefs "$@"' _ ${@+"$@"} ;;
-  pool-bench) "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/pool-bench.sh /target/release/slicefs' ;;
-  s6) shift; "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/s6-smallfsync.sh /target/release/slicefs "$@"' _ ${@+"$@"} ;;
+    shift; "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/s4-waiting.sh /target/release/slicefs "$@"' _ ${@+"$@"} ;;
+  pool-bench) "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/pool-bench.sh /target/release/slicefs' ;;
+  s6) shift; "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/s6-smallfsync.sh /target/release/slicefs "$@"' _ ${@+"$@"} ;;
   harness)
     # One ignored test of the stress harness (spikes S3, S5, S6, S7), in release.
     # This mode does not mount anything: no FUSE device, no SYS_ADMIN, no unshare.
@@ -253,6 +255,6 @@ case "${1:-all}" in
       -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry \
       -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e B -e BUILD -e COMMIT -e MIB -e ROUNDS -e PROFILES -e CORPORA -e CFGS \
       -e COLD_READ_TIMEOUT="${COLD_READ_TIMEOUT:-3600}" \
-      slicefs-fusetest unshare -m --propagation private bash -c 'timeout 2400 cargo build -q --release -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && timeout "$COLD_READ_TIMEOUT" bash "/bench/$0" "$@"' "$SCRIPT" ${@+"$@"} ;;
+      slicefs-fusetest unshare -m --propagation private bash -c 'timeout 2400 cargo build -q --release -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && timeout "$COLD_READ_TIMEOUT" bash "/bench/$0" "$@"' "$SCRIPT" ${@+"$@"} ;;
   *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | roots-smoke | multi-mount | gc-cut | raw-names | tar-view | fixture-v11 | old-binaries [store-dir] (by hand; not in CI) | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | limits dir|versitygw|verdict (by hand; not in CI) | index-bench test|run <free|CAP> OUT NAME -- layouts <bench args> (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | cold-read <script> [args ...] (OUT=<dir>; by hand; not in CI) | crash kill|stop (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml) | soak (CRSH-03: the long run with unmount and mount and a memory cap; by hand) | crash-inproc [test-args ...] (VT-04: the in-process crash suite; in CI through ci.yml) | cli-test <test-file> [test-args ...] (by hand)"; exit 2 ;;
 esac

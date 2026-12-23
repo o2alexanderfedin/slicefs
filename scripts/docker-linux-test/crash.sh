@@ -140,8 +140,12 @@ build_wait(){
   cd /src || exit 2
   build slicefs --bin slicefs
   build crash_load --example crash_load
-  # The first FUSE mount waits until the container is 45 s old (see run.sh).
-  local w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w
+  # On OrbStack the first FUSE mount waits until the container is 45 s old
+  # (see run.sh): OrbStack holds the mounts of a new container for about
+  # 40 s. Other Docker hosts (the GitHub runners) do not need the wait (#779).
+  case $(uname -r) in
+    *orbstack*) local w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w ;;
+  esac
 }
 
 MP=; HP=; RP=; LP=()
