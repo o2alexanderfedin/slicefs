@@ -1,0 +1,36 @@
+name: Three-way disk 804
+on:
+  push:
+    branches: [bench/three-way-803]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 7cc488bc3d907e503e79280898b421ae21c825b1
+          path: baseline
+          persist-credentials: false
+      - name: Identify runner and FUSE
+        run: |
+          uname -sr
+          nproc
+          df -hT "$RUNNER_TEMP"
+          ls -l /dev/fuse
+          rustc --version
+          which fusermount3 || which fusermount
+      - name: Build release and measure
+        if: hashFiles('scripts/three_way.py') != ''
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libfuse-dev pkg-config
+          cargo build --release --locked -p slicefs-cli
+          (cd baseline && cargo build --release --locked -p slicefs-cli)
+          sha256sum target/release/slicefs baseline/target/release/slicefs
+          python3 -u scripts/three_way.py target/release/slicefs "$RUNNER_TEMP" baseline/target/release/slicefs
