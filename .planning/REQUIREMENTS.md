@@ -91,11 +91,41 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
+| EVID-01 | Phase 67 | Pending |
+| EVID-02 | Phase 67 | Pending |
+| EVID-03 | Phase 67 | Pending |
+| EVID-04 | Phase 67 | Pending |
+| STALL-01 | Phase 68 | Pending |
+| STALL-02 | Phase 68 | Pending |
+| STALL-03 | Phase 68 | Pending |
+| STALL-04 | Phase 68 | Pending |
+| WAIT-01 | Phase 69 | Pending |
+| WAIT-02 | Phase 69 | Pending |
+| WAIT-03 | Phase 69 | Pending |
+| ENG-01 | Phase 70 | Pending |
+| ENG-02 | Phase 70 | Pending |
+| ENG-03 | Phase 70 | Pending |
+| REL-01 | Phase 71 | Pending |
+| REL-02 | Phase 71 | Pending |
+| REL-03 | Phase 71 | Pending |
+| STEP-01 | Phase 72 | Pending |
+| STEP-02 | Phase 72 | Pending |
+| STEP-03 | Phase 72 | Pending |
+| DOC-01 | Phase 73 | Pending |
+| DOC-02 | Phase 73 | Pending |
+| DOC-03 | Phase 73 | Pending |
+| COND-01 (conditional) | Phase 73 | Conditional, not counted |
 
 **Coverage:**
 - v2.10 requirements: 23 total
-- Mapped to phases: 0 (filled by the roadmap)
+- Mapped to phases: 23
+- Unmapped: 0
+- Conditional: COND-01 is attached to Phase 73 and is not one of the 23.
+- Phase 67: 4 (EVID-01..04). Phase 68: 4 (STALL-01..04). Phase 69: 3 (WAIT-01..03). Phase 70: 3 (ENG-01..03). Phase 71: 3 (REL-01..03). Phase 72: 3 (STEP-01..03). Phase 73: 3 (DOC-01..03).
+- STALL-01 ("the only time rule that a wait uses") is built in Phase 68 and applied in Phases 69-72; Phase 73 checks that no fixed-time wait is left.
+- WAIT-03 builds the shared busy-retry in Phase 69; REL-02 and REL-03 (Phase 71) use it for the new replay and commit cases.
+- The fix for a ZERO manifest digest (if EVID-04 proves it) has no requirement ID; it is a conditional item of Phase 71 and is tracked by the bug issue.
 
 ---
 *Requirements defined: 2026-12-23*
-*Last updated: 2026-12-23 after definition*
+*Last updated: 2026-12-23 after roadmap creation (Phases 67-73)*
