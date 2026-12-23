@@ -29,6 +29,17 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - Snapshot page cache (v2.9, in `develop`, not in `v2.8.0`): `SnapFile` pages are dropped least recently used first (#573).
 - Programs built on SliceFS: slicecache (a peer-to-peer build cache) and an undisclosed build delivery system.
 
+## Current Milestone: v2.10 Writes do not fail under load
+
+**Goal:** Under heavy load or a busy store, a write, a release, a write-log replay and a commit wait while the store makes progress, or succeed. They do not return EIO or `Busy` only because of contention or a slow store. A wait ends with an error only when the store makes no progress for a set time (a stuck disk or a lost link), so no call hangs forever.
+
+**Target features:**
+- #170: find the source of each EIO and each flusher error in the S7 run (4 writers x 2 GiB, seed `1795492903707110156`), and why one commit takes 45.6 s; fix the cause.
+- #655: the write step gets a pessimistic fallback, so contention on one file never fails a write (no EIO after `STEP_TRIES` or `STEP_WAIT_MAX`).
+- #422: a busy store makes release, write-log replay and commit wait and try again, as write, flush and fsync do.
+- #734: a put of a pack of many objects does not fail with `Busy` after the 10 s slot wait on a slow disk or link.
+- Each fix has a test on virtual time that fails before the fix. No timeout is raised and no retry is added to hide a cause.
+
 ## Next Milestone Goals
 
 Not defined yet (`/gsd-new-milestone`). Open follow-ups after v2.9:
@@ -175,6 +186,7 @@ Not defined yet (`/gsd-new-milestone`). Open follow-ups after v2.9:
 
 ### Active
 
+- [ ] Contention and a busy store never fail a valid write, release, replay or commit (#170, #655, #422, #734) — v2.10
 - [ ] Cold reads: about 24-32 syscalls and about 1 ms of daemon CPU per MiB (#657) — rest of READ-01
 - [ ] Write path W0: fewer copies per byte written (#654)
 - [ ] Migration path between store formats (#155) — deferred until users need it
@@ -284,4 +296,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-12-23 after milestone v2.9*
+*Last updated: 2026-12-23 after start of milestone v2.10*
