@@ -14,6 +14,7 @@
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
+mod disk;
 mod error;
 mod journal;
 mod local;
