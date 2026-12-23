@@ -61,33 +61,7 @@ def mounted(work, depth, read_only):
             raise
 
 
-def evict(files):
-    # Advise only files of this case. Check actual Linux page residency before reads.
-    pages = present = 0
-    libc = ctypes.CDLL(None, use_errno=True)
-    for path in files:
-        with path.open("rb") as f:
-            n = os.fstat(f.fileno()).st_size
-            if not n:
-                continue
-            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
-            with mmap.mmap(f.fileno(), n, access=mmap.ACCESS_COPY) as mm:
-                count = (n + mmap.PAGESIZE - 1) // mmap.PAGESIZE
-                vec = (ctypes.c_ubyte * count)()
-                ptr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
-                if libc.mincore(ctypes.c_void_p(ptr), ctypes.c_size_t(n), vec):
-                    raise OSError(ctypes.get_errno(), "mincore")
-                pages += count
-                present += sum(x & 1 for x in vec)
-    assert pages
-    return [present, pages]
-
-
-def trial(work, depth, data, block, round_no, kind, position):
-    n = len(data)
-    size = len(data[0])
-    row = dict(kind=kind, clients=n, mib=n*size//M, block=block, round=round_no,
-               order=position, depth=depth)
+def stream(work, depth, clients, corpus, run, position):
     if depth:
         seed = work / "seed"
         seed.mkdir()
@@ -98,70 +72,63 @@ def trial(work, depth, data, block, round_no, kind, position):
         call("root", "clone", store, "base", "--name", "main")
     def target(ro):
         return mounted(work, depth, ro) if depth else contextlib.nullcontext(work)
-    with futures.ThreadPoolExecutor(n) as pool:
-        def timed(label, fn):
-            barrier = threading.Barrier(n+1)
-            def task(i):
-                barrier.wait(timeout=15)
-                fn(i)
-            jobs = [pool.submit(task, i) for i in range(n)]
-            t = clock()
-            barrier.wait(timeout=15)
-            for job in jobs:
-                job.result()
-            row[label] = round(clock()-t, 7)
-
+    # Preload two distinct datasets then write 1 GiB in eight fsync batches.
+    # The second half of each ABBA block reverses the previous pair.
+    plan = [0,1,2,0,1,3,4,2,3,5]
+    labels = ["warmup","warmup","new","dup","dup","new","new","dup","dup","new"]
+    if run % 2:
+        plan = [0,1,0,2,3,1,2,4,5,3]
+        labels = ["warmup","warmup","dup","new","new","dup","dup","new","new","dup"]
+    chunk = 128*M//clients
+    result = dict(run=run, order=position, clients=clients, depth=depth,
+                  plan=plan, labels=labels, sec=[], syncmax=[])
+    with futures.ThreadPoolExecutor(clients) as pool:
         with target(False) as root:
-            for label in ["new", "duplicate"]:
+            for step, idx in enumerate(plan):
+                group = threading.Barrier(clients+1)
                 def write(i):
-                    with (root / f"{label}{i}").open("xb", buffering=0) as f:
-                        view = memoryview(data[i])
-                        for off in range(0, size, block):
-                            part = view[off:off+block]
-                            if f.write(part) != len(part):
+                    src = memoryview(corpus[idx])[i*chunk:(i+1)*chunk]
+                    group.wait(timeout=30)
+                    with (root / f"p{step}-{i}").open("xb", buffering=0) as f:
+                        for off in range(0, chunk, M):
+                            if f.write(src[off:off+M]) != M:
                                 raise IOError("short write")
+                        start = clock()
                         os.fsync(f.fileno())
-                timed(label, write)
-        backing = store if depth else work
-        files = [p for p in backing.rglob("*") if p.is_file()]
-        row["allocated"] = sum(p.stat().st_blocks * 512 for p in files)
-        row["pages"] = evict(files)
-        with target(True) as root:
-            buf = [bytearray(size) for _ in range(n)]
-            def read(i):
-                view = memoryview(buf[i])
-                for off in range(0, size, block):
-                    part = view[off:off+block]
-                    if handles[i].readinto(part) != len(part):
-                        raise IOError("short read")
-            for repeat in [False, True]:
-                with contextlib.ExitStack() as stack:
-                    handles = [stack.enter_context((root / f"new{i}").open("rb", buffering=0)) for i in range(n)]
-                    for label in (["reopen"] if repeat else ["first", "warm"]):
-                        for f in handles:
-                            f.seek(0)
-                        timed(label, read)
-                        assert all(buf[i] == data[i] and handles[i].read(1) == b"" for i in range(n))
-            for i in range(n):
-                with (root / f"duplicate{i}").open("rb", buffering=0) as f:
-                    assert f.readinto(buf[i]) == size and buf[i] == data[i] and f.read(1) == b""
-    print("PAIRROW", json.dumps(row, separators=(",", ":")), flush=True)
+                        sync = clock()-start
+                    return sync
+                jobs = [pool.submit(write,i) for i in range(clients)]
+                t = clock()
+                group.wait(timeout=30)
+                times = [j.result() for j in jobs]
+                result["sec"].append(round(clock()-t,7))
+                result["syncmax"].append(round(max(times),7))
+            finish = clock()
+        result["teardown"] = round(clock()-finish,7)
+    with target(True) as root:
+        buf = bytearray(chunk)
+        for step,idx in enumerate(plan):
+            for i in range(clients):
+                with (root / f"p{step}-{i}").open("rb",buffering=0) as f:
+                    assert f.readinto(buf)==chunk and f.read(1)==b""
+                    assert buf == memoryview(corpus[idx])[i*chunk:(i+1)*chunk]
+    print("STREAMROW",json.dumps(result,separators=(",",":")),flush=True)
 
 
 def main():
-    orders = list(itertools.permutations([0, 1, 2]))
-    for k in range(RUNS):
-        for j, (kind, count, block) in enumerate([
-                ("random", 1, M), ("random", 4, M), ("hex", 1, M), ("random", 1, M//8)]):
-            rng = random.Random(803000 + 10*k+j)
-            size = SIZE//count
-            data = [rng.randbytes(size) if kind == "random" else
-                    rng.randbytes(size//2).hex().encode() for _ in range(count)]
-            print("CORPUS", k+1, kind, count, block, hashlib.sha256(data[0]).hexdigest(), flush=True)
-            for pos, depth in enumerate(orders[(k+j) % len(orders)]):
+    for run in range(6):
+        for clients in [1,4]:
+            rng = random.Random(8031000+10*run+clients)
+            corpus = [rng.randbytes(128*M) for _ in range(6)]
+            # Alternate on the runner and keep the phase order balanced.
+            order = [0,1] if run in [0,3,4] else [1,0]
+            if clients==4:
+                order.reverse()
+            for pos, depth in enumerate(order):
                 with tempfile.TemporaryDirectory(dir=sys.argv[2]) as tmp:
-                    trial(Path(tmp), depth, data, block, k+1, kind, pos)
-    print("VERIFIED", RUNS*12, flush=True)
+                    stream(Path(tmp), depth, clients, corpus, run, pos)
+            del corpus
+    print("VERIFIED 24",flush=True)
 
 
 if __name__ == "__main__":
