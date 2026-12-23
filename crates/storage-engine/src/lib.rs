@@ -33,6 +33,7 @@ mod slots;
 mod snap_file;
 mod store;
 pub mod store_index;
+pub mod tasks;
 mod writer;
 
 #[cfg(feature = "conformance")]
