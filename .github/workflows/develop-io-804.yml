@@ -1,0 +1,42 @@
+name: Develop and adaptive control 804
+on:
+  push:
+    branches: [bench/develop-io-804]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 14d1acddba19b865fc15a2d6f202825cf9c66880
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 58c339dce6aec8f481773bb006c4b3dc7a6912b9
+          path: pooltree
+          persist-credentials: false
+      - name: Identify runner and FUSE
+        run: |
+          uname -sr
+          nproc
+          df -hT "$RUNNER_TEMP"
+          ls -l /dev/fuse
+          rustc --version
+          which fusermount3 || which fusermount
+      - name: Build release and measure
+        if: hashFiles('scripts/compare_io.py') != ''
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libfuse-dev pkg-config
+          cargo build --release --locked -p slicefs-cli
+          (cd baseline && cargo build --release --locked -p slicefs-cli)
+          (cd pooltree && cargo build --release --locked -p slicefs-cli)
+          sha256sum target/release/slicefs baseline/target/release/slicefs pooltree/target/release/slicefs
+          python3 -u scripts/compare_io.py target/release/slicefs "$RUNNER_TEMP" baseline/target/release/slicefs pooltree/target/release/slicefs
