@@ -11,7 +11,9 @@ fn setting(name: &str, default: usize) -> usize {
     std::env::var(name).map_or(default, |v| v.parse().unwrap_or(0))
 }
 
-static LIMIT: LazyLock<usize> = LazyLock::new(|| {
+static LIMIT: LazyLock<usize> = LazyLock::new(memory_limit);
+
+fn memory_limit() -> usize {
     #[allow(unused_mut)]
     let mut mib = setting("SLICEFS_IO_MIB", 0).min(4096);
     #[cfg(target_os = "linux")]
@@ -21,7 +23,7 @@ static LIMIT: LazyLock<usize> = LazyLock::new(|| {
         }
     }
     mib.saturating_mul(MIB)
-});
+}
 
 /// Zero (the default) leaves all existing paths in place.
 pub fn enabled() -> bool {
@@ -31,6 +33,7 @@ pub fn enabled() -> bool {
 static USED: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static MISSES: AtomicUsize = AtomicUsize::new(0);
+static HANDOFFS: AtomicUsize = AtomicUsize::new(0);
 static UPLOADS: AtomicUsize = AtomicUsize::new(0);
 
 /// Additional modeled payload bytes. Keep this with the last live result.
@@ -58,6 +61,7 @@ pub(crate) fn upload(bytes: usize) -> Option<Charge> {
     if !claim(&UPLOADS, 1, 1) {
         return None;
     }
+    HANDOFFS.fetch_add(1, Relaxed);
     charge.upload = true;
     Some(charge)
 }
@@ -166,9 +170,9 @@ impl Pool {
 pub fn stats() -> String {
     let cpu = CPU.state.lock().unwrap();
     let io = READ.state.lock().unwrap();
-    format!("io_limit={} io_used={} io_peak={} io_denied={} cpu_live={} cpu_tasks={} read_live={} read_tasks={} ordinary_uploads={}",
+    format!("io_limit={} io_used={} io_peak={} io_denied={} cpu_live={} cpu_tasks={} read_live={} read_tasks={} ordinary_uploads={} handoffs={}",
         *LIMIT, USED.load(Relaxed), PEAK.load(Relaxed), MISSES.load(Relaxed),
-        cpu.live, cpu.started, io.live, io.started, UPLOADS.load(Relaxed))
+        cpu.live, cpu.started, io.live, io.started, UPLOADS.load(Relaxed), HANDOFFS.load(Relaxed))
 }
 
 #[cfg(test)]
