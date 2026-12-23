@@ -148,7 +148,12 @@ def trial(work, depth, data, run, pos):
             gaps.append(off-last.get(pack,0))
             last[pack]=off+size
         print(tag,n,len(seq),sum(t[2] for t in seq),len(last),Counter(gaps).most_common(12), Counter(t[2]//4096 for t in seq).most_common(12))
-        print(seq[:35])
+        print(seq[65:110])
+        print("SMALL",Counter(t for t in seq if t[2]<4096).most_common(10))
+    for i,line in enumerate(lines):
+        if line.startswith("TRACE38"):
+            print("\n".join(lines[i:i+24]))
+            break
     print("S3ROW",json.dumps(row),flush=True)
 
 
