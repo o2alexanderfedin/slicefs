@@ -63,7 +63,7 @@ case "$MODE" in
         gcc -O2 -shared -fPIC -o /tmp/syncshim.so /p37/syncshim.c -ldl || exit 1
         export SYNC_SHIM=/tmp/syncshim.so
       fi
-      { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; }
+      { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; }
       echo "# load before: $(cat /proc/loadavg)"
       BOOST_DIR=/data WORK=/work /dk/boost.sh "$bin" "$@"; rc=$?
       echo "# load after: $(cat /proc/loadavg)"
