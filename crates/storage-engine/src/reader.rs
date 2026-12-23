@@ -834,21 +834,21 @@ pub(crate) const READS_OF_A_COPY: usize = 2;
 
 // Planning and execution use exactly the same gap accounting.
 fn run(at: &[(Loc, usize)], from: usize, join: &mut Join<'_>) -> (u64, usize, usize) {
-        let first = u64::from(at[from].0.off);
-        let mut end = at[from].0.end();
-        let mut to = from + 1;
-        while to < at.len() {
-            let l = &at[to].0;
-            let gap = u64::from(l.off).saturating_sub(end);
-            // A repeated id (the same place) adds no byte to the read.
-            if l.end() > end && (gap > join.each.min(*join.left) || l.end() - first > join.limit) {
-                break;
-            }
-            *join.left -= gap;
-            end = end.max(l.end());
-            to += 1;
+    let first = u64::from(at[from].0.off);
+    let mut end = at[from].0.end();
+    let mut to = from + 1;
+    while to < at.len() {
+        let l = &at[to].0;
+        let gap = u64::from(l.off).saturating_sub(end);
+        // A repeated id (the same place) adds no byte to the read.
+        if l.end() > end && (gap > join.each.min(*join.left) || l.end() - first > join.limit) {
+            break;
         }
-        (first, (end - first) as usize, to)
+        *join.left -= gap;
+        end = end.max(l.end());
+        to += 1;
+    }
+    (first, (end - first) as usize, to)
 }
 
 type PendingRead = crate::tasks::Ticket<storage::Result<Vec<u8>>>;
@@ -872,7 +872,13 @@ fn start_reads(store: &Store, places: &BTreeMap<PackName, Vec<(Loc, usize)>>, li
                 let s = store.clone();
                 let Some(task) = crate::tasks::READ.submit(len, move || {
                     let mut bytes = vec![0; len];
-                    let n = s.again(|| s.packs.read(pack, first, &mut bytes))?;
+                    let mut attempts = 0;
+                    let result = s.again(|| {
+                        attempts += 1;
+                        s.packs.read(pack, first, &mut bytes)
+                    });
+                    crate::tasks::read_feedback(attempts > 1 || !matches!(&result, Ok(n) if *n == len));
+                    let n = result?;
                     bytes.truncate(n);
                     Ok::<_, storage::StoreError>(bytes)
                 }) else { return pending };
