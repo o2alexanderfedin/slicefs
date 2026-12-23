@@ -20,10 +20,10 @@
 
 ### Release v2.8.0
 
-- [ ] **REL-01**: The workspace version is 2.8.0, and `docs/releases/whats-new.md` describes the changes since v2.7.0, with GCX and SIGU.
-- [ ] **REL-02**: `develop` is merged into `main` through a PR with green checks, and `release.yml` on `main` publishes `v2.8.0` (binaries, image, SBOM, notes). Tag ruleset 29175082 stays disabled.
-- [ ] **REL-03**: The Homebrew formula and the README release lines name v2.8.0, through a PR after the release.
-- [ ] **REL-04**: The slicecache session is told that `v2.8.0` has #716, #719 and the v2.8 API changes.
+- [x] **REL-01**: The workspace version is 2.8.0, and `docs/releases/whats-new.md` describes the changes since v2.7.0, with GCX and SIGU.
+- [x] **REL-02**: `develop` is merged into `main` through a PR with green checks, and `release.yml` on `main` publishes `v2.8.0` (binaries, image, SBOM, notes). Tag ruleset 29175082 stays disabled.
+- [x] **REL-03**: The Homebrew formula and the README release lines name v2.8.0, through a PR after the release.
+- [x] **REL-04**: The slicecache session is told that `v2.8.0` has #716, #719 and the v2.8 API changes.
 
 ### LRU snapshot page cache (#573, added 2026-12-22)
 
@@ -48,10 +48,10 @@
 | SIGU-01 | Phase 64 | Complete |
 | SIGU-02 | Phase 64 | Complete |
 | SIGU-03 | Phase 64 | Complete |
-| REL-01 | Phase 65 | Pending |
-| REL-02 | Phase 65 | Pending |
-| REL-03 | Phase 65 | Pending |
-| REL-04 | Phase 65 | Pending |
+| REL-01 | Phase 65 | Complete |
+| REL-02 | Phase 65 | Complete |
+| REL-03 | Phase 65 | Complete |
+| REL-04 | Phase 65 | Complete |
 | SNAPC-01 | Phase 66 | Complete |
 | SNAPC-02 | Phase 66 | Complete |
 
