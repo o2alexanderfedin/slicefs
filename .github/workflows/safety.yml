@@ -163,7 +163,7 @@ jobs:
   coverage:
     name: coverage
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     # Line coverage in the Linux Docker harness (TSAFE-05, D-31, D-32): the
     # instrumented workspace tests, then the instrumented daemon through the
     # FUSE smoke. The log prints `COVERAGE tests ...` (workspace and per crate)
@@ -175,6 +175,10 @@ jobs:
     # as in the Linux job of ci.yml. With no cache, the build of the whole
     # workspace took most of the time limit (9 min 35 s of 10 min in run
     # 48249157591), and one run with a slow runner went over it.
+    # Limit 15 min (owner decision 2026-12-22, an exception for this job):
+    # with the tests of Phases 57-64 the coverage step took 8 min 45 s to
+    # 9 min 51 s with the cache (runs 51202596727 and 51204473137), and
+    # release runs of v2.8.0 stopped at 10 min.
     env:
       SLICEFS_TARGET_VOL: /home/runner/ci-cache/target
       SLICEFS_CARGO_VOL: /home/runner/ci-cache/registry
