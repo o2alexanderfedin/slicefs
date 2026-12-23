@@ -227,8 +227,10 @@ These lines accept these points:
   It does not refuse the name.
 - `names`: a name that a commit gets is a named tag. A name that is there
   already is a success only when its tree is the same.
-- `one-get`: a reader of a snapshot commit does exactly one GET of the
-  snapshot object and reads no pack table. The read of the tag record
+- `one-get`: historical optimization for a snapshot commit; the current
+  reader copies a small snapshot whole with one GET (64 MiB default
+  threshold), or uses ranged reads for a larger snapshot. The snapshot
+  supplies the pack dictionary without reading each pack table on open. The read of the tag record
   counts separately. The reads of the store header also count separately.
   On S3, the open of a mount reads the header 5 times (#547). Each header
   read also does one GET of the pack-list object of the commit of
@@ -499,8 +501,9 @@ The tail (164 bytes, `TAIL`):
   `Tuning::snapshot_whole_max` bytes (64 MiB by default).
 - A reader opens a longer object by ranges. First it does one GET of the
   tail and the roots. This first read is 1/32 of the object length, at
-  least 64 KiB (`FIRST_READ`) and at most 4 MiB. Then it reads only the
-  pages that a lookup needs.
+  least 64 KiB (`FIRST_READ`) and at most 4 MiB. Additional reads may be needed
+  for roots beyond that range; subsequent lookups read needed pages. On
+  develop after v2.8.0, checked pages use LRU eviction (#784); v2.8.0 uses FIFO.
 - The tail hash covers the head, the roots and the tail. A root entry has the
   hash of the page or the index page that it points to, and an index entry
   the hash of its page. Thus a changed byte in the head, an index or a page
@@ -1297,11 +1300,13 @@ is `crates/prolly`. The numbers of the choices below come from runs of
 
 ### Design target
 
-- One store holds 1,000,000,000 inodes (files and directories) or more. It is
-  a part of a global, decentralized file system.
+- The design target is 1,000,000,000 inodes (files and directories) or more
+  in one store; this is not a qualified capacity. The store is designed to
+  be part of a global, decentralized file system.
 - No operation loads a whole map into RAM. This holds for mount, stats, GC
-  and scrub too. Memory stays bounded at any store size: one path of nodes
-  per tree, never all entries.
+  and scrub too. Tree walks use a path of nodes rather than loading all
+  entries; other working sets (such as refs, commits, packs and cache
+  indexes) can grow with the store.
 - Counts come from the counts in the internal entries or from the root
   record (`inode_count`, `logical_bytes`). They never come from a walk of
   all leaves.

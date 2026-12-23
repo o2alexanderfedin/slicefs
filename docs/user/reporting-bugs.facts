@@ -14,21 +14,21 @@ Then update the page and this table in the same pull request.
 
 | id | page | claim | source | token |
 |---|---|---|---|---|
-| R1 | docs/user/reporting-bugs.md | the report shows version, commit, OS, kernel, FUSE library and version | crates/slicefs-cli/src/cli.rs:581 | The report shows the SliceFS version and git commit, the OS and the |
-| R2 | docs/user/reporting-bugs.md | the report shows no file names, data, paths, ref names, host or user name, variable values | crates/slicefs-cli/src/cli.rs:586 | The report shows no file names, no file data, and no paths. It shows |
-| R3 | docs/user/reporting-bugs.md | no telemetry; the command only prints | crates/slicefs-cli/src/cli.rs:590 | SliceFS has no telemetry: this command only prints. It sends no data. |
-| R4 | docs/user/reporting-bugs.md | the list has each mount that holds its lock in `ctl/`: the first mount, each joined mount and a `--read-only` mount alone; a mount of a store that this release can only read and a mount on a file system with no file locks are not in the list | crates/slicefs-cli/src/cli.rs:613 | process, each mount that joined it, and a `--read-only` mount alone. |
-| R5 | docs/user/reporting-bugs.md | the line `mounts.scope: locked-only` | crates/slicefs-cli/src/cli.rs:618 | `mounts.scope: locked-only` tells you this. |
-| R6 | docs/user/reporting-bugs.md | `--json` prints the same facts as one JSON object | crates/slicefs-cli/src/cli.rs:620 | With `--json`, the command prints the same facts as one JSON object. |
+| R1 | docs/user/reporting-bugs.md | the report shows version, commit, OS, kernel, FUSE library and version | crates/slicefs-cli/src/cli.rs:604 | The report shows the SliceFS version and git commit, the OS and the |
+| R2 | docs/user/reporting-bugs.md | the report shows no file names, data, paths, ref names, host or user name, variable values | crates/slicefs-cli/src/cli.rs:609 | The report shows no file names, no file data, and no paths. It shows |
+| R3 | docs/user/reporting-bugs.md | no telemetry; the command only prints | crates/slicefs-cli/src/cli.rs:613 | SliceFS has no telemetry: this command only prints. It sends no data. |
+| R4 | docs/user/reporting-bugs.md | the list has each mount that holds its lock in `ctl/`: the first mount, each joined mount and a `--read-only` mount alone; a mount of a store that this release can only read and a mount on a file system with no file locks are not in the list | crates/slicefs-cli/src/cli.rs:628 | process, each mount that joined it, and a `--read-only` mount alone. |
+| R5 | docs/user/reporting-bugs.md | the line `mounts.scope: locked-only` | crates/slicefs-cli/src/cli.rs:633 | `mounts.scope: locked-only` tells you this. |
+| R6 | docs/user/reporting-bugs.md | `--json` prints the same facts as one JSON object | crates/slicefs-cli/src/cli.rs:635 | With `--json`, the command prints the same facts as one JSON object. |
 | R7 | docs/user/reporting-bugs.md | `SLICEFS_FUSE_TRACE` turns on the trace; `0` is off | crates/slicefs/src/fuse_callbacks.rs:47 | std::env::var_os("SLICEFS_FUSE_TRACE").is_some_and( |
 | R8 | docs/user/reporting-bugs.md | the variable is read one time, at the first request | crates/slicefs/src/fuse_callbacks.rs:41 | It is read once, at the first request. |
 | R9 | docs/user/reporting-bugs.md | an ENTRY and an EXIT line per request, to stderr under one global lock | crates/slicefs/src/fuse_callbacks.rs:43 | global lock, so with the lines on, every request of every worker writes |
 | R10 | docs/user/reporting-bugs.md | the trace lines are written with eprintln (stderr) | crates/slicefs/src/fuse_callbacks.rs:56 | eprintln!($($arg)*); |
 | R11 | docs/user/reporting-bugs.md | the lookup lines show the file name | crates/slicefs/src/fuse_callbacks.rs:400 | lookup: ENTRY parent={}, name={:?} |
-| R12 | docs/user/reporting-bugs.md | the mount writes its messages to stdout (no log file) | crates/slicefs/src/mount.rs:1796 | println!("Workers: {n_workers} ({how})"); |
+| R12 | docs/user/reporting-bugs.md | the mount writes its messages to stdout (no log file) | crates/slicefs/src/mount.rs:1810 | println!("Workers: {n_workers} ({how})"); |
 | R13 | docs/user/reporting-bugs.md | the bug form asks for the report output | .github/ISSUE_TEMPLATE/bug_report.yml:14 | label: Output of slicefs report |
 | R14 | docs/user/reporting-bugs.md | for 2.7 and older: version, OS, FUSE-T or libfuse version | .github/ISSUE_TEMPLATE/bug_report.yml:18 | (version 2.7 and older), give this data |
 | R15 | docs/user/reporting-bugs.md | the form fields steps, expected, actual, logs | .github/ISSUE_TEMPLATE/bug_report.yml:25 | label: Steps to reproduce |
 | R16 | docs/user/reporting-bugs.md | the privacy checkbox | .github/ISSUE_TEMPLATE/bug_report.yml:59 | label: Private data |
 | R17 | docs/user/reporting-bugs.md | for 2.7 and older, the output of `slicefs --version` | .github/ISSUE_TEMPLATE/bug_report.yml:18 | the output of `slicefs --version` |
-| R18 | docs/user/reporting-bugs.md | the line `mount.N.role` is `first`, `joined` or `alone`; the report names no mount point | crates/slicefs-cli/src/cli.rs:614 | The line `mount.N.role` is `first`, `joined` or `alone`. The report |
+| R18 | docs/user/reporting-bugs.md | the line `mount.N.role` is `first`, `joined` or `alone`; the report names no mount point | crates/slicefs-cli/src/cli.rs:629 | The line `mount.N.role` is `first`, `joined` or `alone`. The report |

@@ -36,7 +36,7 @@ Commands:
   gc       Run the ref expiry pass and the engine collector on a SliceFS block store
   rehash   Write a copy of a store with another hash or another chunk profile
   stats    Show store statistics: dedup ratio, block counts, content sharing
-  scrub    Check every stored object and list the files that a bad object damages
+  scrub    Check objects reachable from current refs and list affected files
   report   Print facts for a bug report, with no private data
   root     Branches, tags and pins of a store
   pin      Pins keep a commit alive through GC
@@ -117,14 +117,13 @@ An option that the later mount does not give takes the value of the store proces
 A branch has one writable mount. When no store process of the store runs on this machine, a
 `--read-only` mount runs alone in its own process.
 
-SIGTERM, SIGINT or SIGHUP to the store process unmounts every mount of the store on this machine.
-Each mount gets a final commit. Each mount has 5 s to unmount. If a mount does not unmount in that
-time (for example, because a program has a file open in it), the process stops that mount. Its FUSE
-session ends, and the mount still gets its final commit. The programs with open files in that mount
-get I/O errors. The key `mount.unmount_limit` or the variable `SLICEFS_MOUNT_UNMOUNT_LIMIT` sets the
-time. A second signal stops the process immediately. The mounts that still run get no final commit.
-Their write logs replay at the next mount. A signal to a later `slicefs mount` ends only the mount
-of that command.
+SIGTERM, SIGINT or SIGHUP to the store process requests a clean unmount of every mount of the store
+on this machine. Each mount has 5 s to unmount before SliceFS attempts forced teardown and a final
+commit. A busy macOS FSKit mount may remain mounted after exit (issue #786). Programs using a
+stopped mount get I/O errors. The key `mount.unmount_limit` or the variable
+`SLICEFS_MOUNT_UNMOUNT_LIMIT` sets the wait, not the final commit deadline. A second signal stops
+the process immediately. The mounts that still run get no final commit. Recorded writes replay at
+the next mount. A signal to a later `slicefs mount` ends only the mount of that command.
 
 Usage: slicefs mount [OPTIONS] --store <STORE> <MOUNTPOINT>
 
@@ -260,7 +259,7 @@ Options:
       --chunk-profile <MIN/AVG/MAX>
           Refuse the mount when the store has another chunk profile (MIN/AVG/MAX in KiB, MAX at most
           16384, for example 16/64/256). Default: the profile that the store records. A mount does
-          not make a store, so it never sets the profile: `slicefs seed` does.
+          not make a store, so it never sets the profile: `slicefs store create` does.
 
           Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A profile with a MIN of
           1024 or more gives one object for each chunk. A profile with an AVG or MAX of 1024 or more
@@ -530,8 +529,8 @@ Options:
           that holds the branch refuses a writer
 
       --chunk-profile <MIN/AVG/MAX>
-          The FastCDC chunk sizes: MIN/AVG/MAX in KiB, powers of two, MAX at most 16384 (16 MiB; for
-          example 16/64/256). Default 4/8/32.
+          The FastCDC chunk sizes: MIN/AVG/MAX in KiB, powers of two, MIN < AVG < MAX, MAX at most
+          16384 (16 MiB; for example 16/64/256). Default 4/8/32.
 
           Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A profile with a MIN of
           1024 or more gives one object for each chunk. A profile with an AVG or MAX of 1024 or more
@@ -1091,11 +1090,12 @@ Options:
 ## slicefs scrub
 
 ```text
-Check every stored object and list the files that a bad object damages.
+Check objects reachable from current refs and list affected files.
 
-It reads each object of the live root and of each ref once and checks its CRC and its hash. When it
-finds damage, it walks the directories again and prints the paths that use each bad object. On a
-mounted store, writes that are not committed yet are not checked.
+It checks the CRC and hash of objects reachable from the live root and each ref, once per distinct
+commit subject to bounded traversal caches. It does not scan every physical pack or redundant copy.
+When it finds damage, it walks the directories again and prints the paths that use each bad object.
+On a mounted store, writes that are not committed yet are not checked.
 
 Usage: slicefs scrub [OPTIONS] <STORE>
 
@@ -1167,7 +1167,7 @@ Options:
           Print help (see a summary with '-h')
 
 Exit status:
-  0    the store is clean
+  0    no damage found in the checked roots
   1    damage found: a bad object, or a metadata node that cannot be read
   2    scrub could not run: no store, a refused header, a hold that is
        lost, or no temp folder below <store>/local
@@ -1390,7 +1390,7 @@ Options:
 
       --name <NAME>
           A name for the branch (not empty, no leading `-`, no control character, at most 255 bytes,
-          not the text of an ID)
+          not the text of an ID); encoded backend key at most 240 bytes
 
       --branch <NAME>
           The branch of the store that a command works on: the mount writes it, `gc`, `root` and
@@ -1697,7 +1697,7 @@ Options:
 
       --name <NAME>
           A name for the clone (not empty, no leading `-`, no control character, at most 255 bytes,
-          not the text of an ID)
+          not the text of an ID); encoded backend key at most 240 bytes
 
       --branch <NAME>
           The branch of the store that a command works on: the mount writes it, `gc`, `root` and
