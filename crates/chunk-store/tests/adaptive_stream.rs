@@ -41,6 +41,9 @@ fn adaptive_stream_boundaries() {
     // With small writes the held bytes never reach 128 KiB: no helper task ran.
     assert!(storage_engine::tasks::stats().split_whitespace().any(|p| p == "cpu_tasks=0"));
     assert_eq!(small, write(1 << 20));
-    // The large writes used the batch path.
-    assert!(!storage_engine::tasks::stats().split_whitespace().any(|p| p == "cpu_tasks=0"));
+    // The large writes used the batch path. With one core the CPU pool has
+    // no helper, and the batch path falls back to the serial puts.
+    if std::thread::available_parallelism().map_or(1, usize::from) > 1 {
+        assert!(!storage_engine::tasks::stats().split_whitespace().any(|p| p == "cpu_tasks=0"));
+    }
 }
