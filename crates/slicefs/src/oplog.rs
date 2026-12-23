@@ -232,17 +232,19 @@ pub fn replay_log(fs: &SliceFsFilesystem, log: &storage_engine::BranchLog) -> Re
         return Err(e);
     }
     let last = r.map_err(|e| format!("failed to read the write log: {e}"))?;
-    let mut stats = replayer.finish();
+    let mut stats = replayer.finish()?;
     stats.last = last;
-    // Every record up to `last` was applied: the next commit covers them, so they are not
-    // replayed a second time.
+    // Every record up to `last` was applied and every replay handle was
+    // released: the next commit covers them, so they are not replayed a
+    // second time.
     fs.meta().note_replayed(last);
     Ok(stats)
 }
 
 /// Replay `records` (encoded) on `fs`, which holds the last committed root.
-/// Logging is off while it runs. Every replay handle is released at the end.
-/// The caller commits afterwards.
+/// Logging is off while it runs. Every replay handle is released at the end;
+/// a release that fails is an error of the replay. The caller commits
+/// afterwards.
 ///
 /// Errors name the position of the record that did not apply: such a
 /// mismatch means the log and the root do not belong together.
@@ -260,7 +262,7 @@ pub fn replay_stream<B: AsRef<[u8]>>(
     for bytes in records {
         replayer.feed(bytes?.as_ref())?;
     }
-    Ok(replayer.finish())
+    replayer.finish()
 }
 
 /// The state of a replay between two records: the replay handles, the counts
@@ -287,12 +289,21 @@ impl<'a> Replayer<'a> {
         r
     }
 
-    /// Releases every replay handle and gives the counts.
-    fn finish(mut self) -> ReplayStats {
+    /// Releases every replay handle and gives the counts. A release that
+    /// fails (a store error, such as a busy store) fails the replay: the
+    /// bytes of that file are then only in RAM, and the commit after the
+    /// replay does not store them, so the log must stay (#792).
+    fn finish(mut self) -> Result<ReplayStats, String> {
+        let mut failed = None;
         for (ino, fh) in std::mem::take(&mut self.handles) {
-            let _ = handlers::handle_release(self.fs, ino, fh);
+            if let handlers::EmptyResult::Error(e) = handlers::handle_release(self.fs, ino, fh) {
+                failed.get_or_insert_with(|| format!("the release of inode {ino} at the end of the write log did not replay: errno {e}"));
+            }
         }
-        self.stats
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(self.stats),
+        }
     }
 
     fn step(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -402,8 +413,10 @@ impl<'a> Replayer<'a> {
                 }
             }
             Op::Truncate { ino } => {
-                if let Some(fh) = self.handles.remove(ino) {
-                    let _ = handlers::handle_release(fs, *ino, fh);
+                if let Some(fh) = self.handles.remove(ino)
+                    && !matches!(handlers::handle_release(fs, *ino, fh), handlers::EmptyResult::Ok)
+                {
+                    return Err(bad("truncate"));
                 }
                 match handlers::handle_open(fs, *ino, libc::O_RDWR | libc::O_TRUNC) {
                     handlers::OpenResult::Ok(fh, _) => { self.handles.insert(*ino, fh); }

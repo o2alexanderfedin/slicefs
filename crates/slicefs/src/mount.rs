@@ -4015,7 +4015,9 @@ mod tests {
     /// The hook of the R4 tests: the directory backend, and when a test arms
     /// it, the first pack write of the armed thread waits `wait` on the clock
     /// (a long replay; in sleeps of 1 s) or fails. It counts the renewals of a branch lease:
-    /// the swaps of `Space::Branch` on the renew thread.
+    /// the swaps of `Space::Branch` on the renew thread. While the test holds
+    /// the disk (`hold_writes`), each pack write of any thread waits until
+    /// the test ends the hold: a slow disk, ended by an event.
     struct ReplayHook {
         clock: Arc<storage_engine::ManualClock>,
         armed: Mutex<Option<std::thread::ThreadId>>,
@@ -4023,11 +4025,69 @@ mod tests {
         fail: bool,
         fired: std::sync::atomic::AtomicUsize,
         renewals: std::sync::atomic::AtomicUsize,
+        hold: Mutex<Hold>,
+        hold_changed: std::sync::Condvar,
     }
+
+    /// The hold of the pack writes of a [`ReplayHook`].
+    #[derive(Default)]
+    struct Hold {
+        /// The pack writes wait.
+        on: bool,
+        /// The pack writes that wait now.
+        parked: usize,
+        /// The pack writes that the hold parked so far.
+        fired: usize,
+    }
+
+    /// The most real time that a held pack write waits: a watchdog bound of
+    /// a test that does not end its hold.
+    const HOLD_CAP: Duration = Duration::from_secs(60);
 
     impl ReplayHook {
         fn new(clock: &Arc<storage_engine::ManualClock>, wait: Duration, fail: bool) -> Arc<ReplayHook> {
-            Arc::new(ReplayHook { clock: Arc::clone(clock), armed: Mutex::new(None), wait, fail, fired: Default::default(), renewals: Default::default() })
+            Arc::new(ReplayHook {
+                clock: Arc::clone(clock),
+                armed: Mutex::new(None),
+                wait,
+                fail,
+                fired: Default::default(),
+                renewals: Default::default(),
+                hold: Mutex::default(),
+                hold_changed: std::sync::Condvar::new(),
+            })
+        }
+
+        /// Hold (`true`) or let go the pack writes of all threads.
+        fn hold_writes(&self, on: bool) {
+            self.hold.lock().unwrap().on = on;
+            self.hold_changed.notify_all();
+        }
+
+        /// Wait (real time, up to `HOLD_CAP`) until `n` pack writes wait in
+        /// the hold. True when they do.
+        fn wait_parked(&self, n: usize) -> bool {
+            let h = self.hold.lock().unwrap();
+            let (h, _) = self.hold_changed.wait_timeout_while(h, HOLD_CAP, |h| h.parked < n).unwrap();
+            h.parked >= n
+        }
+
+        /// The pack writes that the hold parked so far.
+        fn held(&self) -> usize {
+            self.hold.lock().unwrap().fired
+        }
+
+        /// A held pack write waits here until the hold ends.
+        fn wait_if_held(&self) {
+            let mut h = self.hold.lock().unwrap();
+            if !h.on {
+                return;
+            }
+            h.parked += 1;
+            h.fired += 1;
+            self.hold_changed.notify_all();
+            let (mut h, _) = self.hold_changed.wait_timeout_while(h, HOLD_CAP, |h| h.on).unwrap();
+            h.parked -= 1;
         }
 
         /// Arm the hook for the calling thread.
@@ -4043,8 +4103,10 @@ mod tests {
             self.renewals.load(std::sync::atomic::Ordering::SeqCst)
         }
 
-        /// Before a pack write: the armed thread waits or fails once.
+        /// Before a pack write: the hold, then the armed thread waits or
+        /// fails once.
         fn before_write(&self) -> storage::Result<()> {
+            self.wait_if_held();
             let mut armed = self.armed.lock().unwrap();
             if *armed != Some(std::thread::current().id()) {
                 return Ok(());
@@ -4346,6 +4408,221 @@ mod tests {
         let committed = r4_end(&clock, s);
         assert!(renewed, "a mount that runs renews");
         assert!(committed, "the final commit works");
+    }
+
+    /// A crash of a writer of the branch `b` with the file `open.bin` still
+    /// open: its create and its write are in the write log, its release is
+    /// not.
+    fn crash_with_an_open_file(app: &crate::App, store: &Path, bytes: &[u8]) {
+        let (meta, io, log) = load_store_on(app, store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
+        let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+        let handlers::CreateResult::Ok(_, fh, _) = handlers::handle_create(&fs, 1, "open.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+            panic!("create open.bin")
+        };
+        assert!(matches!(handlers::handle_write(&fs, fh, 0, bytes), handlers::WriteResult::Ok(_)), "write open.bin");
+        fs.meta().flush_wal().unwrap();
+        drop(fs);
+        drop(log);
+    }
+
+    /// Bytes that do not compress, different for each `seed`.
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    /// Put objects of the small class, then of the ordinary class, until a
+    /// put of each class meets full upload slots and gives the busy error:
+    /// the open pack of each class is then at its object cap.
+    fn fill_to_the_cap(cs: &chunk_store::ChunkStore) -> Result<(), String> {
+        for (size, class) in [(512usize, 1u64), (4096, 2)] {
+            let busy = (0..64u64).find_map(|i| match cs.put(&noise(size, (class << 32) | i)) {
+                Ok(_) => None,
+                Err(e) if chunk_store::is_store_busy(&e) => Some(Ok(())),
+                Err(e) => Some(Err(format!("put of {size} bytes: {e}"))),
+            });
+            busy.unwrap_or_else(|| Err(format!("no put of {size} bytes met the full slots")))?;
+        }
+        Ok(())
+    }
+
+    /// The bytes of the file `name` of the root directory, or what failed.
+    fn try_read_file(fs: &SliceFsFilesystem, name: &str) -> Result<Vec<u8>, String> {
+        let EntryResult::Ok(ino, _) = handlers::handle_lookup(fs, 1, name) else { return Err(format!("lookup {name} failed")) };
+        let OpenResult::Ok(fh, _) = handlers::handle_open(fs, ino, libc::O_RDONLY) else { return Err(format!("open {name} failed")) };
+        let mut data = Vec::new();
+        let r = loop {
+            match handlers::handle_read(fs, ino, data.len() as u64, 64 << 10) {
+                DataResult::Ok(piece) if piece.is_empty() => break Ok(data),
+                DataResult::Ok(piece) => data.extend_from_slice(&piece),
+                DataResult::Error(e) => break Err(format!("read {name}: errno {e}")),
+            }
+        };
+        let _ = handlers::handle_release(fs, ino, fh);
+        r
+    }
+
+    /// #792: the replay of a write log ends with the release of each file
+    /// that the log left open. Here that release meets a busy store: two
+    /// helpers keep both upload slots full for more than `slot_wait`. The
+    /// release fails, so the replay fails and the log stays (before #792 the
+    /// replay ignored the error, and the commit of the replay lost the
+    /// bytes). The next start replays the log and reads the file back.
+    #[test]
+    fn a_busy_store_at_the_last_release_of_a_replay_loses_no_data() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use storage_engine::Clock as _;
+        const SLOT_WAIT: Duration = Duration::from_millis(100);
+        const STEP: Duration = Duration::from_millis(10);
+        // The disk ends its hold at this time after the start of the
+        // recovery: after the put of the release gave up (one slot wait),
+        // before a put that waits after it gives up.
+        const FREE_AT: Duration = Duration::from_millis(150);
+
+        // No unbounded wait: abort the process if the test does not end.
+        let (dog, dog_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            // real time: watchdog: the real-time bound of a test that hangs
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = dog_rx.recv_timeout(Duration::from_secs(120)) {
+                eprintln!("a_busy_store_at_the_last_release_of_a_replay_loses_no_data: no finish after 120 s");
+                std::process::abort();
+            }
+        });
+
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        // Packs of four objects and a short slot wait: two parked uploads
+        // take both upload slots, and a put that fills a pack then gives the
+        // busy error after `SLOT_WAIT`.
+        let tuning = storage_engine::Tuning { pack_objects: 4, slot_wait: SLOT_WAIT, ..r4_tuning() };
+        let app = crate::App::builder(crate::Config::default())
+            .clock(clock.clone())
+            .tuning(tuning)
+            .backend(Arc::new(Arc::clone(&hook)))
+            .build()
+            .unwrap();
+        let (_dir, store) = r4_store(&app);
+        // Less than the smallest chunk: the replayed write only fills the
+        // chunker, and the release at the end of the replay makes the puts.
+        let bytes = noise(3000, 7);
+        crash_with_an_open_file(&app, &store, &bytes);
+
+        // The steps of `start` up to the recovery of the log.
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let opened = check_writable(&app, &store).unwrap();
+        let (io, log) = open_branch_io(&app, &store, "b", None, None, NODE_CACHE_BYTES, None).unwrap();
+        let cs = Arc::clone(io.lock().unwrap().store());
+        let state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap();
+        assert!(state.pending >= 2, "the log holds the create and the write: {}", state.pending);
+        let opts = crate::mount_target::RecoverOpts {
+            hash: None,
+            wal_config: WalConfig::PerOp,
+            meta_cache_size: NODE_CACHE_BYTES,
+            zstd_level: args.zstd_level,
+            dirty: &args.dirty,
+            header: opened.header.as_ref(),
+            message: None,
+        };
+
+        // Ends the hold and stops the helpers, also on a panic.
+        struct EndHold<'a>(&'a ReplayHook, &'a AtomicBool);
+        impl Drop for EndHold<'_> {
+            fn drop(&mut self) {
+                self.1.store(true, SeqCst);
+                self.0.hold_writes(false);
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let freed = AtomicBool::new(false);
+        let (recovered, waited) = std::thread::scope(|s| {
+            let _end = EndHold(&hook, &stop);
+            hook.hold_writes(true);
+            // Two helpers put until each one has filled a pack: both uploads
+            // park in the held disk and take the two upload slots.
+            for h in 0..2u64 {
+                let (cs, stop) = (&cs, &stop);
+                s.spawn(move || {
+                    let mut n = 0u64;
+                    while !stop.load(SeqCst) {
+                        // An error is a busy store: the loop looks at `stop`.
+                        let _ = cs.put(&noise(256 << 10, (h << 40) | n));
+                        n += 1;
+                    }
+                });
+            }
+            if !hook.wait_parked(2) {
+                return (Err("the two uploads of the helpers did not park".to_owned()), Duration::ZERO);
+            }
+            clock.drive(STEP, Duration::from_secs(60), || {
+                if let Err(e) = fill_to_the_cap(&cs) {
+                    return (Err(e), Duration::ZERO);
+                }
+                let t = clock.now();
+                let (tracked, is_tracked) = std::sync::mpsc::channel();
+                let (hook, stop, freed, clock) = (&hook, &stop, &freed, &clock);
+                s.spawn(move || {
+                    // The clock does not move while this loop runs its pass.
+                    let _track = clock.track("the slow disk of the busy replay test");
+                    tracked.send(()).unwrap();
+                    while clock.now() < t + FREE_AT && !stop.load(SeqCst) {
+                        clock.sleep(STEP);
+                    }
+                    stop.store(true, SeqCst);
+                    hook.hold_writes(false);
+                    freed.store(true, SeqCst);
+                });
+                is_tracked.recv().expect("the disk thread ended before it was tracked");
+                let r = recover_pending(&store, &io, &log, &state, &opts).map(|r| r.line).map_err(|e| e.to_string());
+                let waited = clock.now() - t;
+                while !freed.load(SeqCst) {
+                    clock.sleep(STEP);
+                }
+                (r, waited)
+            })
+        });
+        drop(log);
+        let closed = clock.drive(STEP, Duration::from_secs(60), || cs.close());
+        drop(cs);
+        drop(io);
+
+        // The next start: it replays a log that stayed, and reads the file.
+        let next = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None));
+        let (content, ended) = match next {
+            Ok(s) => {
+                let content = try_read_file(&s.fs, "open.bin");
+                (content, r4_end(&clock, s))
+            }
+            Err(e) => (Err(format!("the next start failed: {e}")), false),
+        };
+        drop(dog);
+
+        eprintln!("recovery under a busy store: {recovered:?}; it ran {waited:?} of the clock; held pack writes {}", hook.held());
+        assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
+        assert!(waited >= SLOT_WAIT, "no put of the recovery waited a slot wait: the store was not busy for it ({waited:?})");
+        // The busy error came at the release at the end of the replay, and
+        // the replay gave it: else this test does not run the case.
+        assert!(
+            recovered.as_ref().is_err_and(|e| e.contains("write log replay failed") && e.contains("release of inode")),
+            "the recovery must fail at the last release of the replay: {recovered:?}"
+        );
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert!(ended, "the final commit of the next start works");
+        match content {
+            Ok(got) => assert!(
+                got == bytes,
+                "open.bin lost its bytes: {} bytes read, {} written; the recovery under a busy store gave {recovered:?}",
+                got.len(),
+                bytes.len()
+            ),
+            Err(e) => panic!("open.bin does not read: {e}; the recovery under a busy store gave {recovered:?}"),
+        }
     }
 }
 
