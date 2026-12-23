@@ -8,17 +8,22 @@ const MIN: usize = 256 << 10;
 const MAX: usize = 2 << 20;
 const STREAMS: usize = 16;
 
-#[derive(Default)]
-struct Cursor {
+struct Cursor<C = Charge> {
     next: u64,
     run: usize,
-    tail: Option<Tail>,
+    tail: Option<Tail<C>>,
 }
 
-struct Tail {
+impl<C> Default for Cursor<C> {
+    fn default() -> Self {
+        Self { next: 0, run: 0, tail: None }
+    }
+}
+
+struct Tail<C> {
     data: Vec<u8>,
     pos: usize,
-    _charge: Charge,
+    _charge: C,
 }
 
 type Streams = VecDeque<(storage::PackName, Arc<Mutex<Cursor>>)>;
@@ -48,9 +53,9 @@ impl Windows {
     }
 }
 
-impl Cursor {
+impl<B> Cursor<B> {
     fn read<C>(&mut self, off: u64, dst: &mut [u8], mut get: impl FnMut(u64, &mut [u8]) -> Result<usize, C>,
-        reserve: impl FnOnce(usize) -> Option<Charge>) -> Result<usize, C> {
+        reserve: impl FnOnce(usize) -> Option<B>) -> Result<usize, C> {
         let size = dst.len();
         if self.next != off || size == 0 || size >= MAX {
             self.run = 0;
@@ -100,7 +105,7 @@ mod tests {
 
     #[test]
     fn pressure_and_seeks_use_exact_demand() {
-        let mut c = Cursor::default();
+        let mut c = Cursor::<()>::default();
         let mut buf = [0; 4096];
         for off in [0, 4096, 8192, 123, 123] {
             let n = c.read(off, &mut buf, |start, out| {
@@ -109,5 +114,41 @@ mod tests {
             }, |_| None).unwrap();
             assert_eq!(n, 4096);
         }
+    }
+
+    #[test]
+    fn sequential_tail_saves_gets_but_never_replays_a_bad_transfer() {
+        let mut c = Cursor::<()>::default();
+        let mut calls = Vec::new();
+        let mut buf = vec![0; 128 << 10];
+        let mut get = |start: u64, out: &mut [u8]| {
+            calls.push((start, out.len()));
+            for (i, byte) in out.iter_mut().enumerate() {
+                *byte = ((start + i as u64) >> 17) as u8;
+            }
+            Ok::<_, ()>(out.len())
+        };
+        for i in [0u64, 1, 2, 3, 4, 5, 6, 7, 7] {
+            let n = c.read(i << 17, &mut buf, &mut get, |_| Some(())).unwrap();
+            assert_eq!(n, buf.len());
+            assert!(buf.iter().all(|&b| b == i as u8));
+        }
+        assert_eq!(calls, [(0, 131072), (131072, 131072), (262144, MIN),
+            (524288, 2 * MIN), (7 << 17, 131072)]);
+    }
+
+    #[test]
+    fn failed_and_short_fills_do_not_expose_unfilled_bytes() {
+        let mut c = Cursor::<()> { run: 3, ..Default::default() };
+        let mut buf = [0xff; 4096];
+        assert_eq!(c.read(0, &mut buf, |_, _| Err(7), |_| Some(())), Err(7));
+        assert!(c.tail.is_none());
+        let n = c.read(0, &mut buf, |_, out| {
+            out[..3].fill(1);
+            Ok::<_, ()>(3)
+        }, |_| Some(())).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(&buf[..4], &[1, 1, 1, 0xff]);
+        assert!(c.tail.is_none());
     }
 }
