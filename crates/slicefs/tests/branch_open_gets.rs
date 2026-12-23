@@ -254,10 +254,10 @@ fn snap_bound(c: &Counts) -> u64 {
 /// `root create` (pages of a filter or of a run) have a bound that does not
 /// depend on the packs. The puts of `root create` are the pack of its new
 /// objects, one delta of the store index and the objects of the pack list of
-/// its commit; that list has the same packs at both sizes (those of the new
-/// branch), but its count of pages changes from run to run (#764), so the
-/// test reads it from the list. The test of the store with no gc stays above:
-/// there the counts grow.
+/// its commit; that list has the same count of packs at both sizes (the
+/// packs of the new branch), but its count of pages changes from run to run
+/// (#764), so the test reads it from the list. The test of the store with no
+/// gc stays above: there the counts grow.
 #[test]
 fn root_create_and_branch_open_are_flat_after_gc() -> Result<()> {
     let _dog = watchdog("root_create_and_branch_open_are_flat_after_gc", LIMIT);
@@ -287,7 +287,7 @@ fn root_create_and_branch_open_are_flat_after_gc() -> Result<()> {
         seen.push((Counts { puts: create.puts - list, ..create }, open));
         lists.push(list_packs);
     }
-    assert_eq!(lists[0], lists[1], "root create: the pack list of the new branch has the same packs at both sizes");
+    assert_eq!(lists[0], lists[1], "root create: the pack list of the new branch has the same count of packs at both sizes");
     for (path, small, big) in [("root create", seen[0].0, seen[1].0), ("BranchLog::open_with", seen[0].1, seen[1].1)] {
         assert_eq!(without_snaps(&small), without_snaps(&big), "{path}: the same requests at about 100 and at about 5,000 packs");
     }
