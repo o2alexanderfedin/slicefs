@@ -1,33 +1,12 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v2.9",
-  "phases": [
-    {
-      "number": "63",
-      "name": "GC exit code",
-      "status": "complete"
-    },
-    {
-      "number": "64",
-      "name": "Unmount time limit at the first signal",
-      "status": "complete"
-    },
-    {
-      "number": "65",
-      "name": "Release v2.8.0",
-      "status": "complete"
-    },
-    {
-      "number": "66",
-      "name": "LRU snapshot page cache (#573)",
-      "status": "complete"
-    }
-  ],
+  "milestone": "v2.10",
+  "phases": [],
   "next": {
-    "command": "/gsd-progress",
-    "label": "Show progress",
-    "reason": "Unsure of state — showing progress"
+    "command": "/gsd-discuss-phase",
+    "label": "Discuss the first phase",
+    "reason": "Project initialized — plan your first phase"
   },
-  "updated_at": "2026-12-23T04:38:55.496Z"
+  "updated_at": "2026-12-23T06:58:33.240Z"
 }

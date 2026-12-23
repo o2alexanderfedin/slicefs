@@ -1,20 +1,16 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.9
-status: Awaiting next milestone
-stopped_at: Milestone v2.9 complete
-last_updated: "2026-12-23T04:38:55.425Z"
-last_activity: 2026-12-23
-last_activity_desc: Milestone v2.9 completed and archived
-state_head: 95d05900e683c36d5f0c7ce6d4a20a253d808c47
+milestone: v2.10
+milestone_name: Writes do not fail under load
+status: planning
+last_updated: "2026-12-23T06:58:33.228Z"
+last_activity: 2026-12-22
 progress:
-  total_phases: 4
-  completed_phases: 4
-  total_plans: 6
-  completed_plans: 6
-  percent: 100
-milestone_name: Release v2.8 and two operator fixes
-current_phase_name: "LRU snapshot page cache (#573)"
+  total_phases: 0
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -28,10 +24,11 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase: Milestone v2.9 complete
+Phase: Not started (defining requirements)
 Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-12-23 — Milestone v2.9 completed and archived
+Status: Defining requirements
+Last activity: 2026-12-22 — Milestone v2.10 started
+
 
 ## Performance Metrics
 
