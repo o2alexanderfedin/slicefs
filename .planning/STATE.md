@@ -2,12 +2,12 @@
 gsd_state_version: "1.0"
 milestone: v2.9
 milestone_name: Release v2.8 and two operator fixes
-current_phase_name: defining requirements
-status: planning
+current_phase_name: LRU snapshot page cache (#573)
+status: phases complete
 stopped_at: "Completed 66-01-PLAN.md (LRU snapshot page cache, #573)"
 last_updated: "2026-12-23T03:47:16.824Z"
-last_activity: 2026-12-22
-last_activity_desc: Milestone v2.9 started
+last_activity: 2026-12-23
+last_activity_desc: Phase 66 executed (LRU snapshot page cache)
 state_head: 752172aae5513482d859df4351a2c0e3558bdd2d
 progress:
   total_phases: 4
@@ -24,7 +24,7 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-18)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Planning the next milestone (v2.8 complete 2026-12-22, not released yet)
+**Current focus:** v2.9: Phases 63-66 complete (v2.8.0 released 2026-12-23); next: milestone audit and close
 
 ## Current Position
 
