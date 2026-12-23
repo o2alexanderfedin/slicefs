@@ -851,7 +851,13 @@ fn run(at: &[(Loc, usize)], from: usize, join: &mut Join<'_>) -> (u64, usize, us
     (first, (end - first) as usize, to)
 }
 
-type PendingRead = crate::tasks::Ticket<storage::Result<Vec<u8>>>;
+/// A helper read of the first extent of a pack: its planned start and
+/// length, and the ticket of its bytes.
+struct PendingRead {
+    first: u64,
+    len: usize,
+    task: crate::tasks::Ticket<storage::Result<Vec<u8>>>,
+}
 
 // Start only the first extent of each additional pack. The owner reads the
 // first pack and verifies all results in the original order. A missing pack
@@ -882,7 +888,7 @@ fn start_reads(store: &Store, places: &BTreeMap<PackName, Vec<(Loc, usize)>>, li
                     bytes.truncate(n);
                     Ok::<_, storage::StoreError>(bytes)
                 }) else { return pending };
-                pending.insert(pack, task);
+                pending.insert(pack, PendingRead { first, len, task });
             }
             from = to;
         }
@@ -919,8 +925,11 @@ fn read_pack_into(
             // keeps its own checked bytes, which do not change.
             let base = ext.buf.len();
             let area = ext.buf.area(len);
-            let read = match pending.take() {
-                Some(task) => {
+            // The plan copies the gap budget. After a gone pack the budget
+            // of this pack can differ from the plan: then the helper read is
+            // not used, and the two reads of this copy stay direct reads.
+            let read = match pending.take().filter(|p| p.first == first && p.len == len) {
+                Some(PendingRead { task, .. }) => {
                     let (data, _charge) = task.take();
                     data.map(|bytes| {
                         area[..bytes.len()].copy_from_slice(&bytes);
