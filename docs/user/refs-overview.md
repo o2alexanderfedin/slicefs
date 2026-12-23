@@ -95,10 +95,11 @@ A commit keeps its tree, and its tar view when it has one (`seed --tar-view`, `i
 
 The collector does not follow commit parents. A parent that no ref holds is freed. `root log` then prints `older commits were removed by the collector`.
 
-A delete of a branch or a tag leaves a tombstone (a record of 24 bytes). The tombstone keeps no data. The name stays taken until a collector removes the tombstone. A collector removes it when these two conditions are true:
+A delete of a branch or a tag leaves a tombstone (a record of 24 bytes). The tombstone keeps no data. The name stays taken until a collector removes the tombstone. A collector can remove it when these conditions are true:
 
 - Each writer that was alive when the collector first saw the tombstone is now dead or closed.
-- The grace time is over on the clock of that one collector process. The default is 24 hours. These two conditions are the same for branch names and tag names.
+- The grace time is over on the clock of that one collector process. The default is 24 hours. These conditions are the same for branch names and tag names.
+- The backend supports safe version-conditional deletion. GC retains a tombstone if the backend reports this operation as unsupported.
 
 A new `slicefs gc` process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. You give a shorter time with `--name-grace SECS`. Or the process runs long (use `--for SECS`).
 

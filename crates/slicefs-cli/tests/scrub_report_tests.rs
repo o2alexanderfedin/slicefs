@@ -172,7 +172,7 @@ fn scrub_help_has_the_exit_status_block() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{stdout}");
     // clap can drop the period at the end of the summary line.
-    assert!(stdout.contains("Check every stored object and list the files that a bad object damages"), "{stdout}");
+    assert!(stdout.contains("Check objects reachable from current refs and list affected files"), "{stdout}");
     let lines: Vec<&str> = stdout.lines().collect();
     for want in slicefs_cli::cli::SCRUB_EXIT_HELP.lines() {
         assert!(lines.contains(&want), "{want:?}: {stdout}");
@@ -283,6 +283,34 @@ fn a_tag_only_chunk_is_scrubbed() {
     assert_eq!(out.status.code(), Some(1), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
     assert_eq!(v["bad_objects"], 1, "{stdout}");
+}
+
+/// #788: scrub checks reachability, not all physical pack bytes. The
+/// identical damaged pack must remain after the final retaining tag is
+/// deleted, with no collector run between the two scrub commands.
+#[test]
+fn scrub_does_not_scan_unreferenced_pack_damage() {
+    let big = data(52, 256 << 10);
+    let (_dir, store, _) = tag_only_store(&big);
+    let range = chunk_store::chunk_ranges(&big).into_iter().max_by_key(|r| r.len()).unwrap();
+    let id = chunk_store::Blake3_256.id(&big[range]);
+    let (pack, original) = common::damage_object(&store, &id);
+    let damaged_bytes = std::fs::read(&pack).unwrap();
+    assert_ne!(damaged_bytes, original);
+
+    let out = scrub(&store, true);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["bad_objects"], 1, "{v}");
+
+    let app = common::app(None);
+    slicefs_cli::roots::delete(&app, &store, "v1", false, false).unwrap();
+    let out = scrub(&store, true);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["status"], "clean", "{v}");
+    assert_eq!(v["bad_objects"], 0, "{v}");
+    assert_eq!(std::fs::read(&pack).unwrap(), damaged_bytes);
 }
 
 /// OPS-01, [Per-ref check] and [Labels]: the path pass walks the tree of

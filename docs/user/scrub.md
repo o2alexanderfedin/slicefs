@@ -1,7 +1,9 @@
 # Check a store with scrub
 
-`slicefs scrub` checks every stored object and lists the files that a bad
-object damages.
+`slicefs scrub` checks the objects reachable from the live root and current
+refs and lists the files that a bad object damages. It does not scan every
+physical pack, unreferenced object or redundant copy. A clean result means
+no damage was found in the checked roots; it is not a full-media check.
 
 On this page, the **live root** is the last commit of the branch of this host
 (the global option `--branch NAME` names another branch). The **refs** are
@@ -18,7 +20,8 @@ Scrub has two passes.
    so a GC cannot free the commit during the scrub. Scrub renews the hold.
    Scrub follows the links from the commit object to the root record, the
    map nodes, the manifest pages and the file nodes. It reads each node
-   one time for each commit. It sorts the chunk IDs in temp files. Then it
+   one time for each commit while the node-ID working set holds it. It sorts
+   the chunk IDs in temp files. Then it
    reads each unique chunk one time. Each read checks the CRC of the record
    and the hash of the data. A parent commit that a GC removed is not damage.
    Scrub does not read parent commits, so it does not report a missing
@@ -53,13 +56,14 @@ in `--local-dir`). Scrub removes these files at the end.
 
 - After a crash or a power loss.
 - After a disk error, for example an I/O error in the system log.
-- Before you remove a backup of the files in the store.
+- Before you remove a backup of the files in the store; separately verify
+  the files and the coverage of their retained refs. Scrub is not a backup.
 - From time to time. A bad disk sector can stay hidden until a program
   reads it.
 
 ## Run time and memory
 
-- Scrub reads every stored object one time. In our test, scrub read at
+- The check pass reads the required objects of each distinct commit. In our historical test, scrub read at
   33.7 MB/s (a store of 205.6 MiB with 300,000 small files) and
   37.5 MB/s (a store of 16.4 MiB with 30,000 small files). See the section
   "Scrub (#210)" of [the memory research](../research/gc-memory.md).
@@ -70,7 +74,8 @@ in `--local-dir`). Scrub removes these files at the end.
   scrub.
 - A store with many refs and damage takes one walk for each distinct tree.
   Refs on the same commit, or on commits with the same tree, add no walk.
-- The memory of the scrub does not grow with the store. Scrub keeps at most
+- Scrub keeps maps that grow with the number of refs, distinct commits and
+  distinct trees. The object-ID working sets have separate bounds: scrub keeps at most
   1,000,000 node IDs in memory. When that set is full, scrub empties it.
   Then scrub reads a node again when it sees that node again. The chunk IDs are in temp files,
   not in memory. In a test with 2,000,000 objects, the process grew by less
@@ -109,7 +114,7 @@ unmount the store first.
 
 ## The output
 
-A clean store:
+A store with no damage found in the checked roots:
 
 ```text
 SliceFS Scrub Report
@@ -223,7 +228,7 @@ backslashes and newlines in the text are escaped.
 
 ```text
 Exit status:
-  0    the store is clean
+  0    no damage found in the checked roots
   1    damage found: a bad object, or a metadata node that cannot be read
   2    scrub could not run: no store, a refused header, a hold that is
        lost, or no temp folder below <store>/local
