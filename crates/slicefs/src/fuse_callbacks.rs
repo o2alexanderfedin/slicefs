@@ -202,7 +202,7 @@ fn file_fence(fs: &SliceFsFilesystem) -> EmptyResult {
     if let Some(log) = fs.checkpoint_log.as_ref().and_then(std::sync::Weak::upgrade)
         && log.checkpoint_due()
     {
-        return crate::pool::uninterruptible(|| {
+        let result = crate::pool::uninterruptible(|| {
             use std::sync::atomic::Ordering::{Acquire, Release};
             let epoch = fs.checkpoint_errors.load(Acquire);
             let _head = fs.hold_head();
@@ -217,15 +217,12 @@ fn file_fence(fs: &SliceFsFilesystem) -> EmptyResult {
                 }
                 EmptyResult::Error(libc::EIO)
             };
-            if fs.checkpoint_overlap && log.checkpoint_due() {
-                // Keep writer ownership and GC exclusion while allowing other
-                // shared requests to append. Writer::flush seals a bounded
-                // prefix and waits for the numbered uploads in that prefix.
-                // Never upgrade this guard in place or publish from this pass.
-                let _shared = fs.gate_shared();
-                if fs.is_shut_down() || fs.content().sync().is_err() {
-                    return failed();
-                }
+            // Keep writer ownership and GC exclusion while allowing other
+            // shared requests to append. Writer::flush seals a bounded
+            // prefix and waits for the numbered uploads in that prefix.
+            // Never upgrade this guard in place or publish from this pass.
+            if fs.checkpoint_overlap && log.checkpoint_due() && !fs.checkpoint_prefix() {
+                return failed();
             }
             let _all = fs.gate_exclusive();
             if fs.is_shut_down() {
@@ -242,6 +239,8 @@ fn file_fence(fs: &SliceFsFilesystem) -> EmptyResult {
                 Err(_) => failed(),
             }
         });
+        debug_assert!(chunk_store::sync::rank::held().is_empty(), "checkpoint reply with a lock held");
+        return result;
     }
     serve(fs, || fsync_wal(fs))
 }

@@ -4617,6 +4617,13 @@ impl SliceFsFilesystem {
         }).map_err(|_| libc::EIO)
     }
 
+    /// Stage a prefix while holding the head lock. Only the final exclusive
+    /// cut can acknowledge a checkpoint. Never return a lock to a callback.
+    pub(crate) fn checkpoint_prefix(&self) -> bool {
+        let _shared = self.gate_shared();
+        !self.is_shut_down() && self.content.sync().is_ok()
+    }
+
     /// Commit with a clean cut of the write log (#20): first write the
     /// streamed prefix of each open write handle into its manifest (an
     /// overlay's base is there already), so that the root holds every request
