@@ -188,26 +188,26 @@ fn flush_request(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u6
 /// timer commit, but keep the exclusive gate until publication so a busy
 /// writer cannot continuously invalidate the clean end of the journal.
 fn file_fence(fs: &SliceFsFilesystem) -> EmptyResult {
-    if let Some(log) = fs.checkpoint_log.as_ref().and_then(std::sync::Weak::upgrade) {
-        if log.checkpoint_due() {
-            return crate::pool::uninterruptible(|| {
-                let _head = fs.hold_head();
-                let _all = fs.gate_exclusive();
-                if fs.is_shut_down() {
-                    return EmptyResult::Error(libc::EIO);
-                }
-                // An earlier waiter may already have covered this call.
-                if log.checkpoint_due() && fs.commit_cut().is_err() {
-                    return EmptyResult::Error(libc::EIO);
-                }
-                // Clean after retirement. Otherwise fence any relogged tail
-                // and surface sticky errors exactly as in the ordinary path.
-                match fs.meta().flush_wal() {
-                    Ok(()) => EmptyResult::Ok,
-                    Err(_) => EmptyResult::Error(libc::EIO),
-                }
-            });
-        }
+    if let Some(log) = fs.checkpoint_log.as_ref().and_then(std::sync::Weak::upgrade)
+        && log.checkpoint_due()
+    {
+        return crate::pool::uninterruptible(|| {
+            let _head = fs.hold_head();
+            let _all = fs.gate_exclusive();
+            if fs.is_shut_down() {
+                return EmptyResult::Error(libc::EIO);
+            }
+            // An earlier waiter may already have covered this call.
+            if log.checkpoint_due() && fs.commit_cut().is_err() {
+                return EmptyResult::Error(libc::EIO);
+            }
+            // Clean after retirement. Otherwise fence any relogged tail
+            // and surface sticky errors exactly as in the ordinary path.
+            match fs.meta().flush_wal() {
+                Ok(()) => EmptyResult::Ok,
+                Err(_) => EmptyResult::Error(libc::EIO),
+            }
+        });
     }
     serve(fs, || fsync_wal(fs))
 }
