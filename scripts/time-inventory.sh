@@ -243,6 +243,7 @@ crates/slicefs/src/header[.]rs@try_store_lock@Instant::now[(]|thread::sleep[(]LO
 crates/slicefs/src/unmount[.]rs@run_unmount@thread::sleep[(]Duration::from_secs[(]1[)][)]@other-process@the pause after the kill of the processes that hold a mount
 crates/slicefs/src/unmount[.]rs@wait_exit|wait_store_free|wait_lock_free|wait_daemon@Instant::now[(]|[.]elapsed[(][)]|thread::sleep[(]EXIT_POLL[)]@other-process@the wait for daemon processes to end and to free their locks
 crates/slicefs/src/unmount[.]rs@stdout_within@recv_timeout[(]limit[)]|Instant::now[(]|thread::sleep[(]REAP_POLL[)]@other-process@the time limit of an external command (lsof, ps, an unmount program) that can stall on a mount that does not answer, from its start to its exit
+crates/slicefs/src/unmount[.]rs@force_call_within@recv_timeout[(]cap[)]@other-process@the time limit of the forced unmount call of a signal stop on macOS (#786), which can stall on a mount whose server does not answer; the cap comes from the clock of the stop
 RULES_END
 
 # The cases of --self-test. Each case writes fixtures into a fresh tree that
