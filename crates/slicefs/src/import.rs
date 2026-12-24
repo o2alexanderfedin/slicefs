@@ -292,11 +292,13 @@ impl Tree<'_> {
     /// what was at `path` goes first.
     fn put(&mut self, path: &[u8], m: &InodeMeta, content: Option<ObjectKey>) -> Result<(), String> {
         let (parent, name) = self.parent_of(path)?;
+        // The manifest page first: a failed put (#830) changes nothing.
+        let digest = content.map(|key| self.meta.prepare_manifest(&[key])).transpose().map_err(text)?;
         self.clear(parent, name)?;
         let ino = self.meta.create_inode(m).map_err(text)?;
         self.meta.link_name(parent, name, ino).map_err(text)?;
-        if let Some(key) = content {
-            self.meta.set_manifest(ino, &[key]).map_err(text)?;
+        if let Some(digest) = digest {
+            self.meta.set_manifest_digest(ino, digest).map_err(text)?;
         }
         Ok(())
     }

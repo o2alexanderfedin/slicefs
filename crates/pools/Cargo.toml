@@ -1,6 +1,6 @@
 [package]
 name = "pools"
-version = "2.9.0"
+version = "2.9.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Pools of reusable items behind a trait, given to the services by the composition root"
