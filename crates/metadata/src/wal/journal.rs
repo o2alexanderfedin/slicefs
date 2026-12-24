@@ -200,7 +200,14 @@ impl JournalLog {
     ) -> Result<(), WalError> {
         // The records after the cut are durable before the commit stops the
         // replay of the records before it.
-        self.sync()?;
+        // Every pre-cut mutation is now represented by the durable
+        // objects. If nothing follows the cut, publishing their head is
+        // the durability fence. Relogged extents and any other suffix
+        // still take the full WAL path before changing the head.
+        self.drain()?;
+        if cut.old_failed || self.is_failed() || !self.log.checkpoint_covers(cut.last) {
+            self.sync()?;
+        }
         assert_none_at_least(Rank::Store);
         cs.commit_branch(&self.log, head, crate::kinds::K_COMMIT, note, cut.last)
             .map(drop)
