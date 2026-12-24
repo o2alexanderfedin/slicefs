@@ -444,6 +444,69 @@ impl FileJournal {
     }
 }
 
+// A long zero suffix needs no blocks. Only use this on a clean EOF:
+// open repairs torn suffixes, append rolls back short writes and install
+// starts a fresh file. Never skip bytes on an in-place overwrite.
+fn append_record(file: &File, off: u64, header: &[u8; HEAD], data: &[u8]) -> io::Result<()> {
+    // Keep a small prefix for the branch, WAL, and operation headers.
+    // The quick probe makes the normal incompressible case constant work.
+    if data.len() >= 32 * 1024 && data[128..136] == [0; 8]
+        && data[128..].iter().all(|&b| b == 0)
+    {
+        write_frame(file, off, header, &data[..128])?;
+        return file.set_len(off + HEAD as u64 + data.len() as u64);
+    }
+    write_frame(file, off, header, data)
+}
+
+fn write_frame(file: &File, off: u64, header: &[u8; HEAD], data: &[u8]) -> io::Result<()> {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+    {
+        use std::os::fd::AsRawFd;
+        let parts = [header.as_slice(), data].map(|s| libc::iovec {
+            iov_base: s.as_ptr().cast_mut().cast(),
+            iov_len: s.len(),
+        });
+        let pos = i64::try_from(off).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: pwritev only reads these two live slices, the descriptor
+        // is borrowed for the call and the record size was checked by append.
+        let n = unsafe { libc::pwritev(file.as_raw_fd(), parts.as_ptr(), 2, pos) };
+        if n == (HEAD + data.len()) as isize {
+            return Ok(());
+        }
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if !matches!(e.raw_os_error(), Some(libc::EINTR | libc::ENOSYS | libc::EOPNOTSUPP)) {
+                return Err(e);
+            }
+        }
+        // Short write or unsupported syscall. The append lock is still
+        // held and no reader can see this record yet. Rewrite at the same
+        // offsets using the portable exact-write path.
+    }
+    file.write_all_at(header, off)?;
+    file.write_all_at(data, off + HEAD as u64)
+}
+
+// Start background writeback of completed extents while later records
+// arrive. Never wait for it or advance durable here. Only sync() can
+// acknowledge a fence, including when this optional hint is unsupported.
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+fn start_writeback(file: &File, old: u64, end: u64) {
+    use std::os::fd::AsRawFd;
+    const STRIDE: u64 = 8 << 20;
+    let start = old / STRIDE * STRIDE;
+    let stop = end / STRIDE * STRIDE;
+    if stop > start {
+        // SAFETY: the descriptor remains open for the synchronous syscall.
+        // WRITE alone has no wait or completion/error-consumption flags.
+        unsafe {
+            libc::sync_file_range(file.as_raw_fd(), start as i64, (stop - start) as i64,
+                libc::SYNC_FILE_RANGE_WRITE);
+        }
+    }
+}
+
 impl Journal for FileJournal {
     fn append(&self, rec: &[u8]) -> Result<Lsn> {
         let op = "append";
@@ -452,14 +515,15 @@ impl Journal for FileJournal {
         }
         self.change(op, |s| {
             let at = s.end + HEAD as u64;
-            let wrote = s
-                .file
-                .write_all_at(&head(s.next, rec), s.end)
-                .and_then(|()| s.file.write_all_at(rec, at));
+            let wrote = append_record(&s.file, s.end, &head(s.next, rec), rec);
             if let Err(e) = wrote {
                 // A part of the record can be there.
                 s.broken = s.file.set_len(s.end).is_err();
                 return Err(e);
+            }
+            #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+            if self.sync == FileSync::Full {
+                start_writeback(&s.file, s.end, at + rec.len() as u64);
             }
             s.end = at + rec.len() as u64;
             s.next += 1;
@@ -623,6 +687,45 @@ mod tests {
         })
         .unwrap();
         out
+    }
+
+    #[test]
+    fn sparse_and_dense_records_reopen_and_survive_a_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zero = vec![0; 128 << 10];
+        zero[..128].fill(7);
+        let mut almost = zero.clone();
+        *almost.last_mut().unwrap() = 1;
+        let j = FileJournal::open(dir.path()).unwrap();
+        j.append(b"prefix").unwrap();
+        j.append(&zero).unwrap();
+        j.append(&almost).unwrap();
+        j.append(&zero).unwrap();
+        j.sync().unwrap();
+        drop(j);
+        let j = FileJournal::open(dir.path()).unwrap();
+        assert_eq!(all(&j)[1..], [(1, zero.clone()), (2, almost.clone()), (3, zero.clone())]);
+        j.drop_before(Lsn(1)).unwrap();
+        drop(j);
+        let j = FileJournal::open(dir.path()).unwrap();
+        assert_eq!(all(&j), [(1, zero.clone()), (2, almost), (3, zero)]);
+    }
+
+    #[test]
+    fn torn_sparse_tail_is_cut_before_reusing_the_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = FileJournal::open(dir.path()).unwrap();
+        j.append(b"ok").unwrap();
+        j.sync().unwrap();
+        j.append(&vec![0; 128 << 10]).unwrap();
+        drop(j);
+        let path = dir.path().join("journal");
+        let f = File::options().write(true).open(path).unwrap();
+        f.set_len(f.metadata().unwrap().len() - 1).unwrap();
+        drop(f);
+        let j = FileJournal::open(dir.path()).unwrap();
+        assert_eq!(j.append(b"new").unwrap(), Lsn(1));
+        assert_eq!(all(&j), [(0, b"ok".to_vec()), (1, b"new".to_vec())]);
     }
 
     #[test]
