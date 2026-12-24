@@ -1423,12 +1423,11 @@ pub(crate) fn start_in<A: MountServices>(
     if mount_writable && matches!(location(store_path), Ok(crate::Location::Dir(_)))
         && matches!(parse_wal_config(args.wal_strategy.as_deref()), WalConfig::PerOp)
         && std::env::var("SLICEFS_CHECKPOINT_FSYNC").as_deref() == Ok("1")
+        && let Some(log) = fs.meta().branch_log()
     {
-        if let Some(log) = fs.meta().branch_log() {
-            log.enable_checkpoints();
-            fs.checkpoint_log = Some(Arc::downgrade(&log));
-            out(Stream::Out, "Local checkpoint mode: large file fsyncs can publish the branch.");
-        }
+        log.enable_checkpoints();
+        fs.checkpoint_log = Some(Arc::downgrade(&log));
+        out(Stream::Out, "Local checkpoint mode: large file fsyncs can publish the branch.");
     }
     if fixed {
         fs.set_fixed();
