@@ -1402,6 +1402,8 @@ pub struct SliceFsFilesystem {
     /// reclaimed), and at the last release of the inode. The old entries
     /// drop after the map unlock.
     readers: sync::Mutex<HashMap<u64, Arc<InodeReader>>>,
+    // Per view. Only successful, single-key manifest pages are retained.
+    manifest_roots: sync::Mutex<HashMap<ObjectKey, ObjectKey>>,
     /// `content::Reader::open` calls of the read paths of `read_root_with`
     /// (for tests: a READ that finds the per-inode reader busy forks its seed
     /// and opens none).
@@ -1582,6 +1584,7 @@ impl SliceFsFilesystem {
             cells: CellMap::new(&clock),
             dirty_total: AtomicUsize::new(0),
             readers: sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::Readers, &clock),
+            manifest_roots: sync::Mutex::new(Rank::Short, HashMap::new()),
             cold_reader_opens: AtomicU64::new(0),
             handles: sync::Mutex::new(Rank::Short, HandleTable::default()).timed(Site::Handles, &clock),
             dir_cursors: sync::Mutex::new(Rank::Short, HashMap::new()),
@@ -3410,6 +3413,28 @@ impl SliceFsFilesystem {
         self.read_bytes_hook.lock().clone()
     }
 
+    /// Do not hold the cache lock across storage access. Two cold readers
+    /// may fill the same entry. Eviction affects only the next lookup.
+    fn manifest_root(
+        &self,
+        digest: ObjectKey,
+        load: impl FnOnce() -> Result<Vec<ObjectKey>, i32>,
+    ) -> Result<Option<ObjectKey>, i32> {
+        const LIMIT: usize = 64;
+        if let Some(root) = self.manifest_roots.lock().get(&digest).copied() {
+            return Ok(Some(root));
+        }
+        let entries = load()?;
+        if let [root] = entries.as_slice() {
+            let mut cache = self.manifest_roots.lock();
+            if cache.len() >= LIMIT && !cache.contains_key(&digest) {
+                cache.clear();
+            }
+            cache.insert(digest, *root);
+        }
+        Ok(entries.first().copied())
+    }
+
     /// Run the read `f` on a reader of the content `root` of `ino`, with no
     /// read bytes hook. The map lock is held only to clone or add the `Arc`.
     /// - No entry: open a reader with no lock, read, then keep it with a fork
@@ -4483,6 +4508,14 @@ impl SliceFsFilesystem {
                     Some(k) => self.read_root(ino, k, o, n),
                     None => Ok(Vec::new()),
                 }).map(ReadOut::from_vec).map_err(|_| libc::EIO);
+            }
+            None if self.read_only => {
+                // Resolve the inode in this view on every request. Only the
+                // checked digest-to-root mapping is immutable across reads.
+                let digest = self.meta.manifest_of(ino).map_err(|_| libc::EIO)?.ok_or(libc::EIO)?;
+                let root = self.manifest_root(digest, || self.meta.manifest_entries(&digest).map_err(|_| libc::EIO))?;
+                let Some(root) = root else { return Ok(ReadOut::from_vec(Vec::new())) };
+                root
             }
             None => {
                 // Fall back to committed manifest
@@ -6341,6 +6374,24 @@ mod tests {
     use std::time::Instant;
     use slicefs_traits::metadata::{InodeMeta, MetadataStore};
     use tempfile::TempDir;
+
+    #[test]
+    fn manifest_cache_only_reuses_successful_singletons_by_digest() {
+        let (fs, _dir) = fresh_fs();
+        let (a, b, root) = (ObjectKey::example(1), ObjectKey::example(2), ObjectKey::example(3));
+        assert_eq!(fs.manifest_root(a, || Err(libc::EIO)), Err(libc::EIO));
+        assert_eq!(fs.manifest_root(a, || Ok(vec![])), Ok(None));
+        assert_eq!(fs.manifest_root(a, || Ok(vec![b, root])), Ok(Some(b)));
+        assert!(fs.manifest_roots.lock().is_empty());
+        assert_eq!(fs.manifest_root(a, || Ok(vec![root])), Ok(Some(root)));
+        assert_eq!(fs.manifest_root(a, || panic!("unexpected second fetch")), Ok(Some(root)));
+        assert_eq!(fs.manifest_root(b, || Err(libc::EIO)), Err(libc::EIO));
+        for i in 4..=80 {
+            fs.manifest_root(ObjectKey::example(i), || Ok(vec![b])).unwrap();
+            assert!(fs.manifest_roots.lock().len() <= 64);
+        }
+        assert_eq!(fs.manifest_root(a, || Err(libc::EIO)), Err(libc::EIO));
+    }
 
     const S_IFDIR_TEST: u32 = 0o040_000;
     const S_IFREG_TEST: u32 = 0o100_000;
