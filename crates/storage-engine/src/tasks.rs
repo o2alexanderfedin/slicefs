@@ -14,17 +14,15 @@ fn setting(name: &str, default: usize) -> usize {
 static LIMIT: LazyLock<usize> = LazyLock::new(memory_limit);
 
 fn memory_limit() -> usize {
-    #[allow(unused_mut, reason = "only Linux reduces the budget using the cgroup limits")]
-    let mut mib = setting("SLICEFS_IO_MIB", 0).min(4096);
+    let mib = setting("SLICEFS_IO_MIB", 0).min(4096);
     if mib == 0 {
         return 0;
     }
     #[cfg(target_os = "linux")]
-    for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.high"] {
-        if let Some(bytes) = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<usize>().ok()) {
-            mib = mib.min(bytes / 8 / MIB);
-        }
-    }
+    let mib = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.high"]
+        .into_iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok()?.trim().parse::<usize>().ok())
+        .fold(mib, |limit, bytes| limit.min(bytes / 8 / MIB));
     mib.saturating_mul(MIB)
 }
 
