@@ -55,6 +55,7 @@ struct State {
     /// The end of the last record.
     end: u64,
     broken: bool,
+    checkpoints: bool,
     /// The records below this position are durable.
     durable: u64,
     /// One more each time `drop_before` puts a new file in place.
@@ -247,6 +248,10 @@ fn record(
 
 /// Puts a new file in place: the floor and a range of an older file.
 fn install(dir: &Path, floor: u64, from: Option<(&File, u64, u64)>, sync: FileSync) -> io::Result<File> {
+    install_with_note(dir, floor, from, sync, None)
+}
+
+fn install_with_note(dir: &Path, floor: u64, from: Option<(&File, u64, u64)>, sync: FileSync, note: Option<&[u8]>) -> io::Result<File> {
     let temp = dir.join("journal.new");
     let mut how = File::options();
     let how = how.read(true).write(true).create(true).truncate(true);
@@ -262,6 +267,9 @@ fn install(dir: &Path, floor: u64, from: Option<(&File, u64, u64)>, sync: FileSy
             off += n as u64;
             to += n as u64;
         }
+    }
+    if let Some(bytes) = note {
+        append_record(&file, START, &head(floor, bytes), bytes)?;
     }
     sync.all(&file)?;
     fs::rename(temp, dir.join("journal"))?;
@@ -368,6 +376,7 @@ impl FileJournal {
                 next,
                 end,
                 broken: false,
+                checkpoints: false,
                 durable: next,
                 gen: 0,
                 syncing: false,
@@ -522,7 +531,9 @@ impl Journal for FileJournal {
                 return Err(e);
             }
             #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
-            if self.sync == FileSync::Full {
+            // In checkpoint mode give the first 256 MiB a chance to be
+            // retired. Kernel pressure and dirty timers still apply.
+            if self.sync == FileSync::Full && (!s.checkpoints || s.end >= 256 << 20) {
                 start_writeback(&s.file, s.end, at + rec.len() as u64);
             }
             s.end = at + rec.len() as u64;
@@ -647,6 +658,51 @@ impl Journal for FileJournal {
         Ok(())
     }
 
+    fn enable_checkpoints(&self) {
+        self.state.lock().unwrap().checkpoints = true;
+    }
+
+    fn checkpoint_due(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.checkpoints && !s.broken && s.end >= 8 << 20 && s.durable < s.next
+    }
+
+    fn checkpoint_covers(&self, end: Lsn) -> bool {
+        let s = self.state.lock().unwrap();
+        s.checkpoints && !s.broken && !s.syncing && s.next == end.0
+    }
+
+    fn retire_covered(&self, end: Lsn, note: &[u8], recover: bool) -> Result<bool> {
+        self.change("drop_before", |s| {
+            // After a power cut the head can cover more than survived in
+            // the old file. Never reuse any of those positions on reopen.
+            if s.syncing || s.next > end.0 || (if recover { s.next == end.0 } else { !s.checkpoints || s.next != end.0 }) {
+                return Ok(false);
+            }
+            let next = end.0.checked_add(1).ok_or_else(|| io::Error::other("journal position exhausted"))?;
+            if note.len() > MAX_RECORD {
+                return Err(io::Error::other("journal note too long"));
+            }
+            // A rename failure can leave the pathname ambiguous. As with
+            // drop_before, reject further mutations until the next open.
+            s.broken = true;
+            let file = install_with_note(&self.dir, end.0, None, self.sync, Some(note))?;
+            s.file = Arc::new(file);
+            s.floor = end.0;
+            s.next = next;
+            s.end = START + HEAD as u64 + note.len() as u64;
+            s.durable = next;
+            s.end_next = next;
+            s.cohort = 0;
+            s.back_by = None;
+            s.watched = false;
+            s.soon = 0;
+            s.gen += 1;
+            s.broken = false;
+            Ok(true)
+        })
+    }
+
     fn drop_before(&self, l: Lsn) -> Result<()> {
         self.change("drop_before", |s| {
             if l.0 <= s.floor {
@@ -687,6 +743,52 @@ mod tests {
         })
         .unwrap();
         out
+    }
+
+    #[test]
+    fn checkpoint_requires_exact_cover_and_preserves_a_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = FileJournal::open(dir.path()).unwrap();
+        j.append(b"first").unwrap();
+        assert!(!j.checkpoint_covers(Lsn(1)));
+        j.enable_checkpoints();
+        assert!(j.checkpoint_covers(Lsn(1)));
+        j.append(b"relogged").unwrap();
+        assert!(!j.checkpoint_covers(Lsn(1)));
+        assert!(!j.retire_covered(Lsn(1), b"owner", false).unwrap());
+        assert!(!j.retire_covered(Lsn(1), b"owner", true).unwrap());
+        assert_eq!(all(&j).len(), 2);
+        assert!(j.retire_covered(Lsn(2), b"owner", false).unwrap());
+        drop(j);
+        let j = FileJournal::open(dir.path()).unwrap();
+        assert_eq!(all(&j), [(2, b"owner".to_vec())]);
+        assert_eq!(j.append(b"after").unwrap(), Lsn(3));
+    }
+
+    #[test]
+    fn recovery_fences_a_short_old_file_even_without_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = FileJournal::open(dir.path()).unwrap();
+        j.append(b"old note").unwrap();
+        assert!(j.retire_covered(Lsn(100), b"owner", true).unwrap());
+        drop(j);
+        let j = FileJournal::open(dir.path()).unwrap();
+        assert_eq!(all(&j), [(100, b"owner".to_vec())]);
+        assert_eq!(j.append(b"new").unwrap(), Lsn(101));
+    }
+
+    #[test]
+    fn checkpoint_install_failure_blocks_changes_until_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = FileJournal::open(dir.path()).unwrap();
+        j.enable_checkpoints();
+        j.append(b"first").unwrap();
+        fs::create_dir(dir.path().join("journal.new")).unwrap();
+        assert!(j.retire_covered(Lsn(1), b"note", false).is_err());
+        assert!(j.append(b"new").is_err());
+        assert!(j.sync().is_err());
+        drop(j);
+        assert_eq!(all(&FileJournal::open(dir.path()).unwrap()), [(0, b"first".to_vec())]);
     }
 
     #[test]
