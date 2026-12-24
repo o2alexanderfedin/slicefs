@@ -1,12 +1,48 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v2.10",
-  "phases": [],
+  "milestone": "v2.10 — Writes do not fail under load",
+  "phases": [
+    {
+      "number": "67",
+      "name": "Evidence, counters and red tests",
+      "status": "in_progress"
+    },
+    {
+      "number": "68",
+      "name": "Stall primitive and progress sources",
+      "status": "pending"
+    },
+    {
+      "number": "69",
+      "name": "Patient waiters in the mount",
+      "status": "pending"
+    },
+    {
+      "number": "70",
+      "name": "Engine slot wait (#734)",
+      "status": "pending"
+    },
+    {
+      "number": "71",
+      "name": "Release, replay and commit on a busy store (#422)",
+      "status": "pending"
+    },
+    {
+      "number": "72",
+      "name": "Pessimistic step fallback (#655)",
+      "status": "pending"
+    },
+    {
+      "number": "73",
+      "name": "Close #170 and docs",
+      "status": "pending"
+    }
+  ],
   "next": {
-    "command": "/gsd-discuss-phase",
-    "label": "Discuss the first phase",
-    "reason": "Project initialized — plan your first phase"
+    "command": "/gsd-progress --next",
+    "label": "Advance to the next step",
+    "reason": "Phase 1 of 7 · 0% · executing"
   },
-  "updated_at": "2026-12-23T06:58:33.240Z"
+  "updated_at": "2026-12-24T21:44:14.700Z"
 }
