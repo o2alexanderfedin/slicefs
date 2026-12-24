@@ -390,6 +390,27 @@ binary and has no `unsafe` in `src`.
   (a live process, a zombie, a reaped child), in the CI jobs `linux` and
   `macos`.
 
+### unmount.rs: `unmount` in the macOS `force_call_within`
+
+- **File and item**: `crates/slicefs/src/unmount.rs`, the macOS function
+  `force_call_within` (one `unsafe` block). `force_after_limit` in
+  `mount.rs` calls it. This is the step that comes after the unmount limit
+  of a signal stop (#786).
+- **What it does**: it calls `unmount(2)` with the flag `MNT_FORCE` for one
+  mount point. The call runs on a separate thread. The caller waits for the
+  result only for the time that is left in the step.
+- **Safety argument**: the path is a `CString` that the thread owns. The
+  path ends with a NUL byte and stays valid until the call returns. The
+  flags are one integer. The call reads the path. It does not write to the
+  memory of the process. If the path contains a NUL byte, the function
+  gives false and does not make the call.
+- **How it is tested**: the test
+  `unmount::tests::the_forced_unmount_call_fails_with_no_time_or_no_mount`
+  in the CI job `macos` (cases: no time left, a folder that is not a mount
+  point, a path that does not exist). Also the busy mount of the FSKit
+  check `scripts/macos-mount-test/multi-mount.sh signal-limit` in the
+  workflow `macos-mounts.yml`.
+
 ### unmount.rs: `sysctl` in the macOS `argv_of`
 
 - **File and item**: `crates/slicefs/src/unmount.rs`, the macOS `argv_of`
@@ -778,7 +799,7 @@ compares these lines with the code.
 - count: crates/slicefs/src/fuset_watch.rs 2
 - count: crates/slicefs/src/host.rs 1
 - count: crates/slicefs/src/signals.rs 16
-- count: crates/slicefs/src/unmount.rs 7
+- count: crates/slicefs/src/unmount.rs 8
 - count: crates/storage-engine/src/liveness.rs 2
 - count: crates/storage/src/journal.rs 2
 - count: vendor/fuser/examples/passthrough_fork.rs 3
