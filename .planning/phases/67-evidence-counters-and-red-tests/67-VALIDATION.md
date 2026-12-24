@@ -45,11 +45,13 @@ created: "2026-12-24"
 | EVID-01 request_deadline | wait at the deadline -> +1 | unit | `cargo test -p slicefs --lib wait_step_ends_at_the_request_deadline` | extend | ⬜ pending |
 | EVID-01 gate_deadline | gate wait past deadline -> +1 | unit | `cargo test -p slicefs --lib the_gate_wait_ends_at_the_request_deadline` | extend | ⬜ pending |
 | EVID-01 parked_queue_space | park over the bound -> +1 | unit | `cargo test -p slicefs --lib a_park_over_the_bound_ends_at_its_deadline_with_give_up` | extend | ⬜ pending |
+| EVID-01 busy_limit | busy retry past the 60 s limit (deadline not passed) -> +1; deadline exit -> request_deadline only | unit (no wait) + integration (ManualClock) | `cargo test -p slicefs --lib a_busy_retry_at_its_limit_counts_busy_limit` and `cargo test -p slicefs-cli --test store_busy_tests -- --exact a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit` | W0 (67-04) | ⬜ pending |
+| EVID-01 end to end | forced gate deadline seen through `Op::Stats` of a started host | unit | `cargo test -p slicefs --lib a_stats_request_reads_the_live_counters_of_every_root` | W0 (67-01) | ⬜ pending |
 | EVID-01 ctl op | `Op::Stats` round trip, old-server text | unit | `cargo test -p slicefs --lib ctl::tests` | W0 | ⬜ pending |
 | EVID-01 stats output | `live` present/absent, human section, bounded wait | unit | `cargo test -p slicefs --lib stats::tests` | W0 | ⬜ pending |
 | EVID-02 | S7 run recorded | manual (Docker) | `STRESS_SEED=1795492903707110156 S7_THREADS=4 S7_FILE_MIB=2048 S7_FLUSHER=1 scripts/docker-linux-test/run.sh harness s7_budget_baseline` | W0 (harness edits) | ⬜ pending |
 | EVID-03 | replay loses no data on busy last release | unit | `cargo test -p slicefs --lib a_busy_store_at_the_last_release_of_a_replay_loses_no_data` | ✅ | ⬜ pending |
-| EVID-04 | busy page put installs no ZERO digest | unit (ManualClock) | `cargo test -p slicefs --lib <new test>` | W0 | ⬜ pending |
+| EVID-04 | busy page put installs no ZERO digest | integration (ManualClock) | `cargo test -p slicefs-cli --test store_busy_tests -- --exact a_busy_manifest_page_put_installs_no_zero_digest` | W0 (67-02) | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -58,7 +60,7 @@ created: "2026-12-24"
 ## Wave 0 Requirements
 
 - [ ] Counters plumbing (engine, store, opener, fs) before any counter test and before the S7 run
-- [ ] Harness edits: `LOG_SYNCS` on, print the six counters, one line per commit
+- [ ] Harness edits: `LOG_SYNCS` on, print the seven counters, one line per commit
 - [ ] One new stderr line for the head part of the commit
 - [ ] New ctl and stats tests
 - [ ] EVID-04 test and rig (the #793 test as template)

@@ -306,11 +306,23 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 **Depends on**: Nothing (first phase of v2.10; v2.9 ended at Phase 66)
 **Requirements**: EVID-01, EVID-02, EVID-03, EVID-04
 **Success Criteria** (what must be TRUE):
-  1. `slicefs stats` shows an always-on counter for each of the six sources of EIO or `Busy` on the write, flusher, release, replay and commit paths: slot wait, step wait, step tries, request deadline, gate deadline and parked-queue space. A test on virtual time forces each source once and sees its counter go up by one (EVID-01).
+  1. `slicefs stats` shows an always-on counter for each of the seven sources of EIO or `Busy` on the write, flusher, release, replay and commit paths: slot wait, step wait, step tries, request deadline, gate deadline, parked-queue space and the 60 s busy limit (`busy_limit`). A test on virtual time forces each source once and sees its counter go up by one (EVID-01).
   2. One S7 run on current code (seed `1795492903707110156`, 4 writers x 2 GiB, flusher on, Docker Linux) is recorded in `.planning/debug/170-eio-under-load.md` with its stderr and counters. It names the source of each EIO and each flusher error (or says that none was seen), and it splits the time of the slowest commit into gate, cut and finish (`cs.sync`, journal sync, `commit_branch`) (EVID-02).
   3. A test makes the final release of a write-log replay meet a busy store and shows whether data is lost after the next mount. The result is recorded; if data is lost, a separate bug issue is open (EVID-03).
   4. A test makes a manifest-page put meet a busy store and shows whether a ZERO digest is installed. The result is recorded; if it is installed, a separate bug issue is open (EVID-04).
-**Plans**: TBD
+**Plans**: 5 plans
+
+Plans:
+**Wave 1**
+- [ ] 67-01-PLAN.md — tracer: `BusyCounters` through `App`, ctl `stats` op, `slicefs stats` live section and `--json` `live` (wave 1)
+- [ ] 67-02-PLAN.md — EVID-03 confirmed; EVID-04 ZERO-digest red test, owner gate if red (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 67-03-PLAN.md — count sites: slot wait, step wait, step tries, request deadline in the step wait (wave 2)
+- [ ] 67-04-PLAN.md — count sites: parked-queue space, busy-retry deadline, `busy_limit`; mount park wiring (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 67-05-PLAN.md — EVID-02: S7 prints, commit finish split, the run and the record (wave 3)
 
 ### Phase 68: Stall primitive and progress sources
 
