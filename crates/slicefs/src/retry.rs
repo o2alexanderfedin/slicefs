@@ -174,6 +174,10 @@ struct Shared {
     pause_min: Duration,
     pause_max: Duration,
     max_bytes: usize,
+    /// The busy-source counters of the mounted file system
+    /// (`SliceFsFilesystem::busy_counters`): the park counts the exits that
+    /// no file system handle sees, the retry thread and the first attempt.
+    busy: Arc<storage_engine::BusyCounters>,
     /// The waits of requests for space (a test reads it).
     #[cfg(test)]
     space_waits: std::sync::atomic::AtomicUsize,
@@ -210,8 +214,10 @@ impl RetryPark {
     /// counts its work in it, so the pool watch and `close_and_drain` see it.
     /// `clock` is the clock of the mount (`SliceFsFilesystem::clock`): the
     /// pauses, the store-busy limit and all waits of the park are on it.
-    pub fn start(progress: Arc<Progress>, clock: Arc<dyn Clock>) -> io::Result<RetryPark> {
-        RetryPark::with_limits(progress, clock, PAUSE_MIN, PAUSE_MAX, QUEUE_BYTES)
+    /// `busy` is the counter set of the mount (`SliceFsFilesystem::busy_counters`):
+    /// the park counts its exits on it.
+    pub fn start(progress: Arc<Progress>, clock: Arc<dyn Clock>, busy: Arc<storage_engine::BusyCounters>) -> io::Result<RetryPark> {
+        RetryPark::with_limits(progress, clock, PAUSE_MIN, PAUSE_MAX, QUEUE_BYTES, busy)
     }
 
     /// `start` with the pauses and the byte bound of your choice (the tests use
@@ -222,6 +228,7 @@ impl RetryPark {
         pause_min: Duration,
         pause_max: Duration,
         max_bytes: usize,
+        busy: Arc<storage_engine::BusyCounters>,
     ) -> io::Result<RetryPark> {
         let shared = Arc::new(Shared {
             st: Mutex::new(State { queues: BTreeMap::new(), bytes: 0, closed: false, exited: false }),
@@ -235,6 +242,7 @@ impl RetryPark {
             pause_min,
             pause_max,
             max_bytes,
+            busy,
             #[cfg(test)]
             space_waits: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -276,6 +284,7 @@ impl RetryPark {
                 return Ok(st);
             }
             if passed(deadline) {
+                s.busy.parked_queue_space.fetch_add(1, Ordering::Relaxed);
                 return Err(st);
             }
             // One read of the clock for each turn; the deadline is on the same
@@ -518,7 +527,15 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
                 }
                 Step::Busy => {
                     let head = st.queues.get_mut(&ino).and_then(VecDeque::front_mut).expect("the running head");
-                    if over(&*s.clock, head.limit_at) || passed(head.deadline.as_ref()) {
+                    let at_deadline = passed(head.deadline.as_ref());
+                    let at_limit = over(&*s.clock, head.limit_at);
+                    if at_limit || at_deadline {
+                        // One count per exit: the deadline wins, then the limit.
+                        if at_deadline {
+                            s.busy.request_deadline.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            s.busy.busy_limit.fetch_add(1, Ordering::Relaxed);
+                        }
                         pop_head(s, &mut st, ino);
                         drop(st);
                         p.give_up();
@@ -701,7 +718,15 @@ pub fn retry_or_park<R: Retry>(
         return;
     }
     fs.count_store_busy_retry();
-    if over(&*clock, limit_at) || passed(deadline.as_ref()) {
+    let at_deadline = passed(deadline.as_ref());
+    let at_limit = over(&*clock, limit_at);
+    if at_limit || at_deadline {
+        // One count per exit: the deadline wins, then the limit.
+        if at_deadline {
+            park.shared.busy.request_deadline.fetch_add(1, Ordering::Relaxed);
+        } else {
+            park.shared.busy.busy_limit.fetch_add(1, Ordering::Relaxed);
+        }
         eprintln!(
             "[{}][FUSE] {what}: the chunk store stayed busy for {:.1} s; it fails with EIO",
             crate::util::ts(),
@@ -745,7 +770,7 @@ mod tests {
 
     fn park0(max_bytes: usize) -> RetryPark {
         let clock = Arc::new(storage_engine::SystemClock::default());
-        RetryPark::with_limits(Arc::new(Progress::default()), clock, Duration::ZERO, Duration::ZERO, max_bytes).unwrap()
+        RetryPark::with_limits(Arc::new(Progress::default()), clock, Duration::ZERO, Duration::ZERO, max_bytes, Arc::default()).unwrap()
     }
 
     /// An item for a test: `busy` busy attempts, then done. It logs its events
@@ -865,6 +890,9 @@ mod tests {
         assert!(events(&log, "done").is_empty());
         // Each made at least one attempt before it gave up.
         assert!(events(&log, "attempt").contains(&1) && events(&log, "attempt").contains(&2));
+        // Item 1 ended at its limit, item 2 at its deadline: one count each.
+        let c = park.shared.busy.snapshot();
+        assert_eq!((c.busy_limit, c.request_deadline, c.parked_queue_space), (1, 1, 0), "one exit counts one source");
     }
 
     /// An item of `weight` bytes that is held until `open`.
@@ -928,6 +956,9 @@ mod tests {
         park.park(Item::new(Box::new(f), None, Some(passed_deadline())));
         assert_eq!(events(&log, "give_up"), vec![2]);
         assert_eq!(park.bytes(), 10);
+        // The wait for space ended at the deadline: `parked_queue_space`, not `request_deadline`.
+        let c = park.shared.busy.snapshot();
+        assert_eq!((c.parked_queue_space, c.request_deadline, c.busy_limit), (1, 0, 0));
         open.store(true, StdOrdering::SeqCst);
         drain(&park);
     }
@@ -959,6 +990,8 @@ mod tests {
         // After the close, a park gives the item up at once.
         park.park(item(Fake::new(100, 1, 0, &log)));
         assert_eq!(events(&log, "give_up"), vec![100]);
+        // A closed park counts nothing.
+        assert_eq!(park.shared.busy.snapshot().parked_queue_space, 0);
         // A second drain is quick and Ok.
         drain(&park);
     }
@@ -995,7 +1028,7 @@ mod tests {
     #[test]
     fn a_parked_item_runs_at_its_due_time_on_a_manual_clock() {
         let clock = storage_engine::ManualClock::new();
-        let park = RetryPark::with_limits(Arc::new(Progress::default()), clock.clone(), PAUSE_MIN, PAUSE_MAX, 1 << 20).unwrap();
+        let park = RetryPark::with_limits(Arc::new(Progress::default()), clock.clone(), PAUSE_MIN, PAUSE_MAX, 1 << 20, Arc::default()).unwrap();
         struct At(Arc<storage_engine::ManualClock>, mpsc::Sender<Duration>);
         impl Parked for At {
             fn attempt(&mut self) -> Step {
@@ -1073,6 +1106,36 @@ mod tests {
         assert_eq!(park.deadlines(), vec![want], "the parked item has the deadline of the request");
         open.store(true, StdOrdering::SeqCst);
         assert!(matches!(rx.recv_timeout(BOUND).unwrap(), EmptyResult::Ok));
+        drain(&park);
+    }
+
+    /// A busy first attempt past the store-busy limit (no request deadline):
+    /// the request ends with EIO on its own thread, nothing is parked, and
+    /// the park counts one `busy_limit` and no `request_deadline`.
+    #[test]
+    fn a_busy_first_attempt_past_its_limit_counts_busy_limit() {
+        let dir = TempDir::new().unwrap();
+        let fs = make_fs(&dir);
+        fs.test_set_store_busy_limit(Duration::ZERO);
+        let park = park0(1 << 20);
+        let (tx, rx) = mpsc::channel();
+        retry_or_park(
+            &fs,
+            &park,
+            "flush",
+            9,
+            0,
+            || {
+                mark_store_busy_for_test();
+                EmptyResult::Error(libc::EIO)
+            },
+            || Box::new(|| EmptyResult::Ok),
+            move |r| tx.send(r).unwrap(),
+        );
+        assert!(matches!(rx.try_recv().unwrap(), EmptyResult::Error(libc::EIO)), "the request ended with EIO at once");
+        assert!(park.is_empty(), "nothing is parked");
+        let c = park.shared.busy.snapshot();
+        assert_eq!((c.busy_limit, c.request_deadline, c.parked_queue_space), (1, 0, 0));
         drain(&park);
     }
 
@@ -1198,7 +1261,7 @@ mod loom_tests {
 
     fn park() -> RetryPark {
         let clock = Arc::new(storage_engine::SystemClock::default());
-        RetryPark::with_limits(Arc::new(Progress::default()), clock, Duration::ZERO, Duration::ZERO, 1 << 20).unwrap()
+        RetryPark::with_limits(Arc::new(Progress::default()), clock, Duration::ZERO, Duration::ZERO, 1 << 20, Arc::default()).unwrap()
     }
 
     /// Two items of one inode: the first is busy once, then done; the second
