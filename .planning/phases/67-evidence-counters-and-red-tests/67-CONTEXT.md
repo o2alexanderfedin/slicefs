@@ -25,7 +25,10 @@ EVID-03 is already done. The replay loss was real (#792). #793 fixed it, and v2.
 - The counters stay in memory. The mount writes nothing on a timer. Disk is touched only when a user runs `slicefs stats` on a live mount: one small request file and one small reply file, not synced, and removed at once. This is an owner constraint ("in-memory, SSD-friendly"). No periodic counters file.
 
 ### JSON shape
-- `slicefs stats --json` gets a nested object `"live": {"busy_sources": {"slot_wait": n, "step_wait": n, "step_tries": n, "request_deadline": n, "gate_deadline": n, "parked_queue_space": n}}`. The `live` key is missing when no mount is live. Later live counters (for example the Phase 72 `steps_dropped` and `step_fallbacks`) go under `live` next to `busy_sources`. — **Reversibility:** costly — `--json` output is a public contract for scripts.
+- `slicefs stats --json` gets a nested object `"live": {"busy_sources": {"slot_wait": n, "step_wait": n, "step_tries": n, "request_deadline": n, "gate_deadline": n, "parked_queue_space": n, "busy_limit": n}}`. The `live` key is missing when no mount is live. Later live counters (for example the Phase 72 `steps_dropped` and `step_fallbacks`) go under `live` next to `busy_sources`. — **Reversibility:** costly — `--json` output is a public contract for scripts.
+
+### Seventh counter `busy_limit`
+- A seventh counter `busy_limit` counts the 60 s busy-retry exit (`STORE_BUSY_RETRY_MAX`, `handle_write_retrying` and `busy_retrying`). Research found that this exit likely gives most write EIOs, and the six named sources do not cover it. Where one condition covers both the request deadline and the 60 s limit, exactly one counter goes up, by the attribution rule in RESEARCH.md. Decided 2026-12-24 by Claude on the owner's instruction "use your best judgement and industry best practices": every exit that gives an error gets a counter. Adding a key inside `busy_sources` does not break a reader of the JSON.
 
 ### Decided autonomously
 - [Counters] Q: "Where do the counters live?" → Selected: "Plain atomics in one struct that is injected through `App` (no globals, owner DI rule); every path that can give one of the six EIO/Busy results adds 1 at that point" — an internal type with a few call sites.
