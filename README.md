@@ -1,4 +1,4 @@
-# SliceFS
+# <img src="docs/assets/slicefs-logo.svg" alt="SliceFS" width="480">
 
 SliceFS is a file system in Rust with deduplication: it stores each unique
 piece of data one time. You mount it with FUSE (Filesystem in Userspace) on
