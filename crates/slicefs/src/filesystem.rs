@@ -1424,6 +1424,8 @@ pub struct SliceFsFilesystem {
     /// ro_compat flag: `destroy` writes nothing (see `test_destroy`), and each
     /// handler that changes the store gives EROFS (see `handlers.rs`).
     read_only: bool,
+    /// Only set on a local, writable, per-operation mount at startup.
+    pub(crate) checkpoint_log: Option<std::sync::Weak<storage_engine::BranchLog>>,
     /// Shared by FUSE callbacks, exclusive for a timed commit (see `commit_gate()`).
     commit_gate: Arc<raw::RwLock<()>>,
     /// True while the write log is replayed: requests are not logged again.
@@ -1592,6 +1594,7 @@ impl SliceFsFilesystem {
             next_fh: AtomicU64::new(0),
             store_path,
             read_only: false,
+            checkpoint_log: None,
             commit_gate: Arc::new(raw::RwLock::new(())),
             replaying: std::sync::atomic::AtomicBool::new(false),
             dirty_limit: AtomicUsize::new(DIRTY_LIMIT),
