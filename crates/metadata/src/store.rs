@@ -3809,6 +3809,49 @@ mod tests {
         assert_eq!(reloaded.get_manifest(f).unwrap(), vec![ObjectKey::example(2)]);
     }
 
+    // #811: with the default tuning, a large object goes to a pack of its
+    // own that an upload thread writes. When that upload fails, only the
+    // next commit fails: the later commits put their nodes and pass.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
+    fn a_failed_large_pack_upload_fails_only_the_next_commit() {
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
+        let cs = Arc::new(chunk_store::ChunkStore::on_mem(mem.clone(), crate::refs::options()).unwrap());
+        let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&cs))));
+        let store = DictMetadataStore::new(io);
+        let f = store.create_inode(&new_file_meta()).unwrap();
+        store.commit().unwrap();
+        // 1 MiB of bytes that do not compress: a large object (the default
+        // `max_object`).
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let large: Vec<u8> = (0..1 << 20)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        mem.set_space_left(Some(0));
+        cs.put(&large).unwrap();
+        assert!(
+            wait_held(|| mem.fired(storage::mem_shared::Switch::SpaceLeft) as usize, 1, LIMIT),
+            "the upload of the large pack failed"
+        );
+        mem.set_space_left(None);
+        let mut failed = Vec::new();
+        for k in 1..=4 {
+            crate::testkit::set_raw_manifest(&store, f, &[ObjectKey::example(k)]).unwrap();
+            if store.commit().is_err() {
+                failed.push(k);
+            }
+        }
+        assert!(failed.iter().all(|&k| k == 1), "only the first commit may fail: {failed:?}");
+        let root = store.commit().unwrap();
+        let reloaded = DictMetadataStore::load_from_root(Arc::clone(store.io()), &root).unwrap();
+        assert_eq!(reloaded.get_manifest(f).unwrap(), vec![ObjectKey::example(4)]);
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
     fn test_inode_count_after_reload() {
