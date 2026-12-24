@@ -10,7 +10,7 @@ import tomllib
 # in macro bodies. Keep newlines for diagnostics. Rust block comments nest.
 TOKEN = re.compile(r"""//[^\n]*|/\*|(?:b|c)?r(\#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'""", re.S)
 BLOCK = re.compile(r"/\*|\*/")
-ATTR = re.compile(r"#\s*!?\s*\[(?:\s*cfg_attr\s*\([^]]*?,)?\s*(?:r#)?(?:allow|expect)\s*\([^]]*\]")
+ATTR = re.compile(r"#\s*!?\s*\[(?:\s*cfg_attr\s*\([^]]*?\b)?\s*(?:r#)?(?:allow|expect)\s*\([^]]*\]")
 FLAGS = re.compile(r"(?:^|\s)(?:-A|--allow(?:=|\s|$)|--cap-lints(?:=|\s|$))")
 
 
@@ -33,9 +33,7 @@ def code(src):
 def rust(src):
     clean = "".join(code(src))
     for m in ATTR.finditer(clean):
-        # Bind each legacy entry to its target, not just to a count.
-        target = clean[m.end():].strip().split("\n", 1)[0]
-        yield clean.count("\n", 0, m.start()) + 1, " ".join((m[0] + " " + target).split())
+        yield clean.count("\n", 0, m.start()) + 1, " ".join(m[0].split())
 
 
 def config(data, keys=()):
@@ -70,6 +68,7 @@ def scan():
 def main():
     assert len(list(rust('/* /* inner */ */ #![allow(x)] #[cfg_attr(any(a,b), expect(y))]'))) == 2
     assert list(rust('#[ /* why */ allow\n (dead_code, reason="a") ] fn demo() {}'))
+    assert list(rust('#[cfg_attr(test, cfg_attr(unix, expect(dead_code)))]'))
     assert not list(rust('// #[allow(x)]\nlet a = r##"#[expect(y)]"##;'))
     assert list(config({"workspace": {"lints": {"rust": {"unused": {"level": "allow"}}}}}))
     assert list(config({"build": {"rustflags": ["-A", "warnings"]}}))

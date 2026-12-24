@@ -809,7 +809,6 @@ impl Writer {
     /// of its packs, NameTaken when the branch is there. `take` is for the
     /// signature of [`Writer::open_branch_with`]: a new name has no lease, and
     /// the new lease has the proof of `take`.
-    
     pub fn open_branch_from(
         store: &Store,
         name: &str,
@@ -3047,7 +3046,7 @@ impl Writer {
             Place::Branch(b) => {
                 let free = Branch {
                     lease: None,
-                    ..b.clone()
+                    ..(**b).clone()
                 };
                 (Space::Branch, free.to_bytes())
             }

@@ -18,6 +18,12 @@ pub struct TempWorld {
     open: OpenWorld,
 }
 
+impl Default for TempWorld {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TempWorld {
     pub fn new() -> Self {
         Self::with(LocalWorld::open)
