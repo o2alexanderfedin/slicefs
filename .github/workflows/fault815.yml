@@ -35,7 +35,7 @@ jobs:
             }
           '''
           s=s[:i]+pre+s[i:]
-          early='if fs.is_shut_down() || fs.content().sync().is_err() {'
+          early='if !fs.checkpoint_prefix() {'
           assert s.count(early)==1
           barrier='''
                 if let Some(path) = std::env::var_os("TEST_MARK") {
@@ -57,6 +57,7 @@ jobs:
           gcc -Wall -Werror -O2 -shared -fPIC scripts/inject815.c -o /tmp/inject815.so
           cargo test --locked -p storage --lib shared_dir
           cargo test --locked -p storage-engine --test seal
+          cargo test --locked -p slicefs-cli --test reply_after_locks
           cargo build --locked -p slicefs-cli
       - name: Check bytes on two successive recoveries per fault
         run: python3 -u scripts/fault815.py target/debug/slicefs "$RUNNER_TEMP"
