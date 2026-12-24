@@ -920,7 +920,8 @@ where
 
 /// The end of the stats walk, from its thread.
 enum WalkEnd {
-    Done(crate::stats::StoreStats),
+    /// Boxed: `StoreStats` has grown (EVID-01 live section) and clippy `large_enum_variant` fails otherwise.
+    Done(Box<crate::stats::StoreStats>),
     /// The word of the error ([`error_word`]).
     Failed(String),
     Panicked,
@@ -971,7 +972,7 @@ where
     let spawned = std::thread::Builder::new().name("report-stats".into()).spawn(move || {
         QUIET_PANIC.with(|q| q.set(true));
         let end = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| walk(sink))) {
-            Ok(Ok(s)) => WalkEnd::Done(s),
+            Ok(Ok(s)) => WalkEnd::Done(Box::new(s)),
             Ok(Err(e)) => WalkEnd::Failed(error_word(e.as_ref())),
             Err(_) => WalkEnd::Panicked,
         };
