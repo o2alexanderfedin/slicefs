@@ -494,7 +494,25 @@ impl StoreHost {
                 drop(held);
                 responder.answer(result, notes);
             }
+            Op::Stats => match self.live_counters() {
+                Some(c) => responder.answer(Ok(ctl::Reply::Stats { live: crate::stats::LiveStats::of(&c) }), Vec::new()),
+                None => responder.answer(Err(ctl::ENDING.to_owned()), Vec::new()),
+            },
         }
+    }
+
+    /// The busy-source counters of the store process, from the first root
+    /// whose file system is still there. All roots of one store process
+    /// open through one `App` (`MountJoiner.app`), so one root has the
+    /// counters of all roots and nothing is summed. No gate: the answer is
+    /// O(1). `None`: no root is left.
+    fn live_counters(&self) -> Option<Arc<storage_engine::BusyCounters>> {
+        let fs = self.reg().roots.iter().find_map(|e| e.fs.upgrade())?;
+        let counters = fs.busy_counters();
+        // The registry lock is free here; the file system goes before the
+        // answer, as in the commit arm.
+        drop(fs);
+        Some(counters)
     }
 
     /// The root of a commit with the selector `sel`: the one root; with two
@@ -1095,6 +1113,55 @@ mod tests {
             assert_eq!(read_file(&alone.fs, other), None, "root {name} has no file of the other root");
             end(alone);
         }
+    }
+
+    /// EVID-01: one forced gate-deadline error of a joined root is read back
+    /// as `gate_deadline: 1` through the ctl request `stats` of the started
+    /// host, with two roots and no ref to give. All roots share the counters
+    /// of the one `App`. `stats::live_stats` and the JSON show the same.
+    #[test]
+    fn a_stats_request_reads_the_live_counters_of_every_root() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let host = a.host().cloned().expect("a host");
+        let b = joined(&app, &store, &host, "b");
+        assert!(Arc::ptr_eq(&a.fs.busy_counters(), &b.fs.busy_counters()), "one App, one counter set");
+        let held = std::sync::Barrier::new(2);
+        let release = std::sync::Barrier::new(2);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                let _x = b.fs.gate_exclusive();
+                held.wait();
+                release.wait();
+            });
+            held.wait();
+            {
+                let _scope = crate::request::RequestScope::enter(b.fs.clock(), Duration::ZERO);
+                assert_eq!(b.fs.gate_shared_bounded().err(), Some(libc::EIO));
+            }
+            release.wait();
+        });
+        let want = crate::stats::BusySources { gate_deadline: 1, ..Default::default() };
+        match send(&app, &store, Op::Stats) {
+            Ok(ctl::Reply::Stats { live }) => assert_eq!(live.busy_sources, want, "the host answers with the counters of both roots"),
+            other => panic!("the stats request: {other:?}"),
+        }
+        let (live, note) = crate::stats::live_stats(&app, &store);
+        assert_eq!(note, None);
+        let live = live.expect("a live mount");
+        assert_eq!(live.busy_sources, want);
+        let mut stats = crate::stats::store_stats(&app, &store).expect("stats of the store");
+        stats.live = Some(live);
+        let v = serde_json::to_value(&stats).unwrap();
+        let keys = &v["live"]["busy_sources"];
+        assert_eq!(keys["gate_deadline"], 1);
+        for k in ["slot_wait", "step_wait", "step_tries", "request_deadline", "parked_queue_space", "busy_limit"] {
+            assert_eq!(keys[k], 0, "{k}");
+        }
+        assert_eq!(keys.as_object().unwrap().len(), 7, "the seven keys");
+        end(b);
+        end(a);
     }
 
     /// The registry has an entry for each root; the host ends after the last

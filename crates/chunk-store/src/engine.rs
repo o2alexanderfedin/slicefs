@@ -900,6 +900,12 @@ impl ChunkStore {
         Arc::clone(&self.store.buffers)
     }
 
+    /// The busy-source counters of the engine store of this front: for a store
+    /// that was opened through an `App`, the counters of the `App`.
+    pub fn busy_counters(&self) -> Arc<storage_engine::BusyCounters> {
+        Arc::clone(&self.store.busy)
+    }
+
     /// A run of zeros of the largest chunk of the profile, and its ID for the
     /// hasher of the store. No lookup and no read: one buffer for the front.
     pub fn zero_chunk(&self) -> &(Vec<ObjectId>, Vec<u8>) {

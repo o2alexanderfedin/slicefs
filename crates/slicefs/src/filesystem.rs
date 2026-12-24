@@ -999,6 +999,9 @@ pub(crate) struct FlushCtl {
     pub(crate) skips: AtomicU64,
     pub(crate) errors: AtomicU64,
     pub(crate) busy: AtomicU64,
+    /// The busy-source counters of the `App` (not `busy`: that is the
+    /// flusher busy steps).
+    pub(crate) busy_sources: Arc<storage_engine::BusyCounters>,
     pub(crate) throttled: AtomicU64,
     pub(crate) timeouts: AtomicU64,
     pub(crate) stop_exits: AtomicU64,
@@ -1013,7 +1016,7 @@ pub(crate) struct FlushCtl {
 }
 
 impl FlushCtl {
-    fn new(clock: Arc<dyn storage_engine::Clock>) -> Self {
+    fn new(clock: Arc<dyn storage_engine::Clock>, busy_sources: Arc<storage_engine::BusyCounters>) -> Self {
         FlushCtl {
             flags: sync::Mutex::new(Rank::Short, FlushFlags::default()),
             wake: sync::Condvar::new(),
@@ -1036,6 +1039,7 @@ impl FlushCtl {
             skips: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             busy: AtomicU64::new(0),
+            busy_sources,
             throttled: AtomicU64::new(0),
             timeouts: AtomicU64::new(0),
             stop_exits: AtomicU64::new(0),
@@ -1579,6 +1583,7 @@ impl SliceFsFilesystem {
         let cs = Arc::clone(&content);
         meta.set_pre_root_sync(Arc::new(move || cs.sync().map_err(std::io::Error::other)));
         let clock = content.clock();
+        let busy_sources = content.busy_counters();
         Self {
             meta: Arc::new(meta),
             io,
@@ -1616,7 +1621,7 @@ impl SliceFsFilesystem {
             step_wait_ms: AtomicU64::new(STEP_WAIT.as_millis() as u64),
             store_busy_limit_ms: AtomicU64::new(STORE_BUSY_RETRY_MAX.as_millis() as u64),
             store_busy_retries: AtomicU64::new(0),
-            flush_ctl: Arc::new(FlushCtl::new(clock)),
+            flush_ctl: Arc::new(FlushCtl::new(clock, busy_sources)),
             shut_down: AtomicBool::new(false),
             final_commit_ok: AtomicBool::new(false),
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
@@ -2459,7 +2464,13 @@ impl SliceFsFilesystem {
     /// the job is not run. With no scope it waits as `gate_shared` does. The
     /// FUSE `serve` takes the gate through this.
     pub(crate) fn gate_shared_bounded(&self) -> Result<GateGuard<'_>, i32> {
-        hold_shared_until(&self.commit_gate, crate::request::deadline()).ok_or(libc::EIO)
+        match hold_shared_until(&self.commit_gate, crate::request::deadline()) {
+            Some(guard) => Ok(guard),
+            None => {
+                self.flush_ctl.busy_sources.gate_deadline.fetch_add(1, Ordering::Relaxed);
+                Err(libc::EIO)
+            }
+        }
     }
 
     /// Hold the commit gate exclusively (a commit, the start of a GC), with
@@ -2488,6 +2499,12 @@ impl SliceFsFilesystem {
     /// the busy retries and the pauses of the gate wait read it.
     pub fn clock(&self) -> Arc<dyn storage_engine::Clock> {
         self.content.clock()
+    }
+
+    /// The busy-source counters of this file system: those of the `App` that
+    /// opened its store. For `stats`, tests and the S7 harness.
+    pub fn busy_counters(&self) -> Arc<storage_engine::BusyCounters> {
+        Arc::clone(&self.flush_ctl.busy_sources)
     }
 
     /// All bytes of the content `key` (for tests and tools).
@@ -6506,6 +6523,7 @@ mod tests {
     #[test]
     fn the_gate_wait_ends_at_the_request_deadline() {
         let (fs, _dir) = fresh_fs();
+        let before = fs.busy_counters().snapshot();
         let held = std::sync::Barrier::new(2);
         let release = std::sync::Barrier::new(2);
         std::thread::scope(|sc| {
@@ -6522,7 +6540,12 @@ mod tests {
             }
             release.wait();
         });
+        let failed = fs.busy_counters().snapshot();
+        assert_eq!(failed.gate_deadline, before.gate_deadline + 1, "the failed wait counts once");
         assert!(fs.gate_shared_bounded().is_ok(), "no scope, the gate is free");
+        let after = fs.busy_counters().snapshot();
+        assert_eq!(after, failed, "a wait that ends with the gate counts nothing");
+        assert_eq!(after, storage_engine::BusySnapshot { gate_deadline: 1, ..Default::default() }, "no other source counted");
     }
 
     #[test]
@@ -8502,7 +8525,7 @@ mod loom_tests {
     /// `wait_for` never times out anyway. So a lost wakeup shows as a
     /// deadlock report, not as a slow pass (RESEARCH Pitfall 4).
     fn model_ctl() -> Arc<FlushCtl> {
-        let ctl = FlushCtl::new(Arc::new(storage_engine::SystemClock::default()));
+        let ctl = FlushCtl::new(Arc::new(storage_engine::SystemClock::default()), Arc::new(storage_engine::BusyCounters::default()));
         ctl.throttle_wait_ms.store(3_600_000, Ordering::Relaxed);
         ctl.pass_ms.store(3_600_000, Ordering::Relaxed);
         ctl.running.store(true, Ordering::Release);

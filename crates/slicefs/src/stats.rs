@@ -19,9 +19,10 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use metadata::store::DictMetadataStore;
+use crate::ctl;
 use crate::{Hashers, HostPlaces, OpenMode, StoreOpener};
 use slicefs_traits::metadata::{MetaError, MetadataStore};
 
@@ -146,6 +147,78 @@ pub struct StoreStats {
     pub chunk_profile: chunk_store::ChunkProfile,
     /// `read-write`, or `read-only` (an unknown ro_compat flag) for this SliceFS.
     pub access: &'static str,
+    /// The counters of the live mount of the store (EVID-01). Only
+    /// [`run_stats`] sets it; the JSON has no key `live` when no mount of
+    /// the store runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveStats>,
+}
+
+/// How often each busy source gave its error since the store process
+/// started (see [`storage_engine::BusyCounters`] for the rule of each key).
+/// `#[serde(default)]`: a mount and a client of different releases still
+/// parse each other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BusySources {
+    pub slot_wait: u64,
+    pub step_wait: u64,
+    pub step_tries: u64,
+    pub request_deadline: u64,
+    pub gate_deadline: u64,
+    pub parked_queue_space: u64,
+    pub busy_limit: u64,
+}
+
+impl From<storage_engine::BusySnapshot> for BusySources {
+    fn from(s: storage_engine::BusySnapshot) -> Self {
+        BusySources {
+            slot_wait: s.slot_wait,
+            step_wait: s.step_wait,
+            step_tries: s.step_tries,
+            request_deadline: s.request_deadline,
+            gate_deadline: s.gate_deadline,
+            parked_queue_space: s.parked_queue_space,
+            busy_limit: s.busy_limit,
+        }
+    }
+}
+
+/// The counters that the live mount of a store answers to `stats`. Later
+/// live counters (for example the Phase 72 step counters) go here, next to
+/// `busy_sources`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveStats {
+    pub busy_sources: BusySources,
+}
+
+impl LiveStats {
+    /// The values of `c` now.
+    pub fn of(c: &storage_engine::BusyCounters) -> LiveStats {
+        LiveStats { busy_sources: c.snapshot().into() }
+    }
+}
+
+/// Ask the live mount of `store` for its counters. `(None, None)`: no mount
+/// runs. `(None, Some(note))`: a mount may run, but its counters are not
+/// available; the note says why. Never an error: `stats` goes on with the
+/// numbers of the store.
+pub fn live_stats(app: &impl HostPlaces, store: &Path) -> (Option<LiveStats>, Option<String>) {
+    match ctl::probe(app, store) {
+        ctl::Server::Absent => (None, None),
+        ctl::Server::Unknown(e) => (None, Some(format!("Note: live counters are not available: {e}"))),
+        ctl::Server::Live => live_of(ctl::send(app, store, ctl::Op::Stats)),
+    }
+}
+
+/// The result of [`live_stats`] for the answer of the store process.
+pub(crate) fn live_of(answer: Result<(ctl::Reply, Vec<String>), Box<dyn std::error::Error>>) -> (Option<LiveStats>, Option<String>) {
+    match answer {
+        Ok((ctl::Reply::Stats { live }, _)) => (Some(live), None),
+        Ok(_) => (None, Some("Note: live counters are not available: the mount answered with a reply of another kind.".to_owned())),
+        Err(e) => (None, Some(format!("Note: live counters are not available: {e}"))),
+    }
 }
 
 /// The FastCDC chunk sizes of the store in bytes; 4096/8192/32768 when the
@@ -240,7 +313,12 @@ fn ratio(num: u64, den: u64) -> f64 {
 ///
 /// Returns an error if the branch cannot be read.
 pub fn run_stats(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = store_stats(app, store_path)?;
+    let mut stats = store_stats(app, store_path)?;
+    let (live, live_note) = live_stats(app, store_path);
+    stats.live = live;
+    if let Some(note) = live_note {
+        eprintln!("{note}");
+    }
     // Stats work on mounted stores too: a branch with a writer (its lease) or a
     // read-only mount shows as mounted.
     if stats.mounted && !json {
@@ -368,6 +446,7 @@ pub fn store_stats_with(
         flags,
         chunk_profile,
         access,
+        live: None,
     };
     Ok(stats)
 }
@@ -671,6 +750,7 @@ mod tests {
             flags: FlagSets::default(),
             chunk_profile: chunk_store::ChunkProfile::DEFAULT,
             access: "read-write",
+            live: None,
         };
         let json = serde_json::to_string(&stats).expect("StoreStats should serialize to JSON");
         assert!(json.contains("\"format\":8"), "JSON should contain format: {json}");

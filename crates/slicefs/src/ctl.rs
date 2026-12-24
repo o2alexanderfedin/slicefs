@@ -153,6 +153,11 @@ pub(crate) enum Op {
         #[serde(default)]
         mnt_ns: Option<String>,
     },
+    /// `slicefs stats` (EVID-01): read the busy-source counters of the store
+    /// process. No gate and no change of the file system; the answer is
+    /// [`Reply::Stats`]. Wire form: `"op":"stats"`; the schema stays 1 (an
+    /// older store process answers that the request does not parse).
+    Stats,
 }
 
 /// One value of the whole store in an [`Op::Mount`] (D3 of Phase 60): the
@@ -230,6 +235,8 @@ pub(crate) enum Reply {
     /// The result of [`Op::Mount`]: the ID of the mount (32 hex, the ID of
     /// its files in `ctl/`) and the lines of its start.
     Mounted { mount_id: String, lines: Vec<Line> },
+    /// The result of [`Op::Stats`]: the live counters of the store process.
+    Stats { live: crate::stats::LiveStats },
 }
 
 /// The result of a request.
@@ -537,6 +544,7 @@ pub(crate) fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &Slice
         // This server serves one session (a program that embeds SliceFS
         // through `start()` serves its own): it adds no mount.
         Op::Mount { .. } => (Err(no_more_mounts(store)), Vec::new()),
+        Op::Stats => (Ok(Reply::Stats { live: crate::stats::LiveStats::of(&fs.busy_counters()) }), Vec::new()),
     }
 }
 

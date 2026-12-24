@@ -2,6 +2,7 @@
 
 use crate::bad_copies::BadCopies;
 use crate::buffers::Buffers;
+use crate::busy::BusyCounters;
 use crate::codecs::{Codecs, DEFAULT_CODECS};
 use crate::error::{Error, Result, bad, corrupt};
 use crate::pack::{self, Table};
@@ -552,6 +553,10 @@ pub struct Store {
     /// composition root gives its own; [`Store::new`] makes
     /// [`Buffers::pooled`].
     pub buffers: Arc<Buffers>,
+    /// The busy-source counters of this store. The composition root gives its
+    /// own, shared by every store that it opens; [`Store::new`] makes a new
+    /// set.
+    pub busy: Arc<BusyCounters>,
     /// The writers of this store location in this process, for the sibling
     /// lookup of a put ([`Siblings`], MULTI-01). `None` (the default of
     /// [`Store::new`]): each writer finds only its own places, as before.
@@ -643,6 +648,7 @@ impl Store {
             bad: BadCopies::default(),
             codecs: Arc::new(Codecs::pooled(DEFAULT_CODECS)),
             buffers: Arc::new(Buffers::pooled()),
+            busy: Arc::new(BusyCounters::default()),
             siblings: None,
         }
     }
