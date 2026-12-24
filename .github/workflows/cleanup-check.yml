@@ -12,8 +12,5 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          git grep -nE '\b(Tag::Live|[[:alnum:]_]+\.next\(\)[?]|mod (common|stub_server|mini|support)|open_branch_from|make_keeping|snap_make::make|create_seed_clone_full|open_branch_io_with|open_meta|retry_or_park|handle_(create|mkdir_at|mknod|setattr)|test_(create_full|mknod_rdev|setattr)|[a-z_]+_logged)\b' -- 'crates/*.rs' 'labs/*.rs' | sed 's/^/HIT /'
-          git grep -nE 'allow|cap-lints|(^| )-A' -- '*Cargo.toml' '*config.toml' '*/build.rs' || true
-          cd labs/storage-lab
-          sed -i '/^#!\[allow(clippy::type_complexity)\]/d' crates/{facade,proto-b}/src/lib.rs
-          cargo clippy --all-targets --workspace --keep-going --message-format short 2>&1 | grep -E 'warning:|error:' || true
+          git grep -nE 'mod branch;|support/branch.rs|\.next\(\)([?]|\.unwrap)|\b(ids|nodes|merge|merged|cursor|stream|m)\.next\(|\b(handle_create(_at)?|handle_mknod(_at)?|test_setattr(_full)?|make_keeping|handle_setattr|test_create_full|test_mknod_rdev|handle_mkdir_at)\(' -- '*.rs' ':!vendor' ':!labs' | sed 's/^/HIT /'
+          git grep -nE 'aws-lc|rustls' -- Cargo.lock | head -20
