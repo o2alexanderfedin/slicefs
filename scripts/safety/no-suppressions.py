@@ -66,17 +66,23 @@ def scan():
 
 
 def main():
+    if not __debug__:
+        raise SystemExit("Run this gate without Python optimization")
     assert len(list(rust('/* /* inner */ */ #![allow(x)] #[cfg_attr(any(a,b), expect(y))]'))) == 2
     assert list(rust('#[ /* why */ allow\n (dead_code, reason="a") ] fn demo() {}'))
     assert list(rust('#[cfg_attr(test, cfg_attr(unix, expect(dead_code)))]'))
     assert not list(rust('// #[allow(x)]\nlet a = r##"#[expect(y)]"##;'))
     assert list(config({"workspace": {"lints": {"rust": {"unused": {"level": "allow"}}}}}))
     assert list(config({"build": {"rustflags": ["-A", "warnings"]}}))
+    assert list(config({"env": {"RUSTFLAGS": "--cap-lints allow"}}))
+    assert list(config({"target": {"cfg(unix)": {"rustflags": ["-Adead_code"]}}}))
     assert not list(config({"lints": {"rust": {"unused": "deny"}}}))
     failed = False
     for name, line, rule in scan():
         print(f"{name}:{line} remove lint suppression {rule}")
         failed = True
+    if not failed:
+        print("First-party lint suppressions: 0")
     return int(failed)
 
 
