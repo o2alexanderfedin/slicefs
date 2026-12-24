@@ -986,7 +986,7 @@ impl Ctx {
     /// clock of `stop`, and once more after the stop (the workers are done by
     /// then).
     fn commit_loop(&self, stop: &StopSignal) -> (CommitHists, Vec<Mismatch>) {
-        self.commit_loop_every(stop, self.cfg.commit_every)
+        self.commit_loop_every(stop, self.cfg.commit_every, false)
     }
 
     /// `commit_loop` with another interval (the S7 baseline uses the daemon's).
@@ -994,9 +994,11 @@ impl Ctx {
     /// caller takes the track of the loop (`StopSignal::track`) before the
     /// first op, so the clock stops at each commit deadline until the pass
     /// has ended.
-    fn commit_loop_every(&self, stop: &StopSignal, every: Duration) -> (CommitHists, Vec<Mismatch>) {
+    /// With `log_each` the loop prints one `S7 commit` line per commit.
+    fn commit_loop_every(&self, stop: &StopSignal, every: Duration, log_each: bool) -> (CommitHists, Vec<Mismatch>) {
         let mut ch = CommitHists::new();
         let mut out = Vec::new();
+        let mut n = 0u64;
         loop {
             let stopped = stop.wait(every);
             let tail = self.cfg.crash && (stopped || self.deadline.is_some_and(|d| self.clock.now() + every > d));
@@ -1006,6 +1008,18 @@ impl Ctx {
                         ch.gate_wait.saturating_record(ns(t.gate_wait));
                         ch.hold.saturating_record(ns(t.hold));
                         ch.total.saturating_record(ns(t.total));
+                        n += 1;
+                        if log_each {
+                            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                            println!(
+                                "S7 commit n={n} t={}.{:03} gate_wait_ms={:.1} hold_ms={:.1} total_ms={:.1}",
+                                now.as_secs(),
+                                now.subsec_millis(),
+                                ms(ns(t.gate_wait)),
+                                ms(ns(t.hold)),
+                                ms(ns(t.total))
+                            );
+                        }
                     }
                     Ok(None) => out.push(mm("commit", "no commit: the file system is shut down".to_string())),
                     Err(e) => out.push(mm("commit", format!("{e:?}"))),
@@ -2285,6 +2299,8 @@ fn s6_small_fsync() {
 fn s7_budget_baseline() {
     // As the daemon does at start (`run_mount`), before the threads of S7 start.
     let mmap_threshold = slicefs_cli::alloc_tune::tune_at_start();
+    // As `run_mount` does at start (mount.rs:1861): the `[pack]` sync lines and the commit timing lines print.
+    chunk_store::LOG_SYNCS.store(true, Ordering::Relaxed);
     let threads = env_num("S7_THREADS", 4, 1, 64) as usize;
     // CAP_MIB = Pm + F + R, rounded up to a multiple of 8 (B + N x W + O + F + R).
     // Inputs: Pm = 267 (largest VmHWM of 3 P_old and 3 P0 runs), Spread = 20,
@@ -2341,7 +2357,7 @@ fn s7_budget_baseline() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        let committer = s.spawn(|| ctx.commit_loop_every(&stop, Duration::from_secs(commit_secs)));
+        let committer = s.spawn(|| ctx.commit_loop_every(&stop, Duration::from_secs(commit_secs), true));
         // Memory diagnosis: peak live heap and peak RSS during the write phase.
         let sampler = s.spawn(|| s7mem::sample(&mem_stop));
         // Stops the sampler also when a writer panics, so the scope join does not wait.
@@ -2472,9 +2488,10 @@ fn s7_budget_baseline() {
     let hwm = vmhwm_mib();
     let vmhwm = hwm.map_or_else(|| "na".to_string(), |v| v.to_string());
     let fl = ctx.fs.test_flusher_stats();
+    let busy = ctx.fs.busy_counters().snapshot();
     println!(
         "S7 threads={threads} serialize={serialize} flusher={} cap_checked={cap_checked} file_mib={file_mib} write_mib={write_mib} store_wait_ms={store_wait_ms} peak_rss_mib={peak} vmhwm_mib={vmhwm} cap_mib={CAP_MIB} within_cap={} slowest_write_ms={:.1} rebase_steps={} max_dirty_mib={} rss_start_mib={rss_start} rss_after_writes_mib={rss_writes} commit_every_s={commit_secs} commits={} commit_hold_max_ms={:.1} commit_total_max_ms={:.1} commit_gate_wait_max_ms={:.1} flusher_passes={} flusher_steps={} flusher_published={} flusher_drops={} flusher_skips={} flusher_errors={} flusher_busy={} throttled={} throttle_timeouts={} throttle_wait_max_ms={} write_busy_retries={} \
-         mmap_threshold={} heap_live_at_peak_rss_mib={} malloc_free_at_peak_rss_mib={} save_steps={} freed_bytes={}",
+         mmap_threshold={} heap_live_at_peak_rss_mib={} malloc_free_at_peak_rss_mib={} save_steps={} freed_bytes={} busy_slot_wait={} busy_step_wait={} busy_step_tries={} busy_request_deadline={} busy_gate_deadline={} busy_parked_queue_space={} busy_limit={}",
         u8::from(flusher_on),
         peak <= CAP_MIB,
         ms(slowest),
@@ -2499,7 +2516,14 @@ fn s7_budget_baseline() {
         mem_peaks.map_or_else(|| "na".to_string(), |(_, pr)| pr.live.to_string()),
         mem_peaks.map_or_else(|| "na".to_string(), |(_, pr)| pr.free.to_string()),
         fl.save_steps,
-        fl.freed_bytes
+        fl.freed_bytes,
+        busy.slot_wait,
+        busy.step_wait,
+        busy.step_tries,
+        busy.request_deadline,
+        busy.gate_deadline,
+        busy.parked_queue_space,
+        busy.busy_limit
     );
     println!("S7 peak_rss_mib is the whole test process (getrusage), also the model and the check buffers");
     print_first("S7", seed, &mismatches);

@@ -1351,6 +1351,7 @@ impl DictMetadataStore {
 
         self.injected_fault(CommitFault::AfterInstall)?;
         let presync_ms = p.begin_ms + finish_started.elapsed().as_secs_f64() * 1000.0;
+        let object_sync_started = std::time::Instant::now();
         // Make every object written since the last commit durable before the
         // head that refers to them is committed: after that, a replay skips
         // the records before the cut, which hold the same data (#20). A put error of
@@ -1361,16 +1362,20 @@ impl DictMetadataStore {
         lock_stats::lock(&self.io, Site::Io, &*self.clock).begin_commit_sync()
             .map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
         cs.sync().map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
+        let object_sync_ms = object_sync_started.elapsed().as_millis();
         self.injected_fault(CommitFault::BeforePreRootSync)?;
         // The file content that the root refers to must be durable too.
+        let content_sync_started = std::time::Instant::now();
         let pre = self.pre_root_sync.lock().clone();
         if let Some(f) = pre {
             f().map_err(|e| MetaError::Corrupted(format!("commit: content sync failed: {e}")))?;
         }
+        let content_sync_ms = content_sync_started.elapsed().as_millis();
 
         self.injected_fault(CommitFault::BeforeRoot)?;
         // Commit the head only now, after all nodes are durable (crash-safe
         // ordering): a crash before it leaves the last head plus the log.
+        let head_started = std::time::Instant::now();
         if let Some(wal) = &p.wal {
             match &p.cut {
                 Some(cut) => {
@@ -1389,6 +1394,19 @@ impl DictMetadataStore {
                     self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst);
                 }
             }
+        }
+
+        // The finish split of a commit for the S7 record (EVID-02). It prints
+        // only when `LOG_SYNCS` is on (the mount daemon and S7), so an offline
+        // command prints nothing new. With no head write the head time is 0.
+        if chunk_store::LOG_SYNCS.load(Ordering::Relaxed) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            eprintln!(
+                "[t={}.{:03}][commit-finish] presync_ms={presync_ms:.1} object_sync_ms={object_sync_ms} content_sync_ms={content_sync_ms} head_ms={}",
+                now.as_secs(),
+                now.subsec_millis(),
+                head_started.elapsed().as_millis()
+            );
         }
 
         // The online-GC skip compares this root (`current_root`).
