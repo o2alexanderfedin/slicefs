@@ -1487,12 +1487,20 @@ impl DictMetadataStore {
 
 impl DictMetadataStore {
     /// Store the manifest node of `blocks` and return its digest, with no
-    /// lock held (hash and put; the Phase B of a rebase step, D-02). A put
-    /// error is kept for the next commit, as for every node write.
+    /// lock held (hash and put; the Phase B of a rebase step, D-02).
+    ///
+    /// A put error is returned as `MetaError::Io`, with the store error as
+    /// its source (so `chunk_store::is_store_busy` sees a busy store). It is
+    /// not kept for the next commit: the caller gets no digest, so it
+    /// installs nothing and keeps the file dirty. Before #830 the error was
+    /// kept and the digest was `ObjectKey::ZERO`; the caller installed ZERO
+    /// as the manifest of the file, the first commit failed once, and the
+    /// next commit made ZERO durable.
     pub fn prepare_manifest(&self, blocks: &[ObjectKey]) -> Result<ObjectKey, MetaError> {
         let mut w = self.writer();
         let digest = intern_manifest(&mut w, blocks);
-        self.kept(w);
+        self.unsynced_puts.fetch_add(w.puts(), Ordering::Relaxed);
+        w.result()?;
         Ok(digest)
     }
 

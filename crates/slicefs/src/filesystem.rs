@@ -351,6 +351,18 @@ fn note_store_busy(e: &(dyn std::error::Error + 'static)) {
     }
 }
 
+/// The errno of a failed `prepare_manifest` (the put of a manifest page):
+/// EIO, as for a failed content put. A busy store sets the busy mark of this
+/// thread (`note_store_busy`), so the caller that can wait tries again, as
+/// after a busy content put (#830). The caller installs no digest.
+fn manifest_err(e: MetaError) -> i32 {
+    eprintln!("[{}][FUSE] manifest store error: {e}", ts());
+    if let MetaError::Io(e) = &e {
+        note_store_busy(e);
+    }
+    libc::EIO
+}
+
 /// Set the busy mark of this thread, as a busy store call does (tests of
 /// the retry loops).
 #[cfg(test)]
@@ -2397,7 +2409,7 @@ impl SliceFsFilesystem {
             if self.meta.get_manifest(ino).is_ok_and(|m| !m.is_empty()) {
                 return Ok(None);
             }
-            self.meta.prepare_manifest(&[]).map(Some).map_err(|_| libc::EIO)
+            self.meta.prepare_manifest(&[]).map(Some).map_err(manifest_err)
         })?;
         if g.retired {
             return Ok(true);
@@ -3007,7 +3019,7 @@ impl SliceFsFilesystem {
             }
             None => (None, 0),
         };
-        let digest = self.meta.prepare_manifest(base.as_slice()).map_err(|_| libc::EIO)?;
+        let digest = self.meta.prepare_manifest(base.as_slice()).map_err(manifest_err)?;
         Ok((base, base_len, old, digest))
     }
 
@@ -3324,7 +3336,7 @@ impl SliceFsFilesystem {
         let splice_ms = clock.now().saturating_sub(t0).as_secs_f64() * 1000.0;
         // A size-0 root gets the empty manifest node here too, so Phase C
         // only swaps digests.
-        let digest = self.meta.prepare_manifest(root.as_slice()).map_err(|_| libc::EIO)?;
+        let digest = self.meta.prepare_manifest(root.as_slice()).map_err(manifest_err)?;
         let rechunked = if root.is_some() { stats.rechunked } else { 0 };
         self.rebase_count.fetch_add(1, Ordering::Relaxed);
         LAST_REBASE_BYTES.with(|c| c.set(rechunked));
@@ -4855,7 +4867,7 @@ impl SliceFsFilesystem {
         let (min_size, byte_count, modified, generation) = (s.min_size, s.byte_count, s.modified, s.generation);
         let io = || -> Result<(ObjectKey, ObjectKey), i32> {
             let k = self.end_padded(snap, streamed, min_size)?;
-            Ok((k, self.meta.prepare_manifest(&[k]).map_err(|_| libc::EIO)?))
+            Ok((k, self.meta.prepare_manifest(&[k]).map_err(manifest_err)?))
         };
         let (new, digest) = match mode {
             FlushIo::Locked => io(),
@@ -5110,7 +5122,7 @@ impl SliceFsFilesystem {
                 // under its cell lock, with a new generation or a new
                 // `last_committed_root`).
                 let (generation, committed) = (g.file.generation, g.file.last_committed_root);
-                let digest = g.run_step(|| self.meta.prepare_manifest(&[]).map_err(|_| libc::EIO))?;
+                let digest = g.run_step(|| self.meta.prepare_manifest(&[]).map_err(manifest_err))?;
                 if g.retired {
                     return Ok(false);
                 }

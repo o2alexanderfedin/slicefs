@@ -238,7 +238,7 @@ pub fn raw_manifest(cs: &ChunkStore, keys: &[ObjectKey]) -> chunk_store::Result<
 }
 
 /// `set_manifest` with the keys as they are (see [`raw_manifest`]). A put
-/// error is kept for the next commit, as for `set_manifest`.
+/// error is kept for the next commit (`set_manifest` returns it, #830).
 pub fn set_raw_manifest(store: &crate::store::DictMetadataStore, ino: u64, keys: &[ObjectKey]) -> Result<(), MetaError> {
     store.set_manifest_digest(ino, store.test_prepare_raw_manifest(keys))
 }
