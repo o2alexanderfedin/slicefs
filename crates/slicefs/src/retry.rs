@@ -176,7 +176,9 @@ struct Shared {
     max_bytes: usize,
     /// The busy-source counters of the mounted file system
     /// (`SliceFsFilesystem::busy_counters`): the park counts the exits that
-    /// no file system handle sees, the retry thread and the first attempt.
+    /// no file system handle sees (the wait for space in `admit`). Start the
+    /// park of a mount with `RetryPark::start_for_fs`, so this is the set of
+    /// the file system.
     busy: Arc<storage_engine::BusyCounters>,
     /// The waits of requests for space (a test reads it).
     #[cfg(test)]
@@ -218,6 +220,14 @@ impl RetryPark {
     /// the park counts its exits on it.
     pub fn start(progress: Arc<Progress>, clock: Arc<dyn Clock>, busy: Arc<storage_engine::BusyCounters>) -> io::Result<RetryPark> {
         RetryPark::with_limits(progress, clock, PAUSE_MIN, PAUSE_MAX, QUEUE_BYTES, busy)
+    }
+
+    /// `start` for the file system of a mount: the clock and the counter set
+    /// both come from `fs`, so the park cannot count on another set than the
+    /// one that `stats` reads. The mount and `MountedFs::new` start the park
+    /// with this.
+    pub fn start_for_fs(progress: Arc<Progress>, fs: &SliceFsFilesystem) -> io::Result<RetryPark> {
+        RetryPark::start(progress, fs.clock(), fs.busy_counters())
     }
 
     /// `start` with the pauses and the byte bound of your choice (the tests use
@@ -721,11 +731,13 @@ pub fn retry_or_park<R: Retry>(
     let at_deadline = passed(deadline.as_ref());
     let at_limit = over(&*clock, limit_at);
     if at_limit || at_deadline {
-        // One count per exit: the deadline wins, then the limit.
+        // One count per exit: the deadline wins, then the limit. On the set
+        // of the file system, as every other site of the request path.
+        let busy = fs.busy_counters();
         if at_deadline {
-            park.shared.busy.request_deadline.fetch_add(1, Ordering::Relaxed);
+            busy.request_deadline.fetch_add(1, Ordering::Relaxed);
         } else {
-            park.shared.busy.busy_limit.fetch_add(1, Ordering::Relaxed);
+            busy.busy_limit.fetch_add(1, Ordering::Relaxed);
         }
         eprintln!(
             "[{}][FUSE] {what}: the chunk store stayed busy for {:.1} s; it fails with EIO",
@@ -1134,8 +1146,25 @@ mod tests {
         );
         assert!(matches!(rx.try_recv().unwrap(), EmptyResult::Error(libc::EIO)), "the request ended with EIO at once");
         assert!(park.is_empty(), "nothing is parked");
-        let c = park.shared.busy.snapshot();
+        // The exit counts on the set of the file system (the one that `stats`
+        // reads), not on the set of the park (`park0` has a set of its own).
+        let c = fs.busy_counters().snapshot();
         assert_eq!((c.busy_limit, c.request_deadline, c.parked_queue_space), (1, 0, 0));
+        assert_eq!(park.shared.busy.snapshot(), storage_engine::BusySnapshot::default(), "the park set counted nothing");
+        drain(&park);
+    }
+
+    /// The park of a mount counts on the set of its file system: the park
+    /// that `start_for_fs` makes (the mount and `MountedFs::new` use it) has
+    /// the same set as `fs.busy_counters()`, so a count of the park (the wait
+    /// for space) is a count that `stats` reads.
+    #[test]
+    fn the_park_of_a_mount_has_the_counter_set_of_its_file_system() {
+        let dir = TempDir::new().unwrap();
+        let fs = make_fs(&dir);
+        let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+        assert!(Arc::ptr_eq(&park.shared.busy, &fs.busy_counters()), "the park counts on the set of the file system");
+        assert!(Arc::ptr_eq(&park.shared.clock, &fs.clock()), "the park is on the clock of the file system");
         drain(&park);
     }
 
