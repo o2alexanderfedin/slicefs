@@ -43,10 +43,19 @@ run() {
   port=$(docker port "$name" | sed -n 's/.*127\.0\.0\.1://p' | head -n 1)
   export S3_LANE_ENDPOINT="http://127.0.0.1:$port"
   export S3_LANE_ACCESS_KEY="$access" S3_LANE_SECRET_KEY="$secret"
+  # The server is ready when it gives an answer that is not 503. RustFS gives
+  # 503 ("Service not ready") for a time after it accepts connections, and a
+  # test that starts then fails at its first request.
+  local code=000
   for ((i = 0; i < 60; i++)); do
-    curl -s -o /dev/null --noproxy '*' --max-time 2 "$S3_LANE_ENDPOINT/" && break
+    code=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 2 \
+      "$S3_LANE_ENDPOINT/" || true)
+    case "$code" in 000 | 503) ;; *) break ;; esac
     sleep 0.5
   done
+  case "$code" in
+    000 | 503) echo "S3 $1: the server is not ready after 30 s (HTTP $code)" >&2; return 1 ;;
+  esac
   cargo +"$RUST_STABLE" test --locked -p storage-s3 --test emulator \
     --no-fail-fast -- --ignored --nocapture --test-threads 1 </dev/null
   # 16 writer processes, collectors and readers, and some are killed.
