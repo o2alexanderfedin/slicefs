@@ -2398,6 +2398,7 @@ name = "storage"
 version = "2.8.1"
 dependencies = [
  "crc32c",
+ "libc",
  "storage",
  "tempfile",
 ]
