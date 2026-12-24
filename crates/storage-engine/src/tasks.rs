@@ -14,7 +14,7 @@ fn setting(name: &str, default: usize) -> usize {
 static LIMIT: LazyLock<usize> = LazyLock::new(memory_limit);
 
 fn memory_limit() -> usize {
-    #[allow(unused_mut)]
+    #[allow(unused_mut, reason = "the cgroup bound below changes `mib` on Linux only")]
     let mut mib = setting("SLICEFS_IO_MIB", 0).min(4096);
     if mib == 0 {
         return 0;
