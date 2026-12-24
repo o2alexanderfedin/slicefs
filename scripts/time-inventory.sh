@@ -232,12 +232,12 @@ crates/storage-engine/src/manual_clock[.]rs@settle|sleep@Instant::now[(]|[.]elap
 crates/chunk-store/src/sync[.]rs@wait_for@self[.]0[.]wait_for[(]&mut guard[.]g, timeout[)]@primitive@the lock-ranked condvar wrapper: a pass-through wait; its callers are scanned
 crates/slicefs/src/util[.]rs@epoch|ts@SystemTime::now[(]@wall@the wall time of a log or probe line
 crates/slicefs/src/roots[.]rs@read@SystemTime::now[(]@wall@the wall time of a root, a pin or a gc age
-crates/slicefs/src/ctl[.]rs@send@SystemTime::now[(]@wall@the time part of the id of a ctl request (UUIDv7)
+crates/slicefs/src/ctl[.]rs@send_within@SystemTime::now[(]@wall@the time part of the id of a ctl request (UUIDv7)
 crates/slicefs/src/ctl[.]rs@young@SystemTime::now[(]@wall@the age of a ctl/mount-<id>.end file from its modification time, not a wait (WR-07 of the Phase 60 review)
 crates/slicefs/src/filesystem[.]rs@now_pair|system_now@SystemTime::now[(]@wall@the wall time of a file time (mtime, ctime)
 crates/slicefs/src/fuse_callbacks[.]rs@setattr@SystemTime::now[(]@wall@a timestamp, not a wait: the wall time that a touch sets as a file time
 crates/slicefs/src/ctl[.]rs@retry_lock@Instant::now[(]|thread::sleep[(]LOCK_STEP[)]@other-process@the flock retry of a ctl lock that another process holds
-crates/slicefs/src/ctl[.]rs@send@thread::sleep[(]POLL[)]@other-process@the ctl client poll of the reply file that the server process writes
+crates/slicefs/src/ctl[.]rs@send_within@thread::sleep[(]POLL[)]@other-process@the ctl client poll of the reply file that the server process writes
 crates/slicefs/src/ctl[.]rs@join@thread::sleep[(]POLL[)]@other-process@the poll of a joined mount client for the lock of its mount, which the store process holds
 crates/slicefs/src/header[.]rs@try_store_lock@Instant::now[(]|thread::sleep[(]LOCK_POLL[)]@other-process@the flock retry of store.lock that another process holds
 crates/slicefs/src/unmount[.]rs@run_unmount@thread::sleep[(]Duration::from_secs[(]1[)][)]@other-process@the pause after the kill of the processes that hold a mount

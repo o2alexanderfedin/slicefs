@@ -1809,6 +1809,34 @@ impl std::fmt::Display for Gone {
 
 impl Error for Gone {}
 
+#[cfg(test)]
+impl Gone {
+    /// An error with the text `text`, for the tests of the callers.
+    pub(crate) fn new(text: &str) -> Gone {
+        Gone(text.to_owned())
+    }
+}
+
+/// The error of [`send_within`] when the poll count ran out with no answer.
+#[derive(Debug)]
+pub(crate) struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for NoAnswer {}
+
+#[cfg(test)]
+impl NoAnswer {
+    /// An error with the text `text`, for the tests of the callers.
+    pub(crate) fn new(text: &str) -> NoAnswer {
+        NoAnswer(text.to_owned())
+    }
+}
+
 /// Send `op` to the mount of `store` and wait for the answer, with no time
 /// limit. When the server lock goes free first, the mount ended: the error
 /// names the request file. When none of the files of the request (`.req`,
@@ -1819,6 +1847,16 @@ impl Error for Gone {}
 /// Ctrl-C ends the client and leaves the request; the next mount start
 /// removes it.
 pub(crate) fn send(places: &impl HostPlaces, store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn Error>> {
+    send_within(places, store, op, None)
+}
+
+/// [`send`] with a bound: `max_polls` is the number of polls of [`POLL`]
+/// after which the client gives up (`None`: no bound). The bound is a poll
+/// count, not a clock read. At the end the client removes its request file
+/// when the server did not claim it, and the error is a [`NoAnswer`]. A
+/// request that the server already claimed leaves its reply, which the next
+/// mount start removes, as for a client that Ctrl-C ended.
+pub(crate) fn send_within(places: &impl HostPlaces, store: &Path, op: Op, max_polls: Option<u32>) -> Result<(Reply, Vec<String>), Box<dyn Error>> {
     let dir = ctl_dir_in(places, store)?;
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let id = RefId::new_v7(ms, crate::content::random_bytes::<10>()?);
@@ -1848,6 +1886,7 @@ pub(crate) fn send(places: &impl HostPlaces, store: &Path, op: Op) -> Result<(Re
             req.display()
         ))))
     };
+    let mut polls = 0u32;
     loop {
         if let Some(answer) = take_response(&res, &id)? {
             return answer;
@@ -1864,11 +1903,26 @@ pub(crate) fn send(places: &impl HostPlaces, store: &Path, op: Op) -> Result<(Re
         if !req.exists() && !running.exists() && !res.exists() {
             return files_gone();
         }
+        if max_polls.is_some_and(|max| polls >= max) {
+            // The server may have claimed the request just now: no error then.
+            match std::fs::remove_file(&req) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            return Err(Box::new(NoAnswer(format!(
+                "the mount of {} did not answer request {} in {polls} polls of {} ms; the request file is removed",
+                store.display(),
+                req.display(),
+                POLL.as_millis()
+            ))));
+        }
+        polls += 1;
         std::thread::sleep(POLL);
     }
 }
 
-/// The answer type of [`send`].
+/// The answer type of [`send_within`].
 type Answer = Result<(Reply, Vec<String>), Box<dyn Error>>;
 
 /// Read and remove the response `path` of `id` (`None`: not there yet).
@@ -2177,6 +2231,24 @@ mod tests {
     /// The names in `ctl` that end with `ext`.
     fn with_ext(ctl: &Path, ext: &str) -> usize {
         listing(ctl).iter().filter(|(n, _)| n.ends_with(ext)).count()
+    }
+
+    /// EVID-01, T-67-01: with a live server lock and no server thread,
+    /// `send_within` with no poll gives up at once with a `NoAnswer` and
+    /// removes its request file. The op `stats` has the wire form
+    /// `"op":"stats"` and parses back.
+    #[test]
+    fn send_within_gives_up_after_its_polls_and_removes_the_request() {
+        let (tmp, ctl, lock) = held_server();
+        let err = send_within(&app(), tmp.path(), Op::Stats, Some(0)).expect_err("no server thread answers");
+        assert!(err.is::<NoAnswer>(), "the error is a NoAnswer: {err}");
+        assert_eq!(with_ext(&ctl, ".req"), 0, "the unclaimed request file is removed");
+        assert_eq!(listing(&ctl), vec![(SERVER_LOCK.to_owned(), false)]);
+        let req = Request { schema: SCHEMA, id: id(3).to_string(), op: Op::Stats };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["op"], "stats");
+        assert_eq!(serde_json::from_value::<Request>(v).unwrap().op, Op::Stats);
+        drop(lock);
     }
 
     /// PD-04: a handler that keeps the `Responder` answers later. The request

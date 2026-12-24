@@ -1164,6 +1164,33 @@ mod tests {
         end(a);
     }
 
+    /// A one-session server (`ctl::handle`) answers `stats` with the
+    /// counters of its file system.
+    #[test]
+    fn a_single_session_server_answers_stats() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        a.fs.busy_counters().step_wait.fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+        let (result, notes) = ctl::handle(&app, &a.fs, &store, Op::Stats);
+        assert!(notes.is_empty());
+        match result {
+            Ok(ctl::Reply::Stats { live }) => assert_eq!(live.busy_sources, crate::stats::BusySources { step_wait: 3, ..Default::default() }),
+            other => panic!("the answer of handle: {other:?}"),
+        }
+        end(a);
+    }
+
+    /// A prepared host with no root has no counters to give: the route
+    /// answers with the ending text.
+    #[test]
+    fn the_counters_of_a_host_with_no_root_are_none() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let host = StoreHost::prepare(&app, &store, None).expect("a host");
+        assert!(host.live_counters().is_none());
+    }
+
     /// The registry has an entry for each root; the host ends after the last
     /// root, and `mounted.lock` is free after the end and not before. The
     /// request thread lives while a root is open.

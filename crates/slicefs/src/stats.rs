@@ -200,24 +200,38 @@ impl LiveStats {
     }
 }
 
+/// The polls of [`live_stats`] before it gives up: 50 polls of 200 ms, about
+/// 10 s.
+const STATS_POLLS: u32 = 50;
+
 /// Ask the live mount of `store` for its counters. `(None, None)`: no mount
 /// runs. `(None, Some(note))`: a mount may run, but its counters are not
 /// available; the note says why. Never an error: `stats` goes on with the
-/// numbers of the store.
+/// numbers of the store. The wait is bound by [`STATS_POLLS`].
 pub fn live_stats(app: &impl HostPlaces, store: &Path) -> (Option<LiveStats>, Option<String>) {
     match ctl::probe(app, store) {
         ctl::Server::Absent => (None, None),
         ctl::Server::Unknown(e) => (None, Some(format!("Note: live counters are not available: {e}"))),
-        ctl::Server::Live => live_of(ctl::send(app, store, ctl::Op::Stats)),
+        ctl::Server::Live => live_of(store, ctl::send_within(app, store, ctl::Op::Stats, Some(STATS_POLLS))),
     }
 }
 
 /// The result of [`live_stats`] for the answer of the store process.
-pub(crate) fn live_of(answer: Result<(ctl::Reply, Vec<String>), Box<dyn std::error::Error>>) -> (Option<LiveStats>, Option<String>) {
+pub(crate) fn live_of(store: &Path, answer: Result<(ctl::Reply, Vec<String>), Box<dyn std::error::Error>>) -> (Option<LiveStats>, Option<String>) {
+    let none = |why: String| (None, Some(format!("Note: live counters are not available: {why}")));
     match answer {
         Ok((ctl::Reply::Stats { live }, _)) => (Some(live), None),
-        Ok(_) => (None, Some("Note: live counters are not available: the mount answered with a reply of another kind.".to_owned())),
-        Err(e) => (None, Some(format!("Note: live counters are not available: {e}"))),
+        Ok(_) => none("the mount answered with a reply of another kind.".to_owned()),
+        Err(e) => {
+            let text = e.to_string();
+            if text.starts_with("request ") && text.contains(" does not parse:") {
+                none(format!("the mount of {} is an older SliceFS release.", store.display()))
+            } else if e.is::<ctl::NoAnswer>() {
+                none(format!("the mount of {} did not answer in 10 s.", store.display()))
+            } else {
+                none(text)
+            }
+        }
     }
 }
 
@@ -484,6 +498,22 @@ fn human_stats(stats: &StoreStats) -> String {
         let _ = writeln!(o, "Feature flags    : none");
     }
     let _ = writeln!(o, "Access           : {}", stats.access);
+    if let Some(live) = &stats.live {
+        let b = &live.busy_sources;
+        let _ = writeln!(o, "Live mount counters");
+        let rows = [
+            ("Slot wait", b.slot_wait),
+            ("Step wait", b.step_wait),
+            ("Step tries", b.step_tries),
+            ("Request deadline", b.request_deadline),
+            ("Gate deadline", b.gate_deadline),
+            ("Parked-queue space", b.parked_queue_space),
+            ("Busy limit", b.busy_limit),
+        ];
+        for (label, n) in rows {
+            let _ = writeln!(o, "  {label:<18} : {n}");
+        }
+    }
     o
 }
 
@@ -730,6 +760,62 @@ mod tests {
 
         let result = run_stats(&app, dir.path(), true);
         assert!(result.is_ok(), "stats --json on mounted store should succeed: {:?}", result);
+    }
+
+    // ── live counters (EVID-01) ──────────────────────────────────────────────
+
+    /// A store with no run mount has no live section: `live_stats` finds no
+    /// server, and the JSON has no key `live`.
+    #[test]
+    fn live_json_is_absent_with_no_live_mount() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_seeded_store(&dir);
+        assert_eq!(live_stats(&app, dir.path()), (None, None));
+        let stats = store_stats(&app, dir.path()).unwrap();
+        assert!(stats.live.is_none());
+        let v = serde_json::to_value(&stats).unwrap();
+        assert!(v.get("live").is_none(), "no live mount, no key live: {v}");
+    }
+
+    /// An older store process answers `request <id> does not parse: ...`:
+    /// one note, no live section.
+    #[test]
+    fn an_older_mount_gives_a_note_and_no_live_section() {
+        let err: Box<dyn std::error::Error> = "request 0190 does not parse: unknown variant `stats`, expected `commit` or `mount`".into();
+        let (live, note) = live_of(Path::new("/s"), Err(err));
+        assert_eq!(live, None);
+        let note = note.expect("a note");
+        assert!(note.starts_with("Note: live counters are not available"), "{note}");
+        assert!(note.contains("older SliceFS release"), "{note}");
+    }
+
+    /// A mount that does not answer, or that is gone, gives a note too.
+    #[test]
+    fn a_mount_that_does_not_answer_gives_a_note() {
+        let (live, note) = live_of(Path::new("/s"), Err(Box::new(ctl::NoAnswer::new("no answer"))));
+        assert_eq!(live, None);
+        assert!(note.expect("a note").contains("did not answer in 10 s"));
+        let (live, note) = live_of(Path::new("/s"), Err(Box::new(ctl::Gone::new("the mount ended"))));
+        assert_eq!(live, None);
+        assert!(note.expect("a note").contains("the mount ended"));
+    }
+
+    /// The human output has the section only with live counters.
+    #[test]
+    fn the_human_output_has_a_live_section() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_seeded_store(&dir);
+        let mut stats = store_stats(&app, dir.path()).unwrap();
+        let plain = human_stats(&stats);
+        assert!(!plain.contains("Live mount counters") && !plain.contains("Gate deadline"), "{plain}");
+        stats.live = Some(LiveStats { busy_sources: BusySources { slot_wait: 1, step_wait: 2, step_tries: 3, request_deadline: 4, gate_deadline: 5, parked_queue_space: 6, busy_limit: 7 } });
+        let out = human_stats(&stats);
+        assert!(out.contains("Live mount counters\n"), "{out}");
+        for (label, n) in [("Slot wait", 1), ("Step wait", 2), ("Step tries", 3), ("Request deadline", 4), ("Gate deadline", 5), ("Parked-queue space", 6), ("Busy limit", 7)] {
+            assert!(out.lines().any(|l| l.trim_start().starts_with(label) && l.ends_with(&format!(": {n}"))), "{label} {n} in {out}");
+        }
     }
 
     // ── StoreStats JSON serialization ────────────────────────────────────────
