@@ -137,9 +137,12 @@ fn tracked_loop(ctl: &Arc<FlushCtl>, track: Option<Box<dyn LoopTrack>>, mut pass
     loop {
         let run = {
             let mut f = ctl.flags.lock();
-            // The pass interval on the clock of the file system. Any wakeup
-            // ends the wait (a kick, a stop, a resumed flusher), as does the
-            // deadline; a slice that ends by time reads the clock again.
+            // The pass interval on the clock of the file system. The wait
+            // ends at a stop, at a kick (a resumed flusher is kicked too), or
+            // at the deadline. After each wakeup and each slice that ends by
+            // time, the loop reads the flags and the clock again: a wakeup
+            // with no reason (a late due wake of an earlier deadline) does
+            // not end the wait (#797).
             let deadline = ctl.clock.now().saturating_add(Duration::from_millis(ctl.pass_ms.load(Ordering::Relaxed)));
             while !f.stop && !f.kicked {
                 let left = deadline.saturating_sub(ctl.clock.now());
@@ -152,9 +155,7 @@ fn tracked_loop(ctl: &Arc<FlushCtl>, track: Option<Box<dyn LoopTrack>>, mut pass
                 // A scope for this turn only: the track holds the clock
                 // between the turns.
                 let scope = SliceScope::new(&*ctl.clock);
-                if !ctl.wake.wait_for(&mut f, scope.slice(left)).timed_out() {
-                    break;
-                }
+                let _ = ctl.wake.wait_for(&mut f, scope.slice(left));
             }
             if f.stop {
                 return;
@@ -407,6 +408,32 @@ mod tests {
         fs.flush_ctl().kick_for(1, 1);
         manual.advance(Duration::from_millis(1));
         assert_eq!(fs.test_flusher_stats().passes, 1, "the advance waited for the pass of the kick");
+        fs.stop_flusher();
+    }
+
+    /// #797: a wakeup with no reason (no stop, no kick, the deadline not
+    /// reached) does not end the wait of the flusher. On a slow host, the
+    /// due wake of an `advance` came after the flusher had made its pass
+    /// and started the wait for the next one; the flusher then made the
+    /// next pass at once.
+    #[test]
+    fn a_wakeup_with_no_reason_does_not_start_a_pass() {
+        let (_dir, manual, fs) = manual_fs();
+        fs.test_set_flush_pass(3_600_000);
+        fs.start_flusher();
+        // The advance waits until the flusher waits for its timed pass.
+        manual.advance(Duration::from_millis(1));
+        assert_eq!(fs.test_flusher_stats().passes, 0);
+        // A late wake: the notify of an earlier deadline. The track is
+        // marked as running, so the advance below waits until the flusher
+        // waits again or has made a pass.
+        {
+            let f = fs.flush_ctl().flags.lock();
+            f.track.as_ref().and_then(std::sync::Weak::upgrade).expect("the flusher is tracked").runs();
+            fs.flush_ctl().wake.notify_all();
+        }
+        manual.advance(Duration::from_millis(1));
+        assert_eq!(fs.test_flusher_stats().passes, 0, "a wakeup with no reason made a pass");
         fs.stop_flusher();
     }
 
