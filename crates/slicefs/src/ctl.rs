@@ -1779,13 +1779,32 @@ fn no_store_process(store: &Path, e: Box<dyn Error>) -> Box<dyn Error> {
     e
 }
 
+/// True when `e` is the answer of a store process that does not know the
+/// request: the parse error of `read_request` (`request <id> does not parse:
+/// ...`). The one test of this text, for [`older_release`] and for `stats`.
+pub(crate) fn is_unknown_op(e: &dyn Error) -> bool {
+    let text = e.to_string();
+    text.starts_with("request ") && text.contains(" does not parse:")
+}
+
+/// The error that the server gives for a request with an op that it does not
+/// know: the real `read_request` reads a request file with an unknown op. For
+/// the tests of [`is_unknown_op`] and of `stats`.
+#[cfg(test)]
+pub(crate) fn unknown_op_error_for_test() -> Box<dyn Error> {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let id = RefId::new_v7(1_700_000_000_001, [1; 10]);
+    let path = tmp.path().join(format!("{id}.running"));
+    std::fs::write(&path, format!(r#"{{"schema":1,"id":"{id}","op":"unknown_op"}}"#)).unwrap();
+    read_request(&path, &id).unwrap_err().into()
+}
+
 /// PD-14 (D2 of Phase 60): a store process of SliceFS 2.7 or older does not
 /// know the request `mount`; its answer is the parse error of its
 /// `read_request` (`request <id> does not parse: ...`). Such an error becomes
 /// a text that says so; another error stays as it is.
 fn older_release(store: &Path, e: Box<dyn Error>) -> Box<dyn Error> {
-    let text = e.to_string();
-    if text.starts_with("request ") && text.contains(" does not parse:") {
+    if is_unknown_op(&*e) {
         return format!(
             "the running store process of {} is an older SliceFS release; it cannot add a mount. Unmount its mount, then mount again with this release",
             store.display()
@@ -2031,6 +2050,28 @@ mod tests {
         serve_once(&dir, || false, at_once(|_| panic!("no request may run")));
         assert_eq!(listing(&dir), before, "nothing was claimed or written");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), body(&id(9)), "the target of the link is unchanged");
+    }
+
+    /// The error that `read_request` gives for an op it does not know (the
+    /// text that a store process of an older release gives for a new op) is
+    /// the one that `is_unknown_op` finds; another error is not (review W3).
+    #[test]
+    fn is_unknown_op_matches_the_error_of_read_request() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let over = id(2);
+        let path = tmp.path().join(format!("{over}.running"));
+        let e = unknown_op_error_for_test();
+        assert!(is_unknown_op(&*e), "{e}");
+        // Other errors of the same function are not it.
+        let schema = id(3);
+        std::fs::write(&path, format!(r#"{{"schema":2,"id":"{schema}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)).unwrap();
+        let e: Box<dyn Error> = read_request(&path, &schema).unwrap_err().into();
+        assert!(!is_unknown_op(&*e), "{e}");
+        File::create(&path).unwrap().set_len(MAX_BODY + 1).unwrap();
+        let e: Box<dyn Error> = read_request(&path, &over).unwrap_err().into();
+        assert!(!is_unknown_op(&*e), "{e}");
+        let e: Box<dyn Error> = "the reply to request x does not parse: bad".into();
+        assert!(!is_unknown_op(&*e), "the error of the client reading a reply is not it");
     }
 
     /// T-35-08: a body over `MAX_BODY`, bad JSON and an unknown schema each

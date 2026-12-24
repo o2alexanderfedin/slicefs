@@ -223,13 +223,12 @@ pub(crate) fn live_of(store: &Path, answer: Result<(ctl::Reply, Vec<String>), Bo
         Ok((ctl::Reply::Stats { live }, _)) => (Some(live), None),
         Ok(_) => none("the mount answered with a reply of another kind.".to_owned()),
         Err(e) => {
-            let text = e.to_string();
-            if text.starts_with("request ") && text.contains(" does not parse:") {
+            if ctl::is_unknown_op(&*e) {
                 none(format!("the mount of {} is an older SliceFS release.", store.display()))
             } else if e.is::<ctl::NoAnswer>() {
                 none(format!("the mount of {} did not answer in 10 s.", store.display()))
             } else {
-                none(text)
+                none(e.to_string())
             }
         }
     }
@@ -782,8 +781,8 @@ mod tests {
     /// one note, no live section.
     #[test]
     fn an_older_mount_gives_a_note_and_no_live_section() {
-        let err: Box<dyn std::error::Error> = "request 0190 does not parse: unknown variant `stats`, expected `commit` or `mount`".into();
-        let (live, note) = live_of(Path::new("/s"), Err(err));
+        // The real error of the server for an op that it does not know.
+        let (live, note) = live_of(Path::new("/s"), Err(ctl::unknown_op_error_for_test()));
         assert_eq!(live, None);
         let note = note.expect("a note");
         assert!(note.starts_with("Note: live counters are not available"), "{note}");
