@@ -1,0 +1,18 @@
+name: Lint and fault integration
+on:
+  push:
+    branches: [bench/clean-integration-815]
+permissions:
+  contents: read
+jobs:
+  integrate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -I scripts/safety/no-suppressions.py
+          bash scripts/safety/clippy.sh
+          cargo test --locked -p storage --lib shared_dir
+          cargo test --locked -p storage-engine --test seal

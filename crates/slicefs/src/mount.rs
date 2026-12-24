@@ -1419,6 +1419,7 @@ pub(crate) fn start_in<A: MountServices>(
         && std::env::var("SLICEFS_CHECKPOINT_FSYNC").as_deref() == Ok("1")
         && let Some(log) = fs.meta().branch_log()
     {
+        fs.checkpoint_overlap = std::env::var("SLICEFS_CHECKPOINT_OVERLAP").as_deref() == Ok("1");
         log.enable_checkpoints();
         fs.checkpoint_log = Some(Arc::downgrade(&log));
         out(Stream::Out, "Local checkpoint mode: large file fsyncs can publish the branch.");

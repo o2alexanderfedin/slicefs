@@ -26,7 +26,8 @@
 //! | the directories of values | the caller of a swap, with the lock |
 //!
 //! So no two live processes sync one directory at the same time, and a failed
-//! sync loses nothing of another one. After a failed sync the handle is broken.
+//! sync loses nothing of another one. A failed sync breaks the handle except for lack
+//! of space on a private, unpublished pack that the caller can discard.
 //! A delete is not synced: after a power loss the thing can be there again, and
 //! that does no harm. A `<h2>` directory stays when it is empty.
 
@@ -398,7 +399,16 @@ impl SharedDir {
         let mut owns_part = true;
         let moved = (|| {
             file.write_all_at(data, 0)?;
-            self.synced(&file)?;
+            // The locked .part has never been linked into the pack space.
+            // ENOSPC here can be retried by discarding this inode and writing
+            // the retained bytes to a fresh one. Never retry fsync on this
+            // inode or clear a failure recorded by another publisher.
+            if let Err(e) = (self.sync)(&file) {
+                if e.kind() != io::ErrorKind::StorageFull {
+                    self.broken.store(true, Ordering::SeqCst);
+                }
+                return Err(e);
+            }
             // One writer at a time looks for the key, moves the pack and syncs
             // the directory, also between processes.
             let _lock = self.lock("pack")?;
@@ -999,6 +1009,33 @@ mod tests {
         let c = SharedDir::shared(dir.path()).unwrap();
         assert!(!Arc::ptr_eq(&a, &c));
         assert!(Arc::ptr_eq(&c, &SharedDir::shared(dir.path()).unwrap()));
+    }
+
+    #[test]
+    fn only_private_pack_enospc_allows_a_new_write() {
+        thread_local! {
+            static FAIL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        }
+        fn sync(f: &File) -> io::Result<()> {
+            let dir = f.metadata()?.is_dir();
+            if FAIL.get() == Some(dir) {
+                FAIL.set(None);
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            f.sync_all()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = SharedDir::with_sync(dir.path(), sync).unwrap();
+        FAIL.set(Some(false));
+        assert!(s.write(name(1, 4), b"data").is_err());
+        assert!(all(&s).is_empty());
+        s.write(name(2, 4), b"data").unwrap();
+        let mut buf = [0; 4];
+        assert_eq!(s.read(name(2, 4), 0, &mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"data");
+        FAIL.set(Some(true));
+        assert!(s.write(name(3, 4), b"data").is_err());
+        assert!(s.write(name(4, 4), b"data").is_err());
     }
 
     #[test]

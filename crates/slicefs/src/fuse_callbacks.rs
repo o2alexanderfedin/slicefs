@@ -184,6 +184,17 @@ fn flush_request(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u6
     );
 }
 
+/// Under the exclusive gate, fence the suffix including both partial
+/// packs. Propagate this sync error before rotating the log. The usual
+/// finish still fences metadata and publishes the covered WAL position.
+fn checkpoint_cut(fs: &SliceFsFilesystem) -> bool {
+    if !fs.checkpoint_overlap {
+        return fs.commit_cut().is_ok();
+    }
+    fs.content().sync().is_ok()
+        && fs.commit_cut_begin().and_then(|cut| fs.commit_cut_finish(cut)).is_ok()
+}
+
 /// Called after the flush has released the shared gate. Serialize like a
 /// timer commit, but keep the exclusive gate until publication so a busy
 /// writer cannot continuously invalidate the clean end of the journal.
@@ -192,20 +203,43 @@ fn file_fence(fs: &SliceFsFilesystem) -> EmptyResult {
         && log.checkpoint_due()
     {
         return crate::pool::uninterruptible(|| {
+            use std::sync::atomic::Ordering::{Acquire, Release};
+            let epoch = fs.checkpoint_errors.load(Acquire);
             let _head = fs.hold_head();
+            // A failed fence also fails requests already waiting behind it.
+            // A new request can retry the retained packs (#810).
+            if fs.checkpoint_overlap && epoch != fs.checkpoint_errors.load(Acquire) {
+                return EmptyResult::Error(libc::EIO);
+            }
+            let failed = || {
+                if fs.checkpoint_overlap {
+                    fs.checkpoint_errors.fetch_add(1, Release);
+                }
+                EmptyResult::Error(libc::EIO)
+            };
+            if fs.checkpoint_overlap && log.checkpoint_due() {
+                // Keep writer ownership and GC exclusion while allowing other
+                // shared requests to append. Writer::flush seals a bounded
+                // prefix and waits for the numbered uploads in that prefix.
+                // Never upgrade this guard in place or publish from this pass.
+                let _shared = fs.gate_shared();
+                if fs.is_shut_down() || fs.content().sync().is_err() {
+                    return failed();
+                }
+            }
             let _all = fs.gate_exclusive();
             if fs.is_shut_down() {
                 return EmptyResult::Error(libc::EIO);
             }
             // An earlier waiter may already have covered this call.
-            if log.checkpoint_due() && fs.commit_cut().is_err() {
-                return EmptyResult::Error(libc::EIO);
+            if log.checkpoint_due() && !checkpoint_cut(fs) {
+                return failed();
             }
             // Clean after retirement. Otherwise fence any relogged tail
             // and surface sticky errors exactly as in the ordinary path.
             match fs.meta().flush_wal() {
                 Ok(()) => EmptyResult::Ok,
-                Err(_) => EmptyResult::Error(libc::EIO),
+                Err(_) => failed(),
             }
         });
     }
