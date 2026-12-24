@@ -35,7 +35,7 @@ jobs:
             }
           '''
           s=s[:i]+pre+s[i:]
-          early='if !fs.checkpoint_prefix() {'
+          early='if fs.checkpoint_overlap && log.checkpoint_due() && !fs.checkpoint_prefix() {'
           assert s.count(early)==1
           barrier='''
                 if let Some(path) = std::env::var_os("TEST_MARK") {

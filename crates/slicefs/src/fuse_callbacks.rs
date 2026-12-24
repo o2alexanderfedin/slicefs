@@ -217,14 +217,12 @@ fn file_fence(fs: &SliceFsFilesystem) -> EmptyResult {
                 }
                 EmptyResult::Error(libc::EIO)
             };
-            if fs.checkpoint_overlap && log.checkpoint_due() {
-                // Keep writer ownership and GC exclusion while allowing other
-                // shared requests to append. Writer::flush seals a bounded
-                // prefix and waits for the numbered uploads in that prefix.
-                // Never upgrade this guard in place or publish from this pass.
-                if !fs.checkpoint_prefix() {
-                    return failed();
-                }
+            // Keep writer ownership and GC exclusion while allowing other
+            // shared requests to append. Writer::flush seals a bounded
+            // prefix and waits for the numbered uploads in that prefix.
+            // Never upgrade this guard in place or publish from this pass.
+            if fs.checkpoint_overlap && log.checkpoint_due() && !fs.checkpoint_prefix() {
+                return failed();
             }
             let _all = fs.gate_exclusive();
             if fs.is_shut_down() {
