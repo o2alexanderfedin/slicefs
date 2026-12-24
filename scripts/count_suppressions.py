@@ -28,7 +28,8 @@ for path in files:
         print('ATTR',json.dumps([path,line,cat,s]))
         if cat!='vendor' and path.startswith(('crates/','benchmarks/')):
             if 'cfg_attr' in s and s.count('(')>2:print('CONDITIONAL',path,line,s)
-            buf[a.start_byte:a.end_byte]=re.sub(b'[^\n]',b' ',a.text)
+            replacement=(b'#!' if s.startswith('#!') else b'#')+b'[cfg(all(' + b'\n'*s.count('\n') + b'))]'
+            buf[a.start_byte:a.end_byte]=replacement.ljust(len(a.text))
     for i,l in enumerate(bytes(buf).decode().splitlines(),1):
         if i not in seen and re.search(r'#\s*!?\s*\[.*\b(allow|expect)\s*\(',l):print('REVIEW',path,i,l[:180])
     if seen and path.startswith(('crates/','benchmarks/')):p.write_bytes(buf)
