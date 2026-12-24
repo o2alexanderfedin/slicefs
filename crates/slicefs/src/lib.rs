@@ -60,6 +60,7 @@ pub mod filesystem;
 pub mod expiry;
 pub mod flusher;
 pub mod follow;
+mod checkpoint_batch;
 mod fuse_callbacks;
 /// FUSE-T backend detection (macOS); `slicefs_cli::backend` names it too.
 pub mod fuset_backend;
