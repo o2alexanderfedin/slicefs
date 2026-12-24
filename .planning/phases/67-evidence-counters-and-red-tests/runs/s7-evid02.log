@@ -1,0 +1,563 @@
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+warning: unused workspace dependency `anyhow`
+  --> Cargo.toml:44:1
+   |
+44 | anyhow     = "1"
+   | ^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `anyhow`
+warning: unused workspace dependency `bincode`
+  --> Cargo.toml:31:1
+   |
+31 | bincode    = "2"
+   | ^^^^^^^
+   |
+help: consider removing the workspace dependency `bincode`
+warning: unused workspace dependency `criterion`
+  --> Cargo.toml:33:1
+   |
+33 | criterion  = { version = "0.5", features = ["html_reports"] }
+   | ^^^^^^^^^
+   |
+help: consider removing the workspace dependency `criterion`
+warning: unused workspace dependency `redb`
+  --> Cargo.toml:40:1
+   |
+40 | redb       = "3.1"
+   | ^^^^
+   |
+help: consider removing the workspace dependency `redb`
+warning: unused workspace dependency `tokio`
+  --> Cargo.toml:42:1
+   |
+42 | tokio      = { version = "1", features = ["full"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `tokio`
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+
+running 1 test
+[t=1798153358.490][pack] sync of 388 bytes took 9 ms
+[t=1798153358.490][pack] sync of 0 bytes took 0 ms
+[t=1798153358.499][commit-head] drain_ms=0 journal_sync_ms=0 commit_branch_ms=9
+[t=1798153358.499][commit-finish] presync_ms=0.1 object_sync_ms=9 content_sync_ms=0 head_ms=9
+[23:03:05.731][FUSE] write: fh=4 ino=5 switches to overlay (offset=449466368 len=1048576 expected=2147483648 pending=0 fresh=true overlap=false)
+[t=1798153385.934][rebase] ino=5 size=2147483648 free=1048576 cost_before=33557760 taken=47/1045632 rechunked=1910570 base_read=1121992 reused_entries=3228 reused_nodes=348 nodes_loaded=7 splice_ms=67.5
+[t=1798153386.143][rebase] ino=5 size=2147483648 free=1048576 cost_before=33599424 taken=205/1039232 rechunked=4281828 base_read=4446925 reused_entries=11369 reused_nodes=329 nodes_loaded=26 splice_ms=199.7
+[t=1798153386.735][rebase] ino=5 size=2147483648 free=1048576 cost_before=33557760 taken=252/1036288 rechunked=5050042 base_read=5549056 reused_entries=11415 reused_nodes=331 nodes_loaded=26 splice_ms=581.7
+[t=1798153386.987][rebase] ino=5 size=2147483648 free=1048576 cost_before=33587264 taken=251/1036288 rechunked=4578728 base_read=5041322 reused_entries=11947 reused_nodes=327 nodes_loaded=30 splice_ms=243.4
+[t=1798153387.150][rebase] ino=5 size=2147483648 free=1048576 cost_before=33557824 taken=151/1038976 rechunked=3524091 base_read=3334557 reused_entries=8260 reused_nodes=342 nodes_loaded=14 splice_ms=154.2
+[t=1798153387.197][rebase] ino=5 size=2147483648 free=1048576 cost_before=33574528 taken=27/1046912 rechunked=1488723 base_read=656583 reused_entries=2198 reused_nodes=350 nodes_loaded=8 splice_ms=39.5
+[t=1798153387.298][rebase] ino=5 size=2147483648 free=1048576 cost_before=33557056 taken=71/1080320 rechunked=2062558 base_read=1323582 reused_entries=4193 reused_nodes=342 nodes_loaded=16 splice_ms=85.1
+[t=1798153387.334][rebase] ino=5 size=2147483648 free=1048576 cost_before=33558336 taken=17/1048576 rechunked=1385525 base_read=452760 reused_entries=1751 reused_nodes=353 nodes_loaded=6 splice_ms=28.3
+[t=1798153387.485][rebase] ino=5 size=2147483648 free=1048576 cost_before=34559488 taken=109/1041664 rechunked=2818284 base_read=2442412 reused_entries=5531 reused_nodes=344 nodes_loaded=16 splice_ms=132.8
+[t=1798153387.509][rebase] ino=5 size=2147483648 free=1048576 cost_before=33556672 taken=12/1047872 rechunked=1229495 base_read=248546 reused_entries=967 reused_nodes=353 nodes_loaded=5 splice_ms=22.1
+[t=1798153387.655][rebase] ino=5 size=2147483648 free=1048576 cost_before=34534016 taken=122/1064384 rechunked=2905711 base_read=2595489 reused_entries=6286 reused_nodes=344 nodes_loaded=14 splice_ms=120.8
+[t=1798153387.698][rebase] ino=5 size=2147483648 free=1048576 cost_before=33557568 taken=17/1048576 rechunked=1366983 base_read=398771 reused_entries=1858 reused_nodes=352 nodes_loaded=6 splice_ms=32.7
+[t=1798153387.931][rebase] ino=5 size=2147483648 free=1048576 cost_before=34471552 taken=226/1034176 rechunked=4608476 base_read=4827672 reused_entries=9418 reused_nodes=334 nodes_loaded=23 splice_ms=222.4
+[t=1798153387.975][rebase] ino=5 size=2147483648 free=1048576 cost_before=33556096 taken=27/1050688 rechunked=1582122 base_read=729512 reused_entries=2004 reused_nodes=347 nodes_loaded=9 splice_ms=42.3
+[t=1798153388.224][rebase] ino=5 size=2147483648 free=1048640 cost_before=34459072 taken=250/1036288 rechunked=5084791 base_read=5744476 reused_entries=8936 reused_nodes=332 nodes_loaded=24 splice_ms=238.4
+[t=1798153388.374][rebase] ino=5 size=2147483648 free=1048576 cost_before=33556544 taken=252/1036288 rechunked=5097312 base_read=5698790 reused_entries=7850 reused_nodes=338 nodes_loaded=19 splice_ms=147.9
+[23:03:08.519][FUSE] write: fh=1 ino=2 switches to overlay (offset=330579968 len=1048576 expected=2147483648 pending=0 fresh=true overlap=false)
+[t=1798153388.627][pack] sync of 8534642220 bytes took 119 ms
+[t=1798153388.646][rebase] ino=5 size=2147483648 free=1048640 cost_before=34430528 taken=251/1036288 rechunked=5023516 base_read=5526218 reused_entries=11134 reused_nodes=341 nodes_loaded=16 splice_ms=259.1
+[t=1798153388.819][commit-cut] begin_ms=0 relog_bytes=59592704 relog_ms=162
+[t=1798153388.915][pack] sync of 10495456 bytes took 96 ms
+[t=1798153388.936][pack] sync of 1706800 bytes took 19 ms
+[t=1798153389.232][rebase] ino=5 size=2147483648 free=4194304 cost_before=33378176 taken=745/4149248 rechunked=16311084 base_read=16771324 reused_entries=27381 reused_nodes=305 nodes_loaded=51 splice_ms=398.6
+[t=1798153389.481][rebase] ino=2 size=2147483648 free=1048576 cost_before=30462656 taken=194/1036224 rechunked=4098487 base_read=4194823 reused_entries=11373 reused_nodes=318 nodes_loaded=25 splice_ms=417.3
+[t=1798153389.592][rebase] ino=5 size=2147483648 free=4194304 cost_before=37538176 taken=755/4186112 rechunked=16600967 base_read=16992673 reused_entries=24263 reused_nodes=312 nodes_loaded=44 splice_ms=355.8
+[t=1798153389.802][rebase] ino=5 size=2147483648 free=1048576 cost_before=37550656 taken=248/1036288 rechunked=5392009 base_read=5863864 reused_entries=10197 reused_nodes=341 nodes_loaded=15 splice_ms=138.5
+[t=1798153390.039][rebase] ino=2 size=2147483648 free=4194304 cost_before=29563776 taken=390/4169408 rechunked=10677654 base_read=9106967 reused_entries=23430 reused_nodes=313 nodes_loaded=32 splice_ms=441.8
+[t=1798153390.208][rebase] ino=2 size=2147483648 free=4194304 cost_before=29567936 taken=390/4169408 rechunked=10677654 base_read=9106967 reused_entries=23430 reused_nodes=313 nodes_loaded=32 splice_ms=168.3
+[t=1798153390.489][rebase] ino=2 size=2147483648 free=4194304 cost_before=25373632 taken=312/4174400 rechunked=9554070 base_read=7404504 reused_entries=20104 reused_nodes=313 nodes_loaded=34 splice_ms=277.2
+[t=1798153391.470][rebase] ino=2 size=2147483648 free=4194304 cost_before=21179328 taken=314/4174272 rechunked=9320115 base_read=7141550 reused_entries=22002 reused_nodes=307 nodes_loaded=39 splice_ms=978.3
+[t=1798153391.808][rebase] ino=2 size=2147483648 free=4194304 cost_before=16985024 taken=553/4160896 rechunked=13159913 base_read=12390966 reused_entries=32215 reused_nodes=176 nodes_loaded=60 splice_ms=335.8
+[t=1798153392.194][rebase] ino=2 size=2147483648 free=4194304 cost_before=12788736 taken=748/4190208 rechunked=15630711 base_read=15648165 reused_entries=42878 reused_nodes=161 nodes_loaded=76 splice_ms=384.0
+[t=1798153392.492][rebase] ino=2 size=2147483648 free=4194304 cost_before=8550720 taken=221/4180224 rechunked=7594828 base_read=4723803 reused_entries=14203 reused_nodes=223 nodes_loaded=21 splice_ms=295.4
+[t=1798153392.811][rebase] ino=2 size=2147483648 free=4194304 cost_before=4356416 taken=804/4146944 rechunked=16877065 base_read=17573040 reused_entries=45392 reused_nodes=144 nodes_loaded=100 splice_ms=316.3
+[t=1798153392.838][rebase] ino=2 size=2147483648 free=4194304 cost_before=158016 taken=37/155648 rechunked=722603 base_read=834571 reused_entries=3772 reused_nodes=181 nodes_loaded=10 splice_ms=26.5
+[t=1798153393.032][rebase] ino=5 size=2147483648 free=4194304 cost_before=36498496 taken=631/4153984 rechunked=14137733 base_read=13805749 reused_entries=19122 reused_nodes=314 nodes_loaded=43 splice_ms=192.2
+[t=1798153394.916][rebase] ino=5 size=2147483648 free=4194304 cost_before=32304192 taken=323/4173696 rechunked=9297086 base_read=7203427 reused_entries=11072 reused_nodes=126 nodes_loaded=31 splice_ms=158.8
+[t=1798153395.174][rebase] ino=5 size=2147483648 free=4194304 cost_before=28109888 taken=543/4161024 rechunked=12663682 base_read=11635592 reused_entries=16494 reused_nodes=124 nodes_loaded=31 splice_ms=152.8
+[t=1798153395.396][rebase] ino=5 size=2147483648 free=4194304 cost_before=23914112 taken=339/4172672 rechunked=9513695 base_read=7431807 reused_entries=13786 reused_nodes=135 nodes_loaded=19 splice_ms=114.2
+[t=1798153395.740][rebase] ino=5 size=2147483648 free=4194304 cost_before=19719808 taken=421/4207744 rechunked=11010629 base_read=9427070 reused_entries=13251 reused_nodes=125 nodes_loaded=28 splice_ms=237.7
+[t=1798153395.992][rebase] ino=5 size=2147483648 free=4194304 cost_before=15485120 taken=502/4165632 rechunked=12031775 base_read=10807311 reused_entries=15795 reused_nodes=123 nodes_loaded=30 splice_ms=146.6
+[t=1798153396.219][rebase] ino=5 size=2147483648 free=4194304 cost_before=11287360 taken=391/4169344 rechunked=10531577 base_read=8723124 reused_entries=12676 reused_nodes=125 nodes_loaded=29 splice_ms=123.3
+[t=1798153396.882][rebase] ino=5 size=2147483648 free=4194304 cost_before=7093056 taken=609/4202880 rechunked=14163346 base_read=14040284 reused_entries=45959 reused_nodes=255 nodes_loaded=106 splice_ms=557.6
+[t=1798153397.309][rebase] ino=5 size=2147483648 free=4194304 cost_before=2851264 taken=199/2838528 rechunked=6270401 base_read=4698562 reused_entries=41282 reused_nodes=286 nodes_loaded=86 splice_ms=324.7
+[t=1798153398.443][commit-head] drain_ms=0 journal_sync_ms=456 commit_branch_ms=9050
+[t=1798153398.443][commit-finish] presync_ms=0.2 object_sync_ms=96 content_sync_ms=19 head_ms=9507
+[t=1798153398.443][commit-cut] finish_ms=9623 commit=1e236bf4b704291c79d4a8ae5ced2d6bbed55788cc15d92f7e03d88ee2d5c0ec5b parent=1eaaa2928c95ddf5b81ec7dcc7adcd190c2ad249ec9889b88ac956fa79f62e7724
+S7 commit n=1 t=1798153398.443 gate_wait_ms=25.0 hold_ms=166.9 total_ms=9815.8
+[t=1798153398.738][rebase] ino=2 size=2147483648 free=1048576 cost_before=33558080 taken=98/1042368 rechunked=2718560 base_read=2282733 reused_entries=5447 reused_nodes=177 nodes_loaded=14 splice_ms=139.2
+[t=1798153398.775][rebase] ino=2 size=2147483648 free=1048576 cost_before=34485632 taken=4/1048384 rechunked=1138015 base_read=128751 reused_entries=2483 reused_nodes=183 nodes_loaded=9 splice_ms=32.8
+[t=1798153399.000][rebase] ino=2 size=2147483648 free=1048576 cost_before=33557696 taken=126/1040576 rechunked=3055891 base_read=2757823 reused_entries=8653 reused_nodes=177 nodes_loaded=16 splice_ms=222.7
+[t=1798153399.174][rebase] ino=5 size=2147483648 free=4194304 cost_before=33553984 taken=504/4165632 rechunked=12220659 base_read=11158058 reused_entries=27633 reused_nodes=301 nodes_loaded=53 splice_ms=536.6
+[t=1798153399.409][rebase] ino=2 size=2147483648 free=1048576 cost_before=34460224 taken=29/1050688 rechunked=1443479 base_read=544664 reused_entries=5400 reused_nodes=185 nodes_loaded=9 splice_ms=108.3
+[t=1798153399.452][rebase] ino=5 size=2147483648 free=4194304 cost_before=33687040 taken=504/4165632 rechunked=12220533 base_read=11150619 reused_entries=27633 reused_nodes=301 nodes_loaded=53 splice_ms=276.9
+[t=1798153399.677][rebase] ino=5 size=2147483648 free=4194304 cost_before=33691200 taken=504/4165632 rechunked=12220533 base_read=11150619 reused_entries=27633 reused_nodes=301 nodes_loaded=53 splice_ms=223.0
+[t=1798153399.763][rebase] ino=2 size=2147483648 free=1048576 cost_before=33424320 taken=20/1047360 rechunked=1370137 base_read=476530 reused_entries=2923 reused_nodes=185 nodes_loaded=9 splice_ms=150.8
+[t=1798153399.923][rebase] ino=5 size=2147483648 free=4194304 cost_before=33699520 taken=504/4165632 rechunked=12220533 base_read=11150619 reused_entries=27633 reused_nodes=301 nodes_loaded=53 splice_ms=237.4
+[t=1798153399.948][rebase] ino=3 size=2147483648 free=1048640 cost_before=1048640 taken=1/1048576 rechunked=1075526 base_read=33262 reused_entries=623 reused_nodes=396 nodes_loaded=8 splice_ms=19.6
+[23:03:19.948][FUSE] write: fh=2 ino=3 switches to overlay (offset=480735232 len=1048576 expected=2147483648 pending=0 fresh=true overlap=false)
+[t=1798153400.157][rebase] ino=3 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=15752 base_read=15469 reused_entries=380 reused_nodes=190 nodes_loaded=8 splice_ms=7.1
+[t=1798153400.206][rebase] ino=5 size=2147483648 free=1048576 cost_before=34053120 taken=251/1036288 rechunked=5071117 base_read=5570739 reused_entries=15343 reused_nodes=326 nodes_loaded=28 splice_ms=236.7
+[t=1798153400.369][rebase] ino=3 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=21960 base_read=20634 reused_entries=1973 reused_nodes=190 nodes_loaded=7 splice_ms=12.4
+[t=1798153400.400][rebase] ino=5 size=2147483648 free=1048576 cost_before=34564992 taken=233/1033728 rechunked=4684428 base_read=5057779 reused_entries=12283 reused_nodes=323 nodes_loaded=27 splice_ms=190.9
+[t=1798153400.434][rebase] ino=5 size=2147483648 free=1048576 cost_before=33558016 taken=21/1051136 rechunked=1423962 base_read=499023 reused_entries=1980 reused_nodes=343 nodes_loaded=7 splice_ms=32.2
+[t=1798153400.460][rebase] ino=5 size=2147483648 free=1048640 cost_before=34560448 taken=9/1081344 rechunked=1222136 base_read=201056 reused_entries=1942 reused_nodes=344 nodes_loaded=6 splice_ms=21.9
+[t=1798153400.558][rebase] ino=5 size=2147483648 free=1048576 cost_before=33557568 taken=75/1043840 rechunked=2126844 base_read=1594964 reused_entries=5026 reused_nodes=335 nodes_loaded=14 splice_ms=96.5
+[t=1798153400.834][rebase] ino=5 size=2147483648 free=1048576 cost_before=34510016 taken=180/1041024 rechunked=3853449 base_read=3830443 reused_entries=7034 reused_nodes=332 nodes_loaded=17 splice_ms=268.3
+[t=1798153400.856][rebase] ino=2 size=2147483648 free=4194304 cost_before=33062080 taken=559/4158592 rechunked=13170431 base_read=12466925 reused_entries=25722 reused_nodes=147 nodes_loaded=48 splice_ms=930.6
+[t=1798153401.602][rebase] ino=5 size=2147483648 free=1048576 cost_before=33548992 taken=252/1036288 rechunked=5473577 base_read=6017879 reused_entries=10687 reused_nodes=333 nodes_loaded=17 splice_ms=566.2
+[t=1798153401.614][rebase] ino=2 size=2147483648 free=4194304 cost_before=33087040 taken=559/4158592 rechunked=13170431 base_read=12466925 reused_entries=25722 reused_nodes=147 nodes_loaded=48 splice_ms=755.8
+[t=1798153401.954][rebase] ino=3 size=2147483648 free=1048576 cost_before=478400 taken=115/471040 rechunked=2346665 base_read=2565237 reused_entries=67622 reused_nodes=307 nodes_loaded=172 splice_ms=1331.5
+[t=1798153402.013][rebase] ino=5 size=2147483648 free=1048576 cost_before=34493184 taken=248/1036288 rechunked=5025045 base_read=5421380 reused_entries=10773 reused_nodes=330 nodes_loaded=19 splice_ms=406.4
+[t=1798153402.176][rebase] ino=3 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=26605 base_read=28316 reused_entries=1256 reused_nodes=190 nodes_loaded=8 splice_ms=20.7
+[t=1798153402.188][rebase] ino=5 size=2147483648 free=1048576 cost_before=33557504 taken=128/1040448 rechunked=3026432 base_read=2783626 reused_entries=6441 reused_nodes=343 nodes_loaded=7 splice_ms=173.6
+[t=1798153402.208][rebase] ino=2 size=2147483648 free=4194304 cost_before=33099520 taken=559/4158592 rechunked=13170431 base_read=12466925 reused_entries=25722 reused_nodes=147 nodes_loaded=48 splice_ms=592.3
+[t=1798153402.388][rebase] ino=3 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=8881 base_read=11851 reused_entries=708 reused_nodes=190 nodes_loaded=8 splice_ms=11.5
+[t=1798153402.462][rebase] ino=2 size=2147483648 free=4194304 cost_before=34460032 taken=567/4158080 rechunked=13316207 base_read=12645342 reused_entries=25711 reused_nodes=147 nodes_loaded=48 splice_ms=252.9
+[t=1798153402.562][rebase] ino=5 size=2147483648 free=1048576 cost_before=32654464 taken=123/1044416 rechunked=3078878 base_read=2905727 reused_entries=8473 reused_nodes=339 nodes_loaded=11 splice_ms=171.4
+[t=1798153402.709][rebase] ino=2 size=2147483648 free=4194304 cost_before=34468352 taken=568/4158016 rechunked=13334282 base_read=12666476 reused_entries=25709 reused_nodes=147 nodes_loaded=48 splice_ms=245.3
+[t=1798153403.270][rebase] ino=5 size=2147483648 free=1048576 cost_before=31897536 taken=251/1036288 rechunked=5196738 base_read=5615299 reused_entries=11556 reused_nodes=328 nodes_loaded=22 splice_ms=501.4
+[t=1798153403.307][rebase] ino=3 size=2147483648 free=1048576 cost_before=145600 taken=35/143360 rechunked=797892 base_read=933539 reused_entries=28620 reused_nodes=365 nodes_loaded=70 splice_ms=540.0
+[t=1798153403.333][rebase] ino=2 size=2147483648 free=4194304 cost_before=35075712 taken=588/4156736 rechunked=13609816 base_read=13056023 reused_entries=25687 reused_nodes=147 nodes_loaded=48 splice_ms=621.6
+[t=1798153403.413][rebase] ino=5 size=2147483648 free=4194304 cost_before=32380544 taken=254/4182016 rechunked=8185917 base_read=5541574 reused_entries=9682 reused_nodes=335 nodes_loaded=17 splice_ms=78.8
+[t=1798153403.491][rebase] ino=2 size=2147483648 free=1048576 cost_before=35113152 taken=80/1043520 rechunked=2360011 base_read=1874223 reused_entries=4628 reused_nodes=184 nodes_loaded=11 splice_ms=74.5
+[t=1798153403.628][rebase] ino=2 size=2147483648 free=1048576 cost_before=34068736 taken=155/1042560 rechunked=3503651 base_read=3449214 reused_entries=10410 reused_nodes=173 nodes_loaded=22 splice_ms=136.1
+[t=1798153403.723][rebase] ino=5 size=2147483648 free=4194304 cost_before=30524096 taken=497/4165632 rechunked=12222920 base_read=11132806 reused_entries=16540 reused_nodes=319 nodes_loaded=33 splice_ms=301.7
+[t=1798153404.242][rebase] ino=2 size=2147483648 free=1048576 cost_before=33078656 taken=252/1036288 rechunked=4900437 base_read=5256566 reused_entries=13428 reused_nodes=169 nodes_loaded=25 splice_ms=412.1
+[t=1798153404.307][rebase] ino=5 size=2147483648 free=4194304 cost_before=32383744 taken=497/4165632 rechunked=12140472 base_read=10988190 reused_entries=16321 reused_nodes=320 nodes_loaded=32 splice_ms=580.0
+[t=1798153404.460][rebase] ino=5 size=2147483648 free=1048576 cost_before=32400384 taken=97/1042432 rechunked=2567943 base_read=2130472 reused_entries=4307 reused_nodes=341 nodes_loaded=11 splice_ms=133.5
+[t=1798153404.813][rebase] ino=5 size=2147483648 free=1048576 cost_before=32075520 taken=153/1042432 rechunked=3429579 base_read=3265362 reused_entries=5169 reused_nodes=342 nodes_loaded=13 splice_ms=150.2
+[t=1798153404.816][rebase] ino=3 size=2147483648 free=1048576 cost_before=1656000 taken=113/1041408 rechunked=2657022 base_read=2314419 reused_entries=62536 reused_nodes=304 nodes_loaded=161 splice_ms=1091.8
+[t=1798153404.960][rebase] ino=2 size=2147483648 free=4194304 cost_before=33378432 taken=503/4165632 rechunked=12216230 base_read=11089339 reused_entries=21701 reused_nodes=150 nodes_loaded=46 splice_ms=651.2
+[t=1798153405.067][rebase] ino=5 size=2147483648 free=1048576 cost_before=32383872 taken=37/1046272 rechunked=1613866 base_read=827082 reused_entries=1715 reused_nodes=348 nodes_loaded=7 splice_ms=50.4
+[t=1798153405.483][rebase] ino=5 size=2147483648 free=1048576 cost_before=32371008 taken=214/1038592 rechunked=4604250 base_read=4756869 reused_entries=6949 reused_nodes=341 nodes_loaded=14 splice_ms=209.5
+[t=1798153405.499][rebase] ino=2 size=2147483648 free=4194304 cost_before=33390912 taken=503/4165632 rechunked=12216230 base_read=11089339 reused_entries=21701 reused_nodes=150 nodes_loaded=46 splice_ms=534.0
+[t=1798153405.840][rebase] ino=2 size=2147483648 free=1048576 cost_before=33407552 taken=107/1041792 rechunked=2942401 base_read=2598256 reused_entries=6655 reused_nodes=181 nodes_loaded=14 splice_ms=188.4
+[t=1798153406.002][rebase] ino=2 size=2147483648 free=1048576 cost_before=34418240 taken=42/1045952 rechunked=1726179 base_read=868775 reused_entries=4440 reused_nodes=182 nodes_loaded=12 splice_ms=157.0
+[t=1798153406.178][rebase] ino=3 size=2147483648 free=1048576 cost_before=1347904 taken=142/1043456 rechunked=3229077 base_read=3052851 reused_entries=75881 reused_nodes=294 nodes_loaded=168 splice_ms=1159.2
+[t=1798153406.264][rebase] ino=5 size=2147483648 free=4194304 cost_before=32359040 taken=500/4165632 rechunked=12523397 base_read=11570818 reused_entries=14877 reused_nodes=320 nodes_loaded=33 splice_ms=763.7
+[t=1798153406.327][rebase] ino=2 size=2147483648 free=1048576 cost_before=33398784 taken=105/1045696 rechunked=2615635 base_read=2142902 reused_entries=7500 reused_nodes=180 nodes_loaded=15 splice_ms=121.6
+[t=1798153406.492][rebase] ino=3 size=2147483648 free=1048576 cost_before=1489600 taken=17/1047552 rechunked=1332357 base_read=375377 reused_entries=7204 reused_nodes=385 nodes_loaded=19 splice_ms=111.0
+[t=1798153406.520][rebase] ino=5 size=2147483648 free=4194304 cost_before=32371520 taken=500/4165632 rechunked=12523397 base_read=11570818 reused_entries=14877 reused_nodes=320 nodes_loaded=33 splice_ms=254.3
+[t=1798153406.722][rebase] ino=5 size=2147483648 free=1048576 cost_before=32384000 taken=73/1043968 rechunked=2268891 base_read=1716915 reused_entries=2595 reused_nodes=344 nodes_loaded=10 splice_ms=30.8
+[t=1798153407.331][rebase] ino=5 size=2147483648 free=1048576 cost_before=33407232 taken=179/1040896 rechunked=4086135 base_read=4228667 reused_entries=6453 reused_nodes=341 nodes_loaded=12 splice_ms=246.9
+[t=1798153407.830][rebase] ino=5 size=2147483648 free=1048576 cost_before=32359040 taken=148/1039168 rechunked=3452518 base_read=3382622 reused_entries=7196 reused_nodes=338 nodes_loaded=15 splice_ms=297.3
+[t=1798153408.254][rebase] ino=5 size=2147483648 free=1048576 cost_before=32267008 taken=103/1045696 rechunked=2847245 base_read=2423469 reused_entries=4476 reused_nodes=343 nodes_loaded=11 splice_ms=212.0
+[t=1798153408.418][rebase] ino=2 size=2147483648 free=4194304 cost_before=33248640 taken=729/4147712 rechunked=16066174 base_read=16580905 reused_entries=28379 reused_nodes=302 nodes_loaded=60 splice_ms=1896.9
+[t=1798153408.543][rebase] ino=3 size=2147483648 free=1048576 cost_before=1485184 taken=238/1037312 rechunked=5237501 base_read=5785664 reused_entries=84840 reused_nodes=266 nodes_loaded=201 splice_ms=1846.9
+[t=1798153408.928][rebase] ino=5 size=2147483648 free=1048576 cost_before=31223040 taken=228/1034048 rechunked=4690965 base_read=4959290 reused_entries=7222 reused_nodes=335 nodes_loaded=19 splice_ms=470.4
+[t=1798153409.135][rebase] ino=2 size=2147483648 free=4194304 cost_before=34405440 taken=731/4147584 rechunked=16085007 base_read=16617317 reused_entries=28377 reused_nodes=302 nodes_loaded=60 splice_ms=714.7
+[t=1798153409.222][rebase] ino=3 size=2147483648 free=1048576 cost_before=1502080 taken=63/1044608 rechunked=2096297 base_read=1382737 reused_entries=27576 reused_nodes=361 nodes_loaded=50 splice_ms=470.4
+[t=1798153409.412][rebase] ino=2 size=2147483648 free=1048576 cost_before=34426176 taken=252/1036288 rechunked=4959181 base_read=5522132 reused_entries=11100 reused_nodes=168 nodes_loaded=28 splice_ms=156.3
+[t=1798153409.517][rebase] ino=2 size=2147483648 free=1048576 cost_before=33556800 taken=134/1040064 rechunked=3093052 base_read=2884768 reused_entries=6483 reused_nodes=178 nodes_loaded=17 splice_ms=102.3
+[t=1798153409.856][rebase] ino=5 size=2147483648 free=4194304 cost_before=31285504 taken=517/4163776 rechunked=12222870 base_read=11044467 reused_entries=14991 reused_nodes=320 nodes_loaded=33 splice_ms=718.6
+[t=1798153409.967][rebase] ino=2 size=2147483648 free=1048576 cost_before=33265280 taken=119/1044800 rechunked=3305253 base_read=3142486 reused_entries=8104 reused_nodes=345 nodes_loaded=15 splice_ms=244.0
+[t=1798153410.418][rebase] ino=5 size=2147483648 free=4194304 cost_before=31302144 taken=517/4163776 rechunked=12222870 base_read=11044467 reused_entries=14991 reused_nodes=320 nodes_loaded=33 splice_ms=560.7
+[t=1798153410.422][rebase] ino=3 size=2147483648 free=1048576 cost_before=2558784 taken=124/1040704 rechunked=2955133 base_read=2677506 reused_entries=43491 reused_nodes=329 nodes_loaded=97 splice_ms=788.5
+[t=1798153410.470][rebase] ino=2 size=2147483648 free=1048576 cost_before=33340544 taken=244/1081344 rechunked=5074563 base_read=5473807 reused_entries=10038 reused_nodes=335 nodes_loaded=24 splice_ms=297.3
+[t=1798153410.546][rebase] ino=2 size=2147483648 free=1048576 cost_before=34332032 taken=17/1048576 rechunked=1327311 base_read=388971 reused_entries=3298 reused_nodes=349 nodes_loaded=10 splice_ms=65.0
+[t=1798153410.628][rebase] ino=5 size=2147483648 free=4194304 cost_before=31314624 taken=517/4163776 rechunked=12222870 base_read=11044467 reused_entries=14991 reused_nodes=320 nodes_loaded=33 splice_ms=208.2
+[t=1798153410.884][rebase] ino=2 size=2147483648 free=1048576 cost_before=33340544 taken=38/1046208 rechunked=1619734 base_read=796060 reused_entries=3173 reused_nodes=350 nodes_loaded=9 splice_ms=136.7
+[t=1798153411.076][rebase] ino=3 size=2147483648 free=1048576 cost_before=2458624 taken=70/1048128 rechunked=2203928 base_read=1606560 reused_entries=22327 reused_nodes=360 nodes_loaded=50 splice_ms=445.3
+[t=1798153411.089][rebase] ino=5 size=2147483648 free=4194304 cost_before=31318784 taken=517/4163776 rechunked=12222870 base_read=11044467 reused_entries=14991 reused_nodes=320 nodes_loaded=33 splice_ms=459.5
+[t=1798153411.167][rebase] ino=2 size=2147483648 free=1048576 cost_before=34326400 taken=129/1040384 rechunked=3072844 base_read=2771435 reused_entries=5982 reused_nodes=343 nodes_loaded=16 splice_ms=275.4
+[t=1798153411.313][rebase] ino=2 size=2147483648 free=1048576 cost_before=33556544 taken=85/1046848 rechunked=2313354 base_read=1779939 reused_entries=4223 reused_nodes=346 nodes_loaded=14 splice_ms=143.3
+[t=1798153411.340][rebase] ino=5 size=2147483648 free=4194304 cost_before=31327104 taken=517/4163776 rechunked=12222870 base_read=11044467 reused_entries=14991 reused_nodes=320 nodes_loaded=33 splice_ms=249.5
+[t=1798153411.621][rebase] ino=5 size=2147483648 free=4194304 cost_before=31327104 taken=517/4163776 rechunked=12222870 base_read=11044467 reused_entries=14991 reused_nodes=320 nodes_loaded=33 splice_ms=279.0
+[t=1798153411.873][rebase] ino=2 size=2147483648 free=1048576 cost_before=33227904 taken=97/1042432 rechunked=2714345 base_read=2287335 reused_entries=4705 reused_nodes=196 nodes_loaded=14 splice_ms=354.3
+[t=1798153412.137][rebase] ino=5 size=2147483648 free=4194304 cost_before=31335424 taken=517/4163776 rechunked=12222870 base_read=11044467 reused_entries=14991 reused_nodes=320 nodes_loaded=33 splice_ms=514.7
+[t=1798153412.423][rebase] ino=2 size=2147483648 free=1048576 cost_before=33244608 taken=154/1042432 rechunked=3456731 base_read=3320348 reused_entries=7731 reused_nodes=191 nodes_loaded=19 splice_ms=342.8
+[t=1798153412.609][rebase] ino=3 size=2147483648 free=1048576 cost_before=2562752 taken=251/1036288 rechunked=5037948 base_read=5575631 reused_entries=73368 reused_nodes=273 nodes_loaded=165 splice_ms=1213.2
+[t=1798153412.628][rebase] ino=5 size=2147483648 free=4194304 cost_before=31343744 taken=517/4163776 rechunked=12222870 base_read=11044467 reused_entries=14991 reused_nodes=320 nodes_loaded=33 splice_ms=489.4
+[t=1798153412.821][rebase] ino=5 size=2147483648 free=1048576 cost_before=31360384 taken=22/1050816 rechunked=1472825 base_read=587436 reused_entries=2882 reused_nodes=347 nodes_loaded=6 splice_ms=68.7
+[t=1798153413.091][rebase] ino=5 size=2147483648 free=1048576 cost_before=32321792 taken=54/1045184 rechunked=1964707 base_read=1260683 reused_entries=2030 reused_nodes=346 nodes_loaded=7 splice_ms=62.3
+[t=1798153413.126][rebase] ino=2 size=2147483648 free=1048576 cost_before=33198656 taken=247/1036288 rechunked=4989950 base_read=5509908 reused_entries=8547 reused_nodes=190 nodes_loaded=20 splice_ms=496.7
+[t=1798153413.509][rebase] ino=5 size=2147483648 free=1048576 cost_before=31348032 taken=199/1039680 rechunked=4133700 base_read=4169096 reused_entries=5647 reused_nodes=340 nodes_loaded=14 splice_ms=214.9
+[t=1798153413.957][rebase] ino=2 size=2147483648 free=1048576 cost_before=33228480 taken=252/1036288 rechunked=5048844 base_read=5591826 reused_entries=8635 reused_nodes=186 nodes_loaded=24 splice_ms=625.8
+[t=1798153414.021][rebase] ino=5 size=2147483648 free=1048576 cost_before=30299776 taken=245/1036288 rechunked=4746944 base_read=5145470 reused_entries=7997 reused_nodes=333 nodes_loaded=21 splice_ms=309.4
+[t=1798153414.091][rebase] ino=3 size=2147483648 free=4194304 cost_before=2558656 taken=363/2535424 rechunked=8642284 base_read=8372391 reused_entries=121653 reused_nodes=221 nodes_loaded=272 splice_ms=1461.6
+[t=1798153414.460][rebase] ino=2 size=2147483648 free=1048576 cost_before=33186752 taken=93/1042688 rechunked=2491880 base_read=2020042 reused_entries=4929 reused_nodes=198 nodes_loaded=12 splice_ms=296.3
+[t=1798153414.782][rebase] ino=5 size=2147483648 free=1048576 cost_before=31252992 taken=229/1033984 rechunked=4861721 base_read=5236844 reused_entries=7382 reused_nodes=336 nodes_loaded=18 splice_ms=549.2
+[t=1798153415.078][rebase] ino=5 size=2147483648 free=1048576 cost_before=30246016 taken=21/1050880 rechunked=1334753 base_read=404356 reused_entries=1975 reused_nodes=350 nodes_loaded=5 splice_ms=93.7
+[t=1798153415.181][rebase] ino=2 size=2147483648 free=1048576 cost_before=33224256 taken=160/1042176 rechunked=3567310 base_read=3527969 reused_entries=6009 reused_nodes=194 nodes_loaded=16 splice_ms=515.1
+[t=1798153415.513][rebase] ino=2 size=2147483648 free=1048576 cost_before=32209280 taken=45/1045760 rechunked=1696278 base_read=895850 reused_entries=3443 reused_nodes=200 nodes_loaded=12 splice_ms=129.9
+[t=1798153415.563][rebase] ino=3 size=2147483648 free=4194304 cost_before=3632256 taken=370/3608576 rechunked=9827147 base_read=8518537 reused_entries=123910 reused_nodes=217 nodes_loaded=275 splice_ms=1470.8
+[t=1798153415.714][rebase] ino=3 size=2147483648 free=1048576 cost_before=3665536 taken=26/1046976 rechunked=1451997 base_read=531682 reused_entries=5245 reused_nodes=389 nodes_loaded=9 splice_ms=85.0
+[t=1798153415.759][rebase] ino=5 size=2147483648 free=1048576 cost_before=31257216 taken=129/1040384 rechunked=3167562 base_read=2925732 reused_entries=4491 reused_nodes=346 nodes_loaded=9 splice_ms=476.1
+[t=1798153415.841][rebase] ino=2 size=2147483648 free=4194304 cost_before=33207360 taken=351/4171904 rechunked=9544225 base_read=7433601 reused_entries=10928 reused_nodes=185 nodes_loaded=27 splice_ms=275.7
+[t=1798153415.968][rebase] ino=2 size=2147483648 free=4194304 cost_before=33211520 taken=351/4171904 rechunked=9544225 base_read=7433601 reused_entries=10928 reused_nodes=185 nodes_loaded=27 splice_ms=126.0
+[t=1798153416.051][rebase] ino=4 size=2147483648 free=1048640 cost_before=1048640 taken=1/1048576 rechunked=1069948 base_read=28963 reused_entries=727 reused_nodes=312 nodes_loaded=5 splice_ms=51.3
+[23:03:36.051][FUSE] write: fh=3 ino=4 switches to overlay (offset=280150016 len=1048576 expected=2147483648 pending=0 fresh=true overlap=false)
+[t=1798153416.281][rebase] ino=4 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=28149 base_read=29336 reused_entries=1625 reused_nodes=312 nodes_loaded=5 splice_ms=29.1
+[t=1798153416.307][rebase] ino=5 size=2147483648 free=1048576 cost_before=31256704 taken=121/1044480 rechunked=3309318 base_read=3213324 reused_entries=4722 reused_nodes=341 nodes_loaded=14 splice_ms=344.3
+[t=1798153416.372][rebase] ino=2 size=2147483648 free=4194304 cost_before=33215680 taken=351/4171904 rechunked=9544225 base_read=7433601 reused_entries=10928 reused_nodes=185 nodes_loaded=27 splice_ms=402.1
+[t=1798153416.457][rebase] ino=3 size=2147483648 free=1048576 cost_before=2650240 taken=105/1041920 rechunked=2863777 base_read=2597107 reused_entries=26009 reused_nodes=356 nodes_loaded=61 splice_ms=540.5
+[t=1798153416.499][rebase] ino=4 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=13537 base_read=11357 reused_entries=1048 reused_nodes=312 nodes_loaded=5 splice_ms=17.5
+[t=1798153416.563][rebase] ino=2 size=2147483648 free=4194304 cost_before=33224000 taken=351/4171904 rechunked=9544225 base_read=7433601 reused_entries=10928 reused_nodes=185 nodes_loaded=27 splice_ms=188.8
+[t=1798153416.701][rebase] ino=5 size=2147483648 free=1048576 cost_before=31248896 taken=101/1042176 rechunked=2491925 base_read=2127199 reused_entries=3069 reused_nodes=341 nodes_loaded=14 splice_ms=190.0
+[t=1798153416.725][rebase] ino=4 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=10515 base_read=11225 reused_entries=398 reused_nodes=312 nodes_loaded=5 splice_ms=22.0
+[t=1798153416.874][rebase] ino=2 size=2147483648 free=1048576 cost_before=33232320 taken=165/1038080 rechunked=3679279 base_read=3543727 reused_entries=6006 reused_nodes=199 nodes_loaded=13 splice_ms=148.4
+[t=1798153417.173][rebase] ino=5 size=2147483648 free=1048576 cost_before=30241920 taken=112/1041472 rechunked=2905759 base_read=2481511 reused_entries=3371 reused_nodes=346 nodes_loaded=10 splice_ms=269.4
+[t=1798153417.200][rebase] ino=2 size=2147483648 free=1048576 cost_before=32445696 taken=47/1049600 rechunked=1797427 base_read=1094163 reused_entries=3291 reused_nodes=198 nodes_loaded=14 splice_ms=120.0
+[t=1798153417.533][rebase] ino=2 size=2147483648 free=1048576 cost_before=31434688 taken=44/1045824 rechunked=1784449 base_read=978022 reused_entries=2316 reused_nodes=200 nodes_loaded=12 splice_ms=131.6
+[t=1798153417.541][rebase] ino=5 size=2147483648 free=1048576 cost_before=31240192 taken=42/1049792 rechunked=1646752 base_read=837213 reused_entries=3035 reused_nodes=349 nodes_loaded=7 splice_ms=160.9
+test s7_budget_baseline has been running for over 60 seconds
+[t=1798153419.714][rebase] ino=2 size=2147483648 free=1048576 cost_before=32141696 taken=102/1042112 rechunked=2407004 base_read=1986010 reused_entries=4482 reused_nodes=194 nodes_loaded=18 splice_ms=1944.9
+[t=1798153420.234][rebase] ino=2 size=2147483648 free=1048576 cost_before=32095552 taken=101/1082368 rechunked=2576927 base_read=2088974 reused_entries=4084 reused_nodes=197 nodes_loaded=15 splice_ms=316.1
+[t=1798153420.426][rebase] ino=5 size=2147483648 free=1048576 cost_before=30528768 taken=250/1036288 rechunked=4947751 base_read=5473259 reused_entries=7823 reused_nodes=338 nodes_loaded=18 splice_ms=2644.3
+[t=1798153420.571][rebase] ino=2 size=2147483648 free=1048576 cost_before=32084544 taken=17/1048576 rechunked=1325625 base_read=403541 reused_entries=2458 reused_nodes=131 nodes_loaded=12 splice_ms=132.5
+[t=1798153420.739][rebase] ino=5 size=2147483648 free=1048576 cost_before=31224000 taken=14/1101824 rechunked=1372831 base_read=348213 reused_entries=1449 reused_nodes=241 nodes_loaded=8 splice_ms=106.7
+[t=1798153421.135][rebase] ino=5 size=2147483648 free=1048576 cost_before=32213888 taken=64/1044544 rechunked=2101190 base_read=1416921 reused_entries=3204 reused_nodes=239 nodes_loaded=10 splice_ms=190.4
+[t=1798153421.271][rebase] ino=3 size=2147483648 free=4194304 cost_before=3636224 taken=495/3604544 rechunked=11627252 base_read=10976087 reused_entries=142761 reused_nodes=174 nodes_loaded=316 splice_ms=4707.1
+[t=1798153421.585][rebase] ino=2 size=2147483648 free=1048576 cost_before=31388480 taken=245/1085440 rechunked=4982414 base_read=5553672 reused_entries=8539 reused_nodes=119 nodes_loaded=24 splice_ms=810.7
+[t=1798153421.872][rebase] ino=2 size=2147483648 free=1048576 cost_before=32026560 taken=17/1048576 rechunked=1287520 base_read=317554 reused_entries=2023 reused_nodes=134 nodes_loaded=10 splice_ms=81.2
+[t=1798153421.897][rebase] ino=5 size=2147483648 free=1048576 cost_before=31206912 taken=187/1040320 rechunked=3955785 base_read=3971882 reused_entries=5939 reused_nodes=236 nodes_loaded=13 splice_ms=558.6
+[t=1798153422.111][rebase] ino=4 size=2147483648 free=1048576 cost_before=790400 taken=190/778240 rechunked=3855300 base_read=4244537 reused_entries=112482 reused_nodes=187 nodes_loaded=207 splice_ms=5032.4
+[t=1798153422.279][rebase] ino=5 size=2147483648 free=1048576 cost_before=32205632 taken=45/1045760 rechunked=1684069 base_read=850769 reused_entries=3419 reused_nodes=236 nodes_loaded=13 splice_ms=175.1
+[t=1798153422.334][rebase] ino=4 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=34754 base_read=33867 reused_entries=919 reused_nodes=312 nodes_loaded=5 splice_ms=22.2
+[t=1798153422.567][rebase] ino=5 size=2147483648 free=1048576 cost_before=31988928 taken=24/1047104 rechunked=1381006 base_read=464313 reused_entries=1555 reused_nodes=239 nodes_loaded=8 splice_ms=85.5
+[t=1798153422.607][rebase] ino=4 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=11967 base_read=9571 reused_entries=3042 reused_nodes=312 nodes_loaded=5 splice_ms=73.1
+[t=1798153422.662][rebase] ino=2 size=2147483648 free=1048576 cost_before=31372096 taken=249/1036288 rechunked=4813470 base_read=5200773 reused_entries=6995 reused_nodes=126 nodes_loaded=18 splice_ms=588.0
+[t=1798153422.834][rebase] ino=4 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=24699 base_read=20910 reused_entries=1740 reused_nodes=312 nodes_loaded=5 splice_ms=25.7
+[t=1798153423.065][rebase] ino=4 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=40408 base_read=38229 reused_entries=291 reused_nodes=312 nodes_loaded=5 splice_ms=26.9
+[t=1798153423.108][rebase] ino=5 size=2147483648 free=1048576 cost_before=32167936 taken=138/1039808 rechunked=3109718 base_read=2872042 reused_entries=3670 reused_nodes=231 nodes_loaded=17 splice_ms=336.5
+[t=1798153423.274][rebase] ino=4 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=18586 base_read=17000 reused_entries=679 reused_nodes=312 nodes_loaded=5 splice_ms=8.3
+[t=1798153423.406][rebase] ino=3 size=2147483648 free=4194304 cost_before=3731904 taken=518/3698752 rechunked=12176404 base_read=11644987 reused_entries=149007 reused_nodes=166 nodes_loaded=324 splice_ms=2133.2
+[t=1798153423.449][rebase] ino=2 size=2147483648 free=1048576 cost_before=32000704 taken=252/1036288 rechunked=4947460 base_read=5425856 reused_entries=9067 reused_nodes=126 nodes_loaded=19 splice_ms=580.4
+[t=1798153423.477][rebase] ino=5 size=2147483648 free=1048576 cost_before=31343936 taken=49/1049344 rechunked=1856056 base_read=1122691 reused_entries=1553 reused_nodes=237 nodes_loaded=11 splice_ms=166.9
+[t=1798153423.501][rebase] ino=4 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=13337 base_read=12808 reused_entries=991 reused_nodes=312 nodes_loaded=5 splice_ms=25.0
+[t=1798153423.781][rebase] ino=4 size=2147483648 free=1048576 cost_before=8320 taken=2/8192 rechunked=58089 base_read=61990 reused_entries=3400 reused_nodes=311 nodes_loaded=7 splice_ms=79.5
+[t=1798153423.891][rebase] ino=2 size=2147483648 free=1048576 cost_before=33036800 taken=73/1043968 rechunked=2277558 base_read=1653457 reused_entries=4329 reused_nodes=133 nodes_loaded=12 splice_ms=233.4
+[t=1798153424.001][rebase] ino=4 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=21073 base_read=31522 reused_entries=1107 reused_nodes=312 nodes_loaded=5 splice_ms=18.5
+[t=1798153424.115][rebase] ino=5 size=2147483648 free=1048576 cost_before=30299776 taken=195/1036160 rechunked=4190924 base_read=4311141 reused_entries=4862 reused_nodes=231 nodes_loaded=18 splice_ms=433.9
+[t=1798153424.226][rebase] ino=4 size=2147483648 free=1048576 cost_before=4160 taken=1/4096 rechunked=17078 base_read=18883 reused_entries=822 reused_nodes=312 nodes_loaded=5 splice_ms=23.0
+[t=1798153424.400][rebase] ino=2 size=2147483648 free=1048576 cost_before=34055744 taken=176/1040896 rechunked=3659292 base_read=3641211 reused_entries=5457 reused_nodes=128 nodes_loaded=17 splice_ms=503.7
+[t=1798153424.472][rebase] ino=5 size=2147483648 free=1048576 cost_before=29267840 taken=30/1046720 rechunked=1529928 base_read=622022 reused_entries=2139 reused_nodes=240 nodes_loaded=9 splice_ms=155.4
+[t=1798153424.885][rebase] ino=5 size=2147483648 free=1048576 cost_before=28489664 taken=26/1050560 rechunked=1424815 base_read=502955 reused_entries=1742 reused_nodes=241 nodes_loaded=8 splice_ms=161.0
+[t=1798153425.005][rebase] ino=2 size=2147483648 free=1048576 cost_before=33556736 taken=144/1039424 rechunked=3435651 base_read=3253774 reused_entries=5493 reused_nodes=124 nodes_loaded=21 splice_ms=602.6
+[t=1798153425.257][rebase] ino=2 size=2147483648 free=1048576 cost_before=34047552 taken=38/1046208 rechunked=1564733 base_read=788968 reused_entries=2129 reused_nodes=133 nodes_loaded=10 splice_ms=238.0
+[t=1798153425.281][rebase] ino=5 size=2147483648 free=1048576 cost_before=29018496 taken=52/1045312 rechunked=1830888 base_read=1082001 reused_entries=3069 reused_nodes=239 nodes_loaded=10 splice_ms=184.9
+[t=1798153425.386][rebase] ino=4 size=2147483648 free=1048576 cost_before=1273280 taken=23/1047168 rechunked=1330399 base_read=426596 reused_entries=19347 reused_nodes=294 nodes_loaded=37 splice_ms=666.2
+[t=1798153425.554][rebase] ino=3 size=2147483648 free=4194304 cost_before=3773504 taken=528/3739712 rechunked=12351593 base_read=11830826 reused_entries=151348 reused_nodes=163 nodes_loaded=327 splice_ms=2145.8
+[t=1798153425.740][rebase] ino=2 size=2147483648 free=1048576 cost_before=33011456 taken=72/1047808 rechunked=2053505 base_read=1425282 reused_entries=4412 reused_nodes=129 nodes_loaded=14 splice_ms=279.9
+[t=1798153426.286][rebase] ino=2 size=2147483648 free=1048576 cost_before=34034752 taken=93/1042688 rechunked=2475998 base_read=2008086 reused_entries=4598 reused_nodes=127 nodes_loaded=13 splice_ms=331.2
+[t=1798153426.823][rebase] ino=2 size=2147483648 free=1048576 cost_before=32986176 taken=159/1042176 rechunked=3943167 base_read=3943311 reused_entries=5192 reused_nodes=126 nodes_loaded=14 splice_ms=535.8
+[t=1798153427.245][rebase] ino=2 size=2147483648 free=1048576 cost_before=32977920 taken=44/1045824 rechunked=1835079 base_read=1048749 reused_entries=3046 reused_nodes=129 nodes_loaded=11 splice_ms=214.5
+[t=1798153428.105][rebase] ino=4 size=2147483648 free=1048576 cost_before=1273024 taken=232/1037696 rechunked=4530084 base_read=4872453 reused_entries=107376 reused_nodes=186 nodes_loaded=193 splice_ms=2511.4
+[t=1798153428.166][rebase] ino=2 size=2147483648 free=1048576 cost_before=32990464 taken=204/1039040 rechunked=4168514 base_read=4364089 reused_entries=5723 reused_nodes=122 nodes_loaded=18 splice_ms=714.6
+[t=1798153428.260][rebase] ino=3 size=2147483648 free=4194304 cost_before=3819264 taken=539/3784768 rechunked=12552662 base_read=12025586 reused_entries=152601 reused_nodes=160 nodes_loaded=329 splice_ms=2705.3
+[t=1798153428.462][pack] sync of 1264388639 bytes took 18 ms
+[t=1798153428.707][rebase] ino=2 size=2147483648 free=1048576 cost_before=32940800 taken=121/1040896 rechunked=2907958 base_read=2544843 reused_entries=3505 reused_nodes=127 nodes_loaded=12 splice_ms=334.2
+[t=1798153428.828][rebase] ino=4 size=2147483648 free=4194304 cost_before=1281600 taken=57/1277952 rechunked=2188076 base_read=1293302 reused_entries=32636 reused_nodes=276 nodes_loaded=65 splice_ms=566.4
+[t=1798153428.856][rebase] ino=3 size=2147483648 free=1048576 cost_before=3877504 taken=126/1044544 rechunked=3065366 base_read=2753144 reused_entries=26497 reused_nodes=349 nodes_loaded=63 splice_ms=514.3
+[t=1798153429.042][rebase] ino=4 size=2147483648 free=4194304 cost_before=1285760 taken=58/1282048 rechunked=2211518 base_read=1317412 reused_entries=33144 reused_nodes=275 nodes_loaded=65 splice_ms=213.6
+[t=1798153429.224][commit-cut] begin_ms=0 relog_bytes=63187648 relog_ms=181
+[t=1798153429.266][pack] sync of 12850844 bytes took 41 ms
+[t=1798153429.276][pack] sync of 610431 bytes took 9 ms
+[t=1798153429.455][rebase] ino=2 size=2147483648 free=4194304 cost_before=31896384 taken=428/4166976 rechunked=10955034 base_read=9323269 reused_entries=8700 reused_nodes=117 nodes_loaded=22 splice_ms=229.2
+[t=1798153430.036][rebase] ino=2 size=2147483648 free=4194304 cost_before=33007424 taken=428/4166976 rechunked=10955034 base_read=9323269 reused_entries=8700 reused_nodes=117 nodes_loaded=22 splice_ms=579.9
+S7 commit n=2 t=1798153430.220 gate_wait_ms=580.5 hold_ms=181.7 total_ms=1758.2
+[t=1798153430.220][commit-head] drain_ms=0 journal_sync_ms=64 commit_branch_ms=879
+[t=1798153430.220][commit-finish] presync_ms=0.2 object_sync_ms=41 content_sync_ms=10 head_ms=943
+[t=1798153430.220][commit-cut] finish_ms=995 commit=1e091b0af006d3224a4081c603caa1a32c612733705fe54aa700a54fd1453a1a6e parent=1e236bf4b704291c79d4a8ae5ced2d6bbed55788cc15d92f7e03d88ee2d5c0ec5b
+[t=1798153430.901][rebase] ino=3 size=2147483648 free=1048576 cost_before=4705408 taken=253/1036288 rechunked=5475605 base_read=6235921 reused_entries=52740 reused_nodes=305 nodes_loaded=115 splice_ms=1462.4
+[t=1798153431.036][rebase] ino=2 size=2147483648 free=1048576 cost_before=33002560 taken=203/1038528 rechunked=4524107 base_read=4701087 reused_entries=5306 reused_nodes=121 nodes_loaded=17 splice_ms=609.6
+[t=1798153431.036][rebase] ino=4 size=2147483648 free=1048576 cost_before=391040 taken=94/385024 rechunked=1887544 base_read=2085247 reused_entries=79287 reused_nodes=241 nodes_loaded=134 splice_ms=1596.8
+[t=1798153431.334][rebase] ino=5 size=2147483648 free=4194304 cost_before=29017984 taken=702/4152512 rechunked=15333781 base_read=15434386 reused_entries=15200 reused_nodes=214 nodes_loaded=35 splice_ms=1294.9
+[t=1798153431.773][rebase] ino=3 size=2147483648 free=1048576 cost_before=4705344 taken=164/1038144 rechunked=3781868 base_read=3765991 reused_entries=29070 reused_nodes=335 nodes_loaded=78 splice_ms=666.5
+[t=1798153431.967][rebase] ino=2 size=2147483648 free=1048576 cost_before=32724608 taken=251/1036288 rechunked=5231849 base_read=5544929 reused_entries=6759 reused_nodes=126 nodes_loaded=13 splice_ms=720.9
+[t=1798153432.359][rebase] ino=3 size=2147483648 free=1048576 cost_before=7846528 taken=89/1046720 rechunked=2421888 base_read=1930681 reused_entries=12713 reused_nodes=379 nodes_loaded=20 splice_ms=368.7
+[t=1798153432.550][rebase] ino=4 size=2147483648 free=1048576 cost_before=1722560 taken=113/1041408 rechunked=2863029 base_read=2489655 reused_entries=66963 reused_nodes=239 nodes_loaded=136 splice_ms=1299.6
+[t=1798153432.816][rebase] ino=2 size=2147483648 free=1048576 cost_before=32974528 taken=225/1034240 rechunked=4793954 base_read=5343258 reused_entries=6526 reused_nodes=120 nodes_loaded=20 splice_ms=638.2
+[t=1798153433.099][rebase] ino=2 size=2147483648 free=1048576 cost_before=32969856 taken=2/1048512 rechunked=1081883 base_read=46196 reused_entries=2239 reused_nodes=130 nodes_loaded=8 splice_ms=75.6
+[t=1798153433.234][rebase] ino=5 size=2147483648 free=4194304 cost_before=24820544 taken=755/4153344 rechunked=16189685 base_read=16770788 reused_entries=27343 reused_nodes=200 nodes_loaded=52 splice_ms=1897.5
+[t=1798153433.278][rebase] ino=3 size=2147483648 free=1048576 cost_before=7876032 taken=182/1036992 rechunked=4089025 base_read=4088872 reused_entries=26187 reused_nodes=352 nodes_loaded=48 splice_ms=715.7
+[t=1798153433.319][rebase] ino=2 size=2147483648 free=1048576 cost_before=33556288 taken=24/1050688 rechunked=1505661 base_read=607610 reused_entries=2209 reused_nodes=130 nodes_loaded=8 splice_ms=80.0
+[t=1798153433.584][rebase] ino=2 size=2147483648 free=1048576 cost_before=34010112 taken=115/1041280 rechunked=2915164 base_read=2603746 reused_entries=3202 reused_nodes=128 nodes_loaded=9 splice_ms=258.9
+[t=1798153433.862][rebase] ino=3 size=2147483648 free=1048576 cost_before=11491392 taken=72/1047872 rechunked=2304946 base_read=1744442 reused_entries=9405 reused_nodes=377 nodes_loaded=23 splice_ms=362.9
+[t=1798153434.016][rebase] ino=5 size=2147483648 free=4194304 cost_before=20618880 taken=266/4231168 rechunked=8573243 base_read=5968468 reused_entries=10882 reused_nodes=224 nodes_loaded=30 splice_ms=777.1
+[t=1798153434.066][rebase] ino=4 size=2147483648 free=1048576 cost_before=1447744 taken=142/1043456 rechunked=3500755 base_read=3325239 reused_entries=71431 reused_nodes=234 nodes_loaded=124 splice_ms=1311.5
+[t=1798153434.141][rebase] ino=2 size=2147483648 free=1048576 cost_before=33556352 taken=134/1043584 rechunked=3019992 base_read=2907294 reused_entries=3604 reused_nodes=274 nodes_loaded=14 splice_ms=352.5
+[t=1798153434.518][rebase] ino=3 size=2147483648 free=1048576 cost_before=16313536 taken=82/1043392 rechunked=2381150 base_read=1827578 reused_entries=7160 reused_nodes=383 nodes_loaded=14 splice_ms=279.4
+[t=1798153434.827][rebase] ino=4 size=2147483648 free=1048576 cost_before=1735040 taken=62/1044672 rechunked=2085487 base_read=1453384 reused_entries=31391 reused_nodes=278 nodes_loaded=59 splice_ms=553.8
+[t=1798153434.890][rebase] ino=2 size=2147483648 free=1048576 cost_before=32703744 taken=246/1036288 rechunked=4742959 base_read=5029191 reused_entries=5091 reused_nodes=272 nodes_loaded=17 splice_ms=546.8
+[t=1798153435.169][rebase] ino=3 size=2147483648 free=1048576 cost_before=16304768 taken=172/1041472 rechunked=3938906 base_read=3913199 reused_entries=14879 reused_nodes=366 nodes_loaded=32 splice_ms=444.2
+[t=1798153435.330][rebase] ino=5 size=2147483648 free=4194304 cost_before=16370688 taken=753/4149248 rechunked=16669950 base_read=16965917 reused_entries=30303 reused_nodes=207 nodes_loaded=47 splice_ms=1311.0
+[t=1798153435.732][rebase] ino=3 size=2147483648 free=1048576 cost_before=20510912 taken=39/1046144 rechunked=1649488 base_read=824637 reused_entries=3826 reused_nodes=391 nodes_loaded=7 splice_ms=179.1
+[t=1798153435.739][rebase] ino=2 size=2147483648 free=1048576 cost_before=32941568 taken=251/1036288 rechunked=5147281 base_read=5617745 reused_entries=8871 reused_nodes=267 nodes_loaded=23 splice_ms=641.1
+[t=1798153436.105][rebase] ino=4 size=2147483648 free=1048576 cost_before=1734720 taken=192/1040192 rechunked=4076117 base_read=4105340 reused_entries=59225 reused_nodes=231 nodes_loaded=114 splice_ms=1072.6
+[t=1798153436.156][rebase] ino=3 size=2147483648 free=1048576 cost_before=20265152 taken=87/1043072 rechunked=2409770 base_read=1826813 reused_entries=6004 reused_nodes=379 nodes_loaded=19 splice_ms=218.9
+[t=1798153436.218][rebase] ino=2 size=2147483648 free=1048576 cost_before=32945408 taken=120/1040960 rechunked=2982962 base_read=2810738 reused_entries=6113 reused_nodes=280 nodes_loaded=9 splice_ms=272.9
+[t=1798153436.670][rebase] ino=3 size=2147483648 free=1048576 cost_before=20523008 taken=101/1042176 rechunked=2568529 base_read=2081796 reused_entries=6416 reused_nodes=382 nodes_loaded=18 splice_ms=306.9
+[t=1798153436.783][rebase] ino=5 size=2147483648 free=4194304 cost_before=12173248 taken=650/4152768 rechunked=14971990 base_read=14908192 reused_entries=33042 reused_nodes=193 nodes_loaded=62 splice_ms=1450.7
+[t=1798153436.818][rebase] ino=2 size=2147483648 free=1048576 cost_before=32932992 taken=82/1043392 rechunked=2448011 base_read=1898416 reused_entries=6275 reused_nodes=280 nodes_loaded=11 splice_ms=393.0
+[t=1798153437.187][rebase] ino=3 size=2147483648 free=1048576 cost_before=24454144 taken=31/1050624 rechunked=1481522 base_read=587112 reused_entries=1791 reused_nodes=390 nodes_loaded=8 splice_ms=178.5
+[t=1798153437.244][rebase] ino=2 size=2147483648 free=1048576 cost_before=33968832 taken=53/1049088 rechunked=1753250 base_read=981296 reused_entries=4672 reused_nodes=280 nodes_loaded=11 splice_ms=215.4
+[t=1798153437.246][rebase] ino=5 size=2147483648 free=4194304 cost_before=7978944 taken=105/4190784 rechunked=5933142 base_read=2432180 reused_entries=8230 reused_nodes=129 nodes_loaded=20 splice_ms=458.7
+[t=1798153437.812][rebase] ino=4 size=2147483648 free=1048576 cost_before=1747520 taken=169/1037824 rechunked=4021598 base_read=3990939 reused_entries=85794 reused_nodes=219 nodes_loaded=148 splice_ms=1497.8
+[t=1798153437.907][rebase] ino=2 size=2147483648 free=1048576 cost_before=33556800 taken=251/1036288 rechunked=4973757 base_read=5417720 reused_entries=8671 reused_nodes=273 nodes_loaded=18 splice_ms=656.9
+[t=1798153438.025][rebase] ino=3 size=2147483648 free=1048576 cost_before=28909824 taken=252/1036288 rechunked=5183289 base_read=5745187 reused_entries=11004 reused_nodes=375 nodes_loaded=23 splice_ms=549.8
+[t=1798153438.413][rebase] ino=2 size=2147483648 free=1048640 cost_before=33960640 taken=253/1036288 rechunked=4974974 base_read=5383719 reused_entries=7949 reused_nodes=272 nodes_loaded=19 splice_ms=498.1
+[t=1798153438.679][rebase] ino=3 size=2147483648 free=1048576 cost_before=28473024 taken=130/1040320 rechunked=3066440 base_read=2752445 reused_entries=5824 reused_nodes=376 nodes_loaded=23 splice_ms=441.5
+[t=1798153438.795][rebase] ino=2 size=2147483648 free=1048576 cost_before=33556992 taken=120/1040960 rechunked=2897103 base_read=2566810 reused_entries=5903 reused_nodes=280 nodes_loaded=13 splice_ms=377.6
+[t=1798153439.111][rebase] ino=2 size=2147483648 free=1048576 cost_before=33956288 taken=72/1044032 rechunked=2116022 base_read=1414976 reused_entries=4912 reused_nodes=279 nodes_loaded=13 splice_ms=307.5
+[t=1798153439.268][rebase] ino=3 size=2147483648 free=1048576 cost_before=28909824 taken=122/1044544 rechunked=2986721 base_read=2766011 reused_entries=5342 reused_nodes=381 nodes_loaded=17 splice_ms=380.3
+[t=1798153439.272][rebase] ino=4 size=2147483648 free=1048576 cost_before=902784 taken=50/899584 rechunked=1655482 base_read=1103232 reused_entries=49735 reused_nodes=270 nodes_loaded=86 splice_ms=1155.1
+[t=1798153439.320][rebase] ino=5 size=2147483648 free=4194304 cost_before=3781440 taken=653/3739648 rechunked=14224033 base_read=14355091 reused_entries=67067 reused_nodes=232 nodes_loaded=154 splice_ms=2072.7
+[t=1798153439.384][rebase] ino=2 size=2147483648 free=1048576 cost_before=33518976 taken=61/1048448 rechunked=1943245 base_read=1219219 reused_entries=3595 reused_nodes=283 nodes_loaded=8 splice_ms=66.0
+[t=1798153440.166][rebase] ino=2 size=2147483648 free=1048576 cost_before=32470784 taken=246/1036288 rechunked=5017373 base_read=5466469 reused_entries=10479 reused_nodes=271 nodes_loaded=20 splice_ms=580.2
+[t=1798153440.647][rebase] ino=3 size=2147483648 free=4194304 cost_before=31321344 taken=753/4149248 rechunked=16425735 base_read=17236749 reused_entries=27715 reused_nodes=350 nodes_loaded=50 splice_ms=1308.5
+[t=1798153440.755][rebase] ino=2 size=2147483648 free=1048576 cost_before=31759872 taken=163/1038208 rechunked=3539591 base_read=3433282 reused_entries=7699 reused_nodes=275 nodes_loaded=15 splice_ms=386.0
+[t=1798153440.855][rebase] ino=4 size=2147483648 free=1048576 cost_before=4019136 taken=226/1034176 rechunked=4697201 base_read=5132529 reused_entries=80230 reused_nodes=217 nodes_loaded=140 splice_ms=1317.0
+[t=1798153441.014][rebase] ino=3 size=2147483648 free=4194304 cost_before=31346304 taken=753/4149248 rechunked=16413691 base_read=17223398 reused_entries=27715 reused_nodes=350 nodes_loaded=50 splice_ms=365.7
+[t=1798153441.365][rebase] ino=3 size=2147483648 free=1048576 cost_before=32286144 taken=251/1036288 rechunked=5330292 base_read=6203330 reused_entries=9184 reused_nodes=382 nodes_loaded=18 splice_ms=309.3
+[t=1798153441.830][rebase] ino=3 size=2147483648 free=1048576 cost_before=32369792 taken=224/1034304 rechunked=4682271 base_read=4959407 reused_entries=9702 reused_nodes=380 nodes_loaded=18 splice_ms=257.7
+[t=1798153442.240][rebase] ino=3 size=2147483648 free=1048576 cost_before=31325376 taken=29/1050560 rechunked=1456938 base_read=584979 reused_entries=3018 reused_nodes=391 nodes_loaded=6 splice_ms=68.9
+[t=1798153442.716][rebase] ino=3 size=2147483648 free=1048576 cost_before=31216832 taken=250/1036288 rechunked=5045466 base_read=5587963 reused_entries=9588 reused_nodes=376 nodes_loaded=21 splice_ms=270.3
+[t=1798153442.756][rebase] ino=4 size=2147483648 free=4194304 cost_before=4018816 taken=489/3987520 rechunked=11768693 base_read=10698723 reused_entries=152090 reused_nodes=118 nodes_loaded=275 splice_ms=1739.1
+[t=1798153443.525][rebase] ino=3 size=2147483648 free=1048576 cost_before=31300544 taken=251/1036288 rechunked=4986201 base_read=5522736 reused_entries=9050 reused_nodes=177 nodes_loaded=27 splice_ms=600.2
+[t=1798153443.537][rebase] ino=4 size=2147483648 free=4194304 cost_before=5096576 taken=331/4173184 rechunked=9505891 base_read=7450661 reused_entries=82015 reused_nodes=200 nodes_loaded=152 splice_ms=779.5
+[t=1798153443.836][rebase] ino=4 size=2147483648 free=1048576 cost_before=5121536 taken=28/1050688 rechunked=1500690 base_read=614265 reused_entries=6733 reused_nodes=101 nodes_loaded=20 splice_ms=103.3
+[t=1798153444.037][rebase] ino=3 size=2147483648 free=1048576 cost_before=31188352 taken=250/1036288 rechunked=5134897 base_read=5598474 reused_entries=8519 reused_nodes=176 nodes_loaded=27 splice_ms=306.3
+[t=1798153444.128][rebase] ino=4 size=2147483648 free=1048576 cost_before=6145152 taken=37/1046272 rechunked=1724414 base_read=927125 reused_entries=6523 reused_nodes=101 nodes_loaded=18 splice_ms=82.9
+[t=1798153444.186][rebase] ino=2 size=2147483648 free=4194304 cost_before=30811072 taken=585/4159616 rechunked=13353053 base_read=12751467 reused_entries=17821 reused_nodes=249 nodes_loaded=40 splice_ms=647.3
+[t=1798153444.335][rebase] ino=2 size=2147483648 free=4194304 cost_before=26614016 taken=241/4186112 rechunked=8156960 base_read=5401922 reused_entries=8735 reused_nodes=266 nodes_loaded=23 splice_ms=147.2
+[t=1798153444.548][rebase] ino=3 size=2147483648 free=1048576 cost_before=33555776 taken=249/1036288 rechunked=5010751 base_read=5563257 reused_entries=8737 reused_nodes=182 nodes_loaded=22 splice_ms=203.9
+[t=1798153444.869][rebase] ino=4 size=2147483648 free=1048576 cost_before=11424640 taken=163/1038208 rechunked=3434384 base_read=3365889 reused_entries=20221 reused_nodes=186 nodes_loaded=41 splice_ms=315.0
+[t=1798153444.956][rebase] ino=3 size=2147483648 free=1048576 cost_before=33281344 taken=151/1038976 rechunked=3494484 base_read=3450007 reused_entries=5480 reused_nodes=182 nodes_loaded=21 splice_ms=202.7
+[t=1798153445.024][rebase] ino=2 size=2147483648 free=4194304 cost_before=22412544 taken=522/4177920 rechunked=12663460 base_read=11782181 reused_entries=16595 reused_nodes=322 nodes_loaded=38 splice_ms=686.8
+[t=1798153445.128][rebase] ino=3 size=2147483648 free=1048576 cost_before=33555904 taken=99/1045888 rechunked=2352709 base_read=1888555 reused_entries=3709 reused_nodes=189 nodes_loaded=14 splice_ms=101.1
+[t=1798153445.194][rebase] ino=3 size=2147483648 free=1048576 cost_before=34405056 taken=39/1046144 rechunked=1650254 base_read=868374 reused_entries=2645 reused_nodes=191 nodes_loaded=11 splice_ms=58.2
+[t=1798153445.248][rebase] ino=3 size=2147483648 free=1048576 cost_before=33556160 taken=46/1045696 rechunked=1823724 base_read=1080370 reused_entries=2000 reused_nodes=190 nodes_loaded=12 splice_ms=50.8
+[t=1798153445.342][rebase] ino=2 size=2147483648 free=4194304 cost_before=18201216 taken=254/4182016 rechunked=8233654 base_read=5566973 reused_entries=10539 reused_nodes=339 nodes_loaded=20 splice_ms=314.8
+[t=1798153445.388][rebase] ino=3 size=2147483648 free=1048576 cost_before=34400512 taken=86/1045696 rechunked=2507696 base_read=2000518 reused_entries=3371 reused_nodes=187 nodes_loaded=15 splice_ms=132.6
+[t=1798153445.491][rebase] ino=4 size=2147483648 free=1048576 cost_before=15355904 taken=56/1048960 rechunked=2037667 base_read=1320448 reused_entries=5357 reused_nodes=212 nodes_loaded=14 splice_ms=244.9
+[t=1798153445.528][rebase] ino=3 size=2147483648 free=1048576 cost_before=33557248 taken=98/1042368 rechunked=2423690 base_read=1904567 reused_entries=3758 reused_nodes=185 nodes_loaded=16 splice_ms=137.2
+[t=1798153446.008][rebase] ino=3 size=2147483648 free=1048576 cost_before=33298880 taken=155/1042496 rechunked=3410874 base_read=3350297 reused_entries=6054 reused_nodes=178 nodes_loaded=22 splice_ms=275.0
+[t=1798153446.166][rebase] ino=4 size=2147483648 free=1048576 cost_before=19816000 taken=251/1036288 rechunked=5065544 base_read=5554561 reused_entries=17523 reused_nodes=192 nodes_loaded=35 splice_ms=446.8
+[t=1798153446.212][rebase] ino=2 size=2147483648 free=4194304 cost_before=14002944 taken=791/4143744 rechunked=16913816 base_read=17545496 reused_entries=28678 reused_nodes=301 nodes_loaded=60 splice_ms=868.1
+[t=1798153446.613][rebase] ino=3 size=2147483648 free=1048576 cost_before=33557120 taken=213/1035008 rechunked=4642760 base_read=4843682 reused_entries=6699 reused_nodes=184 nodes_loaded=16 splice_ms=395.8
+[t=1798153446.636][rebase] ino=4 size=2147483648 free=1048576 cost_before=23747520 taken=104/1041984 rechunked=2900696 base_read=2464069 reused_entries=7559 reused_nodes=210 nodes_loaded=15 splice_ms=202.4
+[t=1798153446.688][rebase] ino=3 size=2147483648 free=1048576 cost_before=34388992 taken=37/1049856 rechunked=1613351 base_read=801803 reused_entries=1939 reused_nodes=190 nodes_loaded=10 splice_ms=66.4
+[t=1798153446.809][rebase] ino=2 size=2147483648 free=4194304 cost_before=9808640 taken=563/4158336 rechunked=13041922 base_read=12055545 reused_entries=26505 reused_nodes=309 nodes_loaded=48 splice_ms=594.3
+[t=1798153446.982][rebase] ino=3 size=2147483648 free=1048576 cost_before=33557248 taken=251/1036288 rechunked=4627049 base_read=5084042 reused_entries=7446 reused_nodes=174 nodes_loaded=26 splice_ms=291.1
+[t=1798153447.158][rebase] ino=4 size=2147483648 free=1048576 cost_before=28198720 taken=151/1042880 rechunked=3340592 base_read=3251611 reused_entries=7287 reused_nodes=209 nodes_loaded=16 splice_ms=127.2
+[t=1798153447.267][rebase] ino=3 size=2147483648 free=1048576 cost_before=33307648 taken=73/1043968 rechunked=2199983 base_read=1646941 reused_entries=2961 reused_nodes=187 nodes_loaded=13 splice_ms=80.0
+[t=1798153447.359][rebase] ino=2 size=2147483648 free=4194304 cost_before=5614336 taken=400/4170240 rechunked=10737072 base_read=8992224 reused_entries=25683 reused_nodes=306 nodes_loaded=55 splice_ms=547.6
+[t=1798153447.467][rebase] ino=3 size=2147483648 free=1048576 cost_before=33557120 taken=60/1044800 rechunked=2014035 base_read=1347354 reused_entries=2054 reused_nodes=186 nodes_loaded=14 splice_ms=105.6
+[t=1798153447.715][rebase] ino=3 size=2147483648 free=1048640 cost_before=34380544 taken=118/1044672 rechunked=2906217 base_read=2626569 reused_entries=3481 reused_nodes=184 nodes_loaded=16 splice_ms=240.7
+[t=1798153447.806][rebase] ino=4 size=2147483648 free=1048576 cost_before=32137920 taken=89/1042944 rechunked=2467348 base_read=1986848 reused_entries=4495 reused_nodes=207 nodes_loaded=18 splice_ms=224.1
+[t=1798153448.120][rebase] ino=2 size=2147483648 free=4194304 cost_before=1418496 taken=340/1396736 rechunked=6770073 base_read=7539793 reused_entries=53475 reused_nodes=274 nodes_loaded=103 splice_ms=760.1
+[t=1798153448.137][rebase] ino=3 size=2147483648 free=1048576 cost_before=33557056 taken=125/1040640 rechunked=3079199 base_read=2765260 reused_entries=4940 reused_nodes=189 nodes_loaded=12 splice_ms=218.0
+[t=1798153448.146][rebase] ino=4 size=2147483648 free=1048576 cost_before=32370752 taken=79/1043584 rechunked=2393812 base_read=1832691 reused_entries=3519 reused_nodes=209 nodes_loaded=14 splice_ms=134.6
+[t=1798153448.387][rebase] ino=3 size=2147483648 free=1048576 cost_before=34343296 taken=126/1044224 rechunked=3041559 base_read=2787855 reused_entries=4399 reused_nodes=188 nodes_loaded=12 splice_ms=242.7
+[t=1798153448.431][rebase] ino=4 size=2147483648 free=4194304 cost_before=33406400 taken=338/4176256 rechunked=9541638 base_read=7272443 reused_entries=13217 reused_nodes=111 nodes_loaded=32 splice_ms=270.9
+[t=1798153448.471][rebase] ino=3 size=2147483648 free=1048576 cost_before=33557184 taken=49/1045504 rechunked=1864144 base_read=1116742 reused_entries=1947 reused_nodes=192 nodes_loaded=9 splice_ms=82.0
+[t=1798153448.630][rebase] ino=4 size=2147483648 free=4194304 cost_before=33551872 taken=338/4176256 rechunked=9545519 base_read=7278962 reused_entries=13217 reused_nodes=111 nodes_loaded=32 splice_ms=197.0
+[t=1798153448.821][rebase] ino=4 size=2147483648 free=4194304 cost_before=33556032 taken=338/4176256 rechunked=9545519 base_read=7278962 reused_entries=13217 reused_nodes=111 nodes_loaded=32 splice_ms=190.0
+[t=1798153448.840][rebase] ino=3 size=2147483648 free=1048576 cost_before=34326720 taken=202/1039360 rechunked=4086815 base_read=4231080 reused_entries=7096 reused_nodes=185 nodes_loaded=16 splice_ms=360.9
+[t=1798153448.948][rebase] ino=4 size=2147483648 free=4194304 cost_before=33560192 taken=338/4176256 rechunked=9545519 base_read=7278962 reused_entries=13217 reused_nodes=111 nodes_loaded=32 splice_ms=124.6
+[t=1798153449.076][rebase] ino=3 size=2147483648 free=1048576 cost_before=33557248 taken=143/1039488 rechunked=3205326 base_read=2858410 reused_entries=4797 reused_nodes=185 nodes_loaded=15 splice_ms=126.7
+[t=1798153449.109][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555712 taken=123/1040768 rechunked=3106809 base_read=2801193 reused_entries=6657 reused_nodes=128 nodes_loaded=16 splice_ms=142.6
+[t=1798153449.129][rebase] ino=3 size=2147483648 free=1048576 cost_before=34301952 taken=34/1046464 rechunked=1739313 base_read=957347 reused_entries=1050 reused_nodes=189 nodes_loaded=10 splice_ms=45.9
+[t=1798153449.207][rebase] ino=3 size=2147483648 free=1048576 cost_before=33556992 taken=75/1047488 rechunked=2307048 base_read=1763378 reused_entries=1998 reused_nodes=190 nodes_loaded=8 splice_ms=74.9
+[t=1798153449.450][rebase] ino=3 size=2147483648 free=1048576 cost_before=32700032 taken=52/1045312 rechunked=1901579 base_read=1152259 reused_entries=1516 reused_nodes=386 nodes_loaded=7 splice_ms=39.0
+[t=1798153449.589][rebase] ino=4 size=2147483648 free=4194304 cost_before=32810752 taken=625/4161152 rechunked=14242319 base_read=13745087 reused_entries=20539 reused_nodes=102 nodes_loaded=42 splice_ms=474.6
+[t=1798153449.892][rebase] ino=4 size=2147483648 free=4194304 cost_before=34425024 taken=626/4157056 rechunked=14289918 base_read=13791771 reused_entries=20534 reused_nodes=102 nodes_loaded=42 splice_ms=301.6
+[t=1798153449.973][rebase] ino=3 size=2147483648 free=1048576 cost_before=33240832 taken=199/1039552 rechunked=4239344 base_read=4288457 reused_entries=6391 reused_nodes=376 nodes_loaded=17 splice_ms=315.4
+[t=1798153450.110][rebase] ino=4 size=2147483648 free=4194304 cost_before=34429184 taken=626/4157056 rechunked=14289918 base_read=13791771 reused_entries=20534 reused_nodes=102 nodes_loaded=42 splice_ms=215.7
+[t=1798153450.359][rebase] ino=4 size=2147483648 free=4194304 cost_before=34433344 taken=626/4157056 rechunked=14289918 base_read=13791771 reused_entries=20534 reused_nodes=102 nodes_loaded=42 splice_ms=247.5
+[t=1798153450.533][rebase] ino=3 size=2147483648 free=1048576 cost_before=32683392 taken=249/1036288 rechunked=5095880 base_read=5575106 reused_entries=6050 reused_nodes=371 nodes_loaded=22 splice_ms=356.3
+[t=1798153450.608][rebase] ino=4 size=2147483648 free=4194304 cost_before=34437504 taken=626/4157056 rechunked=14289918 base_read=13791771 reused_entries=20534 reused_nodes=102 nodes_loaded=42 splice_ms=247.8
+[t=1798153450.797][rebase] ino=4 size=2147483648 free=4194304 cost_before=34445824 taken=626/4157056 rechunked=14289918 base_read=13791771 reused_entries=20534 reused_nodes=102 nodes_loaded=42 splice_ms=187.3
+[t=1798153451.108][rebase] ino=4 size=2147483648 free=4194304 cost_before=34449984 taken=626/4157056 rechunked=14289918 base_read=13791771 reused_entries=20534 reused_nodes=102 nodes_loaded=42 splice_ms=310.0
+[t=1798153451.128][rebase] ino=3 size=2147483648 free=1048576 cost_before=33195456 taken=248/1036288 rechunked=5030075 base_read=5485656 reused_entries=5628 reused_nodes=380 nodes_loaded=12 splice_ms=385.5
+[t=1798153451.292][rebase] ino=4 size=2147483648 free=4194304 cost_before=34454144 taken=626/4157056 rechunked=14289918 base_read=13791771 reused_entries=20534 reused_nodes=102 nodes_loaded=42 splice_ms=182.6
+[t=1798153451.420][rebase] ino=4 size=2147483648 free=1048576 cost_before=34470784 taken=128/1044096 rechunked=3247412 base_read=2949693 reused_entries=5592 reused_nodes=129 nodes_loaded=15 splice_ms=87.8
+[t=1798153451.552][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555776 taken=195/1036160 rechunked=4233147 base_read=4287570 reused_entries=8858 reused_nodes=121 nodes_loaded=24 splice_ms=129.8
+[t=1798153451.815][rebase] ino=4 size=2147483648 free=1048576 cost_before=32877440 taken=57/1048704 rechunked=1946658 base_read=1238882 reused_entries=2880 reused_nodes=135 nodes_loaded=10 splice_ms=60.5
+[t=1798153451.983][rebase] ino=3 size=2147483648 free=4194304 cost_before=32642432 taken=743/4194304 rechunked=16491796 base_read=16767419 reused_entries=22335 reused_nodes=343 nodes_loaded=50 splice_ms=690.0
+[t=1798153452.254][rebase] ino=4 size=2147483648 free=1048576 cost_before=33372800 taken=249/1036288 rechunked=4993318 base_read=5426743 reused_entries=10373 reused_nodes=123 nodes_loaded=23 splice_ms=231.1
+[t=1798153452.320][rebase] ino=3 size=2147483648 free=4194304 cost_before=34244224 taken=747/4149248 rechunked=16502088 base_read=16831576 reused_entries=22093 reused_nodes=344 nodes_loaded=49 splice_ms=335.2
+[t=1798153452.553][rebase] ino=3 size=2147483648 free=4194304 cost_before=34252544 taken=747/4149248 rechunked=16502088 base_read=16831576 reused_entries=22093 reused_nodes=344 nodes_loaded=49 splice_ms=231.0
+[t=1798153452.593][rebase] ino=4 size=2147483648 free=1048576 cost_before=32861248 taken=97/1042432 rechunked=2372505 base_read=1810314 reused_entries=3424 reused_nodes=130 nodes_loaded=16 splice_ms=134.8
+[t=1798153452.752][rebase] ino=3 size=2147483648 free=4194304 cost_before=34256704 taken=747/4149248 rechunked=16502088 base_read=16831576 reused_entries=22093 reused_nodes=344 nodes_loaded=49 splice_ms=197.6
+[t=1798153452.992][rebase] ino=3 size=2147483648 free=1048576 cost_before=34265024 taken=250/1036288 rechunked=4973986 base_read=5333026 reused_entries=8225 reused_nodes=375 nodes_loaded=18 splice_ms=141.4
+[t=1798153453.011][rebase] ino=4 size=2147483648 free=4194304 cost_before=33339648 taken=269/4177152 rechunked=8559606 base_read=6042789 reused_entries=9668 reused_nodes=123 nodes_loaded=23 splice_ms=258.0
+[t=1798153453.186][rebase] ino=3 size=2147483648 free=1048576 cost_before=33557952 taken=235/1044480 rechunked=5165503 base_read=5553829 reused_entries=7860 reused_nodes=369 nodes_loaded=26 splice_ms=191.0
+[t=1798153453.226][rebase] ino=4 size=2147483648 free=4194304 cost_before=33551680 taken=269/4177152 rechunked=8559606 base_read=6042789 reused_entries=9668 reused_nodes=123 nodes_loaded=23 splice_ms=213.0
+[t=1798153453.231][rebase] ino=3 size=2147483648 free=1048576 cost_before=34208512 taken=17/1048576 rechunked=1349498 base_read=402932 reused_entries=1128 reused_nodes=388 nodes_loaded=8 splice_ms=35.5
+[t=1798153453.308][rebase] ino=4 size=2147483648 free=4194304 cost_before=33555840 taken=269/4177152 rechunked=8559606 base_read=6042789 reused_entries=9668 reused_nodes=123 nodes_loaded=23 splice_ms=80.5
+[t=1798153453.380][rebase] ino=3 size=2147483648 free=1048576 cost_before=33558144 taken=249/1036288 rechunked=5152625 base_read=5684387 reused_entries=7781 reused_nodes=377 nodes_loaded=19 splice_ms=69.7
+[t=1798153453.401][rebase] ino=3 size=2147483648 free=1048640 cost_before=34215872 taken=21/1047360 rechunked=1347753 base_read=420129 reused_entries=1090 reused_nodes=385 nodes_loaded=11 splice_ms=13.5
+[t=1798153453.582][rebase] ino=4 size=2147483648 free=1048576 cost_before=33554816 taken=134/1043200 rechunked=2927838 base_read=2621617 reused_entries=4994 reused_nodes=128 nodes_loaded=18 splice_ms=125.6
+[t=1798153453.590][rebase] ino=3 size=2147483648 free=1048576 cost_before=33558144 taken=232/1037504 rechunked=4927649 base_read=5384609 reused_entries=6874 reused_nodes=371 nodes_loaded=25 splice_ms=184.0
+[t=1798153453.757][rebase] ino=4 size=2147483648 free=1048576 cost_before=34383360 taken=89/1042944 rechunked=2432638 base_read=1911048 reused_entries=2481 reused_nodes=131 nodes_loaded=15 splice_ms=167.4
+[t=1798153453.788][rebase] ino=3 size=2147483648 free=4194304 cost_before=32726208 taken=268/4177216 rechunked=8477205 base_read=5897790 reused_entries=7707 reused_nodes=373 nodes_loaded=21 splice_ms=192.2
+[t=1798153453.839][rebase] ino=3 size=2147483648 free=1048576 cost_before=34173248 taken=15/1047680 rechunked=1291040 base_read=306893 reused_entries=1217 reused_nodes=385 nodes_loaded=9 splice_ms=28.3
+[t=1798153453.918][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555200 taken=164/1041920 rechunked=3773165 base_read=3739541 reused_entries=5836 reused_nodes=126 nodes_loaded=19 splice_ms=158.1
+[t=1798153453.972][rebase] ino=3 size=2147483648 free=1048576 cost_before=33557184 taken=100/1042240 rechunked=2492098 base_read=1952212 reused_entries=3909 reused_nodes=381 nodes_loaded=13 splice_ms=127.9
+[t=1798153454.188][rebase] ino=4 size=2147483648 free=1048640 cost_before=34387264 taken=251/1036288 rechunked=5168104 base_read=5645798 reused_entries=8161 reused_nodes=122 nodes_loaded=22 splice_ms=263.1
+[t=1798153454.318][rebase] ino=3 size=2147483648 free=4194304 cost_before=32724928 taken=373/4173568 rechunked=10032492 base_read=8031297 reused_entries=10610 reused_nodes=364 nodes_loaded=31 splice_ms=340.1
+[t=1798153454.457][rebase] ino=3 size=2147483648 free=4194304 cost_before=34160320 taken=373/4173568 rechunked=10018510 base_read=8014451 reused_entries=10430 reused_nodes=364 nodes_loaded=30 splice_ms=138.4
+[t=1798153454.571][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555328 taken=240/1069056 rechunked=4931979 base_read=5268688 reused_entries=7551 reused_nodes=216 nodes_loaded=23 splice_ms=380.3
+[t=1798153454.610][rebase] ino=3 size=2147483648 free=4194304 cost_before=34164480 taken=373/4173568 rechunked=10018510 base_read=8014451 reused_entries=10430 reused_nodes=364 nodes_loaded=30 splice_ms=151.4
+[t=1798153454.647][rebase] ino=4 size=2147483648 free=1048640 cost_before=34351552 taken=16/1048576 rechunked=1243633 base_read=285356 reused_entries=2085 reused_nodes=102 nodes_loaded=11 splice_ms=29.4
+[t=1798153454.850][rebase] ino=3 size=2147483648 free=4194304 cost_before=32758080 taken=224/4180032 rechunked=8139399 base_read=5485818 reused_entries=6551 reused_nodes=382 nodes_loaded=17 splice_ms=216.5
+[t=1798153454.873][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555648 taken=244/1036288 rechunked=4977018 base_read=5393848 reused_entries=6371 reused_nodes=93 nodes_loaded=20 splice_ms=223.3
+[t=1798153454.929][rebase] ino=3 size=2147483648 free=4194304 cost_before=34147776 taken=227/4179840 rechunked=8164577 base_read=5513433 reused_entries=6549 reused_nodes=382 nodes_loaded=17 splice_ms=77.4
+[t=1798153454.992][rebase] ino=3 size=2147483648 free=4194304 cost_before=34151936 taken=227/4179840 rechunked=8164577 base_read=5513433 reused_entries=6549 reused_nodes=382 nodes_loaded=17 splice_ms=61.2
+[t=1798153455.018][rebase] ino=4 size=2147483648 free=1048576 cost_before=34334144 taken=11/1089536 rechunked=1271566 base_read=227100 reused_entries=675 reused_nodes=102 nodes_loaded=11 splice_ms=16.6
+[t=1798153455.074][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555904 taken=31/1046656 rechunked=1489939 base_read=586509 reused_entries=2138 reused_nodes=100 nodes_loaded=12 splice_ms=53.0
+[t=1798153455.199][rebase] ino=3 size=2147483648 free=4194304 cost_before=32777856 taken=282/4208768 rechunked=8670899 base_read=6201898 reused_entries=9157 reused_nodes=365 nodes_loaded=33 splice_ms=191.4
+[t=1798153455.286][rebase] ino=3 size=2147483648 free=4194304 cost_before=34130048 taken=286/4225152 rechunked=8738125 base_read=6278375 reused_entries=9151 reused_nodes=365 nodes_loaded=33 splice_ms=85.5
+[t=1798153455.425][rebase] ino=4 size=2147483648 free=1048576 cost_before=32985600 taken=114/1041344 rechunked=2814160 base_read=2485872 reused_entries=2851 reused_nodes=101 nodes_loaded=12 splice_ms=146.7
+[t=1798153455.432][rebase] ino=3 size=2147483648 free=4194304 cost_before=34134208 taken=286/4225152 rechunked=8738125 base_read=6278375 reused_entries=9151 reused_nodes=365 nodes_loaded=33 splice_ms=144.2
+[t=1798153455.560][rebase] ino=3 size=2147483648 free=1048576 cost_before=34054720 taken=198/1035968 rechunked=4221304 base_read=4373386 reused_entries=5420 reused_nodes=381 nodes_loaded=17 splice_ms=105.8
+[t=1798153455.646][rebase] ino=3 size=2147483648 free=1048576 cost_before=33555200 taken=48/1085760 rechunked=1887257 base_read=1130462 reused_entries=3441 reused_nodes=387 nodes_loaded=10 splice_ms=81.0
+[t=1798153455.670][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555520 taken=108/1045440 rechunked=2746826 base_read=2413868 reused_entries=4009 reused_nodes=96 nodes_loaded=17 splice_ms=233.5
+[t=1798153455.686][rebase] ino=3 size=2147483648 free=1048576 cost_before=33997632 taken=16/1048576 rechunked=1278031 base_read=321023 reused_entries=1793 reused_nodes=390 nodes_loaded=8 splice_ms=34.1
+[t=1798153455.909][rebase] ino=3 size=2147483648 free=1048576 cost_before=33555264 taken=251/1036288 rechunked=5130835 base_read=5523680 reused_entries=8652 reused_nodes=380 nodes_loaded=19 splice_ms=219.0
+[t=1798153456.031][rebase] ino=4 size=2147483648 free=4194304 cost_before=33114432 taken=496/4165632 rechunked=11989177 base_read=10607795 reused_entries=11300 reused_nodes=88 nodes_loaded=25 splice_ms=354.5
+[t=1798153456.148][rebase] ino=4 size=2147483648 free=4194304 cost_before=34258752 taken=496/4165632 rechunked=11989177 base_read=10607795 reused_entries=11300 reused_nodes=88 nodes_loaded=25 splice_ms=115.7
+[t=1798153456.373][rebase] ino=3 size=2147483648 free=1048576 cost_before=32860672 taken=118/1041088 rechunked=2898714 base_read=2553977 reused_entries=4021 reused_nodes=385 nodes_loaded=13 splice_ms=260.2
+[t=1798153456.422][rebase] ino=4 size=2147483648 free=4194304 cost_before=34262912 taken=496/4165632 rechunked=11989177 base_read=10607795 reused_entries=11300 reused_nodes=88 nodes_loaded=25 splice_ms=272.6
+[t=1798153456.523][rebase] ino=4 size=2147483648 free=4194304 cost_before=34267072 taken=496/4165632 rechunked=11989177 base_read=10607795 reused_entries=11300 reused_nodes=88 nodes_loaded=25 splice_ms=99.8
+[t=1798153456.551][rebase] ino=3 size=2147483648 free=1048576 cost_before=33555456 taken=23/1047168 rechunked=1455763 base_read=494299 reused_entries=1202 reused_nodes=389 nodes_loaded=9 splice_ms=20.3
+[t=1798153456.575][rebase] ino=4 size=2147483648 free=1048576 cost_before=34238016 taken=28/1046848 rechunked=1556886 base_read=684924 reused_entries=2532 reused_nodes=99 nodes_loaded=11 splice_ms=29.5
+[t=1798153456.653][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555456 taken=132/1040192 rechunked=3195512 base_read=2937807 reused_entries=3280 reused_nodes=98 nodes_loaded=13 splice_ms=74.5
+[t=1798153456.948][rebase] ino=4 size=2147483648 free=1048576 cost_before=33147328 taken=94/1046400 rechunked=2584350 base_read=2253939 reused_entries=2569 reused_nodes=100 nodes_loaded=12 splice_ms=89.9
+[t=1798153456.970][rebase] ino=3 size=2147483648 free=4194304 cost_before=32872896 taken=535/4160128 rechunked=13075228 base_read=12452479 reused_entries=14072 reused_nodes=369 nodes_loaded=29 splice_ms=413.8
+[t=1798153457.097][rebase] ino=3 size=2147483648 free=4194304 cost_before=33971392 taken=535/4160128 rechunked=13097278 base_read=12509823 reused_entries=14070 reused_nodes=369 nodes_loaded=29 splice_ms=125.0
+[t=1798153457.314][rebase] ino=3 size=2147483648 free=4194304 cost_before=33975552 taken=535/4160128 rechunked=13097278 base_read=12509823 reused_entries=14070 reused_nodes=369 nodes_loaded=29 splice_ms=215.5
+[t=1798153457.381][rebase] ino=4 size=2147483648 free=1048576 cost_before=33156032 taken=41/1046016 rechunked=1745060 base_read=930918 reused_entries=3774 reused_nodes=99 nodes_loaded=11 splice_ms=227.6
+[t=1798153457.471][rebase] ino=3 size=2147483648 free=4194304 cost_before=33979712 taken=535/4160128 rechunked=13097278 base_read=12509823 reused_entries=14070 reused_nodes=369 nodes_loaded=29 splice_ms=154.8
+[t=1798153457.681][rebase] ino=3 size=2147483648 free=1048576 cost_before=33988032 taken=110/1045184 rechunked=2772279 base_read=2284271 reused_entries=4418 reused_nodes=386 nodes_loaded=12 splice_ms=63.3
+[t=1798153457.779][rebase] ino=3 size=2147483648 free=1048576 cost_before=33555328 taken=180/1037120 rechunked=4037757 base_read=4325100 reused_entries=5788 reused_nodes=384 nodes_loaded=13 splice_ms=93.7
+[t=1798153458.035][rebase] ino=3 size=2147483648 free=1048576 cost_before=32914432 taken=66/1047744 rechunked=2171573 base_read=1613828 reused_entries=3201 reused_nodes=385 nodes_loaded=9 splice_ms=52.7
+[t=1798153458.036][rebase] ino=4 size=2147483648 free=4194304 cost_before=33130560 taken=705/4151808 rechunked=15800824 base_read=15828023 reused_entries=15641 reused_nodes=76 nodes_loaded=34 splice_ms=563.5
+[t=1798153458.174][rebase] ino=4 size=2147483648 free=4194304 cost_before=34204160 taken=705/4151808 rechunked=15800824 base_read=15828023 reused_entries=15641 reused_nodes=76 nodes_loaded=34 splice_ms=137.4
+[t=1798153458.374][rebase] ino=3 size=2147483648 free=1048576 cost_before=32919360 taken=189/1036544 rechunked=4261279 base_read=4455131 reused_entries=4965 reused_nodes=381 nodes_loaded=13 splice_ms=132.2
+[t=1798153458.407][rebase] ino=4 size=2147483648 free=4194304 cost_before=34208320 taken=705/4151808 rechunked=15800824 base_read=15828023 reused_entries=15641 reused_nodes=76 nodes_loaded=34 splice_ms=231.0
+[t=1798153458.548][rebase] ino=4 size=2147483648 free=4194304 cost_before=34212480 taken=705/4151808 rechunked=15800824 base_read=15828023 reused_entries=15641 reused_nodes=76 nodes_loaded=34 splice_ms=139.1
+[t=1798153458.727][rebase] ino=3 size=2147483648 free=4194304 cost_before=32897984 taken=353/4171776 rechunked=9682100 base_read=7564473 reused_entries=8725 reused_nodes=373 nodes_loaded=22 splice_ms=177.7
+[t=1798153458.819][rebase] ino=4 size=2147483648 free=1048576 cost_before=34220800 taken=210/1038848 rechunked=4493663 base_read=4669212 reused_entries=5728 reused_nodes=94 nodes_loaded=16 splice_ms=119.2
+[t=1798153458.921][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555264 taken=138/1039808 rechunked=3275823 base_read=3123209 reused_entries=3718 reused_nodes=97 nodes_loaded=14 splice_ms=99.1
+[t=1798153458.938][rebase] ino=3 size=2147483648 free=4194304 cost_before=32902144 taken=353/4171776 rechunked=9682100 base_read=7564473 reused_entries=8725 reused_nodes=373 nodes_loaded=22 splice_ms=209.2
+[t=1798153459.023][rebase] ino=3 size=2147483648 free=4194304 cost_before=33963264 taken=353/4171776 rechunked=9682100 base_read=7564473 reused_entries=8725 reused_nodes=373 nodes_loaded=22 splice_ms=83.4
+[t=1798153459.067][rebase] ino=4 size=2147483648 free=1048640 cost_before=34204224 taken=110/1045056 rechunked=2782857 base_read=2342840 reused_entries=3151 reused_nodes=97 nodes_loaded=14 splice_ms=40.1
+[t=1798153459.177][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555456 taken=248/1036288 rechunked=5179933 base_read=5571476 reused_entries=5836 reused_nodes=91 nodes_loaded=20 splice_ms=107.0
+[t=1798153459.220][rebase] ino=4 size=2147483648 free=1048576 cost_before=34192448 taken=44/1045824 rechunked=1726634 base_read=951593 reused_entries=1346 reused_nodes=100 nodes_loaded=11 splice_ms=36.5
+[t=1798153459.242][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555584 taken=5/1048320 rechunked=1103502 base_read=74942 reused_entries=430 reused_nodes=101 nodes_loaded=10 splice_ms=16.6
+[t=1798153459.417][rebase] ino=3 size=2147483648 free=4194304 cost_before=32905216 taken=454/4167424 rechunked=11774022 base_read=10606865 reused_entries=10908 reused_nodes=364 nodes_loaded=29 splice_ms=377.5
+[t=1798153459.497][rebase] ino=4 size=2147483648 free=1048576 cost_before=34171136 taken=179/1037184 rechunked=3876792 base_read=3925039 reused_entries=5377 reused_nodes=91 nodes_loaded=20 splice_ms=247.8
+[t=1798153459.561][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555072 taken=27/1050688 rechunked=1493939 base_read=623707 reused_entries=2440 reused_nodes=101 nodes_loaded=10 splice_ms=59.6
+[t=1798153459.602][rebase] ino=3 size=2147483648 free=4194304 cost_before=32921856 taken=454/4167424 rechunked=11774022 base_read=10606865 reused_entries=10908 reused_nodes=364 nodes_loaded=29 splice_ms=184.2
+[t=1798153459.792][rebase] ino=4 size=2147483648 free=1048576 cost_before=34154240 taken=247/1036288 rechunked=5172747 base_read=5913682 reused_entries=6234 reused_nodes=92 nodes_loaded=18 splice_ms=224.4
+[t=1798153459.967][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555520 taken=207/1035392 rechunked=4483704 base_read=4734856 reused_entries=5047 reused_nodes=97 nodes_loaded=13 splice_ms=171.5
+[t=1798153460.006][rebase] ino=4 size=2147483648 free=1048576 cost_before=34150272 taken=9/1048064 rechunked=1234750 base_read=271911 reused_entries=1468 reused_nodes=101 nodes_loaded=9 splice_ms=32.2
+[t=1798153460.008][rebase] ino=3 size=2147483648 free=4194304 cost_before=28725376 taken=494/4165632 rechunked=12142435 base_read=10927807 reused_entries=11869 reused_nodes=360 nodes_loaded=32 splice_ms=403.2
+[t=1798153460.050][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555072 taken=32/1049984 rechunked=1574623 base_read=685472 reused_entries=2293 reused_nodes=101 nodes_loaded=9 splice_ms=40.6
+[t=1798153460.243][pack] sync of 1360613923 bytes took 22 ms
+[t=1798153460.297][rebase] ino=3 size=2147483648 free=4194304 cost_before=24528128 taken=441/4166144 rechunked=11184478 base_read=9658757 reused_entries=11885 reused_nodes=353 nodes_loaded=37 splice_ms=286.7
+[t=1798153460.320][rebase] ino=4 size=2147483648 free=1048576 cost_before=34133888 taken=214/1034944 rechunked=4274027 base_read=4603408 reused_entries=5003 reused_nodes=178 nodes_loaded=13 splice_ms=261.7
+[t=1798153460.415][commit-cut] begin_ms=0 relog_bytes=52933440 relog_ms=92
+[t=1798153460.430][pack] sync of 5887336 bytes took 15 ms
+[t=1798153460.441][pack] sync of 19683 bytes took 10 ms
+[t=1798153460.469][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555200 taken=37/1049920 rechunked=1638579 base_read=827353 reused_entries=2221 reused_nodes=181 nodes_loaded=10 splice_ms=52.8
+[t=1798153460.572][rebase] ino=4 size=2147483648 free=1048576 cost_before=34125632 taken=87/1043072 rechunked=2288576 base_read=1746225 reused_entries=2947 reused_nodes=178 nodes_loaded=13 splice_ms=90.1
+[t=1798153460.780][rebase] ino=3 size=2147483648 free=4194304 cost_before=20333824 taken=563/4161024 rechunked=13267987 base_read=12477631 reused_entries=16425 reused_nodes=348 nodes_loaded=42 splice_ms=363.3
+[t=1798153461.094][rebase] ino=3 size=2147483648 free=4194304 cost_before=16136768 taken=575/4157568 rechunked=13246430 base_read=12437482 reused_entries=18203 reused_nodes=354 nodes_loaded=33 splice_ms=309.3
+[t=1798153461.174][commit-head] drain_ms=0 journal_sync_ms=75 commit_branch_ms=657
+[t=1798153461.174][commit-finish] presync_ms=0.2 object_sync_ms=15 content_sync_ms=10 head_ms=733
+[t=1798153461.174][commit-cut] finish_ms=758 commit=1e00de95980557013c4540721ffa85130e16baf7db80d9c514692e4f3c0335817c parent=1e091b0af006d3224a4081c603caa1a32c612733705fe54aa700a54fd1453a1a6e
+S7 commit n=3 t=1798153461.174 gate_wait_ms=78.4 hold_ms=93.1 total_ms=930.2
+[t=1798153461.374][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555264 taken=161/1041792 rechunked=3598103 base_read=3449838 reused_entries=3301 reused_nodes=179 nodes_loaded=12 splice_ms=199.0
+[t=1798153461.423][rebase] ino=4 size=2147483648 free=1048576 cost_before=34096768 taken=26/1046976 rechunked=1429321 base_read=531446 reused_entries=1068 reused_nodes=182 nodes_loaded=9 splice_ms=44.9
+[t=1798153461.570][rebase] ino=3 size=2147483648 free=4194304 cost_before=11942464 taken=614/4155072 rechunked=14271003 base_read=13895938 reused_entries=23750 reused_nodes=347 nodes_loaded=41 splice_ms=473.3
+[t=1798153461.613][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555520 taken=225/1037888 rechunked=4511572 base_read=4846974 reused_entries=5774 reused_nodes=172 nodes_loaded=18 splice_ms=186.3
+[t=1798153461.673][rebase] ino=4 size=2147483648 free=1048576 cost_before=34088384 taken=39/1046144 rechunked=1733011 base_read=878102 reused_entries=1525 reused_nodes=181 nodes_loaded=9 splice_ms=56.1
+[t=1798153461.907][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555584 taken=215/1038720 rechunked=4535035 base_read=4700697 reused_entries=6672 reused_nodes=175 nodes_loaded=14 splice_ms=230.6
+[t=1798153461.983][rebase] ino=4 size=2147483648 free=1048576 cost_before=34084032 taken=19/1047424 rechunked=1289916 base_read=327275 reused_entries=1424 reused_nodes=182 nodes_loaded=8 splice_ms=72.3
+[t=1798153462.168][rebase] ino=3 size=2147483648 free=4194304 cost_before=7748160 taken=563/4159680 rechunked=13217634 base_read=12485059 reused_entries=25246 reused_nodes=336 nodes_loaded=55 splice_ms=595.2
+[t=1798153462.209][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555456 taken=233/1037440 rechunked=4753082 base_read=5114879 reused_entries=5051 reused_nodes=173 nodes_loaded=17 splice_ms=222.5
+[t=1798153462.441][rebase] ino=4 size=2147483648 free=1048640 cost_before=34084096 taken=241/1056768 rechunked=4946330 base_read=5371442 reused_entries=6406 reused_nodes=172 nodes_loaded=19 splice_ms=227.6
+[t=1798153462.487][rebase] ino=4 size=2147483648 free=1048576 cost_before=33556672 taken=17/1048576 rechunked=1279941 base_read=337206 reused_entries=1920 reused_nodes=183 nodes_loaded=8 splice_ms=42.6
+[t=1798153462.640][rebase] ino=4 size=2147483648 free=1048640 cost_before=34050624 taken=153/1038912 rechunked=3530910 base_read=3434362 reused_entries=3688 reused_nodes=181 nodes_loaded=10 splice_ms=149.0
+[t=1798153462.866][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555136 taken=96/1045952 rechunked=2470432 base_read=1926811 reused_entries=4855 reused_nodes=181 nodes_loaded=11 splice_ms=222.6
+[t=1798153463.224][rebase] ino=4 size=2147483648 free=1048576 cost_before=34050816 taken=248/1036288 rechunked=4922570 base_read=5383680 reused_entries=7380 reused_nodes=177 nodes_loaded=15 splice_ms=353.0
+[t=1798153463.458][rebase] ino=3 size=2147483648 free=4194304 cost_before=3552448 taken=851/3497984 rechunked=17391419 base_read=19311055 reused_entries=74722 reused_nodes=253 nodes_loaded=153 splice_ms=1288.4
+[t=1798153463.488][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555904 taken=183/1036928 rechunked=3964974 base_read=4032012 reused_entries=5550 reused_nodes=181 nodes_loaded=11 splice_ms=259.9
+[t=1798153463.536][rebase] ino=4 size=2147483648 free=1048576 cost_before=34046656 taken=67/1047936 rechunked=2062404 base_read=1393050 reused_entries=3523 reused_nodes=181 nodes_loaded=11 splice_ms=44.3
+[t=1798153463.658][rebase] ino=4 size=2147483648 free=1048576 cost_before=33555968 taken=249/1036288 rechunked=5150575 base_read=5544505 reused_entries=7532 reused_nodes=294 nodes_loaded=23 splice_ms=119.0
+[t=1798153463.767][rebase] ino=4 size=2147483648 free=1048640 cost_before=34030784 taken=248/1036288 rechunked=5037416 base_read=5417656 reused_entries=6360 reused_nodes=217 nodes_loaded=18 splice_ms=105.6
+[t=1798153463.957][rebase] ino=4 size=2147483648 free=1048576 cost_before=33556736 taken=152/1038912 rechunked=3309435 base_read=3078325 reused_entries=5384 reused_nodes=221 nodes_loaded=14 splice_ms=186.4
+[t=1798153463.975][rebase] ino=4 size=2147483648 free=1048576 cost_before=34018368 taken=25/1047040 rechunked=1421616 base_read=496714 reused_entries=761 reused_nodes=227 nodes_loaded=9 splice_ms=14.4
+[t=1798153464.014][rebase] ino=4 size=2147483648 free=1048576 cost_before=33556160 taken=76/1047488 rechunked=2284597 base_read=1632518 reused_entries=2318 reused_nodes=224 nodes_loaded=12 splice_ms=35.5
+[t=1798153464.126][rebase] ino=4 size=2147483648 free=1048640 cost_before=34018240 taken=247/1036288 rechunked=4710601 base_read=5165436 reused_entries=7424 reused_nodes=218 nodes_loaded=17 splice_ms=108.4
+[t=1798153464.238][rebase] ino=4 size=2147483648 free=1048576 cost_before=33556608 taken=249/1036288 rechunked=5171238 base_read=5742992 reused_entries=6957 reused_nodes=221 nodes_loaded=15 splice_ms=108.8
+[t=1798153464.363][rebase] ino=4 size=2147483648 free=1048576 cost_before=34014720 taken=249/1036288 rechunked=4812017 base_read=5392358 reused_entries=8791 reused_nodes=291 nodes_loaded=24 splice_ms=119.0
+[t=1798153464.474][rebase] ino=4 size=2147483648 free=1048576 cost_before=33557376 taken=251/1036288 rechunked=4999041 base_read=5395527 reused_entries=6553 reused_nodes=300 nodes_loaded=15 splice_ms=106.4
+[t=1798153464.503][rebase] ino=4 size=2147483648 free=1048576 cost_before=34002816 taken=27/1046912 rechunked=1466773 base_read=566098 reused_entries=2575 reused_nodes=305 nodes_loaded=10 splice_ms=24.0
+[t=1798153464.521][rebase] ino=4 size=2147483648 free=1048576 cost_before=33557248 taken=24/1047104 rechunked=1438892 base_read=555375 reused_entries=640 reused_nodes=306 nodes_loaded=9 splice_ms=13.9
+[t=1798153464.584][rebase] ino=4 size=2147483648 free=1048576 cost_before=33989696 taken=135/1040000 rechunked=3115545 base_read=2805921 reused_entries=3579 reused_nodes=302 nodes_loaded=14 splice_ms=58.8
+[t=1798153464.662][rebase] ino=4 size=2147483648 free=1048576 cost_before=33556736 taken=69/1048000 rechunked=2215340 base_read=1598087 reused_entries=3125 reused_nodes=302 nodes_loaded=14 splice_ms=74.1
+S7 heap peak_live_mib=253 rss_at_peak_live_mib=218 peak_rss_sample_mib=246 live_at_peak_rss_mib=239 anon_at_peak_rss_mib=240 file_at_peak_rss_mib=5 end_live_mib=174 end_mmap_mib=155 end_malloc_free_mib=57 end_rss_mib=205 end_anon_mib=199 end_file_mib=5
+[t=1798153470.078][rebase] ino=4 size=2147483648 free=4194304 cost_before=32932800 taken=645/4153088 rechunked=14207707 base_read=13779993 reused_entries=15142 reused_nodes=286 nodes_loaded=30 splice_ms=770.4
+[t=1798153470.772][rebase] ino=4 size=2147483648 free=4194304 cost_before=28738496 taken=442/4166080 rechunked=11073824 base_read=9604263 reused_entries=11762 reused_nodes=289 nodes_loaded=26 splice_ms=586.2
+[t=1798153471.851][rebase] ino=4 size=2147483648 free=4194304 cost_before=24544192 taken=667/4153152 rechunked=14770696 base_read=14985315 reused_entries=18420 reused_nodes=277 nodes_loaded=36 splice_ms=974.3
+[t=1798153473.435][rebase] ino=4 size=2147483648 free=4194304 cost_before=20348352 taken=734/4147392 rechunked=15842635 base_read=16138393 reused_entries=22938 reused_nodes=278 nodes_loaded=33 splice_ms=1480.7
+[t=1798153474.143][rebase] ino=4 size=2147483648 free=4194304 cost_before=16154048 taken=276/4208448 rechunked=8417002 base_read=5795034 reused_entries=10775 reused_nodes=292 nodes_loaded=19 splice_ms=602.3
+[t=1798153475.031][rebase] ino=4 size=2147483648 free=4194304 cost_before=11927936 taken=500/4165632 rechunked=11832587 base_read=10592264 reused_entries=21903 reused_nodes=268 nodes_loaded=43 splice_ms=780.5
+[t=1798153475.800][rebase] ino=4 size=2147483648 free=4194304 cost_before=7730304 taken=413/4167936 rechunked=10754841 base_read=9148488 reused_entries=26006 reused_nodes=261 nodes_loaded=51 splice_ms=663.8
+[t=1798153477.454][rebase] ino=4 size=2147483648 free=4194304 cost_before=3536000 taken=438/3507968 rechunked=10579270 base_read=9689183 reused_entries=59944 reused_nodes=219 nodes_loaded=102 splice_ms=1549.9
+[t=1798153480.163][pack] sync of 281332355 bytes took 44 ms
+[t=1798153480.163][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798153480.167][pack] sync of 882 bytes took 3 ms
+[t=1798153480.167][pack] sync of 0 bytes took 0 ms
+[t=1798153480.210][commit-head] drain_ms=0 journal_sync_ms=1 commit_branch_ms=41
+[t=1798153480.210][commit-finish] presync_ms=0.2 object_sync_ms=3 content_sync_ms=0 head_ms=43
+[t=1798153480.210][commit-cut] finish_ms=46 commit=1edbddf888bc1ff511b7c797ea4d81784549290e152aac01a4db95391bc8d09f10 parent=1e00de95980557013c4540721ffa85130e16baf7db80d9c514692e4f3c0335817c
+S7 commit n=4 t=1798153480.210 gate_wait_ms=0.0 hold_ms=0.0 total_ms=47.0
+S7 threads=4 serialize=false flusher=1 cap_checked=true file_mib=2048 write_mib=128 store_wait_ms=0 peak_rss_mib=247 vmhwm_mib=247 cap_mib=320 within_cap=true slowest_write_ms=8900.3 rebase_steps=445 max_dirty_mib=65 rss_start_mib=62 rss_after_writes_mib=247 commit_every_s=30 commits=4 commit_hold_max_ms=181.8 commit_total_max_ms=9823.1 commit_gate_wait_max_ms=580.9 flusher_passes=485 flusher_steps=143 flusher_published=59 flusher_drops=38 flusher_skips=46 flusher_errors=0 flusher_busy=0 throttled=535 throttle_timeouts=455 throttle_wait_max_ms=367 write_busy_retries=0 mmap_threshold=131072 heap_live_at_peak_rss_mib=239 malloc_free_at_peak_rss_mib=50 save_steps=363 freed_bytes=535510208 busy_slot_wait=0 busy_step_wait=0 busy_step_tries=0 busy_request_deadline=0 busy_gate_deadline=0 busy_parked_queue_space=0 busy_limit=0
+S7 peak_rss_mib is the whole test process (getrusage), also the model and the check buffers
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 122.42s
+
