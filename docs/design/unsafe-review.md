@@ -72,6 +72,34 @@ chunk-store `src` has no `unsafe`. The file layer of the old store
   `cargo test` of the CI jobs `linux` and `macos`. Miri does not support
   `getgid`.
 
+## storage
+
+### journal.rs: `pwritev` and `sync_file_range` on Linux
+
+- **File and item**: the file `journal.rs` in `src` of the crate `storage`:
+  `write_frame` and `start_writeback`. Each has one `unsafe` block. They are
+  for 64-bit Linux only, and Miri does not compile them.
+- **What it does**: `write_frame` writes the header and the data of one
+  write-log record with one `pwritev` call at the offset of the record.
+  `start_writeback` asks the kernel to start the write to disk of the full
+  8 MiB parts of the log (`SYNC_FILE_RANGE_WRITE`). It does not wait, and it
+  does not make a record durable: only `sync` does that.
+- **Safety argument**: For `pwritev`: the two `iovec` values point to the
+  header array and the data slice. Both stay valid during the call, and the
+  call only reads them. The count is 2, the length of the local array. The
+  file descriptor is borrowed from a `File` that stays open during the call.
+  The offset is changed to `i64` with a check. A short write or an error
+  goes to the portable path, which writes the whole record again at the same
+  offsets. For `sync_file_range`: the call gets the descriptor of an open
+  `File` and a range that starts at or after 0 and has a length of more
+  than 0. It reads no memory of the process. Its result is not used: it is a
+  hint only.
+- **How it is tested**: the tests of `journal::tests` (for example
+  `sparse_and_dense_records_reopen_and_survive_a_cut`,
+  `a_cut_at_any_byte_leaves_the_whole_records_before_it` and
+  `a_failed_append_leaves_nothing`) run these paths in `cargo test` of the
+  CI job `linux` (in Docker). On macOS the portable path runs.
+
 ## storage-engine
 
 ### liveness.rs: `sysctlbyname` and `gethostuuid` on macOS
@@ -752,6 +780,7 @@ compares these lines with the code.
 - count: crates/slicefs/src/signals.rs 16
 - count: crates/slicefs/src/unmount.rs 7
 - count: crates/storage-engine/src/liveness.rs 2
+- count: crates/storage/src/journal.rs 2
 - count: vendor/fuser/examples/passthrough_fork.rs 3
 - count: vendor/fuser/examples/simple.rs 3
 - count: vendor/fuser/src/channel.rs 3
