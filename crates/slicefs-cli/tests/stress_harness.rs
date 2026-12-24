@@ -2300,7 +2300,15 @@ fn s7_budget_baseline() {
     // As the daemon does at start (`run_mount`), before the threads of S7 start.
     let mmap_threshold = slicefs_cli::alloc_tune::tune_at_start();
     // As `run_mount` does at start (mount.rs:1861): the `[pack]` sync lines and the commit timing lines print.
-    chunk_store::LOG_SYNCS.store(true, Ordering::Relaxed);
+    // The flag is process-global: the guard puts it back at the end of S7 (also on a panic), so
+    // another test of this binary does not print the lines after S7.
+    struct LogSyncsReset(bool);
+    impl Drop for LogSyncsReset {
+        fn drop(&mut self) {
+            chunk_store::LOG_SYNCS.store(self.0, Ordering::Relaxed);
+        }
+    }
+    let _log_syncs = LogSyncsReset(chunk_store::LOG_SYNCS.swap(true, Ordering::Relaxed));
     let threads = env_num("S7_THREADS", 4, 1, 64) as usize;
     // CAP_MIB = Pm + F + R, rounded up to a multiple of 8 (B + N x W + O + F + R).
     // Inputs: Pm = 267 (largest VmHWM of 3 P_old and 3 P0 runs), Spread = 20,
