@@ -1458,3 +1458,33 @@ fn a_put_does_not_get_busy_from_the_background_uploads_of_other_threads() {
     w.flush().unwrap();
     assert_eq!(large_packs(&m), 3, "three large packs are durable");
 }
+
+#[test]
+fn a_shared_checkpoint_prefix_never_covers_the_next_partial_pack() {
+    let _dog = watchdog("checkpoint prefix", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let s = store(&m, Tuning::default());
+    let w = branch(&s);
+    let prefix = noise(815, OBJECT);
+    let suffix = noise(816, OBJECT);
+    let first = w.put(&prefix).unwrap();
+    m.hold_writes(true);
+    let last = std::thread::scope(|sc| {
+        let flush = sc.spawn(|| w.flush());
+        wait_held(&m, 1);
+        let last = w.put(&suffix).unwrap();
+        assert_eq!(w.get(&first).unwrap(), prefix);
+        m.hold_writes(false);
+        flush.join().unwrap().unwrap();
+        last
+    });
+    assert_eq!(packs_of(&m).len(), 1);
+    m.fail_next_writes(1);
+    assert!(w.flush().is_err());
+    assert_eq!(w.get(&last).unwrap(), suffix);
+    w.flush().unwrap();
+    assert_eq!(packs_of(&m).len(), 2);
+    let reader = Reader::open_all(&s).unwrap();
+    pairs(&reader, &[(first, prefix), (last, suffix)]);
+    reader.close().unwrap();
+}

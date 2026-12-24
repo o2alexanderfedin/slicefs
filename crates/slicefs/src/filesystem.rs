@@ -1426,6 +1426,8 @@ pub struct SliceFsFilesystem {
     read_only: bool,
     /// Only set on a local, writable, per-operation mount at startup.
     pub(crate) checkpoint_log: Option<std::sync::Weak<storage_engine::BranchLog>>,
+    pub(crate) checkpoint_overlap: bool,
+    pub(crate) checkpoint_errors: AtomicU64,
     /// Shared by FUSE callbacks, exclusive for a timed commit (see `commit_gate()`).
     commit_gate: Arc<raw::RwLock<()>>,
     /// True while the write log is replayed: requests are not logged again.
@@ -1595,6 +1597,8 @@ impl SliceFsFilesystem {
             store_path,
             read_only: false,
             checkpoint_log: None,
+            checkpoint_overlap: false,
+            checkpoint_errors: AtomicU64::new(0),
             commit_gate: Arc::new(raw::RwLock::new(())),
             replaying: std::sync::atomic::AtomicBool::new(false),
             dirty_limit: AtomicUsize::new(DIRTY_LIMIT),
@@ -4612,6 +4616,13 @@ impl SliceFsFilesystem {
                 inode.ctime_nsec = nsec;
             }
         }).map_err(|_| libc::EIO)
+    }
+
+    /// Stage a prefix while holding the head lock. Only the final exclusive
+    /// cut can acknowledge a checkpoint. Never return a lock to a callback.
+    pub(crate) fn checkpoint_prefix(&self) -> bool {
+        let _shared = self.gate_shared();
+        !self.is_shut_down() && self.content.sync().is_ok()
     }
 
     /// Commit with a clean cut of the write log (#20): first write the
