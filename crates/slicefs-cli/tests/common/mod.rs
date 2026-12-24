@@ -68,8 +68,20 @@ pub fn short_lease(renew: std::time::Duration, poll: std::time::Duration, expire
 /// times of `tuning` and the default `Config`: every store that it opens waits
 /// on `clock`. A test builds each `App` of its stores, mounts and collectors
 /// with the same clock, so the test has one clock.
+///
+/// Its stores make no sync call (`FileSync::Skip`). A move of the clock stops
+/// at each renew deadline on its path, and each renewal is a store write. With
+/// full syncs, a move took real disk time for each deadline: under a high disk
+/// load the tests of this clock took 20 times longer and passed the watchdog
+/// (#463, #728). The stores are in temporary folders, and no test crashes the
+/// system.
 pub fn manual_app(clock: Arc<storage_engine::ManualClock>, tuning: storage_engine::Tuning) -> slicefs::App {
-    builder(slicefs::Config::default()).tuning(tuning).clock(clock as Arc<dyn storage_engine::Clock>).build().unwrap()
+    builder(slicefs::Config::default())
+        .tuning(tuning)
+        .clock(clock as Arc<dyn storage_engine::Clock>)
+        .file_sync(slicefs::FileSync::Skip)
+        .build()
+        .unwrap()
 }
 
 /// A real-time watchdog: the process aborts when the test has not dropped the
