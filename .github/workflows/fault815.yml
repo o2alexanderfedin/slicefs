@@ -55,6 +55,7 @@ jobs:
           p.write_text(s.replace(early,barrier+early))
           PY
           gcc -Wall -Werror -O2 -shared -fPIC scripts/inject815.c -o /tmp/inject815.so
+          cargo test --locked -p storage --lib shared_dir
           cargo test --locked -p storage-engine --test seal
           cargo build --locked -p slicefs-cli
       - name: Check bytes on two successive recoveries per fault
