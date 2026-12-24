@@ -703,12 +703,21 @@ fn sixteen_dropped_stream_steps_give_eio() {
     let mut model = seeded(95, 16 * KIB);
     fs.test_write(fh, 0, &model).unwrap();
     let more = seeded(96, 16 * KIB);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
     fs.test_drop_every(1);
     let r = fs.test_write(fh, 16 * KIB as u64, &more);
     fs.test_drop_every(0);
     assert_eq!(r, Err(libc::EIO));
+    // EVID-01: 16 drops in a row count one step_tries, and no other source.
+    assert_eq!(
+        counters.snapshot(),
+        storage_engine::BusySnapshot { step_tries: before.step_tries + 1, ..before },
+        "the write that met 16 dropped steps counts one step_tries"
+    );
     assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "the failed write changed nothing");
     assert_eq!(fs.test_write(fh, 16 * KIB as u64, &more), Ok(more.len() as u32));
+    assert_eq!(counters.snapshot().step_tries, before.step_tries + 1, "a write with the hook off adds 0");
     put(&mut model, 16 * KIB, &more);
     assert!(fs.test_is_streaming(fh), "the write stayed in order");
     fs.test_release(ino, fh).unwrap();
@@ -930,13 +939,22 @@ fn a_writer_waits_for_a_step_while_it_makes_progress() {
         fs.test_set_push_hook(None);
         (a, b, r)
     };
+    // EVID-01: deltas, not totals; the counters are the ones of the `App`.
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
     let (a, b, r) = run(&fs, 64 * KIB, true);
     assert_eq!(r, Ok(b.len() as u32), "the writer waits while the step makes progress");
+    assert_eq!(counters.snapshot(), before, "a wait with progress counts no busy source");
     assert!(manual.now() >= ROUND * ROUNDS as u32, "the step did not run on the manual clock: {:?}", manual.now());
     put(&mut model, 64 * KIB, &a);
     put(&mut model, 128 * KIB, &b);
     let (a, _, r) = run(&fs, 192 * KIB, false);
     assert_eq!(r, Err(libc::EIO), "a step with no progress for a slice gives EIO");
+    assert_eq!(
+        counters.snapshot(),
+        storage_engine::BusySnapshot { step_wait: before.step_wait + 1, ..before },
+        "one exit for no progress counts one step_wait, and no request_deadline"
+    );
     put(&mut model, 192 * KIB, &a);
     assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content with the handles open");
     fs.test_release(ino, other).unwrap();

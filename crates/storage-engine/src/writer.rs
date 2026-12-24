@@ -1941,6 +1941,7 @@ impl Writer {
                     let end = *deadline.get_or_insert_with(|| now.saturating_add(t.slot_wait));
                     let left = end.saturating_sub(now);
                     if left.is_zero() {
+                        self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
                         return Err(Error::Busy(t.slot_wait));
                     }
                     self.wait_slot(fl, large, Some((&mut waiting, left)))?;

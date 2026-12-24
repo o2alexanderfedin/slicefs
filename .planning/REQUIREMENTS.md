@@ -11,10 +11,10 @@
 
 ### Evidence (EVID)
 
-- [ ] **EVID-01**: Each source of EIO or `Busy` on the write, flusher, release, replay and commit paths has an always-on counter, visible in `slicefs stats`. The sources are: slot wait, step wait, step tries, request deadline, gate deadline and parked-queue space.
-- [ ] **EVID-02**: One S7 run on current code (seed `1795492903707110156`, 4 writers x 2 GiB, flusher on, Docker Linux, stderr and counters kept) is recorded. It names the source of each EIO and flusher error, and splits the commit time into gate, cut and finish (`cs.sync`, journal sync, `commit_branch`).
+- [x] **EVID-01**: Each source of EIO or `Busy` on the write, flusher, release, replay and commit paths has an always-on counter, visible in `slicefs stats`. The sources are: slot wait, step wait, step tries, request deadline, gate deadline, parked-queue space and the 60 s busy limit (`busy_limit`, added 2026-12-24).
+- [x] **EVID-02**: One S7 run on current code (seed `1795492903707110156`, 4 writers x 2 GiB, flusher on, Docker Linux, stderr and counters kept) is recorded. It names the source of each EIO and flusher error, and splits the commit time into gate, cut and finish (`cs.sync`, journal sync, `commit_branch`).
 - [x] **EVID-03**: A red test shows whether replay loses data when its final release meets a busy store (`oplog.rs` `Replayer::finish` and `Truncate` drop the release error). If the loss is real, a separate bug issue is opened. Done 2026-12-23: the loss was real (#792); fixed by #793 and released in v2.8.1.
-- [ ] **EVID-04**: A red test shows whether a busy manifest-page put can install a ZERO digest. If it can, a separate bug issue is opened.
+- [x] **EVID-04**: A red test shows whether a busy manifest-page put can install a ZERO digest. If it can, a separate bug issue is opened. Done 2026-12-24: it could (#830); fixed by #831 and released in v2.9.1.
 
 ### Stall limit (STALL)
 
@@ -91,10 +91,10 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| EVID-01 | Phase 67 | Pending |
-| EVID-02 | Phase 67 | Pending |
+| EVID-01 | Phase 67 | Complete |
+| EVID-02 | Phase 67 | Complete |
 | EVID-03 | Phase 67 | Complete (#793) |
-| EVID-04 | Phase 67 | Pending |
+| EVID-04 | Phase 67 | Complete (#830, #831) |
 | STALL-01 | Phase 68 | Pending |
 | STALL-02 | Phase 68 | Pending |
 | STALL-03 | Phase 68 | Pending |

@@ -347,6 +347,7 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
     let (_ino, fh) = create(&r.fs, "stuck", 0);
     let limit = Duration::from_millis(500);
     r.fs.test_set_store_busy_limit(limit);
+    let counted_before = r.fs.busy_counters().snapshot();
     // The upper bound: the limit, one more attempt that waits `STORE_WAIT` for
     // a slot, and the steps of the clock. A write that the limit does not end
     // reaches it, and `drive` fails the test.
@@ -376,6 +377,11 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
     assert_eq!(e, libc::EIO, "write {i}: the errno at the limit");
     assert!(took >= limit, "write {i} gave up after {took:?} of the clock, before the limit {limit:?}");
     assert!(r.fs.store_busy_retries() >= 1, "the write did not try again before the limit");
+    // The one write that ended with EIO at the limit counts one `busy_limit`
+    // and no `request_deadline` (there is no request scope).
+    let counted = r.fs.busy_counters().snapshot();
+    assert_eq!(counted.busy_limit - counted_before.busy_limit, 1, "the exit at the limit counts one busy_limit");
+    assert_eq!(counted.request_deadline, counted_before.request_deadline, "no request deadline passed");
     eprintln!("limit test: write {i} started at {at:?} and gave up after {took:?} of the clock (drive limit {drive_limit:?})");
 }
 
@@ -546,7 +552,7 @@ fn a_parked_write_lets_other_requests_run() {
     let _dog = watchdog();
     let r = rig();
     // The park on the clock of the mount, as `mount::start` starts it.
-    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock()).unwrap();
+    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock(), r.fs.busy_counters()).unwrap();
     let (ino, fh) = create(&r.fs, "parked", 0);
     let (tx, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);
@@ -602,7 +608,7 @@ fn two_parked_writes_to_one_file_keep_their_order() {
     let _dog = watchdog();
     let r = rig();
     // The park on the clock of the mount, as `mount::start` starts it.
-    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock()).unwrap();
+    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock(), r.fs.busy_counters()).unwrap();
     let (ino, fh) = create(&r.fs, "ordered", 0);
     let (tx, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);
@@ -663,8 +669,9 @@ fn a_parked_write_gives_up_on_the_manual_clock() {
     let r = rig();
     let manual = r.manual.clone();
     r.fs.test_set_store_busy_limit(Duration::from_secs(2));
+    let counted_before = r.fs.busy_counters().snapshot();
     // The park on the clock of the mount, as `mount::start` starts it.
-    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock()).unwrap();
+    let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock(), r.fs.busy_counters()).unwrap();
     let (_ino, fh) = create(&r.fs, "stuck", 0);
     let (tx, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);
@@ -696,6 +703,11 @@ fn a_parked_write_gives_up_on_the_manual_clock() {
         used
     });
     assert!(r.fs.store_busy_retries() >= 2, "the write did not try again on the retry thread");
+    // The parked write that gave up at the 2 s limit on the retry thread
+    // counts one `busy_limit` on the counters of the fs, and no `request_deadline`.
+    let counted = r.fs.busy_counters().snapshot();
+    assert_eq!(counted.busy_limit - counted_before.busy_limit, 1, "the exit at the limit counts one busy_limit");
+    assert_eq!(counted.request_deadline, counted_before.request_deadline, "the request deadline did not pass");
     eprintln!("manual clock test: the parked write gave up after {used:?} more of the clock");
     park.close_and_drain(WAIT).expect("the park drains");
 }

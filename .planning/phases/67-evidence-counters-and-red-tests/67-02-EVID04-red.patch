@@ -1,0 +1,96 @@
+diff --git a/crates/slicefs-cli/tests/store_busy_tests.rs b/crates/slicefs-cli/tests/store_busy_tests.rs
+index 177eb69f..22c90136 100644
+--- a/crates/slicefs-cli/tests/store_busy_tests.rs
++++ b/crates/slicefs-cli/tests/store_busy_tests.rs
+@@ -72,6 +72,11 @@ struct Rig {
+ /// slot wait, on a new `ManualClock` (the store gets the clock before the
+ /// front starts).
+ fn rig() -> Rig {
++    rig_with(|_| {})
++}
++
++/// [`rig`] with a change of the tuning of the engine store before it opens.
++fn rig_with(tune: impl FnOnce(&mut storage_engine::Tuning)) -> Rig {
+     let manual = ManualClock::new();
+     let mem = Arc::new(MemShared::new());
+     // Only an event or the test ends a hold, never real time.
+@@ -80,6 +85,7 @@ fn rig() -> Rig {
+     let mut store = storage_engine::Store::new(mem.clone(), mem.clone(), scratch.path().to_path_buf());
+     store.t.pack_bytes = PACK;
+     store.t.slot_wait = STORE_WAIT;
++    tune(&mut store.t);
+     store.clock = manual.clone() as Arc<dyn Clock>;
+     let cs = ChunkStore::new(store, metadata::refs::options()).unwrap();
+     let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::new(cs))));
+@@ -459,6 +465,71 @@ fn a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again() {
+     assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
+ }
+ 
++/// EVID-04 (Phase 67): can a busy manifest-page put install a ZERO digest?
++///
++/// The seam: a flush of a streamed file ends the stream (`end_padded`: the data
++/// chunk and the root node of the content), then puts the manifest page
++/// (`prepare_manifest`), then installs the digest (`set_manifest_digest`).
++/// `put_with` keeps a put error for the next commit and returns
++/// `ObjectKey::ZERO`, and `prepare_manifest` never gives `Err`.
++///
++/// Here both upload slots are held and the ordinary open pack is at its object
++/// count (`fill_to_the_cap`), so a new node (class Ordinary) finds no slot. The
++/// data chunk and the root node of the file are in the store before the disk is
++/// held (a put of the same bytes), so `end_padded` meets only hits. Only the
++/// manifest page of the flush is new, and its put is the busy one.
++///
++/// How to read it: RED (the last assert fails) means a busy page put installed
++/// a ZERO digest. GREEN means it did not. The two asserts before it prove that
++/// the flush met the busy page put: the put of the same bytes through the
++/// content store goes through with no move of the clock, and the flush itself
++/// waits for a slot on the manual clock.
++#[test]
++fn a_busy_manifest_page_put_installs_no_zero_digest() {
++    use slicefs_traits::key::ObjectKey;
++    let _dog = watchdog();
++    // The ordinary open pack is at its object count when `fill_to_the_cap`
++    // ends: a pack with room for bytes would still take the small page (a put
++    // that is busy leaves the open pack as it was).
++    let r = rig_with(|t| t.pack_objects = 64);
++    let (ino, fh) = create(&r.fs, "page", 0);
++    // Fresh bytes, below the small object bound: one data chunk.
++    let data = filler(7, 0)[..1000].to_vec();
++    match request_write(&r.fs, fh, 0, &data, 0) {
++        WriteResult::Ok(n) => assert_eq!(n as usize, data.len()),
++        WriteResult::Error(e) => panic!("the write: errno {e}"),
++    }
++    // The data chunk and the root node of the content, with no manifest page.
++    let content = slicefs_cli::content::put_all(r.fs.content(), &data).expect("the put of the content before the disk is held");
++    let (flush, took, again_took) = with_slow_disk(&r, || {
++        fill_to_the_cap(&r.fs);
++        // The content of the file needs no new object: no wait for a slot.
++        let before = r.manual.now();
++        let again = slicefs_cli::content::put_all(r.fs.content(), &data).expect("the content of the file met a busy store: end_padded would be busy");
++        assert_eq!(again, content, "the same bytes gave another content key");
++        let again_took = r.manual.now() - before;
++        let t0 = r.manual.now();
++        let flush = h::handle_flush(&r.fs, ino, fh);
++        (flush, r.manual.now() - t0, again_took)
++    });
++    let digest = r.fs.meta().manifest_digest(ino);
++    let is_zero = digest == Some(ObjectKey::ZERO);
++    let flushed = match &flush {
++        EmptyResult::Ok => "Ok".to_string(),
++        EmptyResult::Error(e) => format!("errno {e}"),
++    };
++    eprintln!(
++        "EVID-04: flush {flushed}, took {took:?} of the clock, digest zero: {is_zero}, busy retries of the flush: {}, held writes: {}",
++        r.fs.store_busy_retries(),
++        r.mem.held_writes()
++    );
++    assert_eq!(again_took, Duration::ZERO, "the content put moved the clock: it was not a hit");
++    assert!(took >= STORE_WAIT, "the seam did not reach the page put: the flush waited only {took:?} on the clock");
++    assert!(!is_zero, "EVID-04 RED: a busy manifest-page put installed a ZERO digest (flush {flushed}, took {took:?})");
++    let _op = r.fs.gate_shared();
++    assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
++}
++
+ // ── The park: a busy write does not keep its thread (Phase 44, CORR-04) ─────
+ 
+ /// One write request as the FUSE job does it with the park: the first attempt

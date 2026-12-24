@@ -130,3 +130,82 @@ root_cause: "AND-gate of two conditions. (1) code: the write log gets the bytes 
 fix: "66cc58b: write-behind of the write-log segment (Linux): sync_data on a second open of the file in a wal-sync thread every BEHIND_START 8 MiB; the write-out of a request waits at BEHIND_CAP 24 MiB; fsync/cut/install do not wait. 003836b: wal::is_write_wait; log_write_out does not count a write-out wait timeout as a log failure. cc13b41: no write-behind step inside `unpaced` (the commit relog under the exclusive gate); the pace wait is at most BEHIND_WAIT 2 s once per write-out (pool sum 192.4 s); Miri ignores; docs with the measured cost."
 verification: "Clean A/B at 40 MB/s (host loaded): no store-wait or log timeout with the fix (pre-fix 7 and 3), Dirty+Writeback <= 63 MiB (pre-fix up to 817), slowest write 20.4 -> 7.6 s (30 s commits) and 16.9 -> 3.2 s (5 s), longest commit 23.1 -> 21.4 s and 21.6 -> 9.5 s; wall 189 -> 218 s (30 s) and 246 -> 249 s (5 s). Quiet host: E2 vs E4 (40 MB/s) 156 s both, slowest write 26.5 -> 1.1 s; E1 vs E5 (no limit, 4 x 2048) 133.9 -> 86.6 s. wal_write_behind_tests red before / green after (Docker Linux, all three WAL modes). Store test red before / green after. Gates: macOS cargo test --workspace 2266, 2268, 2268 passed, 0 failed (one run per commit); clippy.sh ok each time; Docker Linux clippy --workspace --all-targets -D warnings ok; Linux (Docker, run.sh coverage on cc13b41): cargo test --workspace 2261 passed, 0 failed; COVERAGE tests workspace=95.40 (floor 95.00, develop 95.35) result=ok; the FUSE smoke ran with the instrumented daemon (merged 95.40). Miri (macOS, pinned nightly): MIRI_CRATES=metadata MIRI_MODULES=wal:: -> 24 passed, 9 ignored, MIRI ok (the Linux second-open path is off on macOS, so Miri did not reach it)."
 files_changed: [crates/metadata/src/segment/writer.rs, crates/metadata/src/wal/per_op.rs, crates/metadata/src/wal/buffered.rs, crates/metadata/src/wal/mod.rs, crates/metadata/src/store.rs, crates/slicefs-cli/src/filesystem.rs, crates/metadata/tests/wal_write_behind_tests.rs, docs/design/write-log.md, docs/user/limits.md, docs/design/unsafe-review.md]
+
+## EVID-02 run on current code (Phase 67, 2026-12-24)
+
+This section is appended. The older evidence above is not changed. Status stays `awaiting_human_verify`.
+
+### Run facts
+
+- Tree: commit `d052f63d` of the branch `gsd/phase-67-evidence` (it has the Phase 67 counters and the S7 prints of plan 67-05). The tree was clean in `crates` and `scripts` when the run started.
+- Host: Docker Linux (OrbStack), through `scripts/docker-linux-test/run.sh harness`. The test mounts nothing.
+- Command: `STRESS_SEED=1795492903707110156 S7_THREADS=4 S7_FILE_MIB=2048 S7_FLUSHER=1 timeout 1800 scripts/docker-linux-test/run.sh harness s7_budget_baseline`
+- Time: start 2026-12-24T23:02:36Z, end 2026-12-24T23:04:41Z (125 s with the container start). The test itself ran 122.42 s. Exit status 0. The test passed. The 1800 s limit did not end the run.
+- Settings are the ones of the CONTEXT decision. Nothing was changed to force an EIO (no disk throttle, no other seed, size or thread count, no `S7_STORE_WAIT_MS`).
+- `LOG_SYNCS` was on (the test turns it on, like `run_mount`). The stderr of the run is kept.
+- Logs (in the phase folder `.planning/phases/67-evidence-counters-and-red-tests/runs/`): `s7-evid02.log` (98 KB, the run) and `s7-warmup.log` (1 thread, 64 MiB, to check that every new line prints).
+
+### The S7 line
+
+```
+S7 threads=4 serialize=false flusher=1 cap_checked=true file_mib=2048 write_mib=128 store_wait_ms=0 peak_rss_mib=247 vmhwm_mib=247 cap_mib=320 within_cap=true slowest_write_ms=8900.3 rebase_steps=445 max_dirty_mib=65 rss_start_mib=62 rss_after_writes_mib=247 commit_every_s=30 commits=4 commit_hold_max_ms=181.8 commit_total_max_ms=9823.1 commit_gate_wait_max_ms=580.9 flusher_passes=485 flusher_steps=143 flusher_published=59 flusher_drops=38 flusher_skips=46 flusher_errors=0 flusher_busy=0 throttled=535 throttle_timeouts=455 throttle_wait_max_ms=367 write_busy_retries=0 mmap_threshold=131072 heap_live_at_peak_rss_mib=239 malloc_free_at_peak_rss_mib=50 save_steps=363 freed_bytes=535510208 busy_slot_wait=0 busy_step_wait=0 busy_step_tries=0 busy_request_deadline=0 busy_gate_deadline=0 busy_parked_queue_space=0 busy_limit=0
+```
+
+### The seven busy counters
+
+All seven are 0 in this run.
+
+- `busy_slot_wait=0`: waits for a free upload slot of a pack.
+- `busy_step_wait=0`: waits between the tries of a busy step.
+- `busy_step_tries=0`: tries of a busy step.
+- `busy_request_deadline=0`: exits of a retry at the deadline of a request.
+- `busy_gate_deadline=0`: exits of a wait for the commit gate at its deadline.
+- `busy_parked_queue_space=0`: parks for queue space.
+- `busy_limit=0`: exits of the 60 s busy limit of the blocking retry.
+
+`request_deadline`, `gate_deadline` and `parked_queue_space` are 0 by construction in S7. S7 has no request scope and no retry park, and it takes the commit gate with no bound. A 0 there is not a finding. `slot_wait`, `step_wait`, `step_tries` and `busy_limit` can be above 0 in S7. They are 0 here, so no busy source fired in this run.
+
+### EIO and flusher errors
+
+No EIO and no flusher error were seen in this run.
+
+- Lines `stayed busy for ... fails with EIO` (the 60 s busy limit): 0. This agrees with `busy_limit=0`.
+- Lines `content store error:`: 0.
+- Lines `[FLUSH] step of ino=.. failed (errno N)`: 0. This agrees with `flusher_errors=0` and `flusher_busy=0`.
+- Lines `MISMATCH` and any other mismatch: 0. `write_busy_retries=0`. The test assertions (no mismatch, `within_cap`) passed.
+- A search of the log for `EIO`, `error` and `fail` finds only the S7 line (`flusher_errors=0`) and the test result line (`0 failed`).
+
+Issue #830 (a busy manifest-page put that installs a zero digest) is not on this branch. This run shows no EIO, no flusher error and no data mismatch, so there is no sign of it here. The run does not prove that #830 cannot happen.
+
+### Commits
+
+`commits=4` in the S7 line counts the commits of the committer thread. The `[commit-finish]` line at t=1798153358.499 is a commit from the setup, before the writers started. It has no `S7 commit` line.
+
+| n | t (epoch s) | gate_wait_ms | hold_ms | total_ms | finish_ms (total - gate - hold) |
+|---|-------------|--------------|---------|----------|---------------------------------|
+| 1 | 1798153398.443 | 25.0 | 166.9 | 9815.8 | 9623.9 |
+| 2 | 1798153430.220 | 580.5 | 181.7 | 1758.2 | 996.0 |
+| 3 | 1798153461.174 | 78.4 | 93.1 | 930.2 | 758.7 |
+| 4 | 1798153480.210 | 0.0 | 0.0 | 47.0 | 46.0 |
+
+The slowest commit by total is n=1 (9815.8 ms). The slowest gate wait is n=2 (580.5 ms).
+
+### The slowest commit (n=1) in parts
+
+- gate: `gate_wait` 25.0 ms.
+- cut: `hold` 166.9 ms. The line `[commit-cut] begin_ms=0 relog_bytes=59592704 relog_ms=162` (t=1798153388.819) shows that 162 ms of the cut is the relog of 59.6 MB.
+- finish: 9623.9 ms. The line `[commit-cut] finish_ms=9623` (t=1798153398.443) agrees.
+- Inside finish, from `[commit-finish]` (t=1798153398.443): `presync_ms=0.2`, `object_sync_ms=96` (`cs.sync` and the two object syncs before it), `content_sync_ms=19`, `head_ms=9507`.
+- Inside the head, from `[commit-head]` (same time): `drain_ms=0`, `journal_sync_ms=456`, `commit_branch_ms=9050`.
+- The parts add up: 0.2 + 96 + 19 + 9507 = 9622 ms (finish), and 0 + 456 + 9050 = 9506 ms (head).
+- `[pack] sync` lines between the `begin_ms` line and the `finish_ms` line: `sync of 10495456 bytes took 96 ms` (t=1798153388.915) and `sync of 1706800 bytes took 19 ms` (t=1798153388.936). They match `object_sync_ms=96` and `content_sync_ms=19`. No `[pack] sync` line covers the 456 ms of the journal sync or the 9050 ms of `commit_branch`. Before the cut line there is one more line, `sync of 8534642220 bytes took 119 ms` (t=1798153388.627).
+
+So 9050 ms of the 9815.8 ms of the slowest commit is in `commit_branch` (`ChunkStore::commit_branch`: `Writer::flush`, then `BranchLog::commit`), and 456 ms is the journal sync. The other commits show the same shape at a smaller size: n=2 has `journal_sync_ms=64 commit_branch_ms=879`, n=3 has `journal_sync_ms=75 commit_branch_ms=657`, and n=4 has `journal_sync_ms=1 commit_branch_ms=41`. In all four commits `commit_branch_ms` is the largest part of finish (n=2: 879 of 996 ms; n=3: 657 of 759 ms). `object_sync_ms` is 96, 41, 15 and 3 ms; `content_sync_ms` is 19, 10, 10 and 0 ms.
+
+### Memory (input of COND-01)
+
+`peak_rss_mib=247` and `vmhwm_mib=247` are below `cap_mib=320`, and `within_cap=true`. The cap check passed (`cap_checked=true`).
+
+### What this record does not show
+
+The record does not show what `commit_branch` waits for during its 9050 ms (`Writer::flush`, the lock of the writer slot, or the branch commit itself). The two new lines time `commit_branch` as one part. The slowest write of the run (`slowest_write_ms=8900.3`) is of the same size as the head time of commit n=1 (9507 ms). The run does not show whether the two are linked. It also shows no EIO, so it does not say which wait would produce an EIO on a slower disk.

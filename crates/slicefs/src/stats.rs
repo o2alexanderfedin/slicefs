@@ -19,9 +19,10 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use metadata::store::DictMetadataStore;
+use crate::ctl;
 use crate::{Hashers, HostPlaces, OpenMode, StoreOpener};
 use slicefs_traits::metadata::{MetaError, MetadataStore};
 
@@ -146,6 +147,91 @@ pub struct StoreStats {
     pub chunk_profile: chunk_store::ChunkProfile,
     /// `read-write`, or `read-only` (an unknown ro_compat flag) for this SliceFS.
     pub access: &'static str,
+    /// The counters of the live mount of the store (EVID-01). Only
+    /// [`run_stats`] sets it; the JSON has no key `live` when no mount of
+    /// the store runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveStats>,
+}
+
+/// How often each busy source gave its error since the store process
+/// started (see [`storage_engine::BusyCounters`] for the rule of each key).
+/// `#[serde(default)]`: a mount and a client of different releases still
+/// parse each other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BusySources {
+    pub slot_wait: u64,
+    pub step_wait: u64,
+    pub step_tries: u64,
+    pub request_deadline: u64,
+    pub gate_deadline: u64,
+    pub parked_queue_space: u64,
+    pub busy_limit: u64,
+}
+
+impl From<storage_engine::BusySnapshot> for BusySources {
+    fn from(s: storage_engine::BusySnapshot) -> Self {
+        BusySources {
+            slot_wait: s.slot_wait,
+            step_wait: s.step_wait,
+            step_tries: s.step_tries,
+            request_deadline: s.request_deadline,
+            gate_deadline: s.gate_deadline,
+            parked_queue_space: s.parked_queue_space,
+            busy_limit: s.busy_limit,
+        }
+    }
+}
+
+/// The counters that the live mount of a store answers to `stats`. Later
+/// live counters (for example the Phase 72 step counters) go here, next to
+/// `busy_sources`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveStats {
+    pub busy_sources: BusySources,
+}
+
+impl LiveStats {
+    /// The values of `c` now.
+    pub fn of(c: &storage_engine::BusyCounters) -> LiveStats {
+        LiveStats { busy_sources: c.snapshot().into() }
+    }
+}
+
+/// The polls of [`live_stats`] before it gives up: 50 polls of 200 ms, about
+/// 10 s.
+const STATS_POLLS: u32 = 50;
+
+/// Ask the live mount of `store` for its counters. `(None, None)`: no mount
+/// runs. `(None, Some(note))`: a mount may run, but its counters are not
+/// available; the note says why. Never an error: `stats` goes on with the
+/// numbers of the store. The wait is bound by [`STATS_POLLS`].
+pub fn live_stats(app: &impl HostPlaces, store: &Path) -> (Option<LiveStats>, Option<String>) {
+    match ctl::probe(app, store) {
+        ctl::Server::Absent => (None, None),
+        ctl::Server::Unknown(e) => (None, Some(format!("Note: live counters are not available: {e}"))),
+        ctl::Server::Live => live_of(store, ctl::send_within(app, store, ctl::Op::Stats, Some(STATS_POLLS))),
+    }
+}
+
+/// The result of [`live_stats`] for the answer of the store process.
+pub(crate) fn live_of(store: &Path, answer: Result<(ctl::Reply, Vec<String>), Box<dyn std::error::Error>>) -> (Option<LiveStats>, Option<String>) {
+    let none = |why: String| (None, Some(format!("Note: live counters are not available: {why}")));
+    match answer {
+        Ok((ctl::Reply::Stats { live }, _)) => (Some(live), None),
+        Ok(_) => none("the mount answered with a reply of another kind.".to_owned()),
+        Err(e) => {
+            if ctl::is_unknown_op(&*e) {
+                none(format!("the mount of {} is an older SliceFS release.", store.display()))
+            } else if e.is::<ctl::NoAnswer>() {
+                none(format!("the mount of {} did not answer in 10 s.", store.display()))
+            } else {
+                none(e.to_string())
+            }
+        }
+    }
 }
 
 /// The FastCDC chunk sizes of the store in bytes; 4096/8192/32768 when the
@@ -240,7 +326,12 @@ fn ratio(num: u64, den: u64) -> f64 {
 ///
 /// Returns an error if the branch cannot be read.
 pub fn run_stats(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let stats = store_stats(app, store_path)?;
+    let mut stats = store_stats(app, store_path)?;
+    let (live, live_note) = live_stats(app, store_path);
+    stats.live = live;
+    if let Some(note) = live_note {
+        eprintln!("{note}");
+    }
     // Stats work on mounted stores too: a branch with a writer (its lease) or a
     // read-only mount shows as mounted.
     if stats.mounted && !json {
@@ -368,6 +459,7 @@ pub fn store_stats_with(
         flags,
         chunk_profile,
         access,
+        live: None,
     };
     Ok(stats)
 }
@@ -405,6 +497,22 @@ fn human_stats(stats: &StoreStats) -> String {
         let _ = writeln!(o, "Feature flags    : none");
     }
     let _ = writeln!(o, "Access           : {}", stats.access);
+    if let Some(live) = &stats.live {
+        let b = &live.busy_sources;
+        let _ = writeln!(o, "Live mount counters");
+        let rows = [
+            ("Slot wait", b.slot_wait),
+            ("Step wait", b.step_wait),
+            ("Step tries", b.step_tries),
+            ("Request deadline", b.request_deadline),
+            ("Gate deadline", b.gate_deadline),
+            ("Parked-queue space", b.parked_queue_space),
+            ("Busy limit", b.busy_limit),
+        ];
+        for (label, n) in rows {
+            let _ = writeln!(o, "  {label:<18} : {n}");
+        }
+    }
     o
 }
 
@@ -653,6 +761,62 @@ mod tests {
         assert!(result.is_ok(), "stats --json on mounted store should succeed: {:?}", result);
     }
 
+    // ── live counters (EVID-01) ──────────────────────────────────────────────
+
+    /// A store with no run mount has no live section: `live_stats` finds no
+    /// server, and the JSON has no key `live`.
+    #[test]
+    fn live_json_is_absent_with_no_live_mount() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_seeded_store(&dir);
+        assert_eq!(live_stats(&app, dir.path()), (None, None));
+        let stats = store_stats(&app, dir.path()).unwrap();
+        assert!(stats.live.is_none());
+        let v = serde_json::to_value(&stats).unwrap();
+        assert!(v.get("live").is_none(), "no live mount, no key live: {v}");
+    }
+
+    /// An older store process answers `request <id> does not parse: ...`:
+    /// one note, no live section.
+    #[test]
+    fn an_older_mount_gives_a_note_and_no_live_section() {
+        // The real error of the server for an op that it does not know.
+        let (live, note) = live_of(Path::new("/s"), Err(ctl::unknown_op_error_for_test()));
+        assert_eq!(live, None);
+        let note = note.expect("a note");
+        assert!(note.starts_with("Note: live counters are not available"), "{note}");
+        assert!(note.contains("older SliceFS release"), "{note}");
+    }
+
+    /// A mount that does not answer, or that is gone, gives a note too.
+    #[test]
+    fn a_mount_that_does_not_answer_gives_a_note() {
+        let (live, note) = live_of(Path::new("/s"), Err(Box::new(ctl::NoAnswer::new("no answer"))));
+        assert_eq!(live, None);
+        assert!(note.expect("a note").contains("did not answer in 10 s"));
+        let (live, note) = live_of(Path::new("/s"), Err(Box::new(ctl::Gone::new("the mount ended"))));
+        assert_eq!(live, None);
+        assert!(note.expect("a note").contains("the mount ended"));
+    }
+
+    /// The human output has the section only with live counters.
+    #[test]
+    fn the_human_output_has_a_live_section() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_seeded_store(&dir);
+        let mut stats = store_stats(&app, dir.path()).unwrap();
+        let plain = human_stats(&stats);
+        assert!(!plain.contains("Live mount counters") && !plain.contains("Gate deadline"), "{plain}");
+        stats.live = Some(LiveStats { busy_sources: BusySources { slot_wait: 1, step_wait: 2, step_tries: 3, request_deadline: 4, gate_deadline: 5, parked_queue_space: 6, busy_limit: 7 } });
+        let out = human_stats(&stats);
+        assert!(out.contains("Live mount counters\n"), "{out}");
+        for (label, n) in [("Slot wait", 1), ("Step wait", 2), ("Step tries", 3), ("Request deadline", 4), ("Gate deadline", 5), ("Parked-queue space", 6), ("Busy limit", 7)] {
+            assert!(out.lines().any(|l| l.trim_start().starts_with(label) && l.ends_with(&format!(": {n}"))), "{label} {n} in {out}");
+        }
+    }
+
     // ── StoreStats JSON serialization ────────────────────────────────────────
 
     #[test]
@@ -671,6 +835,7 @@ mod tests {
             flags: FlagSets::default(),
             chunk_profile: chunk_store::ChunkProfile::DEFAULT,
             access: "read-write",
+            live: None,
         };
         let json = serde_json::to_string(&stats).expect("StoreStats should serialize to JSON");
         assert!(json.contains("\"format\":8"), "JSON should contain format: {json}");

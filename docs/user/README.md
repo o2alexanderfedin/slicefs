@@ -225,8 +225,9 @@ Access           : read-write
 - `Logical bytes` and the ratios are for the files of that one branch. A branch that is not in the store gives `0 B`. `CAS bytes` (the bytes of the content-addressed store) is the size of all packs of the store.
 - `Mounted` is `yes` when a mount of this machine uses the store, or when a writer (of any machine) has the lease of the branch.
 - `Access` is `read-only` for a store that has a `ro_compat` feature flag that this release does not know (see [upgrade.md](upgrade.md#feature-flags)).
+- `Live mount counters` show how often each wait or limit of a mount gave an EIO or a busy error. A mount keeps these counters in memory only. They start at zero when the mount starts. When a mount of the store runs, `stats` asks it for the counters and shows them in the section `Live mount counters`. In JSON, they are in the object `live.busy_sources`. Its keys are `slot_wait`, `step_wait`, `step_tries`, `request_deadline`, `gate_deadline`, `parked_queue_space` and `busy_limit`. When no mount runs, there is no section and no key `live`. When the mount is an older release, or it does not answer in 10 s, `stats` prints a note on stderr and no live section. The exit code stays 0.
 
-With `--json`, the command prints one object with the fields `logical_bytes`, `unique_content_bytes`, `physical_bytes`, `packs`, `file_dedup_ratio`, `overall_ratio`, `refcount_distribution`, `mounted`, `format`, `flags`, `chunk_profile` and `access`.
+With `--json`, the command prints one object with the fields `logical_bytes`, `unique_content_bytes`, `physical_bytes`, `packs`, `file_dedup_ratio`, `overall_ratio`, `refcount_distribution`, `mounted`, `format`, `flags`, `chunk_profile`, `access` and `live`. The field `live` is there only when a mount of the store runs.
 
 ## Copy a store: `slicefs rehash`
 

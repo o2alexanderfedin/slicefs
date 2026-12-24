@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use object_core::hash::ObjectHasher;
 use storage::FileSync;
-use storage_engine::{Buffers, Clock, Codecs, HostIds, Siblings, Store, SystemClock, Tuning, DEFAULT_CODECS};
+use storage_engine::{Buffers, BusyCounters, Clock, Codecs, HostIds, Siblings, Store, SystemClock, Tuning, DEFAULT_CODECS};
 
 use crate::backend::{Backend, DirBackend, DirBackendWith};
 use crate::collector::{Collector, EngineCollector};
@@ -110,6 +110,8 @@ struct Inner {
     siblings: Option<Mutex<HashMap<Vec<u8>, Arc<Siblings>>>>,
     /// The read buffers of every store.
     buffers: Arc<Buffers>,
+    /// The busy-source counters of every store that this `App` opens.
+    busy: Arc<BusyCounters>,
 }
 
 impl App {
@@ -147,6 +149,13 @@ impl App {
     /// decoded-chunk slots stay).
     pub fn buffers(&self) -> Arc<Buffers> {
         Arc::clone(&self.inner.buffers)
+    }
+
+    /// The busy-source counters of every store that this `App` opens (the
+    /// collector store too). One set for the `App`: all roots of one store
+    /// process share it. Only memory.
+    pub fn busy_counters(&self) -> Arc<BusyCounters> {
+        Arc::clone(&self.inner.busy)
     }
 
     pub(crate) fn tuning(&self) -> &Tuning {
@@ -439,6 +448,7 @@ impl AppBuilder {
                 file_sync: self.file_sync,
                 codecs,
                 buffers,
+                busy: Arc::new(BusyCounters::default()),
                 siblings: self.share_dedup.then(Mutex::default),
             }),
         })

@@ -709,6 +709,9 @@ impl CellGuard<'_> {
     /// ends with EIO at the request deadline, and each slice is cut to the
     /// time left: a second wait in the same request does not restart the
     /// clock. The caller checks `retired` and the mode again after it.
+    /// An exit at the request deadline counts `request_deadline`; an exit
+    /// for no progress or `STEP_WAIT_MAX` counts `step_wait`. The deadline
+    /// check comes first, so one exit counts one of them.
     fn wait_step(&mut self) -> Result<(), i32> {
         // The clock of the request deadline, else the clock of the file
         // system (in a mount they are the same).
@@ -719,6 +722,7 @@ impl CellGuard<'_> {
         let mut since: Option<(Arc<AtomicU64>, Duration)> = None;
         while let Some(token) = self.stepping.clone() {
             if crate::request::expired() {
+                ctl.busy_sources.request_deadline.fetch_add(1, Ordering::Relaxed);
                 return Err(libc::EIO);
             }
             let slice = crate::request::clamp(self.step_wait);
@@ -736,9 +740,11 @@ impl CellGuard<'_> {
                 crate::pool::tick();
             }
             if crate::request::expired() {
+                ctl.busy_sources.request_deadline.fetch_add(1, Ordering::Relaxed);
                 return Err(libc::EIO);
             }
             if token.progress.load(Ordering::Relaxed) == seen || clock.now().saturating_sub(start) >= STEP_WAIT_MAX {
+                ctl.busy_sources.step_wait.fetch_add(1, Ordering::Relaxed);
                 return Err(libc::EIO);
             }
         }
@@ -999,6 +1005,9 @@ pub(crate) struct FlushCtl {
     pub(crate) skips: AtomicU64,
     pub(crate) errors: AtomicU64,
     pub(crate) busy: AtomicU64,
+    /// The busy-source counters of the `App` (not `busy`: that is the
+    /// flusher busy steps).
+    pub(crate) busy_sources: Arc<storage_engine::BusyCounters>,
     pub(crate) throttled: AtomicU64,
     pub(crate) timeouts: AtomicU64,
     pub(crate) stop_exits: AtomicU64,
@@ -1013,7 +1022,7 @@ pub(crate) struct FlushCtl {
 }
 
 impl FlushCtl {
-    fn new(clock: Arc<dyn storage_engine::Clock>) -> Self {
+    fn new(clock: Arc<dyn storage_engine::Clock>, busy_sources: Arc<storage_engine::BusyCounters>) -> Self {
         FlushCtl {
             flags: sync::Mutex::new(Rank::Short, FlushFlags::default()),
             wake: sync::Condvar::new(),
@@ -1036,6 +1045,7 @@ impl FlushCtl {
             skips: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             busy: AtomicU64::new(0),
+            busy_sources,
             throttled: AtomicU64::new(0),
             timeouts: AtomicU64::new(0),
             stop_exits: AtomicU64::new(0),
@@ -1579,6 +1589,7 @@ impl SliceFsFilesystem {
         let cs = Arc::clone(&content);
         meta.set_pre_root_sync(Arc::new(move || cs.sync().map_err(std::io::Error::other)));
         let clock = content.clock();
+        let busy_sources = content.busy_counters();
         Self {
             meta: Arc::new(meta),
             io,
@@ -1616,7 +1627,7 @@ impl SliceFsFilesystem {
             step_wait_ms: AtomicU64::new(STEP_WAIT.as_millis() as u64),
             store_busy_limit_ms: AtomicU64::new(STORE_BUSY_RETRY_MAX.as_millis() as u64),
             store_busy_retries: AtomicU64::new(0),
-            flush_ctl: Arc::new(FlushCtl::new(clock)),
+            flush_ctl: Arc::new(FlushCtl::new(clock, busy_sources)),
             shut_down: AtomicBool::new(false),
             final_commit_ok: AtomicBool::new(false),
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
@@ -2459,7 +2470,13 @@ impl SliceFsFilesystem {
     /// the job is not run. With no scope it waits as `gate_shared` does. The
     /// FUSE `serve` takes the gate through this.
     pub(crate) fn gate_shared_bounded(&self) -> Result<GateGuard<'_>, i32> {
-        hold_shared_until(&self.commit_gate, crate::request::deadline()).ok_or(libc::EIO)
+        match hold_shared_until(&self.commit_gate, crate::request::deadline()) {
+            Some(guard) => Ok(guard),
+            None => {
+                self.flush_ctl.busy_sources.gate_deadline.fetch_add(1, Ordering::Relaxed);
+                Err(libc::EIO)
+            }
+        }
     }
 
     /// Hold the commit gate exclusively (a commit, the start of a GC), with
@@ -2488,6 +2505,12 @@ impl SliceFsFilesystem {
     /// the busy retries and the pauses of the gate wait read it.
     pub fn clock(&self) -> Arc<dyn storage_engine::Clock> {
         self.content.clock()
+    }
+
+    /// The busy-source counters of this file system: those of the `App` that
+    /// opened its store. For `stats`, tests and the S7 harness.
+    pub fn busy_counters(&self) -> Arc<storage_engine::BusyCounters> {
+        Arc::clone(&self.flush_ctl.busy_sources)
     }
 
     /// All bytes of the content `key` (for tests and tools).
@@ -3133,6 +3156,7 @@ impl SliceFsFilesystem {
             } else {
                 drops += 1;
                 if drops >= STEP_TRIES {
+                    self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
                     return Err(libc::EIO);
                 }
             }
@@ -3851,6 +3875,7 @@ impl SliceFsFilesystem {
                 return Err(libc::EBADF);
             }
             if drops >= STEP_TRIES {
+                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
                 // No other write changes the stream while a step is in flight
                 // (they wait for the token), nor an overlay while a writer is
                 // at the hard cap (CR-01), so only a forced drop (a test
@@ -4036,6 +4061,9 @@ impl SliceFsFilesystem {
         let cap = self.hard_cap();
         while result.is_ok() && !g.retired && matches!(&g.file.write_mode, WriteMode::Overlay(_)) && dirty_cost(&g.file) > cap {
             if drops >= STEP_TRIES {
+                // This count does not fail the write: it returns Ok, and only
+                // `after_err` reports the error.
+                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
                 after_err(&mut g, &format!("the hard cap: {STEP_TRIES} steps in a row were dropped, so the step"), libc::EIO);
                 break;
             }
@@ -5066,6 +5094,7 @@ impl SliceFsFilesystem {
         let mut drops = 0usize;
         loop {
             if drops >= STEP_TRIES {
+                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
                 g.notes.push(format!("[{}][FUSE] setattr size: ino={ino}: {STEP_TRIES} steps in a row were dropped", ts()));
                 return Err(libc::EIO);
             }
@@ -6441,14 +6470,19 @@ mod tests {
         let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let mut g = fs.lock_cell(&cell);
         g.stepping = Some(StepToken::default());
+        let before = fs.busy_counters().snapshot();
+        let by = |n: u64| storage_engine::BusySnapshot { request_deadline: n, ..before };
         {
             let _scope = crate::request::RequestScope::enter(fs.clock(), Duration::ZERO);
             assert_eq!(g.wait_step(), Err(libc::EIO));
+            assert_eq!(fs.busy_counters().snapshot(), by(1), "one exit at the deadline counts one request_deadline");
             g.stepping = Some(StepToken::default());
             assert_eq!(g.wait_step(), Err(libc::EIO), "a new step token does not restart the clock");
+            assert_eq!(fs.busy_counters().snapshot(), by(2));
         }
         g.stepping = None;
         assert_eq!(g.wait_step(), Ok(()), "no step in flight: nothing to wait for");
+        assert_eq!(fs.busy_counters().snapshot(), by(2), "a wait with no step counts nothing");
     }
 
     /// A file system whose content store is on `clock`.
@@ -6469,6 +6503,7 @@ mod tests {
         let manual = storage_engine::ManualClock::new();
         let fs = fs_on(&dir, manual.clone());
         fs.test_set_step_wait(Duration::from_secs(3600));
+        let before = fs.busy_counters().snapshot();
         let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -6498,6 +6533,54 @@ mod tests {
             let r = rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at the deadline of the manual clock");
             assert_eq!(r, Err(libc::EIO));
         });
+        // The deadline check comes first: the exit counts request_deadline, not step_wait.
+        assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { request_deadline: 1, ..before });
+    }
+
+    /// A step that moves its progress in every slice, with no request
+    /// deadline, on a manual clock: slices of 50 s end at 50 s and 100 s with
+    /// progress and no exit. The slice that ends at 150 s is past
+    /// `STEP_WAIT_MAX` (120 s) since the wait began, so the waiter gives EIO and
+    /// counts one `step_wait`, and no other source (review W6).
+    #[test]
+    fn wait_step_ends_at_step_wait_max_and_counts_step_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let fs = fs_on(&dir, manual.clone());
+        let slice = Duration::from_secs(50);
+        fs.test_set_step_wait(slice);
+        let before = fs.busy_counters().snapshot();
+        let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
+        let token = StepToken::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let (fs, cell, manual, token) = (&fs, &cell, &manual, &token);
+            s.spawn(move || {
+                let mut g = fs.lock_cell(cell);
+                g.stepping = Some(token.clone());
+                let r = g.wait_step();
+                g.stepping = None;
+                tx.send(r).unwrap();
+            });
+            for n in 1..=3u32 {
+                // The waiter is in the wait of slice `n` before the step moves
+                // and the clock moves.
+                let end = slice * n;
+                let start = Instant::now();
+                while manual.next_deadline() != Some(end) {
+                    assert!(start.elapsed() < Duration::from_secs(5), "the step waiter is not in slice {n} on the manual clock");
+                    std::thread::yield_now();
+                }
+                token.progress.fetch_add(1, Ordering::Relaxed);
+                manual.advance(slice);
+                if n < 3 {
+                    assert_eq!(fs.busy_counters().snapshot(), before, "slice {n} had progress and 120 s are not over: no exit, no count");
+                }
+            }
+            let r = rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at STEP_WAIT_MAX");
+            assert_eq!(r, Err(libc::EIO));
+        });
+        assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { step_wait: before.step_wait + 1, ..before });
     }
 
     /// With the gate held exclusive by another thread, a reader in a scope
@@ -6506,6 +6589,7 @@ mod tests {
     #[test]
     fn the_gate_wait_ends_at_the_request_deadline() {
         let (fs, _dir) = fresh_fs();
+        let before = fs.busy_counters().snapshot();
         let held = std::sync::Barrier::new(2);
         let release = std::sync::Barrier::new(2);
         std::thread::scope(|sc| {
@@ -6522,7 +6606,12 @@ mod tests {
             }
             release.wait();
         });
+        let failed = fs.busy_counters().snapshot();
+        assert_eq!(failed.gate_deadline, before.gate_deadline + 1, "the failed wait counts once");
         assert!(fs.gate_shared_bounded().is_ok(), "no scope, the gate is free");
+        let after = fs.busy_counters().snapshot();
+        assert_eq!(after, failed, "a wait that ends with the gate counts nothing");
+        assert_eq!(after, storage_engine::BusySnapshot { gate_deadline: 1, ..Default::default() }, "no other source counted");
     }
 
     #[test]
@@ -8502,7 +8591,7 @@ mod loom_tests {
     /// `wait_for` never times out anyway. So a lost wakeup shows as a
     /// deadlock report, not as a slow pass (RESEARCH Pitfall 4).
     fn model_ctl() -> Arc<FlushCtl> {
-        let ctl = FlushCtl::new(Arc::new(storage_engine::SystemClock::default()));
+        let ctl = FlushCtl::new(Arc::new(storage_engine::SystemClock::default()), Arc::new(storage_engine::BusyCounters::default()));
         ctl.throttle_wait_ms.store(3_600_000, Ordering::Relaxed);
         ctl.pass_ms.store(3_600_000, Ordering::Relaxed);
         ctl.running.store(true, Ordering::Release);

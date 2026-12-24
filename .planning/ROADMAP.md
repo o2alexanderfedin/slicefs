@@ -292,7 +292,7 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 
 **Milestone Goal:** Under heavy load or a busy store, a write, a release, a write-log replay and a commit wait while the store makes progress, or succeed. They do not return EIO or `Busy` only because of contention or a slow store. A wait ends with an error only when the store makes no progress for the stall limit (default 60 s), so no call hangs forever. Each fix has a test on virtual time that fails before the fix. No timeout is raised and no retry is added to hide a cause.
 
-- [ ] **Phase 67: Evidence, counters and red tests** - every source of EIO or `Busy` on the write path counts itself; one S7 run on current code names each cause (#170)
+- [x] **Phase 67: Evidence, counters and red tests** - every source of EIO or `Busy` on the write path counts itself; one S7 run on current code names each cause (#170) (completed 2026-12-24)
 - [ ] **Phase 68: Stall primitive and progress sources** - one no-progress detector, one store-wide progress count, `stall_limit` in `Config`, a stop flag
 - [ ] **Phase 69: Patient waiters in the mount** - step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (#655, #422 wait cases)
 - [ ] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit
@@ -306,11 +306,23 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 **Depends on**: Nothing (first phase of v2.10; v2.9 ended at Phase 66)
 **Requirements**: EVID-01, EVID-02, EVID-03, EVID-04
 **Success Criteria** (what must be TRUE):
-  1. `slicefs stats` shows an always-on counter for each of the six sources of EIO or `Busy` on the write, flusher, release, replay and commit paths: slot wait, step wait, step tries, request deadline, gate deadline and parked-queue space. A test on virtual time forces each source once and sees its counter go up by one (EVID-01).
+  1. `slicefs stats` shows an always-on counter for each of the seven sources of EIO or `Busy` on the write, flusher, release, replay and commit paths: slot wait, step wait, step tries, request deadline, gate deadline, parked-queue space and the 60 s busy limit (`busy_limit`). A test on virtual time forces each source once and sees its counter go up by one (EVID-01).
   2. One S7 run on current code (seed `1795492903707110156`, 4 writers x 2 GiB, flusher on, Docker Linux) is recorded in `.planning/debug/170-eio-under-load.md` with its stderr and counters. It names the source of each EIO and each flusher error (or says that none was seen), and it splits the time of the slowest commit into gate, cut and finish (`cs.sync`, journal sync, `commit_branch`) (EVID-02).
   3. A test makes the final release of a write-log replay meet a busy store and shows whether data is lost after the next mount. The result is recorded; if data is lost, a separate bug issue is open (EVID-03).
   4. A test makes a manifest-page put meet a busy store and shows whether a ZERO digest is installed. The result is recorded; if it is installed, a separate bug issue is open (EVID-04).
-**Plans**: TBD
+**Plans**: 5/5 plans complete
+
+Plans:
+**Wave 1**
+- [x] 67-01-PLAN.md — tracer: `BusyCounters` through `App`, ctl `stats` op, `slicefs stats` live section and `--json` `live` (wave 1)
+- [x] 67-02-PLAN.md — EVID-03 confirmed; EVID-04 ZERO-digest red test, owner gate if red (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 67-03-PLAN.md — count sites: slot wait, step wait, step tries, request deadline in the step wait (wave 2)
+- [x] 67-04-PLAN.md — count sites: parked-queue space, busy-retry deadline, `busy_limit`; mount park wiring (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 67-05-PLAN.md — EVID-02: S7 prints, commit finish split, the run and the record (wave 3)
 
 ### Phase 68: Stall primitive and progress sources
 

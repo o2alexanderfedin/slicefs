@@ -204,13 +204,32 @@ impl JournalLog {
         // objects. If nothing follows the cut, publishing their head is
         // the durability fence. Relogged extents and any other suffix
         // still take the full WAL path before changing the head.
+        let started = std::time::Instant::now();
         self.drain()?;
-        if cut.old_failed || self.is_failed() || !self.log.checkpoint_covers(cut.last) {
+        let drain_ms = started.elapsed().as_millis();
+        let journal_sync_ms = if cut.old_failed || self.is_failed() || !self.log.checkpoint_covers(cut.last) {
+            let t = std::time::Instant::now();
             self.sync()?;
-        }
+            t.elapsed().as_millis().to_string()
+        } else {
+            "skipped".to_string()
+        };
         assert_none_at_least(Rank::Store);
+        let t = std::time::Instant::now();
         cs.commit_branch(&self.log, head, crate::kinds::K_COMMIT, note, cut.last)
             .map(drop)
-            .map_err(|e| WalError::Io(io::Error::other(e.to_string())))
+            .map_err(|e| WalError::Io(io::Error::other(e.to_string())))?;
+        // The head split of a commit for the S7 record (EVID-02); prints only
+        // when `LOG_SYNCS` is on (the mount daemon and S7).
+        if chunk_store::LOG_SYNCS.load(Ordering::Relaxed) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            eprintln!(
+                "[t={}.{:03}][commit-head] drain_ms={drain_ms} journal_sync_ms={journal_sync_ms} commit_branch_ms={}",
+                now.as_secs(),
+                now.subsec_millis(),
+                t.elapsed().as_millis()
+            );
+        }
+        Ok(())
     }
 }

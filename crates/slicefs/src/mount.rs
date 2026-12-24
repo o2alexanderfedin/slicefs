@@ -2821,7 +2821,7 @@ fn serve_root(started: &mut Started, mountpoint: &Path, n_workers: usize, sessio
                 .map_err(|e| std::io::Error::other(format!("cannot start {n_workers} request workers: {e}")))
                 .and_then(|pool| {
                     let progress = pool.as_ref().map_or_else(Default::default, crate::pool::Pool::progress);
-                    crate::retry::RetryPark::start(progress, started.fs.clock())
+                    crate::retry::RetryPark::start_for_fs(progress, &started.fs)
                         .map(|park| (pool, park))
                         .map_err(|e| std::io::Error::other(format!("cannot start the request retry thread: {e}")))
                 });

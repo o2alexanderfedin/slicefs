@@ -42,7 +42,7 @@ impl StoreOpener for App {
     /// 2. Connects (the backend makes the packs, the values and the scratch
     ///    folder).
     /// 3. Sets the clock, the `Tuning`, the codecs (the zstd contexts), the
-    ///    read buffers and the sibling set of the location (one for each
+    ///    read buffers, the busy-source counters and the sibling set of the location (one for each
     ///    location, see [`crate::AppBuilder::share_dedup`]) of this `App`;
     ///    with `front`, calls
     ///    `ChunkStore::prepare` (hash, sizes of the profile, zstd level).
@@ -63,6 +63,7 @@ impl StoreOpener for App {
         store.t = self.tuning().clone();
         store.codecs = self.codecs();
         store.buffers = self.buffers();
+        store.busy = self.busy_counters();
         store.siblings = self.siblings(at);
         if let Some(front) = &mode.front {
             store = ChunkStore::prepare(store, front).map_err(io::Error::other)?;
@@ -105,6 +106,20 @@ mod tests {
         assert!(journal.starts_with(&local));
         assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 1);
         lock.remove();
+    }
+
+    /// All roots of one store process open through one `App`: each store has
+    /// the counters of that `App`.
+    #[test]
+    fn every_store_of_an_app_shares_its_busy_counters() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = App::builder(Config::default()).build().unwrap();
+        let one = a.open_store(&Location::Dir(dir.path().join("one")), &OpenMode::bare()).unwrap();
+        let two = a.open_store(&Location::Dir(dir.path().join("two")), &OpenMode::bare()).unwrap();
+        assert!(Arc::ptr_eq(&one.busy, &a.busy_counters()));
+        assert!(Arc::ptr_eq(&two.busy, &a.busy_counters()));
+        let other = App::builder(Config::default()).build().unwrap();
+        assert!(!Arc::ptr_eq(&one.busy, &other.busy_counters()));
     }
 
     #[test]

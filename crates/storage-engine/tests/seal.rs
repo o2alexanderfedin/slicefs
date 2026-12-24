@@ -10,7 +10,7 @@ use storage::mem_shared::{MemShared, Switch};
 use storage::{ErrorKind, PackName, SharedPacks, StoreError};
 use storage_engine::conformance::node;
 use storage_engine::{
-    Clock, Error, InScope, ManualClock, ObjectId, Reader, Store, Tuning, Writer, key_of,
+    BusySnapshot, Clock, Error, InScope, ManualClock, ObjectId, Reader, Store, Tuning, Writer, key_of,
     read_table,
 };
 
@@ -375,12 +375,16 @@ fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
         }));
         wait_held(&m, 2);
         w.put(&data[5]).unwrap();
+        // EVID-01: no busy source has counted yet.
+        assert_eq!(s.busy.snapshot(), BusySnapshot::default());
         let start = manual.now();
         let step = Duration::from_millis(10);
         // A drive can pass a deadline by up to one step: the limit is
         // `slot_wait` and a few steps.
         let err = manual.drive(step, wait + 5 * step, || w.put(&data[6])).unwrap_err();
         assert!(matches!(err, Error::Busy(d) if d == wait), "{err:?}");
+        // One `Busy` from a full set of slots counts once, in `slot_wait` only.
+        assert_eq!(s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
         let waited = manual.now() - start;
         assert!(waited >= wait, "the clock moved {waited:?}");
         m.hold_writes(false);
@@ -389,6 +393,8 @@ fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
     });
     let id = w.put(&data[6]).unwrap();
     assert_eq!(w.get(&id).unwrap(), data[6]);
+    // The put that works after the uploads end adds nothing.
+    assert_eq!(s.busy.snapshot().slot_wait, 1);
     w.flush().unwrap();
     for d in &data {
         assert_eq!(&w.get(&storage_engine::object_id(d)).unwrap(), d);

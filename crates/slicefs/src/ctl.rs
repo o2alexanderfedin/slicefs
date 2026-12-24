@@ -153,6 +153,11 @@ pub(crate) enum Op {
         #[serde(default)]
         mnt_ns: Option<String>,
     },
+    /// `slicefs stats` (EVID-01): read the busy-source counters of the store
+    /// process. No gate and no change of the file system; the answer is
+    /// [`Reply::Stats`]. Wire form: `"op":"stats"`; the schema stays 1 (an
+    /// older store process answers that the request does not parse).
+    Stats,
 }
 
 /// One value of the whole store in an [`Op::Mount`] (D3 of Phase 60): the
@@ -230,6 +235,8 @@ pub(crate) enum Reply {
     /// The result of [`Op::Mount`]: the ID of the mount (32 hex, the ID of
     /// its files in `ctl/`) and the lines of its start.
     Mounted { mount_id: String, lines: Vec<Line> },
+    /// The result of [`Op::Stats`]: the live counters of the store process.
+    Stats { live: crate::stats::LiveStats },
 }
 
 /// The result of a request.
@@ -537,6 +544,7 @@ pub(crate) fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &Slice
         // This server serves one session (a program that embeds SliceFS
         // through `start()` serves its own): it adds no mount.
         Op::Mount { .. } => (Err(no_more_mounts(store)), Vec::new()),
+        Op::Stats => (Ok(Reply::Stats { live: crate::stats::LiveStats::of(&fs.busy_counters()) }), Vec::new()),
     }
 }
 
@@ -1771,13 +1779,32 @@ fn no_store_process(store: &Path, e: Box<dyn Error>) -> Box<dyn Error> {
     e
 }
 
+/// True when `e` is the answer of a store process that does not know the
+/// request: the parse error of `read_request` (`request <id> does not parse:
+/// ...`). The one test of this text, for [`older_release`] and for `stats`.
+pub(crate) fn is_unknown_op(e: &dyn Error) -> bool {
+    let text = e.to_string();
+    text.starts_with("request ") && text.contains(" does not parse:")
+}
+
+/// The error that the server gives for a request with an op that it does not
+/// know: the real `read_request` reads a request file with an unknown op. For
+/// the tests of [`is_unknown_op`] and of `stats`.
+#[cfg(test)]
+pub(crate) fn unknown_op_error_for_test() -> Box<dyn Error> {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let id = RefId::new_v7(1_700_000_000_001, [1; 10]);
+    let path = tmp.path().join(format!("{id}.running"));
+    std::fs::write(&path, format!(r#"{{"schema":1,"id":"{id}","op":"unknown_op"}}"#)).unwrap();
+    read_request(&path, &id).unwrap_err().into()
+}
+
 /// PD-14 (D2 of Phase 60): a store process of SliceFS 2.7 or older does not
 /// know the request `mount`; its answer is the parse error of its
 /// `read_request` (`request <id> does not parse: ...`). Such an error becomes
 /// a text that says so; another error stays as it is.
 fn older_release(store: &Path, e: Box<dyn Error>) -> Box<dyn Error> {
-    let text = e.to_string();
-    if text.starts_with("request ") && text.contains(" does not parse:") {
+    if is_unknown_op(&*e) {
         return format!(
             "the running store process of {} is an older SliceFS release; it cannot add a mount. Unmount its mount, then mount again with this release",
             store.display()
@@ -1801,6 +1828,34 @@ impl std::fmt::Display for Gone {
 
 impl Error for Gone {}
 
+#[cfg(test)]
+impl Gone {
+    /// An error with the text `text`, for the tests of the callers.
+    pub(crate) fn new(text: &str) -> Gone {
+        Gone(text.to_owned())
+    }
+}
+
+/// The error of [`send_within`] when the poll count ran out with no answer.
+#[derive(Debug)]
+pub(crate) struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for NoAnswer {}
+
+#[cfg(test)]
+impl NoAnswer {
+    /// An error with the text `text`, for the tests of the callers.
+    pub(crate) fn new(text: &str) -> NoAnswer {
+        NoAnswer(text.to_owned())
+    }
+}
+
 /// Send `op` to the mount of `store` and wait for the answer, with no time
 /// limit. When the server lock goes free first, the mount ended: the error
 /// names the request file. When none of the files of the request (`.req`,
@@ -1811,6 +1866,16 @@ impl Error for Gone {}
 /// Ctrl-C ends the client and leaves the request; the next mount start
 /// removes it.
 pub(crate) fn send(places: &impl HostPlaces, store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn Error>> {
+    send_within(places, store, op, None)
+}
+
+/// [`send`] with a bound: `max_polls` is the number of polls of [`POLL`]
+/// after which the client gives up (`None`: no bound). The bound is a poll
+/// count, not a clock read. At the end the client removes its request file
+/// when the server did not claim it, and the error is a [`NoAnswer`]. A
+/// request that the server already claimed leaves its reply, which the next
+/// mount start removes, as for a client that Ctrl-C ended.
+pub(crate) fn send_within(places: &impl HostPlaces, store: &Path, op: Op, max_polls: Option<u32>) -> Result<(Reply, Vec<String>), Box<dyn Error>> {
     let dir = ctl_dir_in(places, store)?;
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let id = RefId::new_v7(ms, crate::content::random_bytes::<10>()?);
@@ -1840,6 +1905,7 @@ pub(crate) fn send(places: &impl HostPlaces, store: &Path, op: Op) -> Result<(Re
             req.display()
         ))))
     };
+    let mut polls = 0u32;
     loop {
         if let Some(answer) = take_response(&res, &id)? {
             return answer;
@@ -1856,11 +1922,37 @@ pub(crate) fn send(places: &impl HostPlaces, store: &Path, op: Op) -> Result<(Re
         if !req.exists() && !running.exists() && !res.exists() {
             return files_gone();
         }
+        if max_polls.is_some_and(|max| polls >= max) {
+            give_up_request(&req, &res)?;
+            return Err(Box::new(NoAnswer(format!(
+                "the mount of {} did not answer request {} in {polls} polls of {} ms; the request file is removed",
+                store.display(),
+                req.display(),
+                POLL.as_millis()
+            ))));
+        }
+        polls += 1;
         std::thread::sleep(POLL);
     }
 }
 
-/// The answer type of [`send`].
+/// The end of a request that the client gives up: remove the request file if
+/// the server did not claim it (the server may have claimed it just now: no
+/// error then), and a reply that the server wrote after the last poll (the
+/// client reads no more). A reply that the server writes after this stays in
+/// `ctl/`; the next mount start removes it. The client does not wait for it.
+fn give_up_request(req: &Path, res: &Path) -> Result<(), Box<dyn Error>> {
+    match std::fs::remove_file(req) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    // Best effort: a missing file is the usual case; the reply is not needed.
+    let _ = std::fs::remove_file(res);
+    Ok(())
+}
+
+/// The answer type of [`send_within`].
 type Answer = Result<(Reply, Vec<String>), Box<dyn Error>>;
 
 /// Read and remove the response `path` of `id` (`None`: not there yet).
@@ -1969,6 +2061,28 @@ mod tests {
         serve_once(&dir, || false, at_once(|_| panic!("no request may run")));
         assert_eq!(listing(&dir), before, "nothing was claimed or written");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), body(&id(9)), "the target of the link is unchanged");
+    }
+
+    /// The error that `read_request` gives for an op it does not know (the
+    /// text that a store process of an older release gives for a new op) is
+    /// the one that `is_unknown_op` finds; another error is not (review W3).
+    #[test]
+    fn is_unknown_op_matches_the_error_of_read_request() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let over = id(2);
+        let path = tmp.path().join(format!("{over}.running"));
+        let e = unknown_op_error_for_test();
+        assert!(is_unknown_op(&*e), "{e}");
+        // Other errors of the same function are not it.
+        let schema = id(3);
+        std::fs::write(&path, format!(r#"{{"schema":2,"id":"{schema}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)).unwrap();
+        let e: Box<dyn Error> = read_request(&path, &schema).unwrap_err().into();
+        assert!(!is_unknown_op(&*e), "{e}");
+        File::create(&path).unwrap().set_len(MAX_BODY + 1).unwrap();
+        let e: Box<dyn Error> = read_request(&path, &over).unwrap_err().into();
+        assert!(!is_unknown_op(&*e), "{e}");
+        let e: Box<dyn Error> = "the reply to request x does not parse: bad".into();
+        assert!(!is_unknown_op(&*e), "the error of the client reading a reply is not it");
     }
 
     /// T-35-08: a body over `MAX_BODY`, bad JSON and an unknown schema each
@@ -2169,6 +2283,43 @@ mod tests {
     /// The names in `ctl` that end with `ext`.
     fn with_ext(ctl: &Path, ext: &str) -> usize {
         listing(ctl).iter().filter(|(n, _)| n.ends_with(ext)).count()
+    }
+
+    /// EVID-01, T-67-01: with a live server lock and no server thread,
+    /// `send_within` with no poll gives up at once with a `NoAnswer` and
+    /// removes its request file. The op `stats` has the wire form
+    /// `"op":"stats"` and parses back.
+    #[test]
+    fn send_within_gives_up_after_its_polls_and_removes_the_request() {
+        let (tmp, ctl, lock) = held_server();
+        let err = send_within(&app(), tmp.path(), Op::Stats, Some(0)).expect_err("no server thread answers");
+        assert!(err.is::<NoAnswer>(), "the error is a NoAnswer: {err}");
+        assert_eq!(with_ext(&ctl, ".req"), 0, "the unclaimed request file is removed");
+        assert_eq!(listing(&ctl), vec![(SERVER_LOCK.to_owned(), false)]);
+        let req = Request { schema: SCHEMA, id: id(3).to_string(), op: Op::Stats };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["op"], "stats");
+        assert_eq!(serde_json::from_value::<Request>(v).unwrap().op, Op::Stats);
+        drop(lock);
+    }
+
+    /// A client that gives up removes its unclaimed request and a reply that
+    /// came after its last poll; a missing file is no error; a claimed
+    /// request (`.running`) is left to the server (review W4).
+    #[test]
+    fn giving_up_removes_the_request_and_a_late_reply_of_its_own_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let (mine, other) = (id(1), id(2));
+        let (req, res) = (dir.join(format!("{mine}.req")), dir.join(format!("{mine}.res")));
+        std::fs::write(&req, b"x").unwrap();
+        std::fs::write(&res, b"x").unwrap();
+        std::fs::write(dir.join(format!("{other}.res")), b"x").unwrap();
+        std::fs::write(dir.join(format!("{mine}.running")), b"x").unwrap();
+        give_up_request(&req, &res).unwrap();
+        assert_eq!(listing(dir), vec![(format!("{mine}.running"), false), (format!("{other}.res"), false)], "only the running request of the server and the reply of another request stay");
+        // Nothing left to remove: no error.
+        give_up_request(&req, &res).unwrap();
     }
 
     /// PD-04: a handler that keeps the `Responder` answers later. The request

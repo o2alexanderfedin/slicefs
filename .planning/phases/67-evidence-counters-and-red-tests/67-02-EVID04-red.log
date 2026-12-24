@@ -1,0 +1,20 @@
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s
+     Running tests/store_busy_tests.rs (target/debug/deps/store_busy_tests-e9162a08a5c26fb8)
+
+running 1 test
+EVID-04: flush Ok, took 150ms of the clock, digest zero: true, busy retries of the flush: 0, held writes: 0
+
+thread 'a_busy_manifest_page_put_installs_no_zero_digest' (75978591) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:528:5:
+EVID-04 RED: a busy manifest-page put installed a ZERO digest (flush Ok, took 150ms)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test a_busy_manifest_page_put_installs_no_zero_digest ... FAILED
+
+failures:
+
+failures:
+    a_busy_manifest_page_put_installs_no_zero_digest
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.21s
+
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
