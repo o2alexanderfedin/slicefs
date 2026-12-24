@@ -387,6 +387,34 @@ pub(crate) fn run_within(programs: &[Program], mountpoint: &Path, left: &dyn Fn(
     false
 }
 
+/// The forced unmount of the step after the limit of a signal stop on macOS
+/// (#786): the `unmount` system call with `MNT_FORCE` on its own thread,
+/// with the time that `left` gives. True when the call returned 0 in time.
+/// The kernel does the unmount in the call, so the result says what
+/// happened. `diskutil unmount force` only queues the unmount at
+/// `diskarbitrationd`: killed at its cap, its unmount still ran up to 10 s
+/// later, after the process had ended. A call that does not return in time
+/// gives false; its thread ends when the call returns.
+#[cfg(target_os = "macos")]
+pub(crate) fn force_call_within(mountpoint: &Path, left: &dyn Fn() -> Duration) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let cap = left();
+    if cap.is_zero() {
+        return false;
+    }
+    let Ok(path) = std::ffi::CString::new(mountpoint.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new().name("slicefs-force-unmount".into()).spawn(move || {
+        // SAFETY: `path` is a NUL-terminated string that lives for the call;
+        // `unmount` reads it and takes an integer of flags.
+        let r = unsafe { libc::unmount(path.as_ptr(), libc::MNT_FORCE) };
+        let _ = tx.send(r == 0);
+    });
+    started.is_ok() && rx.recv_timeout(cap).unwrap_or(false)
+}
+
 // ── Wait for the daemon ───────────────────────────────────────────────────────
 
 /// How long `unmount` waits for the daemon to exit after the unmount.
@@ -1312,6 +1340,19 @@ mod tests {
         host.kill().unwrap();
         host.wait().unwrap();
         drop(held);
+    }
+
+    /// #786: the forced unmount call gives false with no time left (it
+    /// makes no call), and false for a folder that is not a mount point (the
+    /// kernel refuses it; the folder stays).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_forced_unmount_call_fails_with_no_time_or_no_mount() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(!force_call_within(dir.path(), &|| Duration::ZERO));
+        assert!(!force_call_within(dir.path(), &|| Duration::from_secs(5)));
+        assert!(!force_call_within(Path::new("/no/such/slicefs/mount"), &|| Duration::from_secs(5)));
+        assert!(dir.path().is_dir());
     }
 
     /// WR-03 of the Phase 61 review: a command that does not end within the

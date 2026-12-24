@@ -1989,7 +1989,9 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
             let (m1, m2) = (Arc::clone(&memories), memories);
             let ops = crate::store_host::StopOps {
                 unmount: Arc::new(move |mp, left| m1.with(mp, |m| unmount_or_gone_within(mp, left, m, &StopEnv::real()))),
-                force: Arc::new(move |mp, left| m2.with(mp, |m| force_after_limit(mp, left, m, &StopEnv::real()))),
+                force: Arc::new(move |mp, left| {
+                    m2.with(mp, |m| force_after_limit(mp, left, m, &StopEnv::real()));
+                }),
                 late: Arc::new(move |mp| eprintln!("{}", crate::signals::late_text(sig, mp, limit))),
             };
             let times = crate::store_host::StopTimes::with_limit(limit);
@@ -2115,8 +2117,14 @@ impl StopMemories {
 struct StopEnv<'a> {
     /// The soft unmount ([`crate::unmount::SOFT_PROGRAMS`]).
     soft: &'a [crate::unmount::Program],
-    /// The step after the limit ([`crate::unmount::FORCE_PROGRAMS`]).
-    force: &'a [crate::unmount::Program],
+    /// The forced unmount of the step after the limit, within the time that
+    /// `left` gives; true when it worked. Linux: the lazy unmount programs
+    /// ([`crate::unmount::FORCE_PROGRAMS`]). macOS: the `unmount` system call
+    /// with `MNT_FORCE` ([`crate::unmount::force_call_within`]), not
+    /// `diskutil`: `diskutil` only queues the unmount at `diskarbitrationd`,
+    /// and when it is killed at its cap the queued unmount still runs, up
+    /// to 10 s later, after the end of the process (#786).
+    force: &'a ForceCall<'a>,
     /// The kernel tables of the gone check.
     #[cfg(target_os = "macos")]
     tables: &'a dyn crate::fuset_watch::MountTables,
@@ -2126,16 +2134,27 @@ struct StopEnv<'a> {
     end_server: &'a dyn Fn(&Path),
 }
 
+/// [`StopEnv::force`].
+type ForceCall<'a> = dyn Fn(&Path, &crate::store_host::Left<'_>) -> bool + Sync + 'a;
+
 impl StopEnv<'static> {
     /// The real programs, tables and end of the server.
     fn real() -> Self {
+        #[cfg(not(target_os = "macos"))]
+        fn force(mp: &Path, left: &crate::store_host::Left<'_>) -> bool {
+            crate::unmount::run_within(crate::unmount::FORCE_PROGRAMS, mp, left)
+        }
+        #[cfg(target_os = "macos")]
+        fn force(mp: &Path, left: &crate::store_host::Left<'_>) -> bool {
+            crate::unmount::force_call_within(mp, left)
+        }
         #[cfg(target_os = "macos")]
         fn end_server(mp: &Path) {
             crate::fuset_watch::end_own_server(mp, "did not unmount after the limit");
         }
         StopEnv {
             soft: crate::unmount::SOFT_PROGRAMS,
-            force: crate::unmount::FORCE_PROGRAMS,
+            force: &force,
             #[cfg(target_os = "macos")]
             tables: &crate::fuset_watch::KernelTables,
             #[cfg(target_os = "macos")]
@@ -2177,15 +2196,30 @@ fn is_gone(mp: &Path, memory: &mut StopMemory, env: &StopEnv<'_>) -> bool {
 /// volume is not gone after it (also when the tables cannot tell: WR-01 of
 /// the review), the end of the FUSE-T server of this mount point here, so
 /// the channel reaches EOF, the session ends, and destroy makes the final
-/// commit.
-fn force_after_limit(mp: &Path, left: &crate::store_host::Left<'_>, memory: &mut StopMemory, env: &StopEnv<'_>) {
-    let _forced = crate::unmount::run_within(env.force, mp, left);
+/// commit. Then the forced unmount again: a volume whose server has ended
+/// stays mounted until something unmounts it (#786). Returns true when the
+/// volume is gone. On macOS, false prints a line that names the mount point.
+fn force_after_limit(mp: &Path, left: &crate::store_host::Left<'_>, memory: &mut StopMemory, env: &StopEnv<'_>) -> bool {
+    let forced = (env.force)(mp, left);
     #[cfg(target_os = "macos")]
-    if !is_gone(mp, memory, env) {
+    {
+        let _ = forced;
+        if is_gone(mp, memory, env) {
+            return true;
+        }
         (env.end_server)(mp);
+        let _ = (env.force)(mp, left);
+        let gone = is_gone(mp, memory, env);
+        if !gone {
+            eprintln!("[{}] {} is still mounted after the forced unmount and the end of its FUSE-T server; remove it with: umount -f <mount point>", ts(), crate::roots::printable(&mp.to_string_lossy()));
+        }
+        gone
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = (memory, env);
+    {
+        let _ = (memory, env);
+        forced
+    }
 }
 
 /// The role of a `slicefs mount` (D1, PD-06 and PD-13 of Phase 60).
@@ -2898,13 +2932,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     type Ends = Mutex<Vec<std::path::PathBuf>>;
 
-    /// A stop env with the programs `soft` and `force` (harmless ones:
-    /// `true`, `false`; IN-04 of the Phase 64 review) and, on macOS, the
-    /// fake tables and the recording end of the server.
+    /// A stop env with the soft programs `soft` (harmless ones: `true`,
+    /// `false`; IN-04 of the Phase 64 review), the fake forced unmount
+    /// `force` and, on macOS, the fake tables and the recording end of the
+    /// server.
     fn test_env<'a>(
         soft: &'a [crate::unmount::Program],
-        force: &'a [crate::unmount::Program],
-        #[cfg(target_os = "macos")] tables: &'a crate::fuset_watch::tests::FakeTables,
+        force: &'a ForceCall<'a>,
+        #[cfg(target_os = "macos")] tables: &'a dyn crate::fuset_watch::MountTables,
         #[cfg(target_os = "macos")] end_server: &'a dyn Fn(&Path),
     ) -> StopEnv<'a> {
         StopEnv {
@@ -2933,7 +2968,7 @@ mod tests {
         let end = |mp: &Path| ends.lock().unwrap().push(mp.to_path_buf());
         let env = test_env(
             fails,
-            fails,
+            &|_: &Path, _: &crate::store_host::Left<'_>| false,
             #[cfg(target_os = "macos")]
             &tables,
             #[cfg(target_os = "macos")]
@@ -2942,14 +2977,17 @@ mod tests {
         let mut memory = StopMemory::default();
         assert!(unmount_or_gone_within(dir.path(), &ample, &mut memory, &env));
         assert!(unmount_or_gone_within(dir.path(), &|| Duration::ZERO, &mut memory, &env));
-        force_after_limit(dir.path(), &ample, &mut memory, &env);
+        #[cfg(target_os = "macos")]
+        assert!(force_after_limit(dir.path(), &ample, &mut memory, &env), "a gone mount");
+        #[cfg(not(target_os = "macos"))]
+        let _ = force_after_limit(dir.path(), &ample, &mut memory, &env);
         #[cfg(target_os = "macos")]
         assert!(ends.lock().unwrap().is_empty(), "no server is ended for a gone mount");
         assert!(dir.path().is_dir(), "the folder stays");
         let works: &[crate::unmount::Program] = &[("true", &[])];
         let env = test_env(
             works,
-            works,
+            &|_: &Path, _: &crate::store_host::Left<'_>| true,
             #[cfg(target_os = "macos")]
             &tables,
             #[cfg(target_os = "macos")]
@@ -2976,24 +3014,92 @@ mod tests {
             (Some(hidden.clone()), Some(vec![other, id])),
             (Some(hidden.clone()), None),
             (Some(hidden.clone()), Some(vec![other, id])),
+            (Some(hidden.clone()), Some(vec![other, id])),
+            (Some(hidden.clone()), None),
             (Some(hidden.clone()), None),
             (Some(hidden), Some(vec![other])),
         ]);
         let ends = Ends::default();
         let end = |mp: &Path| ends.lock().unwrap().push(mp.to_path_buf());
         let fails: &[crate::unmount::Program] = &[("false", &[])];
-        let env = test_env(fails, fails, &tables, &end);
+        let env = test_env(fails, &|_: &Path, _: &crate::store_host::Left<'_>| false, &tables, &end);
         let ample = || Duration::from_secs(30);
         let memory = StopMemories::default();
         assert!(!memory.with(mp, |m| unmount_or_gone_within(mp, &ample, m, &env)), "hidden, its id is listed: busy");
         assert!(!memory.with(mp, |m| unmount_or_gone_within(mp, &ample, m, &env)), "no kernel list: busy");
-        memory.with(mp, |m| force_after_limit(mp, &ample, m, &env));
+        assert!(!memory.with(mp, |m| force_after_limit(mp, &ample, m, &env)), "the id stays listed: not gone");
         assert_eq!(*ends.lock().unwrap(), vec![mp.to_path_buf()], "the force step ends the server of the busy volume");
-        memory.with(mp, |m| force_after_limit(mp, &ample, m, &env));
+        assert!(!memory.with(mp, |m| force_after_limit(mp, &ample, m, &env)), "no kernel list: not gone");
         assert_eq!(ends.lock().unwrap().len(), 2, "no kernel list: the force step ends the server too");
         assert!(memory.with(mp, |m| unmount_or_gone_within(mp, &ample, m, &env)), "the id is gone from the list: gone");
-        // The table read before the first unmount, and one read for each check.
-        assert_eq!(tables.table_reads.load(std::sync::atomic::Ordering::SeqCst), 6);
+        // The table read before the first unmount, one read for each check,
+        // and two checks in each force step (before and after the end of
+        // the server).
+        assert_eq!(tables.table_reads.load(std::sync::atomic::Ordering::SeqCst), 8);
+    }
+
+    /// A volume of the fake kernel of [`a_busy_volume_is_gone_after_the_force_step`]:
+    /// it is mounted until a forced unmount comes when its server has ended.
+    #[cfg(target_os = "macos")]
+    struct DeadServerVolume {
+        mp: std::path::PathBuf,
+        mounted: std::sync::atomic::AtomicBool,
+        server: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl crate::fuset_watch::MountTables for DeadServerVolume {
+        fn table(&self) -> Option<crate::fuset_watch::MountTable> {
+            let mut t = vec![(b"/".to_vec(), [1, 2])];
+            if self.mounted.load(std::sync::atomic::Ordering::SeqCst) {
+                t.push((self.mp.as_os_str().as_encoded_bytes().to_vec(), [7, 9]));
+            }
+            Some(t)
+        }
+        fn ids(&self) -> Option<Vec<crate::fuset_watch::Fsid>> {
+            let mut ids = vec![[1, 2]];
+            if self.mounted.load(std::sync::atomic::Ordering::SeqCst) {
+                ids.push([7, 9]);
+            }
+            Some(ids)
+        }
+    }
+
+    /// #786 (macOS): the forced unmount after the limit did not work in its
+    /// time (on CI `diskutil unmount force` was killed at its cap), so the
+    /// step ends the FUSE-T server. A volume whose server has ended stays
+    /// mounted until something unmounts it: the step forces the unmount
+    /// again, and the volume is gone before the process can end.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_busy_volume_is_gone_after_the_force_step() {
+        let mp = Path::new("/private/tmp/slicefs-stop-test-786");
+        let volume = DeadServerVolume { mp: mp.to_path_buf(), mounted: true.into(), server: true.into() };
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let force = |_: &Path, _: &crate::store_host::Left<'_>| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // A busy volume with a live server: the forced unmount does not
+            // end in time. With no server, it works.
+            let works = !volume.server.load(std::sync::atomic::Ordering::SeqCst);
+            if works {
+                volume.mounted.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            works
+        };
+        let ends = Ends::default();
+        let end = |p: &Path| {
+            ends.lock().unwrap().push(p.to_path_buf());
+            volume.server.store(false, std::sync::atomic::Ordering::SeqCst);
+        };
+        let fails: &[crate::unmount::Program] = &[("false", &[])];
+        let env = test_env(fails, &force, &volume, &end);
+        let ample = || Duration::from_secs(30);
+        let mut memory = StopMemory::default();
+        assert!(!unmount_or_gone_within(mp, &ample, &mut memory, &env), "busy");
+        assert!(force_after_limit(mp, &ample, &mut memory, &env), "the volume is gone after the force step");
+        assert!(!volume.mounted.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(*ends.lock().unwrap(), vec![mp.to_path_buf()], "its server was ended once");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "a forced unmount before and after the end of the server");
     }
 
     #[test]
