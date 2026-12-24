@@ -11,6 +11,7 @@
 //! without requiring fuser types (which cannot be constructed in unit tests).
 
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fuser::FileAttr;
@@ -555,6 +556,10 @@ pub(crate) const LOCK_UN: i32 = libc::F_UNLCK as i32;
 /// store itself, up to the store wait limit. After that limit, or at the
 /// deadline of the request (`request::RequestScope`), the last EIO goes to
 /// the caller. Any other result goes to the caller at once.
+///
+/// The exit with EIO counts one busy source on `fs.busy_counters()`:
+/// `request_deadline` if the request deadline has passed, else `busy_limit`
+/// if the store busy limit has passed. A shutdown-only exit counts nothing.
 pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -> WriteResult) -> WriteResult {
     // The retry window and the pauses are on the clock of the mount.
     let clock = fs.clock();
@@ -562,6 +567,7 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
     // The retry window is also cut by the request deadline (`request`).
     let limit = crate::request::clamp(fs.store_busy_limit());
     let mut pause = crate::retry::PAUSE_MIN;
+    let busy = fs.busy_counters();
     let mut tries = 0u32;
     loop {
         clear_store_busy();
@@ -570,7 +576,16 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
             return r;
         }
         let waited = clock.now().saturating_sub(start);
-        if waited >= limit || crate::request::expired() || fs.is_shut_down() {
+        let at_deadline = crate::request::expired();
+        let at_limit = waited >= limit;
+        if at_limit || at_deadline || fs.is_shut_down() {
+            // One count per exit: the deadline wins, then the limit; a
+            // shutdown-only exit counts nothing.
+            if at_deadline {
+                busy.request_deadline.fetch_add(1, Ordering::Relaxed);
+            } else if at_limit {
+                busy.busy_limit.fetch_add(1, Ordering::Relaxed);
+            }
             eprintln!("[{}][FUSE] write: the chunk store stayed busy for {:.1} s ({tries} new tries); the write fails with EIO", ts(), waited.as_secs_f64());
             return r;
         }
@@ -594,7 +609,8 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
 /// pauses with no lock held, and shutdown check. A flush may try again: it
 /// ends a clone of the stream (Phase B of `flush_cell`), so a failed try
 /// leaves the stream and the manifest as they were. Any other result goes
-/// to the caller at once.
+/// to the caller at once. Its exit with EIO counts one busy source in the
+/// same way (see `handle_write_retrying`).
 pub(crate) fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut() -> EmptyResult) -> EmptyResult {
     // The retry window and the pauses are on the clock of the mount.
     let clock = fs.clock();
@@ -602,6 +618,7 @@ pub(crate) fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: imp
     // The retry window is also cut by the request deadline (`request`).
     let limit = crate::request::clamp(fs.store_busy_limit());
     let mut pause = crate::retry::PAUSE_MIN;
+    let busy = fs.busy_counters();
     let mut tries = 0u32;
     loop {
         clear_store_busy();
@@ -610,7 +627,16 @@ pub(crate) fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: imp
             return r;
         }
         let waited = clock.now().saturating_sub(start);
-        if waited >= limit || crate::request::expired() || fs.is_shut_down() {
+        let at_deadline = crate::request::expired();
+        let at_limit = waited >= limit;
+        if at_limit || at_deadline || fs.is_shut_down() {
+            // One count per exit: the deadline wins, then the limit; a
+            // shutdown-only exit counts nothing.
+            if at_deadline {
+                busy.request_deadline.fetch_add(1, Ordering::Relaxed);
+            } else if at_limit {
+                busy.busy_limit.fetch_add(1, Ordering::Relaxed);
+            }
             eprintln!("[{}][FUSE] {what}: the chunk store stayed busy for {:.1} s ({tries} new tries); it fails with EIO", ts(), waited.as_secs_f64());
             return r;
         }
@@ -982,6 +1008,7 @@ mod tests {
     #[test]
     fn a_busy_retry_stops_at_the_request_deadline() {
         let (fs, _dir) = fresh_fs();
+        let before = fs.busy_counters().snapshot();
         let _scope = crate::request::RequestScope::enter(fs.clock(), std::time::Duration::ZERO);
         let mut n = 0;
         let r = busy_retrying(&fs, "flush", || {
@@ -1000,6 +1027,65 @@ mod tests {
         });
         assert!(matches!(r, WriteResult::Error(libc::EIO)));
         assert_eq!(n, 1, "handle_write_retrying made one attempt");
+        // One count per loop, on the deadline; the zero limit (cut by the
+        // deadline) does not count as `busy_limit` too.
+        let after = fs.busy_counters().snapshot();
+        assert_eq!(after, storage_engine::BusySnapshot { request_deadline: before.request_deadline + 2, ..before });
+    }
+
+    /// With no request deadline, a busy retry that ends at the store busy
+    /// limit counts `busy_limit` once per loop and nothing else. A zero
+    /// limit ends each loop at its first busy attempt (`n == 1`), before any pause.
+    #[test]
+    fn a_busy_retry_at_its_limit_counts_busy_limit() {
+        let (fs, _dir) = fresh_fs();
+        fs.test_set_store_busy_limit(std::time::Duration::ZERO);
+        let before = fs.busy_counters().snapshot();
+        let mut n = 0;
+        let r = busy_retrying(&fs, "flush", || {
+            n += 1;
+            crate::filesystem::mark_store_busy_for_test();
+            EmptyResult::Error(libc::EIO)
+        });
+        assert!(matches!(r, EmptyResult::Error(libc::EIO)));
+        assert_eq!(n, 1);
+        assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { busy_limit: before.busy_limit + 1, ..before });
+
+        let mut n = 0;
+        let r = handle_write_retrying(&fs, || {
+            n += 1;
+            crate::filesystem::mark_store_busy_for_test();
+            WriteResult::Error(libc::EIO)
+        });
+        assert!(matches!(r, WriteResult::Error(libc::EIO)));
+        assert_eq!(n, 1);
+        assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { busy_limit: before.busy_limit + 2, ..before });
+    }
+
+    /// A busy retry that ends only because the file system shut down counts
+    /// nothing: neither the deadline nor the limit has passed.
+    #[test]
+    fn a_busy_retry_after_shutdown_counts_nothing() {
+        let (fs, _dir) = fresh_fs();
+        fs.shutdown();
+        let before = fs.busy_counters().snapshot();
+        let mut n = 0;
+        let r = busy_retrying(&fs, "flush", || {
+            n += 1;
+            crate::filesystem::mark_store_busy_for_test();
+            EmptyResult::Error(libc::EIO)
+        });
+        assert!(matches!(r, EmptyResult::Error(libc::EIO)));
+        assert_eq!(n, 1);
+        let mut n = 0;
+        let r = handle_write_retrying(&fs, || {
+            n += 1;
+            crate::filesystem::mark_store_busy_for_test();
+            WriteResult::Error(libc::EIO)
+        });
+        assert!(matches!(r, WriteResult::Error(libc::EIO)));
+        assert_eq!(n, 1);
+        assert_eq!(fs.busy_counters().snapshot(), before);
     }
 
     // ── handle_getattr ────────────────────────────────────────────────────────

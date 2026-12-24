@@ -347,6 +347,7 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
     let (_ino, fh) = create(&r.fs, "stuck", 0);
     let limit = Duration::from_millis(500);
     r.fs.test_set_store_busy_limit(limit);
+    let counted_before = r.fs.busy_counters().snapshot();
     // The upper bound: the limit, one more attempt that waits `STORE_WAIT` for
     // a slot, and the steps of the clock. A write that the limit does not end
     // reaches it, and `drive` fails the test.
@@ -376,6 +377,11 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
     assert_eq!(e, libc::EIO, "write {i}: the errno at the limit");
     assert!(took >= limit, "write {i} gave up after {took:?} of the clock, before the limit {limit:?}");
     assert!(r.fs.store_busy_retries() >= 1, "the write did not try again before the limit");
+    // The one write that ended with EIO at the limit counts one `busy_limit`
+    // and no `request_deadline` (there is no request scope).
+    let counted = r.fs.busy_counters().snapshot();
+    assert_eq!(counted.busy_limit - counted_before.busy_limit, 1, "the exit at the limit counts one busy_limit");
+    assert_eq!(counted.request_deadline, counted_before.request_deadline, "no request deadline passed");
     eprintln!("limit test: write {i} started at {at:?} and gave up after {took:?} of the clock (drive limit {drive_limit:?})");
 }
 
