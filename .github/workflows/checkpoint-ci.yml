@@ -1,0 +1,9 @@
+name: Stacked checkpoint CI
+on:
+  push:
+    branches: [bench/checkpoint-ci-812]
+permissions:
+  contents: read
+jobs:
+  regression:
+    uses: ./.github/workflows/ci.yml
