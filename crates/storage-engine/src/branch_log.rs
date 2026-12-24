@@ -350,6 +350,13 @@ impl BranchLog {
             Some((of, lsn)) if of == id => Lsn(lsn),
             _ => Lsn(0),
         };
+        // The head can have reached durable storage just before a power
+        // loss discarded dirty pages from the covered journal. Its cover
+        // belongs to this journal ID only. Repair before handing out LSNs,
+        // also when the next mount does not request checkpoints.
+        if covered.0 != 0 {
+            f.journal.retire_covered(covered, &note(id, &f.writers), true)?;
+        }
         let log = BranchLog {
             _lock: lock,
             journal: f.journal,
@@ -484,6 +491,20 @@ impl BranchLog {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Allow an exact cut to retire the current local file after publication.
+    pub fn enable_checkpoints(&self) {
+        self.journal.enable_checkpoints();
+    }
+
+    pub fn checkpoint_due(&self) -> bool {
+        self.journal.checkpoint_due()
+    }
+
+    /// A cut with even one post-cut record must sync before publication.
+    pub fn checkpoint_covers(&self, last: Option<Lsn>) -> bool {
+        last.and_then(|l| l.0.checked_add(1)).is_some_and(|end| self.journal.checkpoint_covers(Lsn(end)))
+    }
+
     /// Adds a record.
     pub fn append(&self, rec: &[u8]) -> Result<Lsn> {
         self.append_record(&BranchRecord::new(&[], rec))
@@ -542,7 +563,11 @@ impl BranchLog {
         self.covered.store(upto.0, Ordering::SeqCst);
         // The commit is there, so an error here loses nothing: the records
         // stay a little longer.
-        if self.keep_note().is_ok() {
+        // Recheck the end under the journal lock. A suffix that arrived
+        // during publication must remain available for replay.
+        if !self.journal.retire_covered(upto, &self::note(self.id, &self.writers), false)?
+            && self.keep_note().is_ok()
+        {
             let _ = self.journal.drop_before(upto);
         }
         Ok(c)
