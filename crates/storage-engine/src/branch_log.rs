@@ -565,7 +565,7 @@ impl BranchLog {
         // stay a little longer.
         // Recheck the end under the journal lock. A suffix that arrived
         // during publication must remain available for replay.
-        if !self.journal.retire_covered(upto, &note(self.id, &self.writers), false)?
+        if !self.journal.retire_covered(upto, &self::note(self.id, &self.writers), false)?
             && self.keep_note().is_ok()
         {
             let _ = self.journal.drop_before(upto);
