@@ -42,6 +42,7 @@
 
 use std::error::Error;
 
+type RootChoice = (Option<String>, bool, Arc<RootGate>, Weak<SliceFsFilesystem>);
 type RootTarget = (Arc<RootGate>, Weak<SliceFsFilesystem>);
 
 use std::path::{Path, PathBuf};
@@ -506,7 +507,7 @@ impl StoreHost {
     /// (the commit then gives the head of the ref, as before). `Ok(None)`:
     /// no root.
     fn target<A: StoreOpener + HostPlaces + Hashers>(&self, app: &A, sel: Option<&str>) -> Result<Option<RootTarget>, String> {
-        let roots: Vec<(Option<String>, bool, Arc<RootGate>, Weak<SliceFsFilesystem>)> =
+        let roots: Vec<RootChoice> =
             self.reg().roots.iter().map(|e| (e.name.clone(), e.writable, Arc::clone(&e.gate), e.fs.clone())).collect();
         if roots.len() > 1 && sel.is_none() {
             return Err(give_the_ref_text(&self.inner.store));

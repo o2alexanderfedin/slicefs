@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 type StepOutput = (Option<ObjectKey>, ObjectKey, String);
 
+/// Requested access and modification timestamps, in seconds and nanoseconds.
+pub type SetTimes = (Option<(i64, u32)>, Option<(i64, u32)>);
+
 type OverlayBase = (Option<ObjectKey>, u64, Option<ObjectKey>, ObjectKey);
 
 use std::ops::{ControlFlow, Deref, DerefMut};
@@ -6137,7 +6140,7 @@ impl SliceFsFilesystem {
         (uid, gid): (Option<u32>, Option<u32>),
         size: Option<u64>,
         fh: Option<u64>,
-        (atime, mtime): (Option<(i64, u32)>, Option<(i64, u32)>),
+        (atime, mtime): crate::filesystem::SetTimes,
     ) -> Result<InodeMeta, i32> {
         self.setattr_logged(ino, mode, (uid, gid), (size, fh), (atime, mtime), &mut |_| {})
     }
@@ -6153,7 +6156,7 @@ impl SliceFsFilesystem {
         mode: Option<u32>,
         (uid, gid): (Option<u32>, Option<u32>),
         (size, _fh): (Option<u64>, Option<u64>),
-        (atime, mtime): (Option<(i64, u32)>, Option<(i64, u32)>),
+        (atime, mtime): crate::filesystem::SetTimes,
         log: LogOp<'_>,
     ) -> Result<InodeMeta, i32> {
         // Size first: it rewrites the inode (size, mtime, ctime); the other

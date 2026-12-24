@@ -883,7 +883,7 @@ pub fn handle_setattr(
     (uid, gid): (Option<u32>, Option<u32>),
     size: Option<u64>,
     fh: Option<u64>,
-    (atime, mtime): (Option<(i64, u32)>, Option<(i64, u32)>),
+    (atime, mtime): crate::filesystem::SetTimes,
 ) -> AttrResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
     if let Some(errno) = fs.refuses_changes() {

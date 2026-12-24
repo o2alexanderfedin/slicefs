@@ -349,6 +349,7 @@ impl PageCache {
         }
     }
 
+    #[cfg(any(test, feature = "index-internals"))]
     fn clear(&self) {
         *self.pages.lock().unwrap() = Pages::default();
     }
