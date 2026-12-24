@@ -70,6 +70,20 @@ def mounted(work, depth, read_only):
             raise
 
 
+@contextlib.contextmanager
+def doomed(path):
+    f=path.open("xb",buffering=0)
+    try:
+        yield f
+    finally:
+        try:
+            f.close()
+        except OSError as e:
+            import errno
+            if DAEMON.poll() not in (-9,87) or e.errno not in (errno.ENOTCONN,errno.EIO,errno.ECONNABORTED):
+                raise
+
+
 def setup(work):
     seed=work/"seed"
     seed.mkdir()
@@ -93,7 +107,7 @@ def run(work,point):
     fragment=b'overlay'*20000
     os.environ['CUT_PROBE']=point
     with mounted(work,2,False) as root:
-        with (root/"big").open("xb",buffering=0) as f:
+        with doomed((root/"big")) as f:
             assert f.write(data)==len(data)
             if point=="overlay":
                 f.seek(512)
@@ -110,7 +124,7 @@ def run(work,point):
     del os.environ['CUT_PROBE']
     with mounted(work,1,False) as root:
         assert (root/"big").read_bytes()==data
-        with (root/"more").open("xb",buffering=0) as f:
+        with doomed((root/"more")) as f:
             assert f.write(b"more")==4
             kill()
     with mounted(work,1,False) as root:
@@ -121,3 +135,37 @@ def run(work,point):
 for point in ("complete","overlay","before","after"):
     with tempfile.TemporaryDirectory(dir=sys.argv[2]) as td:
         run(Path(td),point)
+
+def crash(work,short):
+    store=setup(work)
+    data=random.Random(892).randbytes(24*M)
+    with mounted(work,2,False) as root:
+        log=max((p for p in store.rglob("journal") if p.is_file()),key=lambda p:p.stat().st_mtime_ns)
+        before=log.read_bytes()
+        with doomed((root/"base-data")) as f:
+            assert f.write(data)==len(data)
+            if short:
+                os.fsync(f.fileno())
+                assert log.stat().st_size < M,log.stat().st_size
+            kill()
+    if short:
+        # Model the old, short valid file after a durable head survived.
+        with log.open("wb") as f:
+            f.write(before)
+            f.flush()
+            os.fsync(f.fileno())
+    with mounted(work,1,False) as root:
+        assert (root/"base-data").read_bytes()==data
+        with doomed((root/"next")) as f:
+            assert f.write(b"after")==5
+            kill()
+    with mounted(work,1,False) as root:
+        assert (root/"base-data").read_bytes()==data
+        assert (root/"next").read_bytes()==b"after"
+    print("RECOVERED",short,flush=True)
+
+
+
+for short in (False,True):
+    with tempfile.TemporaryDirectory(dir=sys.argv[2]) as td:
+        crash(Path(td),short)
