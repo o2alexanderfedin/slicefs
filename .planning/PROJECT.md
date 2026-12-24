@@ -10,7 +10,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ## Current State
 
-**Done:** v2.8 Branch open at scale, several mounts, user kit (completed 2026-12-22, in `develop`, not released yet). Earlier: v2.7 (2026-12-17, release `v2.7.0`), v2.6 (2026-12-15, releases `v2.6.0` and `v2.6.1`), v2.5 (archived 2026-12-09, not tagged), v2.4 (archived 2026-12-02, not tagged), v2.3 (archived 2026-11-29, not tagged), v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0, v2.6.0, v2.6.1, v2.7.0. Release tags come only from `release.yml` on `main`.
+**Done:** v2.9 Release v2.8 and two operator fixes (completed 2026-12-23; release `v2.8.0` published 2026-12-23 from `main`). Earlier: v2.8 (2026-12-22, released as `v2.8.0` through v2.9), v2.7 (2026-12-17, release `v2.7.0`), v2.6 (2026-12-15, releases `v2.6.0` and `v2.6.1`), v2.5 (archived 2026-12-09, not tagged), v2.4 (archived 2026-12-02, not tagged), v2.3 (archived 2026-11-29, not tagged), v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0, v2.6.0, v2.6.1, v2.7.0, v2.8.0. Release tags come only from `release.yml` on `main`.
 
 - Store format 11 (v2.6.0) is frozen: each later release reads store format 11 and later, or converts it (#156). A fixture store made by `v2.6.0` is read in CI on each PR; a build that cannot read it fails CI.
 - `seed` always makes a tag with a required `--name`; a repeat with the same name and tree changes nothing; `seed` into a path with no store is refused (`slicefs store create` makes a store).
@@ -25,38 +25,42 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - Branch open (v2.8): an optional store index (`sindex/`, built by GC) makes `mount --branch` a fixed number of requests at any pack count; `root create` is bounded. Stores without the index use the full read; v2.6.0 and v2.7.0 read an indexed store.
 - Several mounts (v2.8): one store process per store hosts every mount of that store on one machine (`Op::Mount` join through `ctl/`, schema 1), with a gate, a write log and a lock for each root. GC runs while several roots are mounted (one collector per store process). Each root replays its own log after a crash. `unmount <mountpoint>` stops one mount; a signal unmounts all. `root list` has a `MOUNT` column (JSON schema 2). For `s3://` stores `ctl/` is in the run folder (`run_dir`, `SLICEFS_RUN_DIR`).
 - User kit (v2.8): `slicefs report` (no paths) and GitHub issue forms; a user guide under `docs/user` checked against `--help` in CI.
+- Operator fixes (v2.9, in `v2.8.0`): `slicefs gc` exits with code 3 when its store-index step fails. At the first stop signal each unmount has a time limit (`mount.unmount_limit`, default 5 s); a late mount gets one line, the other mounts end with a final commit (#608 fixed). The limit does not bound the final commit (an `s3://` store needs a longer stop timeout; #760).
+- Snapshot page cache (v2.9, in `develop`, not in `v2.8.0`): `SnapFile` pages are dropped least recently used first (#573).
 - Programs built on SliceFS: slicecache (a peer-to-peer build cache) and an undisclosed build delivery system.
 
-## Current Milestone: v2.9 Release v2.8 and two operator fixes
+## Current Milestone: v2.10 Writes do not fail under load
 
-**Goal:** Fix two operator faults that remain after v2.8, then publish the v2.8 work as release `v2.8.0`.
+**Goal:** Under heavy load or a busy store, a write, a release, a write-log replay and a commit wait while the store makes progress, or succeed. They do not return EIO or `Busy` only because of contention or a slow store. A wait ends with an error only when the store makes no progress for a set time (a stuck disk or a lost link), so no call hangs forever.
 
 **Target features:**
-- `slicefs gc` exits with a non-zero code when its store-index step fails (today it only writes a line).
-- Each unmount at the first stop signal gets a time limit, so one stuck unmount cannot block the other mounts or the exit.
-- Release `v2.8.0` from `main` through `release.yml`, with the Homebrew formula after it. Then the slicecache session is told that the release has #716, #719 and the v2.8 API changes.
-
-**Owner decisions (2026-12-22):** yes to all three. The fixes come first, so `v2.8.0` contains them.
+- #170: find the source of each EIO and each flusher error in the S7 run (4 writers x 2 GiB, seed `1795492903707110156`), and why one commit takes 45.6 s; fix the cause.
+- #655: the write step gets a pessimistic fallback, so contention on one file never fails a write (no EIO after `STEP_TRIES` or `STEP_WAIT_MAX`).
+- #422: a busy store makes release, write-log replay and commit wait and try again, as write, flush and fsync do.
+- #734: a put of a pack of many objects does not fail with `Busy` after the 10 s slot wait on a slow disk or link.
+- Each fix has a test on virtual time that fails before the fix. No timeout is raised and no retry is added to hide a cause.
 
 ## Next Milestone Goals
 
-Open follow-ups after v2.9:
+Not defined yet (`/gsd-new-milestone`). Open follow-ups after v2.9:
 
+- v2.9 follow-ups: #779 part 2 (parallel crash-test rounds; part 1 merged in #780), #760 (measure the final commit at a stop on an S3 store, document a stop timeout), #768 (GC on an S3 store sends one request at a time), #771 (check source files for home-folder paths before the release run), #778 and #776 (cut the work and set a time budget of the coverage job; the 15-minute limit is an owner exception), flake #764.
+- v2.9 tech debt (audit): on macOS the unmount worker still checks the mount table by `getfsstat` only (use the fsid rule there too); the slab LRU of `snap_file.rs` is a near copy of `index::Pages`; the docs edits of Phase 66 did not go through af:plain.
+- Owner decisions still open: #685 (spike: weak index with a strong CLOCK tail), #110 (chunk index layout, examine again).
+- Performance backlog: #657 (readahead for cold reads, the rest of READ-01), #654 (write path W0, owner approved 2026-12-15), #688 (one code path for the pools), #713 (S3 read ahead in pack windows), #717 (merge neighbor chunk reads into one range GET).
+- Release and CI speed: #697, #698, #699, #700.
 - v2.8 follow-ups: #751 (how-to page for several mounts), #745 (`s3://` journal folder lacks the endpoint), flakes #744, #748, #749 (build cache in Docker), #738; review IN-02 (two collectors for a short time).
-
-- #657: the rest of the READ-01 gap: readahead in the daemon for big sequential batches (cold read about 73 syscalls per MiB against 24-32, and the 1 ms/MiB CPU target).
-- #654: write path W0: pooled `Bytes` ranges, fused chunk and hash, `pwritev` (owner approved 2026-12-15, after v2.7).
-- #688: one code path for the pools; `pools = false` becomes an idle cap of 0.
-- #685: spike of a weak index with a strong CLOCK tail for immutable caches.
-- #697, #698, #699, #700: release speed (reuse a green dry run, quick checks on the release PR), CI cache keys that a version bump does not change, and the crash-gate run filter.
 - Open flakes #683, #659, #665 (owner rule: a flake gets a fix or an issue the same day).
-- Carried: #634 and #635 (compression), #624, #625, #626 (operator CLI), bugs #607 and #608.
+- Carried: #634 and #635 (compression), #624, #625, #626 (operator CLI), bug #607.
+- The LRU snapshot page cache (#573) ships in the next release.
 - Tag ruleset 29175082 is disabled by owner decision. It stays off until the owner enables it.
 
 <details>
 <summary>Earlier milestone goals (archived)</summary>
 
-**v2.8:** Branch open that does not grow with the pack count (#709), several mounts of one store (#92), `slicefs report` and issue forms (#160), the user guide (#164), chunk-index layout measurement (#110). Completed 2026-12-22; 24/24 requirements, BOPEN-05 partly met (accepted).
+**v2.9:** Fix two operator faults (`slicefs gc` exit code, a time limit for each unmount at the first signal), then publish the v2.8 work as release `v2.8.0`; LRU snapshot page cache (#573) added after the release. Completed 2026-12-23; 12/12 requirements (REL-04 with a caveat), audit tech_debt accepted by the owner.
+
+**v2.8:** Branch open that does not grow with the pack count (#709), several mounts of one store (#92), `slicefs report` and issue forms (#160), the user guide (#164), chunk-index layout measurement (#110). Completed 2026-12-22; 24/24 requirements, BOPEN-05 partly met (accepted). Released as `v2.8.0` on 2026-12-23.
 
 **v2.7:** Lock in store format 11 so later releases can always read it, finish the `seed` / `store create` CLI change, cut the daemon CPU of a cold read to about 1 ms per MiB, and move the last real waits to virtual time. Shipped as `v2.7.0`; the 1 ms/MiB target and the syscall target of READ-01 are not met (accepted; #657).
 
@@ -173,11 +177,16 @@ Open follow-ups after v2.9:
 - ✓ Several mounts of one store at the same time: one store process, GC over all roots, replay per root, per-mount unmount, `root list` MOUNT column (#92) — v2.8
 - ✓ Chunk-index layout options measured; the #110 decision stays with the owner — v2.8
 
+### Validated (v2.9)
+
+- ✓ `slicefs gc` exits with code 3 when its store-index step fails; the background collector tries again in the next round (#755) — v2.9
+- ✓ A time limit for each unmount at the first stop signal, `mount.unmount_limit` from the config, one line for each late mount, the second signal ends the process at once (#759, #608) — v2.9
+- ✓ Release `v2.8.0` from `main` through `release.yml`, Homebrew formula and README after it, slicecache told (REL-04 with a caveat: no reply) — v2.9
+- ✓ LRU page cache for snapshot files: the dictionary page stays in the cache (#784, #573) — v2.9 (in `develop`, next release)
+
 ### Active
 
-- [ ] `slicefs gc` fails (non-zero exit) when its store-index step fails — v2.9
-- [ ] A time limit for each unmount at the first stop signal — v2.9
-- [ ] Release `v2.8.0` through `release.yml` — v2.9
+- [ ] Contention and a busy store never fail a valid write, release, replay or commit (#170, #655, #422, #734) — v2.10
 - [ ] Cold reads: about 24-32 syscalls and about 1 ms of daemon CPU per MiB (#657) — rest of READ-01
 - [ ] Write path W0: fewer copies per byte written (#654)
 - [ ] Migration path between store formats (#155) — deferred until users need it
@@ -198,7 +207,7 @@ Open follow-ups after v2.9:
 - FUSE-T is the macOS FUSE implementation (kext-free, uses NFS under the hood)
 - The `fuser` Rust crate provides cross-platform FUSE bindings
 - Rust workspace with a vendored, patched fuser; CI runs Linux tests in Docker (with pjdfstest, 4 workers) and macOS tests with FSKit mounts
-- About 171,000 lines of Rust in `crates/` after v2.7 (v2.7 changed 165 files in `crates/`: about 15,300 lines added, 2,600 removed). About 159,000 lines after v2.6 (v2.6 changed 258 files in `crates/`: about 42,800 lines added, 6,100 removed). About 122,000 lines after v2.5 (v2.5 changed 308 files in `crates/`: about 54,900 lines added, 49,700 removed; the excluded lab `labs/storage-lab/` has about 59,000 lines more). About 117,000 lines after v2.4 (v2.3 and v2.4 together changed 116 files in `crates/`: about 27,000 lines added, 3,800 removed). About 82,000 lines after v2.2
+- About 198,000 lines of Rust in `crates/` after v2.9 (v2.9 changed 32 files in `crates/`: about 2,200 lines added, 230 removed). About 171,000 lines after v2.7 (v2.7 changed 165 files in `crates/`: about 15,300 lines added, 2,600 removed). About 159,000 lines after v2.6 (v2.6 changed 258 files in `crates/`: about 42,800 lines added, 6,100 removed). About 122,000 lines after v2.5 (v2.5 changed 308 files in `crates/`: about 54,900 lines added, 49,700 removed; the excluded lab `labs/storage-lab/` has about 59,000 lines more). About 117,000 lines after v2.4 (v2.3 and v2.4 together changed 116 files in `crates/`: about 27,000 lines added, 3,800 removed). About 82,000 lines after v2.2
 - The architecture should anticipate distributed use but not build for it yet — clean interfaces at storage and metadata boundaries are the preparation
 
 ## Constraints
@@ -263,6 +272,10 @@ Open follow-ups after v2.9:
 | Cold-read rows without a quiet machine: SliceFS and a direct read of the same file at the same time (owner, 2026-12-16) | No quiet machine is available | ✓ Good |
 | READ-01 accepted as partly met at the v2.7 close (owner, 2026-12-17) | One plan for each READ is in place; the syscall target needs readahead | — Pending; #657 |
 | VT-03 leftovers fixed before the release: `lock_wait_rows.rs` on virtual time, no `recv_timeout` fixed wait, the gate reads timed waits; stress harness A/B (owner, 2026-12-17) | Tests must not wait real time; a slower harness needs a cause | ✓ Done (PRs #693, #695; median pair ratio 0.976) |
+| `slicefs gc` exit code 3 for a failed store-index step (owner, 2026-12-22) | A code of its own, so scripts can tell it from code 1 (data damage); the collector of a mount does not change | ✓ Done (Phase 63, #755) |
+| A time limit for each unmount at the first stop signal, default 5 s, from the config (owner, 2026-12-22) | One stuck unmount must not block the other mounts or the exit | ✓ Done (Phase 64, #759); the limit does not bound the final commit (#760) |
+| Coverage job limit raised from 10 to 15 min (owner exception, 2026-12-22) | The release run went over the limit while the coverage floor passed | — Pending; #776 and #778 cut the work and set a reliable budget |
+| The fixes come before the release, so `v2.8.0` has them; the LRU cache (#573) was added to v2.9 after the release (owner, 2026-12-22) | Operators get the fixes in the first release with several mounts | ✓ Done; #573 ships in the next release |
 
 ## Evolution
 
@@ -283,4 +296,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-12-22 after the start of milestone v2.9*
+*Last updated: 2026-12-23 after start of milestone v2.10*

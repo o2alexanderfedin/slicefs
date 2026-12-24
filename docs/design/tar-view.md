@@ -248,8 +248,10 @@ of a tag or a pin as a fixed-commit mount and shows one read-only file.
   each page of the view one time.
 - At the start the mount prints `Tar view: NAME.tar (N bytes), read-only.`
 - The mount takes the hold lease of a fixed-commit mount and no store lock.
-- The open of the mount reads one snapshot object with one GET and reads no
-  pack table. On S3 the open also reads the store header 5 times (#547).
+- The open of the mount uses the snapshot object rather than scanning pack
+  tables. A snapshot at or below the whole-copy threshold (64 MiB by
+  default) is copied with one GET; a larger one uses ranged reads of
+  roots and needed pages. Other object reads count separately. On S3 the open also reads the store header 5 times (#547).
   Each header read also does one GET of the pack-list object of the commit
   of `sys/format`.
 
@@ -284,7 +286,3 @@ writer.
 - Version 1 has no extended attributes and no socket entries.
 - A writable mount refuses a new name that is not UTF-8 (#555). A tag mount
   and `mount --tar` read such names.
-- The page cache of a snapshot object drops the oldest page first (FIFO,
-  first in, first out). A lookup in a large snapshot object can thus read a
-  page again, for example the dictionary page. On S3 each such read is one
-  more GET (#573).

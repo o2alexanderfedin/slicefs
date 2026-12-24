@@ -184,6 +184,34 @@ fn flush_request(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u6
     );
 }
 
+/// Called after the flush has released the shared gate. Serialize like a
+/// timer commit, but keep the exclusive gate until publication so a busy
+/// writer cannot continuously invalidate the clean end of the journal.
+fn file_fence(fs: &SliceFsFilesystem) -> EmptyResult {
+    if let Some(log) = fs.checkpoint_log.as_ref().and_then(std::sync::Weak::upgrade) {
+        if log.checkpoint_due() {
+            return crate::pool::uninterruptible(|| {
+                let _head = fs.hold_head();
+                let _all = fs.gate_exclusive();
+                if fs.is_shut_down() {
+                    return EmptyResult::Error(libc::EIO);
+                }
+                // An earlier waiter may already have covered this call.
+                if log.checkpoint_due() && fs.commit_cut().is_err() {
+                    return EmptyResult::Error(libc::EIO);
+                }
+                // Clean after retirement. Otherwise fence any relogged tail
+                // and surface sticky errors exactly as in the ordinary path.
+                match fs.meta().flush_wal() {
+                    Ok(()) => EmptyResult::Ok,
+                    Err(_) => EmptyResult::Error(libc::EIO),
+                }
+            });
+        }
+    }
+    serve(fs, || fsync_wal(fs))
+}
+
 /// One `fsync` request: the flush as in `flush_request`, then the durability
 /// step (`flush_wal`) in its own `serve`, on the thread that completed the
 /// flush (the request thread, or the retry thread for a parked request).
@@ -201,7 +229,7 @@ fn fsync_request(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u6
             Box::new(move || serve(&fs, || flush_once(&fs, ino, fh)))
         },
         move |r| match r {
-            EmptyResult::Ok => match serve(&wal_fs, || fsync_wal(&wal_fs)) {
+            EmptyResult::Ok => match file_fence(&wal_fs) {
                 EmptyResult::Ok => {
                     fuse_trace!("[{}][FUSE] fsync: EXIT ino={}, fh={} -> ok", ts(), ino, fh);
                     reply.ok();

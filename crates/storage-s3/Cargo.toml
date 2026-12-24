@@ -1,6 +1,6 @@
 [package]
 name = "storage-s3"
-version = "2.8.2"
+version = "2.9.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Reference S3 backend for the storage traits; not a part of the daemon"

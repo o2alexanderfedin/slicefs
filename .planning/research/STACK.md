@@ -1,300 +1,249 @@
-# Technology Stack
+# Code Paths and Waits (STACK for milestone v2.10 "Writes do not fail under load")
 
-**Domain:** storage-backend abstraction for an existing Rust FUSE dedup file system (SliceFS v2.5 "Storage backends"; stack additions only)
-**Researched:** 2026-12-02
-**Scope after the owner changes of 2026-12-02:** backends built in v2.5 are (1) local FS, (2) S3 / object store, (3) in-memory fault mock. The NVMe backend is postponed as an implementation, but its semantics (Computational Programs, Subsystem Local Memory, then Key Value) must shape the traits now: see the NVMe section near the end. S3 stays the main stack focus.
-**Confidence:** HIGH for crate versions (crates.io API, 2026-12-02) and for the three server probes (run in Docker, results below). HIGH for the FEMU, SPDK and OrbStack facts (docs and source read, plus two probes run here); MEDIUM for NVMe spec facts (the ratified CP, SLM and KV PDFs could not be read as text); LOW items are marked.
+**Domain:** the waits, limits and retries on the write, release, replay, flusher and commit paths of SliceFS (Rust FUSE dedup file system), seen as the "stack" that the four fixes (#170, #655, #422, #734) change
+**Researched:** 2026-12-22 (code at branch `gsd/v2.10-start`, head `78f5d227`)
+**Mode:** feasibility and map of existing code. No new crate or tool is needed. Every fix is a change of existing code.
+**Overall confidence:** HIGH for the map (each line reference was read in the current code). MEDIUM for the three marked hypotheses (cause of the 4 EIO of the S7 run, the swallowed busy in metadata puts, the 15 s no-progress EIO). The S7 run itself used old code (see section 5).
 
-Confidence labels: HIGH = checked first-hand (crates.io API, a published `.crate` unpacked, or a probe that I ran). MEDIUM = read in primary docs or source on `main`, not run. LOW = web search only. The `classify-confidence` seam gives LOW for a web search alone and MEDIUM when cross-checked, and I used the same rule.
+Confidence labels: HIGH = read in the current code or in a run log. MEDIUM = inferred from code, not run. A claim with no label is HIGH.
 
-## Verdict
+Paths are relative to `/Users/alexanderfedin/projects/slicefs`. `fs.rs` below means `crates/slicefs/src/filesystem.rs`.
 
-1. **S3 client: `object_store` 0.14.2** (Apache arrow-rs project), feature `aws` only, behind one cargo feature in one new crate. It is the only candidate where I checked conditional PUT (`PutMode::Create`, `PutMode::Update`), multipart, ranged GET and the retry code together in the published source. Its `ObjectStore` trait is also the closest ready-made shape of "what S3 can do" (no append, no in-place write, no rename, no hole punch), so it is good study material for the trait design.
-2. **Sync use: own one multi-thread tokio `Runtime` inside the S3 backend and call `rt.block_on(..)` from the fuser worker threads.** No async runtime leaks into the rest of SliceFS. Details and rules below.
-3. **Local S3 test server for CI: VersityGW 1.11.0 (posix backend) as the main one; RustFS 1.0.7 as the second one.** Both passed my conditional-write probe, including a concurrent create race (exactly one winner). **s3s-fs 0.17.0 failed the race (8 winners of 8)**: use it only for fast API smoke tests, never for lock or CAS tests.
-4. **Do not use MinIO or LocalStack.** Both upstream repos are archived. Details in "What NOT to Use".
-5. **No new crate for local FS, the memory mock or NVMe in v2.5.** `PackIo`/`FileIo`/`MemIo` stay the reference for those. The three prototypes share one S3 client, so S3 client choice never decides the abstraction comparison. (Optional, only if a prototype builds the compute mock: `rbpf` 0.4.3 as an eBPF VM inside the mock crate.)
-6. **NVMe in one line:** the tool the owner remembers is **FEMU on `master`** (KV mode, plus Computational Programs 1.2 and Subsystem Local Memory 1.2 with eBPF programs); it needs KVM and cannot run in OrbStack. The CI path is an in-process device mock, plus SPDK's in-memory KV namespace over NVMe/TCP (verified to run in OrbStack Docker, KV only). The trait must carry an optional "run a program on device memory" capability and must not copy the stock KV limits.
+---
 
-## Recommended Stack
+## 1. Headline findings
 
-### Core Technologies
+1. **Three different waits end in EIO, and only one of them carries the "busy" mark that the retry layers read.** The engine slot wait (`Error::Busy`, `slot_wait` 10 s) sets the thread-local mark (`note_store_busy`, `fs.rs:348`), so `retry_or_park`, `busy_retrying` and the flusher treat it as "try again". The step waits and counters (`STEP_WAIT` 15 s, `STEP_WAIT_MAX` 120 s, `STEP_TRIES` 16) and the request deadline (120 s) return plain EIO with no mark: nothing tries again. #655 is about the second group, #422 and #734 about the first.
+2. **The 15 s "no progress" rule of `wait_step` is stale (MEDIUM, high value).** It ends a wait with EIO after one slice in which the holder's progress count did not move (`fs.rs:741`). The count moves only at the start of a store put or read (`chunk-store/src/engine.rs:557, 692, 709`). The comment at `fs.rs:274-279` still says a "store wait that ended" counts; it does not any more. A put that fills a pack of many objects runs the pack upload inline on the putting thread (`storage-engine/src/writer.rs:1913`), and `store_busy_tests.rs:3-4` says a disk takes "10 to 40 s per pack" in the S7 runs. So a step can be silent for more than 15 s while it is healthy, and a second writer that waits for it gets EIO. This is a candidate for the S7 write EIO and is the "wait case" of #655.
+3. **The 45.6 s commit was not the gate and not the cut.** The same run line reports `commit_gate_wait_max_ms=467.1` and `commit_hold_max_ms=182.8` next to `commit_total_max_ms=45634.0` (`.planning/milestones/v2.2-phases/21-worker-pool/runs/s7-memory-diagnosis.log:68`). So about 45 s was spent in the part after the gate is released: `finish_inner` (`crates/metadata/src/store.rs:1262-1412`), which runs `cs.sync()` twice (`:1363` and, through `pre_root_sync`, `:1366-1369`; `fs.rs:1576`), the journal sync and `commit_branch` (`crates/metadata/src/wal/journal.rs:194-208`). `Writer::flush` has no time limit and competes with the putting threads for the two upload slots (`writer.rs:2147-2194`).
+4. **That S7 run is on old code.** The run was tree `1a0c354` (plan 21 notes, `s7-memory-diagnosis-NOTES.md:32`), before the v2.5 engine and before PR #278 (write-log background sync). The old chunk store had its own `STORE_WAIT`; it no longer exists. Every comment that still says `STORE_WAIT` is stale (`fs.rs:278, 291, 4133`, `pool.rs:44`). The cause of each EIO and of each flusher error must be found again with a new run (section 5.3).
+5. **The slot wait is already unlimited in two cases.** Large one-entry packs with `background_uploads` on (`writer.rs:1852-1856`, default on, `store.rs:425`), and any writer that called `wait_for_slots()` (`writer.rs:1280`; the front calls it as `wait_for_upload_slots`, `chunk-store/src/engine.rs:782`; only `seed.rs:313` does it). The mount does not. #734 is "make the third case, packs of many objects in a mount, the same".
+6. **`release` and replay cannot be wrapped in a plain retry.** `release_logged` takes the handle out of the table (`fs.rs:4352`) and `leave` lowers `write_handles` (`fs.rs:2223`) before `finalize` runs. A second call finds no handle and returns Ok with no work. A retry must re-run `finalize` on the cell (the cell stays in the map when its state is dirty, `fs.rs:2262-2264`), not the whole `release`.
+7. **The commit loses the type of a busy error.** `finish_inner` and `commit_cut_begin_with` turn a store error into `MetaError::Corrupted(String)` (`store.rs:1337, 1360, 1362, 1363, 1368, 1382`; `fs.rs:4630-4632` gives only "errno 5"). A caller cannot tell "busy" from "failed" any more. #422 needs the check done where the error is still an `io::Error`, or a typed variant.
+8. **A busy error can be swallowed by metadata puts (MEDIUM, verify first).** `NodeWriter::put_with` and `StoreIo::put_with` turn a failed put into `ObjectKey::ZERO` plus a kept error (`store_io.rs:181-191, 366-376`; `store.rs:998-1006`). `prepare_manifest` never returns Err (`store.rs:1492-1497`). The callers `overlay_base` (`fs.rs:2998`), `step_io` (`fs.rs:3315`) and `flush_cell` (`fs.rs:4813`) then install a digest that can be ZERO, with no `note_store_busy`. The kept error fails exactly one later commit (`begin_put_sync` takes it, `store.rs:1010-1015`); the commit after it passes. `refs.rs:56-62` skips ZERO links on purpose. A test must show whether a Busy in a manifest-page put can reach an installed ZERO digest. If it can, it is a correctness bug, not only a retry gap.
 
-| Technology | Version | Purpose | Why Recommended |
-|------------|---------|---------|-----------------|
-| `object_store` | 0.14.2 (2026-09-15, MSRV 1.85) | S3 client for the S3 backend of all 3 prototypes | `put_opts` with `PutMode::Create` (sends `If-None-Match: *`, maps 412/304 to `AlreadyExists`) and `PutMode::Update(etag)` (sends `If-Match`, retries on 409, maps 404 to `Precondition`). `get_range`/`get_ranges`/`get_opts` with range and `if_match`. `put_multipart` + `WriteMultipart` (5 MiB default chunk). `copy_opts` with `CopyMode::Create`. `S3ConditionalPut` defaults to `ETagMatch` (HIGH: read in the 0.14.2 `.crate`). Retry and backoff are built in. 168 unique crates with tokio (HIGH: `cargo tree`, host target). |
-| `tokio` | 1.54.1 (2026-10-21) | Private runtime inside the S3 backend only | Needed by `object_store`. The workspace already lists `tokio = "1"` with `full` but no member uses it; for v2.5 use features `rt-multi-thread`, `time` only, in the S3 crate, not in `[workspace.dependencies]` with `full`. |
-| VersityGW | v1.11.0 (2026-11-06; Hub image amd64+arm64) | Local S3 server for tests and the bench, posix backend | Active (pushed 2026-12-02). Passed the probe (below). The `rusty-s3` project also runs its CI on it (HIGH for the probe, MEDIUM for the CI claim). Starts in 1 s, no setup beyond two env vars. |
-| RustFS | 1.0.7 (2026-11-26; Hub image amd64+arm64) | Second S3 server, to cross-check the first | Passed the same probe. Its compatibility matrix lists conditional writes as supported (MEDIUM from the doc, HIGH from the probe). Younger project: use as second opinion, not as the only server. |
+---
 
-### Supporting Libraries
+## 2. Map of waits, limits and retries
 
-| Library | Version | Purpose | When to Use |
-|---------|---------|---------|-------------|
-| `futures` | 0.3.34 | `StreamExt` for `list`/`delete_stream` results | Only inside the S3 crate (object_store returns streams). |
-| `bytes` | already pulled by `object_store` | Zero-copy payload for `PutPayload`/`get_range` | Only inside the S3 crate; do not leak `Bytes` into the new traits (use `&[u8]` and caller buffers to keep the "no whole file in RAM" rule). |
-| `s3s-fs` | 0.17.0 (2026-09-24, MSRV 1.96) | In-process / one-binary fake S3 for quick API smoke tests | Fast lane only (a Rust dev-dependency or `cargo install s3s-fs --features binary`). Not atomic for conditional PUT (see probe). Needs Rust 1.96+; the repo toolchain is 1.100, so fine. |
-| `opendal` | 0.59.5 (2026-10-18, MSRV 1.91) | Reference only: read its `Capability` struct | Do not add as a dependency. Copy the idea: a backend reports capability flags (`write_can_append`, `write_with_if_not_exists`, `write_with_if_match`, `write_multi_min_size`, `copy_with_if_not_exists`, `delete_with_if_match`), exactly like `PackIo::can_punch` today. |
+Columns: **Limit** (value and where), **Clock** (injected `Clock` = `fs.clock()` = the clock of the content store = the `App` clock; `ManualClock` in tests, `SystemClock` in a mount), **Error** (what the wait returns), **Mapped to EIO by**.
 
-### Development Tools
+### 2.1 Write path (`fs.rs`)
 
-| Tool | Purpose | Notes |
-|------|---------|-------|
-| Docker (OrbStack on macOS; `docker run` in GitHub Actions `ubuntu-latest`) | Run the S3 server next to the test container | Put server and test container on one user network (`docker network create`); tests reach it by container name. Never mount the FUSE file system on the host. |
-| `amazon/aws-cli:latest` (image) | Probe script for new servers | `--entrypoint sh`, then `aws s3api put-object ... --if-none-match '*'` (flags `--if-none-match` and `--if-match` exist in current CLI). |
-| Probe scripts (to be committed by the first S3 task) | Conformance check of a server before it is trusted | Sequential checks and a concurrent create race with a 40 MB body (see "Probe results"). |
+| Item | Limit and where | Clock | Error | Mapped to EIO by |
+|------|-----------------|-------|-------|------------------|
+| `STEP_WAIT` slice | 15 s, `fs.rs:280`; per-fs value `step_wait_ms` `:1476, :1610`; copied into each `CellGuard` at `lock_cell` `:2170`; test setter `test_set_step_wait` `:1801` | injected: `request::deadline().clock()` else `ctl.clock` (`fs.rs:715`), waited with `token.done.wait_on(&*clock, slice)` `:731` | `Err(EIO)` after a slice in which `token.progress` did not move `:741` | callers pass it up with `?`: `write_in_cell` `:3831, :3870, :3875`; `finalize_steps` `:2297`; `setattr_size_open` `:5027`; reply `Errno::from_i32(e)` `fuse_callbacks.rs:307-309`. No busy mark. |
+| `STEP_WAIT_MAX` | 120 s, `fs.rs:284`, read only at `:741`. A const: no test setter. | same as above (`clock.now()` at `:741`) | `Err(EIO)` even while the step makes progress | same as above |
+| Request deadline in `wait_step` | `REQUEST_MAX` 120 s, `request.rs:31`; scope entered at `fuse_callbacks.rs:102` (all jobs) and `:269` (write job) | clock of the mount (`Deadline` carries it, `request.rs:27-60`) | `Err(EIO)` at `fs.rs:722` and `:738` | same as above. **Release has no deadline** (`without_deadline`, `fuse_callbacks.rs:143-145`), so only the 15 s and 120 s rules reach it. |
+| `STEP_TRIES` | 16 dropped steps in a row, `fs.rs:288`. Sites: `write_in_cell` `:3816` (EIO, nothing applied, line `:3824`); post-apply hard-cap loop `:4001` (only a note, the write stays Ok, `after_err` `:3992`); `drain_lined_up` `:3123` (EIO, but its caller `:3941` only prints it); `setattr_size_open` `:5023` (EIO) | none (a count) | `Err(EIO)` | `write_in_cell` and `setattr_size_open` pass it to the FUSE reply; no busy mark |
+| What can drop a step | Phase C of a step is dropped when the cell is retired or the generation moved: `stream_step_in` `:3064-3069`, `to_overlay` `:2939, :2946`, `step_publish` `:3347`. Hook: `forced_drop` `:1978`. | | | |
+| `REBASE_TRIES` | 2, `fs.rs:303`, `rebase_cell` `:3178-3185` | none | none: returns Ok, the next write or the flusher tries again | not an error |
+| `FINAL_TRIES` | 8 forced drops, `fs.rs:314`; sets `no_drop_hook` `:2300` | none | none | hook only |
+| Throttle | `THROTTLE_WAIT` 200 ms `fs.rs:188` (`throttle_wait_ms` `:962, :1022`, setter `:1827`), slice `THROTTLE_SLICE` 50 ms `:193`; body `throttle_wait` `:2495-2541` | `ctl.clock` (flush control block) | none: returns `pay` bool, never an error; after the wait the write pays with its own file (`pay_budget` `:4050`) | not an error |
+| Dirty budget (soft) | `DIRTY_BUDGET` 64 MiB `fs.rs:168`; `DIRTY_LIMIT` 32 MiB per file `:148`; `REBASE_STEP` 1 MiB `:153`; `FINAL_STEP` 8 MiB `:158`; `FLUSH_STEP` 4 MiB `:180`; `MIN_DIRTY_BYTES` 4 MiB `:173` | n/a | none. The hard bound of memory is the per-file hard cap, not the budget: `hard_cap_of(limit) = limit + limit/8 + 2 MiB` `:807-809` = 38 MiB at the default, 152 MiB for 4 files. The S7 value of 124 MiB is inside that. | A write at the cap runs `cap_step` `:3875`; a store error there is EIO (marked busy if busy) |
+| Busy retry window | `STORE_BUSY_RETRY_MAX` 60 s, `fs.rs:297` (pub); per-fs `store_busy_limit_ms` `:1479, :1611`; getter `:1669`; test setter `test_set_store_busy_limit` `:1663` | `fs.clock()` / park clock | the last EIO is returned unchanged | `retry.rs:704-712` (first attempt), `retry.rs:521-526` (parked item), `handlers.rs:573, :613` |
+| Busy mark | thread-local `STORE_BUSY` `fs.rs:338`; `note_store_busy` `:348`; `clear_store_busy` `:362`; `take_store_busy` `:368`. Set at: `end_padded` `:2904`, `overlay_base` `:2985`, `stream_step_in` `:3060`, `step_io` `:3295`. **Not set at** `setattr_size_closed` `:4978` (a truncate of a closed file), nor at any `.map_err(|_| EIO)` of a metadata call (`:2951, :2998, :3315, :3352, :4813, :4836`). | n/a | n/a | n/a |
+| Request gate wait | `gate_shared_bounded` `fs.rs:2449-2451`; `hold_shared_until` `:2554-2577` polls `try_read` with a pause of 1 ms doubling to 10 ms on the deadline clock | deadline clock | `None` then `Err(EIO)`; the handler does not run (`fuse_callbacks.rs:126-137`) | `serve` |
 
-## Sync use of an async client (the fuser worker pool)
+The write-path order in one request (`write_job`, `fuse_callbacks.rs:266-318`): `retry_or_park` -> first attempt on the request thread: `throttle_write` (no lock) -> `serve` (commit gate shared) -> `handle_write_admitted` (`handlers.rs:510-531`) -> `write_logged_admitted` -> `write_in_cell` (`fs.rs:3772`). Phase B of a step does its store I/O with the cell unlocked **but still inside the shared commit gate**.
 
-SliceFS has no async runtime. The S3 backend owns one:
+### 2.2 Engine and chunk store (the source of `Busy`)
 
-```rust
-// inside crates/<s3 backend crate>, behind feature "s3"
-struct S3Backend { rt: tokio::runtime::Runtime, store: Arc<dyn object_store::ObjectStore> }
-impl S3Backend {
-    fn new(...) -> Self {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2).enable_all().thread_name("s3-io").build().unwrap();
-        ...
-    }
-    fn get_range(&self, key: &str, off: u64, len: usize) -> io::Result<Vec<u8>> {
-        self.rt.block_on(async { /* store.get_range(..) */ }).map_err(to_io)
-    }
-}
-```
+| Item | Limit and where | Clock | Error | Mapped by |
+|------|-----------------|-------|-------|-----------|
+| `Tuning::slot_wait` | 10 s default, `storage-engine/src/store.rs:429` (field `:322`). No production setter: the mount uses the default (`grep slot_wait` finds only tests, the default, and docs). | store clock `self.store.clock` (`writer.rs:1859`), waited in slices (`SliceScope`, `writer.rs:2008-2012`): real time with `SystemClock`, virtual with `ManualClock` | `Error::Busy(slot_wait)` `writer.rs:1862-1864` | `chunk-store/src/engine.rs:229` -> `timed_out` (`lib.rs:56-60`, an `Io` of kind `TimedOut` holding `StoreWaitTimeout`); recognised by `is_store_busy` (`lib.rs:86-95`, also through an `io::Error` wrapper) |
+| Where `slot_wait` applies | `store_in` `writer.rs:1798-1915`: the deadline is **one per put call** (`:1816`, set at the first turn `:1860`). Applies to a full pack of many objects (`seals_in_flight` 2, `store.rs:422`), and to large packs only when `background_uploads` is off. | | | |
+| Unlimited slot waits | `background` large packs, and `slot_backpressure` (`wait_for_slots`), `writer.rs:1852-1856` -> `wait_slot(fl, large, None)` = `core.slot.wait(fl)` `:2005` (a condvar wait with no clock, no tick) | none | none | n/a |
+| Inline pack upload | A put that fills a pack of many objects uploads it on its own thread: `return job.map_or(Ok(()), |j| self.upload(j))` `writer.rs:1913`. The upload has no time limit; a failed pack stays in `fl.packs` and the next wait uploads it again (`claim`, `writer.rs:1970-1979, 1993-1999`). | none | the backend error | engine `map_err` |
+| `Writer::flush` (`ChunkStore::sync`) | `writer.rs:2147-2194`; waits for every sealed pack with `seq < upto` to be durable; a condvar wait with no clock and no limit (`:2188`). `ChunkStore::sync` takes only the read side of the writer slot (`engine.rs:495-504, 760-775`), so puts go on. | none | the first upload error | engine `map_err` -> commit `Corrupted` |
+| `is_failed` | A lost lease sets the front failed for good (`engine.rs:486-491`). Not a contention error. Do not treat it as busy. | | | |
+| WAL write wait | `wal::wait_for` / `WriteWaitTimeout` exist only under `#[cfg(test)]` (`metadata/src/wal/mod.rs:240-252`). No production wait of the write log can give a timeout. | | | |
 
-Rules (HIGH, from the tokio `Handle` docs, fetched 2026-12-02):
-- `Handle::block_on` **panics inside an async context** (inside `Runtime::block_on`, `Handle::block_on` or `#[tokio::main]`). SliceFS threads (fuser workers, flusher, GC) are plain `std::thread`s, so this is safe as long as no SliceFS code ever runs on a runtime worker. Never call a backend method from inside a `rt.spawn`ed task.
-- With `Handle::block_on` on a **current_thread** runtime, IO and timers are **not driven** (the docs: only `Runtime::block_on` drives them). Use a **multi-thread** runtime, so its workers drive IO while the calling thread parks. This is why the code above uses `new_multi_thread`.
-- Map `object_store::Error` to `io::Error` kinds: `NotFound` to `NotFound`, `AlreadyExists` to `AlreadyExists`, `Precondition`/`NotModified` to a new explicit "precondition failed" kind in the trait's error type (do not hide a CAS loss as a generic IO error), everything else to `Other`/retry. Timeouts: object_store retries itself; add a hard per-call deadline in the backend so a worker never waits unbounded (the repo already has 10-15 s wait limits for steps).
-- Per-call cost is a network round trip (ms), so the trait must be **coarse**: ranged reads of whole chunks/pages, whole-object puts, no 4 KiB `write_at` calls. This is a trait-design input, not a library detail.
-- The runtime adds 2 threads and its own memory; it is created only when an S3 store is opened. Local FS stores never build it.
+### 2.3 Release
 
-## What S3 can and cannot do (design inputs for the three prototypes)
+| Step | Where | Error and limit |
+|------|-------|-----------------|
+| FUSE callback | `fuse_callbacks.rs:533-558`; `release_request` `:143-145` strips the deadline; reply `Errno::EIO` on any Error `:554` | no retry; no deadline |
+| Handler | `handlers.rs:329-337`: `release_logged`; any `Err` -> `EmptyResult::Error(EIO)` | the errno is dropped |
+| Core | `fs.rs:4333-4356` (take handle `:4352`, `release_write` `:2234`, `leave` `:2222`, `finalize` `:2259`, `finalize_steps` `:2285`) | `finalize_steps` can fail with `wait_step` (`:2297`: 15 s no progress, 120 s), `rebase_unlocked(...)?` (`:2319`, store error, marked busy if busy), `flush_cell(FlushIo::Step)` (`:2323`), `empty_rule` (`:2327`), `stream_step` (`:2317`). |
+| After a failure | The cell is not retired when its state is dirty (`fs.rs:2262-2264`, WR-04) and stays in the map with no write handle. The flusher steps such a cell ("a dirty cell with no write handle (a failed last release) is stepped like any other", `fs.rs:4262-4264`). The write log still holds the bytes. No `Release` record is logged (`fs.rs:2242`). | data is not lost; the application sees EIO from `close()` |
 
-| Need in SliceFS | S3 reality | Consequence |
-|-----------------|-----------|-------------|
-| `write_at` / `set_len` on an open pack | None. Objects are immutable. No append on normal S3 buckets. | Pack and segment writers must buffer a bounded window and upload as multipart parts, or the unit of storage becomes a small immutable object. Part min 5 MiB except the last, max 10,000 parts (AWS limits, MEDIUM; object_store default chunk 5 MiB). Never hold a whole pack in RAM: stream parts. |
-| `sync` / `F_FULLFSYNC` | PUT or `CompleteMultipartUpload` that returned 200 is durable and strongly consistent (S3 since 2020; MEDIUM, not re-fetched). | "Sync" = complete the upload. An unfinished multipart upload is invisible and costs money: add a lifecycle rule or an abort-on-recovery step. |
-| `write_durable` (atomic replace) | Single PUT is atomic. | Maps directly. |
-| Create-if-absent (mount lock, `create(num)` "must not exist") | `If-None-Match: *` on PutObject, CompleteMultipartUpload and CopyObject (AWS docs, 2024-08). 412 if it exists; 409 on a racing delete. | `object_store` supports it for PutObject only: **`PutMultipartOptions` has no mode** (HIGH, source), so a multipart upload cannot be create-if-absent through `object_store`. Fine for content-addressed immutable packs (re-upload of the same bytes is harmless); a lock or a head pointer must be a small single PUT. |
-| Compare-and-swap of the root-log head | `If-Match: <etag>` on PutObject. Missing key: AWS answers 404, R2 and s3s-fs answer 412; VersityGW and RustFS answered `NoSuchKey` in my probe. | Treat 404 and 412 as the same "lost CAS". `object_store` already converts 404 to `Precondition` for `PutMode::Update` (HIGH, source). |
-| `punch` (free blocks) | None. | `can_punch() = false`; GC frees space by deleting whole objects, so packs on S3 should be small enough to delete (this is a design input for pack size, and a real difference between the prototypes). |
-| `map_run` (mmap) | None. | Already optional (`Option<RunMap>`); S3 returns `None` and lookups use ranged GET. |
-| rename | None (copy + delete, not atomic). | Do not put "rename" in the trait for S3; use `write_durable` of the final name. |
-| list | `ListObjectsV2` with prefix and delimiter, 1,000 keys per page. | Fine for `list()`; paginate; no ordering guarantee beyond lexicographic. |
+### 2.4 Write-log replay (`oplog.rs`, `mount.rs`)
 
-## Probe results (run 2026-12-02 in OrbStack Docker, x86_64 host, `amazon/aws-cli:latest` as client)
+| Record | Where | Retry? |
+|--------|-------|--------|
+| `Write` | `oplog.rs:378-389` calls `handle_write` (no retry); a failed `handle_open` is counted as "skipped" and the record is dropped `:381-384` | none |
+| `Flush` | `oplog.rs:390-396` -> `handle_flush` -> `busy_retrying` (`handlers.rs:343-345, 598-630`) | yes (60 s) |
+| `Release` | `oplog.rs:397-403` -> `handle_release` | none; EIO becomes `bad("release")` and stops the replay |
+| `Truncate` | `oplog.rs:404-412`: `let _ = handle_release(..)` ignores the error; a failed open is "skipped" | none, and the error is lost |
+| End of replay | `Replayer::finish` `oplog.rs:291-296` ignores every release error | none |
+| Caller | `mount.rs:301-334` `recover_pending`: a replay error returns "write log replay failed" and the mount does not start (`:315-320`); the commit after the replay (`:323-329`) has no retry either. The journal is unchanged, so the next start tries again. | whole-mount retry by the operator |
+| Replay mode | `replay_guard` sets `replaying` (`fs.rs:2138-2142`): no record is logged `:2125`; `write_logged` pays the budget at once (`Admit { pay: true }` `fs.rs:3743`); no flusher runs, so a replayed write pays with its own file steps. Replay runs with no `RequestScope`, so `request::clamp`/`expired` do not cut anything. | |
 
-Sequence: create twice with `--if-none-match '*'`; `--if-match` with a wrong ETag; `--if-match` with the right ETag; `--if-match` on a missing key; ranged GET `bytes=1-3`; then 12 parallel creates of one key (small body) and 12 parallel `If-Match` writes with one ETag; then 8 parallel creates of one key with a **40 MB body** (the check runs at the start of each request while all bodies are still in flight, so a "check, then write" server lets several through).
+### 2.5 Flusher (`flusher.rs`, `fs.rs`)
 
-| Server (version, image) | create 2nd time | wrong `If-Match` | `If-Match` on missing key | ranged GET | race, small body | CAS race | race, 40 MB body | Verdict |
-|---|---|---|---|---|---|---|---|---|
-| VersityGW v1.11.0 (`versity/versitygw`, posix) | 412 | 412 | `NoSuchKey` | ok | 1 winner | 1 winner | **1 winner** | Use (main) |
-| RustFS 1.0.7 (`rustfs/rustfs`) | 412 | 412 | `NoSuchKey` | ok | 1 winner | 1 winner | **1 winner** | Use (second) |
-| s3s-fs 0.17.0 (`cargo install s3s-fs --features binary`) | 412 | 412 | 412 | ok | 1 winner | 1 winner | **8 winners** | Smoke tests only |
+| Item | Where | Behavior |
+|------|-------|----------|
+| Pass | `flush_pass` `flusher.rs:218-279`; interval `FLUSH_PASS` 100 ms `fs.rs:196` on `ctl.clock` | one step per candidate per pass |
+| Step | `flush_step` `fs.rs:4265-4287`: takes the commit gate shared **unbounded** (`gate_shared`, no deadline), locks the cell, `clear_store_busy`, `free_dirty`; skips a cell with a step in flight or a writer at the cap (`:4268`) | never waits for a step token |
+| Busy | `Err(_) if take_store_busy()` -> `FlushStep::Busy` (`fs.rs:4282`) -> `flusher.rs:303-314`: counted as `busy`, **not** an error; back-off `note_failed` (`fs.rs:1195-1200`: 100 ms doubling to `FLUSH_RETRY_MAX` 30 s `:204`) | no EIO |
+| Failure | any other `Err(e)` -> `FlushStep::Failed(e)` -> `errors` (`flusher.rs:315-326`) = the `flusher_errors` of the S7 line. Sources of a non-busy `Err` from `free_dirty` (`fs.rs:4294-4301`): a store error that `is_store_busy` does not recognise, `stamp_content`/`modify_inode` errors (`fs.rs:4561-4569`), `forced_fail` (`:1971`), and an EIO from `rebase_cell` that has no busy mark (section 1, finding 8). `free_dirty` maps every inner error to plain `EIO` `:4300`. | the cell goes into back-off; the dirty data stays |
+| `stuck` | `flusher.rs:276`: a pass that published nothing and had an error or a busy step sets `pass_stuck`, which makes throttled writers stop waiting and pay (`fs.rs:2514-2517`) | |
+| Stop | `stop_flusher` `fs.rs:4135-4150` joins the thread; the join waits for at most one step | |
 
-- Evidence is HIGH for these rows, with a limit: the CLI starts processes about 100 ms apart, so the small-body races are weak; only the big-body race is strong. A threaded in-process race test with `object_store` (N threads, `PutMode::Create`, one key, repeat 1,000 times) must be the **first S3 task** and gate the server choice. It also proves the client path.
-- The s3s-fs result matches its code: `put_object` calls `object_path.exists()` and writes later, with no lock (HIGH, 0.17.0 source). It is a fine mock for "does the code speak S3", not for "is my lock correct".
-- VersityGW has open issues on concurrent PutObject/DeleteObject on one key (#2200) and on torn objects in sidecar mode after SIGKILL (#2708) (MEDIUM, issue titles). Use the plain `posix` mode as in the probe; do not use `--sidecar`. Do not use it to prove crash behavior of the server itself; crash semantics of S3 come from the AWS docs and from the mock.
-- Not probed: Garage (`dxflrs/garage`, Hub tags are commit hashes, pushed 2026-12-02), SeaweedFS (4.56, 2026-11-30; issue #12208 shows concurrent `If-None-Match` CompleteMultipartUpload had a race, now closed). The Garage compatibility page lists the multipart, list and copy endpoints as implemented but says nothing about conditional headers (LOW). Garage needs a cluster layout step before use. Skip both in v2.5 unless the owner wants a real "distributed" server later.
-- Real AWS S3 is not in CI (no account in a public repo). Its behavior is specified by the AWS doc page "How to prevent object overwrites with conditional writes" (HIGH: fetched): first of concurrent writers wins, others get 412; 409 on a racing delete; `CompleteMultipartUpload` fails with 412 if another writer created the key during the upload. The prototype tests must include this "multipart lost the race" case against the fault mock, because no local server above is guaranteed to produce it.
+### 2.6 Commit (`commit_timer.rs`, `ctl.rs`, `metadata/src/store.rs`)
 
-## Installation
+| Item | Where | Wait, limit, error |
+|------|-------|--------------------|
+| Entry points (4) | the timer thread `commit_timer.rs:133-166`; `root commit` `ctl.rs:574-625` (`commit_now` at `:602`); the final commit `test_destroy` `fs.rs:6289-6322` (`self.meta.commit()` `:6312`; false = unclean stop); the commit after replay `mount.rs:323-329` | |
+| Pre-gate sync | `let _ = fs.content().sync()` `commit_timer.rs:104`; the error is dropped on purpose (the commit sees it again). Not counted in `total` (`w` is read after it, `:108`). | `Writer::flush`, no limit |
+| Gate | `gate.write()` `commit_timer.rs:113` (std `RwLock`, no timeout, no deadline). A queued commit is counted in `test_gate_exclusive_waiters` (`fs.rs:1915-1917`). The comment at `commit_timer.rs:48-55` (#332) says a new shared request can take the gate before the woken writer runs. | the wait is as long as the longest shared holder |
+| Cut (gate held exclusive) | `commit_cut_begin_with` `fs.rs:4619-4745`: `flush_cell(FlushIo::Locked)` for **every** cell `:4628` (a store put under the exclusive gate and the cell lock; a store error becomes `Corrupted("cut: flush of open file N failed: errno E")` `:4630-4632`), the re-log of overlay extents in pieces of `RELOG_PIECE` 1 MiB (`fs.rs:127`, loop `:4685-4739`), `begin_commit_with` (`store.rs:1176-1243`, write-log cut) | measured 182.8 ms at most in the S7 row; reported as `hold_ms` |
+| Finish (gate released) | `commit_cut_finish_outcome` `fs.rs:4599-4605` -> `finish_inner` `store.rs:1262-1412`: tree applies and node puts (`NodeWriter`, first error kept, `:1337` "commit: node write failed"), `begin_put_sync` (`:1359`, returns the error kept by any earlier hot-path put), `begin_commit_sync` (`:1361`), `cs.sync()` (`:1363`), `pre_root_sync` = `cs.sync()` again (`:1366-1369`, `fs.rs:1576`), `commit_head` (`:1381`; journal `sync` then `commit_branch`, `wal/journal.rs:194-208`) | no time limit; every error is a `MetaError::Corrupted(String)` |
+| Retry | the timer logs "commit failed" and tries again at the next interval (`DEFAULT_COMMIT_INTERVAL_SECS` 30, `commit_timer.rs:39`; `:161`). The edits that `p` took are dirty again on an error before the install (`store.rs:1248-1249`). `root commit`, the commit after replay and the final commit do **not** try again. | |
+| Log fields | `[commit-timer] committed: gate_wait_ms hold_ms total_ms relog_bytes` (`commit_timer.rs:157-159`); `[commit-cut] begin_ms relog_bytes relog_ms` (`fs.rs:4742`); `[commit-cut] finish_ms=` (`fs.rs:4603`). S7 prints `commit_hold_max_ms`, `commit_total_max_ms`, `commit_gate_wait_max_ms` (`stress_harness.rs:2476`). `chunk_store::LOG_SYNCS` adds `[pack] sync of N bytes took M ms` (`engine.rs:760-773`, `lib.rs:151`). | already there; no new probe is needed for a first run |
 
-```bash
-# New crate (name decided in the roadmap), feature "s3" off by default in the daemon build
-# crates/<s3-backend>/Cargo.toml
-#   [dependencies]
-#   object_store = { version = "=0.14.2", default-features = false, features = ["aws"], optional = true }
-#   tokio        = { version = "1.54", default-features = false, features = ["rt-multi-thread", "time"], optional = true }
-#   futures      = { version = "0.3", default-features = false, features = ["std"], optional = true }
-#   [features]
-#   s3 = ["dep:object_store", "dep:tokio", "dep:futures"]
+### 2.7 The progress watch (a hard constraint for any longer wait)
 
-# Test servers (Docker, one network)
-docker network create s3t
-docker run -d --name vgw --network s3t -e ROOT_ACCESS_KEY=testuser -e ROOT_SECRET_KEY=testsecret \
-  -v "$PWD/vgw-data:/data" versity/versitygw:v1.11.0 --port :7070 posix /data
-docker run -d --name rfs --network s3t -e RUSTFS_ACCESS_KEY=rustfsadmin -e RUSTFS_SECRET_KEY=rustfsadmin \
-  -v "$PWD/rfs-data:/data" rustfs/rustfs:1.0.7 /data
+- `SUBMIT_WAIT` 200 s (`pool.rs:47`) and `DRAIN_WAIT` 200 s (`pool.rs:52`): the daemon calls `process::abort()` when the workers show **no progress** for that time while `submit` waits or while `destroy` drains. Progress = a job ends, a store put or read **starts** on a job thread (`with_current_progress`, `pool.rs:162-185`), `pool::tick()` (`pool.rs:201`; `wait_step` calls it when the step moved, `fs.rs:735-737`; the retry thread calls it after each attempt, `retry.rs:454`), or `uninterruptible` work in flight (`pool.rs:210`).
+- The arithmetic in the doc of `SUBMIT_WAIT` (`pool.rs:40-47`) is "120 s request deadline + 10 s store wait + 0.2 s throttle = 130.2 s, margin 69.8 s". A wait with no time limit breaks that sum. It is safe only if each long wait counts as progress, or the abort is what the owner wants for a stuck store.
+- The retry park has one thread, `slicefs-retry-0` (`retry.rs:495-545`), so one attempt that blocks (a slot wait of 10 s, or an unlimited one after #734) delays the parked requests of every other inode. The thread name is in `REQUEST_THREADS` (`pool.rs:231`): a panic there aborts the daemon.
 
-# Client config in tests: endpoint http://vgw:7070, region us-east-1, path-style, allow_http, static keys
-#   AmazonS3Builder::new().with_endpoint(..).with_region("us-east-1").with_allow_http(true)
-#       .with_bucket_name("slicefs").with_access_key_id(..).with_secret_access_key(..)
-#       .with_conditional_put(S3ConditionalPut::ETagMatch)
-# Create the bucket once (aws s3api create-bucket) before the test run.
-```
+---
 
-Notes for CI (GitHub Actions `ubuntu-latest`, public repo): `docker run` the server in a step (or a `services:` container), wait on a port check with a loop (not a fixed sleep), run the Rust tests in the existing Linux test container on the same network. Pin the server image by tag (and digest once chosen); both listed images have amd64 and arm64 builds, so OrbStack on either Mac architecture works. Do not run the S3 lane on every PR if it costs minutes; follow the repo's "short waits, heavy runs by hand/main/ci" rule: a quick lane with the in-process `MemIo`-style fault mock on every PR, the VersityGW lane on `main` and by hand.
+## 3. From each wait to the FUSE reply
 
-## Alternatives Considered
+| Request | First attempt | Retry | Last error | Reply |
+|---------|---------------|-------|------------|-------|
+| `write` | `fuse_callbacks.rs:272-293` | `retry_or_park` (`retry.rs:659-720`): parks only when the result is EIO **and** the busy mark is set (`:700-702`); the retry thread runs `Req::attempt` (`retry.rs:610-618`); gives up after `store_busy_limit` 60 s or the request deadline (`retry.rs:521-526`, `give_up` `:622-633`) | `WriteResult::Error(e)` | `reply.error(Errno::from_i32(e))` `:307-309` (EIO, or EBADF/EFBIG) |
+| `flush` | `:162-185` | same | `EmptyResult::Error` | always `Errno::EIO` `:179-182` |
+| `fsync` | `:190-220` | same, then `fsync_wal` | | always `Errno::EIO` `:209-216` |
+| `release` | `:533-558` | **none** | | always `Errno::EIO` `:552-555` |
+| replay | `oplog.rs` | `Flush` only | | mount refuses to start |
+| commit (timer) | `commit_timer.rs:158-161` | next interval | | log line only |
+| commit (`root commit`) | `ctl.rs:602` | none | | "commit failed: ..." to the operator |
+| commit (final) | `fs.rs:6312` | none | | `final_commit_ok` false |
+| flusher | `flusher.rs:284-335` | back-off per cell | | counters and a log line; no reply |
 
-| Recommended | Alternative | When to Use Alternative |
-|-------------|-------------|-------------------------|
-| `object_store` 0.14.2 | `aws-sdk-s3` 1.163.0 (+ `aws-config` 1.13.4, MSRV 1.94.1) | Real AWS fidelity (SSE-KMS, S3 Express, every checksum) is needed. Costs 266 unique crates vs 168, async only, a much larger compile. Has `if_none_match` and `if_match` on PutObject and CompleteMultipartUpload. Not worth it for a prototype comparison. |
-| `object_store` 0.14.2 | `opendal` 0.59.5 (MSRV 1.91; `blocking` feature) | Many backends from one API are wanted. Has a blocking `Operator` and per-service capability flags, 137 crates with `services-s3`. But its blocking operator needs a tokio runtime handle at construction, it is 0.x with frequent breaking releases (0.59 now), and it hides S3 details (for example, multipart conditional behavior) that the comparison must see. Study the `Capability` struct; do not depend on it. |
-| `object_store` 0.14.2 | `rusty-s3` 0.12.0 (sans-IO signing, MSRV 1.89) + `ureq` 3.5.2 (sync HTTP) | A truly sync client with no tokio at all, 102 crates. Real option for the final product if the owner wants no async code in the daemon. **Unverified for this work:** I did not check conditional-header signing, multipart orchestration, XML parsing and retries there; you write the multipart state machine and retries yourself. Decide after the prototypes if the S3 backend survives. |
-| `object_store` 0.14.2 | `rust-s3` 0.39.0 with feature `sync` (attohttpc) | Same wish for sync; 121 crates with `sync-rustls-tls`. It has `put_object_with_headers` (so an `If-None-Match` header can be set) but I did not verify error mapping or multipart in sync mode. LOW. |
-| VersityGW | `s3s-fs` as the only server | Never for CAS or lock tests (not atomic). Good for in-process smoke tests with no Docker. |
-| VersityGW + RustFS | SeaweedFS 4.56, Garage | Only when testing against a "real" clustered store. Not probed; see above. |
+Test-only blocking retries that production does **not** use: `handle_write_retrying` (`handlers.rs:558-590`, used by the S7 harness at `stress_harness.rs:2376`) and `busy_retrying` (used by `handle_flush`, so by replay and by `handle_fsync`).
 
-## What NOT to Use
+---
 
-| Avoid | Why | Use Instead |
-|-------|-----|-------------|
-| MinIO (`minio/minio`) as the CI server | The GitHub repo is marked archived and its README says it is no longer maintained (last release 2025-10-15; `docker manifest inspect minio/minio:latest` returned "denied: authentication required" on 2026-12-02). A test server that gets no fixes will drift from S3. | VersityGW, RustFS |
-| LocalStack | Repo archived (last release v4.14.0, 2026-02-26). | VersityGW, RustFS |
-| `rusoto` | Dead for years; replaced by the official SDK. | `object_store` |
-| `aws-sdk-s3` in the daemon default build | 266 crates, async, long compile, no gain for the abstraction decision. | `object_store` behind feature `s3` |
-| tokio, reqwest, TLS in the default daemon build | S3 is prototype and bench work in v2.5. The local FS backend must not pay compile time, binary size or attack surface for it. | Cargo feature `s3` in its own crate; the daemon enables it only when a later milestone ships S3 |
-| A second S3 client for "comparison" | The three prototypes must differ in the abstraction, not in the HTTP client. | One client, one set of server settings, for all three |
-| `sled` (0.34.7, last release 2024-10-11) | Unmaintained. | The in-process device mock (own code) |
-| `fjall` 3.1.13, `rocksdb` 0.25.0, `redb` 5.0.1 as a "KV emulation backend" | The mock must reproduce device semantics (volatile cache, torn writes, atomic units, faults), which a general KV library hides; the repo also decided against fjall for the chunk index (second-process open, size). | The in-process device mock |
-| NVMeVirt, QEMU `nvme` as the NVMe test device | NVMeVirt: module plus boot parameter, Samsung-style KV opcodes, no CP/SLM. QEMU `nvme`: no KV, no CP. | FEMU `master` by hand; SPDK `kvmalloc` in Docker for KV |
-| Trait methods that need random-offset writes, truncate, rename or hole punch on every backend | S3 cannot do them; a trait that requires them forces an emulation layer that hides cost. | Optional capabilities, queried (`can_punch`-style), or whole-object semantics |
-| Treating a passing s3s-fs run as proof of lock or CAS correctness | It admitted 8 of 8 concurrent creates. | The race gate on VersityGW and RustFS plus the fault mock |
+## 4. Fix seams, by issue
 
-## Stack Patterns by Variant
+### #734 slot wait (storage-engine, do it first)
 
-**If the prototype writes packs and segments as objects (no append):**
-- Use `put_multipart` (`WriteMultipart`) with a fixed bounded window (5 MiB part size, at most a few parts in flight), upload on seal, finish with `CompleteMultipartUpload`.
-- Because the "no whole file in RAM" rule applies on the S3 path too. Add an abort of unfinished uploads on open (`list_multipart` is not in `object_store` 0.14.2's main trait; use a lifecycle rule or a name-based cleanup; check the `MultipartStore` trait in `object_store::multipart` in the first S3 task).
+- Change point: `store_in` `writer.rs:1852-1867`. The `Busy` return at `:1862-1864` is the only place that gives `Busy` to the mount. The no-limit branch already exists (`:1853-1856`, flag `slot_backpressure`); #734's question is whether the 10 s is a design rule or an accident. Nothing in `store.rs:315-322` or `error.rs:34-36` ties it to the lease or to crash safety: it is a pure back-pressure bound (the same wait is already unlimited for a seed and for large packs).
+- Deadlock check: the waiting put holds no lock (`drop(opens)` `:1839`; `wait_slot` takes `fl` and releases it in the condvar), and every slot holder ends well or with an error (`upload` `writer.rs:3049-3077` notifies `slot` in both cases). The wait for a pack of many objects can therefore have no limit, as for large packs. RAM stays bounded by the slot count.
+- Cost of removing the limit (must be handled in the same plan): `wait_slot(None)` uses `core.slot.wait(fl)` with no clock slice and no pool tick (`writer.rs:2005`). Under a `ManualClock` it is invisible to the clock (as `a_writer_that_waits_for_slots_gives_no_busy` shows with `Spy::has_sliced`, `seal.rs:416-425`), and for the daemon it is invisible to the progress watch (section 2.7). Decide explicitly whether a stuck upload should abort after 200 s (today's design for no progress) and make the waiter tick if not.
+- Tests that assert the old behavior and must change: `storage-engine/tests/seal.rs:343` (`a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy`), `:435` (`a_slot_wait_ends_on_the_store_clock`), `:997` (`a_large_put_gives_busy_after_slot_wait`, background off), `store_busy_tests.rs` (sets `slot_wait = STORE_WAIT`, `:82`, and `:343` "a store that stays busy ends the write with EIO at the limit"), `chunk-store/tests/front_bounded_memory.rs:150-155`, `stress_harness.rs:1316-1320` (asserts virtual time stays under `slot_wait`), `docs/user/limits.md:273-285`. The template for the new test is `seal.rs:387-430` (`a_writer_that_waits_for_slots_gives_no_busy`).
+- After the change `Error::Busy` and `is_store_busy` stay: the `background_uploads`-off path and other backends still need them, and `note_store_busy` is the contract of #422.
 
-**If a record must be visible before a pack is sealed (root log, write log):**
-- Use small immutable segment objects (one PUT each), and a head pointer object updated with `If-Match` (or a create-if-absent chain `seg-<n>`).
-- Because S3 has no append and `If-None-Match` on a numbered key gives a lock-free "append" with one winner.
+### #655 step contention (slicefs `fs.rs`)
 
-**If the backend is the fault mock:**
-- Extend the existing `MemIo` pattern (counted, failable operations) to the new trait, and add S3-specific faults: 412 on create, 409 on racing delete, 404 on `If-Match`, multipart `Complete` that loses a race, a part upload that fails after N parts, a response lost after the PUT succeeded (duplicate retry).
-- Because no local server produces these on demand, and `object_store` retries make "response lost" real.
+- Spec text: after K dropped steps run the step "the pessimistic way" (cell locked, or the only step allowed to publish), and a waiter must not fail while the step makes progress. Counters for dropped steps and fallbacks must be visible in stats (`FlusherStats` is at `fs.rs:1123`, read by `test_flusher_stats` `:1920`).
+- Three EIO exits to remove or convert: `STEP_TRIES` in `write_in_cell` `:3816` (and the same count in `setattr_size_open` `:5023`; `drain_lined_up` `:3123` only affects pending entries), the 120 s `STEP_WAIT_MAX` at `:741`, and the no-progress slice at `:741`. The request deadline (`:722, :738`) is a separate bound (REQUEST_MAX 120 s for a non-release request).
+- The "one step in flight" token is the lock that a fallback must respect: `run_step` `fs.rs:694-702`, `wait_step` `:712-746`, `StepEnd` `:636-652`. `cap_writers`/`enter_cap` (`:750-763`) already implement "the step of a writer at the cap goes first"; the existing pessimistic locked path for the last release is `finalize_locked`/`rebase_step` (`fs.rs:2406-2430, 3148-3159`, "Only for `test_destroy`"), which holds the cell across I/O. Holding the cell across I/O on a request path is the cost the lock-free design (D-02) avoided; the issue accepts a fallback only after K drops.
+- Production sources of a drop that I found (MEDIUM): an install by `flush_cell(FlushIo::Unlocked)` between Phase A and C of `to_overlay` (it moves `last_committed_root`, `fs.rs:2946`, `:4835-4838`), a size change or truncate, and `retired`. Other writers of a stream wait for the token (`:3828-3833`) and overlay writers at the cap wait for it (`:3869-3872`), so a drop in a row needs competing non-writer changes. I did not find a way to reach 16 in a row without a hook or an unusual mix; the forced-drop hook is the seam.
+- Fix for the wait case: replace "no progress in one slice" with a check that does not depend on the put-start count. Options (decide in planning): count end-of-put and end-of-upload as progress (change in `chunk-store` `note_progress` callers, and call it in `Core::upload` completion), or count the store clock's wait slices of the holder, or drop the rule and keep only the request deadline (and a bound by memory, not time, for a release). Any option must keep `pool::tick` feeding (`fs.rs:735-737`).
+- Tests to change: `lock_free_io.rs:697-715` (`sixteen_dropped_stream_steps_give_eio` asserts EIO) and `lock_free_io.rs:875-937` (`a_writer_waits_for_a_step_while_it_makes_progress` asserts `Err(EIO)` for a step with no progress, line `:937`). Units `fs.rs:6375-6430` (`wait_step_ends_at_the_request_deadline`, `..._manual_clock`) keep the deadline semantics.
 
-## Version Compatibility
+### #422 busy store in release, replay, commit (slicefs, metadata)
 
-| Package A | Compatible With | Notes |
-|-----------|-----------------|-------|
-| `object_store` 0.14.2 (MSRV 1.85) | repo toolchain 1.100.0 (Dockerfile `rust:1.100.0-bookworm`) | OK. The host has 1.100.0 and 1.85 installed. |
-| `object_store` feature `aws` | pulls `reqwest` (rustls) and `aws-lc-rs` | `aws-lc-rs` needs a C compiler and cmake-free build on Linux amd64/arm64 in the Docker image (not built here; check in the first S3 task, the `ring` feature is the fallback; `aws-base` + own HTTP client is the way to avoid reqwest entirely). |
-| `s3s-fs` 0.17.0 (MSRV 1.96, edition 2024) | toolchain 1.100.0 | OK. Built and run in `rust:1.100.0-bookworm` on 2026-12-02 (about 3 minutes). |
-| `opendal` 0.59.5 | MSRV 1.91 on crates.io (the repo `main` says 1.95: read the published crate, not `main`) | Reference only. |
-| `tokio` 1.54.1 | `object_store` 0.14.2 | OK (crate resolves). Keep tokio out of the crates `chunk-store` and `metadata`. |
-| `aws-sdk-s3` 1.163.0 | MSRV 1.94.1 | Alternative only. |
+- **Release**: add the retry inside `fs.rs` around `finalize` (not around `release_logged`). Design constraints: release has no request deadline (`fuse_callbacks.rs:143-145`, PR #408) and must free its handle; the handle and `write_handles` are already gone when the finalize fails, so the retry state is "a cell with `write_handles == 0`, not retired, not clean". Two shapes: (a) loop in `release_write` with `clear_store_busy`/`take_store_busy`, pause with no lock held (the cell guard must be dropped: `request::pause` with a lock held is a debug-assert, `handlers.rs:582-586`), or (b) park the finalize on the retry park with the cell as the item. (b) fits `retry_or_park` (`retry.rs:659`), but the item key is the inode and the first attempt currently runs on the request thread.
+- **Replay**: wrap `Write` and `Release` like `Flush` (`oplog.rs:386, :399`). Replay is single-threaded before the requests start, so the blocking `busy_retrying` shape (`handlers.rs:598-630`) is enough; its pause uses `fs.clock()`. Also decide the `Truncate` and `finish()` release errors that are ignored (`oplog.rs:405-410, :291-296`): a busy store there silently loses the finalize of a replayed file.
+- **Commit**: the busy information is lost in strings (finding 7). Two places keep a typed error today: `NodeWriter::result()` returns an `io::Error` (`store_io.rs:160-163`) before `finish_inner` wraps it at `store.rs:1337`; `begin_put_sync` returns the kept `io::Error` before `store.rs:1359-1360` wraps it. `chunk_store::is_store_busy` works on an `io::Error` chain (`lib.rs:86-95`). The cut part runs on the thread that took the mark, so `take_store_busy()` is valid right after `commit_cut_begin_with` fails at `fs.rs:4630`. Timer: already retried at the next tick, so the target is `root commit`, the commit after replay and the final commit (`test_destroy`: "false" must stay false only for a real failure).
+- The commit holds the exclusive gate while it flushes streams (`fs.rs:4628`); a retry **inside** the cut would hold the gate for the wait. Retry outside the gate: re-run the whole commit (the failed commit leaves its edits dirty, `store.rs:1248-1249`).
+- Docs: `docs/user/limits.md:273-285` states "write, flush and fsync wait and try again for up to 60 s, then fail with EIO"; it must change with the fix (docs go through `af:plain`).
 
-## NVMe devices: Computational Programs, Subsystem Local Memory and Key Value (design input now, implementation later)
+### #170 find the cause (diagnosis first)
 
-The owner moved the NVMe backend out of v2.5 as an implementation, but its semantics must shape the traits and data types now. Weights set by the owner: (1) the **Computational Programs (CP)** and **Subsystem Local Memory (SLM)** command sets come first, because SliceFS may run its own KV or store logic as a program on the device; (2) the stock **Key Value (KV)** command set is third; its limits (16-byte key, value size) are **not** design constraints. Read this section as "what the trait must be able to express", not as "what to build in v2.5".
+1. Re-run S7 on current code: `scripts/docker-linux-test/run.sh harness s7_budget_baseline` with `S7_THREADS=4 S7_FILE_MIB=2048 S7_FLUSHER=1 STRESS_SEED=1795492903707110156` (`run.sh:29, 132-142`; `stress_harness.rs:2283-2310`). Keep stderr: the lines that matter are `[FUSE] ... content store error`, `[FUSE] write: ... N steps in a row were dropped`, `[FLUSH] step of ino=... failed (errno ...)`, `[FUSE] write: the chunk store stayed busy for ...`, `[commit-cut] ... finish_ms=`, `[pack] sync of ...` (turn on `chunk_store::LOG_SYNCS`; the harness does not). `S7_STORE_WAIT_MS` is ignored now (`stress_harness.rs:2308-2314`).
+2. The harness commit is `timed_commit` with no retry (`stress_harness.rs:997-1017`), and its write is `handle_write_retrying` (60 s window, no request scope, so no 120 s deadline): in the harness a write EIO means "busy for more than 60 s" or "a non-busy EIO". The FUSE write goes through `retry_or_park` and the extra 120 s deadline.
+3. Candidate causes for the 4 write EIO (all MEDIUM, none proven): (a) `STEP_WAIT` no-progress EIO behind a long inline pack upload (finding 2); (b) busy for more than `store_busy_limit` 60 s while a 45 s `Writer::flush` and slow uploads hold both ordinary slots (the 10 s per attempt and the pauses of `handle_write_retrying` add up); (c) a non-busy EIO from a store error that `is_store_busy` does not recognise (e.g. the metadata swallow of finding 8). For the 3 flusher errors only (c) or an `Err` with no busy mark is possible (`fs.rs:4282-4283`).
+4. For 45.6 s: the log proves the time was in the finish part (finding 3). The split of `finish_inner` is the next measurement: `[commit-cut] finish_ms` plus `[pack] sync` lines. I did not find a long hold of the commit gate or of a cell lock in the current code that explains it.
+5. The 124 MiB is explained by design: the budget is soft (`throttle_write` never fails, `fs.rs:4087-4090`) and the real bound is the hard cap per file (38 MiB x 4 = 152 MiB); `pay_budget` returns Ok when a step is skipped or dropped (`:4065-4072`, `:3180-3184`). It is not a bug by itself; the requirement "a bound on memory, not on time" is met by the hard cap, which makes a writer at the cap wait (`cap_step` `:3197-3208`).
 
-### What the CP and SLM command sets are (the model the trait must be able to carry)
+---
 
-NVMe 2.1 added both sets (announced 2024-01-16; CP 1.0 first, 1.2 is the revision the FEMU emulator implements). Facts below are from the FEMU CP/SLM doc (HIGH for what FEMU implements), `libnvme` `types.h` (HIGH for opcodes and CSI values), and SNIA/NVMe material (MEDIUM; I could not read the ratified spec text, the PDFs are not extractable here).
+## 5. Test seams
 
-| Piece | What it is | Command surface |
-|-------|------------|-----------------|
-| **SLM namespace** (CSI 03h) | Volatile, byte-addressable memory inside the NVMe subsystem. Dword-aligned addresses and lengths. Lost at controller reset. | I/O: Memory Read 02h, Memory Write 05h, Memory Fill 04h, Memory Copy 01h (copy between SLM and LBA ranges of an NVM namespace, formats 2h and 4h), Flush 00h |
-| **Compute namespace** (CSI 04h) | The place where programs live. Reports MAXACT (programs active at once), MAXMEMRS (range sets), MAXMEMR (ranges per set), MAXPB (largest program). | I/O: Execute Program 01h. Admin: Load Program 85h, Program Activation Management 88h, Memory Range Set Management 89h (these opcodes are in `libnvme`) |
-| **Programs** | Addressed by a program index (PIND). **Device-defined**: fixed functions of the vendor (compress, hash, copy). **Downloadable**: bytes loaded by the host with Load Program, typed by a program type; the NVMe material proposes **eBPF** as the vendor-neutral bytecode. A program runs to completion on ranges and returns a 64-bit value. | Load (unload) then Activate (deactivate) then Execute. Unload or deactivate of a program in use fails with "Program In Use" (99h). |
-| **Memory range sets** | Named lists of (SLM address, length) ranges that a program may touch. A program sees only its set. | Create, delete via 89h. Delete of a set in use fails (95h). |
+### 5.1 Clocks and waits
 
-The data flow of an offload (this is the part that matters for a dedup file system: scan, hash, compress or index work next to the data, and only results cross the bus):
+| Seam | Where | Use |
+|------|-------|-----|
+| `ManualClock` (`new`, `now`, `advance`, `drive(step, limit, f)`, `advance_until`, `track`, `sleep`) | `storage-engine/src/manual_clock.rs:196-370` | all new tests; `drive` pumps the clock while the calling thread blocks in a clock wait and panics at `limit`; `f` must block only in clock waits |
+| `common::manual_app(manual, Tuning)` / `common::watchdog` / `common::new_fs_with_options` | `crates/slicefs-cli/tests/common/mod.rs:71, 78, 154` | build an `App`/fs on a `ManualClock` |
+| `store.clock = manual` before `ChunkStore::new` | `store_busy_tests.rs:74-89`, `flusher.rs:414-422`, `seal.rs` (`store(...)`, `gated_store` `:892`) | the engine slot wait, the fs, the park and the flusher then read one clock |
+| `SliceScope`/`Clock::slice` | `storage-engine/src/store.rs:52-66, 141-155`; `manual_clock.rs:515` | a condvar wait slices on the clock; **a wait with no slice (`wait_slot(None)`, `Writer::flush`, `commit_timer` `gate.write()`) is not moved by the clock** |
+| `Spy` clock | `seal.rs:470-` | asserts whether a thread sliced on the clock |
 
-```
-host   Memory Copy (LBAs -> SLM) ---> SLM ranges <--- Execute Program(PIND, range set) ---> 64-bit result
-host   Memory Read (SLM -> host)  <--- SLM
-host   Memory Copy (SLM -> LBAs)  ---> block namespace      # results written back without crossing the host
-```
+### 5.2 Fault and hold hooks
 
-What this means for the trait design (verdict for the prototypes):
-1. Keep **two capability classes** in the trait, as `can_punch` already does for hole punching: plain storage operations (read range, write object, create-if-absent, list) and **optional offload operations** (allocate device memory, copy storage to memory, run program by name and range set, read memory). A backend that has no offload says so; the local FS, the S3 and the fault mock return "unsupported" and callers run the same code on the host.
-2. An offload call is **command-shaped**: submit with an ID, completion with a status plus one 64-bit result, possibly out of order, with a limit on bytes per command (MDTS) and on active programs. Do not model it as a blocking function that cannot fail half way.
-3. A program is **not allowed to fail with a rich error**: FEMU documents that CP defines no status for a failed run, so the device returns the program's own error as Invalid Field. The trait must let a program return a plain `u64` and must treat "program ran but the result is wrong" as a host-side check (for example, a BLAKE3 recheck of a sample).
-4. Offloaded work reads and writes **SLM only**. Anything that needs the file system tree (the prolly nodes, the chunk index) must be copied into SLM first. This bounds what can move to the device and fits the "no whole file in RAM" rule (SLM size is small: FEMU allows 1 to 1024 MiB).
-5. Data-movement accounting is part of the bench: count bytes host to device, device to host, and storage to SLM per operation. The value of an offload is fewer bytes over the bus, which a wall-clock number from an emulator cannot show.
-6. KV on the device is just one program set. A KV or chunk-index "program" in SLM with our own key layout (32-byte BLAKE3 keys, our own list order) removes the 16-byte key limit and the 2 MiB value limit of the stock KV set (FEMU limits). So the trait must **not** copy the stock KV command signature (store options, 16-byte key); it needs "store this object at this ID" and, separately, "run this program".
+| Case | Seam |
+|------|------|
+| Busy store (slot wait) | `MemShared::hold_writes(true)` / `held_writes` / `hold_with_no_cap(true)` / `fired(Switch::HoldWrites)` (`storage/src/mem_shared.rs:225, 230, 238, 151`), small `Tuning { pack_objects, seals_in_flight, slot_wait, pack_bytes }`. Complete rig: `store_busy_tests.rs:74-89` (`rig()`), `with_slow_disk` `:227-265`, `park_write`/`write_until_parked` `:469-523`, `a_parked_write_gives_up_on_the_manual_clock` `:660-690`. |
+| Disk full / pack write error (a real, non-busy error) | `MemShared::set_space_left(Some(0))` (`mem_shared.rs:168`), used in `metadata/src/store.rs:3786-3809` |
+| Step dropped | `test_drop_steps(n)` `fs.rs:1789`, `test_drop_every(k)` `:1794`; used at `lock_free_io.rs:404, 550, 706, 808, 1147, 1181`, `flusher_tests.rs:378` |
+| Rebase step fails with EIO | `test_fail_steps(n)` `fs.rs:1807` (`forced_fail` `:1971`; used at `lock_free_io.rs:684, 1201, 1215`, `flusher_tests.rs:471, 1354, 1383`) |
+| Step in flight and silent | `test_set_push_hook` `fs.rs:1761` (runs in Phase B of a stream step and of `flush_cell`), `test_set_rebase_hook` `:1731` (after the splice), `test_set_read_hook` `:1737`; example of a step that sleeps on the clock with or without puts: `lock_free_io.rs:875-947`. To model "an inline pack upload with no tick", have the hook call `clock.sleep(..)` with no `cs.put`. |
+| Step wait slice | `test_set_step_wait(d)` `fs.rs:1801` (used at `lock_free_io.rs:884, 952`). `STEP_WAIT_MAX` has no setter: a test must run 120 s of virtual time (cheap on `drive`), or the fix adds a setter. |
+| Busy retry window | `test_set_store_busy_limit(d)` `fs.rs:1663` |
+| Throttle | `test_set_throttle_wait(ms)` (`fs.rs:1825-1827`); `test_pause_flusher` `:1816` |
+| Park a request at a point | `test_set_pause_hook` `fs.rs:1774` with `Pause::{SizeClaimed, SizeStripeWait, EntryStripeWait, CommitGateWait, CommitGateReleased, ...}` (`fs.rs:388-408`; `CommitGateWait`/`Released` `:404, :407`); `test_set_request_hook` `:1894` |
+| Commit queued behind a reader | `exclusive_wait()` `fs.rs:1915`, `test_gate_exclusive_waiters` `:1908`; `commit_timer.rs` tests `:166-` |
+| Commit fails at a point | `DictMetadataStore::test_fail_next_commit_at(CommitFault::{BeforeSync, BeforeRoot, AfterApply, AfterInstall, BeforePreRootSync, AfterCommitObject})` `metadata/src/store.rs:100-118, 1025-1028, 1080-1085`. These faults are plain errors (`Corrupted`), not busy; a busy commit test needs a held pack write (`hold_writes`) or a helper that injects a `TimedOut`/`StoreWaitTimeout` error. `StoreIo::test_keep_put_error` (`store_io.rs:340-347`) keeps a put error for the next commit. |
+| Busy mark in a unit test | `mark_store_busy_for_test` (`fs.rs:356-359`) is `#[cfg(test)] pub(crate)`: only unit tests inside `crates/slicefs` can use it (`retry.rs`, `handlers.rs:940-993`, `fuse_callbacks.rs:1395-1440`). Integration tests must make the store really busy (the rig above). |
+| Flusher on the clock | `flusher.rs:380-411` (advance waits for the first pass; `#489`), `flusher_tests.rs` |
+| Replay | `oplog::replay` / `replay_stream` / `replay_log` (`oplog.rs:221-264`), unit tests `oplog.rs:419-554`; `recover_pending` `mount.rs:301` |
 
-### Who simulates what (verified 2026-12-02)
+### 5.3 Rule for the new tests (from `PROJECT.md`)
 
-| Tool | KV command set | CP + SLM command sets | Host needs | Runs in OrbStack Docker? | Rust access |
-|------|----------------|-----------------------|------------|--------------------------|-------------|
-| **FEMU** `MoatLab/FEMU`, branch `master` (HEAD 52b29012f227, 2026-12-02; the last tag `femu-v9.0.1` is from 2024-06-20 and **does not have these modes**: pin by commit) | **Yes**: `femu_mode=5`, standard opcodes 01h/02h/06h/10h/14h, keys 1 to 16 bytes, values up to 2 MiB, store-if-exists / store-if-absent bits, hash or LSM index, packing, MNK limit, timing from a NAND model or a fitted Samsung KVSSD model, `Format`, namespaces mixed with block ones | **Yes, both**: `femu_mode=4` with `csd_slm_size` (SLM 1.2, CSI 03h) and `csd_cp=on` (CP 1.2, CSI 04h). Program types: device-defined (copy, FNV-1a), downloadable shared library (type C3h) and **eBPF** via uBPF (type C1h, built with `--enable-csd-ubpf`). Also the older CEMU vendor commands (opcodes B0h to F8h, admin C5h to CDh) with a device memory (FDM), `nr_cu` compute units, `csd_pause` for guest-visible run time. Limits: one memory and one compute namespace per controller; failed program has no status | x86_64 Linux host, **KVM** (`/dev/kvm`), QEMU 10.1 based, guest kernel 6.0+ for KV (generic `/dev/ngXnY`), any kernel for CSD; the FEMU docs say "run it on a physical machine; nested virtualization works but distorts latency" | **No for the VM modes**: OrbStack's VM has no `/dev/kvm` and no `vmx` flag (probe below). **Partly yes for its own tests**: FEMU's CI image builds and runs its qtests in Docker with **no KVM** (qtest accelerator: the test drives the device model directly, no guest OS) | None. A guest talks to it by NVMe passthrough (`nvme io-passthru`, ioctl `NVME_IOCTL_IO64_CMD`). |
-| **CEMU** `PDS-Lab/CEMU` (ASPLOS'26, last push 2025-12-31) | No | Vendor commands (not the ratified CP/SLM opcodes); FDM memory; programs as shared library or eBPF (ubpf-cemu); needs a patched Linux 6.8 (`linux-cemu`) | Same as FEMU (it is its base: QEMU 8.0) | No (KVM, custom kernel) | None |
-| **OpenCSD / ZCSD** `Dantali0n/OpenCSD` (QEMU 7.2 + SPDK 22.09, last push 2023-11-01) | No | Research CSD on ZNS with eBPF (uBPF), own interface, not CP/SLM; also has an in-memory ZNS backend | QEMU, SPDK, Linux | Not maintained since 2023; no | None |
-| **NVMeVirt** `snu-csl/nvmevirt` (last commit 2026-11-19, no tags or releases) | Yes, but with **Samsung-style opcodes** (store 81h, retrieve 90h, delete A1h, iterate B1h/B2h, exist B3h, batch 85h), **not** the ratified 01h/02h/06h/10h/14h (MEDIUM: source on `main`) | **No** (no CP, no SLM; conventional, NVM, ZNS, KV only) | Linux **kernel module**, kernel 5.15+ headers, a physical-memory range reserved with the `memmap=` boot parameter (reboot), 2+ dedicated cores, x86 (it checks `E820` types), no IOMMU interrupt remapping | **No**: needs module loading, boot parameter, PCI | None |
-| **QEMU `nvme` device** (master docs) | **No** (no KV in the docs; spec 1.4, zoned, FDP, simple copy, metadata only) | **No** | QEMU | n/a | n/a |
-| **SPDK** v26.09 (2026-09-25) | **Yes**, user space: host API `include/spdk/nvme_kv.h` (`spdk_nvme_kv_store/retrieve/delete/exist/list`, KV spec **1.3**), NVMe-oF target passthru of KV namespaces, and a new bdev **`kvmalloc`** = in-memory NVMe KV namespace (RPC `bdev_kvmalloc_create`) | **No** (no CP, SLM or compute symbols in `nvme_spec.h`) | Linux, hugepages normally; `--no-huge -s <MiB>` works | **Yes** (probe below), for KV only | `spdk-sys`-style FFI to a C build; no maintained crate found |
-| **xNVMe** `OpenMPDK/xNVMe` v0.8.1 (2026-11-24) | Yes in the host library (`libxnvme_kvs`, KV 1.0c opcodes) | **No** (headers have KV and NVM, none for CP/SLM) | A library, not a simulator; backends: io_uring/ioctl passthrough on `/dev/ng*`, SPDK, libaio | Library yes; needs a device or SPDK target | `xnvme-sys` 0.7.5 (2024-09-17, stale); the safe `xnvme` crate is a 0.0.0 placeholder |
-| **Samsung KVSSD** `OpenMPDK/KVSSD` | KV emulator behind the old SNIA KV API (Samsung semantics, not NVMe KV 1.x opcodes); last release v1.4.0 (2019) | No | C/C++ build | Probably yes (user space, in memory), not tried; stale | None |
-| **uNVMe** `OpenMPDK/uNVMe` | Samsung user-space driver, last release 2019 | No | | Stale | None |
-| **Linux kernel** | No KV driver; since 6.0 a namespace of an unknown command set gets only the generic node `/dev/ngXnY` (commit eb867ee995bd) | No CP or SLM driver; passthrough only | Host must enable `CC.CSS = 110b` | n/a | Raw ioctl (see below) |
+"Each fix has a test on virtual time that fails before the fix. No timeout is raised and no retry is added to hide a cause." The gate `scripts/time-inventory.sh --gate` fails a fixed real wait in `slicefs` and `storage-engine` tests (`PROJECT.md:21`). Event waits use `until`/`watchdog`, not `sleep`.
 
-The owner's memory ("a framework that simulates NVMe 2.0 features, KV and computational storage") matches **FEMU on `master`**: it is the only maintained tool that has the ratified KV set, the ratified CP 1.2 and SLM 1.2 sets and eBPF downloadable programs in one device model. CEMU is its ancestor for the compute part. (HIGH: read the FEMU docs and the mode table on `master`.)
+---
 
-### Why none of the VM simulators runs in OrbStack (checked 2026-12-02)
+## 6. What NOT to change
 
-A privileged container on this machine's OrbStack (Docker server `linux/amd64`, kernel `7.2.12-orbstack`) shows:
-- **no `/dev/kvm`**, and **no `vmx` flag** in `/proc/cpuinfo` (flag `hypervisor` present): there is no nested hardware virtualization, so FEMU and QEMU can only use TCG (software emulation: slow, timing meaningless, and FEMU's run scripts use `-enable-kvm`);
-- `/proc/config.gz` has `CONFIG_MODULES=y` but **no NVMe, KVM, UIO, VFIO or HugeTLB option lines**, no `/lib/modules`, no `/dev/nvme*`, no PCI devices, and no `/proc/sys/vm/nr_hugepages`. So NVMeVirt (a PCI NVMe device in a module) cannot load, the kernel NVMe/TCP initiator used by SPDK's own KV test (`nvme connect`) does not exist, and SPDK needs `--no-huge`;
-- the kernel headers are exposed at `/sys/kernel/kheaders.tar.xz` and the OrbStack docs say custom modules are "possible but not supported" and need a rebuild at nearly every OrbStack update; one VM and one kernel serve all containers.
-These are properties of the OrbStack VM, not of this host's CPU (the host is x86_64; the earlier claim about Apple-Silicon nested KVM does not apply, and OrbStack still shows no `/dev/kvm`).
+- **Store format 11 is frozen** (`PROJECT.md:15`). None of the four fixes needs a format change. Do not change the pack layout, the `Op` encoding (`oplog.rs:157-160, 188-191`), the journal records or the metadata key layout. No new `Op` record type: replay of a log written by `v2.6.0` and later must keep working, and a fixture store made by `v2.6.0` is read in CI.
+- **Do not raise a timeout or a retry count to hide a cause** (`PROJECT.md:41`; owner rule "cure causes, no longer timeouts"). Replace the rule, do not move the number: `STEP_TRIES`, `STEP_WAIT`, `STEP_WAIT_MAX`, `STORE_BUSY_RETRY_MAX`, `slot_wait`, `REQUEST_MAX`.
+- **Memory bound stays**: `seals_in_flight` and `large_slots()` (the RAM bound of the engine, `store.rs:241-259`), the per-file hard cap (`fs.rs:807-809`), `pool::QUEUE_BYTES` (`pool.rs:61`) and the park byte bound (`retry.rs:20-24`). "A bound on memory, not on time" means these stay and the time limits go.
+- **Release has no request deadline and must free its handle** (`fuse_callbacks.rs:139-145`, PR #408). A retry in release keeps that. The `releasedir` path is untouched.
+- **Do not hold a ranked lock across a pause** (`handlers.rs:582-586`, `debug_assert!(held().is_empty())`). The shared commit gate is taken per attempt (`serve`), never across a wait. A retry of the commit stays outside the exclusive gate.
+- **Do not break the progress watch** (`pool.rs:47-52, 80-154`) or the `slicefs-retry-` panic-abort rule (`pool.rs:231`). A longer wait must tick, or the owner must accept the abort.
+- **`FLUSH_STEP` 4 MiB and `FINAL_STEP` 8 MiB** are inputs of the RSS cap derivation (`fs.rs:171-180`, `CAP_MIB` 320 in `stress_harness.rs:2295-2299`: "do not change it to fit a later run"). Do not change them.
+- **Do not weaken the data guarantees of the write path**: a write that is applied and logged does not fail afterwards (WR-01, `fs.rs:3988-3994`); an `O_APPEND` write must not apply twice (the error comes before the apply, `handlers.rs:548-552`; test `an_append_that_meets_a_busy_store_is_in_the_file_once`, `store_busy_tests.rs:321`).
+- **GC and lease behavior**: `LeaseLost` is permanent (`engine.rs:486-491`); do not turn it into a retry. The collector's floor rule (`writer.rs:1937-1943`) depends on pack numbers being in `writing` until the first write ends: an upload retry must keep `Core::upload` as it is (`writer.rs:3049-3077`).
+- **Stale comments to fix with the code** (not behavior): `STORE_WAIT` at `fs.rs:278, 291, 4133`, `pool.rs:44`, `retry.rs:38`, `lib.rs:107`, `store_busy_tests.rs:3-4`; the `STEP_WAIT` doc `fs.rs:274-279` ("a store wait of it that ended" is no longer counted); `handlers.rs:542-557` (says the FUSE write job parks; the function is test-only).
 
-GitHub-hosted runners: `/dev/kvm` is usable on `ubuntu-latest` after the udev step from the GitHub changelog (2024-04-02, written for 2-vCPU runners; this repo is public, so the 4-vCPU runner applies). MEDIUM; I did not run it. NVMeVirt cannot work there (no reboot, no `memmap=`). A FEMU VM could, with a slow image build (QEMU 10.1 from source) and a guest image; FEMU itself says to prefer physical machines for timing.
+---
 
-### What can run where (recommended lanes)
+## 7. Order and dependencies for the roadmap
 
-| Lane | What | Where | Covers | Status |
-|------|------|-------|--------|--------|
-| **A. In-process mock** (always on) | A Rust device model of KV + SLM + CP semantics (requirements below) | PR CI, OrbStack, anywhere | Trait design, crash and fault tests, offload accounting | To build in the prototypes (extends `MemIo`) |
-| **B. SPDK `kvmalloc` over NVMe/TCP, user space** | `spdk_tgt --no-huge -s 1024`, `bdev_kvmalloc_create`, TCP listener on loopback, a user-space host (SPDK or xNVMe) | OrbStack Docker, GitHub `ubuntu-latest` (Docker) | The **real KV wire protocol** and a real KV 1.3 device model without a kernel module | **Verified on this machine** (below). KV only, no CP/SLM |
-| **C. FEMU qtests in its CI image** | `hw/femu/container/Containerfile`, `qos-test -p .../femu/femu-tests`, qtest accelerator, no KVM | Docker | Reference for exact command semantics and status codes of KV, CP and SLM (use the tests and docs as the spec to cross-check lane A) | Not run here. The qtest protocol is for C test code, not a convenient Rust host |
-| **D. FEMU VM** | `femu_mode=4`/`5` with KVM, guest with passthrough tools | A Linux x86 machine with `/dev/kvm`, by hand | Realistic timing, real program load (shared lib, eBPF) and a Linux guest | Manual lane, later milestone |
-| E. NVMeVirt | module on a Linux x86 box | Bare metal or VM with boot parameter | Samsung-style KV, ZNS | Not recommended (no CP/SLM, non-standard KV opcodes) |
+1. **Diagnosis run for #170** (no code): one S7 run with the seed and the debug lines of section 4. It decides whether finding 2 and finding 8 are real in current code, and which of (a), (b), (c) caused the 4 EIO. Cheap, and it gives the tests of the later phases their cause.
+2. **#734** (engine, `writer.rs:1852-1867`, plus the progress question). It removes `Busy` for packs of many objects at the source and shrinks what #422 has to retry (only other backends and `background_uploads` off still give `Busy`). It changes the time arithmetic of `pool.rs:40-47`.
+3. **#655** (`fs.rs` step waits and counters), including the stale no-progress rule. Independent of #734 in code, but a test for the wait case needs a silent step, which a held pack write on the engine now also makes.
+4. **#422** (release, replay, commit). It depends on the decisions of 2 and 3: after them the only busy sources are the metadata puts and backends with a limit. The typed-busy change at the commit (finding 7) and the swallowed-busy check (finding 8) belong here. The release retry is the largest design item.
+5. Docs: `docs/user/limits.md:273-285` and the stale comments, last, through `af:plain`.
 
-**Lane B probe (HIGH, run 2026-12-02 in OrbStack Docker, Debian bookworm, SPDK `v26.09` built from the tag with `scripts/pkgdep.sh`, `./configure --disable-tests --disable-unit-tests --disable-examples --without-fio --without-vhost --without-crypto --without-rdma --without-idxd --without-uring`):** `spdk_tgt --no-huge -s 1024 -m 0x3` started; `bdev_kvmalloc_create -b KVMalloc0` returned the bdev; `nvmf_create_transport -t TCP`, `nvmf_create_subsystem`, `nvmf_subsystem_add_ns`, `nvmf_subsystem_add_listener -t tcp -a 127.0.0.1 -s 4420` worked; the user-space host `spdk_nvme_identify --no-huge -s 256 -r "trtype:TCP ... subnqn:..."` connected over TCP and reported `Namespace ID:1`, `Command Set Identifier: KV (01h)`. I did **not** run a KV store/retrieve (the repo has no ready KV client app; its own test `test/nvmf/target/kv.sh` uses the kernel `nvme connect`, which OrbStack lacks). The build needed `python3-yaml`, `python3-jinja2`, `python3-jsonschema` in addition to `pkgdep.sh` on bookworm, and took several minutes; bake it into a CI image once.
+**Research flags for planning:**
+- #422 release retry shape (loop in `release_write` vs park): needs a short design step; the owner rule "ask for one-way doors" does not apply (reversible), so spike if unclear and report.
+- #655 progress definition for `wait_step`: decide with a spike that holds a pack write (`hold_writes`) inside a step on `ManualClock`.
+- Finding 8 (ZERO digest): needs a test first; if real it is a separate bug to file.
+- #734 progress and abort: owner call on whether a stuck store should still abort after 200 s without progress.
 
-### Rust access to a real or simulated device (later milestone)
+---
 
-- **Generic path, no new crate:** the stable kernel ABI. Open `/dev/ngXnY` (or `/dev/nvmeX` when the controller has one namespace), fill `struct nvme_passthru_cmd64` and call `ioctl(NVME_IOCTL_IO64_CMD)` / `NVME_IOCTL_ADMIN64_CMD` with the workspace's existing `libc` 0.2. About 100 lines; FEMU's own docs use exactly this path (`nvme io-passthru`). It needs a kernel NVMe driver, so it works for lane D and for real hardware, not in OrbStack.
-- `nvme-cli-sys` 1.0.0 (2026-07-13, UAPI structs and ioctl numbers) and `libnvme` 0.9.0 (2026-06-01, safe wrapper over the C library `libnvme`) exist and are young. The C library has the CP/SLM admin opcodes and CSI values. Try `nvme-cli-sys` first if a typed struct layer is wanted; do not add either in v2.5.
-- User-space over fabrics (lane B): a C FFI to SPDK (`spdk_nvme_connect` with a TCP transport ID, `spdk_nvme_kv_*`) or the C `xNVMe` library. No maintained Rust binding exists (`xnvme-sys` 0.7.5 is from 2024-09-17). Writing a minimal NVMe/TCP initiator in Rust is possible but large; not recommended.
-- eBPF for the mock and for downloadable programs: `rbpf` 0.4.3 (2026-11-20) or `solana-sbpf` 0.29.0 (2026-11-30), both a Rust eBPF VM with a JIT. (HIGH for versions; not evaluated for API or limits.)
+## 8. Open questions and gaps
 
-### What a faithful user-space mock of the device needs (requirements for the prototypes' mock backend)
-
-The mock is lane A, an extension of `MemIo`. "Faithful" means it fails in the ways a device fails, not only that it stores bytes. Required behaviors, each tied to a FEMU or spec fact above:
-
-1. **Command interface.** Submit a command, get a completion (status code type + code, 32-bit result dword, `Do Not Retry` bit). Several commands in flight, completions in any order. Per-command size limit (MDTS; FEMU default 4 MiB). Namespace ID checks (broadcast ID refused). Controller reset drops in-flight commands.
-2. **Namespaces by command set.** NVM (blocks, with a volatile write cache, Flush, and an atomic-write unit: a power cut may keep any prefix of unflushed blocks or tear a write at the atomic unit), KV (below), SLM, CP. One memory and one compute namespace per controller is enough (FEMU's own limit).
-3. **SLM.** Byte memory of a configured size, dword-aligned access, **volatile**: wiped on reset and on a simulated power cut. Each command atomic as a whole (FEMU: a lock serializes SLM access; a failed transfer changes nothing). Memory Copy between SLM and blocks, with the bytes charged to a counter.
-4. **CP.** A program table with PIND, device-defined programs (registered Rust functions, for example copy, BLAKE3 over a range, "find chunk IDs in a page"), downloadable programs (bytes loaded by Load Program, run by an eBPF VM such as `rbpf` with bounded memory and an instruction cap; a shared-library or closure type only as a test shortcut), Activate/Deactivate with a MAXACT limit, memory range sets with MAXMEMRS/MAXMEMR limits, Execute with a 64-bit return value. The "in use" refusals (99h program, 95h range set), invalid-PIND, invalid-range statuses. A program sees **copies** of its ranges and the device writes the changed bytes back when it returns (FEMU semantics); a run cannot touch memory outside its set. A program that never returns holds its compute unit (a fault knob). **Dropped-result fault:** reset or queue deletion during Execute drops the completion but the program still runs and may already have written SLM.
-5. **KV namespace** (as a device **service**, not a trait constraint): Store with only-if-exists / only-if-absent bits (status 87h key missing, 89h key exists), Retrieve with a short buffer returning the full size in dword 0, Exist, Delete (missing key succeeds unless the EDNEK feature bit is set), List with pages of keys (order unspecified, stable while no write happens), capacity (MNK and value space) exhaustion status, key and value size limits as **configurable** knobs (default stock 16 bytes and 2 MiB, raise them for our own layout). Writes durable only after a Flush when the volatile write cache is on.
-6. **Timing and cost model (optional, switchable).** Per-command latency from simple parameters (read, program, erase page times as in FEMU) so the bench can show queueing; program run time as a parameter (FEMU scales host time by `csf_runtime_scale`, default 3). Bytes moved over the host link are always counted.
-7. **Fault injection.** Status faults per opcode and per Nth command; torn write at power cut; lost completion; duplicate completion after retry; capacity exceeded; SLM wipe; program error returned as Invalid Field; controller reset at a chosen command boundary. The same knobs apply to the S3 side of the mock (see "if the backend is the fault mock").
-8. **Observability.** Counters by command and by program (calls, bytes in, bytes out, bytes SLM to blocks), and a command log that a test can replay or compare with a FEMU qtest transcript (lane C) to check the mock against the reference device model.
-9. **No kernel, no PCI.** It is a library type behind the same trait the S3 and local FS backends implement, so it runs in plain `cargo test` in OrbStack, GitHub runners and on the Mac host (without mounting anything).
-
-Not required: PCI config space, MSI-X, queue doorbells, PRP/SGL parsing, namespace management, protection information, ZNS, multi-controller subsystems or reachability groups (FEMU itself takes shortcuts there, and none of it changes what the file system sees).
-
-### Decision summary for the NVMe part
-
-- **v2.5:** no NVMe crate, no NVMe backend. Put the offload capability class and the command-shaped call into the trait design (points 1 to 6 above) and make the fault mock able to grow KV, SLM and CP (items 1 to 9). A prototype whose trait cannot express "run program P on ranges R in SLM, get a u64" fails the NVMe fit criterion.
-- **First NVMe milestone later:** lane A (mock) plus lane B (SPDK `kvmalloc`, KV only) in Docker CI; lane D (FEMU VM with CP, SLM, eBPF) by hand on an x86 Linux machine with KVM; pin FEMU by commit.
-- **Not recommended:** NVMeVirt (no CP/SLM, non-standard KV opcodes, module and boot parameter), QEMU `nvme` (no KV or CP), OpenCSD and uNVMe and KVSSD (stale, different interfaces).
-- **Open (LOW):** I could not read the ratified CP and SLM specs, so the exact fields of Load Program, the program-type values for downloadable eBPF and the status code list come from FEMU's implementation notes and from slides. Get the CP 1.2 and SLM 1.2 PDFs from nvmexpress.org before fixing any wire-level data type.
+- Which of (a), (b), (c) of section 4 caused the S7 EIO is unknown; the run has no kept debug lines and used old code. No claim about it is HIGH.
+- I did not run any test or build (read-only research). Test names above were found by reading; none was run to confirm it passes today.
+- I did not trace the S3 backend (`s3://`): an upload there can be slower than a local disk, and the final commit "needs a longer stop timeout" (`PROJECT.md:28`, #760). The slot-wait fix applies to it too, but its latency profile is not measured here.
+- Pause granularity: `crate::request::pause` is a clock sleep (`request.rs:137-145`); a release retry loop on the request thread blocks a worker (with `--workers 1` the reader thread). Whether a release may block a worker for long is a design question for #422 (the park exists for that reason, `retry.rs:1-8`).
 
 ## Sources
 
-- crates.io API (2026-12-02): `object_store` 0.14.2, `aws-sdk-s3` 1.163.0, `aws-config` 1.13.4, `opendal` 0.59.5, `s3s` / `s3s-fs` 0.17.0, `rust-s3` 0.39.0, `rusty-s3` 0.12.0, `ureq` 3.5.2, `tokio` 1.54.1, `futures` 0.3.34, `fjall` 3.1.13, `sled` 0.34.7, `redb` 5.0.1, `rocksdb` 0.25.0. MSRVs from the per-version crates.io record. HIGH.
-- `object_store-0.14.2.crate`, `s3s-fs-0.17.0.crate`, `opendal-0.59.5.crate` unpacked and read (feature names, `PutMode`, `PutMultipartOptions`, `S3ConditionalPut` default, s3s-fs `put_object`). HIGH.
-- `apache/opendal` `core/core/src/types/capability.rs` and `blocking/operator.rs` on `main` (capability field names, blocking operator needs `Handle::try_current`). MEDIUM.
-- AWS S3 User Guide, "How to prevent object overwrites with conditional writes" (fetched 2026-12-02); AWS What's New 2024-08 and 2024-11. HIGH.
-- tokio docs, `runtime::Handle::block_on` (fetched 2026-12-02). HIGH.
-- Probe runs against VersityGW v1.11.0, RustFS 1.0.7, s3s-fs 0.17.0 in OrbStack Docker, 2026-12-02. HIGH (see limits above).
-- GitHub API: repo state of `minio/minio` (archived), `localstack/localstack` (archived), `versity/versitygw`, `rustfs/rustfs`, `s3s-project/s3s`, `snu-csl/nvmevirt`, `OpenMPDK/xNVMe`, `MoatLab/FEMU`, `spdk/spdk`, `OpenMPDK/KVSSD`. Docker Hub tag lists. HIGH for dates.
-- RustFS `docs/architecture/s3-compatibility-matrix.md`; VersityGW and SeaweedFS issue titles. MEDIUM.
-- NVMe, first-hand (HIGH): FEMU `master` docs `hw/femu/docs/modes/kvssd.md`, `modes/csd.md`, `features/cp-slm.md`, `getting-started/requirements.md` and `.github/workflows/container.yml` (HEAD 52b29012f227, 2026-12-02); SPDK `v26.09` `CHANGELOG.md`, `include/spdk/nvme_spec.h`, `test/nvmf/target/kv.sh`, built and run in OrbStack Docker (lane B probe); QEMU `master` `docs/system/devices/nvme.rst` (no KV or CP text); OrbStack VM probe from a privileged container (`/dev/kvm`, `/proc/cpuinfo`, `/proc/config.gz`, `/sys/kernel/kheaders.tar.xz`); crates.io API for `rbpf`, `solana-sbpf`, `nvme-cli-sys`, `libnvme`, `xnvme-sys`.
-- NVMe, source read (MEDIUM): `libnvme` `types.h` (CSI values, CP/SLM admin opcodes, KV opcodes), `xNVMe` `libxnvme_spec.h` and README, `nvmevirt` `nvme.h` and README, `CEMU` and `OpenCSD` READMEs, SNIA "NVMe key value standard Q&A", NVM Express press release 2024-01-16 and SNIA SDC slides on Computational Programs (device-defined and downloadable programs, eBPF proposal), OrbStack machines docs, GitHub changelog 2024-04-02 (KVM on 2-vCPU runners).
-- Not obtained: the ratified NVMe CP 1.x, SLM 1.x and KV 1.x specification text (PDF not extractable here). Wire-level field layouts above come from FEMU's implementation notes and headers.
-- Garage S3 compatibility page (no statement on conditional headers). LOW.
-
----
-*Stack research for: SliceFS v2.5 Storage backends (S3 client, S3 test servers, sync bridge; NVMe KV postponed)*
-*Researched: 2026-12-02*
+- Code read at the lines cited above (branch `gsd/v2.10-start`): `crates/slicefs/src/{filesystem,handlers,retry,request,pool,flusher,commit_timer,fuse_callbacks,oplog,mount,ctl}.rs`, `crates/storage-engine/src/{writer,store,error}.rs`, `crates/chunk-store/src/{lib,engine}.rs`, `crates/metadata/src/{store,store_io,refs}.rs`, `crates/metadata/src/wal/{mod,journal}.rs`.
+- Tests read: `crates/slicefs-cli/tests/{store_busy_tests,lock_free_io,stress_harness,flusher_tests}.rs`, `crates/storage-engine/tests/seal.rs`.
+- Issues #170, #655, #422, #734 (`gh issue view`), HIGH.
+- Run evidence: `.planning/milestones/v2.2-phases/21-worker-pool/runs/s7-memory-diagnosis.log` (line 68) and `s7-memory-diagnosis-NOTES.md` (lines 32, 75-77), HIGH for the numbers, old code.

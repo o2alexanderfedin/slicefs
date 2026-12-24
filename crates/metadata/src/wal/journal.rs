@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chunk_store::lock_stats::Site;
 use chunk_store::sync::{assert_none_at_least, Mutex, Rank};
-use storage_engine::BranchLog;
+use storage_engine::{BranchLog, BranchRecord};
 
 use super::{JournalLsn, Lsn, WalCut, WalEntry, WalError};
 
@@ -25,7 +25,7 @@ use super::{JournalLsn, Lsn, WalCut, WalEntry, WalError};
 struct Pending {
     /// The last LSN given out (the first record gets 1).
     last: u64,
-    records: Vec<Vec<u8>>,
+    records: Vec<BranchRecord>,
     /// The bytes of `records`, with the frame that the journal adds.
     bytes: usize,
 }
@@ -94,7 +94,7 @@ impl JournalLog {
         let mut p = self.pending.lock();
         p.last += 1;
         if !self.failed.load(Ordering::Acquire) {
-            p.bytes += framed(&record);
+            p.bytes += framed(record.payload()) + 1;
             p.records.push(record);
         }
         Lsn(p.last)
@@ -123,7 +123,7 @@ impl JournalLog {
         }
         assert_none_at_least(Rank::Store);
         for record in &batch {
-            match self.log.append(record) {
+            match self.log.append_record(record) {
                 Ok(at) => w.last = Some(at),
                 Err(e) => {
                     self.failed.store(true, Ordering::Release);
@@ -200,7 +200,14 @@ impl JournalLog {
     ) -> Result<(), WalError> {
         // The records after the cut are durable before the commit stops the
         // replay of the records before it.
-        self.sync()?;
+        // Every pre-cut mutation is now represented by the durable
+        // objects. If nothing follows the cut, publishing their head is
+        // the durability fence. Relogged extents and any other suffix
+        // still take the full WAL path before changing the head.
+        self.drain()?;
+        if cut.old_failed || self.is_failed() || !self.log.checkpoint_covers(cut.last) {
+            self.sync()?;
+        }
         assert_none_at_least(Rank::Store);
         cs.commit_branch(&self.log, head, crate::kinds::K_COMMIT, note, cut.last)
             .map(drop)

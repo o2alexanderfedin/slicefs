@@ -12,7 +12,7 @@
 //!
 //! Both forms keep the pages that lookups read in a [`PageCache`], after the
 //! check and the unpack, up to [`Tuning::snapshot_cache`] bytes. The lock of
-//! the cache covers only its map: a miss reads with no lock held, so the
+//! the cache covers its map and its use order, and no read: a miss reads with no lock held, so the
 //! lookups of many threads run at the same time. Two threads that miss the
 //! same page can both read it; that is allowed.
 //!
@@ -22,7 +22,7 @@
 use crate::error::{Result, corrupt};
 use crate::snapshot::SnapshotReader;
 use crate::store::Store;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::{Scratch, SnapName, TempScratch};
@@ -44,17 +44,101 @@ fn first_read(len: u64) -> u64 {
 pub(crate) type SnapRead = Box<dyn Fn(u64, &mut [u8]) -> Result<()> + Send + Sync>;
 
 /// The pages of one object after their check and unpack, by offset, up to a
-/// byte limit. The oldest page goes first when a new one does not fit.
+/// byte limit. The page used least recently goes first when a new one does
+/// not fit (#573): a page that every lookup uses, such as the dictionary
+/// page, stays. The use order is a list in a slab, as in the page cache of
+/// the index (#496), so a hit takes one lock, one hash lookup and a few
+/// index writes.
 pub(crate) struct PageCache {
     max: usize,
     kept: Mutex<Kept>,
 }
 
-#[derive(Default)]
+/// No slot.
+const NIL: usize = usize::MAX;
+
+/// A kept page and its place in the use order.
+struct Slot {
+    off: u64,
+    hash: [u8; 16],
+    /// None when the slot is free.
+    page: Option<Arc<Vec<u8>>>,
+    /// The slot used before this one.
+    prev: usize,
+    /// The slot used after this one.
+    next: usize,
+}
+
+/// The pages, and their use order as a list through the slots. The slots
+/// are at most the pages that the limit holds at one time.
 struct Kept {
-    pages: HashMap<u64, ([u8; 16], Arc<Vec<u8>>)>,
-    order: VecDeque<u64>,
+    map: HashMap<u64, usize>,
+    slots: Vec<Slot>,
+    /// The free slots.
+    free: Vec<usize>,
+    /// The slot used least recently.
+    head: usize,
+    /// The slot used last.
+    tail: usize,
     bytes: usize,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Kept { map: HashMap::new(), slots: Vec::new(), free: Vec::new(), head: NIL, tail: NIL, bytes: 0 }
+    }
+}
+
+impl Kept {
+    /// Takes a slot out of the use order.
+    fn unlink(&mut self, i: usize) {
+        let (prev, next) = (self.slots[i].prev, self.slots[i].next);
+        match prev {
+            NIL => self.head = next,
+            p => self.slots[p].next = next,
+        }
+        match next {
+            NIL => self.tail = prev,
+            n => self.slots[n].prev = prev,
+        }
+    }
+
+    /// Puts a slot at the end of the use order.
+    fn push_back(&mut self, i: usize) {
+        self.slots[i].prev = self.tail;
+        self.slots[i].next = NIL;
+        match self.tail {
+            NIL => self.head = i,
+            t => self.slots[t].next = i,
+        }
+        self.tail = i;
+    }
+
+    fn insert(&mut self, off: u64, hash: [u8; 16], page: Arc<Vec<u8>>) {
+        self.bytes += page.len();
+        let slot = Slot { off, hash, page: Some(page), prev: NIL, next: NIL };
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.slots[i] = slot;
+                i
+            }
+            None => {
+                self.slots.push(slot);
+                self.slots.len() - 1
+            }
+        };
+        self.push_back(i);
+        self.map.insert(off, i);
+    }
+
+    fn remove(&mut self, off: u64) {
+        if let Some(i) = self.map.remove(&off) {
+            self.unlink(i);
+            let page = self.slots[i].page.take().expect("a used slot has a page");
+            self.bytes -= page.len();
+            self.free.push(i);
+        }
+    }
 }
 
 impl PageCache {
@@ -66,32 +150,41 @@ impl PageCache {
         self.kept.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The page at `off` whose index entry has the hash `hash`.
+    /// The page at `off` whose index entry has the hash `hash`. A hit makes
+    /// the page the one used last; a page with another hash is a miss and
+    /// keeps its place.
     pub(crate) fn get(&self, off: u64, hash: &[u8; 16]) -> Option<Arc<Vec<u8>>> {
-        let kept = self.lock();
-        let (h, page) = kept.pages.get(&off)?;
-        (h == hash).then(|| Arc::clone(page))
+        let mut kept = self.lock();
+        let i = *kept.map.get(&off)?;
+        if kept.slots[i].hash != *hash {
+            return None;
+        }
+        if kept.tail != i {
+            kept.unlink(i);
+            kept.push_back(i);
+        }
+        kept.slots[i].page.clone()
     }
 
-    /// Keeps a page. A page longer than the limit is not kept.
+    /// Keeps a page as the one used last, after the pages used least
+    /// recently make room. A page longer than the limit is not kept. A page
+    /// at a kept offset (two threads that missed it) takes its place.
     pub(crate) fn put(&self, off: u64, hash: [u8; 16], page: Arc<Vec<u8>>) {
-        let n = page.len();
-        if n > self.max {
+        if page.len() > self.max {
             return;
         }
         let mut kept = self.lock();
-        if kept.pages.contains_key(&off) {
-            return;
-        }
-        while kept.bytes + n > self.max {
-            let Some(old) = kept.order.pop_front() else { break };
-            if let Some((_, p)) = kept.pages.remove(&old) {
-                kept.bytes -= p.len();
+        kept.remove(off);
+        // Room first, so the slots are at most the pages of the limit.
+        while kept.bytes + page.len() > self.max {
+            let old = kept.head;
+            if old == NIL {
+                break;
             }
+            let o = kept.slots[old].off;
+            kept.remove(o);
         }
-        kept.pages.insert(off, (hash, page));
-        kept.order.push_back(off);
-        kept.bytes += n;
+        kept.insert(off, hash, page);
     }
 
     /// The bytes of the kept pages.
@@ -149,5 +242,160 @@ impl SnapFile {
         let reader = SnapshotReader::open_with(read, name.len, store.hasher, first_read(name.len))?;
         let reader = reader.with_cache(cache);
         Ok(SnapFile { reader })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PageCache;
+    use std::sync::Arc;
+
+    /// A page of `n` bytes with the hash `h` (the cache does not check the
+    /// hash against the bytes; the reader does that before the put).
+    fn page(n: usize, h: u8) -> ([u8; 16], Arc<Vec<u8>>) {
+        ([h; 16], Arc::new(vec![h; n]))
+    }
+
+    fn put(c: &PageCache, off: u64, n: usize) {
+        let (h, p) = page(n, off as u8);
+        c.put(off, h, p);
+    }
+
+    fn has(c: &PageCache, off: u64) -> bool {
+        c.get(off, &[off as u8; 16]).is_some()
+    }
+
+    /// SNAPC-01: a hit makes a page recent, so a new page drops the page
+    /// used least recently, not the oldest page.
+    #[test]
+    fn a_hit_keeps_a_page() {
+        let c = PageCache::new(30);
+        for off in 1..=3 {
+            put(&c, off, 10);
+        }
+        assert!(has(&c, 1));
+        put(&c, 4, 10);
+        assert!(has(&c, 1), "the page used last stays");
+        assert!(!has(&c, 2), "the page used least recently goes");
+        assert!(has(&c, 3) && has(&c, 4));
+        assert_eq!(c.bytes(), 30);
+    }
+
+    /// With no hits the pages go in the order of their puts.
+    #[test]
+    fn pages_go_in_use_order() {
+        let c = PageCache::new(30);
+        for off in 1..=5 {
+            put(&c, off, 10);
+        }
+        assert!(!has(&c, 1) && !has(&c, 2));
+        // The gets of 3, 4 and 5 leave 3 as the page used least recently.
+        assert!(has(&c, 3) && has(&c, 4) && has(&c, 5));
+        put(&c, 6, 20);
+        assert!(!has(&c, 3) && !has(&c, 4), "two pages make room for one of 20 bytes");
+        assert!(has(&c, 5) && has(&c, 6));
+        assert_eq!(c.bytes(), 30);
+    }
+
+    /// The bytes stay at or below the limit, and a page longer than the limit
+    /// is not kept (and drops nothing).
+    #[test]
+    fn the_cache_keeps_its_byte_limit() {
+        let c = PageCache::new(25);
+        for off in 0..100 {
+            put(&c, off, 1 + (off as usize * 7) % 13);
+            assert!(c.bytes() <= 25, "{} bytes", c.bytes());
+        }
+        let before = c.bytes();
+        put(&c, 1000, 26);
+        assert!(!has(&c, 1000), "a page longer than the limit is not kept");
+        assert_eq!(c.bytes(), before);
+        put(&c, 1001, 25);
+        assert!(has(&c, 1001), "a page of the limit is kept");
+        assert_eq!(c.bytes(), 25);
+    }
+
+    /// D-03: a page comes back only for the hash of its index entry, and a
+    /// get with another hash does not make it recent.
+    #[test]
+    fn a_wrong_hash_is_a_miss() {
+        let c = PageCache::new(20);
+        put(&c, 1, 10);
+        put(&c, 2, 10);
+        assert!(c.get(1, &[9; 16]).is_none());
+        put(&c, 3, 10);
+        assert!(!has(&c, 1), "the miss did not make page 1 recent");
+        assert!(has(&c, 2) && has(&c, 3));
+    }
+
+    /// The slots, the map, the free list and the use order agree: each used
+    /// slot is in the map and in the order once, each other slot is free, and
+    /// the slots are at most the pages that the limit can hold.
+    fn check_slots(c: &PageCache, most_pages: usize) {
+        let kept = c.lock();
+        assert_eq!(kept.map.len() + kept.free.len(), kept.slots.len(), "each slot is used or free");
+        assert!(kept.slots.len() <= most_pages, "{} slots for at most {most_pages} pages", kept.slots.len());
+        let nil = super::NIL;
+        let (mut i, mut prev, mut seen, mut bytes) = (kept.head, nil, 0, 0);
+        while i != nil {
+            assert_eq!(kept.slots[i].prev, prev, "the back link of slot {i}");
+            assert_eq!(kept.map.get(&kept.slots[i].off), Some(&i), "slot {i} is in the map");
+            bytes += kept.slots[i].page.as_ref().expect("a slot in the order has a page").len();
+            seen += 1;
+            assert!(seen <= kept.map.len(), "the order has no loop");
+            prev = i;
+            i = kept.slots[i].next;
+        }
+        assert_eq!(prev, kept.tail);
+        assert_eq!(seen, kept.map.len(), "each page is in the order");
+        assert_eq!(bytes, kept.bytes);
+        for &f in &kept.free {
+            assert!(kept.slots[f].page.is_none(), "free slot {f} has no page");
+        }
+    }
+
+    /// WR-01 of the review: after many puts, hits and evictions, the slot
+    /// list does not grow past the pages that the limit holds (the free slots
+    /// are used again), and its links agree with the map.
+    #[test]
+    fn the_slots_are_used_again_and_stay_linked() {
+        let c = PageCache::new(40);
+        for round in 0..500u64 {
+            let off = (round * 7) % 23;
+            put(&c, off, 1 + (round as usize % 4) * 3);
+            if round % 3 == 0 {
+                let _ = has(&c, (round * 5) % 23);
+            }
+            check_slots(&c, 40);
+        }
+    }
+
+    /// IN-03 of the review: a put of another page (another hash and length)
+    /// at a kept offset replaces the old page and its byte count.
+    #[test]
+    fn a_new_page_at_a_kept_offset_replaces_the_old_one() {
+        let c = PageCache::new(30);
+        put(&c, 1, 10);
+        c.put(1, [7; 16], Arc::new(vec![7; 15]));
+        assert!(c.get(1, &[7; 16]).is_some_and(|p| p.len() == 15), "the new page is kept");
+        assert!(!has(&c, 1), "the old hash is a miss");
+        assert_eq!(c.bytes(), 15);
+        check_slots(&c, 30);
+    }
+
+    /// A second put of a kept offset (two threads that missed the same page)
+    /// counts its bytes one time and makes the page recent.
+    #[test]
+    fn a_second_put_of_a_page_counts_once() {
+        let c = PageCache::new(30);
+        put(&c, 1, 10);
+        put(&c, 2, 10);
+        put(&c, 1, 10);
+        assert_eq!(c.bytes(), 20);
+        put(&c, 3, 10);
+        put(&c, 4, 10);
+        assert!(has(&c, 1), "the second put made page 1 recent");
+        assert!(!has(&c, 2));
+        assert_eq!(c.bytes(), 30);
     }
 }

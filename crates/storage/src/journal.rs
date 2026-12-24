@@ -55,6 +55,7 @@ struct State {
     /// The end of the last record.
     end: u64,
     broken: bool,
+    checkpoints: bool,
     /// The records below this position are durable.
     durable: u64,
     /// One more each time `drop_before` puts a new file in place.
@@ -247,6 +248,10 @@ fn record(
 
 /// Puts a new file in place: the floor and a range of an older file.
 fn install(dir: &Path, floor: u64, from: Option<(&File, u64, u64)>, sync: FileSync) -> io::Result<File> {
+    install_with_note(dir, floor, from, sync, None)
+}
+
+fn install_with_note(dir: &Path, floor: u64, from: Option<(&File, u64, u64)>, sync: FileSync, note: Option<&[u8]>) -> io::Result<File> {
     let temp = dir.join("journal.new");
     let mut how = File::options();
     let how = how.read(true).write(true).create(true).truncate(true);
@@ -262,6 +267,9 @@ fn install(dir: &Path, floor: u64, from: Option<(&File, u64, u64)>, sync: FileSy
             off += n as u64;
             to += n as u64;
         }
+    }
+    if let Some(bytes) = note {
+        append_record(&file, START, &head(floor, bytes), bytes)?;
     }
     sync.all(&file)?;
     fs::rename(temp, dir.join("journal"))?;
@@ -368,6 +376,7 @@ impl FileJournal {
                 next,
                 end,
                 broken: false,
+                checkpoints: false,
                 durable: next,
                 gen: 0,
                 syncing: false,
@@ -444,6 +453,69 @@ impl FileJournal {
     }
 }
 
+// A long zero suffix needs no blocks. Only use this on a clean EOF:
+// open repairs torn suffixes, append rolls back short writes and install
+// starts a fresh file. Never skip bytes on an in-place overwrite.
+fn append_record(file: &File, off: u64, header: &[u8; HEAD], data: &[u8]) -> io::Result<()> {
+    // Keep a small prefix for the branch, WAL, and operation headers.
+    // The quick probe makes the normal incompressible case constant work.
+    if data.len() >= 32 * 1024 && data[128..136] == [0; 8]
+        && data[128..].iter().all(|&b| b == 0)
+    {
+        write_frame(file, off, header, &data[..128])?;
+        return file.set_len(off + HEAD as u64 + data.len() as u64);
+    }
+    write_frame(file, off, header, data)
+}
+
+fn write_frame(file: &File, off: u64, header: &[u8; HEAD], data: &[u8]) -> io::Result<()> {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+    {
+        use std::os::fd::AsRawFd;
+        let parts = [header.as_slice(), data].map(|s| libc::iovec {
+            iov_base: s.as_ptr().cast_mut().cast(),
+            iov_len: s.len(),
+        });
+        let pos = i64::try_from(off).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // SAFETY: pwritev only reads these two live slices, the descriptor
+        // is borrowed for the call and the record size was checked by append.
+        let n = unsafe { libc::pwritev(file.as_raw_fd(), parts.as_ptr(), 2, pos) };
+        if n == (HEAD + data.len()) as isize {
+            return Ok(());
+        }
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if !matches!(e.raw_os_error(), Some(libc::EINTR | libc::ENOSYS | libc::EOPNOTSUPP)) {
+                return Err(e);
+            }
+        }
+        // Short write or unsupported syscall. The append lock is still
+        // held and no reader can see this record yet. Rewrite at the same
+        // offsets using the portable exact-write path.
+    }
+    file.write_all_at(header, off)?;
+    file.write_all_at(data, off + HEAD as u64)
+}
+
+// Start background writeback of completed extents while later records
+// arrive. Never wait for it or advance durable here. Only sync() can
+// acknowledge a fence, including when this optional hint is unsupported.
+#[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+fn start_writeback(file: &File, old: u64, end: u64) {
+    use std::os::fd::AsRawFd;
+    const STRIDE: u64 = 8 << 20;
+    let start = old / STRIDE * STRIDE;
+    let stop = end / STRIDE * STRIDE;
+    if stop > start {
+        // SAFETY: the descriptor remains open for the synchronous syscall.
+        // WRITE alone has no wait or completion/error-consumption flags.
+        unsafe {
+            libc::sync_file_range(file.as_raw_fd(), start as i64, (stop - start) as i64,
+                libc::SYNC_FILE_RANGE_WRITE);
+        }
+    }
+}
+
 impl Journal for FileJournal {
     fn append(&self, rec: &[u8]) -> Result<Lsn> {
         let op = "append";
@@ -452,14 +524,17 @@ impl Journal for FileJournal {
         }
         self.change(op, |s| {
             let at = s.end + HEAD as u64;
-            let wrote = s
-                .file
-                .write_all_at(&head(s.next, rec), s.end)
-                .and_then(|()| s.file.write_all_at(rec, at));
+            let wrote = append_record(&s.file, s.end, &head(s.next, rec), rec);
             if let Err(e) = wrote {
                 // A part of the record can be there.
                 s.broken = s.file.set_len(s.end).is_err();
                 return Err(e);
+            }
+            #[cfg(all(target_os = "linux", target_pointer_width = "64", not(miri)))]
+            // In checkpoint mode give the first 256 MiB a chance to be
+            // retired. Kernel pressure and dirty timers still apply.
+            if self.sync == FileSync::Full && (!s.checkpoints || s.end >= 256 << 20) {
+                start_writeback(&s.file, s.end, at + rec.len() as u64);
             }
             s.end = at + rec.len() as u64;
             s.next += 1;
@@ -583,6 +658,51 @@ impl Journal for FileJournal {
         Ok(())
     }
 
+    fn enable_checkpoints(&self) {
+        self.state.lock().unwrap().checkpoints = true;
+    }
+
+    fn checkpoint_due(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        s.checkpoints && !s.broken && s.end >= 8 << 20 && s.durable < s.next
+    }
+
+    fn checkpoint_covers(&self, end: Lsn) -> bool {
+        let s = self.state.lock().unwrap();
+        s.checkpoints && !s.broken && !s.syncing && s.next == end.0
+    }
+
+    fn retire_covered(&self, end: Lsn, note: &[u8], recover: bool) -> Result<bool> {
+        self.change("drop_before", |s| {
+            // After a power cut the head can cover more than survived in
+            // the old file. Never reuse any of those positions on reopen.
+            if s.syncing || s.next > end.0 || (if recover { s.next == end.0 } else { !s.checkpoints || s.next != end.0 }) {
+                return Ok(false);
+            }
+            let next = end.0.checked_add(1).ok_or_else(|| io::Error::other("journal position exhausted"))?;
+            if note.len() > MAX_RECORD {
+                return Err(io::Error::other("journal note too long"));
+            }
+            // A rename failure can leave the pathname ambiguous. As with
+            // drop_before, reject further mutations until the next open.
+            s.broken = true;
+            let file = install_with_note(&self.dir, end.0, None, self.sync, Some(note))?;
+            s.file = Arc::new(file);
+            s.floor = end.0;
+            s.next = next;
+            s.end = START + HEAD as u64 + note.len() as u64;
+            s.durable = next;
+            s.end_next = next;
+            s.cohort = 0;
+            s.back_by = None;
+            s.watched = false;
+            s.soon = 0;
+            s.gen += 1;
+            s.broken = false;
+            Ok(true)
+        })
+    }
+
     fn drop_before(&self, l: Lsn) -> Result<()> {
         self.change("drop_before", |s| {
             if l.0 <= s.floor {
@@ -623,6 +743,91 @@ mod tests {
         })
         .unwrap();
         out
+    }
+
+    #[test]
+    fn checkpoint_requires_exact_cover_and_preserves_a_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = FileJournal::open(dir.path()).unwrap();
+        j.append(b"first").unwrap();
+        assert!(!j.checkpoint_covers(Lsn(1)));
+        j.enable_checkpoints();
+        assert!(j.checkpoint_covers(Lsn(1)));
+        j.append(b"relogged").unwrap();
+        assert!(!j.checkpoint_covers(Lsn(1)));
+        assert!(!j.retire_covered(Lsn(1), b"owner", false).unwrap());
+        assert!(!j.retire_covered(Lsn(1), b"owner", true).unwrap());
+        assert_eq!(all(&j).len(), 2);
+        assert!(j.retire_covered(Lsn(2), b"owner", false).unwrap());
+        drop(j);
+        let j = FileJournal::open(dir.path()).unwrap();
+        assert_eq!(all(&j), [(2, b"owner".to_vec())]);
+        assert_eq!(j.append(b"after").unwrap(), Lsn(3));
+    }
+
+    #[test]
+    fn recovery_fences_a_short_old_file_even_without_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = FileJournal::open(dir.path()).unwrap();
+        j.append(b"old note").unwrap();
+        assert!(j.retire_covered(Lsn(100), b"owner", true).unwrap());
+        drop(j);
+        let j = FileJournal::open(dir.path()).unwrap();
+        assert_eq!(all(&j), [(100, b"owner".to_vec())]);
+        assert_eq!(j.append(b"new").unwrap(), Lsn(101));
+    }
+
+    #[test]
+    fn checkpoint_install_failure_blocks_changes_until_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = FileJournal::open(dir.path()).unwrap();
+        j.enable_checkpoints();
+        j.append(b"first").unwrap();
+        fs::create_dir(dir.path().join("journal.new")).unwrap();
+        assert!(j.retire_covered(Lsn(1), b"note", false).is_err());
+        assert!(j.append(b"new").is_err());
+        assert!(j.sync().is_err());
+        drop(j);
+        assert_eq!(all(&FileJournal::open(dir.path()).unwrap()), [(0, b"first".to_vec())]);
+    }
+
+    #[test]
+    fn sparse_and_dense_records_reopen_and_survive_a_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zero = vec![0; 128 << 10];
+        zero[..128].fill(7);
+        let mut almost = zero.clone();
+        *almost.last_mut().unwrap() = 1;
+        let j = FileJournal::open(dir.path()).unwrap();
+        j.append(b"prefix").unwrap();
+        j.append(&zero).unwrap();
+        j.append(&almost).unwrap();
+        j.append(&zero).unwrap();
+        j.sync().unwrap();
+        drop(j);
+        let j = FileJournal::open(dir.path()).unwrap();
+        assert_eq!(all(&j)[1..], [(1, zero.clone()), (2, almost.clone()), (3, zero.clone())]);
+        j.drop_before(Lsn(1)).unwrap();
+        drop(j);
+        let j = FileJournal::open(dir.path()).unwrap();
+        assert_eq!(all(&j), [(1, zero.clone()), (2, almost), (3, zero)]);
+    }
+
+    #[test]
+    fn torn_sparse_tail_is_cut_before_reusing_the_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = FileJournal::open(dir.path()).unwrap();
+        j.append(b"ok").unwrap();
+        j.sync().unwrap();
+        j.append(&vec![0; 128 << 10]).unwrap();
+        drop(j);
+        let path = dir.path().join("journal");
+        let f = File::options().write(true).open(path).unwrap();
+        f.set_len(f.metadata().unwrap().len() - 1).unwrap();
+        drop(f);
+        let j = FileJournal::open(dir.path()).unwrap();
+        assert_eq!(j.append(b"new").unwrap(), Lsn(1));
+        assert_eq!(all(&j), [(0, b"ok".to_vec()), (1, b"new".to_vec())]);
     }
 
     #[test]

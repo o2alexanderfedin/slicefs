@@ -14,6 +14,7 @@
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
+mod disk;
 mod error;
 mod journal;
 mod local;
@@ -57,6 +58,18 @@ pub trait Journal: Send + Sync {
     /// Drops the records below a position. This is durable at once. No later
     /// append gives a position below it.
     fn drop_before(&self, l: Lsn) -> Result<()>;
+
+    /// Opt in to retiring a fully covered log after durable publication.
+    /// Other backends retain the normal sync-before-publish protocol.
+    fn enable_checkpoints(&self) {}
+    fn checkpoint_due(&self) -> bool { false }
+    fn checkpoint_covers(&self, _end: Lsn) -> bool { false }
+
+    /// Install a durable floor and owner note if there is no uncovered
+    /// suffix. On recovery only advance a floor that is behind the head.
+    fn retire_covered(&self, _end: Lsn, _note: &[u8], _recover: bool) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Files of this host that nothing durable needs. No call makes them durable,

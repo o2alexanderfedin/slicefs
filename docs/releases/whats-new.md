@@ -1,7 +1,13 @@
-This is a patch release (a release with small changes and fixes). The store format does not change. This release reads and writes store format 11, the same format as `v2.8.1`. It reads the stores of `v2.8.0` and `v2.8.1` with no conversion.
+SliceFS 2.9.0 keeps store format 11 and includes the failed-upload recovery fix from 2.8.2.
 
-### Fixes
+### Local writes and recovery
 
-- After one failed upload of a pack, the commits of a mount no longer fail until the next start (#811).
-- A writer uploads the pack of a large chunk (1 MiB or more) on a thread of its own. Before this release, when such an upload failed (for example, the disk was full), each later write gave the same error. A commit writes its metadata before it makes the packs durable. Thus each later commit failed, also after the disk had space again. Only a new start of the mount stopped this.
-- Now the next write or commit gives the error one time. The pack stays in memory, and the next commit uploads it again. A commit still returns only when each earlier write is durable.
+- The write log submits framed records together and starts writeback earlier on Linux. The usual durability fences still apply.
+- Local writable mounts using the per-operation write log can opt in to experimental checkpointing with `SLICEFS_CHECKPOINT_FSYNC=1`. A large file sync can publish the entire branch, making other changes visible to followers sooner and adding history. It can also delay concurrent writers. Leave this setting off to retain the usual publication policy.
+- A durable checkpoint can retire a fully covered journal before the kernel writes all its dirty pages. A remaining suffix still requires a journal sync. Savings depend on the workload and kernel writeback.
+- **Before downgrading** after an interrupted checkpoint, reopen the affected branch with this version and unmount it cleanly. Older versions cannot repair a journal that ends before the position covered by the durable head.
+
+### Reads and background work
+
+- Read and write helpers can share limits on CPU and retained data. The disk backend can overlap pack IO within configured limits.
+- Snapshot page caching reduces repeat reads. The release also includes changes to garbage collection and unmount handling.

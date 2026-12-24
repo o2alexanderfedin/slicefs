@@ -108,6 +108,8 @@ crates/slicefs/src/location[.]rs@place_of@*@local-backend@the home key of a dire
 crates/slicefs/src/ctl[.]rs@*@*@host-local@the ctl/ spool of the host (D8)
 crates/slicefs/src/header[.]rs@-@struct Flock@host-local@the store.lock file lock of the host (D8)
 crates/slicefs/src/header[.]rs@try_store_lock|lock_file|lock_file_in|lock_file_in_for_test|lock_result@*@host-local@the store.lock file lock of the host (D8)
+crates/storage-engine/src/tasks[.]rs@memory_limit@std::fs::read_to_string[(]path[)]@host-local@read the host cgroup memory limits for optional task admission
+crates/storage-s3/src/windows[.]rs@read@stream[.]try_lock[(][)]@not-storage@nonblocking Rust mutex for an in-memory pack cursor
 crates/storage-engine/src/liveness[.]rs@*@*@host-local@the liveness files of the host
 crates/storage-engine/src/branch_log[.]rs@*@*@host-local@the branch journal in the host home
 crates/object-core/src/extsort[.]rs@*@*@host-local@the run files of the external sort, host scratch (D8)

@@ -20,7 +20,7 @@ use object_core::ObjectId;
 use pools::PooledBuf;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
 
 struct Known {
@@ -132,7 +132,7 @@ struct Hold {
 pub struct Reader {
     store: Store,
     commit: Commit,
-    known: Mutex<Known>,
+    known: RwLock<Known>,
     hold: Option<Mutex<Hold>>,
     /// Reads every pack, not one commit: an object that is not there is Missing.
     every: bool,
@@ -148,6 +148,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 const LOOKS: usize = 8;
 
 impl Reader {
+    // Independent lookups share a consistent index and pack list. Relocation
+    // and alternate-copy publication still replace state exclusively.
+    fn known_read(&self) -> std::sync::RwLockReadGuard<'_, Known> {
+        self.known.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn known_write(&self) -> std::sync::RwLockWriteGuard<'_, Known> {
+        self.known.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A reader of the commit of a tag. With `hold` the collector keeps the
     /// commit until the reader is closed, also when the tag is deleted; the
     /// caller calls [`Reader::renew`]. With no hold a long read can end with
@@ -255,7 +265,7 @@ impl Reader {
         let snap = commit.snap.map(|name| Snap::new(store, name));
         let r = Reader {
             store: store.clone(),
-            known: Mutex::new(Known {
+            known: RwLock::new(Known {
                 index: Index::new(scratch, store.t.index_in_ram, store.t.index_cache),
                 packs: Vec::new(),
                 gone: HashSet::new(),
@@ -274,7 +284,7 @@ impl Reader {
                 // reader); the list is read one page at a time.
                 None => commit_pack_vec(store, &r.commit)?,
             };
-            r.load(&mut lock(&r.known), packs)?;
+            r.load(&mut r.known_write(), packs)?;
         }
         Ok(r)
     }
@@ -397,7 +407,7 @@ impl Reader {
         if let Some(snap) = &self.snap {
             return Ok(snap.place(id)?.map(|(_, l)| l.raw));
         }
-        Ok(lock(&self.known).index.find(id)?.map(|l| l.raw))
+        Ok(self.known_read().index.find(id)?.map(|l| l.raw))
     }
 
     /// The reader has a hold, and its lease is still there. False with no hold.
@@ -410,7 +420,7 @@ impl Reader {
         if let Some(snap) = &self.snap {
             return Ok(snap.place(id)?.is_some());
         }
-        Ok(lock(&self.known).index.find(id)?.is_some())
+        Ok(self.known_read().index.find(id)?.is_some())
     }
 
     /// The lease of the hold is still there. True with no hold: then nobody
@@ -520,7 +530,7 @@ impl Places for Reader {
         // #719: a place that [`Places::others`] found. Only a process that
         // knows a bad copy looks.
         if !self.store.bad.is_empty()
-            && let Some(p) = lock(&self.known).alt.get(id)
+            && let Some(p) = self.known_read().alt.get(id)
         {
             return Ok(Some(*p));
         }
@@ -528,7 +538,7 @@ impl Places for Reader {
             let Some((pack, loc)) = snap.place(id)? else {
                 return Ok(None);
             };
-            let known = lock(&self.known);
+            let known = self.known_read();
             if !known.gone.contains(&pack) {
                 return Ok(Some((pack, loc)));
             }
@@ -536,14 +546,14 @@ impl Places for Reader {
             let found = known.index.find(id)?;
             return Ok(found.map(|l| (known.packs[l.pack as usize], l)));
         }
-        let known = lock(&self.known);
+        let known = self.known_read();
         let found = known.index.find(id)?;
         Ok(found.map(|l| (known.packs[l.pack as usize], l)))
     }
 
     fn relocate(&self, gone: &[PackName]) -> Result<bool> {
         let moved = self.moved(gone)?;
-        let mut known = lock(&self.known);
+        let mut known = self.known_write();
         known.gone.extend(gone.iter().copied());
         self.load(&mut known, moved)
     }
@@ -557,7 +567,7 @@ impl Places for Reader {
         let usable = |p: &(PackName, Loc), id: &ObjectId| !bad.has(id, &p.0.key);
         // The index of a plain commit first: it can have another place.
         let mut found: Vec<Option<(PackName, Loc)>> = {
-            let known = lock(&self.known);
+            let known = self.known_read();
             let mut found = Vec::new();
             for id in ids {
                 let at = known.index.find(id)?.map(|l| (known.packs[l.pack as usize], l));
@@ -596,7 +606,7 @@ impl Places for Reader {
             })?;
         }
         // Later reads of these objects go to the new places.
-        let mut known = lock(&self.known);
+        let mut known = self.known_write();
         for (id, p) in ids.iter().zip(&found) {
             if let Some(p) = p
                 && (known.alt.len() < MOST_OTHERS || known.alt.contains_key(id))
@@ -704,10 +714,11 @@ pub(crate) fn read_located_into(
         let mut gone: Vec<(PackName, Vec<usize>)> = Vec::new();
         // The ids whose copy was bad, and that pack.
         let mut bad: Vec<(usize, PackName)> = Vec::new();
+        let mut pending = start_reads(store, &places, limit, each, left);
         for (pack, at) in places {
             let mut join = Join { limit, each, left: &mut left };
             let mut failed = Vec::new();
-            if !read_pack_into(store, pack, &at, ids, &mut join, &mut ext, &mut out, &mut dec, &mut failed)? {
+            if !read_pack_into(store, pack, &at, ids, &mut join, &mut ext, &mut out, &mut dec, &mut failed, pending.remove(&pack))? {
                 gone.push((pack, at.into_iter().map(|(_, i)| i).collect()));
             }
             bad.extend(failed.into_iter().map(|i| (i, pack)));
@@ -831,6 +842,70 @@ struct Extent {
 /// next put, and reads another copy (#719).
 pub(crate) const READS_OF_A_COPY: usize = 2;
 
+// Planning and execution use exactly the same gap accounting.
+fn run(at: &[(Loc, usize)], from: usize, join: &mut Join<'_>) -> (u64, usize, usize) {
+    let first = u64::from(at[from].0.off);
+    let mut end = at[from].0.end();
+    let mut to = from + 1;
+    while to < at.len() {
+        let l = &at[to].0;
+        let gap = u64::from(l.off).saturating_sub(end);
+        // A repeated id (the same place) adds no byte to the read.
+        if l.end() > end && (gap > join.each.min(*join.left) || l.end() - first > join.limit) {
+            break;
+        }
+        *join.left -= gap;
+        end = end.max(l.end());
+        to += 1;
+    }
+    (first, (end - first) as usize, to)
+}
+
+/// A helper read of the first extent of a pack: its planned start and
+/// length, and the ticket of its bytes.
+struct PendingRead {
+    first: u64,
+    len: usize,
+    task: crate::tasks::Ticket<storage::Result<Vec<u8>>>,
+}
+
+// Start only the first extent of each additional pack. The owner reads the
+// first pack and verifies all results in the original order. A missing pack
+// never starts a second range. The ordinary retry still bypasses the ticket.
+fn start_reads(store: &Store, places: &BTreeMap<PackName, Vec<(Loc, usize)>>, limit: u64, each: u64, mut left: u64)
+    -> BTreeMap<PackName, PendingRead>
+{
+    let mut pending = BTreeMap::new();
+    if places.len() < 2 || store.t.parallel < 2 || !crate::tasks::enabled() {
+        return pending;
+    }
+    for (i, (&pack, at)) in places.iter().take(store.t.parallel.min(32)).enumerate() {
+        let mut join = Join { limit, each, left: &mut left };
+        let mut from = 0;
+        while from < at.len() {
+            let (first, len, to) = run(at, from, &mut join);
+            if i > 0 && from == 0 && len <= 2 << 20 {
+                let s = store.clone();
+                let Some(task) = crate::tasks::READ.submit(len, move || {
+                    let mut bytes = vec![0; len];
+                    let mut attempts = 0;
+                    let result = s.again(|| {
+                        attempts += 1;
+                        s.packs.read(pack, first, &mut bytes)
+                    });
+                    crate::tasks::read_feedback(attempts > 1 || !matches!(&result, Ok(n) if *n == len));
+                    let n = result?;
+                    bytes.truncate(n);
+                    Ok::<_, storage::StoreError>(bytes)
+                }) else { return pending };
+                pending.insert(pack, PendingRead { first, len, task });
+            }
+            from = to;
+        }
+    }
+    pending
+}
+
 /// Reads objects of one pack into the extent buffer of the round. A read
 /// joins the next object when the gap before it fits in the join rule and
 /// the read stays at most `join.limit` bytes. False: the pack is gone. An
@@ -848,24 +923,11 @@ fn read_pack_into(
     out: &mut Fetching,
     dec: &mut Decode,
     bad: &mut Vec<usize>,
+    mut pending: Option<PendingRead>,
 ) -> Result<bool> {
     let mut from = 0;
     while from < at.len() {
-        let first = u64::from(at[from].0.off);
-        let mut end = at[from].0.end();
-        let mut to = from + 1;
-        while to < at.len() {
-            let l = &at[to].0;
-            let gap = u64::from(l.off).saturating_sub(end);
-            // A repeated id (the same place) adds no byte to the read.
-            if l.end() > end && (gap > join.each.min(*join.left) || l.end() - first > join.limit) {
-                break;
-            }
-            *join.left -= gap;
-            end = end.max(l.end());
-            to += 1;
-        }
-        let len = (end - first) as usize;
+        let (first, len, to) = run(at, from, join);
         // One wrong read is no damage.
         let mut left: Vec<&(Loc, usize)> = at[from..to].iter().collect();
         for _ in 0..READS_OF_A_COPY {
@@ -873,7 +935,20 @@ fn read_pack_into(
             // keeps its own checked bytes, which do not change.
             let base = ext.buf.len();
             let area = ext.buf.area(len);
-            let n = match store.again(|| store.packs.read(pack, first, area)) {
+            // The plan copies the gap budget. After a gone pack the budget
+            // of this pack can differ from the plan: then the helper read is
+            // not used, and the two reads of this copy stay direct reads.
+            let read = match pending.take().filter(|p| p.first == first && p.len == len) {
+                Some(PendingRead { task, .. }) => {
+                    let (data, _charge) = task.take();
+                    data.map(|bytes| {
+                        area[..bytes.len()].copy_from_slice(&bytes);
+                        bytes.len()
+                    })
+                }
+                None => store.again(|| store.packs.read(pack, first, area)),
+            };
+            let n = match read {
                 Err(e) if e.kind == ErrorKind::NotFound => return Ok(false),
                 r => r?,
             };

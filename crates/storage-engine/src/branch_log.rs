@@ -32,6 +32,26 @@ use storage::{FileJournal, FileSync, Gather, Journal, JournalClock, JournalWait,
 const NOTE: u8 = 0;
 /// A record of the caller.
 const RECORD: u8 = 1;
+
+/// A user record with the branch tag already attached. The tag is private
+/// so a caller cannot enqueue a control record through this API.
+pub struct BranchRecord(Vec<u8>);
+
+impl BranchRecord {
+    /// Assemble both slices before taking the journal writer lock.
+    pub fn new(prefix: &[u8], payload: &[u8]) -> Self {
+        let mut bytes = Vec::with_capacity(1 + prefix.len() + payload.len());
+        bytes.push(RECORD);
+        bytes.extend_from_slice(prefix);
+        bytes.extend_from_slice(payload);
+        Self(bytes)
+    }
+
+    /// The bytes that replay passes to the caller.
+    pub fn payload(&self) -> &[u8] {
+        &self.0[1..]
+    }
+}
 /// The writers that a note keeps. One is taken, and one is being taken.
 const WRITERS: usize = 16;
 
@@ -330,6 +350,13 @@ impl BranchLog {
             Some((of, lsn)) if of == id => Lsn(lsn),
             _ => Lsn(0),
         };
+        // The head can have reached durable storage just before a power
+        // loss discarded dirty pages from the covered journal. Its cover
+        // belongs to this journal ID only. Repair before handing out LSNs,
+        // also when the next mount does not request checkpoints.
+        if covered.0 != 0 {
+            f.journal.retire_covered(covered, &note(id, &f.writers), true)?;
+        }
         let log = BranchLog {
             _lock: lock,
             journal: f.journal,
@@ -464,9 +491,28 @@ impl BranchLog {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Allow an exact cut to retire the current local file after publication.
+    pub fn enable_checkpoints(&self) {
+        self.journal.enable_checkpoints();
+    }
+
+    pub fn checkpoint_due(&self) -> bool {
+        self.journal.checkpoint_due()
+    }
+
+    /// A cut with even one post-cut record must sync before publication.
+    pub fn checkpoint_covers(&self, last: Option<Lsn>) -> bool {
+        last.and_then(|l| l.0.checked_add(1)).is_some_and(|end| self.journal.checkpoint_covers(Lsn(end)))
+    }
+
     /// Adds a record.
     pub fn append(&self, rec: &[u8]) -> Result<Lsn> {
-        Ok(self.journal.append(&[&[RECORD], rec].concat())?)
+        self.append_record(&BranchRecord::new(&[], rec))
+    }
+
+    /// Append a preframed user record without allocating another payload.
+    pub fn append_record(&self, record: &BranchRecord) -> Result<Lsn> {
+        Ok(self.journal.append(&record.0)?)
     }
 
     /// After Ok all records before it are durable on the local disk.
@@ -517,7 +563,11 @@ impl BranchLog {
         self.covered.store(upto.0, Ordering::SeqCst);
         // The commit is there, so an error here loses nothing: the records
         // stay a little longer.
-        if self.keep_note().is_ok() {
+        // Recheck the end under the journal lock. A suffix that arrived
+        // during publication must remain available for replay.
+        if !self.journal.retire_covered(upto, &self::note(self.id, &self.writers), false)?
+            && self.keep_note().is_ok()
+        {
             let _ = self.journal.drop_before(upto);
         }
         Ok(c)
@@ -580,4 +630,20 @@ pub fn read_records(dir: &Path, from: u64, f: &mut dyn FnMut(&[u8]) -> Result<()
         Ok(true)
     })?;
     failed.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod branch_record_tests {
+    use super::*;
+
+    #[test]
+    fn queued_records_match_original_branch_bytes() {
+        for payload in [vec![], vec![0, 255], vec![42; 128 << 10]] {
+            let record = BranchRecord::new(&[0x10], &payload);
+            assert_eq!(record.0, [&[RECORD, 0x10][..], &payload[..]].concat());
+            assert_eq!(record.payload(), [&[0x10][..], &payload[..]].concat());
+            let raw = BranchRecord::new(&[], &payload);
+            assert_eq!(raw.0, [&[RECORD][..], &payload[..]].concat());
+        }
+    }
 }

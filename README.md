@@ -1,4 +1,4 @@
-# SliceFS
+# <img src="docs/assets/slicefs-logo.svg" alt="SliceFS" width="480">
 
 SliceFS is a file system in Rust with deduplication: it stores each unique
 piece of data one time. You mount it with FUSE (Filesystem in Userspace) on
@@ -32,7 +32,7 @@ To start, read the [user guide](docs/user/README.md). The [quick start](docs/use
   its commit, so the collector keeps it.
 - **Online GC (garbage collection).** `slicefs gc` runs beside mounts of this and of other
   machines. A mount can also run the collector itself (`--gc-interval`).
-  `slicefs scrub` checks every object.
+  `slicefs scrub` checks objects reachable from current refs.
 - **Many writers.** Many machines can write to one store, each on its own
   branch. A store is a local directory, or an S3 bucket (Amazon S3 or a server
   that speaks S3) in a build with the `s3` feature.
@@ -145,7 +145,7 @@ nothing. A seed into a path with no store is refused. For the rules and the
 texts, see
 [docs/user/README.md](docs/user/README.md#copy-a-directory-tree-into-a-store-slicefs-seed).
 
-SIGTERM, SIGINT or SIGHUP also stop a mount cleanly. At start, the mount
+SIGTERM, SIGINT or SIGHUP request a clean stop (see the [busy-mount caveat](docs/user/config.md#the-keys)). At start, the mount
 prints its worker count, for example `Workers: 4 (default)`.
 
 ## Commands
@@ -160,7 +160,7 @@ For each command and each option, see [docs/user/commands.md](docs/user/commands
 | `slicefs seed STORE SOURCE_DIR --name NAME` | Copy a directory tree into a store that `store create` made, as the tag `NAME`. A repeat with the same name and the same tree writes nothing (exit code 0). The same name with another tree is refused (exit code 1). |
 | `slicefs import STORE INPUT --name NAME` | Put a tar archive into a store that `store create` made, as the tag `NAME`. The rules of a repeat are the same as for `seed`. |
 | `slicefs stats STORE` | Show sizes, deduplication ratios, the store format and the chunk profile. |
-| `slicefs scrub STORE` | Read and check every object. List the files that a bad object damages. Exit status 0 when the store is clean, 1 on damage. |
+| `slicefs scrub STORE` | Check objects reachable from current refs and list affected files. Exit status 0 when no damage is found in that scope, 1 on damage. |
 | `slicefs gc STORE` | Delete ended pins and temporary branches, then free the packs that no ref and no lease reaches. |
 | `slicefs rehash [--to HASH] [--chunk-profile P] SRC DST` | Write a copy of a store with another hash or chunk profile. `--dry-run` writes nothing. |
 | `slicefs root list\|create\|clone\|keep\|delete\|log\|commit STORE ...` | Manage branches and tags. `root commit --snapshot` also makes a tag. |

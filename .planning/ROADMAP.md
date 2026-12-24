@@ -11,8 +11,9 @@
 - ✅ **v2.5 Storage backends** - Phases 37-43 (archived 2026-12-09; not tagged yet)
 - ✅ **v2.6 Correctness, test quality and release publishing** - Phases 44-51 (shipped 2026-12-15, releases `v2.6.0` and `v2.6.1`)
 - ✅ **v2.7 Stable format, seed CLI and faster reads** - Phases 52-56 (shipped 2026-12-17, release `v2.7.0`; [archive](milestones/v2.7-ROADMAP.md))
-- ✅ **v2.8 Branch open at scale, several mounts, user kit** - Phases 57-62 (completed 2026-12-22, not released yet; [archive](milestones/v2.8-ROADMAP.md))
-- 🚧 **v2.9 Release v2.8 and two operator fixes** - Phases 63-66 (in progress)
+- ✅ **v2.8 Branch open at scale, several mounts, user kit** - Phases 57-62 (completed 2026-12-22, release `v2.8.0` on 2026-12-23 through v2.9; [archive](milestones/v2.8-ROADMAP.md))
+- ✅ **v2.9 Release v2.8 and two operator fixes** - Phases 63-66 (completed 2026-12-23, release `v2.8.0`; [archive](milestones/v2.9-ROADMAP.md))
+- 🚧 **v2.10 Writes do not fail under load** - Phases 67-73 (in progress)
 
 ## Phases
 
@@ -271,70 +272,119 @@ Release `v2.7.0` (2026-12-17), tagged by `release.yml` on `main`. Closeout: over
 - [x] Phase 60: Several mounts: one process, per-root gate, log and lock (8/8 plans) — completed 2026-12-21 (#742)
 - [x] Phase 61: Several mounts: GC cut, crash replay, unmount and root list (13/13 plans) — completed 2026-12-22 (#750)
 
-Not released yet (tags only through `release.yml` on `main`, with an owner OK). Closeout: override_closeout (5 deferred items of Phase 60 acknowledged, 2 resolved). Audit: tech_debt, 24/24 requirements (BOPEN-05 partial, accepted), integration 4/4, flows 1/1. Full details: [`.planning/milestones/v2.8-ROADMAP.md`](milestones/v2.8-ROADMAP.md). Audit: [`.planning/milestones/v2.8-MILESTONE-AUDIT.md`](milestones/v2.8-MILESTONE-AUDIT.md).
+Released as `v2.8.0` on 2026-12-23 through milestone v2.9 (tagged by `release.yml` on `main`). Closeout: override_closeout (5 deferred items of Phase 60 acknowledged, 2 resolved). Audit: tech_debt, 24/24 requirements (BOPEN-05 partial, accepted), integration 4/4, flows 1/1. Full details: [`.planning/milestones/v2.8-ROADMAP.md`](milestones/v2.8-ROADMAP.md). Audit: [`.planning/milestones/v2.8-MILESTONE-AUDIT.md`](milestones/v2.8-MILESTONE-AUDIT.md).
 
 </details>
 
-### 🚧 v2.9 Release v2.8 and two operator fixes (In Progress)
+<details>
+<summary>✅ v2.9 Release v2.8 and two operator fixes (Phases 63-66) - COMPLETED 2026-12-23</summary>
 
-**Milestone Goal:** Fix two operator faults that remain after v2.8, then publish the v2.8 work as release `v2.8.0`.
+- [x] Phase 63: GC exit code (1/1 plans) — completed 2026-12-22 (#755)
+- [x] Phase 64: Unmount time limit at the first signal (3/3 plans) — completed 2026-12-22 (#759)
+- [x] Phase 65: Release v2.8.0 (1/1 plans) — completed 2026-12-23 (#762-#783)
+- [x] Phase 66: LRU snapshot page cache (#573) (1/1 plans) — completed 2026-12-23 (#784)
 
-- [x] **Phase 63: GC exit code** - `slicefs gc` exits non-zero when its store-index step fails (1/1 plans) — completed 2026-12-22 (#755)
-- [x] **Phase 64: Unmount time limit at the first signal** - one stuck unmount cannot block the other mounts or the exit (3/3 plans) — completed 2026-12-22
-- [ ] **Phase 65: Release v2.8.0** - version, notes, merge to `main`, `release.yml`, formula, tell slicecache
-- [ ] **Phase 66: LRU snapshot page cache (#573)** - often-used snapshot pages stay in the cache; fewer backend reads (added 2026-12-22, after the release)
+Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 63 and 64. Phase 66 is in `develop` and ships in the next release. Audit: tech_debt, 12/12 requirements (REL-04 with a caveat), integration 5/5, flows 2/2; the owner accepted the tech debt. Full details: [`.planning/milestones/v2.9-ROADMAP.md`](milestones/v2.9-ROADMAP.md). Audit: [`.planning/milestones/v2.9-MILESTONE-AUDIT.md`](milestones/v2.9-MILESTONE-AUDIT.md).
 
-### Phase 63: GC exit code
+</details>
 
-**Goal**: An operator or a script sees from the exit code of `slicefs gc` that its store-index step failed.
-**Depends on**: Phase 62
-**Requirements**: GCX-01, GCX-02, GCX-03
+### 🚧 v2.10 Writes do not fail under load (In Progress)
+
+**Milestone Goal:** Under heavy load or a busy store, a write, a release, a write-log replay and a commit wait while the store makes progress, or succeed. They do not return EIO or `Busy` only because of contention or a slow store. A wait ends with an error only when the store makes no progress for the stall limit (default 60 s), so no call hangs forever. Each fix has a test on virtual time that fails before the fix. No timeout is raised and no retry is added to hide a cause.
+
+- [ ] **Phase 67: Evidence, counters and red tests** - every source of EIO or `Busy` on the write path counts itself; one S7 run on current code names each cause (#170)
+- [ ] **Phase 68: Stall primitive and progress sources** - one no-progress detector, one store-wide progress count, `stall_limit` in `Config`, a stop flag
+- [ ] **Phase 69: Patient waiters in the mount** - step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (#655, #422 wait cases)
+- [ ] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit
+- [ ] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss
+- [ ] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
+- [ ] **Phase 73: Close #170 and docs** - S7 and a slow disk give no EIO; `docs/user/limits.md` says what a wait is and how to leave a stuck store
+
+### Phase 67: Evidence, counters and red tests
+
+**Goal**: The owner and each later phase know, from one run on current code, which wait or error produced each EIO and each flusher error of S7 and where the 45.6 s commit went, and each source of EIO or `Busy` on the write path counts itself. No behavior changes in this phase.
+**Depends on**: Nothing (first phase of v2.10; v2.9 ended at Phase 66)
+**Requirements**: EVID-01, EVID-02, EVID-03, EVID-04
 **Success Criteria** (what must be TRUE):
-  1. A `slicefs gc` run whose index step fails (made to fail in a test with an injected fault) exits non-zero; the text and JSON output name the failed step and still show what was freed (GCX-01).
-  2. The background collector of a mount does not stop on a failed index step and tries again in the next round; the mount keeps running (GCX-02).
-  3. `docs/user` lists the exit codes of `slicefs gc` (GCX-03).
-**Plans**: 1/1 plans executed
+  1. `slicefs stats` shows an always-on counter for each of the six sources of EIO or `Busy` on the write, flusher, release, replay and commit paths: slot wait, step wait, step tries, request deadline, gate deadline and parked-queue space. A test on virtual time forces each source once and sees its counter go up by one (EVID-01).
+  2. One S7 run on current code (seed `1795492903707110156`, 4 writers x 2 GiB, flusher on, Docker Linux) is recorded in `.planning/debug/170-eio-under-load.md` with its stderr and counters. It names the source of each EIO and each flusher error (or says that none was seen), and it splits the time of the slowest commit into gate, cut and finish (`cs.sync`, journal sync, `commit_branch`) (EVID-02).
+  3. A test makes the final release of a write-log replay meet a busy store and shows whether data is lost after the next mount. The result is recorded; if data is lost, a separate bug issue is open (EVID-03).
+  4. A test makes a manifest-page put meet a busy store and shows whether a ZERO digest is installed. The result is recorded; if it is installed, a separate bug issue is open (EVID-04).
+**Plans**: TBD
 
-Plans:
-- [x] 63-01-PLAN.md — IndexStepFailed + exit code 3 for `slicefs gc` (injected snap_write fault in process and a read-only snap folder for the binary), outcome tests, docs/user exit codes
+### Phase 68: Stall primitive and progress sources
 
-### Phase 64: Unmount time limit at the first signal
-
-**Goal**: At the first stop signal, a store process with several mounts ends in bounded time, also when one mount cannot unmount.
-**Depends on**: Phase 63
-**Requirements**: SIGU-01, SIGU-02, SIGU-03
+**Goal**: One no-progress detector and one store-wide progress count exist on the injected clock, so each later wait can end by "no progress for the stall limit" and not by a fixed time. This phase only adds them; the waits move onto them in Phases 69-72.
+**Depends on**: Phase 67
+**Requirements**: STALL-01, STALL-02, STALL-03, STALL-04
 **Success Criteria** (what must be TRUE):
-  1. With two mounts and one that does not unmount (busy), the first signal ends the healthy mount with a final commit and stops the stuck session after the limit (SIGU-01).
-  2. The process writes one line for each mount that did not unmount in time, with its mount point (SIGU-02).
-  3. The limit is a config value from the composition root; the tests use virtual time; a second signal still ends the process at once (SIGU-03).
-**Plans**: 3/3 plans executed
+  1. On a manual clock, `Stall` reports "no progress" at exactly `stall_limit` after the last progress and not before, and each progress step starts the count again; the test uses no real time (STALL-01).
+  2. The store-wide progress count goes up by one at each finished pack upload, and a thread that did not start the upload can read it (STALL-01).
+  3. `stall_limit` can be set by flag, environment variable and TOML, with the default 60 s. A start check refuses a value that breaks `SUBMIT_WAIT > 3 x stall_limit`, with a message that names the bound (STALL-02).
+  4. The busy mark is set where the store wait ends: for an error of any type at that point, a caller on the same thread (the commit) can still tell "busy" from a real error (STALL-03).
+  5. A stop flag is set at the first stop signal and at the entry of `destroy`; a wait that uses `Stall` and sees the flag ends at once, with no advance of the clock (STALL-04).
+**Plans**: TBD
 
-Plans:
-- [x] 64-01-PLAN.md — the stop with a limit: one worker per mount on the injected clock, the session stop after the limit, the line of each late mount, `MountConfig.unmount_limit` (default 5 s), tests on virtual time
-- [x] 64-02-PLAN.md — bounded unmount commands, lazy unmount (Linux) and forced unmount (macOS) after the limit, the key `mount.unmount_limit` (file and env, whole-store value), the Linux FUSE check of the busy mount and the second signal
-- [x] 64-03-PLAN.md — the FSKit check of the busy mount, and the docs (help, commands, config, troubleshooting with F55, README, install)
+### Phase 69: Patient waiters in the mount
 
-### Phase 65: Release v2.8.0
-
-**Goal**: Users and the programs that embed SliceFS can install `v2.8.0`.
-**Depends on**: Phase 64
-**Requirements**: REL-01, REL-02, REL-03, REL-04
+**Goal**: A writer that waits for another writer, a request with its deadline, a commit that waits for the gate and a parked item that waits for queue space wait while the store makes progress, and end with an error only after the stall limit with no progress. This phase comes before the engine change, so a longer engine wait cannot give a false EIO to a waiter of a live holder.
+**Depends on**: Phase 68
+**Requirements**: WAIT-01, WAIT-02, WAIT-03
 **Success Criteria** (what must be TRUE):
-  1. All crates are at 2.8.0, `check-version.sh` passes, and the release notes cover v2.8 and Phases 63-64 (REL-01).
-  2. `release.yml` on `main` published `v2.8.0` with all its files (REL-02).
-  3. The formula and the README name v2.8.0 on `main` (REL-03).
-  4. The slicecache session has the message (REL-04).
-**Plans**: 1/1 plans executed
-- [x] 65-01-PLAN.md
+  1. On a manual clock, a writer that waits for another writer's step while the holder's pack upload takes 40 s (more than 15 s) gets no EIO and finishes after the upload; with no progress it gets EIO at the stall limit. `STEP_WAIT_MAX` no longer exists. The test fails before the change (WAIT-01).
+  2. The request deadline, the commit-gate wait and the parked-queue space wait: with a finished upload every 59 s for several rounds, none of them ends in EIO; with no progress, each ends at the stall limit. The tests fail before the change (WAIT-02).
+  3. Replay, commit and the test harness use one blocking busy-retry on `Stall`: it waits while uploads finish, gives the typed busy error at the stall limit, and each progress step ticks the pool watchdog, so the daemon is not stopped while a progressing store is waited on (WAIT-03). The new release and commit cases of Phase 71 use the same retry.
+  4. The stop flag of Phase 68 ends each of these waits at once, tested on a manual clock with no advance of the clock.
+**Plans**: TBD
 
-### Phase 66: LRU snapshot page cache (#573)
+### Phase 70: Engine slot wait (#734)
 
-**Goal**: The page cache of `SnapFile` keeps the pages that lookups use often (for example the dictionary page), so a lean writer (`--dedup-from`) and other snapshot readers do fewer backend reads (on S3: fewer GETs).
-**Depends on**: Phase 65 (owner added it to v2.9 on 2026-12-22; it does not block the v2.8.0 release)
-**Requirements**: SNAPC-01, SNAPC-02
+**Goal**: A put of a pack of many objects waits for an upload slot while uploads finish and fails with `Busy` only when no upload ends for the stall limit, also on a slow disk or link.
+**Depends on**: Phase 69 (the waiters above the engine are patient first)
+**Requirements**: ENG-01, ENG-02, ENG-03
 **Success Criteria** (what must be TRUE):
-  1. The snapshot page cache drops the least recently used page, not the oldest page; a `get` that hits a page makes it recent (SNAPC-01).
-  2. A test that counts backend reads shows fewer re-reads of the dictionary page than FIFO for the 4-page cache case of plan 49-16 (about 1,900 of 11,816 reads were re-reads); the memory of the cache stays bounded by its page count (SNAPC-02).
+  1. On a fake backend and a manual clock, with an upload that ends every 59 s for 10 rounds, a put of a pack of many objects does not fail with `Busy`; with no upload ending, it fails with `Busy` at exactly the stall limit. This holds for all three cases of `store_in`. The tests fail before the change (the 10 s `slot_wait`) (ENG-01).
+  2. A waiting put wakes when an upload ends, when an upload fails, when the lease is lost and at `close()`. Each wake-up is tested by its event, with no advance of the clock (ENG-02).
+  3. While a put waits, the lease is renewed, `close()` returns, and another thread can take the global `WINDOW` lock (ENG-02).
+  4. With the mount's 10 s `slot_yield`, a waiting request goes to the retry queue, its thread is free, and the call does not fail: it finishes when a slot is free. A put on the engine alone, with the engine default, has no hand-back (ENG-03).
+**Plans**: TBD
+
+### Phase 71: Release, replay and commit on a busy store (#422)
+
+**Goal**: A release, the write-log replay at mount and each commit (`root commit`, the commit after replay, the final commit at unmount) wait on a busy store and try again, as write, flush and fsync do, and no data is lost on the way.
+**Depends on**: Phase 70 (and Phase 69 for the stop rule and the shared retry)
+**Requirements**: REL-01, REL-02, REL-03
+**Conditional**: if the EVID-04 test shows that a busy manifest-page put installs a ZERO digest, its fix goes into this phase before the retry work. It has no requirement ID and is tracked by the bug issue that EVID-04 opens.
+**Success Criteria** (what must be TRUE):
+  1. A `release` on a busy store frees its handle once, keeps its dirty data, returns with no request deadline and finishes later through the retry queue. A store that is busy for several tries and then free gives the full file content, and releases of one inode finish in order. The test fails before the change (REL-01).
+  2. Replay at mount waits on a busy store and does not stop. A record whose inode could not be finished is not marked as replayed; after the store is free, or after a crash and a new mount, the content is complete. If the EVID-03 test showed a loss, it now passes (REL-02).
+  3. `root commit`, the commit after replay and the final commit at unmount try again on a busy store, outside the exclusive gate: readers and writers of the mount are not blocked while the retry waits. A store that is busy for several stall-limit periods but makes progress gives success; with no progress the caller gets the typed busy error and not `Corrupted` (REL-03).
+  4. A test in the in-process crash suite (`crash_inproc/fault.rs`) shows that a whole-commit retry after a made cut loses no acknowledged data and leaves no damaged commit (REL-03).
+**Plans**: TBD
+
+### Phase 72: Pessimistic step fallback (#655)
+
+**Goal**: Contention on one file never fails a write: after K dropped steps the write runs its step with the cell locked and finishes, unless the store has a real error.
+**Depends on**: Phase 67 (the counters) and Phase 69 (the wait case). It does not depend on Phases 70 and 71 and can run in parallel with Phase 71.
+**Requirements**: STEP-01, STEP-02, STEP-03
+**Success Criteria** (what must be TRUE):
+  1. With `test_drop_steps` set to drop 15, 16, 17 and 1000 steps, the write returns success at all four sites that use `STEP_TRIES` (`write_in_cell`, `drain_lined_up`, the post-apply loop and `setattr_size_open`); a real store error still gives its honest errno. The tests fail before the change (STEP-01).
+  2. After K dropped steps (default 3, key `write.step_fallback` in `Config` with `off` or a number, injected through `App`) the step runs with the cell locked; `off` keeps the old behavior (STEP-01).
+  3. `slicefs stats` shows the dropped steps and the fallbacks, and a test sees both counters go up (STEP-02).
+  4. A reader of another file is not blocked while file A falls back; a writer plus an fsync loop on one file gives no EIO; the rank checker and the stress harness (`drop_every`) show no deadlock (STEP-03).
+**Plans**: TBD
+
+### Phase 73: Close #170 and docs
+
+**Goal**: S7 and a slow disk give no EIO, and a user can read what a wait is, what can still fail, and how to leave a stuck store.
+**Depends on**: Phase 71 and Phase 72 (and with them Phases 69 and 70)
+**Requirements**: DOC-01, DOC-02, DOC-03
+**Conditional**: COND-01 (`CreditGate`, a byte reservation against the dirty budget) is built only if the EVID-02 run or the DOC-01 run shows that the per-file hard cap does not bound memory well enough. It may fail with EIO only at a true stall (owner decision 2026-12-23). If it is not needed, the evidence and the decision "not needed" are recorded in the phase.
+**Success Criteria** (what must be TRUE):
+  1. An S7 run after the fixes (same seed and settings as the EVID-02 run) and a by-hand check on a slow disk (throttled device or Docker volume, not in CI) give no EIO and no flusher error. Both results are recorded in #170 (DOC-01).
+  2. `docs/user/limits.md`, written through af:plain, says: a wait lasts while the store makes progress; what can still fail and with which errno; that no errno means "busy"; the floor for a slow link (one whole pack within the stall limit); and the ways out of a stuck store (the stop signal, `umount -f`, the FUSE connection abort, and the pool watchdog that ends the daemon with `ENOTCONN`). The docs checks pass (DOC-02).
+  3. No comment cites the removed `STORE_WAIT`, and a test fails if the write path maps the busy mark to EIO (DOC-03).
+  4. No wait on the write path ends in EIO or `Busy` by a fixed time while the store makes progress: a list of each wait of the write path shows that it goes through `Stall`. This is the closing check of "the only time rule" of STALL-01, which Phase 68 builds and Phases 69-72 apply.
 **Plans**: TBD
 
 ## Progress
@@ -350,5 +400,6 @@ Plans:
 | v2.5 Storage backends | 37-43 | 69 | Complete (archived, not tagged) | 2026-12-09 |
 | v2.6 Correctness, test quality and release publishing | 44-51 | 93 | Complete (releases v2.6.0, v2.6.1) | 2026-12-15 |
 | v2.7 Stable format, seed CLI and faster reads | 52-56 | 39 | Complete (release v2.7.0) | 2026-12-17 |
-| v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (not released yet) | 2026-12-22 |
-| v2.9 Release v2.8 and two operator fixes | 63-66 | 4 | In progress | - |
+| v2.8 Branch open at scale, several mounts, user kit | 57-62 | 46 | Complete (release v2.8.0, through v2.9) | 2026-12-22 |
+| v2.9 Release v2.8 and two operator fixes | 63-66 | 6 | Complete (release v2.8.0; Phase 66 in the next release) | 2026-12-23 |
+| v2.10 Writes do not fail under load | 67-73 | 0 | In progress | - |

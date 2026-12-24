@@ -33,13 +33,14 @@ mod slots;
 mod snap_file;
 mod store;
 pub mod store_index;
+pub mod tasks;
 mod writer;
 
 #[cfg(feature = "conformance")]
 pub mod conformance;
 
 pub use bad_copies::BadCopies;
-pub use branch_log::{BranchLog, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
+pub use branch_log::{BranchLog, BranchRecord, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
 pub use buffers::{Buffers, BUFFER_CLASSES, DEFAULT_BUFFER_BYTES};
 pub use codecs::{CodecStats, Codecs, DEFAULT_CODECS};
 pub use collect::{CollectOptions, Collected, IndexBuild, collect, collect_until};
