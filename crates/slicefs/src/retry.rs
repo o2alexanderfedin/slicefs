@@ -1168,6 +1168,45 @@ mod tests {
         drain(&park);
     }
 
+    /// A busy first attempt that ends at the request deadline, on a manual
+    /// clock: the attempt takes the 5 s of the request, the store busy limit
+    /// (60 s) has not passed. The request ends with EIO on its own thread,
+    /// nothing is parked, and `request_deadline` counts one on the set of the
+    /// file system; no other source counts (review W6).
+    #[test]
+    fn a_busy_first_attempt_past_the_request_deadline_counts_request_deadline() {
+        let dir = TempDir::new().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        store.clock = manual.clone();
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(std::sync::Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
+        let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+        let before = fs.busy_counters().snapshot();
+        let (tx, rx) = mpsc::channel();
+        let _scope = RequestScope::enter(fs.clock(), Duration::from_secs(5));
+        let m = manual.clone();
+        retry_or_park(
+            &fs,
+            &park,
+            "flush",
+            9,
+            0,
+            move || {
+                m.advance(Duration::from_secs(5));
+                mark_store_busy_for_test();
+                EmptyResult::Error(libc::EIO)
+            },
+            || Box::new(|| EmptyResult::Ok),
+            move |r| tx.send(r).unwrap(),
+        );
+        assert!(matches!(rx.try_recv().unwrap(), EmptyResult::Error(libc::EIO)), "the request ended with EIO at once");
+        assert!(park.is_empty(), "nothing is parked");
+        assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { request_deadline: before.request_deadline + 1, ..before });
+        drain(&park);
+    }
+
     #[test]
     fn a_request_with_no_busy_store_replies_on_its_own_thread() {
         let dir = TempDir::new().unwrap();

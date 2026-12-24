@@ -6537,6 +6537,52 @@ mod tests {
         assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { request_deadline: 1, ..before });
     }
 
+    /// A step that moves its progress in every slice, with no request
+    /// deadline, on a manual clock: slices of 50 s end at 50 s and 100 s with
+    /// progress and no exit. The slice that ends at 150 s is past
+    /// `STEP_WAIT_MAX` (120 s) since the wait began, so the waiter gives EIO and
+    /// counts one `step_wait`, and no other source (review W6).
+    #[test]
+    fn wait_step_ends_at_step_wait_max_and_counts_step_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let fs = fs_on(&dir, manual.clone());
+        let slice = Duration::from_secs(50);
+        fs.test_set_step_wait(slice);
+        let before = fs.busy_counters().snapshot();
+        let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
+        let token = StepToken::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let (fs, cell, manual, token) = (&fs, &cell, &manual, &token);
+            s.spawn(move || {
+                let mut g = fs.lock_cell(cell);
+                g.stepping = Some(token.clone());
+                let r = g.wait_step();
+                g.stepping = None;
+                tx.send(r).unwrap();
+            });
+            for n in 1..=3u32 {
+                // The waiter is in the wait of slice `n` before the step moves
+                // and the clock moves.
+                let end = slice * n;
+                let start = Instant::now();
+                while manual.next_deadline() != Some(end) {
+                    assert!(start.elapsed() < Duration::from_secs(5), "the step waiter is not in slice {n} on the manual clock");
+                    std::thread::yield_now();
+                }
+                token.progress.fetch_add(1, Ordering::Relaxed);
+                manual.advance(slice);
+                if n < 3 {
+                    assert_eq!(fs.busy_counters().snapshot(), before, "slice {n} had progress and 120 s are not over: no exit, no count");
+                }
+            }
+            let r = rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at STEP_WAIT_MAX");
+            assert_eq!(r, Err(libc::EIO));
+        });
+        assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { step_wait: before.step_wait + 1, ..before });
+    }
+
     /// With the gate held exclusive by another thread, a reader in a scope
     /// whose deadline has passed gets `Err(EIO)` and does not block. With no
     /// scope, and after the other thread releases, it gets the gate.
