@@ -15,7 +15,7 @@
 //! (and `off`) gives the zstd level 0, which is the default level of zstd.
 //! [`compression_none_is_the_zstd_default_level`] shows this.
 
-mod common;
+pub mod common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

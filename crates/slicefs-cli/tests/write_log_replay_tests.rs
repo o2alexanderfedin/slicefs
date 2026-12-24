@@ -3,7 +3,7 @@
 //! replaying the log must give the same file system as before the crash:
 //! names, types, modes, owners, sizes, times, link counts, xattrs, content.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,7 @@ fn data(seed: u64, n: usize) -> Vec<u8> {
 }
 
 fn create(fs: &SliceFsFilesystem, parent: u64, name: &str) -> (u64, u64) {
-    match h::handle_create(fs, parent, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    match h::handle_create(fs, parent, name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     }
@@ -119,7 +119,7 @@ fn attributes_xattrs_truncate_and_overwrite_replay() {
         let (a, fa) = create(fs, 1, "a");
         write(fs, fa, 0, &data(3, 100_000));
         release(fs, a, fa);
-        assert!(matches!(h::handle_setattr(fs, a, Some(S_IFREG | 0o600), None, Some(30), None, None, None, Some((1_600_000_000, 7))), h::AttrResult::Ok(_)));
+        assert!(matches!(h::handle_setattr(fs, a, Some(S_IFREG | 0o600), (None, Some(30)), None, None, (None, Some((1_600_000_000, 7)))), h::AttrResult::Ok(_)));
         assert!(matches!(h::handle_setxattr(fs, a, "user.k", b"v1"), EmptyResult::Ok));
         assert!(matches!(h::handle_setxattr(fs, a, "user.j", b"v2"), EmptyResult::Ok));
         assert!(matches!(h::handle_removexattr(fs, a, "user.j"), EmptyResult::Ok));
@@ -127,7 +127,7 @@ fn attributes_xattrs_truncate_and_overwrite_replay() {
         let fh = match h::handle_open(fs, a, libc::O_RDWR | libc::O_TRUNC) { OpenResult::Ok(fh, _) => fh, _ => panic!() };
         write(fs, fh, 0, &data(4, 20_000));
         release(fs, a, fh);
-        assert!(matches!(h::handle_setattr(fs, a, None, None, None, Some(1000), None, None, None), h::AttrResult::Ok(_)));
+        assert!(matches!(h::handle_setattr(fs, a, None, (None, None), Some(1000), None, (None, None)), h::AttrResult::Ok(_)));
     });
 }
 
@@ -212,7 +212,7 @@ fn a_failed_create_or_mkdir_does_not_break_replay() {
     check(|fs| {
         let (a, fa) = create(fs, 1, "a");
         release(fs, a, fa);
-        assert!(matches!(h::handle_create(fs, 1, "a", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR), CreateResult::Error(_)));
+        assert!(matches!(h::handle_create(fs, 1, "a", S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR), CreateResult::Error(_)));
         assert!(matches!(h::handle_mkdir(fs, 1, "d", S_IFDIR | 0o755, 0o022, 501, 20), EntryResult::Ok(..)));
         assert!(matches!(h::handle_mkdir(fs, 1, "d", S_IFDIR | 0o755, 0o022, 501, 20), EntryResult::Error(_)));
         let (b, fb) = create(fs, 1, "b");
@@ -261,7 +261,7 @@ fn a_commit_keeps_the_times_of_a_buffered_file() {
         assert!(!fs.test_is_streaming(fh));
         {
             let _t = oplog::Clock::freeze_at((1_700_000_100, 0));
-            assert!(matches!(h::handle_setattr(&fs, ino, Some(S_IFREG | 0o600), None, None, None, None, None, None),
+            assert!(matches!(h::handle_setattr(&fs, ino, Some(S_IFREG | 0o600), (None, None), None, None, (None, None)),
                 h::AttrResult::Ok(_)));
         }
         {
@@ -429,7 +429,7 @@ fn an_explicit_mtime_after_a_write_is_kept_at_close_and_replay() {
         };
         {
             let _t = oplog::Clock::freeze_at((1_700_000_100, 0));
-            assert!(matches!(h::handle_setattr(&fs, ino, None, None, None, None, Some(fh), None, Some((1_600_000_000, 7))),
+            assert!(matches!(h::handle_setattr(&fs, ino, None, (None, None), None, Some(fh), (None, Some((1_600_000_000, 7)))),
                 h::AttrResult::Ok(_)));
         }
         {
@@ -583,7 +583,7 @@ fn overlay_scenario(fs: &SliceFsFilesystem, crash: CrashPoint) -> (u64, Vec<u8>)
     { let _t = at(t0 + 10); fs.commit_cut().unwrap(); }
     let fh = open_rw(fs, ino);
     let size = |n: usize| {
-        assert!(matches!(h::handle_setattr(fs, ino, None, None, None, Some(n as u64), Some(fh), None, None),
+        assert!(matches!(h::handle_setattr(fs, ino, None, (None, None), Some(n as u64), Some(fh), (None, None)),
             h::AttrResult::Ok(_)));
     };
     { let _t = at(t0 + 20); put(fs, fh, &mut model, MIB, &[0x11; 4096]); } // the switch
@@ -595,7 +595,7 @@ fn overlay_scenario(fs: &SliceFsFilesystem, crash: CrashPoint) -> (u64, Vec<u8>)
     { let _t = at(t0 + 60); put(fs, fh, &mut model, 9 * MIB / 2, &[0x33; 4096]); }
     {
         let _t = at(t0 + 70); // a chmod: ctime after the last write
-        assert!(matches!(h::handle_setattr(fs, ino, Some(S_IFREG | 0o600), None, None, None, None, None, None),
+        assert!(matches!(h::handle_setattr(fs, ino, Some(S_IFREG | 0o600), (None, None), None, None, (None, None)),
             h::AttrResult::Ok(_)));
     }
     assert!(!fs.test_is_streaming(fh));
@@ -915,7 +915,7 @@ fn cut_window_scenario(fs: &SliceFsFilesystem, w: Window) {
     let fh = open_rw(fs, a);
     let mut model = data(51, MIB);
     let size = |n: usize| {
-        assert!(matches!(h::handle_setattr(fs, a, None, None, None, Some(n as u64), Some(fh), None, None),
+        assert!(matches!(h::handle_setattr(fs, a, None, (None, None), Some(n as u64), Some(fh), (None, None)),
             h::AttrResult::Ok(_)));
     };
     // The relog shapes (as in `overlay_scenario`): shrunk below the base,
@@ -926,7 +926,7 @@ fn cut_window_scenario(fs: &SliceFsFilesystem, w: Window) {
     { let _t = at(t0 + 23); put(fs, fh, &mut model, MIB + 100, &[0x12; 4096]); }
     {
         let _t = at(t0 + 24);
-        assert!(matches!(h::handle_setattr(fs, a, Some(S_IFREG | 0o600), None, None, None, None, None, None),
+        assert!(matches!(h::handle_setattr(fs, a, Some(S_IFREG | 0o600), (None, None), None, None, (None, None)),
             h::AttrResult::Ok(_)));
     }
     assert!(!fs.test_is_streaming(fh));
@@ -1240,7 +1240,7 @@ fn an_o_trunc_open_beside_a_write_handle_replays() {
 #[test]
 fn a_file_created_with_o_append_replays_its_overwrites() {
     check_in(|fs, _| {
-        let (ino, ap) = match h::handle_create(fs, 1, "log", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR | libc::O_APPEND) {
+        let (ino, ap) = match h::handle_create(fs, 1, "log", S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR | libc::O_APPEND) {
             CreateResult::Ok(ino, fh, _) => (ino, fh),
             _ => panic!("create"),
         };
@@ -1263,7 +1263,7 @@ fn an_xattr_change_of_an_open_orphan_replays() {
     let dir = TempDir::new().unwrap();
     {
         let fs = new_fs(dir.path());
-        let ino = match h::handle_create(&fs, 1, "f", S_IFREG | 0o644, 0o022, 0, 0, libc::O_RDWR) {
+        let ino = match h::handle_create(&fs, 1, "f", S_IFREG | 0o644, 0o022, (0, 0), libc::O_RDWR) {
             CreateResult::Ok(ino, fh, _) => {
                 assert!(matches!(h::handle_release(&fs, ino, fh), EmptyResult::Ok));
                 ino
@@ -1346,7 +1346,7 @@ fn namespace_worker(fs: &SliceFsFilesystem, t: u64, dirs: [u64; 2], ops: u64) {
         let found = fs.test_lookup(d, &name).ok().map(|r| r.0);
         match (rnd(6), found) {
             (0, _) => {
-                if let CreateResult::Ok(ino, fh, _) = h::handle_create(fs, d, &name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+                if let CreateResult::Ok(ino, fh, _) = h::handle_create(fs, d, &name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
                     write(fs, fh, 0, &data(t * 100_000 + n, 64));
                     release(fs, ino, fh);
                 }
@@ -1356,7 +1356,7 @@ fn namespace_worker(fs: &SliceFsFilesystem, t: u64, dirs: [u64; 2], ops: u64) {
             (3, _) => { let _ = h::handle_unlink(fs, d, &name); }
             (4, Some(ino)) => {
                 let when = Some((1_600_000_000 + n as i64, (t * 1000) as u32));
-                let _ = h::handle_setattr(fs, ino, Some(0o600 | rnd(0o100) as u32), None, None, None, None, when, when);
+                let _ = h::handle_setattr(fs, ino, Some(0o600 | rnd(0o100) as u32), (None, None), None, None, (when, when));
             }
             (5, Some(ino)) => { let _ = h::handle_setxattr(fs, ino, "user.k", &n.to_le_bytes()); }
             _ => {}
@@ -1374,15 +1374,15 @@ fn a_failed_namespace_op_appends_no_record() {
     release(&fs, a, fa);
     let before = logged_ops(&fs).len();
     assert!(matches!(h::handle_mkdir(&fs, 1, "d", S_IFDIR | 0o755, 0o022, 501, 20), EntryResult::Error(_)));
-    assert!(matches!(h::handle_create(&fs, d, "a", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR), CreateResult::Error(_)));
+    assert!(matches!(h::handle_create(&fs, d, "a", S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR), CreateResult::Error(_)));
     assert!(matches!(h::handle_symlink(&fs, 1, "d", "x", 501, 20), EntryResult::Error(_)));
-    assert!(matches!(h::handle_mknod(&fs, 9999, "n", S_IFREG | 0o644, 0, 0, 501, 20), EntryResult::Error(_)));
+    assert!(matches!(h::handle_mknod(&fs, 9999, "n", S_IFREG | 0o644, 0, 0, (501, 20)), EntryResult::Error(_)));
     assert!(matches!(h::handle_link(&fs, d, 1, "dl"), EntryResult::Error(_)), "a hard link to a directory");
     assert!(matches!(h::handle_unlink(&fs, 1, "missing"), EmptyResult::Error(_)));
     assert!(matches!(h::handle_rmdir(&fs, 1, "d"), EmptyResult::Error(_)), "not empty");
     assert!(matches!(h::handle_rename(&fs, 1, "missing", 1, "x", 0), EmptyResult::Error(_)));
-    assert!(matches!(h::handle_setattr(&fs, 9999, Some(0o600), None, None, None, None, None, None), AttrResult::Error(_)));
-    assert!(matches!(h::handle_setattr(&fs, a, None, None, None, Some(slicefs_cli::filesystem::MAX_FILE_SIZE + 1), None, None, None), AttrResult::Error(_)));
+    assert!(matches!(h::handle_setattr(&fs, 9999, Some(0o600), (None, None), None, None, (None, None)), AttrResult::Error(_)));
+    assert!(matches!(h::handle_setattr(&fs, a, None, (None, None), Some(slicefs_cli::filesystem::MAX_FILE_SIZE + 1), None, (None, None)), AttrResult::Error(_)));
     assert!(matches!(h::handle_setxattr(&fs, 9999, "user.k", b"v"), EmptyResult::Error(_)));
     assert!(matches!(h::handle_removexattr(&fs, a, "user.none"), EmptyResult::Error(_)));
     assert_eq!(logged_ops(&fs).len(), before, "no record for a failed request");
@@ -1402,7 +1402,7 @@ fn a_setattr_of_an_open_orphan_replays() {
         fs.commit_cut().unwrap();
         assert!(matches!(h::handle_open(&fs, ino, libc::O_RDONLY), OpenResult::Ok(..)));
         assert!(matches!(h::handle_unlink(&fs, 1, "f"), EmptyResult::Ok));
-        assert!(matches!(h::handle_setattr(&fs, ino, Some(0o600), None, None, None, None, None, None), AttrResult::Ok(_)));
+        assert!(matches!(h::handle_setattr(&fs, ino, Some(0o600), (None, None), None, None, (None, None)), AttrResult::Ok(_)));
         common::crash(fs); // crash with the handle open
     }
     let fs = reload_and_replay(dir.path());
@@ -1431,7 +1431,7 @@ fn a_utimens_during_the_close_io_is_kept() {
         std::thread::scope(|sc| {
             sc.spawn(|| release(fs, ino, fh));
             parked.recv_timeout(std::time::Duration::from_secs(10)).expect("the release parks in its I/O");
-            assert!(matches!(h::handle_setattr(fs, ino, None, None, None, None, None, None, Some(when)), AttrResult::Ok(_)));
+            assert!(matches!(h::handle_setattr(fs, ino, None, (None, None), None, None, (None, Some(when))), AttrResult::Ok(_)));
             go.send(()).unwrap();
         });
         fs.test_set_push_hook(None);
@@ -1571,7 +1571,7 @@ fn a_size_change_of_a_new_file_comes_after_its_create_record() {
                 }
             })));
             let b = sc.spawn(move || {
-                let r = h::handle_setattr(fs, f, None, None, None, Some(4096), None, None, None);
+                let r = h::handle_setattr(fs, f, None, (None, None), Some(4096), None, (None, None));
                 let _ = event_tx.send("end");
                 r
             });

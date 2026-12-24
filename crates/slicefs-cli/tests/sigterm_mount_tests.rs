@@ -18,7 +18,7 @@
 //! a skip line and passes. `scripts/docker-linux-test/run.sh test` has both.
 #![cfg(target_os = "linux")]
 
-mod common;
+pub mod common;
 
 use std::fs::{self, File};
 use std::os::unix::ffi::OsStrExt;

@@ -1,7 +1,7 @@
 //! Bounded memory. The peak RSS is of the whole process, so this file has only
 //! this test and its long form, and each runs alone.
 
-mod common;
+pub mod common;
 
 use common::property;
 use lab_conformance::{Lab, Outcome, Scale};

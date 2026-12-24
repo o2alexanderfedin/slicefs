@@ -21,7 +21,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod common;
+pub mod common;
 
 use metadata::store::DictMetadataStore;
 use metadata::wal::WalConfig;

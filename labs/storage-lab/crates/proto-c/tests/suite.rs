@@ -10,7 +10,7 @@
 //!
 //! `PROTO_C_ONLY=name` runs one property of the first test.
 
-mod common;
+pub mod common;
 
 use common::{Line, passed, property, small, suite};
 use lab_proto_c::Tuning;

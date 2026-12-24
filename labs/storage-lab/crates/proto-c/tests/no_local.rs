@@ -3,12 +3,11 @@
 //!
 //! `PROTO_C_ONLY=name` runs one property, also a slow one.
 
-mod common;
+pub mod common;
 
 // Not every part of the server is used here.
-#[allow(dead_code)]
 #[path = "../../s3-world/tests/common/mini.rs"]
-mod mini;
+pub mod mini;
 
 use lab_conformance::{Backend, Lab, Outcome, Scale, all};
 use lab_facade::{

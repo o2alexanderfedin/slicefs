@@ -382,6 +382,9 @@ pub fn gc(s: &dyn Session, live: &[ObjId]) -> Check {
     Ok(())
 }
 
+/// Calls made by the script before a crash.
+pub type ScriptRun<'a, D> = dyn Fn(&dyn Session, usize, &mut D) -> Result<()> + 'a;
+
 /// A script of calls that a crash stops.
 pub struct Script<'a, D> {
     /// The number of calls.
@@ -390,8 +393,7 @@ pub struct Script<'a, D> {
     pub between: bool,
     /// Runs the first calls on a new session and stops at the first error.
     /// It notes in `D` what it got done.
-    #[allow(clippy::type_complexity)]
-    pub run: &'a dyn Fn(&dyn Session, usize, &mut D) -> Result<()>,
+    pub run: &'a ScriptRun<'a, D>,
     /// Checks the store after the crash. Every session was dropped.
     pub check: &'a dyn Fn(&Arc<dyn World>, &D) -> Check,
 }

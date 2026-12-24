@@ -19,7 +19,7 @@
 //!  12. Write-after-fsync with new content
 //!  13. Directory xattr operations
 
-mod common;
+pub mod common;
 
 use common::head_root;
 use metadata::store::DictMetadataStore;
@@ -780,7 +780,7 @@ fn test_error_mkdir_duplicate_name_fails() {
 fn test_create_full_returns_inode_meta() {
     let (fs, _dir) = fresh_fs();
     let (ino, fh, meta) = fs
-        .test_create_full(1, "full_create.txt", S_IFREG | 0o644, 0o022, 500, 600, 0)
+        .test_create_full(1, "full_create.txt", S_IFREG | 0o644, 0o022, (500, 600), 0)
         .unwrap();
     assert!(ino > 1);
     assert!(fh > 0);
@@ -798,8 +798,8 @@ fn test_create_full_with_o_trunc() {
             "full_trunc.txt",
             S_IFREG | 0o644,
             0o022,
-            0,
-            0,
+            (0,
+            0),
             libc::O_TRUNC,
         )
         .unwrap();
@@ -861,8 +861,8 @@ fn test_setattr_combined() {
         .test_setattr(
             ino,
             Some(0o600),
-            Some(9999),
-            Some(8888),
+            (Some(9999),
+            Some(8888)),
             None,
             None,
             Some((2_000_000_000, 500_000)),
@@ -882,7 +882,7 @@ fn test_setattr_with_size_change() {
     let ino = create_file(&fs, 1, "setattr_size.txt", b"hello world");
 
     let updated = fs
-        .test_setattr(ino, None, None, None, Some(5), None, None)
+        .test_setattr(ino, None, (None, None), Some(5), None, None)
         .unwrap();
     assert_eq!(updated.size, 5);
 

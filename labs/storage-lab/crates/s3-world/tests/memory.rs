@@ -4,7 +4,7 @@
 //! them too, so it rises when nothing is held. The counters are of the whole
 //! process, so this file has one test.
 
-mod common;
+pub mod common;
 
 use common::mini::Mini;
 use common::world;

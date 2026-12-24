@@ -1,6 +1,5 @@
 //! A store on the branch of a directory, and what a mount reads of it, for the
 //! tests of the commit, the write log and the registry.
-#![allow(dead_code, reason = "each test file that includes this uses some of it")]
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

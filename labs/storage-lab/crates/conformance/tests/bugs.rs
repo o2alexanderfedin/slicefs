@@ -1,6 +1,6 @@
 //! Each property fails on a stub with one matching bug, for the right reason.
 
-mod common;
+pub mod common;
 
 use common::{lab, property};
 use lab_conformance::{Outcome, all};

@@ -8,7 +8,7 @@
 //! the library seeds and changes. A mount runs in the test process through
 //! `slicefs_cli::mount::start`: nothing is mounted on the host.
 
-mod common;
+pub mod common;
 
 use std::fs::File;
 use std::io::Write as _;
@@ -119,7 +119,7 @@ fn file_in(store: &Path, commit: &ObjectKey, name: &str) -> Option<Vec<u8>> {
 }
 
 fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
-    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     };

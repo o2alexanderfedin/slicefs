@@ -6,7 +6,7 @@
 //! take some minutes, and a property cannot see them. `with_real_syncs` is the
 //! same run by hand with them.
 
-mod common;
+pub mod common;
 
 use common::{TempWorld, lab, property};
 use lab_conformance::{Backend, Outcome, Property, all};

@@ -26,21 +26,18 @@ pub fn config(endpoint: &str, access_key: &str, secret_key: &str) -> S3Config {
 }
 
 /// A new handle of a shared store, in real time.
-#[allow(dead_code, reason = "not each test file uses it")]
 pub fn shared(c: &S3Config) -> storage::conformance::Shared {
     let s = Arc::new(S3Store::connect(c.clone()).unwrap());
     (s.clone(), s)
 }
 
 /// A new handle of a shared store whose waits between tries run on paused time.
-#[allow(dead_code, reason = "not each test file uses it")]
 pub fn paused_shared(c: &S3Config) -> storage::conformance::Shared {
     let s = Arc::new(S3Store::connect_with_timer(c.clone(), paused()).unwrap());
     (s.clone(), s)
 }
 
 /// A runtime with paused time: a wait on it costs no real time.
-#[allow(dead_code, reason = "not each test file uses it")]
 pub fn paused() -> Arc<tokio::runtime::Runtime> {
     Arc::new(
         tokio::runtime::Builder::new_current_thread()
@@ -53,7 +50,6 @@ pub fn paused() -> Arc<tokio::runtime::Runtime> {
 
 /// A store whose waits between tries run on a paused runtime, and a handle of
 /// that runtime to read its time.
-#[allow(dead_code, reason = "not each test file uses it")]
 pub fn paused_store(c: S3Config) -> (S3Store, tokio::runtime::Handle) {
     let timer = paused();
     let h = timer.handle().clone();
@@ -61,7 +57,6 @@ pub fn paused_store(c: S3Config) -> (S3Store, tokio::runtime::Handle) {
 }
 
 /// The time of a tokio runtime.
-#[allow(dead_code, reason = "not each test file uses it")]
 pub fn tokio_now(h: &tokio::runtime::Handle) -> tokio::time::Instant {
     let _g = h.enter();
     tokio::time::Instant::now()

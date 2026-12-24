@@ -87,7 +87,7 @@ fn a_directory_store_gets_the_index_folder_only_with_its_first_key() {
     w.close().unwrap();
     let r = Reader::open_tag(&store, "t", true).unwrap();
     let commit = r.commit().clone();
-    Writer::open_branch_from(&store, "main", &r, commit.root, commit.kind, b"", &mut |_, _| Ok(()), &Take::plain()).unwrap().close().unwrap();
+    Writer::open_branch_from(&store, "main", &r, (commit.root, commit.kind), b"", &mut |_, _| Ok(()), &Take::plain()).unwrap().close().unwrap();
     r.close().unwrap();
     let before = root_entries(&root);
     assert!(has_engine_spaces(&root), "{before:?}");

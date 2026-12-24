@@ -1,6 +1,6 @@
 //! The world against a tiny S3 server in this process. No Docker is needed.
 
-mod common;
+pub mod common;
 
 use common::mini::{Fault, Mini};
 use common::{check_stub, check_world, requests, world};

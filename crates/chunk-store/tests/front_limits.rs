@@ -15,7 +15,7 @@
 //!   profile) or `1M/4M/16M` (objects are chunks of the 1/4/16 MiB profile).
 //! - `SLICEFS_LIMITS_GIB`: the size of the store (default 10).
 
-mod common;
+pub mod common;
 
 use chunk_store::engine::{ChunkStore, Options};
 use chunk_store::{ChunkProfile, ObjectId};

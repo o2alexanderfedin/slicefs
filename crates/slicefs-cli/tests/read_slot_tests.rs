@@ -4,7 +4,7 @@
 //! no second fetch. Requests go through the handlers, as the FUSE callbacks
 //! call them.
 
-mod common;
+pub mod common;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,7 +72,7 @@ fn noise(n: usize, seed: u64) -> Vec<u8> {
 }
 
 fn create(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
-    match h::handle_create(fs, 1, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    match h::handle_create(fs, 1, name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     }

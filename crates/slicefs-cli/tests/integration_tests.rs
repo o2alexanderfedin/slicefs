@@ -14,7 +14,7 @@
 //! All tests use `DictMetadataStore` and `SliceFsFilesystem` test_* helpers --
 //! no FUSE mount required.
 
-mod common;
+pub mod common;
 
 use common::head_root;
 use metadata::store::DictMetadataStore;

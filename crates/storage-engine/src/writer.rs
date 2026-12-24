@@ -45,11 +45,10 @@ use std::time::Duration;
 use storage::{ErrorKind, Listed, PackKey, PackName, SnapName, Space, TempScratch, Version, WriterId, swap_sure};
 
 /// The value that the lease is in.
-#[allow(clippy::large_enum_variant, reason = "a writer has one of them")]
 enum Place {
     Lease,
     /// The record of a branch without its lease.
-    Branch(Branch),
+    Branch(Box<Branch>),
 }
 
 /// What [`Writer::load_pack`] did with a pack.
@@ -810,16 +809,11 @@ impl Writer {
     /// of its packs, NameTaken when the branch is there. `take` is for the
     /// signature of [`Writer::open_branch_with`]: a new name has no lease, and
     /// the new lease has the proof of `take`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the call of open_branch_with, with the source of the first head"
-    )]
     pub fn open_branch_from(
         store: &Store,
         name: &str,
         from: &Reader,
-        root: ObjectId,
-        kind: u8,
+        (root, kind): (ObjectId, u8),
         note: &[u8],
         before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
         take: &Take,
@@ -893,7 +887,7 @@ impl Writer {
         };
         let lease = record.lease.clone().unwrap_or_default();
         // The list of the head is not read: a commit merges with it (D-10).
-        let place = Place::Branch(record);
+        let place = Place::Branch(Box::new(record));
         let mut w = Self::new(store, id, key, lease, place, version);
         w.own = own;
         w.open_state()?;
@@ -1416,7 +1410,7 @@ impl Writer {
             n if n < t.small_object_max => Class::Small,
             _ => Class::Ordinary,
         };
-        self.store_in(class, id, stored, data.len() as u32, kind, true, crate::tasks::enabled())
+        self.store_in(class, id, stored, (data.len() as u32, kind), true, crate::tasks::enabled())
     }
 
     /// The object is in a pack of the dedup map, of a base snapshot or of the
@@ -1868,20 +1862,18 @@ impl Writer {
         kind: u8,
         dedup: bool,
     ) -> Result<()> {
-        self.store_in(Class::Ordinary, id, stored, raw, kind, dedup, false)
+        self.store_in(Class::Ordinary, id, stored, (raw, kind), dedup, false)
     }
 
     /// Adds stored bytes to the open pack of `class`, or to a sealed pack of
     /// its own for a large object. Only foreground puts may hand off
     /// multi-object packs. Background errors go through the flush fence.
-    #[allow(clippy::too_many_arguments, reason = "object location and upload policy")]
     fn store_in(
         &self,
         class: Class,
         id: ObjectId,
         stored: &[u8],
-        raw: u32,
-        kind: u8,
+        (raw, kind): (u32, u8),
         dedup: bool,
         handoff: bool,
     ) -> Result<()> {
@@ -2348,7 +2340,7 @@ impl Writer {
             Place::Branch(b) => match self.store.get_branch(&self.key)? {
                 Some((Some(now), version)) => {
                     // So a commit that worked after all is seen.
-                    *b = now;
+                    **b = now;
                     (b.lease.clone(), version)
                 }
                 _ => (None, held.version.clone()),
@@ -2569,7 +2561,7 @@ impl Writer {
             // The build holds the packs of its dictionary (`snap_make`).
             changed_vec(&self.store, base, &d.added, &d.removed)?
         };
-        let (built, _flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None, None)?;
+        let (built, _flight) = self.build_snapshot((root, kind), refs, &packs, &|ids| self.get_many(ids), None, None)?;
         let commit = Commit {
             mark: self.store.random()?,
             number: 1,
@@ -2639,7 +2631,7 @@ impl Writer {
         };
         let mut keep = snap_make::Keep { held: &mut held, copy: &mut copy, done: &mut done };
         let get = |ids: &[ObjectId]| from.get_many(ids);
-        let (built, _flight) = self.build_snapshot(root, kind, refs, &packs, &get, Some(from), Some(&mut keep))?;
+        let (built, _flight) = self.build_snapshot((root, kind), refs, &packs, &get, Some(from), Some(&mut keep))?;
         let all = {
             let mut st = self.state();
             built.packs.iter().all(|p| st.hold_pack(*p, list))
@@ -2704,11 +2696,9 @@ impl Writer {
     /// in-flight set until the returned guard is dropped: the caller drops it
     /// after the commit is in the lease (D-16). The build renews the lease of
     /// this writer, and the hold of `from`, every `Tuning::renew_every`.
-    #[allow(clippy::too_many_arguments, reason = "the parts of a commit, its reader and the packs that it may name")]
     fn build_snapshot(
         &self,
-        root: ObjectId,
-        kind: u8,
+        (root, kind): (ObjectId, u8),
         refs: &dyn Refs,
         packs: &[PackName],
         get: &GetMany<'_>,
@@ -2730,7 +2720,7 @@ impl Writer {
             }
             Ok(())
         };
-        let built = match snap_make::make_keeping(&self.store, origin, root, kind, refs, packs, get, &mut beat, keep) {
+        let built = match snap_make::make_keeping(&self.store, origin, (root, kind), refs, packs, get, (&mut beat, keep)) {
             // A long stop of this process can end its lease (or the hold of
             // `from`), and then a collector can delete the packs that it
             // needs. That is a lost lease, not a missing object.
@@ -2938,7 +2928,7 @@ impl Writer {
                 // The build of a snapshot object holds the packs of its
                 // dictionary (`snap_make`), so here the list is in RAM.
                 let packs = changed_vec(&self.store, base, &d.added, &d.removed)?;
-                let (built, flight) = self.build_snapshot(root, kind, refs, &packs, &|ids| self.get_many(ids), None, None)?;
+                let (built, flight) = self.build_snapshot((root, kind), refs, &packs, &|ids| self.get_many(ids), None, None)?;
                 (Some(built.name), None, flight)
             }
         };
@@ -2987,11 +2977,11 @@ impl Writer {
             // From now on a hit counts only when this lease saves its pack.
             std::mem::replace(&mut st.keep, keep)
         };
-        held.place = Place::Branch(Branch {
+        held.place = Place::Branch(Box::new(Branch {
             head: Some(commit.clone()),
             marks,
-            ..old.clone()
-        });
+            ..(*old).clone()
+        }));
         match self.swap(&mut held) {
             Ok(()) => {
                 drop(held);
@@ -3056,7 +3046,7 @@ impl Writer {
             Place::Branch(b) => {
                 let free = Branch {
                     lease: None,
-                    ..b.clone()
+                    ..(**b).clone()
                 };
                 (Space::Branch, free.to_bytes())
             }

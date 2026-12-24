@@ -2,7 +2,7 @@
 //! old session stops or dies after its sync failed and before it can say so.
 //! What the new one has an Ok for must survive the crash.
 
-mod common;
+pub mod common;
 
 use common::{small, world};
 use lab_facade::{

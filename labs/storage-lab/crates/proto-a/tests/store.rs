@@ -2,7 +2,7 @@
 //! both ways to clean a pack, a lost host disk, a Reader beside a GC, and
 //! the rules R1 to R10 that a test can show.
 
-mod common;
+pub mod common;
 
 use lab_facade::{
     CrashModel, ErrorKind, Exec, Fault, FaultRule, Faults, HeadRecord, ObjId, OpenMode, Result,

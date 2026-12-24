@@ -718,7 +718,7 @@ pub(crate) fn read_located_into(
         for (pack, at) in places {
             let mut join = Join { limit, each, left: &mut left };
             let mut failed = Vec::new();
-            if !read_pack_into(store, pack, &at, ids, &mut join, &mut ext, &mut out, &mut dec, &mut failed, pending.remove(&pack))? {
+            if !read_pack_into(store, (pack, &at), ids, (&mut join, &mut ext), (&mut out, &mut dec), &mut failed, pending.remove(&pack))? {
                 gone.push((pack, at.into_iter().map(|(_, i)| i).collect()));
             }
             bad.extend(failed.into_iter().map(|i| (i, pack)));
@@ -912,16 +912,12 @@ fn start_reads(store: &Store, places: &BTreeMap<PackName, Vec<(Loc, usize)>>, li
 /// object whose bytes are wrong after [`READS_OF_A_COPY`] reads is a bad
 /// copy: it goes to [`Store::bad`] and its place in `ids` to `bad`, and the
 /// other objects of the pack are read.
-#[allow(clippy::too_many_arguments, reason = "the parts of one round of a batch read")]
 fn read_pack_into(
     store: &Store,
-    pack: PackName,
-    at: &[(Loc, usize)],
+    (pack, at): (PackName, &[(Loc, usize)]),
     ids: &[ObjectId],
-    join: &mut Join<'_>,
-    ext: &mut Extent,
-    out: &mut Fetching,
-    dec: &mut Decode,
+    (join, ext): (&mut Join<'_>, &mut Extent),
+    (out, dec): (&mut Fetching, &mut Decode),
     bad: &mut Vec<usize>,
     mut pending: Option<PendingRead>,
 ) -> Result<bool> {

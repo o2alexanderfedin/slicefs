@@ -112,7 +112,7 @@ fn write_and_crash(store: &Path, config: WalConfig, pieces: usize) {
     meta.set_wal(wal);
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
     fs.meta().commit().unwrap();
-    let (ino, fh) = match h::handle_create(&fs, 1, "big", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match h::handle_create(&fs, 1, "big", S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create"),
     };

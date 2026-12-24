@@ -4,7 +4,7 @@
 //! it skips sockets with a note. The walk holds bounded RAM: a huge
 //! directory is sorted in scratch files, and the hard-link map spills.
 
-mod common;
+pub mod common;
 
 use std::ffi::OsStr;
 use std::ops::ControlFlow;

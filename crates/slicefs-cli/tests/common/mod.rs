@@ -2,7 +2,6 @@
 //! its services here, as `main` does), a new file system with a write log,
 //! what a mount after a crash does (the last root, then the replay of the
 //! log), and a dump of the tree to compare the two. Each binary uses a subset.
-#![allow(dead_code, reason = "each test binary uses only some of the helpers")]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -57,7 +57,7 @@ fn gc_rebuild(p: &Packed, clock: &ManualClock) {
 fn make_branch(p: &Packed, name: &str) {
     let r = Reader::open_tag(&p.store, &p.tag, true).unwrap();
     let c = r.commit().clone();
-    let w = Writer::open_branch_from(&p.store, name, &r, c.root, c.kind, b"", &mut |_, _| Ok(()), &Take::plain()).unwrap();
+    let w = Writer::open_branch_from(&p.store, name, &r, (c.root, c.kind), b"", &mut |_, _| Ok(()), &Take::plain()).unwrap();
     w.close().unwrap();
     r.close().unwrap();
 }

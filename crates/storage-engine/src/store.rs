@@ -809,7 +809,7 @@ impl Store {
     /// The commit of a tag.
     pub fn tag(&self, name: &str) -> Result<Commit> {
         match self.get_tag(&key_of(name)?)? {
-            Some((Tag::Live(c), _)) => Ok(c),
+            Some((Tag::Live(c), _)) => Ok(*c),
             _ => Err(Error::NotFound),
         }
     }
@@ -876,7 +876,7 @@ impl Store {
 
     /// Makes a tag, also when an earlier try of the same commit did.
     pub(crate) fn create_tag(&self, key: &str, commit: &Commit) -> Result<()> {
-        let new = Tag::Live(commit.clone()).to_bytes();
+        let new = Tag::Live(Box::new(commit.clone())).to_bytes();
         match swap_sure(&*self.values, Space::Name, key, None, &new) {
             Ok(_) => return Ok(()),
             Err(e) if e.kind == ErrorKind::CasConflict => {}

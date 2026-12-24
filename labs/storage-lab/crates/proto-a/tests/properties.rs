@@ -2,7 +2,7 @@
 //! `auto`: local files under DirtyWindow, blobs under AckDurable. The other
 //! two run each backend under both crash models.
 
-mod common;
+pub mod common;
 
 use common::run;
 use lab_conformance::{Outcome, all};

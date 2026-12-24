@@ -8,10 +8,9 @@
 //! time. The engine runs on a `ManualClock`. Each test has a real-time
 //! watchdog.
 
-mod common;
+pub mod common;
 #[path = "common/stub.rs"]
-#[allow(dead_code, reason = "these tests use a part of the stub")]
-mod stub_server;
+pub mod stub_server;
 
 use common::{config, paused_shared};
 use std::collections::BTreeMap;

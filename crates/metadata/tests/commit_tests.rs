@@ -14,7 +14,7 @@ use tempfile::TempDir;
 const CLOCK: u64 = 1_700_000_000;
 
 #[path = "support/branch.rs"]
-mod branch;
+pub mod branch;
 use branch::{reload, store_on, view};
 
 fn store(dir: &TempDir, config: WalConfig) -> DictMetadataStore {

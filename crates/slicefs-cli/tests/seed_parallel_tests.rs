@@ -3,7 +3,7 @@
 //! tree in order and one apply thread makes every metadata change in walk
 //! order, so the root ID does not depend on N.
 
-mod common;
+pub mod common;
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;

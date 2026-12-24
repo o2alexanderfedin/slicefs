@@ -1,6 +1,6 @@
 [package]
 name = "slicefs"
-version = "2.8.1"
+version = "2.9.0"
 edition = "2024"
 authors = ["Alexander Fedin", "Sergey Shandar"]
 license = "MIT OR Apache-2.0"

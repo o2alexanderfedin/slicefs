@@ -1,8 +1,13 @@
-This is a patch release (a release with small changes and fixes). The store format does not change. This release reads and writes store format 11, the same format as `v2.8.0`. It reads the stores of `v2.8.0` with no conversion.
+SliceFS 2.9.0 keeps store format 11 and includes the failed-upload recovery fix from 2.8.2.
 
-### Fixes
+### Local writes and recovery
 
-- A replay of the write log can no longer lose file data when the store is busy (#792).
-- A mount replays its write log when it starts after a crash. Before this release, the last release of a file in the replay could fail when the store was busy. The replay did not stop. The mount then marked the write log as done and made a commit with no data of that file. A later read of the file failed with an I/O error (errno 5).
-- Now a failed release stops the replay. The mount keeps the write log, makes no commit and does not start. The message names the inode and the error. Start the mount again: the next replay writes all the data of the file.
-- A failed release in a truncate step of the replay now also stops the replay.
+- The write log submits framed records together and starts writeback earlier on Linux. The usual durability fences still apply.
+- Local writable mounts using the per-operation write log can opt in to experimental checkpointing with `SLICEFS_CHECKPOINT_FSYNC=1`. A large file sync can publish the entire branch, making other changes visible to followers sooner and adding history. It can also delay concurrent writers. Leave this setting off to retain the usual publication policy.
+- A durable checkpoint can retire a fully covered journal before the kernel writes all its dirty pages. A remaining suffix still requires a journal sync. Savings depend on the workload and kernel writeback.
+- **Before downgrading** after an interrupted checkpoint, reopen the affected branch with this version and unmount it cleanly. Older versions cannot repair a journal that ends before the position covered by the durable head.
+
+### Reads and background work
+
+- Read and write helpers can share limits on CPU and retained data. The disk backend can overlap pack IO within configured limits.
+- Snapshot page caching reduces repeat reads. The release also includes changes to garbage collection and unmount handling.

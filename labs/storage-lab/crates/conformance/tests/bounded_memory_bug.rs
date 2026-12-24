@@ -1,7 +1,7 @@
 //! Bounded memory fails on a stub that holds the stream. The peak RSS is of
 //! the whole process, so this file has no other test.
 
-mod common;
+pub mod common;
 
 use common::property;
 use lab_conformance::Outcome;

@@ -1042,7 +1042,7 @@ impl RefMap {
     pub fn fork_temp(&self, commit: ObjectKey, from: &RefInfo, expires: Option<u64>, fresh: Fresh) -> Result<RefInfo, RefError> {
         let props = self.new_props(RefKind::Temp, None, BTreeMap::new(), expires, Some(from.id), fresh)?;
         let engine_name = format!("tmp/{}", props.id);
-        self.adopt_commit(from, commit, true, false, &engine_name, &props)?;
+        self.adopt_commit(from, commit, (true, false), &engine_name, &props)?;
         self.get(RefKind::Temp, &engine_name)
     }
 
@@ -1099,7 +1099,7 @@ impl RefMap {
         let root = reader.commit().root;
         let made = props.encode().map_err(RefError::from).and_then(|note| {
             let branch = kind == RefKind::Branch;
-            let adopt = || self.adopt(&reader, root, reader.commit().kind, branch, !branch, &engine_name, &note);
+            let adopt = || self.adopt(&reader, root, reader.commit().kind, (branch, !branch), &engine_name, &note);
             match branch {
                 true => adopt().map(|()| None),
                 false => {
@@ -1229,7 +1229,7 @@ impl RefMap {
     pub fn pin(&self, commit: ObjectKey, from: &RefInfo, name: Option<&str>, expires: Option<u64>, fresh: Fresh) -> Result<RefInfo, RefError> {
         let props = self.new_props(RefKind::Pin, name, BTreeMap::new(), expires, Some(from.id), fresh)?;
         let engine_name = format!("pin/{}", props.id);
-        self.adopt_commit(from, commit, false, false, &engine_name, &props)?;
+        self.adopt_commit(from, commit, (false, false), &engine_name, &props)?;
         self.get(RefKind::Pin, &engine_name)
     }
 
@@ -1245,7 +1245,7 @@ impl RefMap {
     pub fn tag(&self, name: Option<&str>, commit: ObjectKey, from: &RefInfo, fresh: Fresh) -> Result<RefInfo, RefError> {
         let props = self.new_props(RefKind::Tag, name, BTreeMap::new(), None, Some(from.id), fresh)?;
         let engine_name = engine_name_of(&props);
-        match self.adopt_commit(from, commit, false, true, &engine_name, &props)? {
+        match self.adopt_commit(from, commit, (false, true), &engine_name, &props)? {
             Some(existing) => Ok(existing),
             None => self.get(RefKind::Tag, &engine_name),
         }
@@ -1258,8 +1258,7 @@ impl RefMap {
     /// A tag with a snapshot object (`snapshot`) has the D-6 rule of
     /// [`RefMap::tag`]: `Some` is the live tag of the same tree that has the
     /// name already, and nothing is made.
-    #[allow(clippy::too_many_arguments, reason = "the ref, the commit and what the engine makes of it")]
-    fn adopt_commit(&self, from: &RefInfo, commit: ObjectKey, branch: bool, snapshot: bool, engine_name: &str, props: &Props) -> Result<Option<RefInfo>, RefError> {
+    fn adopt_commit(&self, from: &RefInfo, commit: ObjectKey, (branch, snapshot): (bool, bool), engine_name: &str, props: &Props) -> Result<Option<RefInfo>, RefError> {
         let reader = self.hold(from)?;
         let checked = (|| {
             let bytes = reader
@@ -1275,9 +1274,9 @@ impl RefMap {
             let make = || {
                 // The head of the source is held whole by the engine (B17).
                 if commit == from.commit_key() {
-                    return self.adopt(&reader, ObjectId(commit.0), K_COMMIT, branch, snapshot, engine_name, &note);
+                    return self.adopt(&reader, ObjectId(commit.0), K_COMMIT, (branch, snapshot), engine_name, &note);
                 }
-                self.adopt_older(from, commit, &c.tree, branch, snapshot, engine_name, &note)
+                self.adopt_older(from, commit, &c.tree, (branch, snapshot), engine_name, &note)
             };
             match !branch && snapshot {
                 true => self.same_or_new(engine_name, &c.tree, make),
@@ -1303,8 +1302,7 @@ impl RefMap {
     /// Then the writer publishes the tag, or makes the first commit of the new
     /// branch, with the packs of its hits. A commit that is not whole, or whose
     /// packs a round is taking away, is refused, and nothing is made.
-    #[allow(clippy::too_many_arguments, reason = "the ref, the commit and what the engine makes of it")]
-    fn adopt_older(&self, from: &RefInfo, commit: ObjectKey, tree: &ObjectKey, branch: bool, snapshot: bool, engine_name: &str, note: &[u8]) -> Result<(), RefError> {
+    fn adopt_older(&self, from: &RefInfo, commit: ObjectKey, tree: &ObjectKey, (branch, snapshot): (bool, bool), engine_name: &str, note: &[u8]) -> Result<(), RefError> {
         let front = self.open_front(from)?;
         let w = match branch {
             true => Writer::open_branch_new(&self.store, engine_name, &mut |_, _| Ok(())).map_err(|e| engine_err(e, engine_name)),
@@ -1358,14 +1356,13 @@ impl RefMap {
     /// The engine step of a clone, a pin and a tag: a branch from a held
     /// reader (`branch`), or a tag (with a snapshot object for `snapshot`).
     /// `reader` must stay open until it returns.
-    #[allow(clippy::too_many_arguments, reason = "the source, the commit and what the engine makes of it")]
-    fn adopt(&self, reader: &Reader, root: ObjectId, kind: u8, branch: bool, snapshot: bool, engine_name: &str, note: &[u8]) -> Result<(), RefError> {
+    fn adopt(&self, reader: &Reader, root: ObjectId, kind: u8, (branch, snapshot): (bool, bool), engine_name: &str, note: &[u8]) -> Result<(), RefError> {
         if kind != K_COMMIT {
             return Err(RefError::Failed(format!("the root of the commit has the kind {kind}, not {K_COMMIT}")));
         }
         if branch {
             let take = Take::plain();
-            let w = Writer::open_branch_from(&self.store, engine_name, reader, root, kind, note, &mut |_, _| Ok(()), &take).map_err(|e| engine_err(e, engine_name))?;
+            let w = Writer::open_branch_from(&self.store, engine_name, reader, (root, kind), note, &mut |_, _| Ok(()), &take).map_err(|e| engine_err(e, engine_name))?;
             w.close().map_err(|e| RefError::Failed(format!("closing the new branch {engine_name} failed: {e}")))
         } else {
             let w = Writer::open_bare(&self.store).map_err(|e| RefError::Failed(e.to_string()))?;
@@ -1479,7 +1476,7 @@ impl RefCopy<'_> {
             return Ok(if same { Copied::Same } else { Copied::Differs });
         }
         let snapshot = src.kind == RefKind::Tag;
-        self.map.adopt(&self.reader, ObjectId(commit.0), K_COMMIT, branch, snapshot, &src.engine_name, &src.head.note)?;
+        self.map.adopt(&self.reader, ObjectId(commit.0), K_COMMIT, (branch, snapshot), &src.engine_name, &src.head.note)?;
         Ok(Copied::Made)
     }
 

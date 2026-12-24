@@ -1,6 +1,6 @@
 //! Findings of the review that no property of the suite shows.
 
-mod common;
+pub mod common;
 
 use common::{DirWorld, Dirs, NoPlace, new_world, wait_parked, world};
 use lab_facade::{

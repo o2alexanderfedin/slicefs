@@ -2,10 +2,9 @@
 //! process. The world has no local space: the log and the scratch files are in
 //! a directory of the host. This is no real S3 server.
 
-mod common;
-#[allow(dead_code)]
+pub mod common;
 #[path = "../../s3-world/tests/common/mini.rs"]
-mod mini;
+pub mod mini;
 
 use common::Dirs;
 use lab_conformance::{Backend, Lab, Outcome, Scale, all};

@@ -3,7 +3,7 @@
 //! shows the sharing (a walk of the live tree), and `slicefs scrub` is
 //! clean and has no count line.
 
-mod common;
+pub mod common;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

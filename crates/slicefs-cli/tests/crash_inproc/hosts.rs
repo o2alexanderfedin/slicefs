@@ -90,9 +90,6 @@ impl Lines {
         self.0.lock().unwrap().clone()
     }
 
-    pub fn with(&self, part: &str) -> usize {
-        self.all().iter().filter(|l| l.contains(part)).count()
-    }
 }
 
 pub fn copy_dir(from: &Path, to: &Path) {

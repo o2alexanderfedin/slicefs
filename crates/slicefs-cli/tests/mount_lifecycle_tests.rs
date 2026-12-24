@@ -11,7 +11,7 @@
 //!
 //! All tests use tempfile::TempDir — no persistent state.
 
-mod common;
+pub mod common;
 
 use metadata::store::DictMetadataStore;
 use metadata::wal::{WalConfig, create_wal};
@@ -324,10 +324,9 @@ mod backend_tests {
 
     #[test]
     fn test_backend_passed_as_custom_mount_option() {
-        #[allow(clippy::single_element_loop, reason = "a table of cases that has one row now")]
-        for (backend, expected) in [
-            (FuseTBackend::Fskit, &["backend=fskit"][..]),
-        ] {
+        {
+            let backend = FuseTBackend::Fskit;
+            let expected = ["backend=fskit"];
             let config = super::build_mount_options(false, false, Some(&backend));
             let customs: Vec<_> = config.mount_options.iter().filter_map(|opt| match opt {
                 fuser::MountOption::CUSTOM(s) => Some(s.clone()),

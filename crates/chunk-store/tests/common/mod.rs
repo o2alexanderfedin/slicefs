@@ -1,6 +1,5 @@
 //! Helpers of the memory and limit tests of the front: the memory of this
 //! process, a seeded byte stream, and a directory for big stores.
-#![allow(dead_code, reason = "each test file uses a part of these helpers")]
 
 use chunk_store::engine::ChunkStore;
 use chunk_store::{ChunkProfile, ObjectId};

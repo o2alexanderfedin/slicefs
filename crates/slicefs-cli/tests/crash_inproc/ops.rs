@@ -67,7 +67,7 @@ pub fn exec_fs(fs: &SliceFsFilesystem, op: &Op) -> Result<(), i32> {
         }
         Op::Create(p) => {
             let (dir, name) = parent_of(fs, p)?;
-            match h::handle_create(fs, dir, name, 0o100_644, 0o022, UID, GID, libc::O_RDWR) {
+            match h::handle_create(fs, dir, name, 0o100_644, 0o022, (UID, GID), libc::O_RDWR) {
                 CreateResult::Ok(ino, fh, _) => empty(h::handle_release(fs, ino, fh)),
                 CreateResult::Error(e) => Err(e),
             }
@@ -75,7 +75,7 @@ pub fn exec_fs(fs: &SliceFsFilesystem, op: &Op) -> Result<(), i32> {
         Op::Write { path, off, len, tag } => write(fs, path, *off, *len, *tag, libc::O_WRONLY),
         // An append goes to the end of the file; the model has that end in `off`.
         Op::Append { path, off, len, tag } => write(fs, path, *off, *len, *tag, libc::O_WRONLY | libc::O_APPEND),
-        Op::Truncate { path, size } => match h::handle_setattr(fs, ino_of(fs, path)?, None, None, None, Some(*size), None, None, None) {
+        Op::Truncate { path, size } => match h::handle_setattr(fs, ino_of(fs, path)?, None, (None, None), Some(*size), None, (None, None)) {
             AttrResult::Ok(_) => Ok(()),
             AttrResult::Error(e) => Err(e),
         },

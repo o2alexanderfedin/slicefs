@@ -1,6 +1,6 @@
 //! Rules of this design that the suite does not look at.
 
-mod common;
+pub mod common;
 
 use common::{small, world, writer};
 use lab_conformance::BOTH;

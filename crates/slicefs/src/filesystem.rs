@@ -6,6 +6,14 @@
 //! Write callbacks (create, write, release, setattr) are fully implemented in Phase 4.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+type StepOutput = (Option<ObjectKey>, ObjectKey, String);
+
+/// Requested access and modification timestamps, in seconds and nanoseconds.
+pub type SetTimes = (Option<(i64, u32)>, Option<(i64, u32)>);
+
+type OverlayBase = (Option<ObjectKey>, u64, Option<ObjectKey>, ObjectKey);
+
 use std::ops::{ControlFlow, Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -2985,13 +2993,12 @@ impl SliceFsFilesystem {
     /// `clone` of a stream of `next` bytes, the committed content, or none)
     /// and its length, the root the manifest names now, and the digest of
     /// the stored manifest node of the base.
-    #[allow(clippy::type_complexity, reason = "a private result tuple; an alias would only move the type")]
     fn overlay_base(
         &self,
         ino: u64,
         clone: Option<Stream>,
         next: u64,
-    ) -> Result<(Option<ObjectKey>, u64, Option<ObjectKey>, ObjectKey), i32> {
+    ) -> Result<OverlayBase, i32> {
         let cs = &*self.content;
         let store_err = |e: std::io::Error| {
             note_store_busy(&e);
@@ -3300,8 +3307,7 @@ impl SliceFsFilesystem {
     /// installed). Returns the new root (none for size 0), its manifest
     /// digest (the empty manifest for size 0) and the rebase trace line
     /// (the caller prints it with no cell lock held).
-    #[allow(clippy::type_complexity, reason = "a private result tuple; an alias would only move the type")]
-    fn step_io(&self, ino: u64, src: &Overlay, plan: &StepPlan) -> Result<(Option<ObjectKey>, ObjectKey, String), i32> {
+    fn step_io(&self, ino: u64, src: &Overlay, plan: &StepPlan) -> Result<StepOutput, i32> {
         let cs = &*self.content;
         let store_err = |e: std::io::Error| {
             note_store_busy(&e);
@@ -3661,7 +3667,7 @@ impl SliceFsFilesystem {
         uid: u32,
         gid: u32,
     ) -> Result<(u64, u64), i32> {
-        self.create_logged(parent_ino, name, mode, umask, uid, gid, 0, None, &mut |_| {})
+        self.create_logged((parent_ino, name), (mode, umask), (uid, gid), 0, None, &mut |_| {})
     }
 
     /// `test_create` at inode `at` (replay; `None`: the next free one) that
@@ -3669,15 +3675,11 @@ impl SliceFsFilesystem {
     /// hold that also opens the handle. `O_TRUNC` needs no truncate: the
     /// new inode is empty (a truncate here would wait for a step and do
     /// store I/O with the stripes held, WR-02).
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
     fn create_logged(
         &self,
-        parent_ino: u64,
-        name: &str,
-        mode: u32,
-        umask: u32,
-        uid: u32,
-        gid: u32,
+        (parent_ino, name): (u64, &str),
+        (mode, umask): (u32, u32),
+        (uid, gid): (u32, u32),
         flags: i32,
         at: Option<u64>,
         log: LogOp<'_>,
@@ -3791,7 +3793,7 @@ impl SliceFsFilesystem {
     ) -> (Result<(u32, u64), i32>, Option<Lsn>) {
         let mut lsn = None;
         let mut switch = None;
-        let r = self.write_in_cell(fh, offset, data, flags, time, admit, &mut lsn, &mut switch);
+        let r = self.write_in_cell(fh, (offset, data), flags, time, admit, (&mut lsn, &mut switch));
         // The cell guard is gone: print the debug line of a switch now.
         if let Some(SwitchNote { ino, offset, expected, pending, fresh, overlap }) = switch {
             eprintln!("[{}][FUSE] write: fh={} ino={} switches to overlay (offset={} len={} expected={} pending={} fresh={} overlap={})",
@@ -3802,17 +3804,14 @@ impl SliceFsFilesystem {
 
     /// The body of `write_logged`; `lsn` gets the LSN of the record, and
     /// `switch` the fields of the debug line of a switch to an overlay.
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
     fn write_in_cell(
         &self,
         fh: u64,
-        mut offset: u64,
-        data: &[u8],
+        (mut offset, data): (u64, &[u8]),
         flags: i32,
         time: Option<(i64, u32)>,
         admit: Admit,
-        lsn: &mut Option<Lsn>,
-        switch: &mut Option<SwitchNote>,
+        (lsn, switch): (&mut Option<Lsn>, &mut Option<SwitchNote>),
     ) -> Result<(u32, u64), i32> {
         WRITE_REBASE_BYTES.with(|c| c.set(0));
         WRITE_BASE_BYTES.with(|c| c.set(0));
@@ -5225,25 +5224,23 @@ impl SliceFsFilesystem {
     ///
     /// Non-regular file types (device nodes, FIFOs) return ENOSYS.
     pub fn test_mknod(&self, parent: u64, name: &str, mode: u32, uid: u32, gid: u32, umask: u32) -> Result<u64, i32> {
-        self.test_mknod_rdev(parent, name, mode, 0, uid, gid, umask).map(|(ino, _)| ino)
+        self.test_mknod_rdev(parent, name, mode, 0, (uid, gid), umask).map(|(ino, _)| ino)
     }
 
     /// mknod with a device number. Creates regular files, FIFOs, sockets and
     /// character/block device nodes (the kernel implements their I/O; only
     /// the type bits and `rdev` are stored). Returns `(ino, InodeMeta)`.
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
     pub fn test_mknod_rdev(
-        &self, parent: u64, name: &str, mode: u32, rdev: u32, uid: u32, gid: u32, umask: u32,
+        &self, parent: u64, name: &str, mode: u32, rdev: u32, (uid, gid): (u32, u32), umask: u32,
     ) -> Result<(u64, InodeMeta), i32> {
-        self.mknod_logged(parent, name, mode, rdev, uid, gid, umask, None, &mut |_| {})
+        self.mknod_logged((parent, name), mode, rdev, (uid, gid), umask, (None, &mut |_| {}))
     }
 
     /// `test_mknod_rdev` at inode `at` (replay) that logs its `Mknod` record
     /// in the parent-stripe hold (D-08).
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
     pub(crate) fn mknod_logged(
-        &self, parent: u64, name: &str, mode: u32, rdev: u32, uid: u32, gid: u32, umask: u32,
-        at: Option<u64>, log: LogOp<'_>,
+        &self, (parent, name): (u64, &str), mode: u32, rdev: u32, (uid, gid): (u32, u32), umask: u32,
+        (at, log): (Option<u64>, LogOp<'_>),
     ) -> Result<(u64, InodeMeta), i32> {
         let file_type = match mode & S_IFMT {
             0 | S_IFREG => S_IFREG,
@@ -5312,7 +5309,7 @@ impl SliceFsFilesystem {
         uid: u32,
         gid: u32,
     ) -> Result<u64, i32> {
-        self.mkdir_logged(parent_ino, name, mode, umask, uid, gid, None, &mut |_| {}).map(|(ino, _)| ino)
+        self.mkdir_logged(parent_ino, name, (mode, umask), (uid, gid), None, &mut |_| {}).map(|(ino, _)| ino)
     }
 
     /// `simulate_mkdir` at inode `at` (replay) that logs its `Mkdir` record
@@ -5321,15 +5318,12 @@ impl SliceFsFilesystem {
     /// and of the new directory before the directory is linked: a request
     /// that finds the new name (a create in it, a setattr) waits for the new
     /// directory's stripe, so its record comes after the `Mkdir` record.
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
     pub(crate) fn mkdir_logged(
         &self,
         parent_ino: u64,
         name: &str,
-        mode: u32,
-        umask: u32,
-        uid: u32,
-        gid: u32,
+        (mode, umask): (u32, u32),
+        (uid, gid): (u32, u32),
         at: Option<u64>,
         log: LogOp<'_>,
     ) -> Result<(u64, InodeMeta), i32> {
@@ -5648,19 +5642,17 @@ impl SliceFsFilesystem {
         uid: u32,
         gid: u32,
     ) -> Result<u64, i32> {
-        self.symlink_logged(parent_ino, link_name, target, uid, gid, None, &mut |_| {}).map(|(ino, _)| ino)
+        self.symlink_logged(parent_ino, link_name, target, (uid, gid), None, &mut |_| {}).map(|(ino, _)| ino)
     }
 
     /// `simulate_symlink` at inode `at` (replay) that logs its `Symlink`
     /// record in the parent-stripe hold (D-08). Returns `(ino, InodeMeta)`.
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
     pub(crate) fn symlink_logged(
         &self,
         parent_ino: u64,
         link_name: &str,
         target: &str,
-        uid: u32,
-        gid: u32,
+        (uid, gid): (u32, u32),
         at: Option<u64>,
         log: LogOp<'_>,
     ) -> Result<(u64, InodeMeta), i32> {
@@ -6118,18 +6110,16 @@ impl SliceFsFilesystem {
 
     /// Combined setattr: apply mode, uid, gid, mtime, and size changes.
     /// Returns the updated `InodeMeta`.
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
     pub fn test_setattr(
         &self,
         ino: u64,
         mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
+        (uid, gid): (Option<u32>, Option<u32>),
         size: Option<u64>,
         fh: Option<u64>,
         mtime: Option<(i64, u32)>,
     ) -> Result<InodeMeta, i32> {
-        self.test_setattr_full(ino, mode, uid, gid, size, fh, None, mtime)
+        self.test_setattr_full(ino, mode, (uid, gid), size, fh, (None, mtime))
     }
 
     /// Set only access and modification times (utimensat).
@@ -6139,23 +6129,20 @@ impl SliceFsFilesystem {
         atime: Option<(i64, u32)>,
         mtime: Option<(i64, u32)>,
     ) -> Result<InodeMeta, i32> {
-        self.test_setattr_full(ino, None, None, None, None, None, atime, mtime)
+        self.test_setattr_full(ino, None, (None, None), None, None, (atime, mtime))
     }
 
     /// setattr with every supported field.
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
     pub fn test_setattr_full(
         &self,
         ino: u64,
         mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
+        (uid, gid): (Option<u32>, Option<u32>),
         size: Option<u64>,
         fh: Option<u64>,
-        atime: Option<(i64, u32)>,
-        mtime: Option<(i64, u32)>,
+        (atime, mtime): crate::filesystem::SetTimes,
     ) -> Result<InodeMeta, i32> {
-        self.setattr_logged(ino, mode, uid, gid, size, fh, atime, mtime, &mut |_| {})
+        self.setattr_logged(ino, mode, (uid, gid), (size, fh), (atime, mtime), &mut |_| {})
     }
 
     /// `test_setattr_full` that logs (D-08). A size change logs a size-only
@@ -6163,17 +6150,13 @@ impl SliceFsFilesystem {
     /// with the writes of the inode; the other fields then log a `Setattr`
     /// without the size in the stripe-and-cell hold of their apply (also
     /// when they are all `None`: that hold sets the ctime).
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
     pub(crate) fn setattr_logged(
         &self,
         ino: u64,
         mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        _fh: Option<u64>,
-        atime: Option<(i64, u32)>,
-        mtime: Option<(i64, u32)>,
+        (uid, gid): (Option<u32>, Option<u32>),
+        (size, _fh): (Option<u64>, Option<u64>),
+        (atime, mtime): crate::filesystem::SetTimes,
         log: LogOp<'_>,
     ) -> Result<InodeMeta, i32> {
         // Size first: it rewrites the inode (size, mtime, ctime); the other
@@ -6231,35 +6214,29 @@ impl SliceFsFilesystem {
 
     /// Create a file and return `(ino, fh, InodeMeta)`.
     /// Handles `O_TRUNC` flag atomically.
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
     pub fn test_create_full(
         &self,
         parent: u64,
         name: &str,
         mode: u32,
         umask: u32,
-        uid: u32,
-        gid: u32,
+        (uid, gid): (u32, u32),
         flags: i32,
     ) -> Result<(u64, u64, InodeMeta), i32> {
-        self.create_full_logged(parent, name, mode, umask, uid, gid, flags, None, &mut |_| {})
+        self.create_full_logged((parent, name), (mode, umask), (uid, gid), flags, None, &mut |_| {})
     }
 
     /// `test_create_full` at inode `at` that logs (see `create_logged`).
-    #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
     pub(crate) fn create_full_logged(
         &self,
-        parent: u64,
-        name: &str,
-        mode: u32,
-        umask: u32,
-        uid: u32,
-        gid: u32,
+        (parent, name): (u64, &str),
+        (mode, umask): (u32, u32),
+        (uid, gid): (u32, u32),
         flags: i32,
         at: Option<u64>,
         log: LogOp<'_>,
     ) -> Result<(u64, u64, InodeMeta), i32> {
-        let (ino, fh) = self.create_logged(parent, name, mode, umask, uid, gid, flags, at, log)?;
+        let (ino, fh) = self.create_logged((parent, name), (mode, umask), (uid, gid), flags, at, log)?;
         if flags & libc::O_APPEND != 0
             && let Some(h) = self.handles.lock().by_fh.get_mut(&fh)
         {
@@ -6279,7 +6256,7 @@ impl SliceFsFilesystem {
         uid: u32,
         gid: u32,
     ) -> Result<(u64, InodeMeta), i32> {
-        self.mkdir_logged(parent, name, mode, umask, uid, gid, None, &mut |_| {})
+        self.mkdir_logged(parent, name, (mode, umask), (uid, gid), None, &mut |_| {})
     }
 
     /// Create a node (mknod) and return `(ino, InodeMeta)`.
@@ -6292,7 +6269,7 @@ impl SliceFsFilesystem {
         gid: u32,
         umask: u32,
     ) -> Result<(u64, InodeMeta), i32> {
-        self.test_mknod_rdev(parent, name, mode, 0, uid, gid, umask)
+        self.test_mknod_rdev(parent, name, mode, 0, (uid, gid), umask)
     }
 
     /// Create a symlink and return `(ino, InodeMeta)`.
@@ -6304,7 +6281,7 @@ impl SliceFsFilesystem {
         uid: u32,
         gid: u32,
     ) -> Result<(u64, InodeMeta), i32> {
-        self.symlink_logged(parent, link_name, target, uid, gid, None, &mut |_| {})
+        self.symlink_logged(parent, link_name, target, (uid, gid), None, &mut |_| {})
     }
 
     /// Create a hard link and return `(ino, InodeMeta)`.
@@ -6984,7 +6961,7 @@ mod tests {
         let (fs, _dir) = fresh_fs();
         let (ino, fh) = fs.test_create(1, "f", 0o644, 0, 0, 0).unwrap();
         let _ = fs.test_release(ino, fh);
-        let meta = fs.test_setattr(ino, Some(0o755), None, None, None, None, None).unwrap();
+        let meta = fs.test_setattr(ino, Some(0o755), (None, None), None, None, None).unwrap();
         assert_eq!(meta.mode & 0o7777, 0o755);
     }
 
@@ -6993,7 +6970,7 @@ mod tests {
         let (fs, _dir) = fresh_fs();
         let (ino, fh) = fs.test_create(1, "f", 0o644, 0, 0, 0).unwrap();
         let _ = fs.test_release(ino, fh);
-        let meta = fs.test_setattr(ino, None, Some(500), Some(600), None, None, None).unwrap();
+        let meta = fs.test_setattr(ino, None, (Some(500), Some(600)), None, None, None).unwrap();
         assert_eq!(meta.uid, 500);
         assert_eq!(meta.gid, 600);
     }
@@ -7003,7 +6980,7 @@ mod tests {
         let (fs, _dir) = fresh_fs();
         let (ino, fh) = fs.test_create(1, "f", 0o644, 0, 0, 0).unwrap();
         let _ = fs.test_release(ino, fh);
-        let meta = fs.test_setattr(ino, None, None, None, None, None, Some((12345, 678))).unwrap();
+        let meta = fs.test_setattr(ino, None, (None, None), None, None, Some((12345, 678))).unwrap();
         assert_eq!(meta.mtime_sec, 12345);
         assert_eq!(meta.mtime_nsec, 678);
     }
@@ -7015,7 +6992,7 @@ mod tests {
         fs.test_write(fh, 0, b"hello world").unwrap();
         fs.test_release(ino, fh).unwrap();
         // Truncate to 5 bytes
-        let meta = fs.test_setattr(ino, None, None, None, Some(5), None, None).unwrap();
+        let meta = fs.test_setattr(ino, None, (None, None), Some(5), None, None).unwrap();
         assert_eq!(meta.size, 5);
         // Read back
         let data = fs.test_read(ino, 0, 100).unwrap();
@@ -7088,7 +7065,7 @@ mod tests {
         fs.test_write(fh, 0, b"hi").unwrap();
         fs.test_release(ino, fh).unwrap();
         // Extend to 10 bytes
-        let meta = fs.test_setattr(ino, None, None, None, Some(10), None, None).unwrap();
+        let meta = fs.test_setattr(ino, None, (None, None), Some(10), None, None).unwrap();
         assert_eq!(meta.size, 10);
         let data = fs.test_read(ino, 0, 100).unwrap();
         assert_eq!(data.len(), 10);
@@ -7103,7 +7080,7 @@ mod tests {
         let (ino, fh) = fs.test_create(1, "f", 0o644, 0, 0, 0).unwrap();
         fs.test_write(fh, 0, b"data").unwrap();
         fs.test_release(ino, fh).unwrap();
-        let meta = fs.test_setattr(ino, None, None, None, Some(0), None, None).unwrap();
+        let meta = fs.test_setattr(ino, None, (None, None), Some(0), None, None).unwrap();
         assert_eq!(meta.size, 0);
     }
 
@@ -7211,7 +7188,7 @@ mod tests {
     fn test_mknod_char_device_succeeds() {
         let (fs, _dir) = fresh_fs();
         // S_IFCHR = 0o020_000
-        let (_ino, meta) = fs.test_mknod_rdev(1, "chardev", 0o020_000 | 0o644, 7, 0, 0, 0).unwrap();
+        let (_ino, meta) = fs.test_mknod_rdev(1, "chardev", 0o020_000 | 0o644, 7, (0, 0), 0).unwrap();
         assert_eq!(meta.rdev, 7);
     }
 
@@ -7825,8 +7802,8 @@ mod tests {
         let meta = fs.test_setattr(
             ino,
             Some(0o755),
-            Some(100),
-            Some(200),
+            (Some(100),
+            Some(200)),
             None,
             None,
             Some((1234567890, 42)),
@@ -7850,8 +7827,8 @@ mod tests {
         let meta = fs.test_setattr(
             ino,
             None,
-            None,
-            None,
+            (None,
+            None),
             Some(5),
             None,
             None,
@@ -7861,8 +7838,8 @@ mod tests {
         let meta2 = fs.test_setattr(
             ino,
             Some(0o755),
-            Some(100),
-            Some(200),
+            (Some(100),
+            Some(200)),
             None,
             None,
             None,
@@ -7876,7 +7853,7 @@ mod tests {
     #[test]
     fn test_setattr_nonexistent_inode() {
         let (fs, _dir) = fresh_fs();
-        let err = fs.test_setattr(999, Some(0o755), None, None, None, None, None).unwrap_err();
+        let err = fs.test_setattr(999, Some(0o755), (None, None), None, None, None).unwrap_err();
         assert_ne!(err, 0);
     }
 
@@ -7935,7 +7912,7 @@ mod tests {
     #[test]
     fn test_create_full_basic() {
         let (fs, _dir) = fresh_fs();
-        let (ino, fh, meta) = fs.test_create_full(1, "file.txt", 0o644, 0, 0, 0, 0).unwrap();
+        let (ino, fh, meta) = fs.test_create_full(1, "file.txt", 0o644, 0, (0, 0), 0).unwrap();
         assert!(ino > 1);
         assert!(fh > 0);
         assert_ne!(meta.mode & S_IFREG, 0);
@@ -7945,7 +7922,7 @@ mod tests {
     #[test]
     fn test_create_full_with_o_trunc() {
         let (fs, _dir) = fresh_fs();
-        let (ino, fh, meta) = fs.test_create_full(1, "f", 0o644, 0, 0, 0, libc::O_TRUNC).unwrap();
+        let (ino, fh, meta) = fs.test_create_full(1, "f", 0o644, 0, (0, 0), libc::O_TRUNC).unwrap();
         assert_eq!(meta.size, 0);
         fs.test_release(ino, fh).unwrap();
     }
@@ -7953,8 +7930,8 @@ mod tests {
     #[test]
     fn test_create_full_duplicate_fails() {
         let (fs, _dir) = fresh_fs();
-        let (_ino, _fh, _) = fs.test_create_full(1, "f", 0o644, 0, 0, 0, 0).unwrap();
-        let err = fs.test_create_full(1, "f", 0o644, 0, 0, 0, 0).unwrap_err();
+        let (_ino, _fh, _) = fs.test_create_full(1, "f", 0o644, 0, (0, 0), 0).unwrap();
+        let err = fs.test_create_full(1, "f", 0o644, 0, (0, 0), 0).unwrap_err();
         assert_eq!(err, libc::EEXIST);
     }
 
@@ -8318,7 +8295,7 @@ mod tests {
             next("s-claimed");
             let tx_f = tx.clone();
             let f = sc.spawn(move || {
-                fs.setattr_logged(ino, None, None, None, None, None, None, Some(T), &mut |op| {
+                fs.setattr_logged(ino, None, (None, None), (None, None), (None, Some(T)), &mut |op| {
                     records.lock().unwrap().push(op);
                     tx_f.send("f-done").unwrap();
                 })

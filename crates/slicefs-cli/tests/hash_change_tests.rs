@@ -6,7 +6,7 @@
 //! The second hash is `test-keyed-blake3` (the `test-hasher` feature of
 //! `chunk-store`, on in the dev-dependencies).
 
-mod common;
+pub mod common;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

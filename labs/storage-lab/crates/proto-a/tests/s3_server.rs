@@ -2,9 +2,8 @@
 //! world has no local space here: the host disk is a plain directory. No
 //! Docker is needed.
 
-#[allow(dead_code)]
 #[path = "../../s3-world/tests/common/mini.rs"]
-mod mini;
+pub mod mini;
 
 use lab_conformance::{Backend, Lab, Outcome, Scale, all};
 use lab_facade::{Candidate, HeadRecord, OpenMode, S3Target, World};

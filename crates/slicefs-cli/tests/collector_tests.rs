@@ -5,7 +5,7 @@
 //! The mounts run in this process with no FUSE (`mount::start`), with short times
 //! of the lease: renew 200 ms, poll 50 ms, expire 3 s. Every wait has a limit.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -102,7 +102,7 @@ fn name_of(seed: u64) -> String {
 }
 
 fn write_big(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
-    let (ino, fh) = match h::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match h::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         h::CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     };

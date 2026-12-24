@@ -3,7 +3,7 @@
 //! the counters. No fuser type and no file system: only `pool` and std.
 //! Every wait has a deadline; a parked job ends after 10 s at most.
 
-mod common;
+pub mod common;
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};

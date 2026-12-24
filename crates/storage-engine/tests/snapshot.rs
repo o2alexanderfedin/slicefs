@@ -416,22 +416,22 @@ fn two_snapshots_differ_only_in_changed_ids() {
     let ra = ranged(&ba, &reads, &bad, 1024).unwrap();
     let rb = ranged(&bb, &reads, &bad, 1024).unwrap();
     let (mut x, mut y) = (ra.node_ids(), rb.node_ids());
-    let (mut p, mut q) = (x.next().unwrap(), y.next().unwrap());
+    let (mut p, mut q) = (x.try_next().unwrap(), y.try_next().unwrap());
     let mut diff = Vec::new();
     loop {
         match (p, q) {
             (None, None) => break,
             (Some(i), Some(j)) if i == j => {
-                p = x.next().unwrap();
-                q = y.next().unwrap();
+                p = x.try_next().unwrap();
+                q = y.try_next().unwrap();
             }
             (Some(i), j) if j.is_none_or(|j| i < j) => {
                 diff.push(i);
-                p = x.next().unwrap();
+                p = x.try_next().unwrap();
             }
             (_, Some(j)) => {
                 diff.push(j);
-                q = y.next().unwrap();
+                q = y.try_next().unwrap();
             }
             (Some(_), None) => unreachable!(),
         }

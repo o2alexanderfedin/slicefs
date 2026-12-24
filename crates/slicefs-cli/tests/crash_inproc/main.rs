@@ -10,7 +10,6 @@
 //!
 //! No wait of a round is on the real clock: each wait is a clock wait, or an
 //! event wait under the watchdog of the test.
-#![allow(dead_code, reason = "the crash_load modules have parts that this target does not use")]
 
 #[path = "../../examples/crash_load/content.rs"]
 mod content;
@@ -21,7 +20,7 @@ mod journal;
 #[path = "../../examples/crash_load/check.rs"]
 mod check;
 #[path = "../../examples/crash_load/load.rs"]
-mod load;
+pub mod load;
 
 mod control;
 mod fault;

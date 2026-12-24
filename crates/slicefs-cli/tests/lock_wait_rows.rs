@@ -26,7 +26,7 @@
 //! take one static mutex, so their counts do not mix.
 #![cfg(feature = "lock-stats")]
 
-mod common;
+pub mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -65,7 +65,7 @@ fn seeded(seed: u64, n: usize) -> Vec<u8> {
 }
 
 fn create(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
-    match h::handle_create(fs, ROOT, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    match h::handle_create(fs, ROOT, name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         CreateResult::Error(e) => panic!("create {name} errno {e}"),
     }

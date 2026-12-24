@@ -5,7 +5,7 @@
 //! each file: a reply that shows a byte of an older read, or a poison byte,
 //! fails.
 
-mod common;
+pub mod common;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -75,7 +75,7 @@ fn text(n: usize, mut seed: u64) -> Vec<u8> {
 }
 
 fn create(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
-    match h::handle_create(fs, 1, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    match h::handle_create(fs, 1, name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     }

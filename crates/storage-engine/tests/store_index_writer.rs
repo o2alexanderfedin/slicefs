@@ -57,7 +57,7 @@ fn gc(p: &Packed, clock: &ManualClock) -> Collected {
 fn make_branch(s: &Store, tag: &str, name: &str) {
     let r = Reader::open_tag(s, tag, true).unwrap();
     let c = r.commit().clone();
-    let w = Writer::open_branch_from(s, name, &r, c.root, c.kind, b"", &mut |_, _| Ok(()), &Take::plain()).unwrap();
+    let w = Writer::open_branch_from(s, name, &r, (c.root, c.kind), b"", &mut |_, _| Ok(()), &Take::plain()).unwrap();
     w.close().unwrap();
     r.close().unwrap();
 }

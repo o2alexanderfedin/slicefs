@@ -1165,7 +1165,6 @@ pub fn splice(
 }
 
 #[cfg(test)]
-#[allow(clippy::single_range_in_vec_init, reason = "one changed range is a list of one")]
 mod tests {
     use super::*;
     use storage::mem_shared::MemShared;
@@ -1387,17 +1386,17 @@ mod tests {
                 // Overwrite that starts on an old cut.
                 0 => {
                     let c = old[rng.below(old.len() as u64 - 1) as usize];
-                    Edit { keep: n, changed: vec![c..(c + 1 + rng.below(20_000)).min(n)], new_len: n }
+                    Edit { keep: n, changed: std::iter::once(c..(c + 1 + rng.below(20_000)).min(n)).collect(), new_len: n }
                 }
                 // Overwrite that starts anywhere (it may reach the end).
                 1 => {
                     let a = rng.below(n);
-                    Edit { keep: n, changed: vec![a..(a + 1 + rng.below(20_000)).min(n)], new_len: n }
+                    Edit { keep: n, changed: std::iter::once(a..(a + 1 + rng.below(20_000)).min(n)).collect(), new_len: n }
                 }
                 // Append.
                 2 => {
                     let k = 1 + rng.below(100_000);
-                    Edit { keep: n, changed: vec![n..n + k], new_len: n + k }
+                    Edit { keep: n, changed: std::iter::once(n..n + k).collect(), new_len: n + k }
                 }
                 // Pure shrink (every other time to an old cut).
                 3 => {
@@ -1475,17 +1474,17 @@ mod tests {
         let c = old[old.partition_point(|&x| x < lb) - 1];
         let b = Some((key, &base[..]));
         let edits = [
-            ("near the start", Edit { keep: n, changed: vec![100..4196], new_len: n }),
-            ("in the middle", Edit { keep: n, changed: vec![n / 2..n / 2 + 4096], new_len: n }),
-            ("at a leaf boundary", Edit { keep: n, changed: vec![lb..lb + 4096], new_len: n }),
-            ("before a leaf boundary", Edit { keep: n, changed: vec![lb - 10..lb], new_len: n }),
-            ("in the last chunk of a leaf", Edit { keep: n, changed: vec![c + 10..c + 11], new_len: n }),
-            ("near the end", Edit { keep: n, changed: vec![n - 5000..n - 1000], new_len: n }),
-            ("append", Edit { keep: n, changed: vec![n..n + 50_000], new_len: n + 50_000 }),
+            ("near the start", Edit { keep: n, changed: std::iter::once(100..4196).collect(), new_len: n }),
+            ("in the middle", Edit { keep: n, changed: std::iter::once(n / 2..n / 2 + 4096).collect(), new_len: n }),
+            ("at a leaf boundary", Edit { keep: n, changed: std::iter::once(lb..lb + 4096).collect(), new_len: n }),
+            ("before a leaf boundary", Edit { keep: n, changed: std::iter::once(lb - 10..lb).collect(), new_len: n }),
+            ("in the last chunk of a leaf", Edit { keep: n, changed: std::iter::once(c + 10..c + 11).collect(), new_len: n }),
+            ("near the end", Edit { keep: n, changed: std::iter::once(n - 5000..n - 1000).collect(), new_len: n }),
+            ("append", Edit { keep: n, changed: std::iter::once(n..n + 50_000).collect(), new_len: n + 50_000 }),
             ("shrink", Edit { keep: n - 100_000, changed: vec![], new_len: n - 100_000 }),
             ("shrink to a leaf boundary", Edit { keep: lb, changed: vec![], new_len: lb }),
             ("extend", Edit { keep: n, changed: vec![], new_len: n + 100_000 }),
-            ("shrink then extend", Edit { keep: n / 2, changed: vec![n / 2 + 10..n / 2 + 20], new_len: n + 1000 }),
+            ("shrink then extend", Edit { keep: n / 2, changed: std::iter::once(n / 2 + 10..n / 2 + 20).collect(), new_len: n + 1000 }),
         ];
         for (what, ed) in &edits {
             check_splice(&s, b, ed, &mut rng, what);
@@ -1526,12 +1525,12 @@ mod tests {
             let n = base.len() as u64;
             let b = Some((full_write(&s, &base), &base[..]));
             let at = max / 2 + 7;
-            let overwrite = Edit { keep: n, changed: vec![at..at + 1024], new_len: n };
+            let overwrite = Edit { keep: n, changed: std::iter::once(at..at + 1024).collect(), new_len: n };
             check_splice(&s, b, &overwrite, &mut rng, &format!("{p}: overwrite"));
             let extend = Edit { keep: n, changed: vec![], new_len: n + 4 * max };
             let st = check_splice(&s, b, &extend, &mut rng, &format!("{p}: extend"));
             assert!(st.zero_runs > 0, "{p}: {st:?}");
-            let shrink = Edit { keep: 2 * max + 123, changed: vec![10..110], new_len: 2 * max + 123 };
+            let shrink = Edit { keep: 2 * max + 123, changed: std::iter::once(10..110).collect(), new_len: 2 * max + 123 };
             check_splice(&s, b, &shrink, &mut rng, &format!("{p}: shrink"));
         }
     }
@@ -1556,7 +1555,7 @@ mod tests {
                     // A write past the end.
                     2 => {
                         let a = n + rng.below(1 << 20);
-                        Edit { keep: n, changed: vec![a..a + 4096], new_len: a + 4096 }
+                        Edit { keep: n, changed: std::iter::once(a..a + 4096).collect(), new_len: a + 4096 }
                     }
                     // A shrink and a write.
                     _ => {
@@ -1592,7 +1591,7 @@ mod tests {
         let base = rng.bytes(32 << 20);
         let n = base.len() as u64;
         let key = full_write(&s, &base);
-        let ed = Edit { keep: n, changed: vec![n / 2..n / 2 + 4096], new_len: n };
+        let ed = Edit { keep: n, changed: std::iter::once(n / 2..n / 2 + 4096).collect(), new_len: n };
         let data = new_content(&base, &ed, &mut rng);
         let (got, st) = splice(&s, Some(key), ed.keep, &ed.changed, ed.new_len, &mut VecSource(&data)).unwrap();
         let added = new_objects(&s, key, got);
@@ -1712,7 +1711,7 @@ mod tests {
         let mut long_runs = 0;
         for len in [4096u64, 5000, 8192, 10_000, 100_000, 262_144] {
             let a = (1u64 << 20) + 100;
-            let ed = Edit { keep: n as u64, changed: vec![a..a + len], new_len: n as u64 };
+            let ed = Edit { keep: n as u64, changed: std::iter::once(a..a + len).collect(), new_len: n as u64 };
             let data = new_content(&base, &ed, &mut rng);
             let mut src = CountingSource { data: &data, asked: 0, calls: 0 };
             let (got, st) = splice(&s, Some(key), ed.keep, &ed.changed, ed.new_len, &mut src).unwrap();
@@ -1774,7 +1773,7 @@ mod tests {
             let root = s.put(&encode_node(1, &[e(child, claim)])).unwrap();
             let data = vec![0u8; claim as usize];
             let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                splice(&s, Some(root), claim, &[0..1], claim, &mut VecSource(&data))
+                splice(&s, Some(root), claim, std::slice::from_ref(&(0..1)), claim, &mut VecSource(&data))
             }));
             assert!(matches!(got, Ok(Err(Error::Corrupt(_)))), "{what}: {got:?}");
         }
@@ -1786,7 +1785,7 @@ mod tests {
         };
         assert!(bad(51, &[], 60), "keep past the base");
         assert!(bad(50, &[5..10, 0..2], 60), "unsorted ranges");
-        assert!(bad(50, &[5..61], 60), "range past the new length");
+        assert!(bad(50, std::slice::from_ref(&(5..61)), 60), "range past the new length");
     }
     // ── The write buffer (plan 41-27) ────────────────────────────────────────
 

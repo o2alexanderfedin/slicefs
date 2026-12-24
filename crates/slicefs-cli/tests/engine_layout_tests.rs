@@ -4,7 +4,7 @@
 //! the front; a directory with a FORMAT file (an older store) is refused by its
 //! number. The header of a store is the object under the tag `sys/format`.
 
-mod common;
+pub mod common;
 
 use std::path::Path;
 
@@ -509,7 +509,7 @@ fn a_journal_that_another_machine_superseded_is_set_aside_at_the_mount() {
     let started = start(&app, &store, &on(&l1), None).unwrap();
     // A request through the handlers is logged (the `test_*` calls are not).
     let fs = &started.fs;
-    let fh = match slicefs_cli::handlers::handle_create(fs, 1, "lost.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let fh = match slicefs_cli::handlers::handle_create(fs, 1, "lost.txt", 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         slicefs_cli::handlers::CreateResult::Ok(_, fh, _) => fh,
         _ => panic!("create lost.txt"),
     };
@@ -574,7 +574,7 @@ fn a_crash_is_replayed_once_and_the_commit_covers_the_log() {
     // A request that no commit has, and the mount ends with no commit.
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     let fs = &started.fs;
-    let fh = match slicefs_cli::handlers::handle_create(fs, 1, "r.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let fh = match slicefs_cli::handlers::handle_create(fs, 1, "r.txt", 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         slicefs_cli::handlers::CreateResult::Ok(_, fh, _) => fh,
         _ => panic!("create r.txt"),
     };
@@ -615,7 +615,7 @@ fn a_mount_commit_is_a_bare_commit_on_its_branch() {
     let props = metadata::names::Props::decode(&seeded.note).unwrap();
 
     let started = slicefs_cli::mount::start(&app, &store, &slicefs_cli::mount::StartArgs::default(), None).unwrap();
-    match slicefs_cli::handlers::handle_create(&started.fs, 1, "b.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    match slicefs_cli::handlers::handle_create(&started.fs, 1, "b.txt", 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         slicefs_cli::handlers::CreateResult::Ok(ino, fh, _) => {
             assert!(matches!(slicefs_cli::handlers::handle_release(&started.fs, ino, fh), slicefs_cli::handlers::EmptyResult::Ok));
         }

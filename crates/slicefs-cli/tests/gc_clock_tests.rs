@@ -19,7 +19,7 @@
 //! pairs, which take 6 s to 10 s on a busy machine (measured). The other polls
 //! of the wait take microseconds.
 
-mod common;
+pub mod common;
 
 use std::path::Path;
 use std::sync::{mpsc, Arc};

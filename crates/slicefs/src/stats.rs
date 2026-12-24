@@ -693,7 +693,7 @@ mod tests {
         std::fs::write(src.join("a.txt"), b"hello").unwrap();
         let store = dir.path().join("store");
         let lines: Vec<String> = lines.lines().map(str::to_string).collect();
-        crate::test_flow::create_seed_clone_full(&app, &store, &src, "base", None, None, None, &lines).unwrap();
+        crate::test_flow::create_seed_clone_full(&app, &store, &src, "base", None, (None, None), &lines).unwrap();
         dir
     }
 

@@ -22,7 +22,6 @@ pub fn lab(bug: StubBug) -> Lab {
 }
 
 // Not every test file uses it.
-#[allow(dead_code)]
 pub fn property(name: &str) -> Property {
     all()
         .into_iter()

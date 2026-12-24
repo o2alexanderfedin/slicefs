@@ -118,7 +118,7 @@ fn piece(i: usize) -> Vec<u8> {
 const S_IFREG: u32 = 0o100_000;
 
 fn create(fs: &SliceFsFilesystem, name: &str, flags: i32) -> (u64, u64) {
-    match h::handle_create(fs, 1, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR | flags) {
+    match h::handle_create(fs, 1, name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR | flags) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         CreateResult::Error(e) => panic!("create {name}: errno {e}"),
     }
@@ -483,8 +483,8 @@ fn park_write(
     retry_or_park(
         fs,
         park,
-        "write",
-        1,
+        ("write",
+        1),
         data.len(),
         || attempt(fs, &data),
         || {

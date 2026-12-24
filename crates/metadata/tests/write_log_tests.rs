@@ -6,7 +6,7 @@ use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
 #[path = "support/branch.rs"]
-mod branch;
+pub mod branch;
 use branch::{reload, store_on, view};
 
 #[test]

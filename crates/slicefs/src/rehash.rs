@@ -423,7 +423,7 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
 
     if args.dry_run {
         hook(args, Step::Checked)?;
-        return dry_run(args, target, target_profile, &cs_src, &old.roots, infos.len(), tree_salt, &recovery, progress);
+        return dry_run(args, (target, target_profile), (&cs_src, &old.roots), infos.len(), tree_salt, &recovery, progress);
     }
     let dst = dst.expect("a real run has a dst");
     let (node, kind) = dst_kind.expect("a real run looked at its dst");
@@ -443,7 +443,12 @@ pub fn rehash_report_with(app: &(impl StoreOpener + HostPlaces + Hashers), args:
     // Steps 3 to 6. An error that is not a test-hook stop (a crash leaves
     // its files) removes the temp files of the run, best effort: the error
     // of the run is the one returned.
-    let r = copy_and_switch(app, args, dst, target, target_profile, &cs_src, &old, head.as_ref(), &state.note, &holder, &refs_src, &infos, tree_salt, replayed, progress);
+    let plan = RehashPlan {
+        dst, target, profile: target_profile, cs_src: &cs_src, old: &old,
+        head: head.as_ref(), note: &state.note, tmp_holder: &holder,
+        refs_src: &refs_src, infos: &infos, tree_salt, replayed,
+    };
+    let r = copy_and_switch(app, args, plan, progress);
     if let Err(e) = &r
         && !e.is::<HookStop>()
         && !e.is::<DstBusy>()
@@ -791,7 +796,6 @@ fn changed_refs(before: &[RefInfo], after: &[RefInfo]) -> Vec<String> {
 /// an earlier run). A name that is in the copy with another commit or other
 /// properties refuses the run, and so does a kept ref in the copy that the
 /// source does not have: the directory is not a copy of this source.
-#[allow(clippy::too_many_arguments, reason = "the steps of one run share this state; a struct would only rename it")]
 fn copy_refs(
     app: &(impl StoreOpener + Hashers),
     args: &RehashArgs<'_>,
@@ -903,24 +907,28 @@ fn before_switch(dst: &Path, e: impl std::fmt::Display) -> String {
 }
 
 /// Steps 3 to 6 of a real run.
-#[allow(clippy::too_many_arguments, reason = "the steps of one run share this state; a struct would only rename it")]
+struct RehashPlan<'a> {
+    dst: &'a Path,
+    target: &'static dyn ObjectHasher,
+    profile: ChunkProfile,
+    cs_src: &'a content::Content,
+    old: &'a Old,
+    head: Option<&'a Head>,
+    note: &'a [u8],
+    tmp_holder: &'a str,
+    refs_src: &'a RefMap,
+    infos: &'a [RefInfo],
+    tree_salt: Option<[u8; 32]>,
+    replayed: usize,
+}
+
 fn copy_and_switch(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     args: &RehashArgs<'_>,
-    dst: &Path,
-    target: &'static dyn ObjectHasher,
-    profile: ChunkProfile,
-    cs_src: &content::Content,
-    old: &Old,
-    head: Option<&Head>,
-    note: &[u8],
-    tmp_holder: &str,
-    refs_src: &RefMap,
-    infos: &[RefInfo],
-    tree_salt: Option<[u8; 32]>,
-    replayed: usize,
+    plan: RehashPlan<'_>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
+    let RehashPlan { dst, target, profile, cs_src, old, head, note, tmp_holder, refs_src, infos, tree_salt, replayed } = plan;
     let fail = |e: &dyn std::fmt::Display| before_switch(dst, e);
     // Step 3: the copy (the open removes a stale `rehash-tmp`). With
     // `--local-dir` the copy has a folder of its own there, as each store has
@@ -1104,13 +1112,10 @@ fn tidy_done(app: &(impl StoreOpener + HostPlaces + Hashers), dst: &Path, node: 
 
 /// The dry-run: read and verify the live tree, count what a real run
 /// copies. It writes nothing (the map goes to the system temp dir).
-#[allow(clippy::too_many_arguments, reason = "the steps of one run share this state; a struct would only rename it")]
 fn dry_run(
     args: &RehashArgs<'_>,
-    target: &'static dyn ObjectHasher,
-    profile: ChunkProfile,
-    cs: &content::Content,
-    old: &RootSet,
+    (target, profile): (&'static dyn ObjectHasher, ChunkProfile),
+    (cs, old): (&content::Content, &RootSet),
     refs: usize,
     tree_salt: Option<[u8; 32]>,
     recovery: &[String],

@@ -9,7 +9,6 @@
 //! - [`faults`], [`device`] and [`kv`] are the test side of a world.
 
 // The sink of `get` is written out: an alias would hide what it takes.
-#![allow(clippy::type_complexity)]
 
 pub mod batch;
 pub mod device;

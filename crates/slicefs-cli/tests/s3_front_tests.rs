@@ -12,7 +12,7 @@
 
 #![cfg(feature = "s3")]
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -278,7 +278,7 @@ fn reader(app: &App, store: &Path, local: &Path) -> Started {
 }
 
 fn create(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
-    match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     }

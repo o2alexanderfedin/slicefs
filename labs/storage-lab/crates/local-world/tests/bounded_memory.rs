@@ -1,7 +1,7 @@
 //! Bounded memory on real files. The peak RSS is of the whole process, so this
 //! file has only this test.
 
-mod common;
+pub mod common;
 
 use common::{TempWorld, lab, property};
 use lab_conformance::Outcome;

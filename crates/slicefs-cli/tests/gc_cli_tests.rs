@@ -6,7 +6,7 @@
 //! - `slicefs gc` runs beside a mount that holds the store
 //! - CLI parses `gc` subcommand with its options
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 
@@ -195,7 +195,7 @@ fn name_of(seed: u64) -> String {
 
 fn write_big(fs: &slicefs_cli::filesystem::SliceFsFilesystem, name: &str, bytes: &[u8]) {
     use slicefs_cli::handlers as h;
-    let (ino, fh) = match h::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match h::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         h::CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     };

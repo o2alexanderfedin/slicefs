@@ -3,7 +3,7 @@
 //! `store create` refuses any other salt on an existing store with no change.
 //! A seed into an existing store keeps the salt of the store.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 

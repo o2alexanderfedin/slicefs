@@ -6,7 +6,7 @@
 //!   - fdatasync (datasync=true) is identical to fsync (same code path)
 //!   - fsync followed by simulated crash (drop without destroy) + a read of the head of the branch shows data present
 
-mod common;
+pub mod common;
 
 use common::head_root;
 use metadata::store::DictMetadataStore;

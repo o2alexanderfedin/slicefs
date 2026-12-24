@@ -11,7 +11,7 @@
 //! Tests use test_* helpers to drive the filesystem without FUSE mounting,
 //! making them portable to macOS where a FUSE mount is unavailable.
 
-mod common;
+pub mod common;
 
 use common::head_root;
 use metadata::store::DictMetadataStore;

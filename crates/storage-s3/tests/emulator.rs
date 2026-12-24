@@ -2,7 +2,7 @@
 //! one and runs them. The variables are S3_LANE_ENDPOINT, S3_LANE_ACCESS_KEY
 //! and S3_LANE_SECRET_KEY.
 
-mod common;
+pub mod common;
 
 use common::{config, shared};
 use std::collections::BTreeSet;

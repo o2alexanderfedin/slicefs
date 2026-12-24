@@ -838,7 +838,7 @@ fn test_mknod_socket_creates_socket() {
 fn test_mknod_block_device_keeps_rdev() {
     let (fs, _dir) = fresh_fs();
     // S_IFBLK = 0o060_000; rdev = makedev(1, 2) in the kernel's new encoding.
-    let (ino, meta) = fs.test_mknod_rdev(1, "block_dev", 0o060_000 | 0o644, 0x0102, 0, 0, 0).unwrap();
+    let (ino, meta) = fs.test_mknod_rdev(1, "block_dev", 0o060_000 | 0o644, 0x0102, (0, 0), 0).unwrap();
     assert_eq!((meta.mode, meta.rdev), (0o060_644, 0x0102));
     let attr = slicefs_cli::filesystem::inode_to_file_attr(&meta);
     assert_eq!((attr.kind, attr.rdev), (FileType::BlockDevice, 0x0102));
@@ -851,7 +851,7 @@ fn test_mknod_block_device_keeps_rdev() {
 #[test]
 fn test_mknod_char_device_kind() {
     let (fs, _dir) = fresh_fs();
-    let (_ino, meta) = fs.test_mknod_rdev(1, "chr", 0o020_000 | 0o600, 0x0503, 0, 0, 0).unwrap();
+    let (_ino, meta) = fs.test_mknod_rdev(1, "chr", 0o020_000 | 0o600, 0x0503, (0, 0), 0).unwrap();
     assert_eq!(slicefs_cli::filesystem::inode_to_file_attr(&meta).kind, FileType::CharDevice);
 }
 
@@ -1310,8 +1310,8 @@ fn test_readdir_reports_special_file_types() {
     let (fs, _dir) = fresh_fs();
     fs.test_mknod(1, "fifo", 0o010_644, 0, 0, 0).unwrap();
     fs.test_mknod(1, "sock", 0o140_644, 0, 0, 0).unwrap();
-    fs.test_mknod_rdev(1, "chr", 0o020_644, 5, 0, 0, 0).unwrap();
-    fs.test_mknod_rdev(1, "blk", 0o060_644, 6, 0, 0, 0).unwrap();
+    fs.test_mknod_rdev(1, "chr", 0o020_644, 5, (0, 0), 0).unwrap();
+    fs.test_mknod_rdev(1, "blk", 0o060_644, 6, (0, 0), 0).unwrap();
     let kinds: std::collections::HashMap<String, FileType> = fs.test_readdir(1, 0).unwrap()
         .into_iter().map(|(_, k, n)| (n, k)).collect();
     assert_eq!(kinds["fifo"], FileType::NamedPipe);
@@ -1681,7 +1681,7 @@ fn test_truncate_updates_mtime_and_ctime() {
 fn test_setattr_size_and_mtime_together_keeps_explicit_mtime() {
     let (fs, _dir) = fresh_fs();
     let ino = existing_file(&fs, "sm", b"0123456789");
-    let m = fs.test_setattr(ino, None, None, None, Some(3), None, Some((1_234_567_890, 5))).unwrap();
+    let m = fs.test_setattr(ino, None, (None, None), Some(3), None, Some((1_234_567_890, 5))).unwrap();
     assert_eq!((m.size, m.mtime_sec, m.mtime_nsec), (3, 1_234_567_890, 5));
     assert_eq!(fs.test_getattr(ino).unwrap().mtime_sec, 1_234_567_890);
 }

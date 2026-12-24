@@ -1,7 +1,7 @@
 //! A `gc_finish` that fails keeps its ticket, and the next try ends the GC.
 //! Each storage call of the GC fails once, for a long time.
 
-mod common;
+pub mod common;
 
 use lab_facade::{
     Candidate, CrashModel, Exec, Fault, FaultRule, HeadRecord, ObjId, OpenMode, Rng, Session,

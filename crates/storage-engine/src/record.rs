@@ -81,9 +81,8 @@ pub struct Branch {
 
 /// The value of a tag or of a branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant, reason = "a short-lived value of one record; a tombstone is rare")]
 pub enum Tag {
-    Live(Commit),
+    Live(Box<Commit>),
     /// The mark of the commit that was there.
     Dead(u128),
 }
@@ -404,7 +403,7 @@ impl Tag {
         let mut i = In::new(v, TAG, "a tag")?;
         let c = i.commit()?;
         i.end()?;
-        Ok(Tag::Live(c))
+        Ok(Tag::Live(Box::new(c)))
     }
 
     /// The kind of the commit of the tag record `v` when `v` has the layout
@@ -625,7 +624,7 @@ mod tests {
     fn a_commit_with_a_snapshot_object_has_its_bytes() {
         let listed = Commit { list: with_snap(9).snap, ..commit() };
         for c in [commit(), with_snap(1), with_snap(5 << 40), listed] {
-            let tag = Tag::Live(c.clone());
+            let tag = Tag::Live(Box::new(c.clone()));
             assert_eq!(Tag::from_bytes(&tag.to_bytes()).unwrap(), tag);
             tight(&tag.to_bytes(), &|v| Tag::from_bytes(v).is_ok());
             let lease = Lease { holds: vec![c.clone()], committing: Some(("t".into(), c.clone())), ..Lease::default() };
@@ -635,7 +634,7 @@ mod tests {
         }
         // The key (33 bytes) and a short length (7 bytes for 5 TiB); the flag
         // byte is there with no object too.
-        let len = |c: Commit| Tag::Live(c).to_bytes().len();
+        let len = |c: Commit| Tag::Live(Box::new(c)).to_bytes().len();
         assert_eq!(len(with_snap(5 << 40)) - len(commit()), 33 + 7);
     }
 
@@ -646,7 +645,7 @@ mod tests {
         // The flags are the last two bytes before the hash at the end: the
         // snapshot object, then the list object.
         for back in [2, 1] {
-            let mut v = Tag::Live(commit()).to_bytes();
+            let mut v = Tag::Live(Box::new(commit())).to_bytes();
             let at = v.len() - 16 - back;
             assert_eq!(v[at], 0);
             v[at] = 2;
@@ -708,7 +707,7 @@ mod tests {
             assert_eq!(Tag::format_10_kind(&v), Some(c.kind), "{groups:?}");
         }
         for c in [commit(), with_snap(1), Commit { list: with_snap(9).snap, ..commit() }] {
-            assert_eq!(Tag::format_10_kind(&Tag::Live(c).to_bytes()), None, "a record of format 11");
+            assert_eq!(Tag::format_10_kind(&Tag::Live(Box::new(c)).to_bytes()), None, "a record of format 11");
         }
         assert_eq!(Tag::format_10_kind(&Tag::Dead(5).to_bytes()), None, "a tombstone");
     }
@@ -762,7 +761,7 @@ mod tests {
                 since: 5,
             }],
         };
-        let tag = Tag::Live(commit());
+        let tag = Tag::Live(Box::new(commit()));
         assert_eq!(Tag::from_bytes(&tag.to_bytes()).unwrap(), tag);
         let l = lease.to_bytes();
         assert_eq!(Lease::from_bytes(&l).unwrap(), Some(lease));
@@ -863,7 +862,7 @@ mod tests {
             note: Vec::new(),
             ..commit()
         };
-        assert!(Tag::Live(least).to_bytes().len() as u64 > TOMBSTONE);
+        assert!(Tag::Live(Box::new(least)).to_bytes().len() as u64 > TOMBSTONE);
         assert!(Branch::default().to_bytes().len() as u64 > TOMBSTONE);
     }
 
@@ -876,7 +875,7 @@ mod tests {
         let with = |len: u64| {
             let mut c = with_snap(len);
             c.list = c.snap.take();
-            Tag::Live(c).to_bytes().len()
+            Tag::Live(Box::new(c)).to_bytes().len()
         };
         // A page of 1 pack: head 64, one entry 41, one root entry 65, tail
         // 164 bytes.
@@ -884,7 +883,7 @@ mod tests {
         // 1,000,000 packs at the default sizes: about 245 pages, each named
         // by an index entry of 87 bytes; the pages are other objects.
         let many = with(64 + 245 * 87 + 65 + 164);
-        let none = Tag::Live(commit()).to_bytes().len();
+        let none = Tag::Live(Box::new(commit())).to_bytes().len();
         // The key (33 bytes) and a short length of 2 or 3 bytes.
         assert_eq!((one - none, many - none), (33 + 2, 33 + 3));
         assert!(many < 1024, "{many} bytes");

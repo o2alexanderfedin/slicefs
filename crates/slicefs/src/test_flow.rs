@@ -52,20 +52,18 @@ pub fn create_seed_clone_with_salt(
     profile: Option<ChunkProfile>,
     salt: Option<SaltOpt>,
 ) -> SeedResult<()> {
-    create_seed_clone_full(app, store, source, name, hash, profile, salt, &[])
+    create_seed_clone_full(app, store, source, name, hash, (profile, salt), &[])
 }
 
 /// [`create_seed_clone_with_salt`] with `lines`, the header lines of a new
 /// store (the hidden `--format-line` of `store create`). See the module text.
-#[allow(clippy::too_many_arguments, reason = "the test flow takes every store setting")]
 pub fn create_seed_clone_full(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     store: &Path,
     source: &Path,
     name: &str,
     hash: Option<&str>,
-    profile: Option<ChunkProfile>,
-    salt: Option<SaltOpt>,
+    (profile, salt): (Option<ChunkProfile>, Option<SaltOpt>),
     lines: &[String],
 ) -> SeedResult<()> {
     let new = matches!(crate::store_create::probe(app, store)?, Probe::New);

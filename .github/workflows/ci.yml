@@ -43,6 +43,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Reject first-party lint suppressions before the build
+        run: python3 -I scripts/safety/no-suppressions.py
+
       # One cache entry for each state of the dependencies (Cargo.lock and the
       # Dockerfile), not for each commit. Only a push to develop or main saves
       # it (the last step); a PR run reads the entry of develop or main and

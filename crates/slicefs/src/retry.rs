@@ -655,12 +655,10 @@ impl<R: Retry> Parked for Req<R> {
 ///
 /// Call it inside the `RequestScope` of the request job: the deadline of the
 /// request is read here, on the request thread.
-#[allow(clippy::too_many_arguments, reason = "the parts of one request; a struct would only move them")]
 pub fn retry_or_park<R: Retry>(
     fs: &Arc<SliceFsFilesystem>,
     park: &RetryPark,
-    what: &'static str,
-    ino: u64,
+    (what, ino): (&'static str, u64),
     weight: usize,
     first: impl FnOnce() -> R,
     make_retry: impl FnOnce() -> Box<dyn FnMut() -> R + Send>,
@@ -1050,8 +1048,8 @@ mod tests {
         retry_or_park(
             &fs,
             &park,
-            "flush",
-            9,
+            ("flush",
+            9),
             0,
             || {
                 mark_store_busy_for_test();
@@ -1086,8 +1084,8 @@ mod tests {
         retry_or_park(
             &fs,
             &park,
-            "flush",
-            9,
+            ("flush",
+            9),
             0,
             || EmptyResult::Ok,
             || panic!("no retry is built when the first attempt is done"),
@@ -1111,8 +1109,8 @@ mod tests {
         retry_or_park(
             &fs,
             &park,
-            "flush",
-            9,
+            ("flush",
+            9),
             0,
             || {
                 mark_store_busy_for_test();

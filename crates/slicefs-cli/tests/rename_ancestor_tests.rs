@@ -18,7 +18,7 @@
 //!   directories at the same time; the tree stays one tree (the check of
 //!   this race that stays in CI, D-26).
 
-mod common;
+pub mod common;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

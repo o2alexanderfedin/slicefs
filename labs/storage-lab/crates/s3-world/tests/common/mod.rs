@@ -1,6 +1,5 @@
 //! What the tests share: how a world is made, and the checks that run on the
 //! small server of the gate and on the emulators.
-#![allow(dead_code)]
 
 pub mod mini;
 

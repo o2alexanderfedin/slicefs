@@ -586,7 +586,7 @@ fn a_branch_from_a_snapshot_tag_writes_on() {
     w.close().unwrap();
 
     let held = Reader::open_tag(&s, "s2", true).unwrap();
-    let b = Writer::open_branch_from(&s, "b", &held, root, DIR, b"fork", &mut |_, _| Ok(()), &Take::plain()).unwrap();
+    let b = Writer::open_branch_from(&s, "b", &held, (root, DIR), b"fork", &mut |_, _| Ok(()), &Take::plain()).unwrap();
     held.close().unwrap();
     fs::write(src.path().join("new"), noise(77, 5000)).unwrap();
     let head = b.commit(put_dir(&b, src.path()).unwrap(), DIR, b"").unwrap();
@@ -649,7 +649,7 @@ fn the_build_ram_does_not_grow_with_the_nodes() {
         let origin = Origin { writer: WriterId(7), num: n as u64 };
         let get = |ids: &[ObjectId]| r.get_many(ids);
         let packs = storage_engine::pack_list::commit_pack_vec(&s, r.commit()).unwrap();
-        let built = snap_make::make(&s, origin, root, kind, &TestRefs, &packs, &get, &mut || Ok(())).unwrap();
+        let built = snap_make::make(&s, origin, (root, kind), &TestRefs, &packs, &get, &mut || Ok(())).unwrap();
         r.close().unwrap();
         assert_eq!(built.nodes, count);
         assert_eq!(built.locations, count + blobs, "each node and each blob has a place");

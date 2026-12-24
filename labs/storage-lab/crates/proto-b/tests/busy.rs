@@ -1,6 +1,6 @@
 //! Calls that run at the same time.
 
-mod common;
+pub mod common;
 
 use common::{new_world, wait_parked};
 use lab_facade::{

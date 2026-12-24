@@ -1,6 +1,6 @@
 //! Local files.
 
-mod common;
+pub mod common;
 
 use common::{TempWorld, fails};
 use lab_facade::*;

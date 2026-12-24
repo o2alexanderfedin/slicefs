@@ -1,6 +1,6 @@
 //! Tests of what design B says of itself and the suite does not check.
 
-mod common;
+pub mod common;
 
 use common::{new_world, wait_parked};
 use lab_facade::{

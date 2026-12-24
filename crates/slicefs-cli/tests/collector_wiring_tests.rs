@@ -13,7 +13,7 @@
 //! `App`, and moves time with `drive` or `advance`. No test sleeps in real time;
 //! each one has a real-time watchdog that fails it and does not let it hang.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -111,7 +111,7 @@ fn data(seed: u64, n: usize) -> Vec<u8> {
 }
 
 fn write_big(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
-    let (ino, fh) = match h::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match h::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         h::CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     };

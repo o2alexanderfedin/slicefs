@@ -1,7 +1,7 @@
 //! The edges of the programs: empty input, bad input, ranges that are too
 //! small, and lies when the usual lie is not possible.
 
-mod common;
+pub mod common;
 
 use common::*;
 use lab_devices::DeviceMock;

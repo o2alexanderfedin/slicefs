@@ -34,7 +34,7 @@ pub fn get_all(
     s: &dyn Session,
     ids: &[ObjId],
     via: Exec,
-    sink: &mut dyn FnMut(usize, Option<&[u8]>) -> Result<()>,
+    sink: crate::session::ReadSink<'_>,
 ) -> Result<()> {
     let n = s.info().max_batch_items.max(1);
     for (k, part) in ids.chunks(n).enumerate() {

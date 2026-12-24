@@ -3,7 +3,6 @@
 //! the crate meets the rules R1 to R10 and what is always local.
 
 // The sinks are written out: an alias would hide what they take.
-#![allow(clippy::type_complexity)]
 
 pub mod contract;
 

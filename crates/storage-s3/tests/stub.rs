@@ -3,9 +3,9 @@
 //! The waits between tries run on a runtime with `start_paused`: they cost no
 //! real time.
 
-mod common;
+pub mod common;
 #[path = "common/stub.rs"]
-mod stub_server;
+pub mod stub_server;
 
 use common::{config, paused_shared, paused_store, tokio_now};
 use std::time::Duration;

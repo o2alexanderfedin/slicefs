@@ -7,7 +7,7 @@
 //! second seed makes a tag and keeps the header, and other store settings
 //! are refused by `store create` and change nothing.
 
-mod common;
+pub mod common;
 
 use std::collections::BTreeMap;
 use std::io::Read;

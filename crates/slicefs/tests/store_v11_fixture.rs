@@ -672,7 +672,7 @@ fn entry_line(path: &str, bytes: &[u8]) -> String {
 
 /// Make the file `name` at the root of `fs` with `bytes`.
 fn write_new(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
-    let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+    let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) else {
         panic!("create {name}")
     };
     assert!(matches!(handlers::handle_write(fs, fh, 0, bytes), handlers::WriteResult::Ok(n) if n as usize == bytes.len()), "write {name}");

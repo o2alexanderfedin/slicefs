@@ -22,12 +22,11 @@
 //! The mounts run in the test process through `slicefs_cli::mount::start`
 //! and `Started::stop`: nothing is mounted on the host.
 
-mod common;
+pub mod common;
 
 #[cfg(feature = "s3")]
 #[path = "../../storage-s3/tests/common/stub.rs"]
-#[allow(dead_code, reason = "these tests use a part of the stub")]
-mod stub_server;
+pub mod stub_server;
 
 use std::collections::BTreeMap;
 #[cfg(feature = "s3")]
@@ -428,7 +427,7 @@ fn an_ro_compat_store_refuses_a_fixed_mount() {
     let store = dir.path().join("store");
     // A release that knows the flag makes the store, the tag and the branch.
     let knows = common::builder(slicefs::Config::default()).known_flag("test-ro-feature").build().unwrap();
-    test_flow::create_seed_clone_full(&knows, &store, &src, "v1", None, None, None, &[RO.to_string()]).unwrap();
+    test_flow::create_seed_clone_full(&knows, &store, &src, "v1", None, (None, None), &[RO.to_string()]).unwrap();
 
     let app = common::app(None);
     let before = records(&store);

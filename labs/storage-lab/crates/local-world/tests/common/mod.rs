@@ -1,6 +1,5 @@
 //! A world in a temporary directory, and small helpers.
 
-#![allow(dead_code)]
 
 use lab_conformance::{Lab, Property, Scale, all};
 use lab_facade::*;
@@ -17,6 +16,12 @@ pub struct TempWorld {
     pub world: Arc<LocalWorld>,
     pub dir: TempDir,
     open: OpenWorld,
+}
+
+impl Default for TempWorld {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TempWorld {
