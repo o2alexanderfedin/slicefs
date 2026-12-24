@@ -703,12 +703,21 @@ fn sixteen_dropped_stream_steps_give_eio() {
     let mut model = seeded(95, 16 * KIB);
     fs.test_write(fh, 0, &model).unwrap();
     let more = seeded(96, 16 * KIB);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
     fs.test_drop_every(1);
     let r = fs.test_write(fh, 16 * KIB as u64, &more);
     fs.test_drop_every(0);
     assert_eq!(r, Err(libc::EIO));
+    // EVID-01: 16 drops in a row count one step_tries, and no other source.
+    assert_eq!(
+        counters.snapshot(),
+        storage_engine::BusySnapshot { step_tries: before.step_tries + 1, ..before },
+        "the write that met 16 dropped steps counts one step_tries"
+    );
     assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "the failed write changed nothing");
     assert_eq!(fs.test_write(fh, 16 * KIB as u64, &more), Ok(more.len() as u32));
+    assert_eq!(counters.snapshot().step_tries, before.step_tries + 1, "a write with the hook off adds 0");
     put(&mut model, 16 * KIB, &more);
     assert!(fs.test_is_streaming(fh), "the write stayed in order");
     fs.test_release(ino, fh).unwrap();

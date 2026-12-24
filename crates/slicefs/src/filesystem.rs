@@ -3156,6 +3156,7 @@ impl SliceFsFilesystem {
             } else {
                 drops += 1;
                 if drops >= STEP_TRIES {
+                    self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
                     return Err(libc::EIO);
                 }
             }
@@ -3874,6 +3875,7 @@ impl SliceFsFilesystem {
                 return Err(libc::EBADF);
             }
             if drops >= STEP_TRIES {
+                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
                 // No other write changes the stream while a step is in flight
                 // (they wait for the token), nor an overlay while a writer is
                 // at the hard cap (CR-01), so only a forced drop (a test
@@ -4059,6 +4061,9 @@ impl SliceFsFilesystem {
         let cap = self.hard_cap();
         while result.is_ok() && !g.retired && matches!(&g.file.write_mode, WriteMode::Overlay(_)) && dirty_cost(&g.file) > cap {
             if drops >= STEP_TRIES {
+                // This count does not fail the write: it returns Ok, and only
+                // `after_err` reports the error.
+                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
                 after_err(&mut g, &format!("the hard cap: {STEP_TRIES} steps in a row were dropped, so the step"), libc::EIO);
                 break;
             }
@@ -5089,6 +5094,7 @@ impl SliceFsFilesystem {
         let mut drops = 0usize;
         loop {
             if drops >= STEP_TRIES {
+                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
                 g.notes.push(format!("[{}][FUSE] setattr size: ino={ino}: {STEP_TRIES} steps in a row were dropped", ts()));
                 return Err(libc::EIO);
             }
