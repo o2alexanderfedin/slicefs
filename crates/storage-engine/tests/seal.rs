@@ -60,6 +60,19 @@ fn until(what: &dyn Fn() -> String, mut cond: impl FnMut() -> bool) {
     }
 }
 
+/// Calls `f` until it gives an error (see [`until`]), and returns that error.
+fn until_err<T>(f: &dyn Fn() -> Result<T, Error>) -> Error {
+    let mut got = None;
+    until(&|| "no call gave the error".to_string(), || match f() {
+        Ok(_) => false,
+        Err(e) => {
+            got = Some(e);
+            true
+        }
+    });
+    got.unwrap()
+}
+
 /// The real time after which the watchdog of a test aborts the process.
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -1078,12 +1091,11 @@ fn large_packs(m: &MemShared) -> usize {
     packs_of(m).iter().filter(|p| p.len > 1000).count()
 }
 
-/// An upload thread fails: each later put gives the error, the flush gives
-/// it (and so a commit fails and names no pack), and the next flush uploads
-/// the pack again.
+/// An upload thread fails: the next put gives the error once (#801), the
+/// later puts do not, and the flush of the commit uploads the pack again.
 #[test]
-fn a_failed_background_upload_is_given_by_put_and_flush() {
-    let _dog = watchdog("a_failed_background_upload_is_given_by_put_and_flush", LIMIT);
+fn a_failed_background_upload_is_given_once_and_the_commit_uploads_again() {
+    let _dog = watchdog("a_failed_background_upload_is_given_once_and_the_commit_uploads_again", LIMIT);
     let m = Arc::new(MemShared::new());
     let gate = LargeGate::new(&m);
     let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
@@ -1092,25 +1104,42 @@ fn a_failed_background_upload_is_given_by_put_and_flush() {
     let middle = noise(311, MIDDLE);
     gate.fail.store(true, Ordering::SeqCst);
     let id = w.put(&large).unwrap();
-    // The upload thread fails: from then on, a put gives the error.
-    until(&|| "no put gave the error of the upload thread".to_string(), || w.put(&middle).is_err());
-    let e = w.put(&middle).unwrap_err();
+    // The upload thread fails: one put gives the error.
+    let e = until_err(&|| w.put(&middle));
     assert!(matches!(&e, Error::Store(se) if se.kind == ErrorKind::NoSpace), "{e:?}");
     assert_eq!(w.get(&id).unwrap(), large, "the object stays in the sealed pack");
-    // The commit flushes: it gives the error and names no pack.
-    let e = w.commit(id, 0, b"").unwrap_err();
-    assert!(matches!(&e, Error::Store(se) if se.kind == ErrorKind::NoSpace), "{e:?}");
-    assert!(w.head().is_none(), "no commit");
     assert_eq!(large_packs(&m), 0, "the failed write stored nothing");
-    // The error was given once: the next flush uploads the pack again.
-    w.flush().unwrap();
-    assert_eq!(large_packs(&m), 1);
-    w.put(&middle).unwrap();
+    // The error was given: the later puts do not give it again.
+    for n in 0..8 {
+        w.put(&noise(320 + n, MIDDLE)).unwrap();
+    }
+    // The commit flushes: it uploads the failed pack again and names it.
     let c = w.commit(id, 0, b"").unwrap();
     assert_eq!(w.head().unwrap().mark, c.mark);
+    assert_eq!(large_packs(&m), 1);
     let r = Reader::open_branch(&s, "b", false).unwrap();
     assert_eq!(r.get(&id).unwrap(), large);
     r.close().unwrap();
+}
+
+/// The first put or flush after the failure of an upload thread gives the
+/// error; when that is a flush, a later flush uploads the pack again.
+#[test]
+fn a_failed_background_upload_is_given_by_the_flush_when_no_put_came() {
+    let _dog = watchdog("a_failed_background_upload_is_given_by_the_flush_when_no_put_came", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
+    let (s, _manual) = gated_store(&gate, &m, background_tuning(2));
+    let w = branch(&s);
+    let large = noise(330, LARGE);
+    gate.fail.store(true, Ordering::SeqCst);
+    let id = w.put(&large).unwrap();
+    let e = w.flush().unwrap_err();
+    assert!(matches!(&e, Error::Store(se) if se.kind == ErrorKind::NoSpace), "{e:?}");
+    assert_eq!(large_packs(&m), 0);
+    w.flush().unwrap();
+    assert_eq!(large_packs(&m), 1);
+    assert_eq!(w.get(&id).unwrap(), large);
 }
 
 /// WR-01 of the phase 57 review: a write that panics on an upload thread
