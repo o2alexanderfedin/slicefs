@@ -13,8 +13,9 @@ use std::time::Duration;
 use storage::{SnapName, Space, Values, Version};
 use storage_engine::conformance::counting::{Counts, Packed, blob_bytes, store_with_packs, synthetic_index};
 use storage_engine::conformance::{TestRefs, node};
+use storage_engine::pack_list::{PackListCfg, commit_objects, commit_pack_vec};
 use storage_engine::store_index::{DELTA_PREFIX, IndexCfg, Probe, RUN_PAGE_BYTES, StoreIndex, parse_delta_key, write_delta};
-use storage_engine::{Clock, CollectOptions, Collected, Error, IndexBuild, Loc, ManualClock, ObjectId, Reader, Store, Take, Tuning, WriterId, Writer, collect};
+use storage_engine::{Clock, Commit, CollectOptions, Collected, Error, IndexBuild, Loc, ManualClock, ObjectId, Reader, Store, Take, Tuning, WriterId, Writer, collect};
 use storage::mem_shared::MemShared;
 
 const LIMIT: Duration = Duration::from_secs(300);
@@ -561,29 +562,46 @@ fn scattered_duplicates_cost_one_table_read_for_each_pack() {
     assert_eq!(seen[0], seen[1], "the same counts at both sizes but the run pages");
 }
 
+/// The objects of the pack list of the commit `c` (D-10): one page, or an
+/// index and its pages. Read after the count.
+fn list_objects(s: &Store, c: &Commit) -> u64 {
+    let mut n = 0;
+    commit_objects(s, c, &mut |_| n += 1).unwrap();
+    n
+}
+
+/// The first commit of a lazy writer of a branch of the tag `p.tag`: the
+/// writer re-puts one node that links `ids` and commits. Gives the writer,
+/// the commit and the counts from the `put_node` to the end of the commit.
+fn first_commit(p: &Packed, s: &Store, ids: &[ObjectId]) -> (Writer, Commit, Counts) {
+    make_branch(s, &p.tag, "c");
+    let w = open_branch(s, "c");
+    let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
+    let (made, c) = p.counting.count(|| {
+        let root = w.put_node(&node(ids), &refs).unwrap();
+        w.commit(root, 1, b"first").unwrap()
+    });
+    (w, made, c)
+}
+
 /// Research F19, D13, Pitfall 7: a lazy writer re-puts one node that links
 /// K objects of K distinct old one-entry packs and commits. From the
 /// `put_node` to the end of the commit: at most K table reads, no pack LIST
 /// (the root pin of the commit is a local hit; the links are found through
 /// the index), and the same counts at about 100 and about 5,000 other packs
-/// (but the pages of the run, and the pages of the pack list of the commit).
+/// (but the pages of the run, and the objects of the pack list of the
+/// commit).
 #[test]
 fn first_commit_after_a_lazy_open_is_bounded_by_the_node() {
     let _dog = watchdog("first_commit_after_a_lazy_open_is_bounded_by_the_node", LIMIT);
     let mut seen = Vec::new();
     for others in [100u64, 5000] {
         let (p, _clock) = indexed(others);
-        make_branch(&p.store, &p.tag, "c");
-        let w = open_branch(&p.store, "c");
-        let ids = &p.ids[..K as usize];
-        let refs: Vec<(ObjectId, u8)> = ids.iter().map(|id| (*id, 0)).collect();
-        let (_, c) = p.counting.count(|| {
-            let root = w.put_node(&node(ids), &refs).unwrap();
-            w.commit(root, 1, b"first").unwrap();
-        });
+        let (w, made, c) = first_commit(&p, &p.store, &p.ids[..K as usize]);
+        let list = list_objects(&p.store, &made);
         let ix = w.store_index().unwrap();
         eprintln!(
-            "store-index-writer first-commit others={others} {c:?} requests={} run_gets={} filter_gets={}",
+            "store-index-writer first-commit others={others} {c:?} requests={} run_gets={} filter_gets={} list_objects={list}",
             c.requests(),
             ix.run_reads(),
             ix.filter_fetches()
@@ -592,15 +610,41 @@ fn first_commit_after_a_lazy_open_is_bounded_by_the_node() {
         assert_eq!(c.pack_lists, 0, "no full refresh");
         assert!(w.is_lazy());
         assert!(ix.run_reads() <= run_gets_bound(K + others + 1));
-        // The puts: the node pack, the delta, and the pack-list object of
-        // the commit (D-10), which writes the pages of the list of the head
-        // that change: 1 at 1,101 packs, 4 at 6,001 (bounded by the pages of
-        // the list, not by the index).
-        assert!(c.puts <= 8, "{c:?}");
+        // The puts: the node pack, the delta, and the objects of the pack
+        // list of the commit (D-10). The head is the snapshot commit of the
+        // tag, whose pages have no name, so the commit writes each page of
+        // its list (all packs of the store) and, for more than one page, an
+        // index. A page ends after a pack key whose last bits are 0 (one key
+        // in 4,096), and a pack key holds the random id of its writer: the
+        // count of pages changes from run to run (1 to 9 seen at 6,001
+        // packs in 600 runs, #764). So the test reads it from the list.
+        assert_eq!(c.puts, 2 + list, "the node pack, the delta and {list} objects of the pack list: {c:?}");
         seen.push(Counts { puts: 0, ..flat(&c) });
         w.close().unwrap();
     }
-    assert_eq!(seen[0], seen[1], "the same counts at both sizes but the run pages and the list pages");
+    assert_eq!(seen[0], seen[1], "the same counts at both sizes but the run pages and the list objects");
+}
+
+/// #764: the count of pack-list objects of a commit is not fixed. With a cut
+/// after each pack key (`cut_one_in` 1) each page has one pack, so the first
+/// commit after a lazy open writes one page for each pack of the branch and
+/// an index, on each run: its puts are the node pack, the delta and these
+/// objects, far above the 8 that a fixed bound gave.
+#[test]
+fn first_commit_puts_are_the_node_the_delta_and_the_list() {
+    let _dog = watchdog("first_commit_puts_are_the_node_the_delta_and_the_list", LIMIT);
+    let (p, clock) = packed(20);
+    gc(&p, &clock);
+    let s = tuned(&p.store, |t| t.pack_list = PackListCfg { cut_one_in: 1, max_entries: 65_536 });
+    let (w, made, c) = first_commit(&p, &s, &p.ids[..10]);
+    let packs = commit_pack_vec(&s, &made).unwrap().len() as u64;
+    let list = list_objects(&s, &made);
+    show("first-commit-one-pack-pages", &c);
+    assert!(w.is_lazy());
+    assert!(packs > 20, "the packs of the tag and the new node pack: {packs}");
+    assert_eq!(list, packs + 1, "one page for each pack, and the index");
+    assert_eq!(c.puts, 2 + list, "the node pack, the delta and {list} objects of the pack list: {c:?}");
+    w.close().unwrap();
 }
 
 /// Research R15: the loop of `adopt_older` (a new branch writer pins each

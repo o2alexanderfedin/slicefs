@@ -6,6 +6,7 @@
 //! Each test runs on the memory backend, on a `ManualClock` (or on the
 //! simulator, which has its own time), and has a real-time watchdog.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -561,18 +562,10 @@ fn a_base_hit_after_the_pack_is_gone_stores_a_copy() {
     r.close().unwrap();
 }
 
-/// D-9 (T-49-37): a base of 200 location pages (pages of 4 KiB) and a page
-/// cache of 4 pages. 10,000 random lookups (half of ids that the base has)
-/// keep the cache at most 4 pages, and every found pack is right.
-#[test]
-fn the_page_cache_stays_in_its_budget() {
-    let _dog = watchdog("the_page_cache_stays_in_its_budget", LIMIT);
-    let m = Arc::new(MemShared::new());
-    let clock = ManualClock::new();
-    let mut s = store(m.clone(), &m, &clock);
-    let page = 4096;
-    s.t = Tuning { snapshot_whole_max: 0, base_page_cache_bytes: 4 * page, ..Tuning::default() };
-    // 83 locations of 49 bytes fit a page of 4 KiB: 200 pages.
+/// The base of plan 49-16: 200 location pages of `page` bytes (83 locations
+/// of 49 bytes fit a page of 4 KiB) in 10 packs, so its dictionary is one
+/// page. Gives the name of the object, its location count and its packs.
+fn page_base(s: &Store, m: &MemShared, page: usize) -> (SnapName, u64, Vec<PackName>) {
     let count: u64 = 200 * (page / storage_engine::snapshot::LOC_ENTRY) as u64;
     let id = |n: u64| s.object_id(&n.to_le_bytes());
     let packs: Vec<PackName> = (0..10u8).map(|k| PackName { key: PackKey(s.object_id(&[k]).0), len: (1 << 20) + u64::from(k) }).collect();
@@ -589,16 +582,48 @@ fn the_page_cache_stays_in_its_budget() {
     let spool = b.finish().unwrap();
     let name = SnapName { key: PackKey(spool.key.0), len: spool.len };
     m.snap_write(name, &fs::File::open(spool.path()).unwrap()).unwrap();
-    assert_eq!(open_snap(&*m, &s, name).location_count(), count);
+    assert_eq!(open_snap(m, s, name).location_count(), count);
+    (name, count, packs)
+}
 
-    let bases = BaseLookup::open(&s, &[name], &s.t).unwrap();
+/// The lookups of plan 49-16: `n` numbers of a xorshift from a fixed seed,
+/// each below `below`.
+fn lookups(n: usize, below: u64) -> impl Iterator<Item = u64> {
     let mut x = 0x5eed_u64;
-    let (mut found, mut most) = (0, 0);
-    for _ in 0..10_000 {
+    (0..n).map(move |_| {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        let n = x % (2 * count);
+        x % below
+    })
+}
+
+/// The reads of the 49-16 test with the FIFO page cache of plan 49-03
+/// (measured before Phase 66).
+const FIFO_READS: u64 = 11_816;
+
+/// The reads of the dictionary page again in the mixed lookups of 49-16 with
+/// the FIFO page cache (measured before Phase 66).
+const FIFO_DICT_AGAIN: u32 = 1_965;
+
+/// D-9 (T-49-37): a base of 200 location pages (pages of 4 KiB) and a page
+/// cache of 4 pages. 10,000 random lookups (half of ids that the base has)
+/// keep the cache at most 4 pages, and every found pack is right. SNAPC-02:
+/// the LRU cache reads less than the FIFO cache did.
+#[test]
+fn the_page_cache_stays_in_its_budget() {
+    let _dog = watchdog("the_page_cache_stays_in_its_budget", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let mut s = store(m.clone(), &m, &clock);
+    let page = 4096;
+    s.t = Tuning { snapshot_whole_max: 0, base_page_cache_bytes: 4 * page, ..Tuning::default() };
+    let (name, count, packs) = page_base(&s, &m, page);
+    let id = |n: u64| s.object_id(&n.to_le_bytes());
+
+    let bases = BaseLookup::open(&s, &[name], &s.t).unwrap();
+    let (mut found, mut most) = (0, 0);
+    for n in lookups(10_000, 2 * count) {
         let want = (n < count).then(|| packs[(n % 10) as usize]);
         assert_eq!(bases.find(&id(n)).unwrap(), want, "object {n}");
         found += u64::from(want.is_some());
@@ -610,6 +635,79 @@ fn the_page_cache_stays_in_its_budget() {
     assert_eq!(bases.cache_peak(), most);
     assert!(most > 2 * page, "the cache is used: {most} bytes");
     assert_eq!(bases.unread(), 0);
+    assert!(bases.reads() < FIFO_READS, "{} reads, FIFO made {FIFO_READS}", bases.reads());
+}
+
+/// SNAPC-02 (#573): in the base of plan 49-16 with a cache of 4 pages, the
+/// dictionary page stays in the cache while lookups use it. The reads of the
+/// base are counted for each offset.
+#[test]
+fn the_dictionary_page_stays_in_the_cache() {
+    let _dog = watchdog("the_dictionary_page_stays_in_the_cache", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let clock = ManualClock::new();
+    let s = store(m.clone(), &m, &clock);
+    let page = 4096;
+    let (name, count, packs) = page_base(&s, &m, page);
+    let id = |n: u64| s.object_id(&n.to_le_bytes());
+    let reads: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+    let open = |cache: usize| {
+        let read = |off: u64, buf: &mut [u8]| -> storage_engine::Result<()> {
+            reads.borrow_mut().push(off);
+            assert_eq!(m.snap_read(name, off, buf)?, buf.len(), "a short read of a snapshot object");
+            Ok(())
+        };
+        let r = SnapshotReader::open(read, name.len, s.hasher).unwrap();
+        let r = if cache > 0 { r.with_cache(cache) } else { r };
+        reads.borrow_mut().clear();
+        r
+    };
+
+    // A found lookup with no cache reads its location page, then the
+    // dictionary page.
+    let r = open(0);
+    r.location(&id(0)).unwrap().unwrap();
+    let first = reads.borrow().clone();
+    assert_eq!(first.len(), 2, "a location page and the dictionary page: {first:?}");
+    let dict = first[1];
+    drop(r);
+
+    // Lookups that all use the dictionary page read it one time.
+    let r = open(4 * page);
+    for n in lookups(10_000, 2 * count).map(|n| n % count) {
+        let (key, len, _) = r.location(&id(n)).unwrap().unwrap();
+        assert_eq!(PackName { key: PackKey(key.0), len }, packs[(n % 10) as usize], "object {n}");
+    }
+    let all = reads.borrow().len();
+    let at_dict = reads.borrow().iter().filter(|&&o| o == dict).count();
+    eprintln!("10,000 found lookups: {all} reads, {at_dict} of the dictionary page");
+    drop(r);
+
+    // The mixed lookups of 49-16 (half not in the base). A lookup reads at
+    // most one page other than the dictionary page, so the dictionary page
+    // can only go after 3 lookups in a row that did not use it, and a 4th
+    // page that the next found lookup reads.
+    let r = open(4 * page);
+    let (mut idle, mut found, mut again, mut too_soon) = (0, 0, 0, 0);
+    for n in lookups(10_000, 2 * count) {
+        let before = reads.borrow().len();
+        let got = r.location(&id(n)).unwrap();
+        assert_eq!(got.is_some(), n < count, "object {n}");
+        if found > 0 && reads.borrow()[before..].contains(&dict) {
+            again += 1;
+            too_soon += u32::from(idle < 3);
+        }
+        match got {
+            Some(_) => (idle, found) = (0, found + 1),
+            None => idle += 1,
+        }
+    }
+    let mixed = reads.borrow().len();
+    let mixed_dict = reads.borrow().iter().filter(|&&o| o == dict).count();
+    eprintln!("10,000 mixed lookups: {found} found, {mixed} reads, {mixed_dict} of the dictionary page ({again} again, {too_soon} after fewer than 3 lookups that did not use it)");
+    assert_eq!(at_dict, 1, "found lookups read the dictionary page one time");
+    assert_eq!(too_soon, 0, "the dictionary page is read again only after 3 lookups that did not use it");
+    assert!(again < FIFO_DICT_AGAIN, "{again} reads of the dictionary page again, FIFO made {FIFO_DICT_AGAIN}");
 }
 
 /// D-9, D-10: objects of the large class (1 MiB and 16 MiB, each a pack of

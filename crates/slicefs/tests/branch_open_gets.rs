@@ -25,6 +25,7 @@ use slicefs::{App, Backend, Config, DirBackend, FileSync, HostPlaces, Location, 
 use storage::SharedPacks;
 use storage_engine::conformance::VirtualClock;
 use storage_engine::conformance::counting::{Counts, CountingStore};
+use storage_engine::pack_list::{PackListCfg, commit_objects, commit_pack_vec};
 use storage_engine::{BranchLog, Clock, DirHome, ObjectId, OpenOptions, Tuning, object_id, read_table};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -102,6 +103,11 @@ fn noise(n: u64, len: usize) -> Vec<u8> {
 
 /// `store create`, and a seed of `files` files of 5,000 bytes in the tag `base`.
 fn world(files: u64) -> Result<World> {
+    world_with(files, PackListCfg::default())
+}
+
+/// [`world`] with the pages of the pack lists of `pack_list`.
+fn world_with(files: u64, pack_list: PackListCfg) -> Result<World> {
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("source");
     for k in 0..files {
@@ -113,7 +119,7 @@ fn world(files: u64) -> Result<World> {
     let clock: Arc<dyn Clock> = Arc::new(VirtualClock::default());
     // An object of 4 KiB or more has a pack of its own: a chunk of a file of
     // 5,000 bytes.
-    let tuning = Tuning { large_object_min: 4 << 10, ..Tuning::default() };
+    let tuning = Tuning { large_object_min: 4 << 10, pack_list, ..Tuning::default() };
     let config = Config::builder().branch("lib").build()?;
     let app = App::builder(config).clock(clock).backend(backend.clone()).tuning(tuning).build()?;
     let path = dir.path().join("store");
@@ -132,16 +138,33 @@ fn count_root_create(w: &World, name: &str) -> Result<Counts> {
     Ok(counts)
 }
 
-/// The counts of the open of a branch with `BranchLog::open_with`, the open of
-/// `mount --branch`, on a branch that is a clone of the tag `base`.
-fn count_branch_open(w: &World, name: &str) -> Result<Counts> {
-    slicefs::roots::clone(&w.app, &w.path, "base", Some(name), RefKind::Branch, true).map_err(|e| e.to_string())?;
+/// The engine name of the branch `name`.
+fn engine_of(w: &World, name: &str) -> Result<String> {
     let engine = slicefs::open::ref_map(&w.app, &w.path)?
         .list(&[RefKind::Branch])?
         .into_iter()
         .find(|b| b.name() == Some(name))
         .map(|b| b.engine_name)
-        .ok_or("the cloned branch is not in the list")?;
+        .ok_or("the branch is not in the list")?;
+    Ok(engine)
+}
+
+/// The pack list of the head of the branch `name` (D-10), read after the
+/// count: the objects that it is made of (one page, or an index and its
+/// pages) and its packs.
+fn head_list(w: &World, name: &str) -> Result<(u64, u64)> {
+    let store = w.app.open_store(&w.at, &OpenMode::bare())?;
+    let head = store.branch(&engine_of(w, name)?)?;
+    let mut objects = 0;
+    commit_objects(&store, &head, &mut |_| objects += 1)?;
+    Ok((objects, commit_pack_vec(&store, &head)?.len() as u64))
+}
+
+/// The counts of the open of a branch with `BranchLog::open_with`, the open of
+/// `mount --branch`, on a branch that is a clone of the tag `base`.
+fn count_branch_open(w: &World, name: &str) -> Result<Counts> {
+    slicefs::roots::clone(&w.app, &w.path, "base", Some(name), RefKind::Branch, true).map_err(|e| e.to_string())?;
+    let engine = engine_of(w, name)?;
     let store = w.app.open_store(&w.at, &OpenMode::bare())?;
     let home = DirHome::with_ids(&w.app.journal_dir(&w.at, None), w.app.host_ids(&w.at, None)?);
     let counting = w.backend.counting();
@@ -229,34 +252,68 @@ fn snap_bound(c: &Counts) -> u64 {
 /// with the files of the seed (not with the count of packs); above 64 KiB a
 /// table takes two reads (seen at about 40,000 files). The snapshot GETs of
 /// `root create` (pages of a filter or of a run) have a bound that does not
-/// depend on the packs. The test of the store with no gc stays above: there
-/// the counts grow.
+/// depend on the packs. The puts of `root create` are the pack of its new
+/// objects, one delta of the store index and the objects of the pack list of
+/// its commit; that list has the same count of packs at both sizes (the
+/// packs of the new branch), but its count of pages changes from run to run
+/// (#764), so the test reads it from the list. The test of the store with no
+/// gc stays above: there the counts grow.
 #[test]
 fn root_create_and_branch_open_are_flat_after_gc() -> Result<()> {
     let _dog = watchdog("root_create_and_branch_open_are_flat_after_gc", LIMIT);
     let mut seen: Vec<(Counts, Counts)> = Vec::new();
+    let mut lists: Vec<u64> = Vec::new();
     for files in [100u64, 5_000] {
         let w = world(files)?;
         let line = index_now(&w, files)?;
         let packs = w.backend.counting().pack_count()?;
         eprintln!("open-count-app gc packs={packs} {line}");
         let create = count_root_create(&w, "fresh")?;
+        let (list, list_packs) = head_list(&w, "fresh")?;
         let open = count_branch_open(&w, "mnt")?;
         show("root-create-indexed", packs, &create);
         show("branch-open-indexed", packs, &open);
+        eprintln!("open-count-app root-create-list packs={packs} list_objects={list} list_packs={list_packs}");
         for (path, c) in [("root create", &create), ("BranchLog::open_with", &open)] {
             assert_eq!((c.pack_lists, c.packs_listed), (0, 0), "{path} at {files}: no LIST of the packs: {c:?}");
             assert_eq!(c.badcopy_lists, 1, "{path} at {files}: one LIST of the records of bad copies: {c:?}");
             assert!(c.snap_gets <= snap_bound(c), "{path} at {files}: {} snapshot GETs for {} puts: {c:?}", c.snap_gets, c.puts);
         }
-        seen.push((create, open));
+        // A page of a pack list ends after a pack key whose last bits are 0
+        // (one key in 4,096), and a pack key holds the random id of its
+        // writer: the list of the 2 packs of the new branch is one page, or
+        // two pages and an index (about 1 run in 2,000).
+        assert_eq!(create.puts, 2 + list, "root create at {files}: its pack, the delta and {list} objects of the pack list: {create:?}");
+        seen.push((Counts { puts: create.puts - list, ..create }, open));
+        lists.push(list_packs);
     }
+    assert_eq!(lists[0], lists[1], "root create: the pack list of the new branch has the same count of packs at both sizes");
     for (path, small, big) in [("root create", seen[0].0, seen[1].0), ("BranchLog::open_with", seen[0].1, seen[1].1)] {
         assert_eq!(without_snaps(&small), without_snaps(&big), "{path}: the same requests at about 100 and at about 5,000 packs");
     }
     let (open_small, open_big) = (seen[0].1, seen[1].1);
     assert_eq!(open_small, open_big, "BranchLog::open_with: the same counts, field by field");
     assert_eq!((open_big.table_reads, open_big.snap_gets), (0, 0), "the branch open reads no table and no snapshot object: {open_big:?}");
+    Ok(())
+}
+
+/// #764: with a cut after each pack key (`cut_one_in` 1), the pack list of
+/// the commit of `root create` has one page for each pack and an index, on
+/// each run. The puts of `root create` are the pack of its new objects, the
+/// delta of the store index and these objects: a count of puts that is fixed
+/// only for a fixed count of pages.
+#[test]
+fn root_create_puts_are_its_pack_its_delta_and_its_list() -> Result<()> {
+    let _dog = watchdog("root_create_puts_are_its_pack_its_delta_and_its_list", LIMIT);
+    let files = 100;
+    let w = world_with(files, PackListCfg { cut_one_in: 1, max_entries: 65_536 })?;
+    index_now(&w, files)?;
+    let create = count_root_create(&w, "fresh")?;
+    let (list, packs) = head_list(&w, "fresh")?;
+    show("root-create-one-pack-pages", w.backend.counting().pack_count()?, &create);
+    assert!(packs >= 2, "the new pack and the old packs that the commit uses: {packs}");
+    assert_eq!(list, packs + 1, "one page for each pack, and the index");
+    assert_eq!(create.puts, 2 + list, "its pack, the delta and {list} objects of the pack list: {create:?}");
     Ok(())
 }
 

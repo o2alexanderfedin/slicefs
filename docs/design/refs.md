@@ -184,7 +184,7 @@ Each operation is one swap, so each is durable when the call returns.
 | Delete a branch | A swap of the Branch record to a tombstone. A branch with a lease gives BranchBusy. |
 | Remove a tombstone | The collector calls `remove_if` with the version that it read. A create in between wins. |
 
-The collector removes a tombstone only when two things are true. Each writer that was alive when the collector first saw the tombstone is now dead or closed. And the grace time (24 hours by default) is over on the clock of that one collector process.
+The collector attempts to remove a tombstone only when two things are true. Each writer that was alive when the collector first saw the tombstone is now dead or closed. And the grace time (24 hours by default) is over on the clock of that one collector process. The delete must also succeed conditionally on the observed version. If the backend reports conditional deletion as unsupported, GC retains the tombstone.
 
 ## Names at a commit
 
@@ -235,7 +235,7 @@ The tree link and the view link are strong: the collector keeps the tree and the
 
 | What | Limit |
 |---|---|
-| A name of a ref | 255 bytes (`MAX_NAME`), and 240 bytes when it is encoded |
+| A name of a ref | 255 UTF-8 bytes (`MAX_NAME`); branch/tag keys at most 240 encoded bytes, whereas a pin display name is stored in its note |
 | A note | 8192 bytes (`MAX_NOTE`) |
 | Properties of one ref | 64 (`MAX_PROPS`), a key of 64 bytes, a value of 1024 bytes |
 | An end time (`--ttl`) | 3650 days (`MAX_TTL_SECS`) |

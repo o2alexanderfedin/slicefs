@@ -13,7 +13,7 @@ Every command in this page takes a store as its first argument. A store is a fol
 
 ## Names
 
-- A name has these rules. It is not empty. It does not start with `-`. It has no control character. It has at most 255 bytes. It does not look like an ID (a UUID, with hyphens or as 32 hex digits). A refused name gives a message such as `the name pin/x is refused: the prefixes pin/, tmp/ and sys/ are reserved`.
+- A name has these rules. It is not empty. It does not start with `-`. It has no control character. It has at most 255 UTF-8 bytes. A branch or tag name used as a backend key must also fit in 240 encoded bytes: lowercase ASCII letters, digits, underscores, hyphens and non-leading dots take one byte each; other UTF-8 bytes take three. For example, 240 lowercase letters, 80 uppercase letters or 40 copies of é fit. Named pins use an internal `pin/ID` key; their display name is stored in the ref note. It does not look like an ID (a UUID, with hyphens or as 32 hex digits). A refused name gives a message such as `the name pin/x is refused: the prefixes pin/, tmp/ and sys/ are reserved`.
 - The prefixes `pin/`, `tmp/` and `sys/` are reserved. The store uses `sys/` for itself.
 - A name that a ref has is taken. A deleted name is also taken, until a collector run frees it (see [Space and cleanup](#space-and-cleanup)). The message is `the name feature is taken: a ref has this name, or it was deleted and the collector has not freed the name yet`.
 - A branch and a tag can have the same name. Then a command that takes a ref stops, and it lists the matches.
@@ -105,7 +105,7 @@ Makes a new ref at the last commit of `<source>`. The default kind is `branch`. 
 - No property of the source is copied. Only `--name` is set.
 - A clone of a mounted branch takes the last commit of the branch. It does not take a change that the mount did not commit. The command runs beside the mount.
 - A clone of a tag or a pin makes a branch that you can mount and write.
-- A clone of kind `tag` gets a snapshot object (one object with the metadata of the commit). Thus a mount of the new tag reads its metadata with one request. With `--json`, a clone that found a tag of the same name and tree prints `"existed": true`.
+- A clone of kind `tag` gets a snapshot object (one object with the metadata of the commit). A snapshot of at most 64 MiB (the default whole-copy threshold) is copied in one GET; larger snapshots use ranged reads of the tail/roots and needed pages. Header, ref and other object reads are separate. With `--json`, a clone that found a tag of the same name and tree prints `"existed": true`.
 
 ## `slicefs root commit <store> [<ref>] [-m MSG] [--snapshot [--name N]]`
 
@@ -372,7 +372,7 @@ A round with no build can delete an older index that an earlier round did not de
 When the index step of a round fails (for example, a write of an index object or of a local scratch file fails), the line ends with `; the index step failed in <n> rounds, the next round tries again`. The index only helps to find objects. Thus the round still deletes the packs that it chose. When the index step fails in one or more rounds of the run, `slicefs gc` exits with status 3. This is also true when a different round built the index or found that it is up to date. The reason: a later round can delete packs after its index build fails. Then the index can name packs that are not in the store. See [Exit status of `slicefs gc`](#exit-status-of-slicefs-gc).
 
 - `--grace SECS` is the time between the choice of a pack and its delete. The default is 0.
-- `--name-grace SECS` is the time that a deleted name stays taken, on the clock of the process. The default is 24 hours. A new process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. The process runs for that time (use `--for SECS`). Or you give a smaller value.
+- `--name-grace SECS` is the time that a deleted name stays taken, on the clock of the process. The default is 24 hours. A new process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. The process runs for that time (use `--for SECS`). Or you give a smaller value. Existing writers must also have ended. If the backend cannot safely delete a version conditionally, the tombstone stays even after the grace period.
 - The command takes no lock. It is safe beside mounts of this machine and of other machines. If another collector runs, the round prints `gc: another collector runs; this round is skipped`. That is not an error.
 - Two readers of this machine stop the command: a mount of a store that this release can only read (see [upgrade.md](upgrade.md)), and a `slicefs rehash` that copies the store. The message is `<store> is in use: a read-only mount or a rehash reads it. Wait until it ends, then run gc again.`
 

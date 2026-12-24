@@ -21,16 +21,19 @@ and the limits of a store. The design source of the limits is
 
 ### What fsync promises
 
-- `fsync` returns only after the write log is synced up to the time of the
-  call. Then every change before the call is on the disk, and the metadata
-  too. This is true for all files, not only for the file of the
-  `fsync`. `fsyncdir` and a commit also sync the log.
+- With a WAL strategy that records requests, a successful `fsync` syncs
+  the branch's write log through the call. This covers recorded changes
+  to all files and metadata in that branch, not other branches. A successful
+  `fsyncdir` or commit also syncs that branch's log. `fsync` may flush
+  dirty content and manifests into the store, but does not publish a new
+  branch head. With the `no-wal` strategy, fsync does not make uncommitted
+  requests recoverable after a crash.
 - On macOS, a sync uses `F_FULLFSYNC`. A plain `fsync` on macOS does
   not flush the drive cache.
 
 ### What a crash can lose
 
-The default log mode is `per-op` (`slicefs mount --wal-strategy`).
+The default log mode is `per-op` (`slicefs mount --wal-strategy`). The following table applies to modes that record requests, not `no-wal`.
 
 | Event | Changes before the last sync | Changes after the last sync |
 |---|---|---|
@@ -128,6 +131,8 @@ For the details, see "Crash tests" in
 |---|---|
 | Size of one file | 1 TiB for a write or a truncate in a mount: past it, the request fails with `EFBIG`. `slicefs seed` copies a larger file without this check. In a mount, a write or a truncate past 1 TiB of such a file also fails. |
 | Chunk sizes (FastCDC) | 4/8/32 KiB (minimum, average, maximum) by default. `slicefs store create --chunk-profile` sets other sizes for a new store. A store keeps its sizes for its life. Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A profile with a MIN of 1024 or more gives one object for each chunk. |
+| Inode IDs | 64-bit, allocated per tree lineage, with no reuse by that allocator. The arithmetic boundary is not a measured capacity. |
+| Immediate subdirectories | 2^32−3 while the 32-bit directory link count is exact; the current code does not guarantee clean overflow handling ([#670](https://github.com/o2alexanderfedin/slicefs/issues/670)). Ordinary files do not increase this count. |
 | Length of one name | 1 to 255 bytes. A name is bytes: it can be UTF-8 or not. It has no 0 byte and no `/`. |
 | New names on a writable mount | UTF-8 only. A name that is not UTF-8 gives `EINVAL` in create, mkdir, mknod, symlink (name and target), link, rename (both names), unlink and rmdir ([#555](https://github.com/o2alexanderfedin/slicefs/issues/555)). Thus a writable mount cannot remove or rename such a name from a seed. A read of such a name works. |
 | Metadata of one member of a tar archive (`slicefs import`) | 1 MiB (pax records, GNU long names) |
@@ -186,10 +191,12 @@ and `slicefs mount --help`.
   machines. The cut includes the leases of the writers, the holds of tag and
   pin mounts, and the branch heads. Thus a round frees nothing that a mounted
   root uses. No root stops during a round.
-- A file that two roots write is stored one time only after the first root
-  commits it. An `fsync` syncs only the write log of the root. It puts no
-  data into the store. Thus a file that the first root has not committed can
-  be stored two times. A later GC removes the copy.
+- Writers in the same process can find one another's stored packs through
+  sibling lookup; packs still buffered by a writer give no hit. An `fsync`
+  may flush dirty content and manifests before syncing the branch log, but
+  does not publish the branch head. Two roots can therefore store duplicate
+  content before the other's pack is discoverable. A later GC can remove
+  the extra copy.
 - The memory of the store process increases with the number of roots. Each
   root has its own dirty budget, metadata cache and index of places. The
   memory for one file stays bounded.
@@ -259,13 +266,13 @@ nodes) are in [docs/design/limits.md](../design/limits.md).
 | Platform | Status |
 |---|---|
 | Linux | Supported, with libfuse. The default workers: half the CPUs, at least 1 and at most 8. |
-| macOS | Supported, with FUSE-T 1.2.x on its FSKit backend only (macOS 26 or later; FUSE-T 1.2.0 or later). There is no SMB and no NFS backend. The default workers: 1. |
+| macOS | Supported, with FUSE-T 1.2.x on its FSKit backend only (macOS 26 or later; FUSE-T 1.2.0 or later). There is no SMB and no NFS backend. The default workers: half the CPUs, at least 1 and at most 4. |
 | Windows | Not supported |
 
 ## Scrub
 
-`slicefs scrub` checks each stored object and lists the files that a bad
-object damages. See [Check a store with scrub](scrub.md).
+`slicefs scrub` checks objects reachable from the live root and current refs
+and lists affected files; it does not scan every physical pack or copy. See [Check a store with scrub](scrub.md).
 
 ## Known issues
 
@@ -288,15 +295,18 @@ object damages. See [Check a store with scrub](scrub.md).
 - [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
   container or a systemd unit with a low memory limit, the daemon can be
   stopped by the OOM killer. The defaults do not read that limit.
-- [#92](https://github.com/o2alexanderfedin/slicefs/issues/92): one mount
-  per store at a time.
+- [#786](https://github.com/o2alexanderfedin/slicefs/issues/786): on macOS
+  with FSKit, a busy mount may remain mounted after the mount processes
+  exit. The final-commit remount check was not reached in the failed CI case.
 - [#555](https://github.com/o2alexanderfedin/slicefs/issues/555): a
   writable mount refuses a new name that is not UTF-8 (see "Files and
   names" above).
 - [#547](https://github.com/o2alexanderfedin/slicefs/issues/547): the open
   of a mount on S3 reads the store header 5 times. Each header read also
   reads the pack list of the header commit (one more GET). A tag mount
-  still reads its snapshot object with one GET.
+  copies its snapshot object with one GET only if it fits the whole-copy
+  threshold (64 MiB by default). Larger snapshots use ranged reads of
+  roots and needed pages; reads of other objects count separately.
 - A seed keeps its sort files and its hard-link map in the scratch folder
   `slicefs-seed` in the temporary folder of the system. Where that folder is
   in RAM (tmpfs), these files stay in RAM. On a host with many users, the
@@ -312,12 +322,11 @@ object damages. See [Check a store with scrub](scrub.md).
   that folder at the end, also after an error. If you kill a repeat (for
   example with `kill -9`), the folder stays. If the temporary folder is in
   RAM (tmpfs), these files stay in RAM until you remove the folder.
-- [#566](https://github.com/o2alexanderfedin/slicefs/issues/566): each put
-  makes a new zstd context. This uses most of the time of a seed, so
-  `seed --jobs` gives only a small gain.
-- [#573](https://github.com/o2alexanderfedin/slicefs/issues/573): the page
-  cache of a snapshot object drops the oldest page first. A page that each
-  lookup uses can be read again: on S3, one more GET.
+- [#566](https://github.com/o2alexanderfedin/slicefs/issues/566) describes an
+  older seed measurement with a fresh zstd context per put. Current builds
+  reuse pooled compression contexts for small objects by default (see
+  [config.md](config.md)); large objects use a separate shared-buffer path.
+  The old measurement is not a current estimate of seed scaling.
 - [#557](https://github.com/o2alexanderfedin/slicefs/issues/557) and
   [#569](https://github.com/o2alexanderfedin/slicefs/issues/569): some lists
   get larger with the count of packs in the store: the packs of a snapshot

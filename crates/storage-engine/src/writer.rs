@@ -3,7 +3,8 @@
 //! - A put adds an object to the open pack in RAM, or it is a hit: the object
 //!   is in a pack that is there. A hit notes its pack, under the lock that also
 //!   answers a round of the collector.
-//! - A full pack is uploaded by the thread that filled it, with no lock held.
+//! - Full packs upload without the open-pack lock. With optional I/O
+//!   scheduling, one multi-object upload can use the upload workers too.
 //!   Until it is durable, its objects are read from RAM. At most
 //!   [`crate::Tuning::seals_in_flight`] packs of many objects are in this state,
 //!   and at most [`crate::Tuning::large_slots`] one-entry packs of
@@ -206,7 +207,7 @@ struct Flight {
     /// The upload threads end: the writer closes or drops.
     stop: bool,
     /// The first error of an upload thread that no caller got yet. The next
-    /// put or `flush` gives it and clears it (#811: a caller that puts
+    /// put or `flush` gives it and clears it (#801: a caller that puts
     /// before it flushes, as a metadata commit does, must not get it on each
     /// put for ever). The pack of that upload stays sealed: the next flush,
     /// or a put that waits for a slot, uploads it again.
@@ -215,6 +216,7 @@ struct Flight {
 
 /// A sealed pack that one thread uploads.
 struct Job {
+    _charge: Option<crate::tasks::Charge>,
     seq: u64,
     /// The number in the tail of `data`, when no try used it yet.
     num: Option<u64>,
@@ -375,7 +377,7 @@ struct Uploads {
 }
 
 impl Uploads {
-    /// Queues a sealed large pack for the threads. The caller holds the lock
+    /// Queues a sealed pack for the threads. The caller holds the lock
     /// of `fl`. Starts a thread when no idle thread is there and fewer than
     /// `large_slots()` live. Gives the job back when no thread can
     /// start and none lives: the caller uploads it itself.
@@ -1304,17 +1306,88 @@ impl Writer {
         self.put_as(data, false)
     }
 
-    /// [`Writer::put`]. A node goes to an ordinary pack at each size: a timed
-    /// commit of a branch keeps its nodes there.
-    fn put_as(&self, data: &[u8], node: bool) -> Result<ObjectId> {
+    /// Store contiguous, already cut chunks. Only the hashes and compression
+    /// run on helpers. The writer owns all protected hits and pack changes.
+    pub fn put_chunks(&self, block: Arc<Vec<u8>>, ranges: &[Range<usize>]) -> Result<Vec<ObjectId>> {
+        if ranges.is_empty() || ranges.len() > 32 || ranges.iter().any(|r| r.is_empty() || r.end > block.len()
+            || r.len() > self.store.t.max_object || r.len() > 256 << 10)
+            || ranges.windows(2).any(|rs| rs[0].end != rs[1].start)
+        {
+            return Err(bad("invalid chunk batch"));
+        }
+        let serial = || ranges.iter().map(|r| self.put(&block[r.clone()])).collect::<Result<Vec<_>>>();
+        let bytes = ranges.last().unwrap().end - ranges[0].start;
+        if bytes > 512 << 10 || !crate::tasks::enabled() || ranges.len() < 2 {
+            return serial();
+        }
+        // The block stays owned by FileWriter. Charge its full capacity
+        // conservatively, plus scratch and compressed results, before dispatch.
+        let Some(_batch) = crate::tasks::reserve(block.capacity().saturating_add(3 * bytes + 8192)) else {
+            return serial();
+        };
         self.check_tuning()?;
-        // An upload thread failed: the next put or flush gives that error
-        // once, and clears it (#811).
+        let mid = ranges.len() / 2;
+        let input = block.clone();
+        let second = ranges[mid..].to_vec();
+        let hasher = self.store.hasher;
+        let Some(hash) = crate::tasks::CPU.submit(4096, move || {
+            second.iter().map(|r| hasher.id(&input[r.clone()])).collect::<Vec<_>>()
+        }) else { return serial() };
+        let mut ids: Vec<_> = ranges[..mid].iter().map(|r| hasher.id(&block[r.clone()])).collect();
+        ids.extend(hash.take().0);
+        let mut misses = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            self.check_upload_error()?;
+            if !self.state().hit(id, false)? && !self.map_hit(id, false)? {
+                misses.push(i);
+            }
+        }
+        let level = self.store.t.zstd_level;
+        if !misses.is_empty() && !zstd::compression_level_range().contains(&level) {
+            return Err(bad("the zstd level is out of range"));
+        }
+        let split = misses.len().div_ceil(2);
+        let helper = if split < misses.len() && level != 0 {
+            let work: Vec<_> = misses[split..].iter().map(|&i| ranges[i].clone()).collect();
+            let codecs = self.store.codecs.clone();
+            let input = block.clone();
+            crate::tasks::CPU.submit(4096, move || {
+                work.iter().map(|r| pack::compress(&codecs, &input[r.clone()], level)).collect::<Vec<_>>()
+            })
+        } else { None };
+        let local = if helper.is_some() { split } else { misses.len() };
+        for &i in &misses[..local] {
+            let data = &block[ranges[i].clone()];
+            let z = pack::compress(&self.store.codecs, data, level);
+            self.check_upload_error()?;
+            self.accept_chunk(ids[i], data, false, z.as_deref())?;
+        }
+        if let Some(task) = helper {
+            let (results, _charge) = task.take();
+            for (&i, z) in misses[split..].iter().zip(results) {
+                self.check_upload_error()?;
+                self.accept_chunk(ids[i], &block[ranges[i].clone()], false, z.as_deref())?;
+            }
+        }
+        self.check_upload_error()?;
+        Ok(ids)
+    }
+
+    /// Gives the kept error of an upload thread once, and clears it (#801).
+    fn check_upload_error(&self) -> Result<()> {
         if self.store.t.background_uploads
             && let Some(e) = lock(&self.core.flight).failed.take()
         {
             return Err(e);
         }
+        Ok(())
+    }
+
+    /// [`Writer::put`]. A node goes to an ordinary pack at each size: a timed
+    /// commit of a branch keeps its nodes there.
+    fn put_as(&self, data: &[u8], node: bool) -> Result<ObjectId> {
+        self.check_tuning()?;
+        self.check_upload_error()?;
         if data.len() > self.store.t.max_object {
             return Err(bad("the object is too long"));
         }
@@ -1327,8 +1400,13 @@ impl Writer {
             return Err(bad("the zstd level is out of range"));
         }
         let z = pack::compress(&self.store.codecs, data, level);
-        let (stored, kind) = match &z {
-            Some(z) => (z.as_slice(), 1),
+        self.accept_chunk(id, data, node, z.as_deref())?;
+        Ok(id)
+    }
+
+    fn accept_chunk(&self, id: ObjectId, data: &[u8], node: bool, z: Option<&[u8]>) -> Result<()> {
+        let (stored, kind) = match z {
+            Some(z) => (z, 1),
             None => (data, 0),
         };
         let t = &self.store.t;
@@ -1338,8 +1416,7 @@ impl Writer {
             n if n < t.small_object_max => Class::Small,
             _ => Class::Ordinary,
         };
-        self.store_in(class, id, stored, data.len() as u32, kind, true)?;
-        Ok(id)
+        self.store_in(class, id, stored, data.len() as u32, kind, true, crate::tasks::enabled())
     }
 
     /// The object is in a pack of the dedup map, of a base snapshot or of the
@@ -1791,13 +1868,13 @@ impl Writer {
         kind: u8,
         dedup: bool,
     ) -> Result<()> {
-        self.store_in(Class::Ordinary, id, stored, raw, kind, dedup)
+        self.store_in(Class::Ordinary, id, stored, raw, kind, dedup, false)
     }
 
     /// Adds stored bytes to the open pack of `class`, or to a sealed pack of
-    /// its own for a large object. A full pack is uploaded here, with no lock
-    /// held. The error of that upload is the error of this call, but the
-    /// object stays and the pack waits for the next `flush`.
+    /// its own for a large object. Only foreground puts may hand off
+    /// multi-object packs. Background errors go through the flush fence.
+    #[allow(clippy::too_many_arguments, reason = "object location and upload policy")]
     fn store_in(
         &self,
         class: Class,
@@ -1806,6 +1883,7 @@ impl Writer {
         raw: u32,
         kind: u8,
         dedup: bool,
+        handoff: bool,
     ) -> Result<()> {
         let t = &self.store.t;
         let limit = match class {
@@ -1895,7 +1973,18 @@ impl Writer {
                     drop(opens);
                     return job.map_or(Ok(()), |j| self.upload(j));
                 }
-                job = Some(self.detach(open, &mut fl));
+                let mut sealed = self.detach(open, &mut fl);
+                // Reuse the existing flight sequence, error latch, panic
+                // recovery and flush fence. The additional lease also covers
+                // a retry copy with a fresh origin after an ambiguous PUT.
+                job = if t.background_uploads && handoff
+                    && let Some(charge) = crate::tasks::upload(sealed.data.capacity().saturating_add(sealed.data.len()))
+                {
+                    sealed._charge = Some(charge);
+                    self.uploads.give(sealed, &mut fl)
+                } else {
+                    Some(sealed)
+                };
             }
             // A slot is free, or the pack is not full: the wait has ended.
             drop(waiting.take());
@@ -1950,6 +2039,7 @@ impl Writer {
         };
         pack::seal(&mut data, &entries, origin);
         let job = Job {
+            _charge: None,
             seq: fl.next,
             num: Some(num),
             data: Arc::new(data),
@@ -1974,6 +2064,7 @@ impl Writer {
         let s = fl.packs.iter_mut().find(|s| !s.busy && want(s))?;
         s.busy = true;
         Some(Job {
+            _charge: None,
             seq: s.seq,
             num: s.num,
             data: s.data.clone(),
@@ -3017,7 +3108,7 @@ impl Core {
         Some(pack)
     }
 
-    /// The loop of an upload thread: it takes a queued large pack, uploads
+    /// The loop of an upload thread: it takes a queued pack, uploads
     /// it, and waits for the next one, until the writer stops the threads.
     fn serve(&self) {
         loop {

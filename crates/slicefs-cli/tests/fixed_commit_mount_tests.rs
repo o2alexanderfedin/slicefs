@@ -2,8 +2,8 @@
 //!
 //! - R-7: the file system of such a mount gives the kernel a long entry and
 //!   attribute TTL (`FIXED_TTL`), opens files with `FOPEN_KEEP_CACHE` and
-//!   directories with `FOPEN_CACHE_DIR`. A branch mount and a following mount
-//!   keep today's TTL and flags.
+//!   directories with `FOPEN_CACHE_DIR`. A read-only branch with no polls
+//!   keeps file pages alone. A polling branch still uses direct I/O.
 //! - D-7 (49-OWNER-DECISIONS): on S3 the open of the mount makes exactly one
 //!   GET of the snapshot object and no GET of a pack table. The other requests
 //!   (header, tag record, hold lease) are counted and printed on their own.
@@ -151,7 +151,7 @@ fn records(store: &Path) -> BTreeMap<String, u64> {
 /// R-7, T-49-19: a mount of a tag and a mount of a pin give the kernel
 /// `FIXED_TTL` and the cache flags. A writable branch mount and a read-only
 /// branch mount (following or not) keep the TTL of 1 s (or the follow
-/// interval) and today's flags.
+/// interval). Only a read-only view without polls keeps file pages.
 #[test]
 fn a_fixed_mount_has_the_long_ttl() {
     let app = common::app(None);
@@ -187,7 +187,8 @@ fn a_fixed_mount_has_the_long_ttl() {
     let started = start(&app, &store, &args, None).unwrap();
     assert!(!started.fs.is_fixed());
     assert_eq!(started.fs.ttl(), SHORT_TTL);
-    assert_eq!(started.fs.open_flags(), FopenFlags::empty());
+    assert!(started.follower().is_none());
+    assert_eq!(started.fs.open_flags(), keep);
     assert_eq!(started.fs.opendir_flags(), FopenFlags::empty());
     started.stop();
 

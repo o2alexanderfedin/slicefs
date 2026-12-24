@@ -97,6 +97,12 @@ impl Enc {
     fn u64(&mut self, v: u64) { self.0.extend_from_slice(&v.to_le_bytes()); }
     fn i64(&mut self, v: i64) { self.0.extend_from_slice(&v.to_le_bytes()); }
     fn bytes(&mut self, v: &[u8]) { self.u32(v.len() as u32); self.0.extend_from_slice(v); }
+    fn write(&mut self, ino: u64, offset: u64, data: &[u8]) {
+        self.u8(12);
+        self.u64(ino);
+        self.u64(offset);
+        self.bytes(data);
+    }
     fn str(&mut self, v: &str) { self.bytes(v.as_bytes()); }
     fn time(&mut self, v: (i64, u32)) { self.i64(v.0); self.u32(v.1); }
     fn opt_u32(&mut self, v: Option<u32>) { match v { Some(x) => { self.u8(1); self.u32(x) } None => self.u8(0) } }
@@ -124,6 +130,15 @@ impl<'a> Dec<'a> {
     fn opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<Option<T>> {
         match self.u8()? { 0 => Some(None), 1 => Some(Some(f(self)?)), _ => None }
     }
+}
+
+/// Encode directly from the request buffer while the inode is locked.
+pub(crate) fn encode_write(time: (i64, u32), ino: u64, offset: u64, data: &[u8]) -> Vec<u8> {
+    // Timestamp, tag, inode, offset and byte count precede the payload.
+    let mut e = Enc(Vec::with_capacity(12 + 1 + 8 + 8 + 4 + data.len()));
+    e.time(time);
+    e.write(ino, offset, data);
+    e.0
 }
 
 impl Record {
@@ -154,7 +169,7 @@ impl Record {
             }
             Op::Setxattr { ino, name, value } => { e.u8(10); e.u64(*ino); e.str(name); e.bytes(value); }
             Op::Removexattr { ino, name } => { e.u8(11); e.u64(*ino); e.str(name); }
-            Op::Write { ino, offset, data } => { e.u8(12); e.u64(*ino); e.u64(*offset); e.bytes(data); }
+            Op::Write { ino, offset, data } => { e.write(*ino, *offset, data); }
             Op::Truncate { ino } => { e.u8(13); e.u64(*ino); }
             Op::Release { ino } => { e.u8(14); e.u64(*ino); }
             Op::Flush { ino } => { e.u8(15); e.u64(*ino); }
@@ -432,6 +447,18 @@ impl<'a> Replayer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_write_matches_replay_format() {
+        for data in [vec![], vec![0, 255, 1], vec![42; 131072]] {
+            let time = (-2, 123);
+            let offset = 1u64 << 40;
+            let bytes = encode_write(time, 17, offset, &data);
+            let record = Record { time, op: Op::Write { ino: 17, offset, data } };
+            assert_eq!(bytes, record.encode());
+            assert_eq!(Record::decode(&bytes), Some(record));
+        }
+    }
 
     #[test]
     fn every_op_round_trips_through_the_encoding() {

@@ -303,6 +303,26 @@ impl FileWriter {
         while self.held > 0 && (all || self.held >= max) {
             let want = self.held.min(max);
             let first = self.blocks.front().map_or(0, |b| b.len() - self.head);
+            if first >= 128 << 10 && max <= 256 << 10 && storage_engine::tasks::enabled() {
+                // Only complete FastCDC windows from one immutable block.
+                // Cross-block and final short windows keep the serial path.
+                let block = &self.blocks[0];
+                let mut at = self.head;
+                let mut ranges = Vec::with_capacity(32);
+                while ranges.len() < 32 && at + max <= block.len() && at + max - self.head <= 512 << 10 {
+                    let n = profile.first_len(&block[at..at + max]);
+                    ranges.push(at..at + n);
+                    at += n;
+                }
+                if ranges.len() >= 2 {
+                    let ids = store.put_chunks(block.clone(), &ranges)?;
+                    for (id, r) in ids.into_iter().zip(ranges) {
+                        self.consume(r.len());
+                        self.push(store, 0, Entry { id, len: r.len() as u64 })?;
+                    }
+                    continue;
+                }
+            }
             let (id, n) = if first >= want {
                 // The window is in the first block: no copy.
                 let win = &self.blocks[0][self.head..self.head + want];

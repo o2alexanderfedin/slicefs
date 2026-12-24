@@ -1,37 +1,33 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.9
-milestone_name: Release v2.8 and two operator fixes
-current_phase_name: defining requirements
+milestone: v2.10
+milestone_name: Writes do not fail under load
 status: planning
-stopped_at: "Completed 65-01-PLAN.md (prep: version, notes, gates; tsan failed once, #761)"
-last_updated: "2026-12-22T17:21:38.659Z"
-last_activity: 2026-12-22
-last_activity_desc: Milestone v2.9 started
-state_head: f2d84126d0032aae9ec886100a548c7ba1ca56b5
+last_updated: "2026-12-23T06:58:33.228Z"
+last_activity: 2026-12-23
 progress:
-  total_phases: 4
-  completed_phases: 2
-  total_plans: 5
-  completed_plans: 5
-  percent: 50
+  total_phases: 7
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-18)
+See: .planning/PROJECT.md (updated 2026-12-23)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Planning the next milestone (v2.8 complete 2026-12-22, not released yet)
+**Current focus:** Phase 67 - Evidence, counters and red tests (milestone v2.10 Writes do not fail under load; roadmap made 2026-12-23, Phases 67-73; v2.9 is complete and `v2.8.0` is published; the LRU snapshot page cache is in `develop` for the next release)
 
 ## Current Position
 
-Phase: Not started (defining requirements)
+Phase: 67 of 73 (Evidence, counters and red tests)
 Plan: —
-Status: Defining requirements
-Last activity: 2026-12-22 — Milestone v2.9 started
+Status: Ready to plan
+Last activity: 2026-12-23 — Roadmap for v2.10 created (Phases 67-73, 23/23 requirements mapped)
 
 
 ## Performance Metrics
@@ -305,6 +301,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 64]: 64-02: mount.unmount_limit (file/env, no flag) is a value of the whole store; a later mount with another limit is refused
 - [Phase 64]: 64-02: the stop thread of stop_all waits poll by poll, so a test clock cannot run past the last report (Linux flake fix)
 - [Phase 64]: The FUSE-T unmount watcher takes a volume as gone only when sysctl vfs.generic.vfsidlist no longer has its fsid: getfsstat hides a mount while a failed unmount of a busy volume runs
+- [Phase 66]: 66-01: SnapFile PageCache is LRU with its own slab list in snap_file.rs (not shared with index::PageCache); a second put of a kept offset replaces the page and counts its bytes once
 
 ### Pending Todos
 
@@ -344,6 +341,7 @@ None.
 - Phase 42.1 inserted after Phase 42: Owner request 2026-12-07: DI/IoC composition root in main (Config from clap+env+TOML --config, App owns shared services, one store-open factory, commands take &App, delete global select state); ADR 0002 first, sliced PRs with CI and crash gate
 - v2.6 roadmap: 8 phases (44-51) is above the standard band of 4-6. The owner order is serial and fixed, and each step is a different kind of work: engine fixes, test clock, new test suite, GC and index, remote layout, release. The remote layout (8 requirements) is two phases, split at the OBJ-08 decision gate (the owner allowed one or two). If fewer phases are wanted, the folds are 45+46 (virtual time and the in-process suite), 48+49 (remote layout) and 50+51 (release); the fold of 50+51 puts the owner inputs of REL-06 on the whole release. DOCF-01 (#398) sits in Phase 50, before the release and next to the README and man page that the archives carry.
 - v2.8 roadmap: 6 phases (57-62), the top of the standard band of 4-6. The owner order is fixed: #709, then #160 and #164, then #92, then #110. #160 and #164 are two phases because GUIDE-04 documents `slicefs report` (RPT-01) and the check of `commands.md` needs the command to exist; the possible fold is 58+59 (8 requirements). #92 is split in two as the owner allowed: Phase 60 (sessions, gate, log, lock) ends with a guard (no GC while more than one root is mounted) so that it is a safe stop, and Phase 61 holds the GC cut, crash replay, unmount and signals, and `root list`. #110 is a phase of 2 requirements because it touches only a benchmark and a design doc; it is independent and can run in parallel with any phase. Research is likely needed for Phases 57, 60 and 61.
+- v2.10 roadmap: 7 phases (67-73), above the standard band of 4-6. The research build order is kept: evidence (67), `Stall` primitive (68), patient waiters (69), engine slot wait #734 (70), release, replay and commit #422 (71), step fallback #655 (72), close #170 and docs (73). Each requirement category (EVID, STALL, WAIT, ENG, REL, STEP, DOC) is one phase, so each phase has one kind of change and its own virtual-time tests. Possible fold: 68+69 (the primitive has no user-visible effect until the waiters use it; the fold gives 6 phases and 7 requirements in one phase). Phase 72 depends on 67 and 69 only and can run in parallel with 70 and 71. STEP-02 is in 72 because the fallback counter has nothing to count before the fallback exists. STALL-01 ("the only time rule") is built in 68 and checked as a whole in 73. The fix for a ZERO manifest digest, if EVID-04 proves it, has no requirement ID; it is a conditional item of 71. COND-01 (`CreditGate`) is a conditional item of 73 and is not counted in the 23. Research flags: Phase 67 (the S7 run and the split of `finish_inner`; the cause of the 45.6 s commit is unknown), Phase 70 (check `storage/shared.rs` and `storage-s3/shared.rs` for a hidden wait that the stall rule would hide; progress is a whole pack), Phase 71 (release retry shape, park or loop; whole-commit retry after a made cut needs proof in the crash suite), Phase 72 (spike first: a locked step against a single-publisher token; if the locked step blocks a reader of the same file or a queued commit beyond the stall limit, use the token plus a flush exclusion), Phase 73 (a design review of `CreditGate` only if it is built). Phases 68 and 69 need no research.
 
 ## Deferred Items
 
@@ -398,11 +396,11 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-22T17:21:37.980Z
-Stopped at: Completed 65-01-PLAN.md (prep: version, notes, gates; tsan failed once, #761)
+Last session: 2026-12-23
+Stopped at: Roadmap for v2.10 created (Phases 67-73); no phase planned yet
 Resume file: None
 
 ## Operator Next Steps
 
 
-- Start the next milestone with /gsd-new-milestone
+- Plan Phase 67 with /gsd-plan-phase 67 (first phase of milestone v2.10; the S7 run on current code is its research)

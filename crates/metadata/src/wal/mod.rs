@@ -78,14 +78,10 @@ pub enum WalEntry {
 
 impl WalEntry {
     /// The bytes of the journal record: the type, then the payload.
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let (kind, payload): (u8, &[u8]) = match self {
-            WalEntry::Op { bytes } => (REC_OP, bytes),
-        };
-        let mut out = Vec::with_capacity(1 + payload.len());
-        out.push(kind);
-        out.extend_from_slice(payload);
-        out
+    pub(crate) fn encode(&self) -> storage_engine::BranchRecord {
+        match self {
+            WalEntry::Op { bytes } => storage_engine::BranchRecord::new(&[REC_OP], bytes),
+        }
     }
 }
 
@@ -351,7 +347,7 @@ mod tests {
     #[test]
     fn a_record_round_trips_and_a_bad_one_is_refused() {
         let bytes = WalEntry::Op { bytes: vec![1, 2, 3] }.encode();
-        assert_eq!(decode_record(&bytes).unwrap(), Record::Op(&[1, 2, 3]));
+        assert_eq!(decode_record(bytes.payload()).unwrap(), Record::Op(&[1, 2, 3]));
         assert!(decode_record(&[]).is_err());
         assert!(decode_record(&[0x77, 1]).is_err(), "an unknown type is refused, not skipped");
         // The record types 0x05 and 0x06 were RefPut and RefDel: they are

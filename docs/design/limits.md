@@ -4,7 +4,7 @@ This page lists the size and count limits of a SliceFS store and the code
 that sets each one. It is the design source for the user page
 [docs/user/limits.md](../user/limits.md).
 
-Status: the numbers are true for store format 11. The four metadata maps are
+Status: implementation and format-11 bounds, not measured maximum capacities. The four metadata maps are
 prolly trees, and none of them is held whole in RAM. Each ref is one engine
 record (see [refs.md](refs.md)).
 
@@ -12,17 +12,18 @@ record (see [refs.md](refs.md)).
 
 | Item | Limit | Set by |
 | --- | --- | --- |
-| Size of one file | 1 TiB (2^40 bytes); a larger write or truncate fails with `EFBIG` | `MAX_FILE_SIZE` in `crates/slicefs/src/filesystem.rs` |
-| Inodes created in one store | 2^64 (inode numbers are `u64`, only go up, never reused) | `InodeAlloc` in `crates/metadata/src/inode_alloc.rs` |
-| Files and directories in one store (design target) | 1,000,000,000 or more, no map whole in RAM | `docs/design/store-format.md`, "Metadata maps" |
-| Entries in one directory | no limit (one tree entry per name) | `dir_data` key grammar |
+| Size of one file | 1 TiB (2^40 bytes) for writes/truncates through a mount; larger requests fail with `EFBIG`. On-disk size is u64 (2^64−1 bytes addressable); seed/import do not apply the mount cap. | `MAX_FILE_SIZE` in `crates/slicefs/src/filesystem.rs` |
+| Inodes allocated in a fresh tree lineage | 2^64−3 normal allocations before exhausting the next-ID field (`u64`, starts at 2, never reused by that allocator); overflow is not guarded | `InodeAlloc` in `crates/metadata/src/inode_alloc.rs` |
+| Files and directories (design target, not qualified capacity) | 1,000,000,000 or more, no map whole in RAM | `docs/design/store-format.md`, "Metadata maps" |
+| Entries in one directory | No separate fixed entry cap for ordinary names; subject to inode and tree count bounds | `dir_data` key grammar |
+| Immediate subdirectories | 2^32−3 with exact u32 nlink (starts at 2); current arithmetic can overflow | `crates/metadata/src/inode.rs` and `crates/slicefs/src/filesystem.rs` |
 | Length of one name | 1 to 255 bytes; bytes, UTF-8 or not; no 0 byte, no `/`, not `.` or `..` | `NAME_MAX` and `check_name_bytes` in `crates/metadata/src/store.rs` |
 | New names on a writable mount | UTF-8 only; a name that is not UTF-8 gives `EINVAL` (#555) | `write_name` in `crates/slicefs/src/handlers.rs` |
 | Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs/src/filesystem.rs` |
 | Mounts of one store on one machine | 1 store process, at most 64 mounts in it; 1 writable mount of each branch; a `--read-only` mount with no store process and a mount of a store that this release can only read run in their own process | `ctl/mounted.lock` (`crates/slicefs/src/ctl.rs`) and `MAX_ROOTS` (`crates/slicefs/src/store_host.rs`); the store lock (`lock_read_mount` in `crates/slicefs/src/header.rs`) |
 | Writers of one branch | 1 at a time, on all machines | the lease in the branch record (`crates/storage-engine/src/record.rs`) |
 | Refs per store (branches, tags, pins, temp branches) | no limit in the code; `root list` and `pin list` keep every ref in RAM | `RefMap::list` in `crates/metadata/src/names.rs` |
-| Name of a ref | 255 bytes, and 240 bytes when it is encoded as a key | `MAX_NAME` in `crates/metadata/src/names.rs`, `MAX_KEY` in `crates/storage/src/shared.rs` |
+| Name of a ref | 255 UTF-8 bytes; branch/tag backend keys also at most 240 encoded bytes (including any internal prefix); pin display names live in the ref note | `MAX_NAME` in `crates/metadata/src/names.rs`, `MAX_KEY` in `crates/storage/src/shared.rs` |
 | Note of a ref | 8,192 bytes; 64 properties, a key of 64 bytes, a value of 1,024 bytes | `MAX_NOTE`, `MAX_PROPS`, `MAX_PROP_KEY`, `MAX_PROP_VALUE` in `crates/metadata/src/names.rs` |
 | End time of a ref (`--ttl`) | 3,650 days | `MAX_TTL_SECS` in `crates/metadata/src/names.rs` |
 | Commit message | 64 KiB | `MAX_MESSAGE` in `crates/metadata/src/commit.rs` |
@@ -47,10 +48,13 @@ record (see [refs.md](refs.md)).
 
 ## Files
 
-- A file can be at most 1 TiB. The limit is checked before a write or a
+- A mounted write or truncate can extend a file to at most 1 TiB. The limit is checked before a write or a
   truncate: `offset + length` must fit in `u64` and be at most
   `MAX_FILE_SIZE`, else the call fails with `EFBIG`. A Kani proof covers the
-  check on all inputs.
+  check on all inputs. This is not the theoretical format limit: file size
+  and manifest lengths are u64 (2^64−1 bytes); signed platform offsets can
+  impose lower limits, e.g. 2^63−1 on 64-bit Linux. See issues [#673](https://github.com/o2alexanderfedin/slicefs/issues/673)
+  and [#676](https://github.com/o2alexanderfedin/slicefs/issues/676).
 - The content of a file is cut into chunks with FastCDC (default 4/8/32 KiB:
   minimum, average, maximum). The chunk list of a file is a content-cut tree,
   so the daemon memory per file stays bounded at any file size (#98).
@@ -61,19 +65,31 @@ record (see [refs.md](refs.md)).
 
 ## Files and directories in a store
 
-- Inode numbers are `u64`. The allocator only goes up and never reuses a
-  number, so a store can create about 1.8 x 10^19 inodes in its life.
+- Inode numbers and the next allocator value are `u64`. The allocator starts
+  at 2 and its next value lives in the tree root record. Distinct branches
+  can use overlapping inode numbers; this is not a store-wide lifetime
+  quota. Reserving 0 and the root inode 1, and retaining a representable
+  next-ID field, gives 2^64−3 normal allocations from a fresh tree lineage.
+  Deleted IDs are not recycled by this allocator; exhaustion is not yet
+  handled safely ([#467](https://github.com/o2alexanderfedin/slicefs/issues/467)).
+  Hard links do not allocate another inode.
 - The design target is 1,000,000,000 files and directories or more in one
-  store. No operation loads a whole metadata map into RAM: not mount, not
+  store; this is not a measured maximum ([#677](https://github.com/o2alexanderfedin/slicefs/issues/677)). No operation loads a whole metadata map into RAM: not mount, not
   stats, not GC, not scrub. Counts come from the counts in the internal tree
   entries or from the root record.
 - At 1,000,000,000 entries the prolly trees are 4 to 5 levels high (layout a,
   L = 8,192, NODE_MAX = 16 KiB). A change of one entry reads and writes about
   one path of nodes per changed tree.
 - Directory entries are stored by name: the key is the directory inode
-  number and the entry name. One directory can have any number of entries,
-  and one change in a directory touches one path of nodes. `.` and `..` are
-  stored as entries. Readdir is a range scan in name byte order.
+  number and the entry name. There is no separate fixed entry quota for
+  ordinary file names, but inode IDs and the tree's entry counts remain
+  bounded. One change in a directory touches one path of nodes. `.` and
+  `..` are stored as entries. The exact 32-bit directory link count starts
+  at 2 and grows by one per immediate subdirectory, so its arithmetic
+  boundary is 2^32−3 subdirectories (ordinary files do not increase it).
+  Current unchecked arithmetic does not cleanly enforce that boundary;
+  see [#670](https://github.com/o2alexanderfedin/slicefs/issues/670).
+  Readdir is a range scan in name byte order.
 - **Readdir in pages:** each open directory handle keeps a resume cursor: the
   offset and the name of each entry of its last reply. The next readdir at
   one of those offsets resumes the range scan after that name. So a full
@@ -122,12 +138,13 @@ and the collector is in [storage-many-writers.md](storage-many-writers.md).
   machine that holds the store lock (a mount of a store that this release
   can only read, or `rehash`). If the check finds one, the round stops at its
   next safe point, and the store stays whole.
-- **Stored once after the commit.** The writers of the roots of one
-  store in one process find the packs of each other in the store (the sibling
-  lookup of the store engine). A pack that is still in the memory of a
-  writer gives no hit. An `fsync` syncs only the write log. It puts no data
-  into a pack. Thus a file that two roots write before the first root
-  commits it can be stored two times. The collector removes the copy later.
+- **Sibling deduplication.** The writers of roots in one store process
+  find each other's stored packs (the sibling lookup of the engine). A pack
+  still buffered by a writer gives no hit. An `fsync` can flush dirty
+  streamed content and manifests, then sync the branch's log, but it does
+  not publish the branch head. Two writers can store duplicate content
+  before the other pack is discoverable. The collector can remove the extra
+  copy later.
 - **One writer of a branch on all machines.** The lease of the writer is in
   the branch record. A second writer of the same branch gets `BranchBusy`.
   Two branches share no value, so their writers on other machines never wait

@@ -37,7 +37,7 @@ slicefs store create [OPTIONS] <STORE>
 The store gets three settings. These settings are fixed for the life of the store:
 
 - `--hash NAME` sets the hash of the object IDs: `blake3-256` (the default) or `sha256`.
-- `--chunk-profile MIN/AVG/MAX` sets the FastCDC chunk sizes (the sizes of the content-defined chunks) in KiB. Each value is a power of two, and `MAX` is at most 16384 (16 MiB). The default is `4/8/32`. Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A profile with a MIN of 1024 or more gives one object for each chunk. Such a store has about one object for each such chunk. Thus it has many more objects than a store with the default profile for the same data.
+- `--chunk-profile MIN/AVG/MAX` sets the FastCDC chunk sizes (the sizes of the content-defined chunks) in KiB. Each value is a power of two, with `MIN < AVG < MAX`, and `MAX` is at most 16384 (16 MiB). The default is `4/8/32`. Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A profile with a MIN of 1024 or more gives one object for each chunk. Such a store has about one object for each such chunk. Thus it has many more objects than a store with the default profile for the same data.
 - `--boundary-salt random|HEX` sets a salt for the cut points of the metadata trees: `random`, or 64 lowercase hex digits. The default is no salt.
 
 To change the hash or the chunk profile later, copy the store with [`slicefs rehash`](#copy-a-store-slicefs-rehash).
@@ -80,7 +80,7 @@ slicefs root clone ./store src-1 --name main
 slicefs mount --store ./store --root main ./mnt
 ```
 
-`seed` makes only a tag, and never a branch. Only `slicefs root create` and `slicefs root clone` make a branch (`root clone` makes a branch by default, and `root clone --kind tag` makes a tag). The global option `--branch` has no effect on `seed`. See [roots.md](roots.md).
+`seed` makes only a tag, and never a branch. To make a branch explicitly, use `slicefs root create`, `slicefs root clone` (branch by default) or `slicefs root keep` on a temporary branch. A writable mount can also create the absent host branch. `root clone --kind tag` makes a tag. The global option `--branch` has no effect on `seed`. See [roots.md](roots.md).
 
 ### Run the same seed again
 
@@ -151,7 +151,7 @@ The command stays in the foreground until the unmount. It does these steps:
 4. It opens the branch and takes the writer lease of the branch (see [refs-overview.md](refs-overview.md#writer-leases)). If a crash left requests in the journal of the branch, the mount replays them and commits them.
 5. It prints `SliceFS mounted at <mountpoint>`. On macOS, this line also gives the backend and the FUSE-T version.
 
-A SIGTERM, a SIGINT (Ctrl+C) or a SIGHUP to the mount process unmounts the mount cleanly. A clean unmount makes a last commit and gives the lease back. Then the command prints `SliceFS unmounted.` and stops. A signal to the store process (the first mount of the store) unmounts every mount of the store on this machine in the same way. Each mount has 5 s to unmount (the key `mount.unmount_limit`). A mount that does not unmount in that time is stopped, and it still gets its last commit. The programs with open files in that mount get I/O errors. A signal to a later `slicefs mount` ends only the mount of that command.
+A SIGTERM, a SIGINT (Ctrl+C) or a SIGHUP to the mount process requests a clean unmount. A clean unmount makes a last commit and gives the lease back. Then the command prints `SliceFS unmounted.` and stops. A signal to the store process (the first mount of the store) unmounts every mount of the store on this machine in the same way. Each mount has 5 s to unmount (the key `mount.unmount_limit`). After that wait SliceFS attempts forced teardown and the final commit; this is not a deadline for the commit itself. A busy macOS FSKit mount can remain mounted after the processes exit ([#786](https://github.com/o2alexanderfedin/slicefs/issues/786)); see [config.md](config.md). Programs using a stopped mount get I/O errors. A signal to a later `slicefs mount` ends only the mount of that command.
 
 The most used options:
 
@@ -256,7 +256,7 @@ If the run replayed a write log, the line `The source store was not changed.` is
 ## Free space and check a store
 
 - `slicefs gc <STORE>` deletes the refs whose end time is over and frees the packs that no ref and no lease uses. See [Space and cleanup](roots.md#space-and-cleanup).
-- `slicefs scrub <STORE>` reads each stored object and lists the files that a bad object damages. See [scrub.md](scrub.md).
+- `slicefs scrub <STORE>` checks objects reachable from the live root and current refs and lists affected files. It is not a scan of every stored copy. See [scrub.md](scrub.md).
 
 ## S3 stores
 
@@ -265,7 +265,7 @@ A store can be in an S3 bucket: give `s3://BUCKET/PREFIX` (or `s3://BUCKET`) in 
 - The S3 code is in the cargo feature `s3`. The release binaries have it. A build without it refuses an S3 store: `s3:// stores need the s3 feature: build slicefs with --features s3`.
 - An S3 store needs `--local-dir DIR`, else the command stops: `an s3:// store needs --local-dir DIR: the write log and the temporary files of this machine are kept there`. The journals and the temporary files go into a folder of that store in `DIR`. The `ctl/` folder of a mount goes into the run folder of the user (the key `run_dir`, see [config.md](config.md)).
 - The login is the standard login of AWS: the variables `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, and so on. SliceFS never takes a key as an option.
-- The S3 server must support conditional writes (the headers `If-None-Match` and `If-Match`).
+- The S3 server must support conditional writes (the headers `If-None-Match` and `If-Match`). Freeing deleted ref names also requires safe version-conditional deletion (`DeleteObject` with `If-Match`); if the backend reports that this is unsupported, GC leaves the tombstones in place.
 
 The global options for S3 (each also has a configuration key, see [config.md](config.md)):
 

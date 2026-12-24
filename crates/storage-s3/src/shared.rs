@@ -237,7 +237,14 @@ impl SharedPacks for S3Store {
     }
 
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> Result<usize> {
-        self.read_object("read", &self.shared_pack(name), off, buf)
+        let key = self.shared_pack(name);
+        if storage_engine::tasks::enabled() && off < name.len && !buf.is_empty() {
+            return self.windows.read(name, off, buf, |start, out| {
+                let len = (name.len - start).min(out.len() as u64) as usize;
+                self.read_object("read", &key, start, &mut out[..len])
+            });
+        }
+        self.read_object("read", &key, off, buf)
     }
 
     fn remove(&self, names: &[PackName]) -> Result<()> {
