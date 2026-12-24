@@ -2446,7 +2446,7 @@ impl SliceFsFilesystem {
         if matches!(g.file.write_mode, WriteMode::Streaming { .. }) && g.file.byte_count == 0 {
             // The empty-file rule (see `empty_rule`), in the hold.
             if !g.file.cas_committed && !self.meta.get_manifest(ino).is_ok_and(|m| !m.is_empty()) {
-                self.meta.set_manifest(ino, &[]).map_err(|_| libc::EIO)?;
+                self.meta.set_manifest(ino, &[]).map_err(manifest_err)?;
             }
             return Ok(());
         }
@@ -5029,7 +5029,7 @@ impl SliceFsFilesystem {
         // other chunks and whole nodes keep their IDs, and an extend pushes
         // zero chunks without a hash. Same key as a full write.
         if new_size == 0 {
-            self.meta.set_manifest(ino, &[]).map_err(|_| libc::EIO)?;
+            self.meta.set_manifest(ino, &[]).map_err(manifest_err)?;
         } else {
             let cs = &*self.content;
             let store_err = |e: std::io::Error| {
@@ -5051,7 +5051,7 @@ impl SliceFsFilesystem {
             if let Some(hook) = hook {
                 hook();
             }
-            self.meta.set_manifest(ino, &[new_digest]).map_err(|_| libc::EIO)?;
+            self.meta.set_manifest(ino, &[new_digest]).map_err(manifest_err)?;
         }
 
         // Update inode
@@ -5696,14 +5696,15 @@ impl SliceFsFilesystem {
         // before the parent's stripe: no stripe is held across content I/O.
         // If the create fails, the object is garbage for the GC.
         let content_digest = content::put_all(&self.content, target_bytes).map_err(|_| libc::EIO)?;
+        // The manifest page too, before the entry: a failed put (a busy
+        // store, #830) then leaves no entry with no manifest behind.
+        let digest = self.meta.prepare_manifest(&[content_digest]).map_err(manifest_err)?;
 
         // The inode, linked into the parent, with both stripes held.
         let (ino, _ns) = self.new_entry(parent_ino, link_name, at, &symlink_meta)?;
         self.touch_dir(parent_ino)?;
 
-        self.meta
-            .set_manifest(ino, &[content_digest])
-            .map_err(|_| libc::EIO)?;
+        self.meta.set_manifest_digest(ino, digest).map_err(|_| libc::EIO)?;
 
         // Update inode size to raw target length (uncompressed)
         let len = target_bytes.len() as u64;

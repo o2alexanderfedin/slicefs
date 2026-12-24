@@ -37,7 +37,7 @@ use slicefs_cli::pool::Progress;
 use slicefs_cli::request::{RequestScope, REQUEST_MAX};
 use slicefs_cli::retry::{retry_or_park, RetryPark};
 use slicefs_traits::metadata::MetadataStore;
-use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, WriteResult};
+use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, EntryResult, WriteResult};
 use storage::mem_shared::{MemShared, Switch};
 use slicefs_cli::retry::PAUSE_MIN;
 use storage_engine::{Clock, ManualClock};
@@ -537,6 +537,44 @@ fn a_busy_manifest_page_put_installs_no_zero_digest() {
     r.fs.meta().commit().expect("the commit after the busy page put");
     assert_eq!(r.fs.meta().manifest_digest(ino), digest, "the commit changed the manifest digest");
     read_back("after the commit");
+}
+
+/// A symlink create whose manifest-page put meets a busy store gives an I/O
+/// error and leaves no entry (#830, review of #831). The page is put before
+/// the entry is made, so a failed put has no side effect. When the store is
+/// free, the same symlink is made and reads back.
+///
+/// The target bytes are in the store before the disk is held (a put of the
+/// same bytes), so only the manifest page of the symlink is new, and its put
+/// is the busy one (as in `a_busy_manifest_page_put_installs_no_zero_digest`).
+/// A symlink has no busy retry: it fails with EIO, as a busy put of its
+/// target did before.
+#[test]
+fn a_busy_manifest_page_put_of_a_symlink_leaves_no_entry() {
+    let _dog = watchdog();
+    let r = rig_with(|t| t.pack_objects = 64);
+    let target = "a/target/of/the/symlink";
+    slicefs_cli::content::put_all(r.fs.content(), target.as_bytes()).expect("the put of the target before the disk is held");
+    let (made, took) = with_slow_disk(&r, || {
+        fill_to_the_cap(&r.fs);
+        let t0 = r.manual.now();
+        let _op = r.fs.gate_shared();
+        let made = h::handle_symlink(&r.fs, 1, "l", target, 501, 20);
+        (made, r.manual.now() - t0)
+    });
+    assert!(took >= STORE_WAIT, "the seam did not reach the page put: the symlink waited only {took:?} on the clock");
+    assert!(matches!(made, EntryResult::Error(libc::EIO)), "a busy page put did not fail the symlink with EIO: {made:?}");
+    let _op = r.fs.gate_shared();
+    assert!(matches!(h::handle_lookup(&r.fs, 1, "l"), EntryResult::Error(libc::ENOENT)), "the failed symlink left an entry");
+    // The store is free: the same symlink is made (no EEXIST) and reads back.
+    let ino = match h::handle_symlink(&r.fs, 1, "l", target, 501, 20) {
+        EntryResult::Ok(ino, _) => ino,
+        EntryResult::Error(e) => panic!("the symlink after the store was free: errno {e}"),
+    };
+    match h::handle_readlink(&r.fs, ino) {
+        DataResult::Ok(d) => assert_eq!(d, target.as_bytes()),
+        DataResult::Error(e) => panic!("readlink: errno {e}"),
+    }
 }
 
 // ── The park: a busy write does not keep its thread (Phase 44, CORR-04) ─────
