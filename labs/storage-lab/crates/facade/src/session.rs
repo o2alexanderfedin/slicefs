@@ -50,7 +50,7 @@
 use crate::error::Result;
 
 /// Receives a batch position and the bytes, if found.
-pub type ReadSink<'a> = dyn FnMut(usize, Option<&[u8]>) -> Result<()> + 'a;
+pub type ReadSink<'a> = &'a mut dyn FnMut(usize, Option<&[u8]>) -> Result<()>;
 use crate::types::{Epoch, Lsn, ObjId, Page, Source, Version};
 use crate::world::World;
 use std::sync::Arc;
@@ -259,7 +259,7 @@ pub trait Session: Send + Sync {
         &self,
         ids: &[ObjId],
         via: Exec,
-        sink: &mut ReadSink<'_>,
+        sink: ReadSink<'_>,
     ) -> Result<()>;
 
     /// Tells which objects exist. This does not pin an object in a GC.

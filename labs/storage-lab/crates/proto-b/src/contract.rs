@@ -13,7 +13,7 @@
 use lab_facade::{Epoch, Lsn, ObjId, Page, Result, Verdict, Version};
 
 /// Receives a batch position and the bytes, if found.
-pub type ReadSink<'a> = dyn FnMut(usize, Option<&[u8]>) -> Result<()> + 'a;
+pub type ReadSink<'a> = &'a mut dyn FnMut(usize, Option<&[u8]>) -> Result<()>;
 use std::sync::Arc;
 
 /// The kind of a pack blob.
@@ -88,7 +88,7 @@ pub trait BlobStore: Send + Sync {
     fn read_ranges(
         &self,
         reqs: &[Range],
-        sink: &mut ReadSink<'_>,
+        sink: ReadSink<'_>,
     ) -> Result<()>;
     /// The length of each blob, or `None`.
     fn lens(&self, ids: &[BlobId], out: &mut Vec<Option<u64>>) -> Result<()>;
