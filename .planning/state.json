@@ -6,12 +6,12 @@
     {
       "number": "67",
       "name": "Evidence, counters and red tests",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "68",
       "name": "Stall primitive and progress sources",
-      "status": "pending"
+      "status": "in_progress"
     },
     {
       "number": "69",
@@ -41,8 +41,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 1 of 7 · 0% · executing"
+    "label": "Advance to the next step (plan phase 68)",
+    "reason": "Phase 2 of 7 — needs a plan"
   },
-  "updated_at": "2026-12-24T21:45:12.660Z"
+  "updated_at": "2026-12-24T23:33:18.499Z"
 }
