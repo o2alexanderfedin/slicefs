@@ -930,13 +930,22 @@ fn a_writer_waits_for_a_step_while_it_makes_progress() {
         fs.test_set_push_hook(None);
         (a, b, r)
     };
+    // EVID-01: deltas, not totals; the counters are the ones of the `App`.
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
     let (a, b, r) = run(&fs, 64 * KIB, true);
     assert_eq!(r, Ok(b.len() as u32), "the writer waits while the step makes progress");
+    assert_eq!(counters.snapshot(), before, "a wait with progress counts no busy source");
     assert!(manual.now() >= ROUND * ROUNDS as u32, "the step did not run on the manual clock: {:?}", manual.now());
     put(&mut model, 64 * KIB, &a);
     put(&mut model, 128 * KIB, &b);
     let (a, _, r) = run(&fs, 192 * KIB, false);
     assert_eq!(r, Err(libc::EIO), "a step with no progress for a slice gives EIO");
+    assert_eq!(
+        counters.snapshot(),
+        storage_engine::BusySnapshot { step_wait: before.step_wait + 1, ..before },
+        "one exit for no progress counts one step_wait, and no request_deadline"
+    );
     put(&mut model, 192 * KIB, &a);
     assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content with the handles open");
     fs.test_release(ino, other).unwrap();

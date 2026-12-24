@@ -709,6 +709,9 @@ impl CellGuard<'_> {
     /// ends with EIO at the request deadline, and each slice is cut to the
     /// time left: a second wait in the same request does not restart the
     /// clock. The caller checks `retired` and the mode again after it.
+    /// An exit at the request deadline counts `request_deadline`; an exit
+    /// for no progress or `STEP_WAIT_MAX` counts `step_wait`. The deadline
+    /// check comes first, so one exit counts one of them.
     fn wait_step(&mut self) -> Result<(), i32> {
         // The clock of the request deadline, else the clock of the file
         // system (in a mount they are the same).
@@ -719,6 +722,7 @@ impl CellGuard<'_> {
         let mut since: Option<(Arc<AtomicU64>, Duration)> = None;
         while let Some(token) = self.stepping.clone() {
             if crate::request::expired() {
+                ctl.busy_sources.request_deadline.fetch_add(1, Ordering::Relaxed);
                 return Err(libc::EIO);
             }
             let slice = crate::request::clamp(self.step_wait);
@@ -736,9 +740,11 @@ impl CellGuard<'_> {
                 crate::pool::tick();
             }
             if crate::request::expired() {
+                ctl.busy_sources.request_deadline.fetch_add(1, Ordering::Relaxed);
                 return Err(libc::EIO);
             }
             if token.progress.load(Ordering::Relaxed) == seen || clock.now().saturating_sub(start) >= STEP_WAIT_MAX {
+                ctl.busy_sources.step_wait.fetch_add(1, Ordering::Relaxed);
                 return Err(libc::EIO);
             }
         }
@@ -6458,14 +6464,19 @@ mod tests {
         let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let mut g = fs.lock_cell(&cell);
         g.stepping = Some(StepToken::default());
+        let before = fs.busy_counters().snapshot();
+        let by = |n: u64| storage_engine::BusySnapshot { request_deadline: n, ..before };
         {
             let _scope = crate::request::RequestScope::enter(fs.clock(), Duration::ZERO);
             assert_eq!(g.wait_step(), Err(libc::EIO));
+            assert_eq!(fs.busy_counters().snapshot(), by(1), "one exit at the deadline counts one request_deadline");
             g.stepping = Some(StepToken::default());
             assert_eq!(g.wait_step(), Err(libc::EIO), "a new step token does not restart the clock");
+            assert_eq!(fs.busy_counters().snapshot(), by(2));
         }
         g.stepping = None;
         assert_eq!(g.wait_step(), Ok(()), "no step in flight: nothing to wait for");
+        assert_eq!(fs.busy_counters().snapshot(), by(2), "a wait with no step counts nothing");
     }
 
     /// A file system whose content store is on `clock`.
@@ -6486,6 +6497,7 @@ mod tests {
         let manual = storage_engine::ManualClock::new();
         let fs = fs_on(&dir, manual.clone());
         fs.test_set_step_wait(Duration::from_secs(3600));
+        let before = fs.busy_counters().snapshot();
         let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -6515,6 +6527,8 @@ mod tests {
             let r = rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at the deadline of the manual clock");
             assert_eq!(r, Err(libc::EIO));
         });
+        // The deadline check comes first: the exit counts request_deadline, not step_wait.
+        assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { request_deadline: 1, ..before });
     }
 
     /// With the gate held exclusive by another thread, a reader in a scope
