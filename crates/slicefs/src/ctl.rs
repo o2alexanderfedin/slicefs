@@ -1923,12 +1923,7 @@ pub(crate) fn send_within(places: &impl HostPlaces, store: &Path, op: Op, max_po
             return files_gone();
         }
         if max_polls.is_some_and(|max| polls >= max) {
-            // The server may have claimed the request just now: no error then.
-            match std::fs::remove_file(&req) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+            give_up_request(&req, &res)?;
             return Err(Box::new(NoAnswer(format!(
                 "the mount of {} did not answer request {} in {polls} polls of {} ms; the request file is removed",
                 store.display(),
@@ -1939,6 +1934,22 @@ pub(crate) fn send_within(places: &impl HostPlaces, store: &Path, op: Op, max_po
         polls += 1;
         std::thread::sleep(POLL);
     }
+}
+
+/// The end of a request that the client gives up: remove the request file if
+/// the server did not claim it (the server may have claimed it just now: no
+/// error then), and a reply that the server wrote after the last poll (the
+/// client reads no more). A reply that the server writes after this stays in
+/// `ctl/`; the next mount start removes it. The client does not wait for it.
+fn give_up_request(req: &Path, res: &Path) -> Result<(), Box<dyn Error>> {
+    match std::fs::remove_file(req) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    // Best effort: a missing file is the usual case; the reply is not needed.
+    let _ = std::fs::remove_file(res);
+    Ok(())
 }
 
 /// The answer type of [`send_within`].
@@ -2290,6 +2301,25 @@ mod tests {
         assert_eq!(v["op"], "stats");
         assert_eq!(serde_json::from_value::<Request>(v).unwrap().op, Op::Stats);
         drop(lock);
+    }
+
+    /// A client that gives up removes its unclaimed request and a reply that
+    /// came after its last poll; a missing file is no error; a claimed
+    /// request (`.running`) is left to the server (review W4).
+    #[test]
+    fn giving_up_removes_the_request_and_a_late_reply_of_its_own_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let (mine, other) = (id(1), id(2));
+        let (req, res) = (dir.join(format!("{mine}.req")), dir.join(format!("{mine}.res")));
+        std::fs::write(&req, b"x").unwrap();
+        std::fs::write(&res, b"x").unwrap();
+        std::fs::write(dir.join(format!("{other}.res")), b"x").unwrap();
+        std::fs::write(dir.join(format!("{mine}.running")), b"x").unwrap();
+        give_up_request(&req, &res).unwrap();
+        assert_eq!(listing(dir), vec![(format!("{mine}.running"), false), (format!("{other}.res"), false)], "only the running request of the server and the reply of another request stay");
+        // Nothing left to remove: no error.
+        give_up_request(&req, &res).unwrap();
     }
 
     /// PD-04: a handler that keeps the `Responder` answers later. The request
