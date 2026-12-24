@@ -187,12 +187,24 @@ fn flush_request(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u6
 /// Called after the flush has released the shared gate. Serialize like a
 /// timer commit, but keep the exclusive gate until publication so a busy
 /// writer cannot continuously invalidate the clean end of the journal.
-fn file_fence(fs: &SliceFsFilesystem) -> EmptyResult {
+fn file_fence(fs: &SliceFsFilesystem, ino: u64) -> EmptyResult {
     if let Some(log) = fs.checkpoint_log.as_ref().and_then(std::sync::Weak::upgrade) {
         if log.checkpoint_due() {
             return crate::pool::uninterruptible(|| {
+                let mut leader = match fs.checkpoint_batches.join(ino) {
+                    Ok(leader) => leader,
+                    Err(batch) => return if batch.wait() {
+                        EmptyResult::Ok
+                    } else {
+                        EmptyResult::Error(libc::EIO)
+                    },
+                };
+                let clock = fs.clock();
+                leader.gather(&*clock);
                 let _head = fs.hold_head();
                 let _all = fs.gate_exclusive();
+                leader.seal();
+                let start = clock.now();
                 if fs.is_shut_down() {
                     return EmptyResult::Error(libc::EIO);
                 }
@@ -203,7 +215,10 @@ fn file_fence(fs: &SliceFsFilesystem) -> EmptyResult {
                 // Clean after retirement. Otherwise fence any relogged tail
                 // and surface sticky errors exactly as in the ordinary path.
                 match fs.meta().flush_wal() {
-                    Ok(()) => EmptyResult::Ok,
+                    Ok(()) => {
+                        leader.complete(clock.now().saturating_sub(start));
+                        EmptyResult::Ok
+                    }
                     Err(_) => EmptyResult::Error(libc::EIO),
                 }
             });
@@ -229,7 +244,7 @@ fn fsync_request(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u6
             Box::new(move || serve(&fs, || flush_once(&fs, ino, fh)))
         },
         move |r| match r {
-            EmptyResult::Ok => match file_fence(&wal_fs) {
+            EmptyResult::Ok => match file_fence(&wal_fs, ino) {
                 EmptyResult::Ok => {
                     fuse_trace!("[{}][FUSE] fsync: EXIT ino={}, fh={} -> ok", ts(), ino, fh);
                     reply.ok();
@@ -292,6 +307,9 @@ struct WriteReq {
 /// attempt asks for its own budget admission (#174 IN-01): the answer of an
 /// earlier attempt can be 60 s old.
 fn write_job(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, w: WriteReq, data: &[u8], reply: ReplyWrite) {
+    if fs.checkpoint_log.is_some() {
+        fs.checkpoint_batches.writing(w.ino);
+    }
     // The deadline and the times of the slow-write line are on the clock of the mount.
     let clock = fs.clock();
     let _scope = RequestScope::enter(Arc::clone(&clock), REQUEST_MAX);
