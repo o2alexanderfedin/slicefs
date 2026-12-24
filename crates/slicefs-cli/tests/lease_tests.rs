@@ -12,7 +12,7 @@
 //! Every wait in this file has a limit, and a child that outlives its parent
 //! ends itself.
 
-mod common;
+pub mod common;
 
 use std::fs::File;
 use std::io::Write as _;
@@ -136,7 +136,7 @@ fn host() -> String {
 /// Creates `name`, writes `bytes`, and fsyncs. The fsync stores the data and
 /// makes the log durable. `Err` is the errno of the first call that failed.
 fn write_synced(fs: &slicefs_cli::filesystem::SliceFsFilesystem, name: &str, bytes: &[u8]) -> Result<(), i32> {
-    let (ino, fh) = match h::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match h::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         CreateResult::Error(e) => return Err(e),
     };
@@ -291,7 +291,7 @@ fn a_lost_lease_makes_writes_eio_and_keeps_reads() {
     assert_eq!(write_synced(&started.fs, "after.txt", &data(2, 200_000)), Err(libc::EIO));
     // A change that only reaches the write log is refused too, so it does not
     // look done and is then lost. A read-only open is not a change.
-    let created = h::handle_create(&started.fs, 1, "empty.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR);
+    let created = h::handle_create(&started.fs, 1, "empty.txt", 0o100_644, 0o022, (501, 20), libc::O_RDWR);
     assert!(matches!(created, CreateResult::Error(e) if e == libc::EIO), "{created:?}");
     let made = h::handle_mkdir(&started.fs, 1, "dir", 0o755, 0o022, 501, 20);
     assert!(matches!(made, h::EntryResult::Error(e) if e == libc::EIO), "{made:?}");

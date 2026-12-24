@@ -3,7 +3,7 @@
 //! write handle, one finalize at the last release. Requests go through the
 //! handlers, as the FUSE callbacks call them.
 
-mod common;
+pub mod common;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -22,7 +22,7 @@ fn new_fs(store: &Path) -> SliceFsFilesystem {
 }
 
 fn create(fs: &SliceFsFilesystem, parent: u64, name: &str) -> (u64, u64) {
-    match h::handle_create(fs, parent, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    match h::handle_create(fs, parent, name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     }

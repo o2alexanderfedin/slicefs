@@ -1336,7 +1336,7 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
     /// Calls `f` with each node id in order.
     pub fn each_node_id(&self, mut f: impl FnMut(&ObjectId)) -> Result<()> {
         let mut ids = self.node_ids();
-        while let Some(id) = ids.next()? {
+        while let Some(id) = ids.try_next()? {
             f(&id);
         }
         Ok(())
@@ -1457,8 +1457,7 @@ pub struct NodeIds<'a, R> {
 
 impl<R: Fn(u64, &mut [u8]) -> Result<()>> NodeIds<'_, R> {
     /// The next node id, or `None` at the end.
-    #[allow(clippy::should_implement_trait, reason = "a fallible cursor: next gives a Result, so it is not an Iterator")]
-    pub fn next(&mut self) -> Result<Option<ObjectId>> {
+    pub fn try_next(&mut self) -> Result<Option<ObjectId>> {
         Ok(self.r.advance(&mut self.c)?.map(|(id, _, _)| id))
     }
 }

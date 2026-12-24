@@ -2,7 +2,7 @@
 //! writes a new root. A lean writer puts the tree and publishes one tag with a
 //! snapshot object; no branch is made, and the old roots stay readable.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

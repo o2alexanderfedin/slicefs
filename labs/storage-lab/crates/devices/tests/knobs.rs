@@ -1,6 +1,6 @@
 //! Each knob on each program. A test here fails when its knob does nothing.
 
-mod common;
+pub mod common;
 
 use common::{Case, case};
 use lab_facade::*;

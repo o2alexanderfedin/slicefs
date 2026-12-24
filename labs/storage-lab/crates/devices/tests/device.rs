@@ -1,6 +1,6 @@
 //! Limits, order, use, memory, zones, power loss and counters.
 
-mod common;
+pub mod common;
 
 use common::*;
 use lab_devices::{DEVICE_INFO, DeviceMock};

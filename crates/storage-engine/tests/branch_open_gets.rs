@@ -49,7 +49,7 @@ fn open_for_root_create(p: &Packed, branch: &str) -> Counts {
 fn open_for_mount(p: &Packed, branch: &str) -> Counts {
     let r = Reader::open_tag(&p.store, &p.tag, true).unwrap();
     let c = r.commit().clone();
-    let w = Writer::open_branch_from(&p.store, branch, &r, c.root, c.kind, b"", &mut |_, _| Ok(()), &Take::plain()).unwrap();
+    let w = Writer::open_branch_from(&p.store, branch, &r, (c.root, c.kind), b"", &mut |_, _| Ok(()), &Take::plain()).unwrap();
     w.close().unwrap();
     r.close().unwrap();
     let (w, counts) = p.counting.count(|| Writer::open_branch_with(&p.store, branch, &mut |_, _| Ok(()), &Take::plain()).unwrap());
@@ -154,7 +154,7 @@ fn a_duplicate_after_a_lazy_open_adds_no_pack() {
     let p = indexed(5_000);
     let r = Reader::open_tag(&p.store, &p.tag, true).unwrap();
     let c = r.commit().clone();
-    let w = Writer::open_branch_from(&p.store, "dup", &r, c.root, c.kind, b"", &mut |_, _| Ok(()), &Take::plain()).unwrap();
+    let w = Writer::open_branch_from(&p.store, "dup", &r, (c.root, c.kind), b"", &mut |_, _| Ok(()), &Take::plain()).unwrap();
     w.close().unwrap();
     r.close().unwrap();
     let packs = p.counting.pack_count().unwrap();

@@ -51,13 +51,13 @@ pub(crate) const PART_BITS: u64 = ((PAGE - HASH) * 8) as u64;
 /// the peak at 1 times. `tests/index_memory.rs` and `index-bench --compare`
 /// read it from here; there is no copy of the value. The recommended default
 /// stays until the owner sets it.
-#[cfg_attr(not(feature = "index-internals"), allow(dead_code, reason = "used by index-bench and the tests through the feature"))]
+#[cfg(any(test, feature = "index-internals"))]
 pub const INDEX_RAM_MARGIN: f64 = 1.25;
 /// The lookup margin of #227 (an owner value; Phase 47 research flag): a
 /// warm lookup of the new index takes at most this times the ns of the
 /// baseline. `index-bench --compare` reads it from here; there is no copy of
 /// the value. The recommended default stays until the owner sets it.
-#[cfg_attr(not(feature = "index-internals"), allow(dead_code, reason = "used by index-bench and the tests through the feature"))]
+#[cfg(any(test, feature = "index-internals"))]
 pub const INDEX_LOOKUP_MARGIN: f64 = 2.0;
 /// The bytes of one entry of a map in RAM: an estimate, which index-bench
 /// checks against the heap.
@@ -530,7 +530,6 @@ pub struct Index {
     mem: BTreeMap<ObjectId, Loc>,
     runs: Runs,
     /// The most bytes held since `new` or `reset_peak`, with the merges.
-    #[cfg_attr(not(feature = "index-internals"), allow(dead_code, reason = "read by index-bench and the tests through the feature"))]
     peak: usize,
 }
 
@@ -572,7 +571,7 @@ impl Index {
 /// What the index holds in RAM, for index-bench and the tests. A model of
 /// the structures, not a heap count.
 #[doc(hidden)]
-#[cfg_attr(not(feature = "index-internals"), allow(dead_code, reason = "used by index-bench and the tests through the feature"))]
+#[cfg(any(test, feature = "index-internals"))]
 impl Index {
     /// The pages of the cache, the map entries, and for each run its fixed
     /// bytes and its level offsets.
@@ -678,8 +677,7 @@ impl Merge {
         self.cursors.iter().map(|c| c.block_bytes).sum()
     }
 
-    #[allow(clippy::should_implement_trait, reason = "a fallible step, not an Iterator; the lint fires when index-internals makes the module public")]
-    pub fn next(&mut self) -> Result<Option<(ObjectId, Loc)>> {
+    pub fn try_next(&mut self) -> Result<Option<(ObjectId, Loc)>> {
         let Some(least) = self.cursors.iter().filter_map(|c| c.now).map(|e| e.0).min() else {
             return Ok(None);
         };
@@ -944,7 +942,7 @@ pub fn unsettled(runs: &[Arc<Run>]) -> Option<std::ops::Range<usize>> {
 }
 
 /// Puts runs together. The newer ones are later in the list.
-#[cfg_attr(not(feature = "index-internals"), allow(dead_code, reason = "settle uses merged_peak; the tests use this through the feature"))]
+#[cfg(any(test, feature = "index-internals"))]
 pub fn merged(scratch: &Arc<dyn Scratch>, cache: &Arc<PageCache>, runs: &[Arc<Run>]) -> Result<Run> {
     merged_peak(scratch, cache, runs).map(|(run, _)| run)
 }
@@ -956,7 +954,7 @@ fn merged_peak(scratch: &Arc<dyn Scratch>, cache: &Arc<PageCache>, runs: &[Arc<R
     let mut b = Builder::new(scratch, cache, most);
     let mut m = Merge::new(runs)?;
     let (mut n, mut peak) = (0usize, 0);
-    while let Some((id, l)) = m.next()? {
+    while let Some((id, l)) = m.try_next()? {
         b.add(id, l)?;
         n += 1;
         if n.is_multiple_of(BLOCK) {

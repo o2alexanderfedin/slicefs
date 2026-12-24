@@ -1,9 +1,8 @@
 //! TLS: a proxy with a certificate of its own, in front of the small server.
 
-mod common;
-#[allow(dead_code, reason = "not each part of the server is used here")]
+pub mod common;
 #[path = "common/stub.rs"]
-mod stub_server;
+pub mod stub_server;
 
 use common::{config, paused_store, tokio_now};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -20,11 +19,7 @@ fn proxy(to: String) -> (String, String) {
     let made = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
     let pem = made.cert.pem();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.key_pair.serialize_der()));
-    #[allow(deprecated, reason = "the same provider as the client of the SDK")]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
+    let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![made.cert.der().clone()], key)
         .unwrap();

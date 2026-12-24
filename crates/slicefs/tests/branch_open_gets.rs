@@ -345,7 +345,7 @@ fn write_through_mount(w: &World, branch: &str, name: &str, bytes: &[u8]) -> Res
     let (done, counts) = counting.count(|| -> Result<()> {
         let started = slicefs::mount::start(&w.app, &w.path, &args, None).map_err(|e| format!("mount: {e}"))?;
         let fs = &started.fs;
-        let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+        let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) else {
             return Err(format!("create {name}").into());
         };
         let wrote = matches!(handlers::handle_write(fs, fh, 0, bytes), handlers::WriteResult::Ok(n) if n as usize == bytes.len());

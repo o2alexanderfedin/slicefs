@@ -2,6 +2,13 @@
 //! `docs/design/storage-many-writers.md`, part "Collect".
 
 use crate::error::{Error, Result, corrupt};
+
+type PackDecision = (Vec<PackName>, BTreeMap<PackName, BTreeSet<PackName>>);
+
+type CopiedPacks = Vec<(PackName, Vec<(ObjectId, Loc)>)>;
+
+type PackScan = (Vec<Pack>, Index, Sorter<PLACE>);
+
 use crate::index::Index;
 use crate::pack::{ENTRY, ID, Loc, TAIL, Table, check, object_id, u32_at};
 use crate::record::{
@@ -816,7 +823,7 @@ impl Collector<'_> {
             self.mark(&mut live, seeds.sure, &packs, &index, true)?;
             self.mark(&mut live, seeds.held, &packs, &index, false)?;
             // Step 9.
-            let (doomed, moved) = self.decide(&packs, &condemned, &saved, &frozen, made, &sorted, &live)?;
+            let (doomed, moved) = self.decide((&packs, &condemned), &saved, &frozen, made, &sorted, &live)?;
             for (name, to) in moved {
                 self.write_moved(name, to)?;
             }
@@ -1912,7 +1919,7 @@ impl Collector<'_> {
                     }
                     let head = match space {
                         Space::Name => match self.store.get_tag(&key)? {
-                            Some((Tag::Live(c), _)) => Some(Some(c)),
+                            Some((Tag::Live(c), _)) => Some(Some(*c)),
                             _ => None,
                         },
                         _ => match self.store.get_branch(&key)? {
@@ -1944,8 +1951,7 @@ impl Collector<'_> {
     }
 
     /// Step 3: the packs, the places of all objects, and an index of them.
-    #[allow(clippy::type_complexity, reason = "three results of one walk")]
-    fn packs(&mut self) -> Result<(Vec<Pack>, Index, Sorter<PLACE>)> {
+    fn packs(&mut self) -> Result<PackScan> {
         // The keys of the store index before the packs: the packs of a
         // listed delta are in the list below (research 3.4).
         self.list_index()?;
@@ -2274,14 +2280,13 @@ impl Collector<'_> {
 
     /// Copies the live objects of condemned packs into new ones. A pack with an
     /// object that does not read is not condemned.
-    #[allow(clippy::type_complexity, reason = "the packs and their tables")]
     fn copy(
         &mut self,
         packs: &[Pack],
         condemned: &mut Vec<usize>,
         places: &SortedFile<PLACE>,
         live: &Live,
-    ) -> Result<Vec<(PackName, Vec<(ObjectId, Loc)>)>> {
+    ) -> Result<CopiedPacks> {
         let chosen: HashSet<usize> = condemned.iter().copied().collect();
         // The objects that only condemned packs have, by pack.
         let mut need = self.sorter::<{ 4 + ID }>("copy")?;
@@ -2355,18 +2360,15 @@ impl Collector<'_> {
     /// doomed), and it is checked in the same way. Only live objects with a
     /// copy in a doomed pack and a copy in a pack that stays are read:
     /// duplicates, which are rare.
-    #[allow(clippy::too_many_arguments, reason = "the packs, their places and the live set of one round")]
-    #[allow(clippy::type_complexity, reason = "the packs and their places")]
     fn decide(
         &mut self,
-        packs: &[Pack],
-        condemned: &[usize],
+        (packs, condemned): (&[Pack], &[usize]),
         saved: &BTreeSet<PackName>,
         frozen: &[bool],
         made: usize,
         places: &SortedFile<PLACE>,
         live: &Live,
-    ) -> Result<(Vec<PackName>, BTreeMap<PackName, BTreeSet<PackName>>)> {
+    ) -> Result<PackDecision> {
         let mut go: BTreeSet<usize> = condemned.iter().copied().collect();
         go.retain(|n| !saved.contains(&packs[*n].name) && !frozen[*n]);
         // A pack that stays counts for all objects, so more than one look can

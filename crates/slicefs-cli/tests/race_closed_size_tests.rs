@@ -14,7 +14,7 @@
 //! `stress_size_changes_and_unlinks_of_closed_files` is the short stress test
 //! of window 1 that stays in the default suite (D-21, D-26).
 
-mod common;
+pub mod common;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -127,7 +127,7 @@ fn an_unlink_inside_the_splice_replays_to_the_live_state() {
     let fs = new_fs_with(dir.path(), WalConfig::PerOp);
     let data = seeded(8, LEN);
     let make = |name: &str| {
-        let (ino, fh) = match h::handle_create(&fs, 1, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+        let (ino, fh) = match h::handle_create(&fs, 1, name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
             CreateResult::Ok(ino, fh, _) => (ino, fh),
             CreateResult::Error(e) => panic!("create errno {e}"),
         };
@@ -142,7 +142,7 @@ fn an_unlink_inside_the_splice_replays_to_the_live_state() {
     let (hook, parked, go) = parker();
     fs.test_set_rebase_hook(Some(hook));
     let r = std::thread::scope(|sc| {
-        let a = sc.spawn(|| h::handle_setattr(&fs, f, None, None, None, Some(1024), None, None, None));
+        let a = sc.spawn(|| h::handle_setattr(&fs, f, None, (None, None), Some(1024), None, (None, None)));
         parked.recv_timeout(WAIT).expect("the size change reaches its install");
         assert!(matches!(h::handle_unlink(&fs, 1, "f"), EmptyResult::Ok));
         go.send(()).unwrap();

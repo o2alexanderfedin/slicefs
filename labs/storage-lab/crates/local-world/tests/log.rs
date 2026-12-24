@@ -1,6 +1,6 @@
 //! The log: positions, drops, a torn tail, damage.
 
-mod common;
+pub mod common;
 
 use common::{TempWorld, fails, records};
 use lab_facade::*;

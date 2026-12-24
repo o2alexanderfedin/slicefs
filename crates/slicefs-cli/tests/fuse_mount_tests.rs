@@ -18,7 +18,7 @@
 //! `FUSE_POSIX_LOCKS`, so the kernel keeps POSIX locks itself).
 #![cfg(target_os = "linux")]
 
-mod common;
+pub mod common;
 
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};

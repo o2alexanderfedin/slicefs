@@ -8,7 +8,7 @@
 //! This binary has its own allocator, so it holds exactly one test: no other
 //! test can allocate at the same time.
 
-mod common;
+pub mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;

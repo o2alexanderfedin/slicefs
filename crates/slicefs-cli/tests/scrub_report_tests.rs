@@ -2,7 +2,7 @@
 //! object is listed with the paths of the files that use it, in text and
 //! in JSON, and the exit status tells clean (0) from damage (1).
 
-mod common;
+pub mod common;
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -542,7 +542,7 @@ fn seeded_ro_with_big(big: &[u8]) -> (TempDir, std::path::PathBuf) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("big.bin"), big).unwrap();
     let store = dir.path().join("store");
-    create_seed_clone_full(&app, &store, &src, "base", None, None, None, &[RO_FLAG.to_string()]).unwrap();
+    create_seed_clone_full(&app, &store, &src, "base", None, (None, None), &[RO_FLAG.to_string()]).unwrap();
     slicefs_cli::roots::delete(&app, &store, "base", false, false).unwrap();
     (dir, store)
 }

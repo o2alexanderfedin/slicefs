@@ -532,12 +532,18 @@ pub fn handle_write_admitted(
 
 // The POSIX lock types as i32. libc gives them as c_short on macOS and as
 // c_int on Linux, so the cast is needed on one platform only.
-#[allow(clippy::unnecessary_cast, reason = "c_short on macOS, already i32 on Linux")]
+#[cfg(target_os = "macos")]
 pub(crate) const LOCK_RD: i32 = libc::F_RDLCK as i32;
-#[allow(clippy::unnecessary_cast, reason = "c_short on macOS, already i32 on Linux")]
+#[cfg(not(target_os = "macos"))]
+pub(crate) const LOCK_RD: i32 = libc::F_RDLCK;
+#[cfg(target_os = "macos")]
 pub(crate) const LOCK_WR: i32 = libc::F_WRLCK as i32;
-#[allow(clippy::unnecessary_cast, reason = "c_short on macOS, already i32 on Linux")]
+#[cfg(not(target_os = "macos"))]
+pub(crate) const LOCK_WR: i32 = libc::F_WRLCK;
+#[cfg(target_os = "macos")]
 pub(crate) const LOCK_UN: i32 = libc::F_UNLCK as i32;
+#[cfg(not(target_os = "macos"))]
+pub(crate) const LOCK_UN: i32 = libc::F_UNLCK;
 
 /// The blocking retry of one write request (the S7 harness and the tests; the
 /// FUSE write job parks its retry instead, `retry::retry_or_park`; the pause
@@ -630,32 +636,27 @@ pub(crate) fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: imp
 }
 
 /// Handle `create`: create a new file named `name` in `parent` and open it.
-#[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
 pub fn handle_create(
     fs: &SliceFsFilesystem,
     parent: u64,
     name: &str,
     mode: u32,
     umask: u32,
-    uid: u32,
-    gid: u32,
+    (uid, gid): (u32, u32),
     flags: i32,
 ) -> CreateResult {
-    handle_create_at(fs, parent, name, mode, umask, uid, gid, flags, None)
+    handle_create_at(fs, parent, name, (mode, umask), (uid, gid), flags, None)
 }
 
 /// `handle_create` at inode `ino` (replay: the logged number; `None`: the
 /// next free one). The `Create` record is appended in the parent-stripe
 /// hold that opens the handle, and written out before the reply (D-08).
-#[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
 pub fn handle_create_at(
     fs: &SliceFsFilesystem,
     parent: u64,
     name: &str,
-    mode: u32,
-    umask: u32,
-    uid: u32,
-    gid: u32,
+    (mode, umask): (u32, u32),
+    (uid, gid): (u32, u32),
     flags: i32,
     ino: Option<u64>,
 ) -> CreateResult {
@@ -665,7 +666,7 @@ pub fn handle_create_at(
     }
     let l = logged();
     let mut lsn = None;
-    let r = fs.create_full_logged(parent, name, mode, umask, uid, gid, flags, ino, &mut l.sink(fs, &mut lsn));
+    let r = fs.create_full_logged((parent, name), (mode, umask), (uid, gid), flags, ino, &mut l.sink(fs, &mut lsn));
     fs.log_write_out(lsn);
     match r {
         Ok((ino, fh, meta)) => CreateResult::Ok(ino, fh, inode_to_file_attr(&meta)),
@@ -683,20 +684,18 @@ pub fn handle_mkdir(
     uid: u32,
     gid: u32,
 ) -> EntryResult {
-    handle_mkdir_at(fs, parent, name, mode, umask, uid, gid, None)
+    handle_mkdir_at(fs, parent, name, mode, umask, (uid, gid), None)
 }
 
 /// `handle_mkdir` at inode `ino` (replay); logged in the hold of the parent's
 /// and the new directory's stripes.
-#[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
 pub fn handle_mkdir_at(
     fs: &SliceFsFilesystem,
     parent: u64,
     name: &str,
     mode: u32,
     umask: u32,
-    uid: u32,
-    gid: u32,
+    (uid, gid): (u32, u32),
     ino: Option<u64>,
 ) -> EntryResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
@@ -705,13 +704,12 @@ pub fn handle_mkdir_at(
     }
     let l = logged();
     let mut lsn = None;
-    let r = fs.mkdir_logged(parent, name, mode, umask, uid, gid, ino, &mut l.sink(fs, &mut lsn));
+    let r = fs.mkdir_logged(parent, name, (mode, umask), (uid, gid), ino, &mut l.sink(fs, &mut lsn));
     fs.log_write_out(lsn);
     entry(r)
 }
 
 /// Handle `mknod`: create a new node (regular file) named `name` in `parent`.
-#[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
 pub fn handle_mknod(
     fs: &SliceFsFilesystem,
     parent: u64,
@@ -719,23 +717,19 @@ pub fn handle_mknod(
     mode: u32,
     umask: u32,
     rdev: u32,
-    uid: u32,
-    gid: u32,
+    (uid, gid): (u32, u32),
 ) -> EntryResult {
-    handle_mknod_at(fs, parent, name, mode, umask, rdev, uid, gid, None)
+    handle_mknod_at(fs, parent, name, (mode, umask), rdev, (uid, gid), None)
 }
 
 /// `handle_mknod` at inode `ino` (replay); logged in the parent-stripe hold.
-#[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
 pub fn handle_mknod_at(
     fs: &SliceFsFilesystem,
     parent: u64,
     name: &str,
-    mode: u32,
-    umask: u32,
+    (mode, umask): (u32, u32),
     rdev: u32,
-    uid: u32,
-    gid: u32,
+    (uid, gid): (u32, u32),
     ino: Option<u64>,
 ) -> EntryResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
@@ -744,7 +738,7 @@ pub fn handle_mknod_at(
     }
     let l = logged();
     let mut lsn = None;
-    let r = fs.mknod_logged(parent, name, mode, rdev, uid, gid, umask, ino, &mut l.sink(fs, &mut lsn));
+    let r = fs.mknod_logged((parent, name), mode, rdev, (uid, gid), umask, (ino, &mut l.sink(fs, &mut lsn)));
     fs.log_write_out(lsn);
     entry(r)
 }
@@ -777,7 +771,7 @@ pub fn handle_symlink_at(
     }
     let l = logged();
     let mut lsn = None;
-    let r = fs.symlink_logged(parent, link_name, target, uid, gid, ino, &mut l.sink(fs, &mut lsn));
+    let r = fs.symlink_logged(parent, link_name, target, (uid, gid), ino, &mut l.sink(fs, &mut lsn));
     fs.log_write_out(lsn);
     entry(r)
 }
@@ -882,17 +876,14 @@ pub fn handle_rename(
 /// Handle `setattr`: update inode attributes for `ino`.
 ///
 /// `mtime` is `Some((sec, nsec))` if mtime should be updated.
-#[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
 pub fn handle_setattr(
     fs: &SliceFsFilesystem,
     ino: u64,
     mode: Option<u32>,
-    uid: Option<u32>,
-    gid: Option<u32>,
+    (uid, gid): (Option<u32>, Option<u32>),
     size: Option<u64>,
     fh: Option<u64>,
-    atime: Option<(i64, u32)>,
-    mtime: Option<(i64, u32)>,
+    (atime, mtime): (Option<(i64, u32)>, Option<(i64, u32)>),
 ) -> AttrResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
     if let Some(errno) = fs.refuses_changes() {
@@ -901,7 +892,7 @@ pub fn handle_setattr(
     let l = logged();
     let mut lsn = None;
     // A size change logs its own record in its cell hold (see `setattr_logged`).
-    let r = fs.setattr_logged(ino, mode, uid, gid, size, fh, atime, mtime, &mut l.sink(fs, &mut lsn));
+    let r = fs.setattr_logged(ino, mode, (uid, gid), (size, fh), (atime, mtime), &mut l.sink(fs, &mut lsn));
     fs.log_write_out(lsn);
     match r {
         Ok(inode) => AttrResult::Ok(inode_to_file_attr(&inode)),
@@ -1639,7 +1630,7 @@ mod tests {
     #[test]
     fn test_handle_create_ok() {
         let (fs, _dir) = fresh_fs();
-        match handle_create(&fs, 1, "new.txt", 0o644, 0, 1000, 2000, 0) {
+        match handle_create(&fs, 1, "new.txt", 0o644, 0, (1000, 2000), 0) {
             CreateResult::Ok(ino, _fh, attr) => {
                 assert!(ino > 1);
                 assert_eq!(attr.uid, 1000);
@@ -1653,8 +1644,8 @@ mod tests {
     #[test]
     fn test_handle_create_duplicate_returns_error() {
         let (fs, _dir) = fresh_fs();
-        handle_create(&fs, 1, "dup.txt", 0o644, 0, 0, 0, 0);
-        let result = handle_create(&fs, 1, "dup.txt", 0o644, 0, 0, 0, 0);
+        handle_create(&fs, 1, "dup.txt", 0o644, 0, (0, 0), 0);
+        let result = handle_create(&fs, 1, "dup.txt", 0o644, 0, (0, 0), 0);
         assert!(matches!(result, CreateResult::Error(_)));
     }
 
@@ -1686,7 +1677,7 @@ mod tests {
     fn test_handle_mknod_regular_file_ok() {
         const S_IFREG: u32 = 0o100_000;
         let (fs, _dir) = fresh_fs();
-        match handle_mknod(&fs, 1, "node.txt", S_IFREG | 0o644, 0, 0, 0, 0) {
+        match handle_mknod(&fs, 1, "node.txt", S_IFREG | 0o644, 0, 0, (0, 0)) {
             EntryResult::Ok(ino, attr) => {
                 assert!(ino > 1);
                 assert_eq!(attr.kind, fuser::FileType::RegularFile);
@@ -1699,8 +1690,8 @@ mod tests {
     fn test_handle_mknod_duplicate_returns_error() {
         const S_IFREG: u32 = 0o100_000;
         let (fs, _dir) = fresh_fs();
-        handle_mknod(&fs, 1, "node2.txt", S_IFREG | 0o644, 0, 0, 0, 0);
-        let result = handle_mknod(&fs, 1, "node2.txt", S_IFREG | 0o644, 0, 0, 0, 0);
+        handle_mknod(&fs, 1, "node2.txt", S_IFREG | 0o644, 0, 0, (0, 0));
+        let result = handle_mknod(&fs, 1, "node2.txt", S_IFREG | 0o644, 0, 0, (0, 0));
         assert!(matches!(result, EntryResult::Error(_)));
     }
 
@@ -1859,7 +1850,7 @@ mod tests {
         let (fs, _dir) = fresh_fs();
         let (ino, fh) = fs.test_create(1, "sa.txt", 0o644, 0, 0, 0).unwrap();
         fs.test_release_full(ino, fh).unwrap();
-        match handle_setattr(&fs, ino, Some(0o600), None, None, None, None, None, None) {
+        match handle_setattr(&fs, ino, Some(0o600), (None, None), None, None, (None, None)) {
             AttrResult::Ok(attr) => assert_eq!(attr.perm, 0o600),
             AttrResult::Error(e) => panic!("expected Ok, got error {}", e),
         }
@@ -1868,7 +1859,7 @@ mod tests {
     #[test]
     fn test_handle_setattr_nonexistent_returns_error() {
         let (fs, _dir) = fresh_fs();
-        let result = handle_setattr(&fs, 9999, Some(0o644), None, None, None, None, None, None);
+        let result = handle_setattr(&fs, 9999, Some(0o644), (None, None), None, None, (None, None));
         assert!(matches!(result, AttrResult::Error(_)));
     }
 
@@ -1877,7 +1868,7 @@ mod tests {
         let (fs, _dir) = fresh_fs();
         let (ino, fh) = fs.test_create(1, "ug.txt", 0o644, 0, 0, 0).unwrap();
         fs.test_release_full(ino, fh).unwrap();
-        match handle_setattr(&fs, ino, None, Some(42), Some(99), None, None, None, None) {
+        match handle_setattr(&fs, ino, None, (Some(42), Some(99)), None, None, (None, None)) {
             AttrResult::Ok(attr) => {
                 assert_eq!(attr.uid, 42);
                 assert_eq!(attr.gid, 99);
@@ -1893,7 +1884,7 @@ mod tests {
     /// read-only. Returns it with the inode of `f` and its write handle.
     fn read_only_fixture() -> (SliceFsFilesystem, TempDir, u64, u64) {
         let (mut fs, dir) = fresh_fs();
-        let (f, fh) = match handle_create(&fs, 1, "f", 0o644, 0, 0, 0, libc::O_WRONLY) {
+        let (f, fh) = match handle_create(&fs, 1, "f", 0o644, 0, (0, 0), libc::O_WRONLY) {
             CreateResult::Ok(ino, fh, _) => (ino, fh),
             CreateResult::Error(e) => panic!("create f: {e}"),
         };
@@ -1911,20 +1902,20 @@ mod tests {
     fn read_only_refuses_every_change_with_erofs() {
         let (fs, _dir, f, fh) = read_only_fixture();
         let erofs = libc::EROFS;
-        assert!(matches!(handle_create(&fs, 1, "g", 0o644, 0, 0, 0, libc::O_WRONLY), CreateResult::Error(e) if e == erofs), "create");
+        assert!(matches!(handle_create(&fs, 1, "g", 0o644, 0, (0, 0), libc::O_WRONLY), CreateResult::Error(e) if e == erofs), "create");
         assert!(matches!(handle_mkdir(&fs, 1, "e", 0o755, 0, 0, 0), EntryResult::Error(e) if e == erofs), "mkdir");
-        assert!(matches!(handle_mknod(&fs, 1, "n", 0o100644, 0, 0, 0, 0), EntryResult::Error(e) if e == erofs), "mknod");
+        assert!(matches!(handle_mknod(&fs, 1, "n", 0o100644, 0, 0, (0, 0)), EntryResult::Error(e) if e == erofs), "mknod");
         assert!(matches!(handle_symlink(&fs, 1, "t", "f", 0, 0), EntryResult::Error(e) if e == erofs), "symlink");
         assert!(matches!(handle_link(&fs, f, 1, "h"), EntryResult::Error(e) if e == erofs), "link");
         assert!(matches!(handle_unlink(&fs, 1, "f"), EmptyResult::Error(e) if e == erofs), "unlink");
         assert!(matches!(handle_rmdir(&fs, 1, "d"), EmptyResult::Error(e) if e == erofs), "rmdir");
         assert!(matches!(handle_rename(&fs, 1, "f", 1, "r", 0), EmptyResult::Error(e) if e == erofs), "rename");
         assert!(
-            matches!(handle_setattr(&fs, f, None, None, None, Some(0), None, None, None), AttrResult::Error(e) if e == erofs),
+            matches!(handle_setattr(&fs, f, None, (None, None), Some(0), None, (None, None)), AttrResult::Error(e) if e == erofs),
             "setattr size"
         );
         assert!(
-            matches!(handle_setattr(&fs, f, Some(0o600), None, None, None, None, None, None), AttrResult::Error(e) if e == erofs),
+            matches!(handle_setattr(&fs, f, Some(0o600), (None, None), None, None, (None, None)), AttrResult::Error(e) if e == erofs),
             "setattr mode"
         );
         assert!(matches!(handle_setxattr(&fs, f, "user.k2", b"w"), EmptyResult::Error(e) if e == erofs), "setxattr");

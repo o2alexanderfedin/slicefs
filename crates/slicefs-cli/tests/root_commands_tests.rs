@@ -2,7 +2,7 @@
 //! names. They run the real binary on a store that the library seeds and
 //! changes. No FUSE mount.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -128,7 +128,7 @@ fn write_branch(store: &Path, branch: &str, files: &[&str]) {
     let args = StartArgs { branch: Some(branch.to_owned()), ..StartArgs::default() };
     let started = start(&app, store, &args, None).unwrap_or_else(|e| panic!("start --branch {branch}: {e}"));
     for name in files {
-        match handlers::handle_create(&started.fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        match handlers::handle_create(&started.fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
             handlers::CreateResult::Ok(ino, fh, _) => {
                 assert!(matches!(handlers::handle_release(&started.fs, ino, fh), handlers::EmptyResult::Ok));
             }

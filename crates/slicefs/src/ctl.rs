@@ -531,7 +531,7 @@ pub(crate) fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &Slice
     match op {
         Op::Commit { sel, message, snapshot, name } => {
             let mut notes = Vec::new();
-            let r = commit(app, fs, store, sel.as_deref(), message, snapshot, name.as_deref(), &mut notes);
+            let r = commit(app, fs, store, sel.as_deref(), message, (snapshot, name.as_deref()), &mut notes);
             (r.map_err(|e| e.to_string()), notes)
         }
         // This server serves one session (a program that embeds SliceFS
@@ -570,15 +570,13 @@ pub(crate) const ENDING: &str = "the mount is ending; its final commit holds the
 /// The request holds the head lock (`SliceFsFilesystem::hold_head`) from its
 /// start to its end, so the commit of step 4 is still the head of the branch at
 /// step 5, and the tag of a held reader has it.
-#[allow(clippy::too_many_arguments, reason = "the services, the mount, the store and the fields of the request")]
 fn commit(
     app: &(impl StoreOpener + HostPlaces + Hashers),
     fs: &SliceFsFilesystem,
     store: &Path,
     sel: Option<&str>,
     message: Option<String>,
-    snapshot: bool,
-    name: Option<&str>,
+    (snapshot, name): (bool, Option<&str>),
     notes: &mut Vec<String>,
 ) -> Result<Reply, Box<dyn Error>> {
     let head = fs.hold_head();

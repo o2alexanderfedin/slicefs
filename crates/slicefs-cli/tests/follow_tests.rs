@@ -8,7 +8,7 @@
 //! that share a store: the writer holds the lease of the branch and the
 //! follower holds a reader of its commit. Nothing is mounted on the host.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -79,7 +79,7 @@ fn follower_on(app: &slicefs::App, store: &Path, secs: u64) -> Started {
 
 /// Create `name` in the root directory with `bytes`.
 fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
-    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     };
@@ -307,7 +307,7 @@ fn a_follower_sees_the_next_commit() {
     let mut listed = names(&f.fs);
     listed.sort();
     assert!(listed.contains(&"b".to_owned()) && listed.contains(&"a".to_owned()), "{listed:?}");
-    assert!(matches!(handlers::handle_create(&f.fs, 1, "x", 0o100_644, 0o022, 501, 20, libc::O_RDWR), handlers::CreateResult::Error(e) if e == libc::EROFS));
+    assert!(matches!(handlers::handle_create(&f.fs, 1, "x", 0o100_644, 0o022, (501, 20), libc::O_RDWR), handlers::CreateResult::Error(e) if e == libc::EROFS));
 
     f.stop();
     w.stop();

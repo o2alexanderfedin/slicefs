@@ -1,7 +1,7 @@
 //! A candidate that makes no call of the world it was given: no fault can
 //! reach it, so no fault property may say Pass.
 
-mod common;
+pub mod common;
 
 use common::property;
 use lab_conformance::{Lab, Outcome};

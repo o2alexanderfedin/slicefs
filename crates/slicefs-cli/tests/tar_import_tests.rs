@@ -6,7 +6,7 @@
 //! - Without `--tar-view` the commit object has no view (version 1) and
 //!   `root tar` streams the canonical tar of the imported tree.
 
-mod common;
+pub mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;

@@ -1,6 +1,6 @@
 //! Gate G2 at its full scale: 1 GiB written, 256 MiB read. By hand only.
 
-mod common;
+pub mod common;
 
 use lab_conformance::Scale;
 use lab_proto_b::ProtoB;

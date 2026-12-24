@@ -1,7 +1,7 @@
 //! The peak RSS is of the whole process, so this file has one test for a
 //! commit. The other one is long and runs by hand, alone.
 
-mod common;
+pub mod common;
 
 use lab_conformance::{Outcome, Scale, all};
 use lab_proto_a::Place;

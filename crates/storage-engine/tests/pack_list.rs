@@ -286,7 +286,7 @@ fn every_commit_names_a_list_or_its_snapshot() {
     let w = Writer::open(&s).unwrap();
     let adopted = w.publish_from("adopted", &held, root, 1, b"").unwrap();
     assert_eq!((adopted.list, adopted.snap), (Some(list), None));
-    let nb = Writer::open_branch_from(&s, "nb", &held, root, 1, b"", &mut |_, _| Ok(()), &Take::plain()).unwrap();
+    let nb = Writer::open_branch_from(&s, "nb", &held, (root, 1), b"", &mut |_, _| Ok(()), &Take::plain()).unwrap();
     assert_eq!(nb.head().unwrap().list, Some(list));
     nb.close().unwrap();
     held.close().unwrap();

@@ -6,7 +6,7 @@
 //! header first (from `store create`). On each refusal the store tree does
 //! not change.
 
-mod common;
+pub mod common;
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -72,7 +72,7 @@ fn seeded_with(lines: &[&str]) -> TempDir {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-    create_seed_clone_full(&app, &dir.path().join("store"), &src, "base", None, None, None, &lines).unwrap();
+    create_seed_clone_full(&app, &dir.path().join("store"), &src, "base", None, (None, None), &lines).unwrap();
     dir
 }
 

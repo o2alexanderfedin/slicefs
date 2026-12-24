@@ -1,6 +1,6 @@
 //! Two handles on one directory, and two processes.
 
-mod common;
+pub mod common;
 
 use common::{TempWorld, blob, fails, list, records};
 use lab_facade::*;

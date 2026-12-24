@@ -3,7 +3,7 @@
 //! This file has one long-running test, so the peak RSS that bounded_memory
 //! reads is the one of this suite. `all()` gives bounded_memory first.
 
-mod common;
+pub mod common;
 
 use common::lab;
 use lab_conformance::{Backend, Outcome, all};

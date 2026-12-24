@@ -163,8 +163,8 @@ fn flush_request(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u6
     retry_or_park(
         fs,
         park,
-        "flush",
-        ino,
+        ("flush",
+        ino),
         0,
         || serve(fs, || flush_once(fs, ino, fh)),
         || {
@@ -220,8 +220,8 @@ fn fsync_request(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u6
     retry_or_park(
         fs,
         park,
-        "fsync",
-        ino,
+        ("fsync",
+        ino),
         0,
         || serve(fs, || flush_once(fs, ino, fh)),
         || {
@@ -300,8 +300,8 @@ fn write_job(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, w: WriteReq, data: &
     retry_or_park(
         fs,
         park,
-        "write",
-        w.ino,
+        ("write",
+        w.ino),
         data.len(),
         || {
             let t_throttle = clock.now();
@@ -510,12 +510,10 @@ impl Filesystem for MountedFs {
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
         use fuser::OpenAccMode;
         let acc = flags.acc_mode();
-        #[allow(unreachable_patterns, reason = "the catch-all stays in case fuser adds an access mode")]
         let acc_str = match acc {
             OpenAccMode::O_RDONLY => "O_RDONLY",
             OpenAccMode::O_WRONLY => "O_WRONLY",
             OpenAccMode::O_RDWR => "O_RDWR",
-            _ => "UNKNOWN",
         };
         let (ino, flags) = (ino.0, flags.0);
         let fs = Arc::clone(&self.fs);
@@ -889,7 +887,7 @@ impl Filesystem for MountedFs {
                     return reply.error(Errno::EINVAL);
                 }
             };
-            match serve(&fs, || handle_create(&fs, parent, name_str, mode, umask, uid, gid, flags)) {
+            match serve(&fs, || handle_create(&fs, parent, name_str, mode, umask, (uid, gid), flags)) {
                 CreateResult::Ok(ino, fh, attr) => {
                     fuse_trace!("[{}][FUSE] create: EXIT parent={}, name={:?} -> ok, ino={}, fh={}, size={}, mode={:#o}", ts(), parent, name, ino, fh, attr.size, attr.perm);
                     reply.created(&TTL, &attr, Generation(0), FileHandle(fh), FopenFlags::empty());
@@ -959,7 +957,7 @@ impl Filesystem for MountedFs {
                 Ok(s) => s,
                 Err(_) => return reply.error(Errno::EINVAL),
             };
-            match serve(&fs, || handle_mknod(&fs, parent, name_str, mode, umask, rdev, uid, gid)) {
+            match serve(&fs, || handle_mknod(&fs, parent, name_str, mode, umask, rdev, (uid, gid))) {
                 EntryResult::Ok(ino, attr) => {
                     fuse_trace!("[{}][FUSE] mknod: EXIT parent={}, name={:?} -> ok, ino={}, mode={:#o}", ts(), parent, name, ino, attr.perm);
                     reply.entry(&TTL, &attr, Generation(0));
@@ -1196,7 +1194,7 @@ impl Filesystem for MountedFs {
             });
             let atime_pair = atime.map(to_pair);
             let mtime_pair = mtime.map(to_pair);
-            match serve(&fs, || handle_setattr(&fs, ino, mode, uid, gid, size, fh_val, atime_pair, mtime_pair)) {
+            match serve(&fs, || handle_setattr(&fs, ino, mode, (uid, gid), size, fh_val, (atime_pair, mtime_pair))) {
                 AttrResult::Ok(attr) => {
                     fuse_trace!("[{}][FUSE] setattr: EXIT ino={} -> ok, size={}, mode={:#o}, uid={}, gid={}", ts(), ino, attr.size, attr.perm, attr.uid, attr.gid);
                     reply.attr(&TTL, &attr);
@@ -1461,8 +1459,8 @@ mod tests {
         retry_or_park(
             &fs,
             &mfs.park,
-            "flush",
-            5,
+            ("flush",
+            5),
             0,
             || {
                 crate::filesystem::mark_store_busy_for_test();
@@ -1523,7 +1521,7 @@ mod tests {
         use crate::handlers::{handle_create, CreateResult};
         let dir = TempDir::new().unwrap();
         let fs = make_fs(&dir);
-        let (ino, fh) = match handle_create(&fs, 1, "f", 0o644, 0, 0, 0, libc::O_WRONLY) {
+        let (ino, fh) = match handle_create(&fs, 1, "f", 0o644, 0, (0, 0), libc::O_WRONLY) {
             CreateResult::Ok(ino, fh, _) => (ino, fh),
             CreateResult::Error(e) => panic!("create failed: {e}"),
         };
@@ -1556,7 +1554,7 @@ mod tests {
 
     /// A result that keeps a ranked entry alive (for the test below).
     #[cfg(debug_assertions)]
-    struct Kept(#[allow(dead_code, reason = "kept only for its drop")] chunk_store::sync::rank::Marker);
+    struct Kept { _marker: chunk_store::sync::rank::Marker }
 
     #[cfg(debug_assertions)]
     impl Fails for Kept {
@@ -1574,7 +1572,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let fs = make_fs(&dir);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _kept = serve(&fs, || Kept(rank::enter(Rank::Short)));
+            let _kept = serve(&fs, || Kept { _marker: rank::enter(Rank::Short) });
         }));
         let err = r.expect_err("serve returned with a lock held and did not panic");
         let msg = err

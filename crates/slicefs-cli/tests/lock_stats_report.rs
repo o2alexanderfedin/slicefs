@@ -33,7 +33,7 @@ fn new_fs(store: &Path, config: WalConfig) -> SliceFsFilesystem {
 }
 
 fn create(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
-    match h::handle_create(fs, ROOT, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    match h::handle_create(fs, ROOT, name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         CreateResult::Error(e) => panic!("create errno {e}"),
     }

@@ -126,12 +126,12 @@ mod imp {
             self.0.write().unwrap_or_else(PoisonError::into_inner)
         }
 
-        #[cfg_attr(not(feature = "lock-stats"), allow(dead_code, reason = "only the lock-stats code calls it"))]
+        #[cfg(feature = "lock-stats")]
         pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
             ok_or_poisoned(self.0.try_read())
         }
 
-        #[cfg_attr(not(feature = "lock-stats"), allow(dead_code, reason = "only the lock-stats code calls it"))]
+        #[cfg(feature = "lock-stats")]
         pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
             ok_or_poisoned(self.0.try_write())
         }
@@ -494,11 +494,10 @@ impl Meta {
     }
 
     /// Time the lock as `site` on `clock` (with `lock-stats`; else a no-op).
-    #[cfg_attr(not(feature = "lock-stats"), allow(unused_variables, reason = "only the lock-stats code keeps the site and the clock"))]
-    fn time(&mut self, site: Site, clock: &Arc<dyn Clock>) {
+    fn time(&mut self, _site: Site, _clock: &Arc<dyn Clock>) {
         #[cfg(feature = "lock-stats")]
         {
-            self.timed = Some(TimedSite { site, clock: Arc::clone(clock) });
+            self.timed = Some(TimedSite { site: _site, clock: Arc::clone(_clock) });
         }
     }
 }

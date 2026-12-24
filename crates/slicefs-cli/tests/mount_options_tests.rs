@@ -5,7 +5,7 @@
 //! No test here mounts: each one stops in the pre-flight steps, before the
 //! FUSE session.
 
-mod common;
+pub mod common;
 
 use std::io;
 use std::path::Path;

@@ -3,7 +3,7 @@
 //! hash-only pass and writes nothing to the store. `seed` needs `--name`
 //! (CLI-01). Nothing here mounts.
 
-mod common;
+pub mod common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

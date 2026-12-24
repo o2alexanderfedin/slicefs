@@ -63,7 +63,6 @@ pub fn ok(xml: &str) -> Reply {
 /// A PUT of an object that the store answered (not a part of an upload):
 /// its key, its conditions, and if it stored the object.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code, reason = "not each test file reads it")]
 pub struct Put {
     pub key: String,
     pub if_none_match: Option<String>,
@@ -438,7 +437,6 @@ impl Stub {
     /// `pack_table_get` (a GET of a pack whose range ends at the end of the
     /// pack: the read of its table), `pack_data_get` (any other GET of a
     /// pack) and `other`. Each class is in the map, also with a count of 0.
-    #[allow(dead_code, reason = "not each test file uses it")]
     pub fn seen_by_class(&self) -> BTreeMap<&'static str, usize> {
         let mut s = self.store.lock().unwrap();
         s.seen.clear();
@@ -451,7 +449,6 @@ impl Stub {
 
     /// The requests since the last look, each as its class (see
     /// [`Stub::seen_by_class`]) and its `method key` text, in order.
-    #[allow(dead_code, reason = "not each test file uses it")]
     pub fn seen_with_class(&self) -> Vec<(&'static str, String)> {
         let mut s = self.store.lock().unwrap();
         let seen = std::mem::take(&mut s.seen);
@@ -460,43 +457,36 @@ impl Stub {
     }
 
     /// The key is there.
-    #[allow(dead_code, reason = "not each test file uses it")]
     pub fn objects_have(&self, key: &str) -> bool {
         self.store.lock().unwrap().objects.contains_key(key)
     }
 
     /// The uploads that are open: not complete and not aborted.
-    #[allow(dead_code, reason = "not each test file uses it")]
     pub fn open_uploads(&self) -> usize {
         self.store.lock().unwrap().uploads.len()
     }
 
     /// The bytes of each part that an upload got, since the start.
-    #[allow(dead_code, reason = "not each test file uses it")]
     pub fn parts(&self) -> Vec<usize> {
         self.store.lock().unwrap().parts.clone()
     }
 
     /// The `If-None-Match` of each complete of an upload, since the start.
-    #[allow(dead_code, reason = "not each test file uses it")]
     pub fn completes(&self) -> Vec<Option<String>> {
         self.store.lock().unwrap().completes.clone()
     }
 
     /// The bytes of an object.
-    #[allow(dead_code, reason = "not each test file uses it")]
     pub fn object(&self, key: &str) -> Option<Vec<u8>> {
         self.store.lock().unwrap().objects.get(key).map(|o| o.data.clone())
     }
 
     /// The keys of all objects, in order.
-    #[allow(dead_code, reason = "not each test file uses it")]
     pub fn keys(&self) -> Vec<String> {
         self.store.lock().unwrap().objects.keys().cloned().collect()
     }
 
     /// The PUTs of objects that the store answered, since the start.
-    #[allow(dead_code, reason = "not each test file uses it")]
     pub fn puts(&self) -> Vec<Put> {
         self.store.lock().unwrap().puts.clone()
     }

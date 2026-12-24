@@ -169,7 +169,7 @@ pub fn load_store_on(
     }
     // A request in the journal is replayed by the caller (`oplog::replay_log`).
     let replayed = if state.pending == 0 { state.last } else { None };
-    let meta = open_meta(store_path, &io, &log, state.head, state.note, opened.header.as_ref(), wal_config, replayed)?;
+    let meta = open_meta(store_path, &io, &log, (state.head, state.note), opened.header.as_ref(), wal_config, replayed)?;
     Ok((meta, io, log))
 }
 
@@ -210,23 +210,19 @@ pub(crate) fn open_branch_io(
     meta_cache_size: usize,
     zstd_level: Option<i32>,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
-    open_branch_io_with(app, store_path, branch, local, hash, meta_cache_size, zstd_level, &LeaseSetup::default(), false, &print_sink())
+    open_branch_io_with(app, (store_path, branch), local, hash, (meta_cache_size, zstd_level), (&LeaseSetup::default(), false), &print_sink())
 }
 
 /// [`open_branch_io`] with the lease setup of the caller and `force`
 /// (`--force-takeover`). The note of a journal that was set aside goes to
 /// `out`.
-#[allow(clippy::too_many_arguments, reason = "the arguments of open_branch_io, the lease and the line sink")]
 pub(crate) fn open_branch_io_with(
     app: &(impl StoreOpener + HostPlaces + Hashers),
-    store_path: &Path,
-    branch: &str,
+    (store_path, branch): (&Path, &str),
     local: Option<&Path>,
     hash: Option<&str>,
-    meta_cache_size: usize,
-    zstd_level: Option<i32>,
-    lease: &LeaseSetup,
-    force: bool,
+    (meta_cache_size, zstd_level): (usize, Option<i32>),
+    (lease, force): (&LeaseSetup, bool),
     out: &LineSink,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
     crate::content::select_hash(app, store_path, hash)?;
@@ -255,13 +251,11 @@ pub fn set_aside_message(branch: &str, kept_at: &Path) -> String {
 /// last record of the journal that the caller applied (see
 /// `DictMetadataStore::note_replayed`). `header` is the header of the store
 /// (every commit object of the store carries its node ID).
-#[allow(clippy::too_many_arguments, reason = "the parts of one open; a struct would only move them")]
 pub(crate) fn open_meta(
     store_path: &Path,
     io: &Arc<Mutex<StoreIo>>,
     log: &Arc<storage_engine::BranchLog>,
-    head: Option<metadata::commit::Head>,
-    note: Vec<u8>,
+    (head, note): (Option<metadata::commit::Head>, Vec<u8>),
     header: Option<&header::Header>,
     wal_config: WalConfig,
     replayed: Option<metadata::wal::JournalLsn>,
@@ -305,7 +299,7 @@ pub(crate) fn recover_pending(
     state: &BranchState,
     opts: &crate::mount_target::RecoverOpts,
 ) -> Result<crate::mount_target::Recovered, Box<dyn std::error::Error>> {
-    let meta = open_meta(store_path, io, log, state.head, state.note.clone(), opts.header, opts.wal_config.clone(), None)?;
+    let meta = open_meta(store_path, io, log, (state.head, state.note.clone()), opts.header, opts.wal_config.clone(), None)?;
     let fs = SliceFsFilesystem::new(meta, io.clone(), Some(store_path.to_path_buf()));
     fs.content().set_zstd_level(opts.zstd_level);
     fs.set_dirty_config(opts.dirty);
@@ -1289,14 +1283,14 @@ pub(crate) fn start_in<A: MountServices>(
                 // nothing changed. The recorded write hash is checked here too.
                 let opened_branch = open_branch_io_with(
                     app,
-                    store_path,
-                    &branch,
+                    (store_path,
+                    &branch),
                     args.local_dir.as_deref(),
                     args.hash.as_deref(),
-                    meta_cache_size,
-                    Some(args.zstd_level),
-                    &args.lease,
-                    args.force_takeover,
+                    (meta_cache_size,
+                    Some(args.zstd_level)),
+                    (&args.lease,
+                    args.force_takeover),
                     out,
                 );
                 let (io, log) = match opened_branch {
@@ -1346,7 +1340,7 @@ pub(crate) fn start_in<A: MountServices>(
                 // branch, which each of its commits copies.
                 new_branch = state.head.is_none();
                 let note = if new_branch { new_branch_note(&branch)? } else { state.note.clone() };
-                let meta = open_meta(store_path, &io, &log, state.head, note, opened.header.as_ref(), wal_config, state.last)?;
+                let meta = open_meta(store_path, &io, &log, (state.head, note), opened.header.as_ref(), wal_config, state.last)?;
                 reader_lock = None;
                 (meta, io, true, Some((branch, renew)))
             }
@@ -1543,8 +1537,8 @@ pub(crate) fn start_in<A: MountServices>(
     let collector = collector_store.map(|store| {
         let start = || crate::collector::CollectorThread::start_with(app.collector(), store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), gc_sink, Some(readers_check(app, store_path)));
         match &ctl {
-            Some(host) => RootCollector::Host(host.use_collector(start)),
-            None => RootCollector::Own(start()),
+            Some(host) => RootCollector::Host { _guard: host.use_collector(start) },
+            None => RootCollector::Own { _guard: start() },
         }
     });
 
@@ -1614,8 +1608,8 @@ impl Drop for RecordGuard {
 /// The collector of a writable root: the use of the one collector of its
 /// store process, or (a root with no host) a thread of its own.
 enum RootCollector {
-    Host(#[allow(dead_code, reason = "kept only for its drop")] crate::store_host::CollectorUse),
-    Own(#[allow(dead_code, reason = "kept only for its drop")] crate::collector::CollectorThread),
+    Host { _guard: crate::store_host::CollectorUse },
+    Own { _guard: crate::collector::CollectorThread },
 }
 
 /// The entry of a root in its store process.
@@ -2019,8 +2013,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     #[cfg(debug_assertions)]
     set_test_panic_create(&started.fs, args.test_panic_create);
 
-    #[allow(unused_mut, reason = "only the macOS code changes mounted")]
-    let mut mounted = serve_root(&mut started, mountpoint, n_workers, &session_stop, || {
+    let mounted = serve_root(&mut started, mountpoint, n_workers, &session_stop, || {
         if let Some(line) = ready_line.as_deref() {
             println!("{line}");
         }
@@ -2028,13 +2021,15 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     own_ended.store(true, std::sync::atomic::Ordering::SeqCst);
 
     #[cfg(target_os = "macos")]
-    {
+    let mounted = {
         unmount_watch_shutdown.stop();
         let seen = unmount_watch.join().unwrap_or(true);
         if mounted.is_ok() && !seen {
-            mounted = Err(std::io::Error::other(no_volume_text(mountpoint, selected_backend)));
+            Err(std::io::Error::other(no_volume_text(mountpoint, selected_backend)))
+        } else {
+            mounted
         }
-    }
+    };
 
     // mount has returned: the FUSE session ended (destroy() ran after a
     // clean unmount). Stop the threads and release the locks, also when
@@ -3355,7 +3350,7 @@ mod tests {
         // The header is made once, with the test flag. A store "without" the
         // flag is a store for which this build knows the flag. The seed and
         // the clone write, so they run on the services of [`knowing`].
-        crate::test_flow::create_seed_clone_full(&knowing(), &store, &src, "base", None, None, None, &[RO_FLAG_LINE.trim_end().to_string()]).unwrap();
+        crate::test_flow::create_seed_clone_full(&knowing(), &store, &src, "base", None, (None, None), &[RO_FLAG_LINE.trim_end().to_string()]).unwrap();
         std::fs::create_dir_all(store.join("gc-tmp")).unwrap();
         std::fs::write(store.join("gc-tmp").join("bait"), b"x").unwrap();
         dir
@@ -3520,7 +3515,7 @@ mod tests {
         // A change that reaches the daemon (a backend may not honour `RO`) gets EROFS.
         assert!(
             matches!(
-                crate::handlers::handle_create(&s.fs, 1, "new.txt", 0o644, 0, 0, 0, libc::O_WRONLY),
+                crate::handlers::handle_create(&s.fs, 1, "new.txt", 0o644, 0, (0, 0), libc::O_WRONLY),
                 crate::handlers::CreateResult::Error(e) if e == libc::EROFS
             ),
             "create on a ro_compat mount gives EROFS"
@@ -4283,7 +4278,7 @@ mod tests {
     fn crash_with_a_log(app: &crate::App, store: &Path) {
         let (meta, io, log) = load_store_on(app, store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
         let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
-        let (ino, fh) = match handlers::handle_create(&fs, 1, "logged.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        let (ino, fh) = match handlers::handle_create(&fs, 1, "logged.bin", 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
             handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
             _ => panic!("create logged.bin"),
         };
@@ -4425,7 +4420,7 @@ mod tests {
     fn crash_with_an_open_file(app: &crate::App, store: &Path, bytes: &[u8]) {
         let (meta, io, log) = load_store_on(app, store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
         let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
-        let handlers::CreateResult::Ok(_, fh, _) = handlers::handle_create(&fs, 1, "open.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+        let handlers::CreateResult::Ok(_, fh, _) = handlers::handle_create(&fs, 1, "open.bin", 0o100_644, 0o022, (501, 20), libc::O_RDWR) else {
             panic!("create open.bin")
         };
         assert!(matches!(handlers::handle_write(&fs, fh, 0, bytes), handlers::WriteResult::Ok(_)), "write open.bin");
@@ -4696,7 +4691,7 @@ mod join_tests {
     /// A serve step whose final commit fails.
     fn failing_commit(started: &mut Started, _mp: &Path, _n: usize, _stop: &SessionStop, ready: &mut dyn FnMut()) -> std::io::Result<()> {
         ready();
-        let (ino, fh) = match crate::handlers::handle_create(&started.fs, 1, "x.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        let (ino, fh) = match crate::handlers::handle_create(&started.fs, 1, "x.txt", 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
             crate::handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
             _ => panic!("create"),
         };

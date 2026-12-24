@@ -1,7 +1,6 @@
 //! What the test files share.
 
 // Not every test file uses all of it.
-#![allow(dead_code)]
 
 use lab_conformance::{Lab, Outcome, Property, Scale, all};
 use lab_devices::{DEVICE_INFO, DeviceMock, KV_INFO, KvLowerMock};

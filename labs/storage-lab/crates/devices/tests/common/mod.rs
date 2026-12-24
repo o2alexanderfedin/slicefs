@@ -1,6 +1,5 @@
 //! One small example per program. The right answers are written by hand.
 
-#![allow(dead_code)]
 
 use lab_devices::{DEVICE_INFO, DeviceMock};
 use lab_facade::*;

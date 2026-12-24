@@ -280,35 +280,30 @@ fn places(
 /// objects are in `packs`, and stores it. `get` reads nodes; `beat` is called
 /// between steps, so the caller can renew its leases. The object has the
 /// origin `origin` (D-16): the caller holds its number in its in-flight set.
-#[allow(clippy::too_many_arguments, reason = "the parts of a commit, its reader and the caller's beat")]
 pub fn make(
     store: &Store,
     origin: Origin,
-    root: ObjectId,
-    kind: u8,
+    (root, kind): (ObjectId, u8),
     refs: &dyn Refs,
     packs: &[PackName],
     get: &GetMany<'_>,
     beat: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Built> {
-    make_keeping(store, origin, root, kind, refs, packs, get, beat, None)
+    make_keeping(store, origin, (root, kind), refs, packs, get, (beat, None))
 }
 
 /// [`make`]. With `keep`, the dictionary names only the packs that
 /// `keep.held` accepts, and the new packs of `keep.copy` (#540): an object
 /// that the commit reaches and that no held pack has is read through `get`,
 /// one at a time, and copied.
-#[allow(clippy::too_many_arguments, reason = "the parts of a commit, its reader, the caller's beat and its packs")]
 pub fn make_keeping(
     store: &Store,
     origin: Origin,
-    root: ObjectId,
-    kind: u8,
+    (root, kind): (ObjectId, u8),
     refs: &dyn Refs,
     packs: &[PackName],
     get: &GetMany<'_>,
-    beat: &mut dyn FnMut() -> Result<()>,
-    mut keep: Option<&mut Keep<'_>>,
+    (beat, mut keep): (&mut dyn FnMut() -> Result<()>, Option<&mut Keep<'_>>),
 ) -> Result<Built> {
     let b = SnapshotBuilder::new(&store.scratch, store.hasher, store.t.snapshot, origin)?;
     let c = store.t.snapshot;

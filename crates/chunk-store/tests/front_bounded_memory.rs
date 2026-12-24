@@ -12,7 +12,7 @@
 //! The tests of this file run one after the other (the peak of the process is
 //! one number), and each one sets the peak to the size of the process first.
 
-mod common;
+pub mod common;
 
 use chunk_store::engine::{ChunkStore, Options};
 use chunk_store::{Blake3_256, ChunkProfile, ObjectHasher, ObjectId};

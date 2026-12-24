@@ -1,9 +1,8 @@
 //! The tool on a small S3 server in this process, with the login of the
 //! standard variables.
 
-#[allow(dead_code, reason = "not each part of the server is used here")]
 #[path = "../../storage-s3/tests/common/stub.rs"]
-mod stub_server;
+pub mod stub_server;
 
 use std::fs;
 use std::process::{Command, Output, Stdio};

@@ -8,7 +8,7 @@
 //! is opened again. Each machine of a test is an `App` with its own
 //! `--local-dir`.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

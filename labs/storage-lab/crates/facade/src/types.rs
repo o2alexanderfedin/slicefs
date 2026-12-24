@@ -49,10 +49,13 @@ pub struct Page<T> {
 }
 
 /// Bytes of a known length that a stream write reads part by part.
-#[allow(clippy::len_without_is_empty)]
 pub trait Source {
     /// The length in bytes.
     fn len(&self) -> u64;
+    /// Whether this source contains zero bytes.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     /// Fills `buf` from `off`. A range past the end is an error of kind Io.
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<()>;
 }

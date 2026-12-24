@@ -2,7 +2,7 @@
 //! seed makes has a snapshot metadata object, and the store header (the tag
 //! `sys/format`) has none (OBJ-02, D-16).
 
-mod common;
+pub mod common;
 
 use std::sync::mpsc;
 use std::time::Duration;

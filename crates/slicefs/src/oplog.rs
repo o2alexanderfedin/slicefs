@@ -332,18 +332,18 @@ impl<'a> Replayer<'a> {
             // and a number that a failed request used up has no record. An
             // inode that exists already fails the create (AlreadyExists).
             Op::Create { parent, name, mode, umask, uid, gid, flags, ino } => {
-                match handlers::handle_create_at(fs, *parent, name, *mode, *umask, *uid, *gid, *flags, Some(*ino)) {
+                match handlers::handle_create_at(fs, *parent, name, (*mode, *umask), (*uid, *gid), *flags, Some(*ino)) {
                     handlers::CreateResult::Ok(_, fh, _) => { self.handles.insert(*ino, fh); }
                     _ => return Err(bad("create")),
                 }
             }
             Op::Mkdir { parent, name, mode, umask, uid, gid, ino } => {
-                if !matches!(handlers::handle_mkdir_at(fs, *parent, name, *mode, *umask, *uid, *gid, Some(*ino)), handlers::EntryResult::Ok(..)) {
+                if !matches!(handlers::handle_mkdir_at(fs, *parent, name, *mode, *umask, (*uid, *gid), Some(*ino)), handlers::EntryResult::Ok(..)) {
                     return Err(bad("mkdir"));
                 }
             }
             Op::Mknod { parent, name, mode, umask, rdev, uid, gid, ino } => {
-                if !matches!(handlers::handle_mknod_at(fs, *parent, name, *mode, *umask, *rdev, *uid, *gid, Some(*ino)), handlers::EntryResult::Ok(..)) {
+                if !matches!(handlers::handle_mknod_at(fs, *parent, name, (*mode, *umask), *rdev, (*uid, *gid), Some(*ino)), handlers::EntryResult::Ok(..)) {
                     return Err(bad("mknod"));
                 }
             }
@@ -385,7 +385,7 @@ impl<'a> Replayer<'a> {
             Op::Setattr { ino, mode, uid, gid, size, atime, mtime } => {
                 let fh = self.handles.get(ino).copied();
                 if !matches!(
-                    handlers::handle_setattr(fs, *ino, *mode, *uid, *gid, *size, fh, *atime, *mtime),
+                    handlers::handle_setattr(fs, *ino, *mode, (*uid, *gid), *size, fh, (*atime, *mtime)),
                     handlers::AttrResult::Ok(_)
                 ) {
                     return Err(bad("setattr"));

@@ -7,7 +7,7 @@
 //! stdout and stderr go to files, so a client that waits for ever fails the
 //! test and a full pipe cannot block it.
 
-mod common;
+pub mod common;
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -110,7 +110,7 @@ fn target_of(store: &Path, id: &RefId) -> ObjectKey {
 /// Create `name` in the root directory with `bytes`, through the request
 /// handlers (they log each request).
 fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
-    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     };
@@ -657,7 +657,7 @@ fn unmount(started: Started) {
 /// Create `name` through the request handlers and keep it open: the inode
 /// and the write handle.
 fn create_open(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
-    match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     }

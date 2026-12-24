@@ -6,7 +6,7 @@
 use chunk_store::file::{FileReader, FileWriter};
 use chunk_store::{ChunkProfile, ChunkStore, ObjectId, Options};
 
-mod common;
+pub mod common;
 
 const MIB: u32 = 1024 * 1024;
 

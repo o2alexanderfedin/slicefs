@@ -125,7 +125,7 @@ pub(crate) fn in_mount_table(mountpoint: &Path) -> Option<bool> {
 
 /// The mount points of a `/proc/self/mountinfo` text: field 5 of each line,
 /// with the octal escapes of the kernel (`\040` for a space) decoded.
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "macOS reads its mount table with getfsstat; only the tests use this there"))]
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn mount_points_of(table: &[u8]) -> Vec<Vec<u8>> {
     table
         .split(|&b| b == b'\n')
@@ -283,7 +283,7 @@ fn trim_slashes(path: &[u8]) -> &[u8] {
 /// strings (the environment follows). `None` for a buffer that does not have
 /// this form: too short, a negative argc, or fewer NUL-terminated strings
 /// than argc. Safe code: every index is checked.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS reads KERN_PROCARGS2; Linux reads /proc/<pid>/cmdline, and only the tests use this there"))]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) fn procargs2_argv(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
     let (head, rest) = buf.split_first_chunk::<4>()?;
     let argc = usize::try_from(i32::from_ne_bytes(*head)).ok()?;
@@ -629,7 +629,7 @@ fn kill_and_reap(mut child: std::process::Child) {
 
 /// The file names in the output of `lsof -F n`: the lines that start with
 /// `n`. The other lines (`p<pid>`, `f<fd>`) are left out.
-#[cfg_attr(target_os = "linux", allow(dead_code, reason = "Linux reads /proc/<pid>/fd; only the tests use this there"))]
+#[cfg(any(test, not(target_os = "linux")))]
 fn lsof_names(out: &[u8]) -> Vec<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     out.split(|&b| b == b'\n').filter_map(|l| l.strip_prefix(b"n")).filter(|n| !n.is_empty()).map(|n| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(n))).collect()

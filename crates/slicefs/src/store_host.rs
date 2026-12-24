@@ -41,6 +41,9 @@
 //! or joined while any lock of the host is held.
 
 use std::error::Error;
+
+type RootTarget = (Arc<RootGate>, Weak<SliceFsFilesystem>);
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
@@ -502,8 +505,7 @@ impl StoreHost {
     /// goes to the writable root whose ref it names; else to the first root
     /// (the commit then gives the head of the ref, as before). `Ok(None)`:
     /// no root.
-    #[allow(clippy::type_complexity, reason = "the request lock and the file system of one root")]
-    fn target<A: StoreOpener + HostPlaces + Hashers>(&self, app: &A, sel: Option<&str>) -> Result<Option<(Arc<RootGate>, Weak<SliceFsFilesystem>)>, String> {
+    fn target<A: StoreOpener + HostPlaces + Hashers>(&self, app: &A, sel: Option<&str>) -> Result<Option<RootTarget>, String> {
         let roots: Vec<(Option<String>, bool, Arc<RootGate>, Weak<SliceFsFilesystem>)> =
             self.reg().roots.iter().map(|e| (e.name.clone(), e.writable, Arc::clone(&e.gate), e.fs.clone())).collect();
         if roots.len() > 1 && sel.is_none() {
@@ -578,7 +580,7 @@ pub(crate) const CLIENT_POLL: Duration = Duration::from_secs(1);
 pub(crate) struct SignalStop {
     /// The mount points that did not unmount within the limit: their
     /// sessions were stopped after the limit.
-    #[cfg_attr(not(test), expect(dead_code, reason = "StopOps::late prints the line of each late mount; the list is for the tests"))]
+    #[cfg(test)]
     pub(crate) late: Vec<PathBuf>,
     /// The joins that are still in their start (they end when their start
     /// ends).
@@ -603,8 +605,12 @@ pub(crate) fn signal_stop(
     times: StopTimes,
 ) -> SignalStop {
     let (sessions, starting) = host.map(StoreHost::begin_stop).unwrap_or_default();
-    let late = stop_all(sessions.into_iter().chain(own).collect(), ops, clock, times);
-    SignalStop { late, starting }
+    let _late = stop_all(sessions.into_iter().chain(own).collect(), ops, clock, times);
+    SignalStop {
+        #[cfg(test)]
+        late: _late,
+        starting,
+    }
 }
 
 /// The default of `mount.unmount_limit`: the time that a mount has at the
@@ -1025,7 +1031,7 @@ mod tests {
     }
 
     fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
-        let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
             CreateResult::Ok(ino, fh, _) => (ino, fh),
             _ => panic!("create {name}"),
         };
@@ -1820,7 +1826,7 @@ mod tests {
     fn b_works(fs: Arc<SliceFsFilesystem>, commit: bool) {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let (ino, fh) = match handlers::handle_create(&fs, 1, "b-big.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+            let (ino, fh) = match handlers::handle_create(&fs, 1, "b-big.bin", 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
                 CreateResult::Ok(ino, fh, _) => (ino, fh),
                 _ => panic!("create in b"),
             };

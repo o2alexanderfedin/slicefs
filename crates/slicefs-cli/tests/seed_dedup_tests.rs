@@ -4,7 +4,7 @@
 //! large tree with a small change stores only the changed chunks, the big
 //! chunks too.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

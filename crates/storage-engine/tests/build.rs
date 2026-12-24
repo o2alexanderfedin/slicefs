@@ -1,6 +1,9 @@
 //! Builds and journals on a real directory.
 
 use std::fs;
+
+type LiveHook = Arc<dyn Fn() + Send + Sync>;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,8 +22,7 @@ use storage_engine::{
 #[derive(Default)]
 struct TestClock {
     now: Mutex<Duration>,
-    #[allow(clippy::type_complexity, reason = "a hook of a test")]
-    live: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    live: Mutex<Option<LiveHook>>,
 }
 
 impl Clock for TestClock {

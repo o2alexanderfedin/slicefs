@@ -1,6 +1,5 @@
 //! A world in a temporary directory, and small helpers.
 
-#![allow(dead_code)]
 
 use lab_conformance::{Lab, Property, Scale, all};
 use lab_facade::*;

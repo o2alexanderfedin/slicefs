@@ -9,7 +9,7 @@
 //! refuses a name that is not UTF-8 (EILSEQ). The Linux FUSE check
 //! `scripts/docker-linux-test/raw-names.sh` seeds a real raw source.
 
-mod common;
+pub mod common;
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -64,7 +64,7 @@ fn tag(store: &Path, source: &str, name: &str) {
 
 /// Create `name` in `parent` with `bytes`, through the request handlers.
 fn write_file(fs: &SliceFsFilesystem, parent: u64, name: &str, bytes: &[u8]) -> u64 {
-    let (ino, fh) = match handlers::handle_create(fs, parent, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match handlers::handle_create(fs, parent, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     };

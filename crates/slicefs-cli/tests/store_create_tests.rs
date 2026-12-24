@@ -2,7 +2,7 @@
 //! stdout, the exit codes, the hidden `--format-line`, and a `seed` into the
 //! store that it made. Nothing here mounts.
 
-mod common;
+pub mod common;
 
 use std::path::Path;
 use std::process::{Command, Output};

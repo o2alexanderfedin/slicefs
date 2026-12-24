@@ -3,7 +3,7 @@
 //! and `store create` refuses another profile on an existing store with no
 //! change. A seed into an existing store keeps the profile of the store.
 
-mod common;
+pub mod common;
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -169,7 +169,7 @@ fn seeded_large(dir: &Path) -> PathBuf {
 fn seeded_large_with(dir: &Path, lines: &[String]) -> PathBuf {
     let app = common::builder(slicefs::Config::default()).known_flag("test-ro-feature").build().unwrap();
     let store = dir.join("store");
-    create_seed_clone_full(&app, &store, &source(dir), "base", None, Some(large()), None, lines).unwrap();
+    create_seed_clone_full(&app, &store, &source(dir), "base", None, (Some(large()), None), lines).unwrap();
     store
 }
 

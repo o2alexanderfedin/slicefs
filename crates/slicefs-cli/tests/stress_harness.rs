@@ -24,7 +24,7 @@
 //! File bytes are never held in RAM as a model: a block is a function of
 //! (seed, file, block, version), and the model keeps only versions.
 
-mod common;
+pub mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -621,11 +621,11 @@ impl Ctx {
     fn write_blocks(&self, hs: &mut Hists, fh: u64, first: usize, n: usize, out: &mut Vec<Mismatch>) {
         let one = self.one.as_ref().expect("one-file context");
         let mut buf = Vec::with_capacity(n * BLOCK);
-        #[allow(clippy::needless_range_loop, reason = "the index is also the block number; it must stay in range")]
-        for b in first..first + n {
+        for (offset, pending) in one.model.pending[first..first + n].iter().enumerate() {
+            let b = first + offset;
             // Only the owner writes this block: pending is the last version.
-            let v = one.model.pending[b].load(Ordering::SeqCst) + 1;
-            one.model.pending[b].store(v, Ordering::SeqCst);
+            let v = pending.load(Ordering::SeqCst) + 1;
+            pending.store(v, Ordering::SeqCst);
             buf.extend_from_slice(&block_bytes(self.cfg.seed, FILE_ID, b as u64, v));
         }
         let r = self.gated(hs, Kind::Write, || h::handle_write(&self.fs, fh, (first * BLOCK) as u64, &buf));
@@ -822,10 +822,9 @@ impl Ctx {
         let start = rng.below(MAX_BLOCKS - n + 1);
         let mut ver = ent.ver;
         let mut buf = Vec::with_capacity(n * BLOCK);
-        #[allow(clippy::needless_range_loop, reason = "the index is also the block number; it must stay in range")]
-        for b in start..start + n {
-            ver[b] += 1;
-            buf.extend_from_slice(&block_bytes(self.cfg.seed, ent.ino, b as u64, ver[b]));
+        for (offset, version) in ver[start..start + n].iter_mut().enumerate() {
+            *version += 1;
+            buf.extend_from_slice(&block_bytes(self.cfg.seed, ent.ino, (start + offset) as u64, *version));
         }
         match self.gated(hs, Kind::Write, || h::handle_write(&self.fs, fh, (start * BLOCK) as u64, &buf)) {
             WriteResult::Ok(k) if k as usize == buf.len() => {
@@ -878,7 +877,7 @@ impl Ctx {
                     let dir = if rng.below(2) == 0 { own } else { dirs.shared };
                     let name = fresh(&mut counter);
                     let r = self.gated(hs, Kind::Create, || {
-                        h::handle_create(&self.fs, dir, &name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR)
+                        h::handle_create(&self.fs, dir, &name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR)
                     });
                     let (ino, fh) = match r {
                         CreateResult::Ok(ino, fh, _) => (ino, fh),
@@ -1204,11 +1203,11 @@ fn run(cfg: Config) -> Outcome {
     let gate = fs.commit_gate();
     let (one, dirs) = match cfg.mode {
         Mode::OneFile | Mode::MultiHandle => {
-            let ino = match h::handle_create(&fs, ROOT, "one-file", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+            let ino = match h::handle_create(&fs, ROOT, "one-file", S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
                 CreateResult::Ok(ino, fh, _) => {
                     assert!(
                         matches!(
-                            h::handle_setattr(&fs, ino, None, None, None, Some(cfg.file_bytes), Some(fh), None, None),
+                            h::handle_setattr(&fs, ino, None, (None, None), Some(cfg.file_bytes), Some(fh), (None, None)),
                             AttrResult::Ok(_)
                         ),
                         "seed={} setattr size",
@@ -1513,7 +1512,7 @@ fn model_detects_planted_bug() {
     if o.models[0].files.is_empty() {
         // Make sure one live file exists: create it and add it to the model.
         let name = "t0-planted".to_string();
-        let ino = match h::handle_create(&o.ctx.fs, own, &name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+        let ino = match h::handle_create(&o.ctx.fs, own, &name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
             CreateResult::Ok(ino, fh, _) => {
                 assert!(matches!(h::handle_release(&o.ctx.fs, ino, fh), EmptyResult::Ok));
                 ino
@@ -1564,7 +1563,7 @@ fn strict_gate_catches_a_request_without_the_gate() {
     }
     let dir = TempDir::new().unwrap();
     let fs = new_fs(dir.path(), WalConfig::PerOp);
-    let fh = match h::handle_create(&fs, ROOT, "f", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    let fh = match h::handle_create(&fs, ROOT, "f", S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(_, fh, _) => fh,
         CreateResult::Error(e) => panic!("create errno {e}"),
     };
@@ -1637,7 +1636,7 @@ fn serialize_off_target() {
 /// of these requests, and not each kind writes a record (a read writes
 /// none). These requests always write records, whatever the seed is.
 fn after_the_last_cut(fs: &SliceFsFilesystem, seed: u64) {
-    let (ino, fh) = match h::handle_create(fs, ROOT, "after-the-last-cut", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match h::handle_create(fs, ROOT, "after-the-last-cut", S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         CreateResult::Error(e) => panic!("seed={seed} create after the last cut: errno {e}"),
     };
@@ -1767,7 +1766,7 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
 
 /// Create an empty file; the inode and the open handle.
 fn create_file(fs: &SliceFsFilesystem, parent: u64, name: &str, seed: u64) -> (u64, u64) {
-    match h::handle_create(fs, parent, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    match h::handle_create(fs, parent, name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         CreateResult::Error(e) => panic!("seed={seed} create {name} errno {e}"),
     }
@@ -2118,7 +2117,7 @@ fn s5_gate_fairness() {
                 let name = format!("w{i}");
                 i += 1;
                 let r = ctx.gated(&mut hs, Kind::Create, || {
-                    h::handle_create(&ctx.fs, work, &name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR)
+                    h::handle_create(&ctx.fs, work, &name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR)
                 });
                 let (ino, fh) = match r {
                     CreateResult::Ok(ino, fh, _) => (ino, fh),
@@ -2242,7 +2241,7 @@ fn s6_small_fsync() {
             for i in 0..files {
                 let data = block_bytes(seed, 1, i as u64, 1);
                 let (ino, fh) = match ctx.gated(&mut hs, Kind::Create, || {
-                    h::handle_create(&ctx.fs, dir, &format!("f{i}"), S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR)
+                    h::handle_create(&ctx.fs, dir, &format!("f{i}"), S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR)
                 }) {
                     CreateResult::Ok(ino, fh, _) => (ino, fh),
                     CreateResult::Error(e) => panic!("seed={seed} create errno {e}"),
@@ -2361,10 +2360,9 @@ fn s7_budget_baseline() {
                     // One write of `n` blocks from block `first`: bump the versions, fill, write.
                     let put = |first: usize, n: usize, hs: &mut Hists, out: &mut Vec<Mismatch>, buf: &mut Vec<u8>, ver: &mut Vec<u32>| {
                         buf.clear();
-                        #[allow(clippy::needless_range_loop, reason = "the index is also the block number; it must stay in range")]
-                        for b in first..first + n {
-                            ver[b] += 1;
-                            buf.extend_from_slice(&block_bytes(seed, fid, b as u64, ver[b]));
+                        for (offset, version) in ver[first..first + n].iter_mut().enumerate() {
+                            *version += 1;
+                            buf.extend_from_slice(&block_bytes(seed, fid, (first + offset) as u64, *version));
                         }
                         // Flusher form: the throttle first, with no lock held (as in the
                         // FUSE write callback). Else the write pays at once (`handle_write`).

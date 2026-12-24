@@ -2,7 +2,7 @@
 //! starts the server and prints the variables to set. Without
 //! `S3_LANE_ENDPOINT` these tests fail; they never pass without a server.
 
-mod common;
+pub mod common;
 
 use common::{check_stub, check_world};
 

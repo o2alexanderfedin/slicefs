@@ -1,7 +1,7 @@
 //! One test per property: the stub passes it under each crash model of its
 //! rule.
 
-mod common;
+pub mod common;
 
 use common::{lab, property};
 use lab_conformance::{Outcome, all};

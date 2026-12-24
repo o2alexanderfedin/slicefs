@@ -1,6 +1,6 @@
 //! Blobs, uploads and refs.
 
-mod common;
+pub mod common;
 
 use common::{TempWorld, blob, fails, list};
 use lab_facade::*;

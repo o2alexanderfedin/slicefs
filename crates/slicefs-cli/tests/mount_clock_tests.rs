@@ -7,7 +7,7 @@
 //! Every wait in this file has a limit of real time (the watchdog, and the
 //! caps of the manual clock).
 
-mod common;
+pub mod common;
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -55,7 +55,7 @@ fn a_commit_timer_commits_on_the_manual_clock() {
     let fs = &started.fs;
 
     // A change that the commit timer must commit.
-    let (ino, fh) = match h::handle_create(fs, 1, "new.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match h::handle_create(fs, 1, "new.txt", 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         CreateResult::Error(e) => panic!("create: errno {e}"),
     };
@@ -94,7 +94,7 @@ fn an_idle_file_is_saved_on_the_manual_clock() {
     let fs = &started.fs;
     let idle = Duration::from_secs(fs.test_dirty_config().idle_secs);
 
-    let (ino, fh) = match h::handle_create(fs, 1, "idle.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match h::handle_create(fs, 1, "idle.txt", 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         CreateResult::Error(e) => panic!("create: errno {e}"),
     };
@@ -133,7 +133,7 @@ fn a_throttled_writer_pays_at_the_limit_of_the_manual_clock() {
         assert!(t.elapsed() < Duration::from_secs(10), "the flusher of the mount runs");
         std::thread::yield_now();
     }
-    let (ino, fh) = match h::handle_create(fs, 1, "throttled.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match h::handle_create(fs, 1, "throttled.txt", 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         CreateResult::Error(e) => panic!("create: errno {e}"),
     };

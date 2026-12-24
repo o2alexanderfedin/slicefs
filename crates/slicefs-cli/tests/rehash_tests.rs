@@ -5,7 +5,7 @@
 //! make first), and a copy that is not done is refused at open until the same
 //! command finishes it.
 
-mod common;
+pub mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -70,7 +70,7 @@ fn write_file(fs: &SliceFsFilesystem, parent: u64, name: &str, bytes: &[u8]) {
 /// handlers of a mount, so each request goes to the write log.
 fn write_logged(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
     use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, WriteResult};
-    let CreateResult::Ok(ino, fh, _) = h::handle_create(fs, 1, name, 0o100_644, 0o022, 0, 0, libc::O_RDWR) else { panic!("create {name}") };
+    let CreateResult::Ok(ino, fh, _) = h::handle_create(fs, 1, name, 0o100_644, 0o022, (0, 0), libc::O_RDWR) else { panic!("create {name}") };
     assert!(matches!(h::handle_write(fs, fh, 0, bytes), WriteResult::Ok(_)), "write {name}");
     assert!(matches!(h::handle_release(fs, ino, fh), EmptyResult::Ok), "release {name}");
 }

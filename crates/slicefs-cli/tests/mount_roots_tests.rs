@@ -7,7 +7,7 @@
 //! `shutdown` and then `stop`. A test never leaks a `Started`: a leaked store
 //! lock would block the next `start`.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -104,7 +104,7 @@ fn file_in(store: &Path, commit: &ObjectKey, name: &str) -> Option<Vec<u8>> {
 /// Create `name` in the root directory with `bytes`, through the request
 /// handlers (they log each request).
 fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
-    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     };
@@ -244,7 +244,7 @@ fn a_tag_mount_reads_and_refuses_writes() {
     assert!(!sees(&started.fs, "new.txt"), "the tag's tree has no file of a later commit");
     assert_eq!(read_all(&started.fs, "a.txt").as_deref(), Some(&b"hello"[..]));
     assert_eq!(read_all(&started.fs, "big.bin").as_deref(), Some(&pseudo_random(300_000, 7)[..]));
-    assert!(matches!(handlers::handle_create(&started.fs, 1, "x.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR), handlers::CreateResult::Error(e) if e == libc::EROFS));
+    assert!(matches!(handlers::handle_create(&started.fs, 1, "x.txt", 0o100_644, 0o022, (501, 20), libc::O_RDWR), handlers::CreateResult::Error(e) if e == libc::EROFS));
     assert!(matches!(handlers::handle_mkdir(&started.fs, 1, "d", 0o755, 0o022, 501, 20), handlers::EntryResult::Error(e) if e == libc::EROFS));
     assert!(matches!(handlers::handle_unlink(&started.fs, 1, "a.txt"), handlers::EmptyResult::Error(e) if e == libc::EROFS));
     assert!(!sees(&started.fs, "x.txt") && !sees(&started.fs, "d"));

@@ -9,7 +9,7 @@
 //! `slicefs` binary. It runs with a 30 s deadline, and its stdout and stderr
 //! go to files, so a full pipe cannot block it.
 
-mod common;
+pub mod common;
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -57,7 +57,7 @@ fn refused(run: &Run) -> &str {
 /// handlers.
 fn write_file(fs: &slicefs_cli::filesystem::SliceFsFilesystem, name: &str, bytes: &[u8]) {
     use slicefs_cli::handlers;
-    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     };
@@ -471,7 +471,7 @@ fn a_commit_goes_to_the_mount_and_a_create_runs_beside_it() {
     let app = common::app(None);
     let (dir, store, main) = seeded();
     let started = mount(&store);
-    match slicefs_cli::handlers::handle_create(&started.fs, 1, "w.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    match slicefs_cli::handlers::handle_create(&started.fs, 1, "w.txt", 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         slicefs_cli::handlers::CreateResult::Ok(ino, fh, _) => {
             assert!(matches!(slicefs_cli::handlers::handle_release(&started.fs, ino, fh), slicefs_cli::handlers::EmptyResult::Ok));
         }

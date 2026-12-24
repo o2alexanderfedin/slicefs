@@ -48,6 +48,9 @@
 //!   [`Exec::Host`] always works. [`Exec::Auto`] picks one.
 
 use crate::error::Result;
+
+/// Receives a batch position and the bytes, if found.
+pub type ReadSink<'a> = dyn FnMut(usize, Option<&[u8]>) -> Result<()> + 'a;
 use crate::types::{Epoch, Lsn, ObjId, Page, Source, Version};
 use crate::world::World;
 use std::sync::Arc;
@@ -195,10 +198,13 @@ pub struct GcReport {
 /// An open object. After the object was removed it gives the right bytes or
 /// NotFound, as `Info::reads_survive_removal` says. It never gives wrong
 /// bytes and never Corrupt for a removed object.
-#[allow(clippy::len_without_is_empty)]
 pub trait ObjReader: Send {
     /// The length in bytes.
     fn len(&self) -> u64;
+    /// Whether this source contains zero bytes.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     /// Fills `buf` from `off`. A range past the end is an error of kind Io.
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<()>;
 }
@@ -253,7 +259,7 @@ pub trait Session: Send + Sync {
         &self,
         ids: &[ObjId],
         via: Exec,
-        sink: &mut dyn FnMut(usize, Option<&[u8]>) -> Result<()>,
+        sink: &mut ReadSink<'_>,
     ) -> Result<()>;
 
     /// Tells which objects exist. This does not pin an object in a GC.

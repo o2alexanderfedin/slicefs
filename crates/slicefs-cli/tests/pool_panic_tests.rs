@@ -7,7 +7,7 @@
 //! parent and the other tests do not (research Pitfall 2). The parent
 //! kills a child that has not ended after `CHILD_LIMIT`.
 
-mod common;
+pub mod common;
 
 use std::fs::File;
 use std::os::unix::process::ExitStatusExt;
@@ -43,7 +43,7 @@ fn data(seed: u64, n: usize) -> Vec<u8> {
 }
 
 fn create(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
-    match h::handle_create(fs, 1, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    match h::handle_create(fs, 1, name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         _ => panic!("create {name}"),
     }

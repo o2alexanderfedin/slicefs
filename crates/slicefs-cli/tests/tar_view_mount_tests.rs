@@ -16,12 +16,11 @@
 //! `scripts/docker-linux-test/tar-view.sh` reads the file through the Linux
 //! kernel.
 
-mod common;
+pub mod common;
 
 #[cfg(feature = "s3")]
 #[path = "../../storage-s3/tests/common/stub.rs"]
-#[allow(dead_code, reason = "these tests use a part of the stub")]
-mod stub_server;
+pub mod stub_server;
 
 use std::collections::BTreeMap;
 #[cfg(feature = "s3")]

@@ -4,7 +4,7 @@
 //! folder, the host name or the user name, is in the output. Nothing here
 //! mounts.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

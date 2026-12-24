@@ -10,7 +10,7 @@
 //! The parked tests hold no commit gate and run no commit thread while a
 //! step is parked (RESEARCH Pitfall 8).
 
-mod common;
+pub mod common;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -590,9 +590,7 @@ fn forced_drops_keep_content_and_the_cap() {
     fs.test_set_rebase_hook(None);
     let mut model = base.clone();
     for (t, &n) in counts.iter().enumerate() {
-        #[allow(clippy::needless_range_loop, reason = "the index is the write number of thread t; it indexes plan[t] and version(t, i)")]
-        for i in 0..n {
-            let b = plan[t][i];
+        for (i, &b) in plan[t][..n].iter().enumerate() {
             model[b * BLOCK..(b + 1) * BLOCK].copy_from_slice(&version(t, i));
         }
     }
@@ -1079,7 +1077,7 @@ fn logged_fs(store: &Path) -> SliceFsFilesystem {
 }
 
 fn h_create(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
-    match h::handle_create(fs, 1, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
+    match h::handle_create(fs, 1, name, S_IFREG | 0o644, 0o022, (501, 20), libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
         CreateResult::Error(e) => panic!("create {name} errno {e}"),
     }

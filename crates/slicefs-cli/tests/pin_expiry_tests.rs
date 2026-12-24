@@ -3,7 +3,7 @@
 //! `pin/<uuid>`, a temporary branch is the engine branch `tmp/<uuid>`, and the
 //! sweep deletes ended ones by name. No FUSE mount.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -98,7 +98,7 @@ fn files_of(store: &Path, sel: &str) -> Vec<String> {
 fn add_file(store: &Path, name: &str) {
     let app = common::app(None);
     let started = start(&app, store, &StartArgs::default(), None).expect("the mount starts");
-    match handlers::handle_create(&started.fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+    match handlers::handle_create(&started.fs, 1, name, 0o100_644, 0o022, (501, 20), libc::O_RDWR) {
         handlers::CreateResult::Ok(ino, fh, _) => {
             assert!(matches!(handlers::handle_release(&started.fs, ino, fh), handlers::EmptyResult::Ok));
         }

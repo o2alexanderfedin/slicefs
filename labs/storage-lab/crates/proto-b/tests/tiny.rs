@@ -5,7 +5,7 @@
 //! `bounded_memory` is not here. It would move 64 MiB through packs of some
 //! KiB.
 
-mod common;
+pub mod common;
 
 use common::{DirWorld, Dirs};
 use lab_conformance::Property;
