@@ -14,7 +14,7 @@ jobs:
           persist-credentials: false
       - run: |
           nproc
-          cat /sys/fs/cgroup/{cpu.max,memory.max}
+          cat /sys/fs/cgroup/{cpu.max,memory.max} || true
           for pass in {1..8}; do
             echo "STRESS_PASS $pass"
             RUST_BACKTRACE=1 cargo test --locked -p slicefs-cli --test stress_harness -- --nocapture
