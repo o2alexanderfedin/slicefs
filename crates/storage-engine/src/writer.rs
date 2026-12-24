@@ -205,9 +205,11 @@ struct Flight {
     idle: usize,
     /// The upload threads end: the writer closes or drops.
     stop: bool,
-    /// The first error of an upload thread since the last `flush`. Each put
-    /// gives it (a copy), and the next `flush` gives it and clears it. The
-    /// pack of that upload stays sealed: a later flush uploads it again.
+    /// The first error of an upload thread that no caller got yet. The next
+    /// put or `flush` gives it and clears it (#811: a caller that puts
+    /// before it flushes, as a metadata commit does, must not get it on each
+    /// put for ever). The pack of that upload stays sealed: the next flush,
+    /// or a put that waits for a slot, uploads it again.
     failed: Option<Error>,
 }
 
@@ -1306,11 +1308,12 @@ impl Writer {
     /// commit of a branch keeps its nodes there.
     fn put_as(&self, data: &[u8], node: bool) -> Result<ObjectId> {
         self.check_tuning()?;
-        // An upload thread failed: each put gives that error until a flush.
+        // An upload thread failed: the next put or flush gives that error
+        // once, and clears it (#811).
         if self.store.t.background_uploads
-            && let Some(e) = &lock(&self.core.flight).failed
+            && let Some(e) = lock(&self.core.flight).failed.take()
         {
-            return Err(again(e));
+            return Err(e);
         }
         if data.len() > self.store.t.max_object {
             return Err(bad("the object is too long"));
@@ -3032,7 +3035,7 @@ impl Core {
                     fl.idle -= 1;
                 }
             };
-            // The error is in `Flight::failed`: a put and the flush give it.
+            // The error is in `Flight::failed`: the next put or flush gives it.
             // A panic of the upload is an error of it too (see `Unwound`),
             // and the thread lives on for the next job (WR-01 of the phase 57
             // review): a thread that ended would leave its queued jobs with

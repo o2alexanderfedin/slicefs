@@ -1,8 +1,7 @@
-This is a patch release (a release with small changes and fixes). The store format does not change. This release reads and writes store format 11, the same format as `v2.8.0`. It reads the stores of `v2.8.0` with no conversion.
+This is a patch release (a release with small changes and fixes). The store format does not change. This release reads and writes store format 11, the same format as `v2.8.1`. It reads the stores of `v2.8.0` and `v2.8.1` with no conversion.
 
 ### Fixes
 
-- A replay of the write log can no longer lose file data when the store is busy (#792).
-- A mount replays its write log when it starts after a crash. Before this release, the last release of a file in the replay could fail when the store was busy. The replay did not stop. The mount then marked the write log as done and made a commit with no data of that file. A later read of the file failed with an I/O error (errno 5).
-- Now a failed release stops the replay. The mount keeps the write log, makes no commit and does not start. The message names the inode and the error. Start the mount again: the next replay writes all the data of the file.
-- A failed release in a truncate step of the replay now also stops the replay.
+- After one failed upload of a pack, the commits of a mount no longer fail until the next start (#811).
+- A writer uploads the pack of a large chunk (1 MiB or more) on a thread of its own. Before this release, when such an upload failed (for example, the disk was full), each later write gave the same error. A commit writes its metadata before it makes the packs durable. Thus each later commit failed, also after the disk had space again. Only a new start of the mount stopped this.
+- Now the next write or commit gives the error one time. The pack stays in memory, and the next commit uploads it again. A commit still returns only when each earlier write is durable.
