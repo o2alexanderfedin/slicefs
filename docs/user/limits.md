@@ -279,14 +279,17 @@ and lists affected files; it does not scan every physical pack or copy. See [Che
 - [#170](https://github.com/o2alexanderfedin/slicefs/issues/170): a store
   is busy when all its upload slots stay busy for 10 s. For example, a pack
   upload does not end on a disk that stops. When the store is busy, a write,
-  a `flush` (`close`) and an `fsync` wait and try again for up to 60 s. Then
-  they fail with `EIO`. The first try can wait up to 10 s on its own thread.
+  a `flush` (`close`) and an `fsync` wait and try again while the store makes
+  progress. They fail with `EIO` when no pack upload ends for
+  `mount.stall_limit` (default 60 s). The first try can wait up to 10 s on its
+  own thread.
   After that, the request is parked (put aside; this came with
   [#174](https://github.com/o2alexanderfedin/slicefs/issues/174), which is closed). Its thread continues with
   other requests. This is also true with 1 worker. One
   retry thread tries the parked request again. Writes to one file keep their
-  order. The parked data is limited to 8 MiB. At unmount, the daemon first
-  finishes every parked request. The journal of the write log has no
+  order. The parked data is limited to 8 MiB. At unmount, the daemon gives
+  every parked request one last try. If the store is still busy, that request
+  fails with `EIO`. The journal of the write log has no
   write-behind. On a slow disk, the kernel can keep many unsynced bytes of the
   journal. The next sync then waits for all of them. A release or a commit that
   meets a busy store loses no data. The file stays in memory and in the write
