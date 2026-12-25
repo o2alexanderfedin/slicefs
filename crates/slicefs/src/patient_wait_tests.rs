@@ -749,8 +749,8 @@ fn s04_a_failed_start_sets_the_own_stop_flag() {
     crate::test_flow::create_seed_clone(&plain, &store, &src, "base", None).unwrap();
     let manual = ManualClock::new();
     let app = crate::App::builder(crate::Config::default()).clock(manual.clone()).build().unwrap();
-    // The lines of the start go nowhere (a line on stdout would break the
-    // line of this test in the test output).
+    // The lines of the start go nowhere. (The seed above still prints a
+    // commit id from a thread that libtest does not capture.)
     let quiet: crate::lease::Sink = Arc::new(|_: &str| {});
     let started = crate::mount::start_with_lines(&app, &store, &crate::mount::StartArgs::default(), None, quiet).unwrap();
     let flag = started.fs.stop_flag();
