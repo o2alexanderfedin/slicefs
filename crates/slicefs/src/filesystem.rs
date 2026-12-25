@@ -1500,6 +1500,9 @@ pub struct SliceFsFilesystem {
     /// The longest time that one write request keeps trying again after a
     /// busy store, in ms (`STORE_BUSY_RETRY_MAX`; tests set it lower).
     store_busy_limit_ms: AtomicU64,
+    /// The stall limit of the waits of this file system, in ms
+    /// (`mount.stall_limit`; see `set_stall_limit`).
+    stall_limit_ms: AtomicU64,
     /// Write attempts that ended on a busy store and were tried again (for
     /// the S7 line and tests).
     store_busy_retries: AtomicU64,
@@ -1635,6 +1638,7 @@ impl SliceFsFilesystem {
             fail_steps: AtomicUsize::new(0),
             step_wait_ms: AtomicU64::new(STEP_WAIT.as_millis() as u64),
             store_busy_limit_ms: AtomicU64::new(STORE_BUSY_RETRY_MAX.as_millis() as u64),
+            stall_limit_ms: AtomicU64::new(crate::config::STALL_LIMIT_DEFAULT.as_millis() as u64),
             store_busy_retries: AtomicU64::new(0),
             flush_ctl: Arc::new(FlushCtl::new(clock, busy_sources)),
             shut_down: AtomicBool::new(false),
@@ -1667,6 +1671,26 @@ impl SliceFsFilesystem {
         self.dirty_limit.store(cfg.limit, Ordering::Relaxed);
         self.flush_ctl.idle_ms.store(cfg.idle_secs.saturating_mul(1000), Ordering::Relaxed);
         self.flush_ctl.expire_ms.store(cfg.expire_secs.saturating_mul(1000), Ordering::Relaxed);
+    }
+
+    /// Set the stall limit of the waits of this file system:
+    /// `mount.stall_limit` of the config, which the composition root gives
+    /// (`HostPlaces::stall_limit`). A wait for the store ends with an error
+    /// only after this time with no progress of the store. The mount, the
+    /// recovery of a write log and a follow view call it.
+    pub fn set_stall_limit(&self, limit: Duration) {
+        self.stall_limit_ms.store(limit.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Test hook: set the stall limit to `limit` (any value, also zero).
+    pub fn test_set_stall_limit(&self, limit: Duration) {
+        self.set_stall_limit(limit);
+    }
+
+    /// The stall limit of the waits of this file system (see
+    /// `set_stall_limit`; default `STALL_LIMIT_DEFAULT`).
+    pub fn stall_limit(&self) -> Duration {
+        Duration::from_millis(self.stall_limit_ms.load(Ordering::Relaxed))
     }
 
     /// Test hook: the dirty-data values now in use.

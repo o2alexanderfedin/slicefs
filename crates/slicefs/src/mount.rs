@@ -1458,6 +1458,7 @@ pub(crate) fn start_in<A: MountServices>(
     }
 
     fs.set_dirty_config(&args.dirty);
+    fs.set_stall_limit(app.stall_limit());
 
     // The write log of a crash was replayed and committed before the switch
     // (`recover_pending_log`), so the log of this mount is empty here. Not on a
@@ -2092,8 +2093,9 @@ pub(crate) fn unmount_limit(config: &crate::Config) -> Duration {
 }
 
 /// The stall limit of the store process (STALL-02): `mount.stall_limit` of
-/// `config`, else [`crate::config::STALL_LIMIT_DEFAULT`]. Phases 69-72 move
-/// the waits onto it; in Phase 68 only `store_options` reads it.
+/// `config`, else [`crate::config::STALL_LIMIT_DEFAULT`]. `store_options`
+/// reads it, and the waits of a mount read it through
+/// `HostPlaces::stall_limit` and `SliceFsFilesystem::stall_limit`.
 pub(crate) fn stall_limit(config: &crate::Config) -> Duration {
     config.mount.stall_limit.map_or(crate::config::STALL_LIMIT_DEFAULT, Duration::from_secs)
 }
@@ -2942,6 +2944,69 @@ mod tests {
         assert_eq!(unmount_limit(&crate::Config::default()), Duration::from_secs(5));
         let config = crate::Config::builder().mount_unmount_limit(9u64).build().unwrap();
         assert_eq!(unmount_limit(&config), Duration::from_secs(9));
+    }
+
+    /// Plan 69-02 (tracer): `mount.stall_limit` of the config reaches the
+    /// file system of a mount through the `App` (the composition root). A
+    /// `Patience` on that file system stalls at exactly that limit of the
+    /// mount clock, and its stop flag ends it with no move of the clock. A
+    /// config with no key gives the default 60 s.
+    #[test]
+    fn the_stall_limit_of_the_config_reaches_the_file_system() {
+        use crate::request::{Patience, Verdict};
+        use storage_engine::Clock as _;
+        const NS: Duration = Duration::from_nanos(1);
+        // A seeded store in a new folder, and a mount of it on `manual`.
+        let mount = |config: crate::Config| {
+            let manual = storage_engine::ManualClock::new();
+            let app = crate::App::builder(config).clock(manual.clone()).build().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+            crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+            let started = start(&app, &store, &StartArgs::default(), None).expect("start");
+            (manual, started, dir)
+        };
+        // The end of a mount: `destroy`, then the stop while the clock moves
+        // until no thread of the mount waits on it.
+        let end = |manual: &Arc<storage_engine::ManualClock>, s: Started| {
+            fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                s.stop();
+                let _ = done_tx.send(());
+            });
+            manual.advance_until(Duration::from_secs(1), Duration::from_secs(60), || manual.next_deadline().is_none());
+            // real time: watchdog: the real-time bound of a stop that hangs
+            done_rx.recv_timeout(Duration::from_secs(60)).expect("the stop ends after the threads of the mount");
+        };
+
+        let limit = Duration::from_secs(7);
+        let config = crate::Config::builder().mount_stall_limit(7u64).build().unwrap();
+        let (manual, started, _dir) = mount(config);
+        assert_eq!(started.fs.stall_limit(), limit, "the configured limit reaches the file system");
+        let mut p = Patience::start(started.fs.content(), started.fs.stall_limit(), None);
+        manual.advance(limit - NS);
+        let before = p.check();
+        manual.advance(NS);
+        let at = p.check();
+        let mut q = Patience::start(started.fs.content(), started.fs.stall_limit(), None);
+        let t = manual.now();
+        started.fs.stop_flag().stop_own();
+        let stopped = q.check();
+        let after = manual.now();
+        end(&manual, started);
+        assert_eq!(before, Verdict::Wait, "no stall before the limit");
+        assert_eq!(at, Verdict::Stalled, "the stall at exactly the limit");
+        assert_eq!(stopped, Verdict::Stopped, "the stop flag ends the wait");
+        assert_eq!(after, t, "the stop needs no move of the clock");
+
+        let (manual, started, _dir) = mount(crate::Config::default());
+        let default = started.fs.stall_limit();
+        end(&manual, started);
+        assert_eq!(default, crate::config::STALL_LIMIT_DEFAULT, "no key: the default");
+        assert_eq!(default, Duration::from_secs(60));
     }
 
     /// WR-03 of the Phase 68 review: the end of a `--tar` mount sets the own

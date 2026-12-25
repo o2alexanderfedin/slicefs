@@ -24,7 +24,9 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
-use storage_engine::Clock;
+use storage_engine::{Clock, Stall, StopFlag};
+
+use crate::content::Content;
 
 /// The most time one request job runs, counted from its start. It is the
 /// same as the 120 s limit of one step wait.
@@ -191,6 +193,60 @@ impl Drop for RequestScope {
     fn drop(&mut self) {
         let outer = self.outer.take();
         DEADLINE.with(|c| *c.borrow_mut() = outer);
+    }
+}
+
+/// What [`Patience::check`] says.
+#[allow(dead_code, reason = "wait_step uses it from Task 3 of Plan 69-02")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Keep waiting.
+    Wait,
+    /// The store made no progress for the whole stall limit.
+    Stalled,
+    /// The deadline of the request has passed.
+    Deadline,
+    /// The stop flag of the store is set.
+    Stopped,
+}
+
+/// One rule for the waits of a request (Phase 69): a wait goes on while the
+/// store makes progress, and ends when the store made no progress for the
+/// stall limit (`mount.stall_limit`). A change of the progress count of the
+/// store starts the time again. The stop flag of the store wins over the
+/// time: when it is set, the wait ends at once.
+#[allow(dead_code, reason = "wait_step uses it from Task 3 of Plan 69-02")]
+pub(crate) struct Patience {
+    content: Content,
+    clock: Arc<dyn Clock>,
+    stop: StopFlag,
+    stall: Stall,
+}
+
+#[allow(dead_code, reason = "wait_step uses it from Task 3 of Plan 69-02")]
+impl Patience {
+    /// A wait that starts now on the clock of `content`, with the stall
+    /// limit `limit` and the deadline of the request, if any (read from
+    /// Task 2 of Plan 69-02 on). Start it before the first attempt of the
+    /// wait.
+    pub(crate) fn start(content: &Content, limit: Duration, _deadline: Option<Deadline>) -> Patience {
+        let clock = content.clock();
+        let stall = Stall::new(content.progress(), clock.now(), limit);
+        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), stall }
+    }
+
+    /// One turn of the wait: `Stopped` when the stop flag is set, `Stalled`
+    /// when the store made no progress for the stall limit, else `Wait`.
+    pub(crate) fn check(&mut self) -> Verdict {
+        if self.stop.is_set() {
+            return Verdict::Stopped;
+        }
+        if self.stall.observe(self.content.progress(), self.clock.now()) { Verdict::Stalled } else { Verdict::Wait }
+    }
+
+    /// The time to the stall, if the store makes no progress from now.
+    pub(crate) fn left(&self) -> Duration {
+        self.stall.left(self.clock.now())
     }
 }
 
