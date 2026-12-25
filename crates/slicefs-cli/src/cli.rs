@@ -359,7 +359,7 @@ pub enum Cmd {
         workers: Option<usize>,
         /// The stall limit of the store process, in whole seconds. The range
         /// is 1 to 66. The default is 60. In this release, no wait uses this
-        /// value: SliceFS checks it and compares it between mounts. A later
+        /// value: SliceFS only checks it and compares it between mounts. A later
         /// release uses it as the time with no store progress. After this
         /// time, a wait for the store ends with an error. The maximum is 66
         /// because the pool watchdog needs `SUBMIT_WAIT > 3 x stall_limit`.
