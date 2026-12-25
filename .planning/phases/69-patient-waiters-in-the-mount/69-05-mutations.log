@@ -433,3 +433,31 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 785 filtered out
 exit: 101
 RESULT M31: red
 
+## M32 (deviation 1, statistical): no space_freed() in pop_head and close_and_drain -> patient_wait_tests::i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end (-p slicefs)
+
+This row is not part of the 8 rows of the plan. Its result line has a
+different form, so the plan's verify (exactly 8 distinct lines that match
+`^RESULT M[0-9]*: red`) does not count it.
+
+The break removes the two `s.space_freed();` lines of retry.rs (the clock
+track of the space wait stays). The bug that it brings back is a race on the
+manual clock: a woken space waiter can miss its turn while the drive pump
+runs to the waiter's deadline. So the break does not make one run red every
+time. It ran 40 times in a loop, with the same 7 test filters in one
+`cargo test -p slicefs --lib` run each time (the tests run in parallel):
+
+- with the break: 4 of 40 runs red, each on
+  `i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end`:
+  "the request got Error(5) at 175.05s / 171.05s / 160.05s / 166.05s: it
+  must wait for space while real uploads end"
+- on the final tree (with space_freed): 0 of 40 runs red (run twice: 40 of
+  40 green after 34f5a3a9, and 40 of 40 green on the same loop before this
+  row)
+- before the track and space_freed (34f5a3a9 parent tree, first version of
+  the Task 2 change): 2 failures in about 14 runs (182.05 s, 187.05 s)
+
+No deterministic test holds this rule: the ManualClock has no public view
+of the phase of a loop, and `next_deadline()` also lists the slice wait of
+the waiter, so it is the same with and without the break.
+
+RESULT M32 (deviation 1, statistical): red in 4 of 40 runs
