@@ -1,0 +1,30 @@
+# HEAD 3a95351e02ce332ccb2cd7e4ead7df9758ac8459
+# changed vs 09609318:
+#   crates/slicefs/src/lib.rs
+#   crates/slicefs/src/patient_wait_tests.rs
+# (the files above are staged test files of this task; no production file changed)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 27.07s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+running 3 tests
+test patient_wait_tests::w01_a_step_waiter_gets_eio_at_the_stall_limit_with_no_progress ... FAILED
+test patient_wait_tests::w01_a_step_waiter_gets_no_eio_while_the_holder_upload_takes_40_s ... FAILED
+test patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress ... FAILED
+failures:
+---- patient_wait_tests::w01_a_step_waiter_gets_eio_at_the_stall_limit_with_no_progress stdout ----
+thread 'patient_wait_tests::w01_a_step_waiter_gets_eio_at_the_stall_limit_with_no_progress' (80964983) panicked at crates/slicefs/src/patient_wait_tests.rs:311:5:
+the waiter got EIO at 15s, not at the stall limit 60s (+1s)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- patient_wait_tests::w01_a_step_waiter_gets_no_eio_while_the_holder_upload_takes_40_s stdout ----
+thread 'patient_wait_tests::w01_a_step_waiter_gets_no_eio_while_the_holder_upload_takes_40_s' (80965022) panicked at crates/slicefs/src/patient_wait_tests.rs:287:5:
+assertion `left == right` failed: the waiter got Err(5) at 15s: it must wait while the holder upload takes 40 s
+  left: Err(5)
+ right: Ok(65536)
+---- patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress stdout ----
+thread 'patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress' (80965028) panicked at crates/slicefs/src/patient_wait_tests.rs:336:5:
+the waiter got EIO at 15s, not 60s (+1s) after the last progress at 295s
+failures:
+    patient_wait_tests::w01_a_step_waiter_gets_eio_at_the_stall_limit_with_no_progress
+    patient_wait_tests::w01_a_step_waiter_gets_no_eio_while_the_holder_upload_takes_40_s
+    patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 741 filtered out; finished in 0.85s
+error: test failed, to rerun pass `-p slicefs --lib`
