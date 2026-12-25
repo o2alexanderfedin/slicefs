@@ -5,7 +5,7 @@ test runs alone (--exact); the output is below; the file is restored with
 git checkout. "RESULT Mn: red" is written only when the build worked, exactly
 one test ran, that test is FAILED with a panic, and the exit is not 0.
 Harness: a script in the session scratchpad (not in the repo).
-Base: b2391631
+Base: b2391631  (M17b and M20: base ae1aed77, the serial version of the nesting)
 
 ## M11: remove the extend call from Patience::check -> patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last (-p slicefs)
 
@@ -515,3 +515,105 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 776 filtered out
 error: test failed, to rerun pass `-p slicefs --lib`
 ```
 RESULT M19: red
+
+## M17b: ManualClock (serial version): an inner track does not keep the outer record in the hidden stack -> manual_clock::tests::an_inner_track_gives_the_outer_record_back (-p storage-engine)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/manual_clock.rs b/crates/storage-engine/src/manual_clock.rs
+index fb85caf8..9d67ecc4 100644
+--- a/crates/storage-engine/src/manual_clock.rs
++++ b/crates/storage-engine/src/manual_clock.rs
+@@ -400,8 +400,7 @@ impl ManualClock {
+         st.serial += 1;
+         let serial = st.serial;
+         let rec = LoopRec { serial, name: format!("{name} (thread {})", thread_name()), phase: Phase::Running, wake: None };
+-        if let Some(outer) = st.loops.insert(id, rec) {
+-            st.hidden.entry(id).or_default().push(outer);
++        if let Some(_outer) = st.loops.insert(id, rec) {
+         }
+         drop(st);
+         self.changed.notify_all();
+```
+
+$ cargo test -p storage-engine --lib -- --test-threads=2 --exact manual_clock::tests::an_inner_track_gives_the_outer_record_back
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 06s
+     Running unittests src/lib.rs (target/debug/deps/storage_engine-18336a3ecde6ace9)
+
+running 1 test
+test manual_clock::tests::an_inner_track_gives_the_outer_record_back ... FAILED
+
+failures:
+
+---- manual_clock::tests::an_inner_track_gives_the_outer_record_back stdout ----
+
+thread 'manual_clock::tests::an_inner_track_gives_the_outer_record_back' (82091218) panicked at crates/storage-engine/src/manual_clock.rs:778:9:
+assertion `left == right` failed: the outer record is back
+  left: None
+ right: Some(10s)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    manual_clock::tests::an_inner_track_gives_the_outer_record_back
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 154 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p storage-engine --lib`
+```
+RESULT M17b: red
+
+## M20: ManualClock: a track that ends out of order leaves its hidden record -> manual_clock::tests::tracks_that_end_out_of_order_leave_no_record (-p storage-engine)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/manual_clock.rs b/crates/storage-engine/src/manual_clock.rs
+index fb85caf8..0c6403a1 100644
+--- a/crates/storage-engine/src/manual_clock.rs
++++ b/crates/storage-engine/src/manual_clock.rs
+@@ -454,8 +454,7 @@ impl ManualLoop {
+                 st.loops.insert(self.id, outer);
+             }
+             st.slices.remove(&self.id);
+-        } else if let Some(hidden) = st.hidden.get_mut(&self.id) {
+-            hidden.retain(|l| l.serial != self.serial);
++        } else if let Some(_hidden) = st.hidden.get_mut(&self.id) {
+         }
+         if st.hidden.get(&self.id).is_some_and(Vec::is_empty) {
+             st.hidden.remove(&self.id);
+```
+
+$ cargo test -p storage-engine --lib -- --test-threads=2 --exact manual_clock::tests::tracks_that_end_out_of_order_leave_no_record
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 09s
+     Running unittests src/lib.rs (target/debug/deps/storage_engine-18336a3ecde6ace9)
+
+running 1 test
+test manual_clock::tests::tracks_that_end_out_of_order_leave_no_record ... FAILED
+
+failures:
+
+---- manual_clock::tests::tracks_that_end_out_of_order_leave_no_record stdout ----
+
+thread 'manual_clock::tests::tracks_that_end_out_of_order_leave_no_record' (82098148) panicked at crates/storage-engine/src/manual_clock.rs:796:9:
+assertion `left == right` failed: no record is left
+  left: Some(10s)
+ right: None
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    manual_clock::tests::tracks_that_end_out_of_order_leave_no_record
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 154 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p storage-engine --lib`
+```
+RESULT M20: red
