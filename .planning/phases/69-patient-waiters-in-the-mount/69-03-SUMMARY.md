@@ -47,14 +47,14 @@ key-decisions:
 requirements-completed: []
 
 actuals:
-  tokens: 19232
+  tokens: 21327
   tasks: 3
-  commits: 3
+  commits: 6
 plan_head_before: 99e0a84577588bfd7c1c127d2265ca63a9cdab91
-plan_head_after: 35a398d8c6c7598c2ca8bbb7e237d9ccf725eebf
-commits: 3
+plan_head_after: bc7bc65ee2dac95d4cfd9e79defb52ec6929e1e4
+commits: 6
 
-duration: 45min
+duration: 95min
 completed: 2026-12-25
 ---
 
@@ -66,7 +66,7 @@ completed: 2026-12-25
 
 ## Performance
 
-- **Duration:** about 45 min (2026-12-25T09:22Z to 10:06Z)
+- **Duration:** about 95 min (2026-12-25T09:22Z to about 10:57Z; the last 50 min were the review fix of the nested tracks and the wider test runs)
 - **Tasks:** 3 of 3
 - **Files:** 9 source files modified, 3 logs created
 
@@ -75,6 +75,9 @@ completed: 2026-12-25
 1. **Task 1 (tracer): the sliding deadline, length `stall_limit`**: `63d9a8e1`
 2. **Task 2: the commit-gate wait on `Patience`**: `b2391631`
 3. **Task 3: mutation log**: `35a398d8`
+4. **First SUMMARY and state**: `1248eeb0`
+5. **Fix: nested `ManualClock` tracks end in any order (serial + hidden stack)**: `ae1aed77`
+6. **Mutation rows M17b and M20**: `bc7bc65e`
 
 ## What changed
 
@@ -105,13 +108,17 @@ completed: 2026-12-25
 | Check | Result |
 |-------|--------|
 | `cargo test -p slicefs --lib` | 767 passed, 10 ignored (69-02 end: 757 / 13) |
-| `cargo test -p chunk-store --lib` | 82 passed |
-| `cargo test -p storage-engine --lib` | 152 passed before the new nesting test; `manual_clock` filter 11 passed with it |
+| `cargo test -p slicefs --lib` after the fix `ae1aed77` | 767 passed, 10 ignored |
+| `cargo test -p slicefs --tests` (lib + 9 integration binaries, before `ae1aed77`); `--test clock_contract --test slice_waits --test library_commit` after it | all ok |
+| `cargo test -p chunk-store` (all targets) | all ok (lib 82 passed) |
+| `cargo test -p storage-engine` (all targets, after `ae1aed77`) | 46 binaries ok, 533 passed (lib 155 with the 3 new `manual_clock` tests) |
+| `cargo test -p slicefs-cli` with the 20 test binaries that use a manual clock (not `crash_inproc`, not `stress_harness`), after `ae1aed77` | 20 binaries ok, 254 passed |
+| `cargo check --workspace --all-targets` | ok |
 | `cargo test -p slicefs-cli --lib` | 87 passed |
 | `--test store_busy_tests --test lock_free_io --test reply_after_locks --test patient_waits` | 10, 32, 2 passed; patient_waits 1 passed, 2 ignored (69-04, 69-05) |
 | `MODEL_CRATES=slicefs ... model.sh` | MODEL ok (11 models, `loom_gate_bounded_read_gives_up_or_gets_in` ok) |
 | `MODEL_CRATES=chunk-store ... model.sh` | MODEL ok (`sync.rs` changed) |
-| `RUST_STABLE=stable scripts/safety/clippy.sh` | CLIPPY result=ok, UNSAFE result=ok |
+| `RUST_STABLE=stable scripts/safety/clippy.sh` (also after `ae1aed77`) | CLIPPY result=ok, UNSAFE result=ok |
 | `scripts/time-inventory.sh --gate` | exit 0; unclassified 0, fixed-wait 0, busy-wait 0 |
 | `git diff --quiet 09609318 -- Cargo.lock crates/*/Cargo.toml crates/slicefs/src/config.rs crates/storage-engine/src/store.rs` | exit 0 |
 | `! git grep -q -w REQUEST_MAX -- crates` | exit 0 |
@@ -127,7 +134,7 @@ Both `i02` tests were red first, at the fixed 60 s scope (`69-03-red-integration
 
 **Wall time of the w02 gate test (A8):** 1.1 s of real time for 356 s of the clock, after the fix of deviation 1. With the first version of Task 2 it was about 0.6 s of real time per clock second, so the gate holder's 120 s real-time hold ended the test.
 
-The tracer gate after Task 1 (end-of-phase mode, automated verify only) ran the verify again on the committed tree: it passed.
+Tracer gate after Task 1 (end-of-phase mode, automated verify only): the Task 1 verify and a full `cargo test -p slicefs --lib` passed on the same tree as commit `63d9a8e1`, just before that commit. I did not run the verify again after the commit; Task 2 started next.
 
 ## TDD
 
@@ -148,8 +155,10 @@ The tracer gate after Task 1 (end-of-phase mode, automated verify only) ran the 
 | M17 | an inner `ManualClock` track does not keep the outer record | `manual_clock::tests::an_inner_track_gives_the_outer_record_back` | red |
 | M18 | `wait_on_until` gives no track and no wake | `w02_the_gate_wait_...` | red (after 120 s of real time: the hold of the gate ended, `Ok` at 194 s) |
 | M19 | `check` reads the deadline before it extends it | `patience_extends_the_deadline_before_it_reads_it` | red (`Deadline`, not `Wait`) |
+| M17b | (serial version) the outer record is not kept in the hidden stack | `an_inner_track_gives_the_outer_record_back` | red |
+| M20 | (serial version) a track that ends out of order leaves its hidden record | `tracks_that_end_out_of_order_leave_no_record` | red (a ghost record at 10 s) |
 
-M14 and M15 hit the same test, and each one fails on its own assert. M17, M18 and M19 check the rules of the deviations below. `git status --short -- crates` was empty after each row.
+M14 and M15 hit the same test, and each one fails on its own assert. M17-M20 check the rules of the deviations below. M17 ran on the first version of the nesting; M17b and M20 ran on the serial version (`ae1aed77`). M18 goes red only through the 120 s real-time hold of the gate holder (the test then gets the gate at 194 s), so that row takes 2 minutes. `git status --short -- crates` was empty after each row.
 
 ## Deviations from Plan
 
@@ -160,11 +169,13 @@ M14 and M15 hit the same test, and each one fails on its own assert. M17, M18 an
 - **Issue:** `pause_watch` blocks on its own condvar (`SyncWait`). A `ManualClock` cannot notify that condvar, so at each clock stop `advance` waited for the waiter's real-time slice (`TICK`, 5 ms) to end. A 1-10 ms poll makes about 100 stops for each clock second. The w02 gate test then needed about 0.6 s of real time for each clock second, and the 120 s real-time hold of the gate holder ended before 355 s of the clock. The base `clock.sleep` was woken by the clock (0.2 s for 61 s).
 - **Fix:**
   - `SyncWait::wait_on_until` now takes `clock.track(..)`. On a manual clock it gives a wake (`LoopTrack::on_due`, the #490 mechanism of the flusher) that notifies its condvar under its lock, and it says `waits(Some(until))`. The system clock does not track, so production does not change.
-  - A track inside the closure of `drive` would replace the record of `drive` and remove it at its end, and then the pump could run ahead. So `ManualClock` tracks of one thread now nest: `start_loop` keeps the outer record and `end` gives it back. `end` runs once only, because `DriveEnd` calls it before the drop.
+  - A track inside the closure of `drive` would replace the record of `drive` and remove it at its end, and then the pump could run ahead. So `ManualClock` tracks of one thread now nest. Each record has a serial. The record of the innermost live track is the record of the thread, and the outer records wait in a hidden stack (`State::hidden`). The end of the innermost track gives the thread the next outer record back. A track that ends out of order removes only its own hidden record, so no ghost loop stays. A change of a hidden track (`waits`, `runs`, `on_due` from another thread) goes to its own record. `end` runs once only, because `DriveEnd` calls it before the drop.
   - No `Clock` method was added: `store.rs` is unchanged (diff gate).
-  - New unit test `an_inner_track_gives_the_outer_record_back`. Mutations M17 and M18.
+  - New unit tests: `an_inner_track_gives_the_outer_record_back`, `tracks_that_end_out_of_order_leave_no_record` and `a_change_of_a_hidden_track_goes_to_its_own_record`. Mutations M17 and M18.
+  - The serial and the hidden stack came in a follow-up commit, after the review of the first version. The first version restored a copied outer record, so an end out of order could leave a ghost loop.
+  - **Scope:** this changes a public test helper (`ManualClock`) for all crates. Before, a second track on a thread removed the outer record at its end. It is reversible. The full storage-engine, chunk-store and slicefs suites ran after it, and the slicefs-cli binaries that use a manual clock (see Verification).
 - **Not done:** I did not raise the hold, change `LIMIT`/`ROUNDS`/`STEP`, use a smaller stall limit, use longer gate pauses, or go back to `request::pause`.
-- **Files:** `crates/chunk-store/src/sync.rs`, `crates/storage-engine/src/manual_clock.rs` (not in `files_modified` of the plan). **Commit:** `b2391631`
+- **Files:** `crates/chunk-store/src/sync.rs`, `crates/storage-engine/src/manual_clock.rs` (not in `files_modified` of the plan). **Commits:** `b2391631`, `ae1aed77`
 
 **2. [Rule 1 - Bug in a test] `w02_a_step_waiter_in_a_request_waits_through_five_rounds` uses `step_rounds`**
 - The 360 s problem of 69-02 deviation 1: the waiter waits in slices, so with `rounds` the pump runs to its slice end before it sees a bump. The script changed. No assert changed. **Commit:** `63d9a8e1`
@@ -179,6 +190,8 @@ M14 and M15 hit the same test, and each one fails on its own assert. M17, M18 an
 - `Rig`, `rig`, `Held` (`start`, `join`, `other`) and `Rig::counters` became `pub(crate)`. The test is `#[cfg(not(loom))]`, because `patient_wait_tests` is not built under loom. After `run` with no pool, the test turns `require_gate` off again on its thread.
 
 ## Notes for the later plans
+
+- Not run in this plan: the Linux suite (`scripts/docker-linux-test/run.sh test`), `crash_inproc` and `stress_harness`. The `sync.rs` and `manual_clock.rs` changes touch every tracked loop on a manual clock, so run them at the phase gate.
 
 - `docs/design/request-handling.md:51,152` still names `REQUEST_MAX` (120 s). Plan 69-06 owns that page. The gate of this plan is `-- crates` only.
 - `wait_on_until` is now a tracked loop on a manual clock. A test that waits for a slice waiter can read `next_deadline()` as before: the loop and the slice give the same deadline.
@@ -204,4 +217,4 @@ None. No new endpoint, auth path, file access or schema change.
 
 ## Self-Check: PASSED
 
-- Commits `63d9a8e1`, `b2391631` and `35a398d8` are in HEAD. The three logs exist.
+- Commits `63d9a8e1`, `b2391631`, `35a398d8`, `1248eeb0`, `ae1aed77` and `bc7bc65e` are in HEAD. The three logs exist.
