@@ -1,8 +1,9 @@
 ---
 phase: 69-patient-waiters-in-the-mount
 verified: 2026-12-25T16:48:15Z
-status: gaps_found
-score: 9/10 must-haves verified
+re_verified: 2026-12-25T21:01:03Z
+status: passed
+score: 10/10 must-haves verified
 covered_files:
   - .planning/phases/69-patient-waiters-in-the-mount/69-01-PLAN.md
   - .planning/phases/69-patient-waiters-in-the-mount/69-01-SUMMARY.md
@@ -16,6 +17,8 @@ covered_files:
   - .planning/phases/69-patient-waiters-in-the-mount/69-05-SUMMARY.md
   - .planning/phases/69-patient-waiters-in-the-mount/69-06-PLAN.md
   - .planning/phases/69-patient-waiters-in-the-mount/69-06-SUMMARY.md
+  - .planning/phases/69-patient-waiters-in-the-mount/69-GAP-E2E-gates.log
+  - .planning/phases/69-patient-waiters-in-the-mount/69-GAP-E2E-mutations.log
   - crates/chunk-store/src/sync.rs
   - crates/slicefs-cli/src/cli.rs
   - crates/slicefs-cli/tests/lock_free_io.rs
@@ -42,21 +45,16 @@ covered_files:
   - docs/user/commands.md
   - docs/user/config.md
   - docs/user/limits.md
-covered_digest: "v4:sha256:9da41edc1d843bc94875fc87b9b532e6a5b4a378a958ff704a91607888e27c42"
+covered_digest: "v4:sha256:a94b4a63ec4d21b5cc05ae5f61a0c8d16ee8f3c73a244f7de4b96f52af126033"
 behavior_unverified: 0
 overrides_applied: 0
-gaps:
-  - truth: "Each changed wait has tests at every level (unit, integration, regression red-first, end to end on a mount with a slow upload, read back) and a mutation check (CONTEXT [Tests], owner rule 2026-12-25)"
-    status: partial
-    reason: "Three of the six waits have no end-to-end test: the sliding request deadline, the commit-gate wait and the parked-queue space wait. Their top level is the integration rig (i02_* on a real directory store). 69-06-SUMMARY note (i) records the absence (reason: MountedFs is built only with a FUSE session), but no owner acceptance is recorded, and the SlowBackend seam (SEAM OK) is there: a request scope can be entered on a started mount with fuse_callbacks::request_scope(&started.fs), as w02_store_progress_before_the_first_wait_of_a_request_moves_its_deadline already does on the rig."
-    artifacts:
-      - path: "crates/slicefs/src/patient_wait_tests.rs"
-        issue: "e2e_* tests exist only for the step wait, the flush busy-retry and the parked write"
-    missing:
-      - "e2e test: on slow_mount(), a request inside fuse_callbacks::request_scope(&started.fs) waits for a held step through slow uploads past 60 s with no EIO; unmount, mount again, read back"
-      - "e2e test: on slow_mount(), a request in request_scope waits for the commit gate behind a commit whose uploads the SlowBackend holds past 60 s; gets the gate; read back"
-      - "e2e test: on slow_mount(), a write that waits for park space (park full) while uploads end past 60 s is admitted and completes; read back"
-      - "Or: the owner accepts integration as the top level for these three waits (override entry below)"
+re_verification:
+  previous_status: gaps_found
+  previous_score: 9/10
+  gaps_closed:
+    - "Truth 8: end-to-end tests on a mount with a slow upload, read back, for the request deadline (e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back), the commit-gate wait (e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back) and the park space wait (e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back); mutations GE1-GE6 red (69-GAP-E2E-mutations.log)"
+  gaps_remaining: []
+  regressions: []
 deferred:
   - truth: "Production commit (commit_timer, ctl root commit, the commit after replay, the final commit at unmount) uses retry_busy (ROADMAP SC3, WAIT-03)"
     addressed_in: "Phase 71"
@@ -76,10 +74,10 @@ deferred:
 
 **Phase Goal:** A writer that waits for another writer, a request with its deadline, a commit that waits for the gate and a parked item that waits for queue space wait while the store makes progress, and end with an error only after the stall limit with no progress. This phase comes before the engine change, so a longer engine wait cannot give a false EIO to a waiter of a live holder.
 **Verified:** 2026-12-25T16:48:15Z (HEAD `6b75c0a0`, branch `gsd/phase-69-waiters`)
-**Status:** gaps_found
-**Re-verification:** No (initial verification)
+**Status:** passed
+**Re-verification:** Yes. The first verification found one gap (truth 8: three waits had no end-to-end test). Three end-to-end tests now close it; see truth 8, the test matrix and `69-GAP-E2E-mutations.log`, `69-GAP-E2E-gates.log`.
 
-The behaviour of the phase goal is in the code and is held by passing tests. The one gap is a test-level gap against the owner rule: three waits have no end-to-end test.
+The behaviour of the phase goal is in the code and is held by passing tests at every level.
 
 ## Goal Achievement
 
@@ -94,21 +92,21 @@ The behaviour of the phase goal is in the code and is held by passing tests. The
 | 5 | The fixed limits are gone: `STEP_WAIT_MAX`, `REQUEST_MAX`, `STORE_BUSY_RETRY_MAX`, `limit_at` (and the step slice, the 60 s busy window, the fixed gate deadline) | ✓ VERIFIED | `grep -rn` of each name in `crates/`, `docs/user/` and `docs/design/`: no hit at HEAD. `git grep` on `main` finds each (1, 6, 1, 1 files). No fixed 15/60/120 s wait constant left in the non-test code of `slicefs` (`grep Duration::from_secs(60|120|15)` hits only test code, `STALL_LIMIT_DEFAULT` and `STATS_LIMIT`; the hits in `opener.rs:145`, `collector.rs:491`, `ctl.rs:2447` and `pool.rs:699` are below the `#[cfg(test)]` line of their file). `time-inventory.sh --gate`: unclassified 0, fixed-wait 0, busy-wait 0. |
 | 6 | `mount.stall_limit` reaches every production file system: mount, write-log recovery (also through rehash and roots), follow view | ✓ VERIFIED | Constructor `SliceFsFilesystem::with_stall_limit` (WR-05); the three production builders use it: `mount.rs:293` (`recovery_fs`, from `RecoverOpts.stall_limit`), `mount.rs:1424` (`start_in`), `follow.rs:241`. `RecoverOpts::of_app` takes `app.stall_limit()` for `root clone`, `root commit`, `rehash` and the mount recovery (bb392364). A brace-matched scan of all 88 `SliceFsFilesystem::new(`/`with_stall_limit(` calls in `crates/` finds 85 in test code (`#[cfg(test)]` modules, `tests/`, `*_tests.rs`) and only these 3 production calls, all with the configured limit. Tests pass: `the_stall_limit_of_the_config_reaches_the_file_system`, `a_follow_view_gets_the_stall_limit_of_the_config`, `recovery_settings_take_the_stall_limit_of_the_config`, `the_recovery_file_system_gets_the_stall_limit_of_its_settings`. Mutations RF11, RF12, RF16, RF17 red. |
 | 7 | User and design text say what `mount.stall_limit` does now (no "no wait uses it yet"; no fixed 60 s busy window) | ✓ VERIFIED | `docs/user/config.md:100-108` lists the five waits, "within one second" at a stop, the 10 s slot wait that does not use it. `docs/user/limits.md:279-285` (#170): "try again while the store makes progress ... `EIO` when no pack upload ends for `mount.stall_limit`". `grep "no wait uses\|a later release uses"` in `docs/user` and `cli.rs`: no hit. `docs/design/request-handling.md:88-119` gives the 70.2 s bound and the WR-01 cost. |
-| 8 | Each changed wait has tests at every level (unit, integration, regression red-first, end to end) (owner rule, CONTEXT [Tests]) | ✗ FAILED (partial) | Unit, integration and red-first logs exist for all six waits. End to end exists for three: step wait, busy-retry (flush), parked item. No end-to-end test for the request deadline, the gate wait or the park space wait (see the test matrix below). Checked in the code: none of the three `e2e_*` bodies enters `request_scope`/`RequestScope`, calls `gate_shared_bounded` or fills the park (the parked-write e2e takes `gate_shared` and a default `RetryPark::start_for_fs`). The tests are possible: `slow_mount()` gives a started mount, `request_scope(&fs)` takes that `fs`, and `small_park`/`Filler` exist in the same file. |
-| 9 | Each behaviour change has a mutation check that turns a test red | ✓ VERIFIED (with notes) | 55 deterministic red rows plus M32 (statistical) in five logs (69-02: 10, 69-03: 11, 69-04: 7, 69-05: 8 deterministic + M32 statistical, REVIEW-FIX: 19 incl. RF5b, RF5c, RF16, RF17). Each block holds real `FAILED` output (31/33/21/24/61 failure lines). Each killing test named in the logs exists at HEAD and passes: the slicefs targets in the lib run above; `sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance` (chunk-store) and `manual_clock::tests::{an_inner_track_gives_the_outer_record_back, tracks_that_end_out_of_order_leave_no_record}` (storage-engine) in targeted runs. M32 (`space_freed`) is now deterministic as RF7/RF8. Notes: IN-05 (gate pause cancel) has no row by design (no test can tell the 10 ms difference); the script-end fix copies in `slicefs-cli/tests/patient_waits.rs` and `store_busy_tests.rs` have no own test (the lib helper has `script_end_is_seen_before_the_thread_exits` and RF15). |
+| 8 | Each changed wait has tests at every level (unit, integration, regression red-first, end to end) (owner rule, CONTEXT [Tests]) | ✓ VERIFIED (closed on re-verification) | Unit, integration and red-first logs exist for all six waits. End to end now exists for all six. The three new tests run on `slow_mount()` (`mount::start` with the SlowBackend, manual clock, no real sleep), and each ends with an unmount, a new mount and a read back of the full file: `e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back` (a request in `fuse_callbacks::request_scope` waits for a held step; held uploads end at 50 s and 100 s; no EIO at 60 s), `e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back` (a request in `request_scope` waits for the gate behind a commit in the `file_fence` shape whose pack upload the SlowBackend holds until 130 s; other uploads end at 50 s and 100 s; it gets the gate and its write completes), `e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back` (a write in `request_scope` meets the busy store, the park is full (`small_park` 1024 bytes + `Filler`), it waits for space while held uploads end at 50 s and 100 s, is admitted at 130 s and completes). Red check (the waits were correct, so the new tests could not be red first): mutations GE1-GE6 each put back a fixed limit on one of the three waits, and the test of that wait fails on its own time assertion (EIO or give-up at 61-62 s); `69-GAP-E2E-mutations.log`. 30 runs of the three tests on macOS: see `69-GAP-E2E-gates.log`. |
+| 9 | Each behaviour change has a mutation check that turns a test red | ✓ VERIFIED (with notes) | 55 deterministic red rows plus M32 (statistical) in five logs (69-02: 10, 69-03: 11, 69-04: 7, 69-05: 8 deterministic + M32 statistical, REVIEW-FIX: 19 incl. RF5b, RF5c, RF16, RF17). Re-verification adds a sixth log, `69-GAP-E2E-mutations.log`: GE1-GE6, 6 deterministic red rows against the three new e2e tests (61 in all). Each block holds real `FAILED` output (31/33/21/24/61 failure lines). Each killing test named in the logs exists at HEAD and passes: the slicefs targets in the lib run above; `sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance` (chunk-store) and `manual_clock::tests::{an_inner_track_gives_the_outer_record_back, tracks_that_end_out_of_order_leave_no_record}` (storage-engine) in targeted runs. M32 (`space_freed`) is now deterministic as RF7/RF8. Notes: IN-05 (gate pause cancel) has no row by design (no test can tell the 10 ms difference); the script-end fix copies in `slicefs-cli/tests/patient_waits.rs` and `store_busy_tests.rs` have no own test (the lib helper has `script_end_is_seen_before_the_thread_exits` and RF15). |
 
 | 10 | Plan details (69-02, 69-04, 69-05, 69-06): `test_set_step_wait`, the `STEP_WAIT` slice and `store_busy_limit` are gone and `STEP_TRIES` stays; one `Option<Patience>` per parked item and `QUEUE_BYTES` unchanged; a request queued behind a parked head keeps its time; counter JSON keys unchanged; no limit raised; no dependency changed | ✓ VERIFIED | `grep` in `crates docs/user docs/design`: `test_set_step_wait` 0, `STEP_WAIT\b` 0, `store_busy_limit` 0, `STEP_TRIES` 13. `retry.rs:117` `patience: Option<Patience>`; `pool.rs:65` `QUEUE_BYTES = 8 << 20`, `SUBMIT_WAIT`/`DRAIN_WAIT` 200 s, none changed in the diff. `retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress` passes (M31 red). `git diff 3097a737..HEAD -- crates/storage-engine/src/busy.rs`: doc lines only. `git diff --stat 3097a737..HEAD -- Cargo.lock crates/*/Cargo.toml`: empty. |
 
-**Score:** 9/10 truths verified (0 present, behavior-unverified)
+**Score:** 10/10 truths verified (0 present, behavior-unverified)
 
 ### Test matrix (each wait, from the code)
 
 | Wait | Unit (manual clock) | Integration (real uploads) | Regression (red on base) | End to end (`mount::start` + SlowBackend, read back) | Mutations |
 |------|---------------------|----------------------------|--------------------------|-----------------------------------------------------|-----------|
 | Step wait (WAIT-01) | `w01_*` (3), `filesystem::tests::wait_step_*` | `patient_waits::a_step_waiter_gets_no_eio_while_a_real_pack_upload_takes_40_s` | `69-01-red-wait01.log` | `e2e_a_step_waiter_on_a_mount_with_a_40_s_upload_gets_no_eio_and_reads_back` | M1-M5, M7, RF5 |
-| Request deadline (WAIT-02) | `w02_a_step_waiter_in_a_request_*`, `w02_store_progress_before_the_first_wait_*`, `request::tests` | `i02_a_step_waiter_in_a_request_waits_while_real_uploads_end` | `69-01-red-rounds.log`, `69-03-red-integration.log`, `69-REVIEW-FIX-red-cr01.log` | **none** | M10-M13, M16, M19, RF1-RF4, RF13, RF14 |
-| Commit-gate wait (WAIT-02) | `w02_the_gate_wait_*`, `s04_a_stop_ends_a_gate_wait_at_once` | `i02_the_gate_wait_waits_while_real_uploads_end` | `69-01-red-rounds.log`, `69-03-red-integration.log` | **none** | M11, M14, M15, M18 |
-| Park space wait (WAIT-02) | `w02_a_write_that_waits_for_park_space_*`, `retry::tests::*under_the_state_lock` | `i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end` | `69-01-red-rounds.log`, `69-05-red-integration.log` | **none** | M25, M28, M30, RF7, RF8 |
+| Request deadline (WAIT-02) | `w02_a_step_waiter_in_a_request_*`, `w02_store_progress_before_the_first_wait_*`, `request::tests` | `i02_a_step_waiter_in_a_request_waits_while_real_uploads_end` | `69-01-red-rounds.log`, `69-03-red-integration.log`, `69-REVIEW-FIX-red-cr01.log` | `e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back` | M10-M13, M16, M19, RF1-RF4, RF13, RF14, GE1, GE2 |
+| Commit-gate wait (WAIT-02) | `w02_the_gate_wait_*`, `s04_a_stop_ends_a_gate_wait_at_once` | `i02_the_gate_wait_waits_while_real_uploads_end` | `69-01-red-rounds.log`, `69-03-red-integration.log` | `e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back` | M11, M14, M15, M18, GE3, GE4 |
+| Park space wait (WAIT-02) | `w02_a_write_that_waits_for_park_space_*`, `retry::tests::*under_the_state_lock` | `i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end` | `69-01-red-rounds.log`, `69-05-red-integration.log` | `e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back` | M25, M28, M30, RF7, RF8, GE5, GE6 |
 | Parked item (WAIT-02) | `w02_a_parked_write_*`, `retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit` | `patient_waits::a_parked_write_waits_while_real_uploads_end` | `69-01-red-rounds.log` | `e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back` | M24, M26, M27, M29, M31, RF9, RF10 |
 | Busy retry (WAIT-03) | `w03_*`, `handlers::tests::retry_busy_*` | `patient_waits::a_blocking_write_retry_waits_while_real_uploads_end`, `store_busy_tests::a_commit_on_a_busy_store_waits_in_retry_busy_while_uploads_end` | `69-01-red-rounds.log`, `69-01-red-integration-e2e.log` | `e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back` | M17-M23 (69-04), RF6 |
 
@@ -176,6 +174,11 @@ Items not yet met but explicitly addressed in later milestone phases.
 | Loom models at HEAD | `MODEL_CRATES=slicefs RUST_STABLE=stable scripts/safety/model.sh` | exit 0; `MODEL crate=slicefs passed=11`, `MODEL ok` | ✓ PASS |
 | Mutation targets outside slicefs | `cargo test -p chunk-store --lib -- sync::tests::wait_on_until`; `cargo test -p storage-engine --lib -- manual_clock::tests` | 3 passed; 13 passed | ✓ PASS |
 | Removed constants | `grep -rn` of the four names in `crates docs/user docs/design` | no hit | ✓ PASS |
+| Re-verification: the three new e2e tests, 30 times (macOS, HEAD `169fa951`) | the lib test binary with the three names, `--exact`, 30 runs, `timeout 300` each | 30 of 30 runs passed (7-45 s each) | ✓ PASS |
+| Re-verification: all slicefs lib tests | `cargo test -p slicefs --lib` (macOS, HEAD `169fa951`) | 804 passed, 0 failed, 0 ignored (215.3 s) | ✓ PASS |
+| Re-verification: lints and unsafe gate | `RUST_STABLE=stable scripts/safety/clippy.sh` | `CLIPPY ... result=ok`, `UNSAFE files=38 tokens=184 result=ok` | ✓ PASS |
+| Re-verification: no fixed wait added | `bash scripts/time-inventory.sh --gate` | exit 0; unclassified 0, fixed-wait 0, busy-wait 0 | ✓ PASS |
+| Re-verification: red check of the new tests | mutations GE1-GE6 (`69-GAP-E2E-mutations.log`) | 6 of 6 red, each on the time assert of its test | ✓ PASS |
 
 Not run by this verifier: the Docker Linux suite (running separately, per instruction), the chunk-store loom model, the coverage floor, `docs-check.py`. The last recorded Linux gate (69-REVIEW-FIX.md) is at `6951545c`, before `c49b86d0` and `bb392364`.
 
@@ -188,7 +191,7 @@ No `scripts/*/tests/probe-*.sh` exists and no plan declares a probe. Step 7c: no
 | Requirement | Source Plan | Description | Status | Evidence |
 |-------------|-------------|-------------|--------|----------|
 | WAIT-01 | 69-01, 69-02 | Step waiter gets no EIO while the store makes progress, also with an upload > 15 s; `STEP_WAIT_MAX` removed | ✓ SATISFIED | Truth 1 |
-| WAIT-02 | 69-01, 69-03, 69-05 | Request deadline, gate wait, park space wait do not end in EIO while the store makes progress | ✓ SATISFIED | Truth 2 (e2e gap: truth 8) |
+| WAIT-02 | 69-01, 69-03, 69-05 | Request deadline, gate wait, park space wait do not end in EIO while the store makes progress | ✓ SATISFIED | Truth 2; end to end: truth 8 |
 | WAIT-03 | 69-04 | Replay, commit and harness use one blocking busy-retry on `Stall`; the watchdog sees progress | PARTIAL (by decision) | Truth 3; rest in Phase 71. REQUIREMENTS.md keeps it `[ ]` / Pending, which is correct |
 | STALL-04 (Phase 68, applied) | 69-02..69-05 | A stop ends each wait at once | ✓ SATISFIED for these waits | Truth 4 |
 
@@ -208,11 +211,12 @@ No orphaned requirement: REQUIREMENTS.md maps only WAIT-01..03 to Phase 69.
 - **WR-05 recovery behaviour.** The wiring is now tested (RF16, RF17). A behaviour test of a busy replay that waits for the configured limit is Phase 71 (deferred item 4).
 - **IN-05.** The gate pause ends early only at a stop; no mutation row is possible (10 ms pause).
 - **Request limit change.** The no-progress limit of one request is now 60 s (was a fixed 120 s from the start). The first EIO of a still step is now at 60 s, not 15 s. Put this in the PR body (69-06 notes a, b).
+- **Load-sensitive gate tests (follow-up).** Under a load of 50-57 on 32 CPUs from other programs, the existing `w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last` (evidence of truth 2) failed once: its gate wait took 120 s of real time for 128 s of the clock, and the 120 s real-time hold of its gate holder ran out. `i02_the_gate_wait_waits_while_real_uploads_end` passed in 116.8 s, near the same hold. Both passed in the full lib run. The gate wait pauses 1-10 ms of the clock at each turn, so the real time grows with the machine load. This needs a fix or an issue (flake rule); see the note in `69-GAP-E2E-gates.log`.
 - **ManualClock change.** Nested tracks with serials (storage-engine test helper) change the behaviour of a public test helper; release-note item.
 
 ### Human Verification Required
 
-No truth is left behaviour-unverified: each behaviour-dependent truth has a passing deterministic test. The status is `gaps_found` (truth 8), so these items are not in the `human_verification` frontmatter. But `69-REVIEW-FIX.md` flags three fixes as "requires human verification", and no owner decision for them is recorded in the phase files. Owner confirmation is pending for:
+No truth is left behaviour-unverified: each behaviour-dependent truth has a passing deterministic test. These items are owner decisions about rules that the tests already hold, not checks of behaviour, so they are not in a `human_verification` frontmatter. But `69-REVIEW-FIX.md` flags three fixes as "requires human verification", and no owner decision for them is recorded in the phase files. Owner confirmation is pending for:
 
 1. **CR-01 (logic change).** The request deadline now also moves for store progress that came while no wait of the request ran (`Deadline.seen`, `Patience::start`). Tested (`w02_store_progress_before_the_first_wait_of_a_request_moves_its_deadline`, RF1-RF4 red). Confirm that this is the wanted rule (the alternative was to change the docs).
 2. **WR-01 (trade-off).** The store-wide tick hides a stuck holder from the pool watchdog while the store moves for other work. SC3 and 69-CONTEXT ask for the tick on progress, and the cost is documented. The code comment says "owner choice", but the phase files record no owner decision. Confirm the trade-off.
@@ -220,21 +224,14 @@ No truth is left behaviour-unverified: each behaviour-dependent truth has a pass
 
 ### Gaps Summary
 
-The phase goal is achieved in the code: each of the six waits now runs on one `Patience` rule, goes on while the store makes progress, ends only after `stall_limit` with no progress (or at the sliding deadline, which moves on the same progress), and ends at once at a stop. Each fixed limit is gone. Red-first logs, passing tests and 55 deterministic red mutation rows hold this.
+The phase goal is achieved in the code: each of the six waits now runs on one `Patience` rule, goes on while the store makes progress, ends only after `stall_limit` with no progress (or at the sliding deadline, which moves on the same progress), and ends at once at a stop. Each fixed limit is gone. Red-first logs, passing tests and the deterministic red mutation rows hold this.
 
-One gap remains, against the owner rule "tests at every level": the request deadline, the commit-gate wait and the park space wait have no end-to-end test on a mount. The SlowBackend seam works (three e2e tests use it), and a request scope can be entered on a started mount, so the tests are possible. Add them, or the owner accepts integration as the top level for these three waits:
-
-```yaml
-overrides:
-  - must_have: "Each changed wait has tests at every level (unit, integration, regression red-first, end to end on a mount with a slow upload, read back)"
-    reason: "Request deadline, gate wait and park space wait are held by unit + integration (real uploads) + red-first tests and mutations; e2e covers the step wait, the busy retry and the parked item"
-    accepted_by: "{owner}"
-    accepted_at: "{ISO timestamp}"
-```
+The one gap of the first verification (truth 8) is closed: the request deadline, the commit-gate wait and the park space wait now each have an end-to-end test on a mount with a slow upload and a read back after a new mount (e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back, e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back, e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back). Each test fails when its wait goes back to a fixed limit (GE1-GE6). No gap remains.
 
 The WAIT-03 rest (production commit, replay Write/Release) and the deadline-less release gate wait are Phase 71 by decision and by its success criteria; they are not gaps of this phase.
 
 ---
 
 _Verified: 2026-12-25T16:48:15Z_
+_Re-verified: 2026-12-25T21:01:03Z (gap of truth 8 closed; HEAD `169fa951`)_
 _Verifier: Claude (gsd-verifier)_

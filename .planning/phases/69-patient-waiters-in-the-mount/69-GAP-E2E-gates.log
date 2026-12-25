@@ -1,0 +1,76 @@
+# Phase 69 verification gap: gates of the three new end-to-end tests
+
+Base: efd414b7 plus the uncommitted new tests (one build of the lib test binary).
+Machine: macOS 26.2, 32 CPUs; load average at the start: 45.86 56.27 54.44
+
+## 30 runs of the three tests (one process per run, the three tests in parallel in it, timeout 300 s each)
+
+run 1: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 25.45s; wall 28 s
+run 2: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 22.75s; wall 23 s
+run 3: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 36.94s; wall 37 s
+run 4: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 39.23s; wall 39 s
+run 5: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 31.74s; wall 32 s
+run 6: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 21.33s; wall 22 s
+run 7: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 14.49s; wall 14 s
+run 8: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 12.10s; wall 12 s
+run 9: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 7.64s; wall 8 s
+run 10: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 17.50s; wall 18 s
+run 11: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 20.32s; wall 20 s
+run 12: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 24.28s; wall 25 s
+run 13: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 39.44s; wall 39 s
+run 14: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 27.13s; wall 28 s
+run 15: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 14.52s; wall 14 s
+run 16: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 12.13s; wall 13 s
+run 17: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 11.79s; wall 12 s
+run 18: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 11.32s; wall 11 s
+run 19: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 16.22s; wall 16 s
+run 20: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 14.51s; wall 15 s
+run 21: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 12.97s; wall 13 s
+run 22: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 16.04s; wall 16 s
+run 23: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 14.92s; wall 16 s
+run 24: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 17.05s; wall 17 s
+run 25: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 16.21s; wall 16 s
+run 26: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 19.39s; wall 20 s
+run 27: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 23.11s; wall 23 s
+run 28: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 24.38s; wall 25 s
+run 29: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 23.49s; wall 23 s
+run 30: exit 0; test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 801 filtered out; finished in 19.61s; wall 20 s
+
+LOOP RESULT: 30 of 30 runs passed, 0 failed
+
+## cargo test -p slicefs --lib (macOS, timeout 1500 s; load average at the end: 31.87 36.40 44.32)
+
+test result: ok. 804 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 215.34s
+exit 0; wall 215 s
+
+## RUST_STABLE=stable scripts/safety/clippy.sh (timeout 1500 s)
+
+warning: unused workspace dependency `anyhow`
+warning: unused workspace dependency `bincode`
+warning: unused workspace dependency `criterion`
+warning: unused workspace dependency `redb`
+warning: unused workspace dependency `tokio`
+CLIPPY os=Darwin toolchain=stable result=ok
+UNSAFE files=38 tokens=184 result=ok
+exit 0; wall 55 s
+
+## bash scripts/time-inventory.sh --gate
+
+total	prod=53	test=237	out-of-scope=73	bench=25	clock=13	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=42	event-wait=144	watchdog=41	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+exit 0
+
+## Note: an existing gate-wait test failed once under a high machine load
+
+Before the 30 runs, a timing run of single tests (load average 50-57 on 32
+CPUs, from other programs) gave one failure of an existing test that this
+change does not touch:
+w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last.
+Its line: "the gate wait took 120.004352735s of real time for 128s of the
+clock". The gate wait pauses 1-10 ms of the clock at each turn, so 355 s of
+clock are tens of thousands of clock stops. On the loaded machine the test
+needed more than the 120 s real-time hold of its gate holder (rt::HOLD), and
+the holder let go by itself. In the full lib run above (load 31-44) the same
+test passed. i02_the_gate_wait_waits_while_real_uploads_end passed in that
+timing run, in 116.8 s. The new gate test of this change
+(e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back)
+has 131 s of clock and took 7-45 s of real time in all runs.
