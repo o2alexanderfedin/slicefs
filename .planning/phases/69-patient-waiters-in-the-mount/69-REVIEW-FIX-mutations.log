@@ -748,3 +748,88 @@ error: test failed, to rerun pass `-p slicefs --lib`
 
 file restored byte for byte: True
 RESULT RF5: red
+
+## RF6: WR-02: the busy-retry pause also ends at store progress (the term that 69-04 removed)
+
+Break:
+
+```diff
+diff --git a/crates/slicefs/src/handlers.rs b/crates/slicefs/src/handlers.rs
+index e511d0a3..aaf37470 100644
+--- a/crates/slicefs/src/handlers.rs
++++ b/crates/slicefs/src/handlers.rs
+@@ -648,12 +648,7 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
+                 "a {what} pause with a lock held: {:?}",
+                 chunk_store::sync::rank::held()
+             );
+-            // Only a stop ends the pause early. Progress is seen at the next
+-            // check: no condvar wakes this pause on progress in production
+-            // (the pause is at most one slice of `pause_watch`), and in a
+-            // test a wake on progress would start an attempt while the test
+-            // still changes the store.
+-            pause_watch(&nap, &**p.clock(), pause.min(p.left()), &|| p.stopped());
++            pause_watch(&nap, &**p.clock(), pause.min(p.left()), &|| pause_ends(&p));
+             pause = (pause * 2).min(crate::retry::PAUSE_MAX);
+             // Check again before a new attempt: no attempt after a stop.
+             why = give_up(&mut p);
+@@ -670,6 +665,16 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
+     }
+ }
+ 
++/// The cancel of a busy-retry pause of [`retry_busy`] (69-04): only a stop
++/// ends the pause early. Progress is seen at the next check: no condvar
++/// wakes this pause on progress in production (the pause is at most one
++/// slice of `pause_watch`), and in a test a wake on progress would start an
++/// attempt while the test still changes the store. It runs with the lock of
++/// the nap held: it reads only atomics.
++fn pause_ends(p: &Patience) -> bool {
++    p.stopped() || p.changed(NO_PART)
++}
++
+ /// The blocking retry of one write request (the S7 harness and the tests; the
+ /// FUSE write job parks its retry instead, `retry::retry_or_park`):
+ /// [`retry_busy`] for a write. `attempt` makes one try. It takes the commit
+@@ -1237,6 +1242,27 @@ mod tests {
+         (fs, manual, dir)
+     }
+ 
++    /// Review WR-02 (the 69-04 rule): store progress does not end a pause of
++    /// `retry_busy` early; a stop does.
++    #[test]
++    fn retry_busy_pause_ends_at_a_stop_and_not_at_progress() {
++        let dir = tempfile::tempdir().unwrap();
++        let manual = storage_engine::ManualClock::new();
++        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
++        store.clock = manual.clone();
++        let progress = Arc::clone(&store.progress);
++        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
++        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
++        let fs = SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None);
++        let p = Patience::start(fs.content(), std::time::Duration::from_secs(60), None);
++        assert!(!pause_ends(&p), "nothing happened: the pause goes on");
++        progress.fetch_add(1, std::sync::atomic::Ordering::Release);
++        assert!(p.changed(NO_PART), "the store made progress");
++        assert!(!pause_ends(&p), "store progress does not end the pause");
++        fs.stop_flag().stop_own();
++        assert!(pause_ends(&p), "a stop ends the pause");
++    }
++
+     /// One attempt that meets a busy store.
+     fn busy_eio() -> EmptyResult {
+         crate::filesystem::mark_store_busy_for_test();
+```
+
+$ cargo test -p slicefs --lib -- --exact handlers::tests::retry_busy_pause_ends_at_a_stop_and_not_at_progress
+exit: 101 (41 s)
+
+```
+running 1 test
+test handlers::tests::retry_busy_pause_ends_at_a_stop_and_not_at_progress ... FAILED
+---- handlers::tests::retry_busy_pause_ends_at_a_stop_and_not_at_progress stdout ----
+thread 'handlers::tests::retry_busy_pause_ends_at_a_stop_and_not_at_progress' (84123787) panicked at crates/slicefs/src/handlers.rs:1261:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 792 filtered out; finished in 0.26s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+file restored byte for byte: True
+RESULT RF6: red

@@ -648,12 +648,7 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
                 "a {what} pause with a lock held: {:?}",
                 chunk_store::sync::rank::held()
             );
-            // Only a stop ends the pause early. Progress is seen at the next
-            // check: no condvar wakes this pause on progress in production
-            // (the pause is at most one slice of `pause_watch`), and in a
-            // test a wake on progress would start an attempt while the test
-            // still changes the store.
-            pause_watch(&nap, &**p.clock(), pause.min(p.left()), &|| p.stopped());
+            pause_watch(&nap, &**p.clock(), pause.min(p.left()), &|| pause_ends(&p));
             pause = (pause * 2).min(crate::retry::PAUSE_MAX);
             // Check again before a new attempt: no attempt after a stop.
             why = give_up(&mut p);
@@ -668,6 +663,16 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
             return Retried::GaveUp { last: r, why, waited };
         }
     }
+}
+
+/// The cancel of a busy-retry pause of [`retry_busy`] (69-04): only a stop
+/// ends the pause early. Progress is seen at the next check: no condvar
+/// wakes this pause on progress in production (the pause is at most one
+/// slice of `pause_watch`), and in a test a wake on progress would start an
+/// attempt while the test still changes the store. It runs with the lock of
+/// the nap held: it reads only atomics.
+fn pause_ends(p: &Patience) -> bool {
+    p.stopped()
 }
 
 /// The blocking retry of one write request (the S7 harness and the tests; the
@@ -1235,6 +1240,27 @@ mod tests {
         let fs = fs_on(&dir, manual.clone());
         fs.test_set_stall_limit(limit);
         (fs, manual, dir)
+    }
+
+    /// Review WR-02 (the 69-04 rule): store progress does not end a pause of
+    /// `retry_busy` early; a stop does.
+    #[test]
+    fn retry_busy_pause_ends_at_a_stop_and_not_at_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        store.clock = manual.clone();
+        let progress = Arc::clone(&store.progress);
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        let fs = SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None);
+        let p = Patience::start(fs.content(), std::time::Duration::from_secs(60), None);
+        assert!(!pause_ends(&p), "nothing happened: the pause goes on");
+        progress.fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert!(p.changed(NO_PART), "the store made progress");
+        assert!(!pause_ends(&p), "store progress does not end the pause");
+        fs.stop_flag().stop_own();
+        assert!(pause_ends(&p), "a stop ends the pause");
     }
 
     /// One attempt that meets a busy store.
