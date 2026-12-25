@@ -1,0 +1,28 @@
+# Gates of the stress-harness abort fix (2026-12-25; code of 951454d3, d873d4aa is a comment only).
+
+## macOS: the stress_harness binary 25 times (each run: 7 tests, incl. a_watchdog_abort_prints_its_line_on_stderr and the no-sync assert of every manual run)
+ok=25 fail=0 secs=55
+  25 test result: ok. 7 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; 
+
+## Linux (Docker, run.sh RUN flags): the binary 40 times alone, then 40 times 4 at a time beside 2 dd conv=fsync writers
+ALONE ok=40 fail=0
+LOAD 40 ok of 40
+
+## Linux full suite: SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh test (timeout 3500)
+running 13 tests
+iiiiii.......
+test result: ok. 7 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.90s
+binaries 218 passed 3577 failed 0 ignored 33
+EXIT 0
+
+## scripts/safety/clippy.sh (macOS)
+CLIPPY os=Darwin toolchain=1.100.0 result=ok
+UNSAFE files=38 tokens=184 result=ok
+
+## bash scripts/time-inventory.sh --gate
+total	prod=53	test=237	out-of-scope=73	bench=25	clock=13	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=42	event-wait=144	watchdog=41	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+exit 0
+
+## unit tests of the changed crates (macOS)
+cargo test -q -p storage -p storage-engine --lib: 58 passed; 156 passed
+cargo test -q -p slicefs-cli --features lock-stats --test lock_wait_rows (the other caller of new_fs_on): 4 passed

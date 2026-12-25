@@ -7,9 +7,9 @@ updated: 2026-12-25
 
 ## Current Focus
 
-hypothesis: CONFIRMED (AND of two causes). (1) `common::new_fs_on` opened the journal of every default-suite run with `DirHome::new` (FileSync::Full) although the App of the run (`manual_app`) says FileSync::Skip, so the store setup, each commit pass and each per-op log append made real disk syncs; on the manual clock the setup and a pass hold every worker, so under host disk load such a window ran 30 s and more with no step, and `stall_watchdog` (30 s in the timed runs) aborted a run that made progress. (2) The watchdog printed with `eprintln!` on a thread that inherits the libtest output capture, so the abort lost the line: SIGABRT with no text.
+hypothesis: CONFIRMED as a mechanism, INFERRED for the original abort (its line was lost, so the window that fired in the original run was never seen; the mechanism reproduced under a heavier load than the original). AND of two causes. (1) `common::new_fs_on` opened the journal of every default-suite run with `DirHome::new` (FileSync::Full) although the App of the run (`manual_app`) says FileSync::Skip, so the store setup, each commit pass and each per-op log append made real disk syncs; on the manual clock the setup and a pass hold every worker, so under host disk load such a window ran 30 s and more with no step, and `stall_watchdog` (30 s in the timed runs) aborted a run that made progress. (2) The watchdog printed with `eprintln!` on a thread that inherits the libtest output capture, so the abort lost the line: SIGABRT with no text.
 test: done: load A/B (A 20/20 binary runs abort, B 0/21; windows 20-40 s -> <= 0.55 s), red/green no-sync assert, red/green child-process watchdog-line test, mutations M1-M3 kill
-expecting: the full Linux suite (run.sh test) green on 951454d3
+expecting: done: the full Linux suite (run.sh test) is green on 951454d3 (EXIT 0; stress_harness 7 passed, 6 ignored)
 next_action: owner confirms; then archive
 bug_class: Mandelbug (load-dependent latency of disk syncs; the code path is deterministic)
 
@@ -98,13 +98,18 @@ started: seen once on gsd/phase-69-waiters (2026-12-25)
 - timestamp: 2026-12-25
   checked: gates after 951454d3: macOS binary 25 runs, Linux binary 40 alone + 40 under VM load (Docker), clippy.sh, time-inventory --gate, storage + storage-engine unit tests
   found: 25/25, 40/40, 40/40; clippy ok, unsafe ok; time-inventory gate ok (fixed-wait 0, busy-wait 0, unmarked 0); 58 + 156 unit tests ok
-  implication: the fix holds; full Linux suite pending
+  implication: the fix holds
+
+- timestamp: 2026-12-25
+  checked: the full Linux suite on 951454d3 (run.sh test, timeout 3500, slicefs-target-4026934643) and lock_wait_rows with --features lock-stats
+  found: EXIT 0; 218 test binaries, 3577 passed, 0 failed, 33 ignored; stress_harness "7 passed; 0 failed; 6 ignored"; lock_wait_rows 4 passed
+  implication: no regression; gates in 69-HARNESS-ABORT-gates.log
 
 ## Resolution
 
-root_cause: "Two causes (AND). (1) Test helper: common::new_fs_on opened the journal of the default-suite runs with DirHome::new (FileSync::Full), not with the FileSync::Skip of their App (manual_app), so the store setup, each commit pass and each per-op log append made real disk syncs. On the manual clock the setup and a pass hold every worker, so under host disk load (the macOS suite ran beside the Linux suite) a window with no step ran 30 s and more, and stall_watchdog (30 s for the timed runs) aborted a run that made progress. (2) The watchdog line went through eprintln! on a thread that inherits the libtest output capture, so the abort lost it. The leading hypothesis (retry_busy pause on the manual clock, 9d1846ad) is refuted: no busy source is reachable in the default suite and every counter was 0."
+root_cause: "Inferred for the original abort (its line was lost); reproduced as a mechanism under load. Two causes (AND). (1) Test helper: common::new_fs_on opened the journal of the default-suite runs with DirHome::new (FileSync::Full), not with the FileSync::Skip of their App (manual_app), so the store setup, each commit pass and each per-op log append made real disk syncs. On the manual clock the setup and a pass hold every worker, so under host disk load (the macOS suite ran beside the Linux suite) a window with no step ran 30 s and more, and stall_watchdog (30 s for the timed runs) aborted a run that made progress. (2) The watchdog line went through eprintln! on a thread that inherits the libtest output capture, so the abort lost it. The leading hypothesis (retry_busy pause on the manual clock, 9d1846ad) is refuted: no busy source is reachable in the default suite and every counter was 0."
 fix: "e74ae579: new_fs_on opens the journal with the sync of its App (open_log_with(.., app.file_sync())), as slicefs::open does. 951454d3: stall_watchdog writes its line to the process stderr (stderr().lock().write_all) before the abort; the line names the seed, the stage, the commit pass and since when, the passes, the busy counters and ManualClock::describe (37a5294b)."
-verification: "red/green: 3a94dfd7 (no-sync assert of run, red 10-67 syncs) -> e74ae579 green; 37a5294b (child-process watchdog line, red: SIGABRT and empty stderr) -> 951454d3 green. Mutations M1-M3 red. Load A/B: 20/20 aborts -> 0/21. macOS binary 25/25; Linux binary 40/40 alone, 40/40 under load; clippy ok; time-inventory --gate ok. Full Linux suite: pending."
+verification: "red/green: 3a94dfd7 (no-sync assert of run, red 10-67 syncs) -> e74ae579 green; 37a5294b (child-process watchdog line, red: SIGABRT and empty stderr) -> 951454d3 green. Mutations M1-M3 red. Load A/B: 20/20 aborts -> 0/21. macOS binary 25/25; Linux binary 40/40 alone, 40/40 under load; clippy ok; time-inventory --gate ok; lock_wait_rows (lock-stats, the other caller of new_fs_on) 4 passed. Full Linux suite (run.sh test, slicefs-target-4026934643): EXIT 0, 218 binaries, 3577 passed, 0 failed, 33 ignored; stress_harness 7 passed, 6 ignored. Log: 69-HARNESS-ABORT-gates.log."
 oracle_type: "specified (0 disk syncs for a run whose App says Skip; SIGABRT plus the exact line on the child's stderr)"
 files_changed:
   - crates/storage/src/local.rs
@@ -112,5 +117,7 @@ files_changed:
   - crates/slicefs-cli/tests/common/mod.rs
   - crates/slicefs-cli/tests/stress_harness.rs
   - crates/storage-engine/src/manual_clock.rs
+coverage_trade: "The default suite no longer makes real journal syncs: with FileSync::Skip the journal skips the fsync/fdatasync calls and, on Linux, start_writeback (storage/src/journal.rs:536, a branch only for Full). The group-commit logic of the journal (leader, waiters, cohorts, gather) still runs. Real syncs under concurrency stay covered by long_run and the spikes (new_fs, Full), scripts/safety/deadlock.sh, the crash suites and the mount tests."
+sync_count_scope: "storage::syncs_on_this_thread is a thread-local count in a production crate (a process-wide thread_local, by choice: a per-thread count does not mix the parallel tests of one binary). run() counts the setup/verify, worker and commit threads only; a background thread of the store (an upload thread) is not counted, and its backend is the App's (Skip)."
 latent_hazard_not_fixed: "retry_busy of the harness commit (9d1846ad): if the final commit (after the workers end) ever met a busy store, its pause would wait on a manual clock that nobody moves, until the watchdog. Not reachable in the default suite (Busy needs 10 s of virtual time inside one slot wait; the runs move the clock <= 2.4 s and the final commit not at all). Left as it is (no work before it is needed); the watchdog line would now name it (stage FinalCommit, a pass that runs, a slice wait of the commit loop)."
 
