@@ -148,6 +148,25 @@ The commit gate is a read-write lock of the file system.
   across a wait.
 - A request that waits for the gate stops at its deadline. A commit that
   waits for the gate has no deadline.
+- A request that waits for the gate does not pause for a fixed time
+  between two tries. It sleeps until one of these events occurs
+  (`GateWake` in `filesystem.rs`):
+  - An exclusive hold of the gate ends.
+  - The store makes progress.
+  - The stop flag is set.
+  - The stall limit or the deadline comes.
+
+  The end of each exclusive hold (a commit, or the start of a garbage
+  collection, GC) wakes all requests that wait. Before a request tries to
+  get the gate, it reads the count of ended holds. Thus, when a hold ends
+  after the try, the request always wakes. The std `RwLock` (the
+  read-write lock of the Rust standard library) lets no new reader in
+  while a writer waits. Thus a request can also wait behind a commit that
+  only waits for the gate. The end of that commit wakes the request. On
+  the clock of a test, one wait thus costs a few clock stops for each
+  event, not one stop for each pause (#839). Each stop is one step of the
+  test clock. Store progress and the stop flag are read at least one time
+  each second, as in the step wait.
 
 ## The retry park
 
