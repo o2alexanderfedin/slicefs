@@ -8801,6 +8801,10 @@ mod loom_tests {
     /// for the gate, so an end after a failed ask always wakes it. A lost
     /// wake shows as a deadlock report. Invariants: the reader gets the gate
     /// in every order, and never while the writer holds it.
+    ///
+    /// The reader asks only after the writer has the gate (`held`): with no
+    /// such order, loom ran 5 schedules and none of them had a failed ask,
+    /// so a break with no wake at all passed (69-839-mutations.log, GW7).
     #[test]
     fn loom_gate_bounded_read_wakes_at_the_end_of_an_exclusive_hold() {
         loom::model(|| {
@@ -8808,12 +8812,17 @@ mod loom_tests {
             let xwaiters = Arc::new(ModelUsize::new(0));
             let wake = Arc::new(GateWake::default());
             let writing = Arc::new(ModelUsize::new(0));
-            let (g, x, k, w) = (Arc::clone(&gate), Arc::clone(&xwaiters), Arc::clone(&wake), Arc::clone(&writing));
+            let held = Arc::new(ModelUsize::new(0));
+            let (g, x, k, w, h) = (Arc::clone(&gate), Arc::clone(&xwaiters), Arc::clone(&wake), Arc::clone(&writing), Arc::clone(&held));
             let writer = raw::thread::spawn(move || {
                 let _gate = hold_exclusive(&g, &x, &k);
+                h.store(1, Ordering::SeqCst);
                 w.fetch_add(1, Ordering::SeqCst);
                 w.fetch_sub(1, Ordering::SeqCst);
             });
+            while held.load(Ordering::SeqCst) == 0 {
+                raw::thread::yield_now();
+            }
             let clock = storage_engine::SystemClock::default();
             let mut track = None;
             let mut turn = |seen: u64| {
