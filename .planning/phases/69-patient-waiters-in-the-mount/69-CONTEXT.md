@@ -68,3 +68,14 @@ It delivers:
 - Issue #838 (freed packs still named in the head list) is outside this phase.
 
 </deferred>
+
+## Planning decisions (2026-12-25, after research)
+
+Reversible choices, decided from the research open questions:
+
+1. **WAIT-03 scope (A5).** This phase builds the typed `retry_busy`, moves `handle_flush` and the S7 harness write and commit to it, and adds a commit-shaped test. Production commit and replay Write/Release use it in Phase 71 (REQUIREMENTS.md: "REL-02 and REL-03 use it").
+2. **Deadline window (A1).** The sliding request deadline has the length `stall_limit`. The no-progress limit of a request goes from 120 s to 60 s (default). Only `stall_limit` ends a wait. Report this change in the phase summary and in the PR body.
+3. **`docs/user/limits.md:282`.** Correct it in this phase: after this phase the sentence is false. Phase 73 (DOC-02) does the full page.
+4. **Stop wake.** A 1 s real-time cap on condvar slices (A3). An event wake waits for Phase 70.
+5. **Typed busy error.** `Retried<T>` / `GiveUp` as research proposes.
+6. **End-to-end level.** Plan a time-boxed spike of a `SlowBackend` through `AppBuilder::backend` plus `mount::start` (A10). If the spike fails, the integration rig is the top level, and the summary says so.
