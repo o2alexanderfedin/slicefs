@@ -389,9 +389,12 @@ fn busy_write() -> WriteResult {
     WriteResult::Error(libc::EIO)
 }
 
+/// The reply of a parked request (its `done`).
+type Done<R> = Box<dyn FnOnce(R) + Send>;
+
 /// The `done` of a parked request: it sends the result and the time of the
 /// clock when it ran.
-fn reply<R: Send + 'static>(rig: &Rig) -> (Box<dyn FnOnce(R) + Send>, Receiver<(R, Duration)>) {
+fn reply<R: Send + 'static>(rig: &Rig) -> (Done<R>, Receiver<(R, Duration)>) {
     let (tx, rx) = channel();
     let clock = rig.fs.clock();
     (Box::new(move |r| tx.send((r, clock.now())).unwrap_or(())), rx)

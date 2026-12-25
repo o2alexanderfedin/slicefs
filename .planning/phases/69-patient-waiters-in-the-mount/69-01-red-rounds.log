@@ -1,9 +1,10 @@
-# HEAD c42bc7c378696a4e811d8583f5670c6ab2b260b8
+# HEAD 98b7b915d35c977e68e5d84a1856a8eeb17f9473
 # changed vs 09609318:
+#   crates/slicefs-cli/tests/patient_waits.rs
 #   crates/slicefs/src/lib.rs
 #   crates/slicefs/src/patient_wait_tests.rs
 # (only test files of this plan; no production file changed)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.21s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 40.83s
      Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
 running 6 tests
 test patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress ... FAILED
@@ -14,36 +15,36 @@ test patient_wait_tests::w03_each_progress_step_of_a_busy_retry_ticks_the_pool_w
 test patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress ... FAILED
 failures:
 ---- patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress stdout ----
-[07:59:29.564][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
-[07:59:29.936][FUSE] flush: the chunk store stayed busy for 60.5 s (64 new tries); it fails with EIO
-[t=1798185569.936][slow-flush] ino=3 busy_wait_ms=60550
-thread 'patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress' (80994895) panicked at crates/slicefs/src/patient_wait_tests.rs:591:5:
+[08:26:21.590][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
+[08:26:21.973][FUSE] flush: the chunk store stayed busy for 60.5 s (64 new tries); it fails with EIO
+[t=1798187181.973][slow-flush] ino=3 busy_wait_ms=60550
+thread 'patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress' (81229554) panicked at crates/slicefs/src/patient_wait_tests.rs:607:5:
 the parked request gave up at 60.55s, not 60s (+1s) after the last progress at 295s
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 ---- patient_wait_tests::w02_a_step_waiter_in_a_request_waits_through_five_rounds stdout ----
-thread 'patient_wait_tests::w02_a_step_waiter_in_a_request_waits_through_five_rounds' (80994910) panicked at crates/slicefs/src/patient_wait_tests.rs:479:5:
+thread 'patient_wait_tests::w02_a_step_waiter_in_a_request_waits_through_five_rounds' (81229721) panicked at crates/slicefs/src/patient_wait_tests.rs:495:5:
 the waiter got EIO at 15s, not 60s (+1s) after the last progress at 295s
 ---- patient_wait_tests::w02_a_write_that_waits_for_park_space_waits_through_five_rounds stdout ----
-[07:59:30.488][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
-[07:59:30.494][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
-[07:59:30.499][FUSE] write: the chunk store stayed busy for 60.0 s (0 new tries); it fails with EIO
-[t=1798185570.499][slow-write] ino=2 busy_wait_ms=60000
-[t=1798185570.506][slow-write] ino=1 busy_wait_ms=296050
-thread 'patient_wait_tests::w02_a_write_that_waits_for_park_space_waits_through_five_rounds' (80995040) panicked at crates/slicefs/src/patient_wait_tests.rs:564:5:
+[08:26:22.544][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
+[08:26:22.550][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
+[08:26:22.555][FUSE] write: the chunk store stayed busy for 60.0 s (0 new tries); it fails with EIO
+[t=1798187182.555][slow-write] ino=2 busy_wait_ms=60000
+[t=1798187182.562][slow-write] ino=1 busy_wait_ms=296050
+thread 'patient_wait_tests::w02_a_write_that_waits_for_park_space_waits_through_five_rounds' (81229796) panicked at crates/slicefs/src/patient_wait_tests.rs:580:5:
 the request gave up at 60.05s, not 60s (+1s) after the last progress at 295s
 ---- patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last stdout ----
-the gate wait took 180.833754ms of real time for 61s of the clock
-thread 'patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last' (80995076) panicked at crates/slicefs/src/patient_wait_tests.rs:529:5:
+the gate wait took 186.438303ms of real time for 61s of the clock
+thread 'patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last' (81229863) panicked at crates/slicefs/src/patient_wait_tests.rs:545:5:
 the gate wait got EIO at 61s, not 60s (+1s) after the last progress at 295s
 ---- patient_wait_tests::w03_each_progress_step_of_a_busy_retry_ticks_the_pool_watchdog stdout ----
-[07:59:31.210][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
-[07:59:31.214][FUSE] flush: the chunk store stayed busy for 60.0 s (64 new tries); it fails with EIO
-thread 'patient_wait_tests::w03_each_progress_step_of_a_busy_retry_ticks_the_pool_watchdog' (80995092) panicked at crates/slicefs/src/patient_wait_tests.rs:643:5:
+[08:26:23.337][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
+[08:26:23.342][FUSE] flush: the chunk store stayed busy for 60.0 s (64 new tries); it fails with EIO
+thread 'patient_wait_tests::w03_each_progress_step_of_a_busy_retry_ticks_the_pool_watchdog' (81229939) panicked at crates/slicefs/src/patient_wait_tests.rs:659:5:
 the retry ended at 60s, not 60s (+1s) after the last progress at 30s
 ---- patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress stdout ----
-[07:59:31.474][FUSE] write: the chunk store is busy (a slow seal or sync); the write waits and tries again for up to 60 s
-[07:59:31.477][FUSE] write: the chunk store stayed busy for 60.0 s (64 new tries); the write fails with EIO
-thread 'patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress' (80995101) panicked at crates/slicefs/src/patient_wait_tests.rs:617:5:
+[08:26:23.644][FUSE] write: the chunk store is busy (a slow seal or sync); the write waits and tries again for up to 60 s
+[08:26:23.647][FUSE] write: the chunk store stayed busy for 60.0 s (64 new tries); the write fails with EIO
+thread 'patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress' (81229994) panicked at crates/slicefs/src/patient_wait_tests.rs:633:5:
 the retry ended at 60s, not 60s (+1s) after the last progress at 295s
 failures:
     patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress
@@ -52,5 +53,5 @@ failures:
     patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last
     patient_wait_tests::w03_each_progress_step_of_a_busy_retry_ticks_the_pool_watchdog
     patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress
-test result: FAILED. 0 passed; 6 failed; 0 ignored; 0 measured; 751 filtered out; finished in 2.18s
+test result: FAILED. 0 passed; 6 failed; 0 ignored; 0 measured; 754 filtered out; finished in 2.34s
 error: test failed, to rerun pass `-p slicefs --lib`
