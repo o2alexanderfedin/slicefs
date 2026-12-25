@@ -733,7 +733,14 @@ impl CellGuard<'_> {
                 }
             }
             // The step ended, the time is up, or the key changed or the stop
-            // flag was set: the next turn sees which.
+            // flag was set: the next turn sees which. A change of the store
+            // count alone (the step token is still) also ticks the pool
+            // watchdog in `check` (review WR-01, owner choice): a holder that
+            // waits for the uploads of other work does not move its token,
+            // and a tick only on the token would abort such a wait after
+            // `SUBMIT_WAIT`. The cost: a stuck holder is not seen by the
+            // watchdog while the store moves for other work
+            // (docs/design/request-handling.md).
             let left = p.left();
             self.unlocked(|| token.done.wait_on_until(&*clock, left, &|| stop.is_set() || p.changed(part())));
         }
@@ -2477,6 +2484,9 @@ impl SliceFsFilesystem {
                 let (p, nap) = wait.get_or_insert_with(|| {
                     (Patience::start(self.content(), self.stall_limit(), Some(deadline.clone())), SyncWait::default())
                 });
+                // Store-wide progress keeps the wait and ticks the pool
+                // watchdog (review WR-01): the holder of the gate is a
+                // commit, and the commit waits for the uploads of the store.
                 verdict = p.check(NO_PART);
                 if verdict != Verdict::Wait {
                     return false;

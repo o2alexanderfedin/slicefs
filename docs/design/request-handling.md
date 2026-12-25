@@ -38,7 +38,8 @@ log, which has only the records of finished requests.
   queue stays bounded.
 - The reader waits for a free slot as long as the workers make progress.
   Progress is any of these: a job ends, a store put or read on a worker, a
-  step wait that saw the step move, or a write-log sync in flight. When
+  wait of a request that saw the store or the step move, or a write-log
+  sync in flight. When
   nothing moves for 200 s (`SUBMIT_WAIT`), the daemon aborts: the workers
   are stuck. After a wait of 10 s, the reader prints one line of warning.
 - At unmount the pool runs every queued job and joins the workers. The
@@ -87,6 +88,19 @@ workers move (`pool::tick`). The 200 s limits of the pool (`SUBMIT_WAIT`,
 66 s, so 200 s stays above 3 x `stall_limit`. When the store wait also
 uses `stall_limit` (Phase 70), the bound is 2 x `stall_limit` + 0.2 s,
 that is 120.2 s with the default. This is also below 200 s.
+
+The step wait and the gate wait have no upper limit while the store makes
+progress. Store progress also comes from work that is not the holder: the
+flusher, the commit timer, the writes of other files, and the other mounts
+of the store process. Thus a holder that is stuck (for example on a lock)
+keeps its waiters in the wait while the store moves for other work. Each
+waiter also tells the pool that the workers move, so the pool limit of
+200 s does not find the stuck holder. This is a known cost (review WR-01).
+A tick only when the waited step moves does not prevent it, and it can
+abort a correct wait: a holder that waits for the uploads of other work
+does not move its step, and its waiter can wait longer than 200 s (for
+example 5 rounds of 59 s). The gate wait has the same rule: the holder of
+the gate is a commit, and the commit waits for the uploads of the store.
 
 `release` and `releasedir` have no deadline
 (`request::without_deadline`). The kernel does not make the process wait

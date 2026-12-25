@@ -38,9 +38,9 @@ pub const DEFAULT_WORKERS_MAX_MACOS: usize = 4;
 /// workers are stuck.
 ///
 /// Progress is any of these (see [`Progress`]): a job ends; a store put or
-/// read on a worker; a step wait that saw the step move; a `flush_wal` in
-/// flight (`uninterruptible`); a wait of a request that saw the store
-/// progress. A slow daemon that still moves does not abort. This value is not
+/// read on a worker; a wait of a request that saw the store progress or the
+/// waited step move (`request::Patience`); a `flush_wal` in flight
+/// (`uninterruptible`). A slow daemon that still moves does not abort. This value is not
 /// raised: one job with no progress ends by itself within `stall_limit` (its
 /// request deadline, which slides only while the store makes progress, and
 /// each such progress ticks this watchdog) + one store wait of 10 s
@@ -82,7 +82,8 @@ pub type Job = Box<dyn FnOnce() + Send + 'static>;
 /// time), and a modeled atomic here would add switch points to every model
 /// of the pool.
 pub struct Progress {
-    /// Ticks: a job ended, a step wait saw the step move, a `flush_wal` ended.
+    /// Ticks: a job ended, a wait of a request saw the store progress or the
+    /// waited step move (`request::Patience`), a `flush_wal` ended.
     ticks: StdU64,
     /// Store puts and reads on the threads that run jobs
     /// (`chunk_store::with_progress`).
