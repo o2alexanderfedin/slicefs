@@ -1475,7 +1475,7 @@ mod tests {
                 busy_flush,
                 move || {
                     Box::new(move || {
-                        *e.lock().unwrap() = Some(request::expired());
+                        *e.lock().unwrap() = Some(request::remaining().is_some_and(|left| left.is_zero()));
                         EmptyResult::Ok
                     })
                 },

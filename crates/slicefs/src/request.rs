@@ -19,7 +19,9 @@
 //! and each progress that a wait sees ticks the pool watchdog.
 //!
 //! Code that runs with no scope (the test harness, the flusher, the commit
-//! timer) has no deadline here and behaves as before.
+//! timer, replay) has no deadline here. A step wait or a busy retry in such
+//! code still ends after `stall_limit` with no store progress, and counts
+//! `step_wait` or `busy_limit`.
 //!
 //! The deadline is a time on the clock of the mount (Phase 45, VT-01:
 //! `SliceFsFilesystem::clock`), and it carries that clock ([`Deadline`]). A
@@ -27,7 +29,7 @@
 //! thread of a parked request) is so read on the same clock, and the two
 //! share one time. With a clock that a test moves, the deadline passes when
 //! the test moves the clock, and the pauses of a request wait on that clock
-//! ([`pause`]).
+//! ([`pause_watch`], which a stop ends early).
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -189,28 +191,6 @@ pub fn deadline() -> Option<Deadline> {
 /// passed.
 pub fn remaining() -> Option<Duration> {
     DEADLINE.with(|c| c.borrow().as_ref().map(Deadline::remaining))
-}
-
-/// True when this thread runs a request whose deadline has passed.
-pub fn expired() -> bool {
-    remaining().is_some_and(|left| left.is_zero())
-}
-
-/// `limit`, cut to the time left to the deadline (no cut with no scope).
-pub fn clamp(limit: Duration) -> Duration {
-    remaining().map_or(limit, |left| left.min(limit))
-}
-
-/// The one sleep of the backoff of a request, on `clock` (the clock of the
-/// mount, or of the deadline). Under `--cfg loom` it yields.
-pub fn pause(clock: &dyn Clock, d: Duration) {
-    #[cfg(not(loom))]
-    clock.sleep(d);
-    #[cfg(loom)]
-    {
-        let _ = (clock, d);
-        loom::thread::yield_now();
-    }
 }
 
 /// Run `f` with no deadline on this thread, then restore it. For a request
@@ -435,12 +415,16 @@ mod tests {
         Arc::new(SystemClock::default())
     }
 
+    /// True when this thread runs a request whose deadline has passed.
+    fn expired() -> bool {
+        remaining().is_some_and(|left| left.is_zero())
+    }
+
     #[test]
     fn no_scope_has_no_limit() {
         assert_eq!(deadline(), None);
         assert_eq!(remaining(), None);
         assert!(!expired());
-        assert_eq!(clamp(Duration::from_secs(7)), Duration::from_secs(7));
     }
 
     #[test]
@@ -449,8 +433,9 @@ mod tests {
             let _s = RequestScope::enter(sys(), Duration::from_secs(3600));
             assert!(deadline().is_some());
             assert!(!expired());
-            assert!(clamp(Duration::from_secs(7200)) <= Duration::from_secs(3600));
-            assert_eq!(clamp(Duration::from_secs(1)), Duration::from_secs(1));
+            let left = remaining().unwrap();
+            assert!(left <= Duration::from_secs(3600));
+            assert!(left >= Duration::from_secs(1));
         }
         assert_eq!(deadline(), None);
     }
@@ -494,10 +479,10 @@ mod tests {
     }
 
     #[test]
-    fn a_passed_deadline_clamps_every_wait_to_zero() {
+    fn a_passed_deadline_leaves_no_time() {
         let _s = RequestScope::enter(sys(), Duration::ZERO);
         assert!(expired());
-        assert_eq!(clamp(Duration::from_secs(15)), Duration::ZERO);
+        assert_eq!(remaining(), Some(Duration::ZERO));
     }
 
     #[test]
@@ -531,7 +516,6 @@ mod tests {
         clock.advance(Duration::from_secs(1));
         assert!(expired());
         assert_eq!(remaining(), Some(Duration::ZERO));
-        assert_eq!(clamp(Duration::from_secs(5)), Duration::ZERO);
     }
 
     /// Nested scopes on a manual clock keep the earlier deadline, and the
