@@ -962,10 +962,14 @@ fn seeded_change(s: &Store, rng: &mut Rng, cfg: PackListCfg, cur: &[PackName], p
         let n = pages.len() as u64;
         let op = rng.below(12);
         if n == 0 {
-            let c = cut(rng);
-            let at = 1 + rng.below(1 << 40);
-            if !used.contains(&at) {
-                add(&mut used, &mut added, Some(at), c);
+            // No list: a new pack, which also goes in one case of three.
+            let p = key_at(s, 1 + rng.below(1 << 40), cut(rng));
+            if !used.contains(&p.len) {
+                used.insert(p.len);
+                added.insert(p);
+                if rng.below(3) == 0 {
+                    removed.insert(p);
+                }
             }
             continue;
         }
@@ -1031,7 +1035,8 @@ fn seeded_change(s: &Store, rng: &mut Rng, cfg: PackListCfg, cur: &[PackName], p
             // A pack that the list does not have goes; a new pack comes and
             // goes in the same merge.
             8 => {
-                let (lo, hi) = gap(i);
+                // In the gap after page `i`, or before the first pack.
+                let (lo, hi) = if rng.below(3) == 0 { (0, place(&cur[0])) } else { gap(i) };
                 if let Some(at) = free_place(&used, lo, hi, rng.below(2) == 0) {
                     used.insert(at);
                     let p = key_at(s, at, cut(rng));
@@ -1071,8 +1076,8 @@ fn seeded_change(s: &Store, rng: &mut Rng, cfg: PackListCfg, cur: &[PackName], p
 /// pages: packs just after the last pack of a page, just before the next
 /// page, inside a page, a run of `max_entries` packs in one gap, before the
 /// first and after the last pack, removed packs (also the last pack of a
-/// page and a whole page), a pack that comes and goes in one merge, a pack
-/// that comes again. Each merge passes [`check_merge`].
+/// page and a whole page), a pack that comes and goes in one merge (also
+/// before the first pack and with no list), a pack that comes again. Each merge passes [`check_merge`].
 #[test]
 fn seeded_merges_keep_every_pack_and_the_pages_of_a_new_build() {
     let _dog = watchdog("seeded_merges_keep_every_pack_and_the_pages_of_a_new_build", LIMIT);
@@ -1135,7 +1140,8 @@ fn counts_of(s: &Store, list: Option<SnapName>) -> Vec<usize> {
 /// pack of a page that ends at `max_entries` removed, a pack added and one
 /// removed in one merge, a page named again before a page that becomes too
 /// big, a run of `max_entries` packs after a page that ends at max_entries,
-/// a pack that comes and goes, and all packs removed.
+/// a pack that comes and goes (before the first page, in a gap, with no
+/// list), and all packs removed.
 #[test]
 fn merge_edge_cases_around_pages_that_end_at_max_entries() {
     let _dog = watchdog("merge_edge_cases_around_pages_that_end_at_max_entries", LIMIT);
@@ -1210,6 +1216,16 @@ fn merge_edge_cases_around_pages_that_end_at_max_entries() {
     // A pack of the list that comes and goes: it is removed.
     let m = check_merge(&s, list, &[at(40, false)], &[at(40, false)], next());
     assert_eq!(counts_of(&s, m.list), vec![2, 4, 2, 1]);
+    // A new pack before the first pack that comes and goes: no change.
+    let m = check_merge(&s, list, &[at(5, false)], &[at(5, false)], next());
+    assert_eq!((m.list, m.written, m.reused), (list, 0, 4));
+    // Two new packs after page 0, one of which comes and goes: page 0 is
+    // named again, and only the other new pack starts the next page.
+    let m = check_merge(&s, list, &[at(25, false), at(27, false)], &[at(25, false)], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (3, 2, vec![2, 4, 4, 1]));
+    // No list, and a new pack that comes and goes: only the other pack.
+    let m = check_merge(&s, None, &[at(10, false), at(20, true)], &[at(10, false)], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (1, 0, vec![1]));
     // All packs go: no list, nothing written.
     let m = check_merge(&s, list, &[], &base, next());
     assert_eq!((m.list, m.written), (None, 0));
