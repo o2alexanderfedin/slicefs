@@ -25,10 +25,12 @@ It delivers:
 
 ### Decided autonomously
 - [Stall] Q: "Where does `Stall` live and what shape?" → Selected: "`storage_engine::Stall { seen, since, limit }` with `new(progress, now, limit)`, `observe(progress, now) -> bool` (true = no progress for `limit`), `left(now)`; pure, no lock, no clock inside; the same shape as `pool::Watch`" — an internal type.
-- [Progress] Q: "What counts as progress?" → Selected: "`Core.done`, a monotonic `AtomicU64`, +1 at each end of a pack upload (ok or error) in `Core::upload` under the flight lock before `notify_all`; `Writer::progress()` and `ChunkStore::progress()` read it" — internal; the research names one pack per end as the granularity limit.
+- [Progress] Q: "What counts as progress?" → Selected: "a monotonic `AtomicU64` on `Store` (not in `Core`: `set_zstd_level` replaces the writer and would reset it), +1 at each end of a pack upload (ok or error) in `Core::upload` inside the flight-lock block before `notify_all`, and at the upload end of `Unwound::drop`; `ChunkStore::progress()` reads it with no slot lock" — internal; changed after research 2026-12-24.
 - [Busy mark] Q: "Where is the busy mark set?" → Selected: "Move the thread-local mark from slicefs (`filesystem.rs`, `note_store_busy` / `take_store_busy`) into chunk-store, set where the store-wait timeout error is built; the slicefs functions stay as thin wrappers" — internal move, the callers keep their names.
-- [Stop flag] Q: "Where does the stop flag live?" → Selected: "One `AtomicBool` per store process, injected through `App` (no globals), set by the signal handler at the first signal and at `destroy` entry; `Stall` users read it through a small handle" — internal.
+- [Stop flag] Q: "Where does the stop flag live?" → Selected: "two flags read through one `StopFlag` handle: a process flag set at the first signal (`signal_stop`, through the `on_stop` closure) and injected through `App`, and a per-mount flag set at `destroy` entry of that mount; a flag of one mount must not end the waits of another mount of the same store process" — internal; changed after research 2026-12-24.
 - [Tests] Q: "How are the parts tested?" → Selected: "Manual clock only: `Stall` boundary (no progress at exactly `limit`, not before; progress restarts the count); progress count read from another thread; config precedence flag > env > TOML > default and the 1..=66 check; busy mark for a non-io error type; stop flag ends a wait with no clock advance" — test code only.
+
+- [Busy mark] Q: "Is it acceptable that the mark at the source makes the existing retries see busy errors that were unmarked before?" → Selected: "yes: STALL-03 asks for exactly this; the existing loops keep their limits (60 s busy limit, request deadline), no new loop, no raised limit; the flusher may report Busy where it reported Failed" — the intended effect of STALL-03, decided 2026-12-24.
 
 ### Claude's Discretion
 - The Rust names of the stop-flag handle and the progress accessor, provided that the public names above stay.
@@ -70,6 +72,8 @@ It delivers:
 <deferred>
 ## Deferred Ideas
 
+- Phase 70: the final commit after `destroy` runs with the stop flag set. If the engine wait ends at once on the flag, a final commit with full upload slots fails. Phase 70 decides how the final commit waits (research 68, finding 3).
+- Phase 71: the commit loses the busy mark where `metadata/src/store.rs` turns put and sync errors into `MetaError::Corrupted(String)`, and errors kept from other threads (`begin_put_sync`) are out of reach of a thread-local mark.
 - A part-level progress tick from the backend (S3 multipart parts, chunked local write), for one pack that takes longer than `stall_limit`. Research: do not add in v2.10 unless evidence shows a real case.
 - `store.stall_limit` naming and a TOML/env-only variant were considered and not chosen.
 
