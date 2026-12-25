@@ -859,7 +859,8 @@ fn snap_count(s: &Store) -> usize {
 ///   again with no change), when no pack of `added` is in the base already
 ///   (a pack that comes again in a closed page with a new pack after it
 ///   makes the merge read that page and write it again: see
-///   `a_pack_that_comes_again_with_a_new_pack_after_it`);
+///   `a_pack_that_comes_again_with_a_new_pack_after_it`; the writer sends
+///   such packs, so this check does not cover the merges of its commits);
 /// - with no change the result is `base`, and nothing is written;
 /// - the merge holds at most two pages and the index buffer.
 fn check_merge(s: &Store, base: Option<SnapName>, added: &[PackName], removed: &[PackName], writer: u128) -> storage_engine::pack_list::Merged {
@@ -1235,12 +1236,15 @@ fn merge_edge_cases_around_pages_that_end_at_max_entries() {
     assert_eq!((m.list, m.written, m.reused), (Some(page_objects(&s, list)[0]), 0, 1));
 }
 
-/// #836: the last pack of a closed page comes again (the writer does not
-/// send such a pack, but the merge takes it) with a new pack after it. The
-/// added packs of the key range of the page do not all come after its last
-/// pack, so the merge reads the page and writes it again with the same
-/// packs under a new name: one object more than the least. The list is
-/// still right (packs and pages of a new build). This pins that count.
+/// #836: the last pack of a closed page comes again with a new pack after
+/// it. A commit of the writer sends such packs: a pin of an old object (a
+/// `put_node` that names it) adds the pack of that object to the added
+/// packs, and that pack is in the list already. The added packs of the key
+/// range of the page do not all come after its last pack, so the merge
+/// reads the page and writes it again with the same packs under a new
+/// name: one object more than the least. The list is still right (packs
+/// and pages of a new build). This pins the count of today; it is a gap of
+/// the fix of #836, not the target.
 #[test]
 fn a_pack_that_comes_again_with_a_new_pack_after_it() {
     let _dog = watchdog("a_pack_that_comes_again_with_a_new_pack_after_it", LIMIT);
