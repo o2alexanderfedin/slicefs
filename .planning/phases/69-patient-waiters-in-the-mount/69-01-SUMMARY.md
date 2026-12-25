@@ -19,10 +19,10 @@ affects: [69-02, 69-03, 69-04, 69-05, 69-06]
 actuals:
   tokens: 32000
   tasks: 4
-  commits: 5
+  commits: 7
 plan_head_before: 3a95351e02ce332ccb2cd7e4ead7df9758ac8459
-plan_head_after: 7db8b6d71fb281bcc6071a4f78e1efcaaf999119
-commits: 5
+plan_head_after: de5246f6def1944c61cbbb6c0eff7fa5b6e16e3d
+commits: 7
 
 tech-stack:
   added: []
@@ -112,6 +112,8 @@ Integration rounds: all rounds are real upload ends (no bumped rounds). The step
 3. **Task 3: stop and failed-start tests + red log** - `9407ba16`
 4. **Task 4: integration + e2e tests, spike + red log** - `98b7b915`
 5. **Clippy fix (type alias) + logs saved again** - `7db8b6d7`
+6. **First SUMMARY and state** - `2203c14a`
+7. **Comment fix in the failed-start test** - `de5246f6`
 
 ## Verification
 
@@ -148,6 +150,10 @@ Integration rounds: all rounds are real upload ends (no bumped rounds). The step
 - **Issue:** `create_seed_clone` prints a commit id on stdout from a thread that libtest does not capture. With one test thread libtest prints the test name first, and the id lands inside the `... FAILED` line, so the verify grep did not count it.
 - **Fix:** the failed-start test and the e2e tests run in their own log section with `--test-threads=2` (libtest then prints the whole result line at the end). Each log section says why. All other runs use `--test-threads=1` as planned.
 
+**4b. [Rule 3] The failed-start test uses `mount::start_with_lines`**
+- **Found during:** Task 3
+- **Issue/fix:** the plan names `mount::start`; the test uses `start_with_lines` with a sink that drops the lines (the same start, no stdout lines of its own). It did not remove the stray commit-id line of the seed (see 4).
+
 **5. [Rule 3] The stop of each stop test is written in the test**
 - **Found during:** Task 3 (acceptance: `stop_own()` at least 6)
 - **Fix:** a `Mark` takes the clock and the counters, the test calls `rig.fs.stop_flag().stop_own()`, then `mark.wait(..)`.
@@ -160,6 +166,15 @@ Integration rounds: all rounds are real upload ends (no bumped rounds). The step
 - The exit-time window is `[last + LIMIT, last + LIMIT + STEP]`, read after `drive` returns (the drive step can end up to 1 s after the exit). The park tests read the time in `done`, so they are exact.
 - The e2e `SlowBackend` has two hold modes: clock sleeps (the step test: the holder is tracked and sleeps on the clock) and an event hold (the busy tests: helpers block on a std condvar, so a round can end uploads with the clock frozen).
 - The step-wait e2e test, the integration step test and `w01_*` need 69-02 to read `content.progress()` in `wait_step`; the holder step's token count does not move in these tests.
+- **Exit window of the slice-wait round tests (risk for 69-02, 69-03, 69-05).** A drive closure that waits in slices is settled until its slice deadline, so the pump does not stop for the waiter at a 59 s bump. A waiter that sees each bump only at its own slice deadline (60, 120, ... 300 s) would end near 360 s, outside `[355, 356]`. Affected: `w01_a_step_waiter_waits_through_five_rounds_of_store_progress`, `w02_a_step_waiter_in_a_request_waits_through_five_rounds`, `w02_a_write_that_waits_for_park_space_waits_through_five_rounds`. This cannot be seen on the base. Mechanics fix allowed by the plan (no weaker assert): after a bump, the script stays in its pass until `manual.next_deadline()` is bump + `LIMIT` (the waiter restarted its stall).
+- **Stop-test events (69-03, 69-04).** The gate and busy-retry stop tests wait for `manual.sleepers() >= 1` (the pause is a clock sleep on the base). If the pause becomes a slice wait (`pause_watch`), that event never comes: change it to a `next_deadline()` event.
+- **Seeded tests.** The failed-start test and the e2e tests print a stray commit id from the seed; a verify grep of their result lines needs `--test-threads=2` (or more).
+- `69-01-red-wait01.log` is from the Task 1 tree; a run at HEAD (`7db8b6d7` + comment fix) gives the same 3 FAILED at 15 s.
+
+## State and requirements
+
+- `gsd-tools query state.advance-plan` refused: `plan_position_unreadable` (STATE.md has no `Current Plan: N of M` line under "Current Position"). `state.update-progress` was skipped (no `Progress:` line). STATE.md was not edited by hand. `roadmap.update-plan-progress`, `state.record-metric`, `state.add-decision` (2) and `state.record-session` worked. The orchestrator must put the plan position into STATE.md, or advance it.
+- `requirements-completed` is empty and `requirements.mark-complete` was not run: this plan writes red tests only; WAIT-01..03 are not met until 69-02..69-05.
 
 ## Known Stubs
 
@@ -172,3 +187,4 @@ None. Only test code was added; no production file changed.
 ## Self-Check: PASSED
 
 - All 2 test files and 4 logs exist; commits `3ad373aa`, `c42bc7c3`, `9407ba16`, `98b7b915`, `7db8b6d7` are in HEAD.
+- `cargo test -p slicefs-cli --test reply_after_locks`: 2 passed (the new gate call sites in the test file do not trip it).
