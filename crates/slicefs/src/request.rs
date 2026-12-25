@@ -29,8 +29,7 @@ use storage_engine::{Clock, Stall, StopFlag};
 
 use crate::content::Content;
 
-/// The most time one request job runs, counted from its start. It is the
-/// same as the 120 s limit of one step wait.
+/// The most time one request job runs, counted from its start.
 pub const REQUEST_MAX: Duration = Duration::from_secs(120);
 
 /// The deadline of a request: a time on a clock, with that clock. All reads
