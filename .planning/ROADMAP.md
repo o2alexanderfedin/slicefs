@@ -356,10 +356,10 @@ Plans:
   2. The request deadline, the commit-gate wait and the parked-queue space wait: with a finished upload every 59 s for several rounds, none of them ends in EIO; with no progress, each ends at the stall limit. The tests fail before the change (WAIT-02).
   3. Replay, commit and the test harness use one blocking busy-retry on `Stall`: it waits while uploads finish, gives the typed busy error at the stall limit, and each progress step ticks the pool watchdog, so the daemon is not stopped while a progressing store is waited on (WAIT-03). The new release and commit cases of Phase 71 use the same retry.
   4. The stop flag of Phase 68 ends each of these waits at once, tested on a manual clock with no advance of the clock.
-**Plans**: 6 plans
+**Plans**: 1/6 plans executed
 
 Plans:
-- [ ] 69-01-PLAN.md — Wave 0: the criterion tests, red on the phase base (logs saved, committed ignored), and the SlowBackend end-to-end spike
+- [x] 69-01-PLAN.md — Wave 0: the criterion tests, red on the phase base (logs saved, committed ignored), and the SlowBackend end-to-end spike
 - [ ] 69-02-PLAN.md — Patience, wait_on_until, pause_watch, stall_limit through the App to every fs, wait_step on Patience, Started::stop sets the own flag (WAIT-01)
 - [ ] 69-03-PLAN.md — sliding request deadline of stall_limit (no fixed 120 s), the commit-gate wait on Patience (WAIT-02)
 - [ ] 69-04-PLAN.md — retry_busy with Retried/GiveUp; the two loops, handle_flush and the S7 harness write and commit on it (WAIT-03)
