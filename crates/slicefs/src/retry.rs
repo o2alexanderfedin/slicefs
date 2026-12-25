@@ -18,10 +18,12 @@
 //!   waits behind another one makes its first attempt on the retry thread, after
 //!   the item in front of it is done.
 //! - Memory. The payload bytes of the parked items are at most
-//!   [`pool::QUEUE_BYTES`], as in the request queue of the pool. A request over
-//!   the bound waits for space. The wait ends at the request deadline, then the
-//!   request fails with EIO. An item with no payload (flush, fsync) is always
-//!   admitted.
+//!   [`pool::QUEUE_BYTES`], as in the request queue of the pool; each item
+//!   also holds one `Patience` (a few words, not per byte). A request over the
+//!   bound waits for space while the store makes progress. The wait ends after
+//!   `stall_limit` with no store progress or at the request deadline (then the
+//!   request fails with EIO), or at once at a stop. An item with no payload
+//!   (flush, fsync) is always admitted.
 //! - Time. An item holds the [`Patience`] of its request, started on the
 //!   request thread before the first attempt: the stall limit
 //!   (`mount.stall_limit`), the sliding deadline of the request and the stop
@@ -38,7 +40,9 @@
 //!   `pool::install_abort_hook` treats as a request thread.
 //!
 //! Residual limit: the first attempt still runs on the request thread. It can
-//! wait one store slot wait (`slot_wait`, 10 s in a mount) before it parks.
+//! wait one store slot wait (`slot_wait`, 10 s in a mount) before it parks;
+//! that time counts in the `Patience` of the request, which starts before the
+//! first attempt.
 //!
 //! Two layers. [`RetryPark`] has no fuser type and no file system: its items are
 //! `Box<dyn Parked>`. It is built on `chunk_store::sync::raw`, so the loom models
@@ -47,7 +51,7 @@
 //! pauses and limits are not modeled there, and every item is due at once.
 //!
 //! The park runs on the clock of the mount (Phase 45, VT-01): the due times,
-//! the store-busy limit, the waits and the no-progress watch of the drain read
+//! the stall limit, the waits and the no-progress watch of the drain read
 //! the clock that `RetryPark::start` got. The retry thread is a tracked loop
 //! of that clock, so a test that moves a manual clock waits for its passes.
 
@@ -74,12 +78,6 @@ pub const PAUSE_MAX: Duration = Duration::from_secs(1);
 
 /// A waiter wakes at least this often.
 const WAIT_SLICE: Duration = Duration::from_secs(1);
-
-/// True when the request deadline `d` has passed, on its own clock (`None`:
-/// never). Always false under loom.
-fn passed(d: Option<&Deadline>) -> bool {
-    !cfg!(loom) && crate::request::passed(d)
-}
 
 /// The result of one attempt of a parked item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +173,9 @@ struct Shared {
     /// thread that gives the loop work can tell the clock (see `has_work`).
     /// A std mutex: it is not in a loom model (a loom run has no track).
     track: std::sync::Mutex<Option<std::sync::Weak<dyn LoopTrack>>>,
+    /// The tracks of the requests that wait for space now (see
+    /// `space_freed`). A std mutex, as `track`.
+    space_tracks: std::sync::Mutex<Vec<std::sync::Weak<dyn LoopTrack>>>,
     pause_min: Duration,
     pause_max: Duration,
     max_bytes: usize,
@@ -206,6 +207,18 @@ impl Shared {
             t.runs();
         }
     }
+
+    /// Tell the clock that the requests that wait for space can run now
+    /// (bytes were freed, or the park closed). Call it with the state lock
+    /// held, before the notify of `space`, as `has_work`: else a clock that a
+    /// test moves sees the waiter as "waits until its deadline" and can run
+    /// to that deadline before the woken waiter looks at the park.
+    fn space_freed(&self) {
+        let tracks = self.space_tracks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for t in tracks.iter().filter_map(std::sync::Weak::upgrade) {
+            t.runs();
+        }
+    }
 }
 
 /// The park of the requests that wait for a busy store, and its thread.
@@ -219,7 +232,7 @@ impl RetryPark {
     /// the mount (`Pool::progress`, or a new one with no pool): the thread
     /// counts its work in it, so the pool watch and `close_and_drain` see it.
     /// `clock` is the clock of the mount (`SliceFsFilesystem::clock`): the
-    /// pauses, the store-busy limit and all waits of the park are on it.
+    /// pauses and all waits of the park are on it.
     /// `busy` is the counter set of the mount (`SliceFsFilesystem::busy_counters`):
     /// the park counts its exits on it.
     pub fn start(progress: Arc<Progress>, clock: Arc<dyn Clock>, busy: Arc<storage_engine::BusyCounters>) -> io::Result<RetryPark> {
@@ -253,6 +266,7 @@ impl RetryPark {
             progress,
             clock,
             track: std::sync::Mutex::new(None),
+            space_tracks: std::sync::Mutex::new(Vec::new()),
             pause_min,
             pause_max,
             max_bytes,
@@ -278,16 +292,22 @@ impl RetryPark {
     }
 
     /// Wait until the park has room for `weight` bytes, with the state locked.
-    /// `Err` (the lock comes back) when the park is closed or `deadline` has
-    /// passed: the caller then gives the item up.
+    /// The wait goes on while the store makes progress (`wait`, the
+    /// `Patience` of the request; `None`: only the close ends it). `Err` (the
+    /// lock comes back) when the park is closed, at a stop, or when the wait
+    /// ends at its limit (`stall_limit` with no progress, or the deadline):
+    /// the caller then gives the item up.
     fn admit<'a>(
         &'a self,
         mut st: MutexGuard<'a, State>,
         weight: usize,
-        deadline: Option<&Deadline>,
+        mut wait: Option<&mut Patience>,
     ) -> Result<MutexGuard<'a, State>, MutexGuard<'a, State>> {
         let s = &*self.shared;
         let scope = SliceScope::new(&*s.clock);
+        // The track of this wait on a clock that a test moves (none on the
+        // system clock), made at the first turn that must wait.
+        let mut track: Option<Arc<dyn LoopTrack>> = None;
         loop {
             if st.closed {
                 return Err(st);
@@ -297,18 +317,52 @@ impl RetryPark {
             if weight == 0 || st.bytes == 0 || st.bytes.saturating_add(weight) <= s.max_bytes {
                 return Ok(st);
             }
-            if passed(deadline) {
-                s.busy.parked_queue_space.fetch_add(1, Ordering::Relaxed);
-                return Err(st);
+            // One check for each turn: progress of the store starts the time
+            // again and moves the deadline of the request on. The limit
+            // (stall or deadline) counts `parked_queue_space`; a stop counts
+            // nothing. A turn ends at least once a `WAIT_SLICE`.
+            match wait.as_deref_mut().map_or(WaitVerdict::Wait, |p| p.check(NO_PART)) {
+                WaitVerdict::Wait => {}
+                WaitVerdict::Stopped => return Err(st),
+                WaitVerdict::Deadline | WaitVerdict::Stalled => {
+                    s.busy.parked_queue_space.fetch_add(1, Ordering::Relaxed);
+                    return Err(st);
+                }
             }
-            // One read of the clock for each turn; the deadline is on the same
-            // clock in a mount. With no deadline the wait is for an event.
-            let now = s.clock.now();
-            let left = deadline.map_or(WAIT_SLICE, |d| d.time().saturating_sub(now));
+            let left = wait.as_deref().map_or(WAIT_SLICE, Patience::left);
+            if track.is_none() {
+                track = self.space_track();
+            }
+            if let Some(t) = &track {
+                // With no `Patience` the wait is for an event only.
+                t.waits(wait.is_some().then(|| s.clock.now().saturating_add(left)));
+            }
             #[cfg(test)]
             s.space_waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             st = s.space.wait_timeout(st, scope.slice(left).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+            if let Some(t) = &track {
+                t.runs();
+            }
         }
+    }
+
+    /// A track on the park clock for a request that waits for space, if the
+    /// clock tracks loops (a test clock). It is listed for `space_freed`, and
+    /// its wake notifies `space` under the state lock, so a wait that reaches
+    /// its end on the clock looks at once. The caller holds the state lock.
+    fn space_track(&self) -> Option<Arc<dyn LoopTrack>> {
+        let t: Arc<dyn LoopTrack> = self.shared.clock.track("a wait for park space").map(Arc::from)?;
+        let shared = Arc::downgrade(&self.shared);
+        t.on_due(Arc::new(move || {
+            if let Some(s) = shared.upgrade() {
+                let _st = s.lock();
+                s.space.notify_all();
+            }
+        }));
+        let mut tracks = self.shared.space_tracks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracks.retain(|w| w.strong_count() > 0);
+        tracks.push(Arc::downgrade(&t));
+        Some(t)
     }
 
     /// Put `item` at the end of its inode queue. The caller holds the lock.
@@ -326,7 +380,7 @@ impl RetryPark {
         let s = &*self.shared;
         item.due = s.clock.now().saturating_add(s.pause_min);
         item.pause = s.pause_min.saturating_mul(2).min(s.pause_max);
-        match self.admit(s.lock(), item.weight, item.deadline().as_ref()) {
+        match self.admit(s.lock(), item.weight, item.patience.as_mut()) {
             Ok(mut st) => {
                 self.push(&mut st, item);
                 s.has_work();
@@ -357,7 +411,7 @@ impl RetryPark {
         debug_assert_eq!(item.ino, ino, "the item is for another inode");
         item.due = s.clock.now();
         item.pause = s.pause_min;
-        match self.admit(s.lock(), item.weight, item.deadline().as_ref()) {
+        match self.admit(s.lock(), item.weight, item.patience.as_mut()) {
             Ok(mut st) => {
                 // The queue may have ended while this waited: the item then
                 // starts a new one and is its head.
@@ -396,6 +450,7 @@ impl RetryPark {
         let mut st = s.lock();
         st.closed = true;
         s.has_work();
+        s.space_freed();
         s.wake.notify_all();
         s.space.notify_all();
         let scope = SliceScope::new(&*s.clock);
@@ -507,6 +562,7 @@ fn pop_head(s: &Shared, st: &mut State, ino: u64) {
     let q = st.queues.get_mut(&ino).expect("the queue of a running item exists");
     let head = q.pop_front().expect("a running item is the head");
     st.bytes -= head.weight;
+    s.space_freed();
     s.count.fetch_sub(1, Ordering::SeqCst);
     match st.queues.get_mut(&ino).and_then(VecDeque::front_mut) {
         // The next item makes its first attempt now.
@@ -1155,7 +1211,7 @@ mod tests {
         drain(&park);
     }
 
-    /// A busy first attempt past the store-busy limit (no request deadline):
+    /// A busy first attempt with a stall limit of zero (no request deadline):
     /// the request ends with EIO on its own thread, nothing is parked, and
     /// the park counts one `busy_limit` and no `request_deadline`.
     #[test]
@@ -1378,7 +1434,7 @@ mod tests {
     }
 
     /// A busy first attempt that ends at the request deadline, on a manual
-    /// clock: the attempt takes the 5 s of the request, the store busy limit
+    /// clock: the attempt takes the 5 s of the request, the stall limit
     /// (60 s) has not passed. The request ends with EIO on its own thread,
     /// nothing is parked, and `request_deadline` counts one on the set of the
     /// file system; no other source counts (review W6).

@@ -276,16 +276,6 @@ impl DirtyConfig {
 /// unlocked), then EIO.
 const STEP_TRIES: usize = 16;
 
-/// The longest time that one write request keeps trying again after the
-/// chunk store was busy (a wait of `STORE_WAIT` 10 s for a slow seal or
-/// background sync ended with a busy error, issue #170), then EIO. A new
-/// attempt starts only before this time has passed since the first one. The
-/// retry window is also cut by the deadline of the request (`stall_limit`
-/// after the start of the job, moved on by each progress of the store that a
-/// wait of the job sees), which is the bound that `pool::SUBMIT_WAIT` relies
-/// on.
-pub const STORE_BUSY_RETRY_MAX: Duration = Duration::from_secs(60);
-
 /// Unlocked attempts of the rebase step of a write over the dirty limit. If
 /// all are dropped the write returns (its bytes are in the overlay, under
 /// the hard cap); the next write, the release or a budget step tries again
@@ -1482,9 +1472,6 @@ pub struct SliceFsFilesystem {
     steps_seen: AtomicUsize,
     /// Test hook (see `test_fail_steps`): rebase steps to fail with EIO.
     fail_steps: AtomicUsize,
-    /// The longest time that one write request keeps trying again after a
-    /// busy store, in ms (`STORE_BUSY_RETRY_MAX`; tests set it lower).
-    store_busy_limit_ms: AtomicU64,
     /// The stall limit of the waits of this file system, in ms
     /// (`mount.stall_limit`; see `set_stall_limit`).
     stall_limit_ms: AtomicU64,
@@ -1621,7 +1608,6 @@ impl SliceFsFilesystem {
             drop_every: AtomicUsize::new(0),
             steps_seen: AtomicUsize::new(0),
             fail_steps: AtomicUsize::new(0),
-            store_busy_limit_ms: AtomicU64::new(STORE_BUSY_RETRY_MAX.as_millis() as u64),
             stall_limit_ms: AtomicU64::new(crate::config::STALL_LIMIT_DEFAULT.as_millis() as u64),
             store_busy_retries: AtomicU64::new(0),
             flush_ctl: Arc::new(FlushCtl::new(clock, busy_sources)),
@@ -1690,19 +1676,6 @@ impl SliceFsFilesystem {
     /// Test hook: set the step of the last release to `bytes`.
     pub fn test_set_final_step(&self, bytes: usize) {
         self.final_step.store(bytes, Ordering::Relaxed);
-    }
-
-    /// Test hook: set the longest time that one write request keeps trying
-    /// again after a busy store (`STORE_BUSY_RETRY_MAX`).
-    pub fn test_set_store_busy_limit(&self, limit: Duration) {
-        self.store_busy_limit_ms.store(limit.as_millis() as u64, Ordering::Relaxed);
-    }
-
-    /// The longest time that a parked write keeps trying again after a busy
-    /// store (`retry::retry_or_park`). The blocking busy-retry
-    /// (`handlers::retry_busy`) does not read it: it ends on the stall limit.
-    pub(crate) fn store_busy_limit(&self) -> Duration {
-        Duration::from_millis(self.store_busy_limit_ms.load(Ordering::Relaxed))
     }
 
     /// Count one write attempt that ended on a busy store and is tried again.

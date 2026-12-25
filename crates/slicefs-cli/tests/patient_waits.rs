@@ -456,7 +456,6 @@ fn write_until_parked(r: &Rig, park: &RetryPark, fh: u64, tx: &mpsc::Sender<(usi
 /// completes with no EIO after 130 s, and the file reads back. On the base:
 /// EIO 60 s after the first attempt.
 #[test]
-#[ignore = "red until 69-05: WAIT-02"]
 fn a_parked_write_waits_while_real_uploads_end() {
     let _dog = watchdog();
     let r = rig();

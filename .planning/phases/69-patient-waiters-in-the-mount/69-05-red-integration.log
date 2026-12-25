@@ -1,0 +1,75 @@
+# 69-05 Task 2 RED (integration): the park space wait on the tree after Task 1 (607d1df8), where admit still ends at the fixed request deadline
+# command: ~/.cargo/bin/cargo test -p slicefs --lib -- --exact patient_wait_tests::i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end --test-threads=1
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+warning: method `store_busy_limit` is never used
+    --> crates/slicefs/src/filesystem.rs:1704:19
+     |
+1569 | impl SliceFsFilesystem {
+     | ---------------------- method in this implementation
+...
+1704 |     pub(crate) fn store_busy_limit(&self) -> Duration {
+     |                   ^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `slicefs` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 27.86s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+test patient_wait_tests::i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end ... FAILED
+
+failures:
+
+---- patient_wait_tests::i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end stdout ----
+[11:53:57.845][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[11:53:57.851][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[11:53:57.983][FUSE] write: the chunk store stayed busy for 60.0 s (0 new tries); it fails with EIO
+[t=1798199637.983][slow-write] ino=2 busy_wait_ms=60000
+[t=1798199638.050][slow-write] ino=1 busy_wait_ms=130050
+
+thread 'patient_wait_tests::i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end' (82675173) panicked at crates/slicefs/src/patient_wait_tests.rs:730:5:
+the request got Error(5) at 60.05s: it must wait for space while real uploads end
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 785 filtered out; finished in 0.50s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit: 101

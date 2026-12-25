@@ -199,6 +199,29 @@ fn step_rounds(rig: &Rig) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
         .collect()
 }
 
+/// `rounds`, for a request that waits for park space: it sees a bump only
+/// at its next turn (a slice of real time), while the pump of a drive can run
+/// ahead (the filler sleeps on the clock, so the clock stops each second).
+/// After each bump the script stays in its pass, so the clock does not move,
+/// until the waiter has made two more turns (the second one checked after
+/// the bump) or has left its wait (it counted its exit). The waiter then
+/// sees each bump at its time, and its exit is exact.
+fn space_rounds(rig: &Rig, park: &Arc<RetryPark>) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
+    (1..=ROUNDS)
+        .map(|n| {
+            let (bump, park, fs) = (rig.bumper(), Arc::clone(park), Arc::clone(&rig.fs));
+            let event: Box<dyn FnOnce() + Send> = Box::new(move || {
+                let (turns, exits) = (park.space_waits(), fs.busy_counters().snapshot().parked_queue_space);
+                bump();
+                rt::until("the request that waits for space checks after the progress", || {
+                    park.space_waits() >= turns + 2 || fs.busy_counters().snapshot().parked_queue_space != exits
+                });
+            });
+            (ROUND * n, event)
+        })
+        .collect()
+}
+
 /// The time of the last round.
 fn last_round() -> Duration {
     ROUND * ROUNDS
@@ -665,13 +688,12 @@ fn w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_th
 /// up `LIMIT` after the last progress and counts one `parked_queue_space`.
 /// On the base: give-up at the request deadline, 60 s from the start.
 #[test]
-#[ignore = "red until 69-05: WAIT-02 park space"]
 fn w02_a_write_that_waits_for_park_space_waits_through_five_rounds() {
     let rig = rig();
-    let park = small_park(&rig, 1024);
+    let park = Arc::new(small_park(&rig, 1024));
     let filler = Filler::start(&rig, &park);
     let before = rig.counters();
-    let script = script(&rig, rounds(&rig));
+    let script = script(&rig, space_rounds(&rig, &park));
     let (done, reply) = reply::<EmptyResult>(&rig);
     let fs = Arc::clone(&rig.fs);
     rig.manual.drive(STEP, last_round() + 2 * LIMIT, || {
@@ -691,6 +713,45 @@ fn w02_a_write_that_waits_for_park_space_waits_through_five_rounds() {
         last_round()
     );
     assert_eq!(delta, BusySnapshot { parked_queue_space: before.parked_queue_space + 1, ..before }, "one parked_queue_space");
+    assert!(matches!(filled, EmptyResult::Ok), "the filler ends well: {filled:?}");
+}
+
+/// WAIT-02, integration: a write waits for park space (the park is full of
+/// the filler) in a request scope of `LIMIT`, on a directory store. Real
+/// pack uploads end at 50 s and 100 s; the filler ends at 130 s. The wait
+/// does not give up at 60 s or 120 s: the request is admitted, its retry
+/// completes, and nothing is counted. On the base the fixed deadline of the
+/// scope ends the wait at 60 s.
+#[test]
+fn i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end() {
+    let rig = rig();
+    let park = small_park(&rig, 1024);
+    let filler = Filler::start(&rig, &park);
+    let before = rig.counters();
+    let end = Arc::clone(&filler.end);
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> =
+        UPLOADS.iter().map(|&t| (Duration::from_secs(t), real_upload(&rig, 300 + t))).collect();
+    events.push((LET_GO, Box::new(move || end.store(true, Ordering::SeqCst))));
+    let script = script(&rig, events);
+    let (done, reply) = reply::<EmptyResult>(&rig);
+    let fs = Arc::clone(&rig.fs);
+    rig.manual.drive(STEP, LET_GO + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        retry_or_park(&fs, &park, "write", 2, 512, busy_empty, || Box::new(|| EmptyResult::Ok), done);
+    });
+    let admitted = rig.manual.now();
+    let got = match reply.try_recv() {
+        Ok(x) => x,
+        Err(_) => await_reply(&rig, &reply, LIMIT),
+    };
+    let delta = rig.counters();
+    finish(&rig, script);
+    let filled = filler.finish(&rig);
+    drain(&rig, &park);
+    let (r, at) = got;
+    assert!(matches!(r, EmptyResult::Ok), "the request got {r:?} at {at:?}: it must wait for space while real uploads end");
+    assert!(admitted >= LET_GO, "the wait for space ended at {admitted:?}, before the filler ended at {LET_GO:?}");
+    assert_eq!(delta, before, "a wait that ends well counts nothing");
     assert!(matches!(filled, EmptyResult::Ok), "the filler ends well: {filled:?}");
 }
 
@@ -960,7 +1021,6 @@ fn s04_a_stop_before_a_busy_retry_allows_one_attempt() {
 /// up with EIO and counts no `parked_queue_space`. On the base the wait goes
 /// on to the request deadline.
 #[test]
-#[ignore = "red until 69-05: stop"]
 fn s04_a_stop_ends_a_wait_for_park_space_at_once() {
     let rig = rig();
     let park = Arc::new(small_park(&rig, 1024));
@@ -1359,7 +1419,6 @@ fn e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back() {
 /// parked write completes with no EIO, and a new mount reads the file back.
 /// On the base: EIO 60 s after the first attempt.
 #[test]
-#[ignore = "red until 69-05: WAIT-02 end to end"]
 fn e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back() {
     let m = slow_mount();
     let started = m.start();
