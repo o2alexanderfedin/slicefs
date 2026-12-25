@@ -204,14 +204,17 @@ fn step_rounds(rig: &Rig) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
 /// ahead (the filler sleeps on the clock, so the clock stops each second).
 /// After each bump the script stays in its pass, so the clock does not move,
 /// until the waiter has made two more turns (the second one checked after
-/// the bump) or has left its wait (it counted its exit). The waiter then
-/// sees each bump at its time, and its exit is exact.
+/// the bump) or has left its wait (it counted its exit, at this round or
+/// before). The waiter then sees each bump at its time, and its exit is
+/// exact.
 fn space_rounds(rig: &Rig, park: &Arc<RetryPark>) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
+    // The exits before the wait began: a change means that the waiter left.
+    let exits = rig.counters().parked_queue_space;
     (1..=ROUNDS)
         .map(|n| {
             let (bump, park, fs) = (rig.bumper(), Arc::clone(park), Arc::clone(&rig.fs));
             let event: Box<dyn FnOnce() + Send> = Box::new(move || {
-                let (turns, exits) = (park.space_waits(), fs.busy_counters().snapshot().parked_queue_space);
+                let turns = park.space_waits();
                 bump();
                 rt::until("the request that waits for space checks after the progress", || {
                     park.space_waits() >= turns + 2 || fs.busy_counters().snapshot().parked_queue_space != exits
