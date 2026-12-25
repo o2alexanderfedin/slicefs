@@ -11,12 +11,12 @@
     {
       "number": "68",
       "name": "Stall primitive and progress sources",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "69",
       "name": "Patient waiters in the mount",
-      "status": "pending"
+      "status": "in_progress"
     },
     {
       "number": "70",
@@ -41,8 +41,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step",
-    "reason": "Phase 2 of 7 · 14% · executing"
+    "label": "Advance to the next step (plan phase 69)",
+    "reason": "Phase 3 of 7 — needs a plan"
   },
-  "updated_at": "2026-12-25T02:05:49.769Z"
+  "updated_at": "2026-12-25T03:20:42.780Z"
 }

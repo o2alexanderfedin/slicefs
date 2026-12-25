@@ -18,10 +18,10 @@
 
 ### Stall limit (STALL)
 
-- [ ] **STALL-01**: One no-progress detector (`Stall`) on the injected `Clock`, with a store-wide progress count that goes up at each finished pack upload, is the only time rule that a wait uses.
-- [ ] **STALL-02**: `stall_limit` is set through `Config` (flag, env, TOML), default 60 s. A start check refuses values that break the pool watchdog bound (`SUBMIT_WAIT > 3 x stall_limit`).
-- [ ] **STALL-03**: The busy mark is set where the store wait ends, so the commit and other callers can still tell "busy" from a real error.
-- [ ] **STALL-04**: A stop signal (first signal, or `destroy`) ends each wait at once, with no wait for the stall limit.
+- [x] **STALL-01**: One no-progress detector (`Stall`) on the injected `Clock`, with a store-wide progress count that goes up at each finished pack upload, is the only time rule that a wait uses.
+- [x] **STALL-02**: `stall_limit` is set through `Config` (flag, env, TOML), default 60 s. A start check refuses values that break the pool watchdog bound (`SUBMIT_WAIT > 3 x stall_limit`).
+- [x] **STALL-03**: The busy mark is set where the store wait ends, so the commit and other callers can still tell "busy" from a real error.
+- [x] **STALL-04**: A stop signal (first signal, or `destroy`) ends each wait at once, with no wait for the stall limit.
 
 ### Waiters in the mount (WAIT)
 
@@ -95,10 +95,10 @@
 | EVID-02 | Phase 67 | Complete |
 | EVID-03 | Phase 67 | Complete (#793) |
 | EVID-04 | Phase 67 | Complete (#830, #831) |
-| STALL-01 | Phase 68 | Pending |
-| STALL-02 | Phase 68 | Pending |
-| STALL-03 | Phase 68 | Pending |
-| STALL-04 | Phase 68 | Pending |
+| STALL-01 | Phase 68 | Complete |
+| STALL-02 | Phase 68 | Complete |
+| STALL-03 | Phase 68 | Complete |
+| STALL-04 | Phase 68 | Complete |
 | WAIT-01 | Phase 69 | Pending |
 | WAIT-02 | Phase 69 | Pending |
 | WAIT-03 | Phase 69 | Pending |
