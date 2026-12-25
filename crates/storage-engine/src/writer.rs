@@ -453,6 +453,9 @@ impl Drop for Unwound<'_> {
         if self.background && fl.failed.is_none() {
             fl.failed = Some(Error::Store(storage::StoreError::with(ErrorKind::Io, "upload", "the upload of a pack panicked")));
         }
+        // A panicked upload is an error end. `Core::upload` did not reach its
+        // block, so this end counts once.
+        self.core.store.progress.fetch_add(1, Ordering::Release);
         drop(fl);
         self.core.slot.notify_all();
     }
@@ -2234,6 +2237,12 @@ impl Writer {
         self.state().own.values().map(|o| o.1).collect()
     }
 
+    /// The store-wide progress count (see `Store::progress`): +1 at each end
+    /// of a pack upload. No lock: one atomic load.
+    pub fn progress(&self) -> u64 {
+        self.store.progress.load(Ordering::Acquire)
+    }
+
     /// After Ok each earlier put is in a durable pack. It seals the open pack
     /// of each class, waits for uploads of other threads and of the upload
     /// threads, and makes again an upload that failed. After an upload thread
@@ -3166,6 +3175,10 @@ impl Core {
                     }
                 }
             }
+            // The end of an upload, ok or error, is one step of the store. A
+            // waiter that sees the new count under the lock also sees the
+            // pack list as this end left it.
+            self.store.progress.fetch_add(1, Ordering::Release);
         }
         self.slot.notify_all();
         done

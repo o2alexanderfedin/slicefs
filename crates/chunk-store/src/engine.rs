@@ -906,6 +906,22 @@ impl ChunkStore {
         Arc::clone(&self.store.busy)
     }
 
+    /// The progress count of the engine store of this front: +1 at each end
+    /// of a pack upload, ok or error. It takes no lock and no slot lock, so
+    /// a `Stall` user does not block behind `close` or `set_zstd_level`. It is
+    /// the same for each kind of engine. It is not the pool-job count of
+    /// `with_progress`.
+    pub fn progress(&self) -> u64 {
+        self.store.progress.load(Ordering::Acquire)
+    }
+
+    /// The stop flag of the engine store of this front: for a store that an
+    /// `App` opened, the process flag of the `App` and the own flag of this
+    /// store.
+    pub fn stop_flag(&self) -> storage_engine::StopFlag {
+        self.store.stop.clone()
+    }
+
     /// A run of zeros of the largest chunk of the profile, and its ID for the
     /// hasher of the store. No lookup and no read: one buffer for the front.
     pub fn zero_chunk(&self) -> &(Vec<ObjectId>, Vec<u8>) {

@@ -42,7 +42,8 @@ impl StoreOpener for App {
     /// 2. Connects (the backend makes the packs, the values and the scratch
     ///    folder).
     /// 3. Sets the clock, the `Tuning`, the codecs (the zstd contexts), the
-    ///    read buffers, the busy-source counters and the sibling set of the location (one for each
+    ///    read buffers, the busy-source counters, the stop flag (the process
+    ///    part of the `App` and an own part) and the sibling set of the location (one for each
     ///    location, see [`crate::AppBuilder::share_dedup`]) of this `App`;
     ///    with `front`, calls
     ///    `ChunkStore::prepare` (hash, sizes of the profile, zstd level).
@@ -64,6 +65,7 @@ impl StoreOpener for App {
         store.codecs = self.codecs();
         store.buffers = self.buffers();
         store.busy = self.busy_counters();
+        store.stop = self.stop_flag().for_store();
         store.siblings = self.siblings(at);
         if let Some(front) = &mode.front {
             store = ChunkStore::prepare(store, front).map_err(io::Error::other)?;
@@ -120,6 +122,50 @@ mod tests {
         assert!(Arc::ptr_eq(&two.busy, &a.busy_counters()));
         let other = App::builder(Config::default()).build().unwrap();
         assert!(!Arc::ptr_eq(&one.busy, &other.busy_counters()));
+    }
+
+    /// One upload end moves the count of that store only; a `Stall` sees it.
+    /// A stop of one store leaves the other stores of the `App`; the stop of
+    /// the process reaches all of them, with no advance of the clock.
+    #[test]
+    fn a_finished_upload_and_a_stop_reach_each_store_of_an_app() {
+        use storage_engine::{Clock, ManualClock, Stall, StallVerdict};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::new();
+        let a = App::builder(Config::default()).clock(clock.clone()).build().unwrap();
+        let front = chunk_store::Options::default();
+        let open = |name: &str| {
+            let at = Location::Dir(dir.path().join(name));
+            let store = a.open_store(&at, &OpenMode { front: Some(front.clone()), ..OpenMode::bare() }).unwrap();
+            ChunkStore::new(store, front.clone()).unwrap()
+        };
+        let (one, two) = (open("one"), open("two"));
+        let (p1, p2) = (one.progress(), two.progress());
+        let mut stall = Stall::new(p1, clock.now(), Duration::from_secs(60));
+        let data: Vec<u8> = (0..8 << 10).map(|i| b"abcd"[i % 7 % 4]).collect();
+        one.put(&data).unwrap();
+        one.sync().unwrap();
+        assert_eq!(one.progress(), p1 + 1);
+        assert_eq!(two.progress(), p2);
+        assert_eq!(stall.check(one.progress(), clock.now(), &one.stop_flag()), StallVerdict::Wait);
+        // A thread that did not upload reads the same count.
+        std::thread::scope(|s| {
+            assert_eq!(s.spawn(|| one.progress()).join().unwrap(), p1 + 1);
+        });
+        one.stop_flag().stop_own();
+        assert!(one.stop_flag().is_set());
+        assert!(!two.stop_flag().is_set());
+        assert!(!a.stop_flag().is_set());
+        let before = clock.now();
+        a.stop_flag().stop_process();
+        assert!(two.stop_flag().is_set());
+        assert_eq!(stall.check(one.progress(), clock.now(), &two.stop_flag()), StallVerdict::Stopped);
+        assert_eq!(clock.now(), before);
+        // A store of another `App` is not reached.
+        let other = App::builder(Config::default()).build().unwrap();
+        let third = other.open_store(&Location::Dir(dir.path().join("three")), &OpenMode::bare()).unwrap();
+        assert!(!third.stop.is_set());
     }
 
     #[test]
