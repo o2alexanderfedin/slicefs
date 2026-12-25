@@ -592,13 +592,17 @@ pub enum Retried<T> {
 /// - `Deadline` when the deadline of the request has passed
 ///   (`request_deadline`; the deadline wins a tie with the stall limit);
 /// - `Stalled` after `mount.stall_limit` with no progress of the store
-///   (`busy_limit`). The last pause is cut to the time left, so this is
-///   exact.
+///   (`busy_limit`). The last pause is cut to the time left, so the exit is
+///   at the stall limit after the last progress that a check saw.
 ///
-/// After each pause the retry checks these again before a new attempt: an
-/// attempt never runs after a stop. Each change of the store progress ticks
-/// the watchdog of the request pool. Phase 71 maps `GaveUp { why: Stalled }`
-/// of a commit to its typed busy error.
+/// The retry sees progress of the store at its checks: after each attempt
+/// and after each pause. Only a stop ends a pause early; progress does not
+/// (an upload end does not make another attempt at once). So the no-progress
+/// time starts again at most one pause (`retry::PAUSE_MAX`, 1 s) after the
+/// progress. After each pause the retry checks again before a new attempt:
+/// an attempt never runs after a stop. Each change of the store progress
+/// ticks the watchdog of the request pool. Phase 71 maps
+/// `GaveUp { why: Stalled }` of a commit to its typed busy error.
 pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut() -> T, failed: impl Fn(&T) -> bool) -> Retried<T> {
     let clock = fs.clock();
     let start = clock.now();
@@ -644,7 +648,12 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
                 "a {what} pause with a lock held: {:?}",
                 chunk_store::sync::rank::held()
             );
-            pause_watch(&nap, &**p.clock(), pause.min(p.left()), &|| p.stopped() || p.changed(NO_PART));
+            // Only a stop ends the pause early. Progress is seen at the next
+            // check: no condvar wakes this pause on progress in production
+            // (the pause is at most one slice of `pause_watch`), and in a
+            // test a wake on progress would start an attempt while the test
+            // still changes the store.
+            pause_watch(&nap, &**p.clock(), pause.min(p.left()), &|| p.stopped());
             pause = (pause * 2).min(crate::retry::PAUSE_MAX);
             // Check again before a new attempt: no attempt after a stop.
             why = give_up(&mut p);
