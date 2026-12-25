@@ -1553,10 +1553,7 @@ pub(crate) fn start_in<A: MountServices>(
     // The end of the session of a `--tar` mount shuts the tree file system
     // down, as the `destroy` of a tree session does.
     if let Some(view) = tar.as_mut() {
-        let fs = Arc::clone(&fs);
-        view.set_on_destroy(Box::new(move || {
-            fs.shutdown();
-        }));
+        view.set_on_destroy(tar_destroy_hook(Arc::clone(&fs)));
     }
     let mut started = Started {
         fs,
@@ -2074,6 +2071,17 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // A failed final commit keeps every step above (the ref stays, the
     // lines are printed), and the process exits with code 1.
     report.result()
+}
+
+/// What the end of the session of a `--tar` mount runs (WR-03 of the
+/// Phase 68 review): the own stop flag of the mount first, as at the entry of
+/// `MountedFs::destroy`, then the shutdown of the tree file system. The
+/// flag is set before the shutdown, so a wait of the shutdown can see it.
+fn tar_destroy_hook(fs: Arc<SliceFsFilesystem>) -> Box<dyn FnOnce() + Send + Sync> {
+    Box::new(move || {
+        fs.stop_flag().stop_own();
+        fs.shutdown();
+    })
 }
 
 /// The time that each mount has at the first stop signal to unmount before
@@ -2934,6 +2942,24 @@ mod tests {
         assert_eq!(unmount_limit(&crate::Config::default()), Duration::from_secs(5));
         let config = crate::Config::builder().mount_unmount_limit(9u64).build().unwrap();
         assert_eq!(unmount_limit(&config), Duration::from_secs(9));
+    }
+
+    /// WR-03 of the Phase 68 review: the end of a `--tar` mount sets the own
+    /// stop flag, before the shutdown, and leaves the process part clear.
+    #[test]
+    fn the_end_of_a_tar_mount_sets_the_own_stop_flag_before_the_shutdown() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        write_seeded_store_segments(&store_dir);
+        let (meta, io, _lock) = load_store(&app, store_dir.path(), WalConfig::NoWal, None).unwrap();
+        let fs = Arc::new(SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf())));
+        assert!(!fs.stop_flag().is_set(), "the flag is clear before the end");
+        let hook = tar_destroy_hook(Arc::clone(&fs));
+        assert!(!fs.is_shut_down());
+        hook();
+        assert!(fs.stop_flag().is_set(), "the end set the own flag");
+        assert!(fs.is_shut_down(), "the end shut the file system down");
+        assert!(!fs.stop_flag().for_store().is_set(), "the process part stays clear");
     }
 
     /// STALL-02: the stall limit is 60 s by default, else `mount.stall_limit`.
