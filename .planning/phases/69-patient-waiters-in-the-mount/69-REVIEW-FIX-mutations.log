@@ -833,3 +833,287 @@ error: test failed, to rerun pass `-p slicefs --lib`
 
 file restored byte for byte: True
 RESULT RF6: red
+
+## RF7: WR-03: pop_head frees bytes with no space_freed (the 69-05 cure removed; M32 deterministic now)
+
+Break:
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 00856193..4abae29e 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -448,9 +448,7 @@ impl RetryPark {
+         let (t, store, _) = s.progress.read();
+         let mut watch = Watch::new(t, store, s.clock.now());
+         let mut st = s.lock();
+-        st.closed = true;
+-        s.has_work();
+-        s.space_freed();
++        close(s, &mut st);
+         s.wake.notify_all();
+         s.space.notify_all();
+         let scope = SliceScope::new(&*s.clock);
+@@ -556,13 +554,23 @@ fn next_due(st: &State, at: Duration) -> Option<Duration> {
+     st.queues.values().filter_map(|q| q.front()).map(|h| h.due.saturating_sub(at)).min()
+ }
+ 
++/// Close the park (the caller holds the lock): no new item is admitted, and
++/// the retry thread and the requests that wait for space are told so on a
++/// clock that a test moves (`has_work`, `space_freed`) before the caller
++/// notifies them. A function of its own, so a test can run it under the
++/// lock and see the clock state (review WR-03).
++fn close(s: &Shared, st: &mut State) {
++    st.closed = true;
++    s.has_work();
++    s.space_freed();
++}
++
+ /// Remove the head of the queue of `ino` (the caller holds the lock) and give
+ /// the next item its turn. Frees the bytes of the head.
+ fn pop_head(s: &Shared, st: &mut State, ino: u64) {
+     let q = st.queues.get_mut(&ino).expect("the queue of a running item exists");
+     let head = q.pop_front().expect("a running item is the head");
+     st.bytes -= head.weight;
+-    s.space_freed();
+     s.count.fetch_sub(1, Ordering::SeqCst);
+     match st.queues.get_mut(&ino).and_then(VecDeque::front_mut) {
+         // The next item makes its first attempt now.
+@@ -1282,6 +1290,80 @@ mod tests {
+         }
+     }
+ 
++    /// Review WR-03: a park on the clock of `fs` whose retry thread waits
++    /// 1000 s for its first attempt, with a byte bound of 10 and one head of
++    /// 10 bytes (inode 7), and a request of 5 bytes (inode 8) with a stall
++    /// limit of 10 s that waits for space on a thread. It returns when the
++    /// request waits on the clock until 10 s (`next_deadline`).
++    fn a_space_waiter_behind_a_full_park(
++        fs: &SliceFsFilesystem,
++        manual: &storage_engine::ManualClock,
++    ) -> (Arc<RetryPark>, std::thread::JoinHandle<()>) {
++        const PAUSE: Duration = Duration::from_secs(1000);
++        let park = Arc::new(RetryPark::with_limits(Arc::new(Progress::default()), fs.clock(), PAUSE, PAUSE, 10, fs.busy_counters()).unwrap());
++        let (log, open) = (Arc::new(StdMutex::new(Vec::new())), Arc::new(AtomicBool::new(true)));
++        park.park(heavy(1, 7, 10, &open, &log));
++        wait_until("the retry thread waits until 1000 s", || manual.next_deadline() == Some(PAUSE));
++        let mut f = Fake::new(2, 8, 0, &log);
++        f.weight = 5;
++        let wait = Patience::start(fs.content(), Duration::from_secs(10), None);
++        let p2 = Arc::clone(&park);
++        let t = std::thread::spawn(move || p2.park(Item::new(Box::new(f), Some(wait))));
++        wait_until("the request waits for space until 10 s", || manual.next_deadline() == Some(Duration::from_secs(10)));
++        (park, t)
++    }
++
++    /// The end of a test of `a_space_waiter_behind_a_full_park`: wake the
++    /// waiter, wait for its thread, move the clock until the park is empty,
++    /// then drain it.
++    fn end_space_test(manual: &storage_engine::ManualClock, park: &RetryPark, t: std::thread::JoinHandle<()>) {
++        park.shared.space.notify_all();
++        wait_until("the request that waited for space returned", || t.is_finished());
++        t.join().unwrap();
++        advance_to(manual, Duration::from_secs(100), Duration::from_secs(2000), || park.is_empty());
++        drain(park);
++    }
++
++    /// Review WR-03 (the cure of 69-05; M32 was statistical): `pop_head`
++    /// frees the bytes and, with the state lock still held, marks the request
++    /// that waits for space as running on the clock (`space_freed`): its
++    /// stall deadline and its slice leave the deadlines of the clock before
++    /// the lock is let go, so a test that moves the clock cannot run to 10 s
++    /// before the waiter looks at the park. The test holds the state lock, so
++    /// the waiter cannot change anything: the check is deterministic.
++    #[test]
++    fn freed_bytes_mark_the_space_waiter_running_under_the_state_lock() {
++        let dir = TempDir::new().unwrap();
++        let (fs, manual, _) = manual_fs(&dir);
++        let (park, t) = a_space_waiter_behind_a_full_park(&fs, &manual);
++        {
++            let mut st = park.shared.lock();
++            pop_head(&park.shared, &mut st, 7);
++            assert_eq!(
++                manual.next_deadline(),
++                Some(Duration::from_secs(1000)),
++                "the waiter runs: only the retry thread waits on the clock (10 s: the waiter still waits)"
++            );
++        }
++        end_space_test(&manual, &park, t);
++    }
++
++    /// Review WR-03: the close of the park does the same for the request
++    /// that waits for space (and for the retry thread), under the state lock.
++    #[test]
++    fn the_close_marks_the_space_waiter_running_under_the_state_lock() {
++        let dir = TempDir::new().unwrap();
++        let (fs, manual, _) = manual_fs(&dir);
++        let (park, t) = a_space_waiter_behind_a_full_park(&fs, &manual);
++        {
++            let mut st = park.shared.lock();
++            close(&park.shared, &mut st);
++            assert_eq!(manual.next_deadline(), None, "the waiter and the retry thread run: no wait on the clock (10 s: the waiter still waits)");
++        }
++        park.shared.wake.notify_all();
++        end_space_test(&manual, &park, t);
++    }
++
+     /// Move the clock until the park is empty (each item ends at its limit),
+     /// then drain it.
+     fn empty_on(manual: &storage_engine::ManualClock, park: &RetryPark) {
+```
+
+$ cargo test -p slicefs --lib -- --exact retry::tests::freed_bytes_mark_the_space_waiter_running_under_the_state_lock
+exit: 101 (29 s)
+
+```
+running 1 test
+test retry::tests::freed_bytes_mark_the_space_waiter_running_under_the_state_lock ... FAILED
+---- retry::tests::freed_bytes_mark_the_space_waiter_running_under_the_state_lock stdout ----
+thread 'retry::tests::freed_bytes_mark_the_space_waiter_running_under_the_state_lock' (84175785) panicked at crates/slicefs/src/retry.rs:1342:13:
+assertion `left == right` failed: the waiter runs: only the retry thread waits on the clock (10 s: the waiter still waits)
+  left: Some(10s)
+ right: Some(1000s)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 794 filtered out; finished in 0.21s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+file restored byte for byte: True
+RESULT RF7: red
+
+## RF8: WR-03: the close of the park with no space_freed
+
+Break:
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 00856193..346cb185 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -448,9 +448,7 @@ impl RetryPark {
+         let (t, store, _) = s.progress.read();
+         let mut watch = Watch::new(t, store, s.clock.now());
+         let mut st = s.lock();
+-        st.closed = true;
+-        s.has_work();
+-        s.space_freed();
++        close(s, &mut st);
+         s.wake.notify_all();
+         s.space.notify_all();
+         let scope = SliceScope::new(&*s.clock);
+@@ -556,6 +554,16 @@ fn next_due(st: &State, at: Duration) -> Option<Duration> {
+     st.queues.values().filter_map(|q| q.front()).map(|h| h.due.saturating_sub(at)).min()
+ }
+ 
++/// Close the park (the caller holds the lock): no new item is admitted, and
++/// the retry thread and the requests that wait for space are told so on a
++/// clock that a test moves (`has_work`, `space_freed`) before the caller
++/// notifies them. A function of its own, so a test can run it under the
++/// lock and see the clock state (review WR-03).
++fn close(s: &Shared, st: &mut State) {
++    st.closed = true;
++    s.has_work();
++}
++
+ /// Remove the head of the queue of `ino` (the caller holds the lock) and give
+ /// the next item its turn. Frees the bytes of the head.
+ fn pop_head(s: &Shared, st: &mut State, ino: u64) {
+@@ -1282,6 +1290,80 @@ mod tests {
+         }
+     }
+ 
++    /// Review WR-03: a park on the clock of `fs` whose retry thread waits
++    /// 1000 s for its first attempt, with a byte bound of 10 and one head of
++    /// 10 bytes (inode 7), and a request of 5 bytes (inode 8) with a stall
++    /// limit of 10 s that waits for space on a thread. It returns when the
++    /// request waits on the clock until 10 s (`next_deadline`).
++    fn a_space_waiter_behind_a_full_park(
++        fs: &SliceFsFilesystem,
++        manual: &storage_engine::ManualClock,
++    ) -> (Arc<RetryPark>, std::thread::JoinHandle<()>) {
++        const PAUSE: Duration = Duration::from_secs(1000);
++        let park = Arc::new(RetryPark::with_limits(Arc::new(Progress::default()), fs.clock(), PAUSE, PAUSE, 10, fs.busy_counters()).unwrap());
++        let (log, open) = (Arc::new(StdMutex::new(Vec::new())), Arc::new(AtomicBool::new(true)));
++        park.park(heavy(1, 7, 10, &open, &log));
++        wait_until("the retry thread waits until 1000 s", || manual.next_deadline() == Some(PAUSE));
++        let mut f = Fake::new(2, 8, 0, &log);
++        f.weight = 5;
++        let wait = Patience::start(fs.content(), Duration::from_secs(10), None);
++        let p2 = Arc::clone(&park);
++        let t = std::thread::spawn(move || p2.park(Item::new(Box::new(f), Some(wait))));
++        wait_until("the request waits for space until 10 s", || manual.next_deadline() == Some(Duration::from_secs(10)));
++        (park, t)
++    }
++
++    /// The end of a test of `a_space_waiter_behind_a_full_park`: wake the
++    /// waiter, wait for its thread, move the clock until the park is empty,
++    /// then drain it.
++    fn end_space_test(manual: &storage_engine::ManualClock, park: &RetryPark, t: std::thread::JoinHandle<()>) {
++        park.shared.space.notify_all();
++        wait_until("the request that waited for space returned", || t.is_finished());
++        t.join().unwrap();
++        advance_to(manual, Duration::from_secs(100), Duration::from_secs(2000), || park.is_empty());
++        drain(park);
++    }
++
++    /// Review WR-03 (the cure of 69-05; M32 was statistical): `pop_head`
++    /// frees the bytes and, with the state lock still held, marks the request
++    /// that waits for space as running on the clock (`space_freed`): its
++    /// stall deadline and its slice leave the deadlines of the clock before
++    /// the lock is let go, so a test that moves the clock cannot run to 10 s
++    /// before the waiter looks at the park. The test holds the state lock, so
++    /// the waiter cannot change anything: the check is deterministic.
++    #[test]
++    fn freed_bytes_mark_the_space_waiter_running_under_the_state_lock() {
++        let dir = TempDir::new().unwrap();
++        let (fs, manual, _) = manual_fs(&dir);
++        let (park, t) = a_space_waiter_behind_a_full_park(&fs, &manual);
++        {
++            let mut st = park.shared.lock();
++            pop_head(&park.shared, &mut st, 7);
++            assert_eq!(
++                manual.next_deadline(),
++                Some(Duration::from_secs(1000)),
++                "the waiter runs: only the retry thread waits on the clock (10 s: the waiter still waits)"
++            );
++        }
++        end_space_test(&manual, &park, t);
++    }
++
++    /// Review WR-03: the close of the park does the same for the request
++    /// that waits for space (and for the retry thread), under the state lock.
++    #[test]
++    fn the_close_marks_the_space_waiter_running_under_the_state_lock() {
++        let dir = TempDir::new().unwrap();
++        let (fs, manual, _) = manual_fs(&dir);
++        let (park, t) = a_space_waiter_behind_a_full_park(&fs, &manual);
++        {
++            let mut st = park.shared.lock();
++            close(&park.shared, &mut st);
++            assert_eq!(manual.next_deadline(), None, "the waiter and the retry thread run: no wait on the clock (10 s: the waiter still waits)");
++        }
++        park.shared.wake.notify_all();
++        end_space_test(&manual, &park, t);
++    }
++
+     /// Move the clock until the park is empty (each item ends at its limit),
+     /// then drain it.
+     fn empty_on(manual: &storage_engine::ManualClock, park: &RetryPark) {
+```
+
+$ cargo test -p slicefs --lib -- --exact retry::tests::the_close_marks_the_space_waiter_running_under_the_state_lock
+exit: 101 (27 s)
+
+```
+running 1 test
+test retry::tests::the_close_marks_the_space_waiter_running_under_the_state_lock ... FAILED
+---- retry::tests::the_close_marks_the_space_waiter_running_under_the_state_lock stdout ----
+thread 'retry::tests::the_close_marks_the_space_waiter_running_under_the_state_lock' (84191755) panicked at crates/slicefs/src/retry.rs:1361:13:
+assertion `left == right` failed: the waiter and the retry thread run: no wait on the clock (10 s: the waiter still waits)
+  left: Some(10s)
+ right: None
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 794 filtered out; finished in 0.21s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+file restored byte for byte: True
+RESULT RF8: red
