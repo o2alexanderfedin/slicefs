@@ -176,6 +176,28 @@ fn rounds(rig: &Rig) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
     (1..=ROUNDS).map(|n| (ROUND * n, rig.bumper())).collect()
 }
 
+/// `rounds`, for a step waiter that sees a bump only at its next turn
+/// (within a `TICK` of real time, while the pump of a drive can run ahead to
+/// the end of its stall). After each bump the script stays in its pass, so
+/// the clock does not move, until the waiter has started its stall again at
+/// the bump (`next_deadline` is the bump + `LIMIT`) or has left its wait.
+/// The waiter then sees each bump at its time, and its exit is exact.
+fn step_rounds(rig: &Rig) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
+    (1..=ROUNDS)
+        .map(|n| {
+            let at = ROUND * n;
+            let (bump, manual, fs) = (rig.bumper(), Arc::clone(&rig.manual), Arc::clone(&rig.fs));
+            let event: Box<dyn FnOnce() + Send> = Box::new(move || {
+                bump();
+                rt::until("the step waiter starts its stall again at the progress", || {
+                    manual.next_deadline() == Some(at + LIMIT) || fs.test_step_waiters() == 0
+                });
+            });
+            (at, event)
+        })
+        .collect()
+}
+
 /// The time of the last round.
 fn last_round() -> Duration {
     ROUND * ROUNDS
@@ -299,7 +321,6 @@ impl Held {
 /// waiter on the second handle gets no EIO. On the base it got EIO at 15 s
 /// (one slice with no progress of the step).
 #[test]
-#[ignore = "red until 69-02: WAIT-01"]
 fn w01_a_step_waiter_gets_no_eio_while_the_holder_upload_takes_40_s() {
     let rig = rig();
     let mut held = Held::start(&rig);
@@ -328,7 +349,6 @@ fn w01_a_step_waiter_gets_no_eio_while_the_holder_upload_takes_40_s() {
 /// `LIMIT` after its wait began, and counts one `step_wait` (no scope). The
 /// holder write is not hurt. On the base: EIO at 15 s.
 #[test]
-#[ignore = "red until 69-02: WAIT-01"]
 fn w01_a_step_waiter_gets_eio_at_the_stall_limit_with_no_progress() {
     let rig = rig();
     let mut held = Held::start(&rig);
@@ -352,12 +372,11 @@ fn w01_a_step_waiter_gets_eio_at_the_stall_limit_with_no_progress() {
 /// EIO exactly `LIMIT` after the last progress, with one `step_wait`. On
 /// the base: EIO at 15 s.
 #[test]
-#[ignore = "red until 69-02: WAIT-01"]
 fn w01_a_step_waiter_waits_through_five_rounds_of_store_progress() {
     let rig = rig();
     let mut held = Held::start(&rig);
     let before = rig.counters();
-    let script = script(&rig, rounds(&rig));
+    let script = script(&rig, step_rounds(&rig));
     let waiter = seeded(3, CHUNK);
     let fs = Arc::clone(&rig.fs);
     let r = rig.manual.drive(STEP, last_round() + 2 * LIMIT, || fs.test_write(held.other, 2 * CHUNK as u64, &waiter));
@@ -716,7 +735,6 @@ fn counting(calls: &Arc<AtomicUsize>, quit: &Arc<AtomicBool>) -> impl FnMut() ->
 /// Criterion 4: a stop ends a step wait at once with EIO. On the base the
 /// wait goes on (it reads no stop flag).
 #[test]
-#[ignore = "red until 69-02: stop"]
 fn s04_a_stop_ends_a_step_wait_at_once() {
     let rig = rig();
     let mut held = Held::start(&rig);
@@ -1063,7 +1081,6 @@ impl SlowMount {
 /// the waiter on a second handle gets no EIO. After a clean unmount, a new
 /// mount reads back both writes. On the base: EIO at 15 s.
 #[test]
-#[ignore = "red until 69-02: WAIT-01 end to end"]
 fn e2e_a_step_waiter_on_a_mount_with_a_40_s_upload_gets_no_eio_and_reads_back() {
     let m = slow_mount();
     let started = m.start();

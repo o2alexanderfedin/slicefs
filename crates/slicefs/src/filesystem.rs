@@ -20,6 +20,7 @@ use crate::util::ts;
 
 use slicefs_traits::key::ObjectKey;
 use crate::content::{self, Content, Stream};
+use crate::request::{Patience, Verdict};
 use crate::follow::{Following, View};
 use crate::locks::{NamespaceLocks, NsGuard};
 use crate::overlay::{next_gen, Overlay};
@@ -270,18 +271,6 @@ impl DirtyConfig {
         Ok(())
     }
 }
-
-/// One slice of a wait for the step in flight of a cell (with the cell
-/// unlocked; see `CellGuard::wait_step`). The waiter waits another slice
-/// only if the step made progress in this one (a store put or read of the
-/// holder, or a store wait of it that ended), else it gives EIO. Above the
-/// 10 s `STORE_WAIT` of the chunk store: every store wait ends within that,
-/// so a holder that is slow but not stuck moves its count in each slice.
-const STEP_WAIT: Duration = Duration::from_secs(15);
-
-/// Most time a writer waits for one step in flight, even while the step
-/// makes progress (WR-05), then EIO.
-const STEP_WAIT_MAX: Duration = Duration::from_secs(120);
 
 /// Most dropped steps in a row one write tries again (with the I/O
 /// unlocked), then EIO.
@@ -678,8 +667,11 @@ struct CellGuard<'a> {
     no_drop_hook: bool,
     /// This writer is counted in `CellState::cap_writers`.
     at_cap: bool,
-    /// One slice of `wait_step` (`STEP_WAIT`; tests set it lower).
-    step_wait: Duration,
+    /// The content store of the file system: its progress count and its
+    /// stop flag feed `wait_step`.
+    content: &'a Content,
+    /// The stall limit of the file system (`mount.stall_limit`).
+    stall_limit: Duration,
 }
 
 impl CellGuard<'_> {
@@ -711,51 +703,46 @@ impl CellGuard<'_> {
     }
 
     /// Wait, with the cell unlocked, until no step of the cell is in flight
-    /// (WR-05). The wait for one step goes in slices of `step_wait`: after a
-    /// slice in which the step moved its progress count, it waits again;
-    /// after a slice with no progress, or `STEP_WAIT_MAX` for that step, it
-    /// gives EIO. Inside a request (`request::RequestScope`) the wait also
-    /// ends with EIO at the request deadline, and each slice is cut to the
-    /// time left: a second wait in the same request does not restart the
-    /// clock. The caller checks `retired` and the mode again after it.
-    /// An exit at the request deadline counts `request_deadline`; an exit
-    /// for no progress or `STEP_WAIT_MAX` counts `step_wait`. The deadline
-    /// check comes first, so one exit counts one of them.
+    /// (WR-05, WAIT-01). The wait goes on while the store or the step makes
+    /// progress: its key is the identity and the progress count of the step
+    /// token and the progress count of the store (`request::Patience`); a
+    /// new step token (another holder) is a change too. It ends with EIO
+    /// only after `stall_limit` with no change of the key (counts
+    /// `step_wait`), at the request deadline (counts `request_deadline`; the
+    /// deadline wins a tie), or at once when the stop flag of the store is
+    /// set (counts nothing). Inside a request a second wait does not move
+    /// the deadline. The caller checks `retired` and the mode again after
+    /// it.
     fn wait_step(&mut self) -> Result<(), i32> {
+        if self.stepping.is_none() {
+            return Ok(());
+        }
         // The clock of the request deadline, else the clock of the file
         // system (in a mount they are the same).
         let clock = crate::request::deadline().map_or_else(|| Arc::clone(&self.ctl.clock), |d| Arc::clone(d.clock()));
         // A test sees this request in the wait (`test_step_waiters`).
         let ctl = self.ctl;
-        let _waiting = self.stepping.is_some().then(|| Waiting::enter(&ctl.step_waiters));
-        let mut since: Option<(Arc<AtomicU64>, Duration)> = None;
+        let _waiting = Waiting::enter(&ctl.step_waiters);
+        let stop = self.content.stop_flag();
+        let mut p = Patience::start(self.content, self.stall_limit, crate::request::deadline());
         while let Some(token) = self.stepping.clone() {
-            if crate::request::expired() {
-                ctl.busy_sources.request_deadline.fetch_add(1, Ordering::Relaxed);
-                return Err(libc::EIO);
+            let part = || (Arc::as_ptr(&token.progress) as usize, token.progress.load(Ordering::Relaxed));
+            match p.check(part()) {
+                Verdict::Wait => {}
+                Verdict::Stopped => return Err(libc::EIO),
+                Verdict::Deadline => {
+                    ctl.busy_sources.request_deadline.fetch_add(1, Ordering::Relaxed);
+                    return Err(libc::EIO);
+                }
+                Verdict::Stalled => {
+                    ctl.busy_sources.step_wait.fetch_add(1, Ordering::Relaxed);
+                    return Err(libc::EIO);
+                }
             }
-            let slice = crate::request::clamp(self.step_wait);
-            let start = match &since {
-                Some((p, t)) if Arc::ptr_eq(p, &token.progress) => *t,
-                _ => clock.now(),
-            };
-            since = Some((Arc::clone(&token.progress), start));
-            let seen = token.progress.load(Ordering::Relaxed);
-            if self.unlocked(|| token.done.wait_on(&*clock, slice)) {
-                continue;
-            }
-            // A step that moved in this slice is progress of the request pool.
-            if token.progress.load(Ordering::Relaxed) != seen {
-                crate::pool::tick();
-            }
-            if crate::request::expired() {
-                ctl.busy_sources.request_deadline.fetch_add(1, Ordering::Relaxed);
-                return Err(libc::EIO);
-            }
-            if token.progress.load(Ordering::Relaxed) == seen || clock.now().saturating_sub(start) >= STEP_WAIT_MAX {
-                ctl.busy_sources.step_wait.fetch_add(1, Ordering::Relaxed);
-                return Err(libc::EIO);
-            }
+            // The step ended, the time is up, or the key changed or the stop
+            // flag was set: the next turn sees which.
+            let left = p.left();
+            self.unlocked(|| token.done.wait_on_until(&*clock, left, &|| stop.is_set() || p.changed(part())));
         }
         Ok(())
     }
@@ -1494,9 +1481,6 @@ pub struct SliceFsFilesystem {
     steps_seen: AtomicUsize,
     /// Test hook (see `test_fail_steps`): rebase steps to fail with EIO.
     fail_steps: AtomicUsize,
-    /// One slice of a wait for a step in flight, in ms (`STEP_WAIT`; tests
-    /// set it lower).
-    step_wait_ms: AtomicU64,
     /// The longest time that one write request keeps trying again after a
     /// busy store, in ms (`STORE_BUSY_RETRY_MAX`; tests set it lower).
     store_busy_limit_ms: AtomicU64,
@@ -1636,7 +1620,6 @@ impl SliceFsFilesystem {
             drop_every: AtomicUsize::new(0),
             steps_seen: AtomicUsize::new(0),
             fail_steps: AtomicUsize::new(0),
-            step_wait_ms: AtomicU64::new(STEP_WAIT.as_millis() as u64),
             store_busy_limit_ms: AtomicU64::new(STORE_BUSY_RETRY_MAX.as_millis() as u64),
             stall_limit_ms: AtomicU64::new(crate::config::STALL_LIMIT_DEFAULT.as_millis() as u64),
             store_busy_retries: AtomicU64::new(0),
@@ -1844,12 +1827,6 @@ impl SliceFsFilesystem {
     pub fn test_drop_every(&self, k: usize) {
         self.steps_seen.store(0, Ordering::Relaxed);
         self.drop_every.store(k, Ordering::Relaxed);
-    }
-
-    /// Test hook: set one slice of a wait for a step in flight (see
-    /// `STEP_WAIT`) to `d`.
-    pub fn test_set_step_wait(&self, d: Duration) {
-        self.step_wait_ms.store(d.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Test hook: the next `n` unlocked rebase steps fail with EIO after
@@ -2223,7 +2200,8 @@ impl SliceFsFilesystem {
             notes: Vec::new(),
             no_drop_hook: false,
             at_cap: false,
-            step_wait: Duration::from_millis(self.step_wait_ms.load(Ordering::Relaxed)),
+            content: &self.content,
+            stall_limit: self.stall_limit(),
         }
     }
 
@@ -4236,8 +4214,9 @@ impl SliceFsFilesystem {
     /// The join waits for at most one flusher step: the flusher checks the
     /// stop flag before each gate hold and each step, and its sleep wakes
     /// on the stop. One step is bounded by its own timed waits (store waits
-    /// of `STORE_WAIT` 10 s each, step-token waits in `STEP_WAIT` slices
-    /// with progress, at most `STEP_WAIT_MAX` 120 s).
+    /// of `STORE_WAIT` 10 s each, step-token waits that end after
+    /// `stall_limit` with no progress of the store or of the step, or at
+    /// once at a stop of the store).
     pub fn stop_flusher(&self) {
         debug_assert!(
             sync::rank::held().is_empty(),
@@ -6501,14 +6480,12 @@ mod tests {
     }
 
     /// A step in flight that never ends, inside a scope whose deadline has
-    /// passed: `wait_step` gives EIO at once. The slice is one hour, so only
-    /// the deadline can end the wait (with no scope, it would wait the hour).
+    /// passed: `wait_step` gives EIO at once, before the stall limit (60 s).
     /// A second wait for a new step token in the same scope also gives EIO:
-    /// the clock does not restart.
+    /// a new token is progress, but it does not move the deadline.
     #[test]
     fn wait_step_ends_at_the_request_deadline() {
         let (fs, _dir) = fresh_fs();
-        fs.test_set_step_wait(Duration::from_secs(3600));
         let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let mut g = fs.lock_cell(&cell);
         g.stepping = Some(StepToken::default());
@@ -6536,7 +6513,7 @@ mod tests {
         SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None)
     }
 
-    /// A step in flight with no progress, a step slice of one hour, and a
+    /// A step in flight with no progress, the stall limit of 60 s, and a
     /// request of 10 s on a manual clock: the waiter gets EIO when the
     /// clock passes the request deadline, with no real wait of 10 s.
     #[test]
@@ -6544,7 +6521,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manual = storage_engine::ManualClock::new();
         let fs = fs_on(&dir, manual.clone());
-        fs.test_set_step_wait(Duration::from_secs(3600));
         let before = fs.busy_counters().snapshot();
         let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -6579,49 +6555,55 @@ mod tests {
         assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { request_deadline: 1, ..before });
     }
 
-    /// A step that moves its progress in every slice, with no request
-    /// deadline, on a manual clock: slices of 50 s end at 50 s and 100 s with
-    /// progress and no exit. The slice that ends at 150 s is past
-    /// `STEP_WAIT_MAX` (120 s) since the wait began, so the waiter gives EIO and
-    /// counts one `step_wait`, and no other source (review W6).
+    /// A step token whose count moves every 5 s for 5 rounds (25 s, more
+    /// than twice the limit), a stall limit of 10 s and no request scope, on
+    /// a manual clock: no exit while it moves. Then no move: EIO exactly
+    /// 10 s after the last move, with one `step_wait` and no other count
+    /// (review W6).
     #[test]
-    fn wait_step_ends_at_step_wait_max_and_counts_step_wait() {
+    fn wait_step_ends_at_the_stall_limit_and_counts_step_wait() {
+        const ROUNDS: u32 = 5;
         let dir = tempfile::tempdir().unwrap();
         let manual = storage_engine::ManualClock::new();
         let fs = fs_on(&dir, manual.clone());
-        let slice = Duration::from_secs(50);
-        fs.test_set_step_wait(slice);
+        let (limit, round) = (Duration::from_secs(10), Duration::from_secs(5));
+        fs.test_set_stall_limit(limit);
         let before = fs.busy_counters().snapshot();
         let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let token = StepToken::default();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
+        let (r, at) = std::thread::scope(|s| {
             let (fs, cell, manual, token) = (&fs, &cell, &manual, &token);
             s.spawn(move || {
                 let mut g = fs.lock_cell(cell);
                 g.stepping = Some(token.clone());
                 let r = g.wait_step();
                 g.stepping = None;
-                tx.send(r).unwrap();
+                tx.send((r, storage_engine::Clock::now(&**manual))).unwrap();
             });
-            for n in 1..=3u32 {
-                // The waiter is in the wait of slice `n` before the step moves
-                // and the clock moves.
-                let end = slice * n;
+            // The waiter waits on the clock until `end` (its stall).
+            let waits_until = |end: Duration| {
                 let start = Instant::now();
                 while manual.next_deadline() != Some(end) {
-                    assert!(start.elapsed() < Duration::from_secs(5), "the step waiter is not in slice {n} on the manual clock");
+                    assert!(start.elapsed() < Duration::from_secs(5), "the step waiter does not wait until {end:?} on the manual clock");
                     std::thread::yield_now();
                 }
+            };
+            waits_until(limit);
+            for n in 1..=ROUNDS {
+                manual.advance(round);
                 token.progress.fetch_add(1, Ordering::Relaxed);
-                manual.advance(slice);
-                if n < 3 {
-                    assert_eq!(fs.busy_counters().snapshot(), before, "slice {n} had progress and 120 s are not over: no exit, no count");
-                }
+                // The waiter saw the move: its stall starts again now.
+                waits_until(round * n + limit);
+                assert_eq!(fs.busy_counters().snapshot(), before, "round {n} moved the step: no exit, no count");
             }
-            let r = rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at STEP_WAIT_MAX");
-            assert_eq!(r, Err(libc::EIO));
+            manual.advance(limit - Duration::from_nanos(1));
+            assert!(rx.try_recv().is_err(), "no exit before the limit after the last move");
+            manual.advance(Duration::from_nanos(1));
+            rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at the stall limit")
         });
+        assert_eq!(r, Err(libc::EIO));
+        assert_eq!(at, round * ROUNDS + limit, "EIO exactly the stall limit after the last move");
         assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { step_wait: before.step_wait + 1, ..before });
     }
 

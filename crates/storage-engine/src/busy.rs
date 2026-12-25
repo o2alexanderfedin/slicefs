@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 ///
 /// - `slot_wait`: an engine put found no free upload slot for `slot_wait` and
 ///   gave `Busy`.
-/// - `step_wait`: a wait for the step of another request ended with no
-///   progress in a slice, or after `STEP_WAIT_MAX`.
+/// - `step_wait`: a wait for the step of another request saw no progress
+///   of the store or of the step for `stall_limit`.
 /// - `step_tries`: `STEP_TRIES` steps in a row were dropped (the hard-cap
 ///   site does not fail the write).
 /// - `request_deadline`: a wait or a busy retry ended because the request

@@ -198,7 +198,6 @@ impl Drop for RequestScope {
 }
 
 /// What [`Patience::check`] says.
-#[allow(dead_code, reason = "wait_step uses it from Task 3 of Plan 69-02")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     /// Keep waiting.
@@ -221,7 +220,6 @@ pub(crate) enum Verdict {
 /// The stop flag of the store wins over the time: when it is set, the wait
 /// ends at once. The deadline of the request wins a tie with the stall
 /// limit.
-#[allow(dead_code, reason = "wait_step uses it from Task 3 of Plan 69-02")]
 pub(crate) struct Patience {
     content: Content,
     clock: Arc<dyn Clock>,
@@ -238,7 +236,6 @@ pub(crate) struct Patience {
     epoch: u64,
 }
 
-#[allow(dead_code, reason = "wait_step uses it from Task 3 of Plan 69-02; the readers are for Plans 69-03..69-05")]
 impl Patience {
     /// A wait that starts now on the clock of `content`, with the stall
     /// limit `limit` and the deadline of the request, if any. Start it
@@ -295,16 +292,19 @@ impl Patience {
     }
 
     /// True when the stop flag of the store is set.
+    #[allow(dead_code, reason = "Plans 69-03..69-05 use it")]
     pub(crate) fn stopped(&self) -> bool {
         self.stop.is_set()
     }
 
     /// The deadline of the wait, if any.
+    #[allow(dead_code, reason = "Plans 69-03..69-05 use it")]
     pub(crate) fn deadline(&self) -> Option<Deadline> {
         self.deadline.clone()
     }
 
     /// The clock of the wait: the clock of the store.
+    #[allow(dead_code, reason = "Plans 69-03..69-05 use it")]
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
     }
@@ -312,7 +312,7 @@ impl Patience {
 
 /// The part of the key of a wait that has no progress of its own (only the
 /// progress of the store counts).
-#[allow(dead_code, reason = "wait_step uses it from Task 3 of Plan 69-02")]
+#[allow(dead_code, reason = "Plans 69-03..69-05 use it")]
 pub(crate) const NO_PART: (usize, u64) = (0, 0);
 
 /// A pause of `d` on `clock` that `cancel` can end early; true when it was

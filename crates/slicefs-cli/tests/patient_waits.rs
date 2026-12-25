@@ -321,7 +321,6 @@ fn busy_script(r: &Arc<Rig>, disk: Disk) -> JoinHandle<()> {
 /// upload end. The waiter on the second handle gets no EIO, and both writes
 /// read back. On the base: EIO at 15 s.
 #[test]
-#[ignore = "red until 69-02: WAIT-01"]
 fn a_step_waiter_gets_no_eio_while_a_real_pack_upload_takes_40_s() {
     let _dog = watchdog();
     let r = rig();
