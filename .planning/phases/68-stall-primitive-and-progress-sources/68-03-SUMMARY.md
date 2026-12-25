@@ -16,25 +16,26 @@ key-files:
   modified:
     - crates/chunk-store/src/lib.rs
     - crates/slicefs/src/filesystem.rs
+    - crates/slicefs-cli/tests/store_busy_tests.rs
 decisions:
   - "The slicefs mark functions stay as thin wrappers (same names, same call sites), as CONTEXT decided."
 metrics:
   tasks_planned: 2
-  tasks_complete: 1
-  tasks_partial: 1
-status: partial
+  tasks_complete: 2
+  tasks_partial: 0
+status: complete
 actuals:
-  tasks: 1
-  commits: 2
+  tasks: 2
+  commits: 3
 plan_head_before: 78d4f426fc10aef0b43ea3bb1f5f8302a296e6fb
-plan_head_after: c1b981539f30891e7ba99de01f9540a90a0daef6
-commits: 2
+plan_head_after: a7c83571f5838e35ace2ee75ec60ab0534c1d372
+commits: 3
 completed: 2026-12-24
 ---
 
 # Phase 68 Plan 03: Busy mark in chunk-store Summary
 
-The busy mark now lives in chunk-store and `timed_out` sets it where the store wait ends. The slicefs mark functions are thin wrappers. One planned test (the commit case) could not be written as the plan describes. See "Open finding".
+The busy mark now lives in chunk-store and `timed_out` sets it where the store wait ends. The slicefs mark functions are thin wrappers. The commit test asserts the contract of criterion 4 (see "Finding and decision").
 
 ## What was done
 
@@ -46,35 +47,30 @@ The commit text names the behavior change: a busy put in an attempt whose error 
 ## Verification
 
 - `cargo test -p chunk-store --lib` store_busy tests: 2 passed.
-- `cargo test -p slicefs-cli --test store_busy_tests`: all 9 existing tests passed with the wrappers in place (no limit raised, no test changed).
+- `cargo test -p slicefs-cli --test store_busy_tests`: all 10 tests pass (9 existing, unchanged, and the new commit test).
 - `cargo test -p slicefs --lib`: 739 passed, 0 failed.
 - `scripts/time-inventory.sh --gate`: exit 0 (unclassified=0, fixed-wait=0).
 - `scripts/safety/clippy.sh`: result=ok.
 - `git diff 78d4f426 -- Cargo.lock crates/*/Cargo.toml`: empty.
 
-## Open finding (halt of the plan's own rule): commit test not written
+## Finding and decision: commit test
 
-Task 2 asks for `a_commit_that_meets_a_busy_store_keeps_the_busy_mark` and says: if the commit gives another `MetaError` variant, stop and report, and do not change the rig.
-
-I wrote the test as the plan shapes it (rig `pack_objects = 64`, new entry "dirty", `fill_to_the_cap`, clear mark, `commit()`). Result in this rig:
+Task 2 asks for `a_commit_that_meets_a_busy_store_keeps_the_busy_mark` with `Err(MetaError::Corrupted(_))`. In this rig the commit gives `MetaError::Io` instead:
 
 ```
 busy=true took=150ms res=Err(Io(Custom { kind: TimedOut, error: StoreWaitTimeout("the chunk store waited 150 ms for a free upload slot of a pack") }))
 ```
 
-- The commit does wait for a slot (150 ms on the manual clock) and the mark is true on the commit thread.
-- The error is `MetaError::Io`, not `MetaError::Corrupted`. The first new-node puts of `finish_inner` are the tree applies (`apply_batch` at `crates/metadata/src/store.rs:1278-1281`). They use `?` and keep the `io::Error` type, so they fail before the `NodeWriter` path (`:1337`, the root record and commit object puts) that makes `Corrupted(String)`.
-- So the plan's assumption "the commit's put errors become `Corrupted`" does not hold for the tree-apply puts. Only the root-record and commit-object puts, and the sync steps (`:1359-1371`), produce `Corrupted(String)`.
+The tree-apply puts of `finish_inner` (`crates/metadata/src/store.rs` about line 1278) use `?` and keep the `io::Error` type, so they fail before the `NodeWriter` path (`:1337`) that makes `Corrupted(String)`. I stopped, as the plan's rule says.
 
-I removed the test (not committed) and did not change the rig. Options for the owner or the planner:
-1. Accept that criterion 4 is shown for the type-kept `Io` commit error plus the chunk-store test with a `String`-formatted error (test 1 covers the "type lost" case at the source level), and write the commit test with `Err(_)` and the mark true.
-2. Build a rig where the tree applies find room and only the root-record or commit-object put meets the full slots. This needs a precise object count and is fragile; it needs a design decision.
-3. Phase 71 decides, because it owns the commit wait.
+Decision (option 1, by the orchestrator, 2026-12-24): the test asserts the contract of criterion 4, not a fixed type. The commit gives an error (any `MetaError`, printed), it waited at least one slot wait on the manual clock, and `take_store_busy()` is true on the commit thread and false after the take. The mark is cleared after the fill, so the test cannot pass with no mark from the commit. The `Corrupted(String)` path is covered by the chunk-store test `a_store_wait_timeout_sets_the_busy_mark_for_any_error_type`. The full commit retry is Phase 71.
+
+Result: the test passes 3 of 3 runs; all 10 tests of `store_busy_tests` pass; `scripts/time-inventory.sh --gate` exits 0.
 
 ## Deviations from Plan
 
-- [Halt] The commit test of Task 2 was not committed (see above). Acceptance items for the test (`grep -c "fn a_commit_that_meets_a_busy_store_keeps_the_busy_mark"` = 1, `chunk_store::clear_store_busy()` in the test file) are not met.
-- No other deviation. Task 1 tests passed at the first run; the RED step (tests failing before the functions exist) was not run as a separate step.
+- [Decision] The commit test asserts "any `MetaError`" instead of `Corrupted(_)` (see above). The rig is as the plan shapes it.
+- No other deviation. Task 1 tests passed at the first run; the RED step was not run as a separate step.
 
 ## Known Stubs
 
@@ -87,4 +83,4 @@ None. T-68-08 mitigation shown: only `timed_out` sets the mark; `LeaseLost` and 
 ## Self-Check: PASSED
 
 - `crates/chunk-store/src/lib.rs`, `crates/slicefs/src/filesystem.rs`: found.
-- Commits `fa2d7c14`, `c1b98153`: in HEAD.
+- Commits `fa2d7c14`, `c1b98153`, the test commit: in HEAD.
