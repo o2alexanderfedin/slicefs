@@ -2945,9 +2945,10 @@ mod tests {
     }
 
     /// WR-03 of the Phase 68 review: the end of a `--tar` mount sets the own
-    /// stop flag, before the shutdown, and leaves the process part clear.
+    /// stop flag and shuts the file system down, and leaves the process part
+    /// clear. The order (flag first) holds by the two lines of the hook.
     #[test]
-    fn the_end_of_a_tar_mount_sets_the_own_stop_flag_before_the_shutdown() {
+    fn the_end_of_a_tar_mount_sets_the_own_stop_flag() {
         let app = crate::App::new(crate::Config::default()).unwrap();
         let store_dir = tempfile::tempdir().unwrap();
         write_seeded_store_segments(&store_dir);
