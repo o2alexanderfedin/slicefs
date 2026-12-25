@@ -1000,6 +1000,27 @@ fn g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move() {
     waiter.join().expect("the waiter ended with no panic");
 }
 
+/// #839, the lesson of `RetryPark::space_freed` (69-05): the end of an
+/// exclusive hold tells a clock that a test moves that its waiter runs,
+/// before the waiter wakes. Right after the drop of the guard, on the thread
+/// of the holder, the deadline of the waiter is not on the clock any more:
+/// else the clock could move on to that deadline before the woken waiter
+/// asks for the gate.
+#[test]
+fn g839_the_end_of_an_exclusive_hold_tells_the_clock_that_its_waiter_runs() {
+    let rig = rig();
+    let held = rig.fs.gate_exclusive();
+    let (rx, waiter) = gate_waiter(&rig);
+    assert_eq!(rig.manual.next_deadline(), Some(LIMIT), "the waiter sleeps until its stall limit");
+    drop(held);
+    let next = rig.manual.next_deadline();
+    let r = rt::within(&rx);
+    assert_eq!(next, None, "at the end of the hold the clock must know that the waiter runs");
+    assert_eq!(r, Ok(Ok(())), "the waiter gets the gate");
+    rt::until("the waiter ended", || waiter.is_finished());
+    waiter.join().expect("the waiter ended with no panic");
+}
+
 /// #839: a commit (`commit_timer::timed_commit`) waits for the gate behind a
 /// shared hold, and a request waits for the gate behind that commit (a std
 /// `RwLock` lets no new reader in while a writer waits). When the shared
@@ -1028,9 +1049,8 @@ fn g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move() {
         tx.send(r).ok();
     });
     let gate = rig.fs.commit_gate();
-    rt::until("the commit waits for the gate (no new reader gets in)", || {
-        rig.fs.test_gate_exclusive_waiters() == 1 && gate.try_read().is_err()
-    });
+    // Only the commit can be the writer: the shared hold lets no other one in.
+    rt::until("the commit waits for the gate (no new reader gets in)", || gate.try_read().is_err());
     let (rx, waiter) = gate_waiter(&rig);
     drop(shared);
     let r = rt::within(&rx);
