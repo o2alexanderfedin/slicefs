@@ -539,15 +539,18 @@ Role 3 is a run or a delta of the store index. It has the same form, with versio
   index. An empty list has no object.
 - A page ends after a pack key when the last 4 bytes of the key (a
   little-endian `u32`), masked by `cut_one_in - 1`, are 0. A page also ends
-  when it has `max_entries` packs. Thus the cut points depend only on the
-  keys. The values are in `PackListCfg` (`Tuning::pack_list`): `cut_one_in`
+  when it has `max_entries` packs. Thus a cut point after a key depends only
+  on that key. An end at `max_entries` depends on the place of the pack in
+  the list, so one new or removed pack can move such an end. The values are in `PackListCfg` (`Tuning::pack_list`): `cut_one_in`
   4096 (a power of two) and `max_entries` 65,536 by default. A reader takes
   at most 1,048,576 packs in one page (`MAX_PAGE_ENTRIES`).
 - Pages are stored as they are, with no zstd.
 - **Shared pages.** `ListBuilder::merge` makes the list of a commit from the
   list of the head and the packs that come and go. It names a page of the
   head again when no pack of its key range changed and a page of the new
-  list starts where it starts. It writes again only the pages with a change,
+  list starts where it starts. It also names a page again when the page
+  ends at a cut key or at `max_entries`, keeps all its packs, and each new
+  pack sorts after its last key. It writes again only the pages with a change,
   up to the next page start that the two lists share, and it writes a new
   index. When no page changed, the new list is the list of the head.
 - **Names.** The key of an object is the store hash of all its bytes. The

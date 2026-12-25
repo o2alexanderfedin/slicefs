@@ -476,14 +476,32 @@ fn new_and_shared(s: &Store, list: SnapName, before: &BTreeSet<SnapName>) -> (Ve
     objects(s, list).into_iter().partition(|o| !before.contains(o))
 }
 
+/// The pages of `new` whose packs are not a page of `old`. A merge from
+/// `old` writes these and the index, and names each other page again (D-10).
+/// How many there are depends on where the change falls: a new cut key splits
+/// a page, and next to a page that ends at `max_entries` the end moves.
+fn fresh_pages(s: &Store, old: SnapName, new: SnapName) -> usize {
+    let read = |list| {
+        let mut r = ListReader::open(s, list).unwrap();
+        let mut out = Vec::new();
+        while let Some(p) = r.next_page().unwrap() {
+            out.push(p);
+        }
+        out
+    };
+    let old: BTreeSet<Vec<PackName>> = read(old).into_iter().collect();
+    read(new).iter().filter(|p| !old.contains(*p)).count()
+}
+
 /// D-10 tracer: a branch commit whose list has 20,000 packs, then a commit
-/// with one new pack. The second commit writes at most three list objects
-/// (the changed page, at most one more page from a new cut, the index); each
-/// other page of its list is a page of the first list. The second list is
-/// the first one and the new pack.
+/// with one new pack. The second commit writes only the pages whose packs
+/// changed and the index; each other page of its list is a page of the first
+/// list. The second list is the first one and the new pack. (The count of
+/// changed pages depends on the random key of the new pack: see
+/// `a_page_that_ends_at_max_entries_moves_its_end`.)
 #[test]
-fn a_commit_with_one_new_pack_writes_at_most_three_list_objects() {
-    let _dog = watchdog("a_commit_with_one_new_pack_writes_at_most_three_list_objects", LIMIT);
+fn a_commit_with_one_new_pack_writes_only_its_changed_pages() {
+    let _dog = watchdog("a_commit_with_one_new_pack_writes_only_its_changed_pages", LIMIT);
     let (s, _, _) = driven();
     let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
     let root = w.put(&noise(1, 200)).unwrap();
@@ -498,7 +516,7 @@ fn a_commit_with_one_new_pack_writes_at_most_three_list_objects() {
     let c2 = w.commit(root, 1, b"").unwrap();
     let l2 = c2.list.expect("a list");
     let written = list_objects(&s).difference(&before).count();
-    assert!(written <= 3, "the commit wrote {written} list objects");
+    assert_eq!(written, fresh_pages(&s, l1, l2) + 1, "the commit wrote a page that did not change");
     let (new, shared) = new_and_shared(&s, l2, &before);
     assert_eq!(new.len(), written);
     let first = objects(&s, l1);
@@ -516,7 +534,7 @@ fn a_commit_with_one_new_pack_writes_at_most_three_list_objects() {
 }
 
 /// D-10: a commit that drops a pack (the collector named it, and it is gone)
-/// writes at most three list objects.
+/// writes only the pages whose packs changed and the index.
 #[test]
 fn a_removed_pack_changes_one_page() {
     let _dog = watchdog("a_removed_pack_changes_one_page", LIMIT);
@@ -533,7 +551,7 @@ fn a_removed_pack_changes_one_page() {
 
     let c2 = w.commit(root, 1, b"").unwrap();
     let written = list_objects(&s).difference(&before).count();
-    assert!(written <= 3, "the commit wrote {written} list objects");
+    assert_eq!(written, fresh_pages(&s, c1.list.unwrap(), c2.list.unwrap()) + 1);
     let p2 = commit_pack_vec(&s, &c2).unwrap();
     let want: Vec<PackName> = p1.iter().filter(|p| **p != gone).copied().collect();
     assert_eq!(p2, want);
@@ -666,11 +684,104 @@ fn the_first_commit_after_a_snapshot_head() {
     let before = list_objects(&s);
     let r3 = w.put(&noise(9_000_002, 200)).unwrap();
     let c3 = w.commit(r3, 1, b"").unwrap();
+    let l3 = c3.list.unwrap();
     let written = list_objects(&s).difference(&before).count();
-    assert!(written <= 3, "the commit wrote {written} list objects");
-    let (_, shared) = new_and_shared(&s, c3.list.unwrap(), &before);
+    assert_eq!(written, fresh_pages(&s, l2, l3) + 1);
+    let (_, shared) = new_and_shared(&s, l3, &before);
     let second = objects(&s, l2);
-    assert!(shared.len() + 3 >= second.len() && shared.iter().all(|o| second.contains(o)));
+    // The objects of the second list that the third does not name: its index
+    // and its pages whose packs changed.
+    assert!(shared.iter().all(|o| second.contains(o)));
+    assert_eq!(second.len() - shared.len(), fresh_pages(&s, l3, l2) + 1);
     eprintln!("after a snapshot head: {} objects in one pass, then {written} written", new.len());
     w.close().unwrap();
+}
+
+/// A key at place `at` of the key order (with the tag of the store hash); a
+/// cut key when `cut`.
+fn key_at(s: &Store, at: u64, cut: bool) -> PackName {
+    let mut key = [0u8; storage::PACK_KEY];
+    key[0] = s.object_id(b"").0[0];
+    key[1..9].copy_from_slice(&at.to_be_bytes());
+    key[storage::PACK_KEY - 4..].copy_from_slice(&u32::from(!cut).to_le_bytes());
+    PackName { key: PackKey(key), len: at }
+}
+
+/// D-10: the end of a page at `max_entries` is not set by a key, so one new
+/// pack in or just before such a page moves that end, and the merge writes
+/// pages up to the next page start that the two lists have in common. A page
+/// that keeps its packs is named again (also when a new pack comes after its
+/// last pack, #836). Each merge gives the packs and the pages of a new build;
+/// the counts of written objects are exact. (`c` = a cut key.)
+#[test]
+fn a_page_that_ends_at_max_entries_moves_its_end() {
+    let _dog = watchdog("a_page_that_ends_at_max_entries_moves_its_end", LIMIT);
+    let (s, _) = store(PackListCfg { cut_one_in: 64, max_entries: 4 });
+    let at = |k: u64, cut: bool| key_at(&s, k, cut);
+    let keys = |ks: &[(u64, bool)]| ks.iter().map(|&(k, c)| at(k, c)).collect::<Vec<PackName>>();
+    let mut writer = 1u128;
+    // The merge of `base` with `added` and `removed`: it gives the packs and
+    // the page bounds of a new build of the result. Gives the merge and the
+    // base list.
+    let mut merge = |base: &[PackName], added: &[PackName], removed: &[PackName]| {
+        writer += 2;
+        let (list, _) = build(&s, writer, base);
+        let w = WriterId(writer + 1);
+        let mut num = 0u64;
+        let origin = Box::new(move || {
+            num += 1;
+            Origin { writer: w, num }
+        });
+        let m = ListBuilder::merge(&s, origin, list, added, removed).unwrap();
+        let want: BTreeSet<PackName> = base.iter().chain(added).filter(|p| !removed.contains(p)).copied().collect();
+        let want: Vec<PackName> = want.into_iter().collect();
+        let mut got = Vec::new();
+        let mut r = ListReader::open(&s, m.list.unwrap()).unwrap();
+        while let Some(page) = r.next_page().unwrap() {
+            got.extend(page);
+        }
+        assert_eq!(got, want, "the packs of the merge");
+        let (fresh, _) = build(&s, writer + 100_000, &want);
+        assert_eq!(pages(&s, m.list.unwrap()).0, pages(&s, fresh.unwrap()).0, "the pages of a new build");
+        (m, list.unwrap())
+    };
+    let page = |l: SnapName, i: usize| objects(&s, l)[1 + i];
+    let counts = |l: SnapName| pages(&s, l).0.iter().map(|b| b.1).collect::<Vec<usize>>();
+
+    // Pages: [10 20c] [30 40 50 60] (ends at max_entries) [70 75 80c] [90c].
+    let base = keys(&[(10, false), (20, true), (30, false), (40, false), (50, false), (60, false), (70, false), (75, false), (80, true), (90, true)]);
+    // Pages that end at cut keys: a plain key changes one page; a cut key
+    // splits one page; and the index.
+    assert_eq!(merge(&base, &[at(72, false)], &[]).0.written, 2);
+    assert_eq!(merge(&base, &[at(15, true)], &[]).0.written, 3);
+    // A plain key after the cut key 20, in the key range [10, 30) of the first
+    // page: that page is named again, the end of [30 .. 60] moves by one, and
+    // [60 70 75 80c] is new.
+    let (m, l) = merge(&base, &[at(25, false)], &[]);
+    assert_eq!(m.written, 3);
+    assert_eq!(page(m.list.unwrap(), 0), page(l, 0), "the first page is named again");
+    // A cut key after the cut key 20: one new page [25c], and both pages
+    // next to it are named again.
+    let (m, l) = merge(&base, &[at(25, true)], &[]);
+    assert_eq!(m.written, 2);
+    assert_eq!((page(m.list.unwrap(), 0), page(m.list.unwrap(), 2)), (page(l, 0), page(l, 1)));
+    // A plain key after the page that ends at max_entries: that page is named
+    // again, [65 70 75 80c] is new.
+    let (m, l) = merge(&base, &[at(65, false)], &[]);
+    assert_eq!(m.written, 2);
+    assert_eq!(page(m.list.unwrap(), 1), page(l, 1), "the page at max_entries is named again");
+    // A cut key in the page that ends at max_entries: [30 40 45c], then
+    // [50 60 70 75] ends at max_entries, then [80c]; the index.
+    let (m, _) = merge(&base, &[at(45, true)], &[]);
+    assert_eq!(m.written, 4);
+    assert_eq!(counts(m.list.unwrap()), vec![2, 3, 4, 1, 1]);
+    // A removed pack in a page and a new pack after its last pack: that page
+    // and the next one change.
+    assert_eq!(merge(&base, &[at(85, false)], &[at(75, false)]).0.written, 3);
+    // An open last page [90] (no cut key, under max_entries): a key after it
+    // goes into that page, which is written again.
+    let open = keys(&[(10, false), (20, true), (30, false), (40, false), (50, false), (60, false), (70, false), (75, false), (80, true), (90, false)]);
+    let (m, _) = merge(&open, &[at(95, false)], &[]);
+    assert_eq!(m.written, 2);
+    assert_eq!(counts(m.list.unwrap()), vec![2, 4, 3, 2]);
 }

@@ -348,7 +348,9 @@ impl<'a> ListBuilder<'a> {
     /// its packs, when the new list has a page start there. A page with a
     /// change is read, and its packs go to the new list with the cut rule,
     /// up to the next start of a page that the two lists have in common. A
-    /// page whose packs do not change is named again too. The pages of a
+    /// page whose packs do not change is named again too, also when the added
+    /// packs of its key range all come after its last pack (#836): a build
+    /// ends the page there too. The pages of a
     /// snapshot object have no name, so the first list after a snapshot
     /// commit writes all its pages. When no page changed, the result is
     /// `base` itself and nothing is written.
@@ -404,10 +406,27 @@ impl<'a> ListBuilder<'a> {
                         let packs = r.load(page)?;
                         let held = packs.len() + next.as_ref().map_or(0, PageRef::held);
                         let merged = || Merge { packs: &packs, adds: &added[add..to], gone: &gone, i: 0, j: 0 };
+                        // The added packs of the range up to the last pack
+                        // of the page, and whether a build from a page start
+                        // ends this page where it ends (at a cut key or at
+                        // max_entries).
+                        let last = packs.last().map(|p| p.key);
+                        let inside = added[add..to].partition_point(|p| last.is_some_and(|l| p.key <= l));
+                        let closed = last.is_some_and(|l| b.cfg.cut(&l)) || packs.len() >= b.cfg.max_entries;
                         match name {
                             Some(n) if start && merged().eq(packs.iter().copied()) => {
                                 b.reuse(first, n, count)?;
                                 reused += 1;
+                            }
+                            // The page keeps its packs: it is named again,
+                            // and the packs after it start the next page.
+                            Some(n) if start && closed && inside == 0 && packs.iter().all(|p| !gone(p)) => {
+                                b.reuse(first, n, count)?;
+                                reused += 1;
+                                for p in added[add..to].iter().filter(|p| !gone(p)) {
+                                    b.push(*p)?;
+                                    peak = peak.max(b.held() + held);
+                                }
                             }
                             _ => {
                                 for p in merged() {
