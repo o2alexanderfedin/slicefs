@@ -63,6 +63,27 @@ pub(crate) struct RecoverOpts<'a> {
     pub(crate) stall_limit: Duration,
 }
 
+impl<'a> RecoverOpts<'a> {
+    /// The settings of a recovery that a tool runs (`root clone`, `root
+    /// commit`, `rehash`): no hash check, the default write-log mode, node
+    /// cache, compression level and dirty limits (`dirty`), and
+    /// `mount.stall_limit` of the config of `app` (review WR-05: one place
+    /// that takes the limit from the app, so no caller can forget it). The
+    /// mount changes the fields that it sets itself and keeps this limit.
+    pub(crate) fn of_app(app: &impl HostPlaces, dirty: &'a DirtyConfig, header: Option<&'a Header>, message: Option<&'a str>) -> RecoverOpts<'a> {
+        RecoverOpts {
+            hash: None,
+            wal_config: crate::mount::parse_wal_config(None),
+            meta_cache_size: metadata::store_io::NODE_CACHE_BYTES,
+            zstd_level: crate::content::DEFAULT_ZSTD_LEVEL,
+            dirty,
+            header,
+            message,
+            stall_limit: app.stall_limit(),
+        }
+    }
+}
+
 /// What a recovery did ([`recover_pending_log`]).
 pub(crate) struct Recovered {
     /// The `Replayed` line ([`recovery_line`]). The caller prints it: the

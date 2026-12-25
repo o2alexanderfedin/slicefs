@@ -716,16 +716,7 @@ fn recover_src(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path, head
         }
     }
     let dirty = crate::filesystem::DirtyConfig::default();
-    let opts = crate::mount_target::RecoverOpts {
-        hash: None,
-        wal_config: crate::mount::parse_wal_config(None),
-        meta_cache_size: metadata::store_io::NODE_CACHE_BYTES,
-        zstd_level: content::DEFAULT_ZSTD_LEVEL,
-        dirty: &dirty,
-        header,
-        message: None,
-        stall_limit: app.stall_limit(),
-    };
+    let opts = crate::mount_target::RecoverOpts::of_app(app, &dirty, header, None);
     let mut replayed = 0;
     for r in todo.iter().filter(|r| r.requests > 0) {
         match crate::mount_target::recover_pending_log(app, src, &r.branch, &opts) {

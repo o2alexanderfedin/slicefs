@@ -425,16 +425,7 @@ pub fn keep(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: 
     if pending > 0 {
         let opened = header::check(app, store, Want::Write)?;
         let dirty = crate::filesystem::DirtyConfig::default();
-        let opts = crate::mount_target::RecoverOpts {
-            hash: None,
-            wal_config: crate::mount::parse_wal_config(None),
-            meta_cache_size: metadata::store_io::NODE_CACHE_BYTES,
-            zstd_level: content::DEFAULT_ZSTD_LEVEL,
-            dirty: &dirty,
-            header: opened.header.as_ref(),
-            message: None,
-            stall_limit: app.stall_limit(),
-        };
+        let opts = crate::mount_target::RecoverOpts::of_app(app, &dirty, opened.header.as_ref(), None);
         let recovered = crate::mount_target::recover_pending_log(app, store, &temp.engine_name, &opts)
             .map_err(|e| format!("the write log of {} did not replay, so nothing was kept: {e}", printable(&temp.engine_name)))?;
         if let Some(recovered) = recovered {
@@ -700,16 +691,7 @@ pub fn commit(
     let pending = crate::branch_read::read(app, store).map_err(|e| format!("failed to load the branch: {e}"))?.pending;
     if pending > 0 {
         let dirty = crate::filesystem::DirtyConfig::default();
-        let opts = crate::mount_target::RecoverOpts {
-            hash: None,
-            wal_config: crate::mount::parse_wal_config(None),
-            meta_cache_size: metadata::store_io::NODE_CACHE_BYTES,
-            zstd_level: content::DEFAULT_ZSTD_LEVEL,
-            dirty: &dirty,
-            header: opened.header.as_ref(),
-            message: if mine { message } else { None },
-            stall_limit: app.stall_limit(),
-        };
+        let opts = crate::mount_target::RecoverOpts::of_app(app, &dirty, opened.header.as_ref(), if mine { message } else { None });
         if let Some(recovered) = crate::mount_target::recover_pending_log(app, store, &host, &opts)? {
             eprintln!("{}", recovered.line);
             if mine {

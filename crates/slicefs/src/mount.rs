@@ -286,6 +286,16 @@ pub(crate) fn open_meta(
     Ok(meta)
 }
 
+/// The file system of a write-log recovery: the compression level, the
+/// dirty limits and the stall limit of `opts` (review WR-05: a test holds
+/// that the stall limit reaches it).
+fn recovery_fs(meta: DictMetadataStore, io: &Arc<Mutex<StoreIo>>, store_path: &Path, opts: &crate::mount_target::RecoverOpts) -> SliceFsFilesystem {
+    let fs = SliceFsFilesystem::with_stall_limit(meta, io.clone(), Some(store_path.to_path_buf()), opts.stall_limit);
+    fs.content().set_zstd_level(opts.zstd_level);
+    fs.set_dirty_config(opts.dirty);
+    fs
+}
+
 /// Replay the pending write log of the branch onto its head and commit it
 /// (MNT-03). The requests apply to the tree they were made on. No record
 /// leaves the journal before it is replayed and committed: the commit is the
@@ -306,9 +316,7 @@ pub(crate) fn recover_pending(
     opts: &crate::mount_target::RecoverOpts,
 ) -> Result<crate::mount_target::Recovered, Box<dyn std::error::Error>> {
     let meta = open_meta(store_path, io, log, state.head, state.note.clone(), opts.header, opts.wal_config.clone(), None)?;
-    let fs = SliceFsFilesystem::with_stall_limit(meta, io.clone(), Some(store_path.to_path_buf()), opts.stall_limit);
-    fs.content().set_zstd_level(opts.zstd_level);
-    fs.set_dirty_config(opts.dirty);
+    let fs = recovery_fs(meta, io, store_path, opts);
     let stop = |fs: &SliceFsFilesystem| {
         let _ = fs.meta().shutdown_wal();
     };
@@ -1332,14 +1340,10 @@ pub(crate) fn start_in<A: MountServices>(
                 // the read after it shows the new head.
                 if state.pending > 0 {
                     let opts = crate::mount_target::RecoverOpts {
-                        hash: None,
                         wal_config: wal_config.clone(),
                         meta_cache_size,
                         zstd_level: args.zstd_level,
-                        dirty: &args.dirty,
-                        header: opened.header.as_ref(),
-                        message: None,
-                        stall_limit: app.stall_limit(),
+                        ..crate::mount_target::RecoverOpts::of_app(app, &args.dirty, opened.header.as_ref(), None)
                     };
                     let recovered = recover_pending(store_path, &io, &log, &state, &opts)?;
                     out(Stream::Out, &recovered.line);
@@ -3027,6 +3031,32 @@ mod tests {
         assert!(fs.stop_flag().is_set(), "the end set the own flag");
         assert!(fs.is_shut_down(), "the end shut the file system down");
         assert!(!fs.stop_flag().for_store().is_set(), "the process part stays clear");
+    }
+
+    /// Review WR-05: the settings of a recovery that a tool or the mount
+    /// runs take `mount.stall_limit` of the config of the app.
+    #[test]
+    fn recovery_settings_take_the_stall_limit_of_the_config() {
+        let config = crate::Config::builder().mount_stall_limit(7u64).build().unwrap();
+        let app = crate::App::builder(config).build().unwrap();
+        let dirty = crate::filesystem::DirtyConfig::default();
+        let opts = crate::mount_target::RecoverOpts::of_app(&app, &dirty, None, None);
+        assert_eq!(opts.stall_limit, Duration::from_secs(7), "the configured limit reaches the recovery settings");
+    }
+
+    /// Review WR-05: the file system of a write-log recovery gets the stall
+    /// limit of its settings, not the default of `SliceFsFilesystem::new`.
+    #[test]
+    fn the_recovery_file_system_gets_the_stall_limit_of_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        let dirty = crate::filesystem::DirtyConfig::default();
+        let app = crate::App::builder(crate::Config::default()).build().unwrap();
+        let opts = crate::mount_target::RecoverOpts { stall_limit: Duration::from_secs(7), ..crate::mount_target::RecoverOpts::of_app(&app, &dirty, None, None) };
+        let fs = recovery_fs(DictMetadataStore::new(io.clone()), &io, dir.path(), &opts);
+        assert_eq!(fs.stall_limit(), Duration::from_secs(7), "the limit of the settings reaches the recovery file system");
     }
 
     /// STALL-02: the stall limit is 60 s by default, else `mount.stall_limit`.
