@@ -479,9 +479,12 @@ fn change_through_mount(w: &World, branch: &str, add: &[(String, Vec<u8>)], remo
     Ok(())
 }
 
+/// The packs of each page of a pack list.
+type Pages = Vec<Vec<storage::PackName>>;
+
 /// The packs of the head of the branch `name`, the pages of its list, and
 /// the pages of a new build of these packs by the cut rule alone.
-fn head_pages(w: &World, name: &str, cfg: PackListCfg) -> Result<(Vec<storage::PackName>, Vec<Vec<storage::PackName>>, Vec<Vec<storage::PackName>>)> {
+fn head_pages(w: &World, name: &str, cfg: PackListCfg) -> Result<(Vec<storage::PackName>, Pages, Pages)> {
     let store = w.app.open_store(&w.at, &OpenMode::bare())?;
     let head = store.branch(&engine_of(w, name)?)?;
     let packs = commit_pack_vec(&store, &head)?;
@@ -528,7 +531,9 @@ fn small_list_pages_survive_commits_gc_scrub_and_remounts() -> Result<()> {
         .collect();
     let mut ours: Vec<String> = Vec::new();
     let mut next = 1_000_000u64;
-    let last: Mutex<Option<(BTreeSet<storage::SnapName>, BTreeSet<Vec<storage::PackName>>)>> = Mutex::new(None);
+    // The list objects and the pages of the last head.
+    type Seen = (BTreeSet<storage::SnapName>, BTreeSet<Vec<storage::PackName>>);
+    let last: Mutex<Option<Seen>> = Mutex::new(None);
     let check = |want: &std::collections::BTreeMap<String, Vec<u8>>, at: &str| -> Result<()> {
         read_through_mount(&w, "work", want).map_err(|e| format!("{at}: {e}"))?;
         {
@@ -572,7 +577,7 @@ fn small_list_pages_survive_commits_gc_scrub_and_remounts() -> Result<()> {
             })
             .collect();
         // Every third file of the mounts before goes.
-        let remove: Vec<String> = ours.iter().enumerate().filter(|(i, _)| (*i as u64 + k) % 3 == 0).map(|(_, n)| n.clone()).collect();
+        let remove: Vec<String> = ours.iter().enumerate().filter(|(i, _)| (*i as u64 + k).is_multiple_of(3)).map(|(_, n)| n.clone()).collect();
         change_through_mount(&w, "work", &add, &remove)?;
         for n in &remove {
             want.remove(n);
