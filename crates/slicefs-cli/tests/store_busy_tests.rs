@@ -5,8 +5,8 @@
 //! one, and after `Tuning::slot_wait` (10 s in a mount) it gives a busy error.
 //! A write used to turn that into EIO, and the flusher counted it as a failed
 //! step. Now a write request tries again, with the commit gate released
-//! between the attempts, until the store is free or `store_busy_limit` has
-//! passed; the flusher treats the busy step as "try later".
+//! between the attempts, until the store is free or the store made no
+//! progress for `stall_limit`; the flusher treats the busy step as "try later".
 //!
 //! The tests use the in-memory pack storage of the engine, with its pack
 //! writes held (the slow disk), a short `slot_wait`, small packs, and the real
@@ -16,7 +16,7 @@
 //! file system has tried a write again twice, and the writer must go on after it.
 //!
 //! Each test runs on a `ManualClock` (Phase 45, VT-03): the slot wait of the
-//! engine store, the busy retries and their pauses, the busy limit, the park
+//! engine store, the busy retries and their pauses, the stall limit, the park
 //! and the flusher back-off read it. A test thread that blocks in one of these
 //! waits runs in `ManualClock::drive`, so the clock moves only while it waits.
 //!
@@ -925,19 +925,37 @@ fn two_parked_writes_to_one_file_keep_their_order() {
     assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
 }
 
-/// The park on the clock of the mount (Phase 45, VT-01): a parked write gives
-/// up with EIO when the manual clock passes the store-busy limit, with no real
-/// wait for the limit. The disk stays held, so only the limit ends the write.
+/// The park on the clock of the mount (Phase 45, VT-01; Phase 69): a parked
+/// write gives up with EIO when the manual clock passes the stall limit with
+/// no store progress, with no real wait for the limit. The disk stays held,
+/// so no pack upload ends (no progress) and only the limit ends the write.
 /// The engine store is on the same clock: a put waits for an upload slot for
 /// `STORE_WAIT` of the clock, also in the first attempt on this thread. So the
 /// clock must move while that attempt waits (#434); else the attempt waits
 /// until the held pack writes let go by themselves, and no write is parked.
+///
+/// With no request scope the exit counts one `busy_limit`. Inside a scope of
+/// `stall_limit` the deadline and the stall end at the same time (or the
+/// deadline first), and the deadline wins: one `request_deadline`, no
+/// `busy_limit`.
 #[test]
 fn a_parked_write_gives_up_on_the_manual_clock() {
     let _dog = watchdog();
+    let plain = parked_write_gives_up(false);
+    assert_eq!(plain.busy_limit, 1, "with no scope the exit at the stall limit counts one busy_limit: {plain:?}");
+    assert_eq!(plain.request_deadline, 0, "no request deadline: {plain:?}");
+    let scoped = parked_write_gives_up(true);
+    assert_eq!(scoped.request_deadline, 1, "in a scope the deadline wins the tie: one request_deadline: {scoped:?}");
+    assert_eq!(scoped.busy_limit, 0, "in a scope the deadline wins the tie: no busy_limit: {scoped:?}");
+}
+
+/// One run of `a_parked_write_gives_up_on_the_manual_clock` on a new rig with
+/// a stall limit of 2 s, in a request scope of `stall_limit` when `scoped`.
+/// It returns the counts that the run added.
+fn parked_write_gives_up(scoped: bool) -> storage_engine::BusySnapshot {
     let r = rig();
     let manual = r.manual.clone();
-    r.fs.test_set_store_busy_limit(Duration::from_secs(2));
+    r.fs.test_set_stall_limit(Duration::from_secs(2));
     let counted_before = r.fs.busy_counters().snapshot();
     // The park on the clock of the mount, as `mount::start` starts it.
     let park = RetryPark::start(Arc::new(Progress::default()), r.fs.clock(), r.fs.busy_counters()).unwrap();
@@ -945,18 +963,19 @@ fn a_parked_write_gives_up_on_the_manual_clock() {
     let (tx, rx) = mpsc::channel();
     let stop = AtomicBool::new(false);
     let mut got = None;
+    let progress = r.fs.content().progress();
     let used = thread::scope(|s| {
         slow_disk(&r, s, &stop);
         // The helpers stop and the disk is freed also when an assert below fails.
         let _end = FreeDisk(&r, &stop);
         let parked = {
-            let _scope = RequestScope::enter(r.fs.clock(), r.fs.stall_limit());
+            let _scope = scoped.then(|| RequestScope::enter(r.fs.clock(), r.fs.stall_limit()));
             // The first attempt waits for a slot on the clock: a pump moves
             // the clock until the write is parked.
             manual.drive(Duration::from_millis(50), STORE_WAIT * 2, || write_until_parked(&r, &park, fh, 0, &tx, &rx))
         };
         manual.advance(Duration::from_secs(1));
-        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the parked write ended before the clock passed the busy limit");
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "the parked write ended before the clock passed the stall limit");
         // A retry pass can wait on the clock: wait for the result, not for one advance.
         let used = manual.advance_until(Duration::from_millis(50), Duration::from_secs(10), || match rx.try_recv() {
             Ok(x) => {
@@ -966,17 +985,19 @@ fn a_parked_write_gives_up_on_the_manual_clock() {
             Err(mpsc::TryRecvError::Empty) => false,
             Err(mpsc::TryRecvError::Disconnected) => panic!("the done channel is closed"),
         });
+        assert_eq!(r.fs.content().progress(), progress, "a pack upload ended while the disk was held: the test has progress");
         stop.store(true, Ordering::SeqCst);
         r.mem.hold_writes(false);
         assert!(matches!(got, Some((tag, WriteResult::Error(libc::EIO))) if tag == parked), "the parked write {parked} must end with EIO: {:?}", got.as_ref().map(|g| g.0));
         used
     });
     assert!(r.fs.store_busy_retries() >= 2, "the write did not try again on the retry thread");
-    // The parked write that gave up at the 2 s limit on the retry thread
-    // counts one `busy_limit` on the counters of the fs, and no `request_deadline`.
-    let counted = r.fs.busy_counters().snapshot();
-    assert_eq!(counted.busy_limit - counted_before.busy_limit, 1, "the exit at the limit counts one busy_limit");
-    assert_eq!(counted.request_deadline, counted_before.request_deadline, "the request deadline did not pass");
-    eprintln!("manual clock test: the parked write gave up after {used:?} more of the clock");
+    eprintln!("manual clock test (scoped {scoped}): the parked write gave up after {used:?} more of the clock");
     park.close_and_drain(WAIT).expect("the park drains");
+    let counted = r.fs.busy_counters().snapshot();
+    storage_engine::BusySnapshot {
+        busy_limit: counted.busy_limit - counted_before.busy_limit,
+        request_deadline: counted.request_deadline - counted_before.request_deadline,
+        ..storage_engine::BusySnapshot::default()
+    }
 }

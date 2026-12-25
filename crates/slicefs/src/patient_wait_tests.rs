@@ -699,7 +699,6 @@ fn w02_a_write_that_waits_for_park_space_waits_through_five_rounds() {
 /// last progress and counts one `busy_limit`. On the base: EIO 60 s after
 /// the first attempt.
 #[test]
-#[ignore = "red until 69-05: WAIT-02 parked item"]
 fn w02_a_parked_write_waits_through_five_rounds_of_store_progress() {
     let rig = rig();
     let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &rig.fs).unwrap();
@@ -987,7 +986,6 @@ fn s04_a_stop_ends_a_wait_for_park_space_at_once() {
 /// pause of 10 s): it gives up with EIO at once and counts nothing. On the
 /// base the item waits for its due time.
 #[test]
-#[ignore = "red until 69-05: stop"]
 fn s04_a_stop_ends_a_parked_item_at_once() {
     let rig = rig();
     let fs = &rig.fs;

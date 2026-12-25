@@ -338,7 +338,6 @@ impl Patience {
     }
 
     /// The deadline of the wait, if any.
-    #[allow(dead_code, reason = "Plans 69-04..69-05 use it")]
     pub(crate) fn deadline(&self) -> Option<Deadline> {
         self.deadline.clone()
     }
