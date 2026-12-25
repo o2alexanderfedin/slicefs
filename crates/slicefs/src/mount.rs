@@ -2953,7 +2953,7 @@ mod tests {
     /// config with no key gives the default 60 s.
     #[test]
     fn the_stall_limit_of_the_config_reaches_the_file_system() {
-        use crate::request::{Patience, Verdict};
+        use crate::request::{Patience, Verdict, NO_PART};
         use storage_engine::Clock as _;
         const NS: Duration = Duration::from_nanos(1);
         // A seeded store in a new folder, and a mount of it on `manual`.
@@ -2988,13 +2988,13 @@ mod tests {
         assert_eq!(started.fs.stall_limit(), limit, "the configured limit reaches the file system");
         let mut p = Patience::start(started.fs.content(), started.fs.stall_limit(), None);
         manual.advance(limit - NS);
-        let before = p.check();
+        let before = p.check(NO_PART);
         manual.advance(NS);
-        let at = p.check();
+        let at = p.check(NO_PART);
         let mut q = Patience::start(started.fs.content(), started.fs.stall_limit(), None);
         let t = manual.now();
         started.fs.stop_flag().stop_own();
-        let stopped = q.check();
+        let stopped = q.check(NO_PART);
         let after = manual.now();
         end(&manual, started);
         assert_eq!(before, Verdict::Wait, "no stall before the limit");

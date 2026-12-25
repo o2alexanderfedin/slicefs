@@ -1,0 +1,157 @@
+# Plan 69-02 Task 2: RED run (tests written first, against compilable stubs)
+# Stubs: Patience::check(part) ignores the part, no tick, no deadline; left() = stall only;
+#        SyncWait::wait_on_until = wait_on with no cancel; pause_watch = clock.sleep with no cancel.
+# Tree: 9072316c + uncommitted test and stub edits
+
+$ cargo test -p slicefs --lib request::tests -- --test-threads=4
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+warning: variable does not need to be mutable
+   --> crates/slicefs/src/request.rs:478:13
+    |
+478 |         let mut turn = |p: &mut Patience, part: (usize, u64), what: &str| {
+    |             ----^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `slicefs` (lib test) generated 1 warning (run `cargo fix --lib -p slicefs --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.43s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 19 tests
+test request::tests::a_deadline_counts_down_to_zero_on_its_clock ... ok
+test request::tests::a_passed_deadline_clamps_every_wait_to_zero ... ok
+test request::tests::a_scope_gives_a_deadline_and_the_drop_removes_it ... ok
+test request::tests::enter_until_none_keeps_the_outer_deadline ... ok
+test request::tests::a_scope_on_a_manual_clock_expires_when_the_clock_passes_its_limit ... ok
+test request::tests::a_deadline_entered_on_another_thread_has_the_same_clock_and_time ... ok
+test request::tests::nested_scopes_on_a_manual_clock_keep_the_earlier_deadline ... ok
+test request::tests::nested_scopes_restore_the_outer_deadline ... ok
+test request::tests::no_scope_has_no_limit ... ok
+test request::tests::patience_deadline_wins_a_tie_with_the_stall ... FAILED
+test request::tests::patience_left_is_the_earlier_of_stall_and_deadline ... FAILED
+test request::tests::patience_reads_the_stop_flag_first ... ok
+test request::tests::patience_key_is_a_tuple_not_a_sum ... ok
+test request::tests::pause_watch_ends_at_the_same_virtual_time_as_a_clock_sleep ... ok
+test request::tests::patience_stalls_at_exactly_the_limit_and_not_before ... ok
+test request::tests::patience_restarts_on_any_change_also_a_smaller_count ... FAILED
+test request::tests::without_deadline_clears_it_and_restores_it ... ok
+test request::tests::patience_ticks_the_pool_once_per_progress_change ... FAILED
+test request::tests::pause_watch_ends_on_cancel_with_no_clock_advance has been running for over 60 seconds
+test request::tests::pause_watch_ends_on_cancel_with_no_clock_advance ... FAILED
+
+failures:
+
+---- request::tests::patience_deadline_wins_a_tie_with_the_stall stdout ----
+
+thread 'request::tests::patience_deadline_wins_a_tie_with_the_stall' (81368541) panicked at crates/slicefs/src/request.rs:535:9:
+assertion `left == right` failed
+  left: Stalled
+ right: Deadline
+
+---- request::tests::patience_left_is_the_earlier_of_stall_and_deadline stdout ----
+
+thread 'request::tests::patience_left_is_the_earlier_of_stall_and_deadline' (81368543) panicked at crates/slicefs/src/request.rs:545:9:
+assertion `left == right` failed: the deadline is earlier
+  left: 60s
+ right: 10s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- request::tests::patience_restarts_on_any_change_also_a_smaller_count stdout ----
+
+thread 'request::tests::patience_restarts_on_any_change_also_a_smaller_count' (81368763) panicked at crates/slicefs/src/request.rs:480:13:
+assertion `left == right` failed: the part count goes down (a new step token at a lower count): the check at the change
+  left: Stalled
+ right: Wait
+
+---- request::tests::patience_ticks_the_pool_once_per_progress_change stdout ----
+
+thread 'request::tests::patience_ticks_the_pool_once_per_progress_change' (81368765) panicked at crates/slicefs/src/request.rs:569:13:
+assertion `left == right` failed: three changes: three ticks
+  left: 0
+ right: 3
+
+---- request::tests::pause_watch_ends_on_cancel_with_no_clock_advance stdout ----
+
+thread '<unnamed>' (81368786) panicked at crates/storage-engine/src/manual_clock.rs:497:17:
+ManualClock::sleep: thread ThreadId(23) waited 60s of real time for the clock to reach 10s (now 0ns); no test advanced it
+
+thread 'request::tests::pause_watch_ends_on_cancel_with_no_clock_advance' (81368785) panicked at crates/slicefs/src/request.rs:602:25:
+a scoped thread panicked
+
+
+failures:
+    request::tests::patience_deadline_wins_a_tie_with_the_stall
+    request::tests::patience_left_is_the_earlier_of_stall_and_deadline
+    request::tests::patience_restarts_on_any_change_also_a_smaller_count
+    request::tests::patience_ticks_the_pool_once_per_progress_change
+    request::tests::pause_watch_ends_on_cancel_with_no_clock_advance
+
+test result: FAILED. 14 passed; 5 failed; 0 ignored; 0 measured; 751 filtered out; finished in 60.83s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit: 101
+
+$ cargo test -p chunk-store --lib sync::tests::wait_on_until
+   Compiling storage-engine v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/storage-engine)
+   Compiling chunk-store v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/chunk-store)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.14s
+     Running unittests src/lib.rs (target/debug/deps/chunk_store-cfb08273adb6103d)
+
+running 3 tests
+test sync::tests::wait_on_until_ends_when_done ... ok
+test sync::tests::wait_on_until_times_out_at_its_limit_on_the_clock ... ok
+test sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance ... FAILED
+
+failures:
+
+---- sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance stdout ----
+
+thread 'sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance' (81356101) panicked at crates/chunk-store/src/sync.rs:913:13:
+assertion `left == right` failed: the wait ends at the cancel
+  left: Err(Timeout)
+ right: Ok(Cancelled)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 79 filtered out; finished in 5.01s
+
+error: test failed, to rerun pass `-p chunk-store --lib`
+exit: 101

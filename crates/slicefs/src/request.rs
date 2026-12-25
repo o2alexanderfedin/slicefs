@@ -24,6 +24,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chunk_store::sync::{SyncWait, WaitEnd};
 use storage_engine::{Clock, Stall, StopFlag};
 
 use crate::content::Content;
@@ -202,7 +203,7 @@ impl Drop for RequestScope {
 pub(crate) enum Verdict {
     /// Keep waiting.
     Wait,
-    /// The store made no progress for the whole stall limit.
+    /// The key of the wait did not change for the whole stall limit.
     Stalled,
     /// The deadline of the request has passed.
     Deadline,
@@ -211,50 +212,136 @@ pub(crate) enum Verdict {
 }
 
 /// One rule for the waits of a request (Phase 69): a wait goes on while the
-/// store makes progress, and ends when the store made no progress for the
-/// stall limit (`mount.stall_limit`). A change of the progress count of the
-/// store starts the time again. The stop flag of the store wins over the
-/// time: when it is set, the wait ends at once.
+/// store makes progress, and ends when its key did not change for the stall
+/// limit (`mount.stall_limit`). The key is the progress count of the store
+/// and a part of the wait itself (for the wait for a step: the identity and
+/// the count of the step token), compared as a tuple. Any change of the key
+/// starts the time again and ticks the watchdog of the request pool.
+///
+/// The stop flag of the store wins over the time: when it is set, the wait
+/// ends at once. The deadline of the request wins a tie with the stall
+/// limit.
 #[allow(dead_code, reason = "wait_step uses it from Task 3 of Plan 69-02")]
 pub(crate) struct Patience {
     content: Content,
     clock: Arc<dyn Clock>,
     stop: StopFlag,
+    /// The no-progress rule over `epoch`.
     stall: Stall,
+    deadline: Option<Deadline>,
+    /// The part of the key that the last check saw (`None` before the first
+    /// check: the first part is the start, not a change).
+    part: Option<(usize, u64)>,
+    /// The progress count of the store that the last check saw.
+    count: u64,
+    /// +1 at each change of the key that a check saw.
+    epoch: u64,
 }
 
-#[allow(dead_code, reason = "wait_step uses it from Task 3 of Plan 69-02")]
+#[allow(dead_code, reason = "wait_step uses it from Task 3 of Plan 69-02; the readers are for Plans 69-03..69-05")]
 impl Patience {
     /// A wait that starts now on the clock of `content`, with the stall
-    /// limit `limit` and the deadline of the request, if any (read from
-    /// Task 2 of Plan 69-02 on). Start it before the first attempt of the
-    /// wait.
-    pub(crate) fn start(content: &Content, limit: Duration, _deadline: Option<Deadline>) -> Patience {
+    /// limit `limit` and the deadline of the request, if any. Start it
+    /// before the first attempt of the wait.
+    pub(crate) fn start(content: &Content, limit: Duration, deadline: Option<Deadline>) -> Patience {
         let clock = content.clock();
-        let stall = Stall::new(content.progress(), clock.now(), limit);
-        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), stall }
+        let stall = Stall::new(0, clock.now(), limit);
+        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), stall, deadline, part: None, count: content.progress(), epoch: 0 }
     }
 
-    /// One turn of the wait: `Stopped` when the stop flag is set, `Stalled`
-    /// when the store made no progress for the stall limit, else `Wait`.
-    pub(crate) fn check(&mut self) -> Verdict {
+    /// True when `(part, count)` is not the key of the last check. Each
+    /// element is compared; a sum would hide a change (a new step token at
+    /// 0 while the store count went up by the old token count).
+    fn differs(&self, part: (usize, u64), count: u64) -> bool {
+        count != self.count || self.part.is_some_and(|seen| seen != part)
+    }
+
+    /// One turn of the wait, with the part of the key of the wait
+    /// ([`NO_PART`] for a wait with none). In this order: `Stopped` when the
+    /// stop flag is set; a change of the key starts the time again; then
+    /// `Deadline` when the deadline has passed, `Stalled` when the key did not
+    /// change for the stall limit, else `Wait`.
+    pub(crate) fn check(&mut self, part: (usize, u64)) -> Verdict {
         if self.stop.is_set() {
             return Verdict::Stopped;
         }
-        if self.stall.observe(self.content.progress(), self.clock.now()) { Verdict::Stalled } else { Verdict::Wait }
+        let count = self.content.progress();
+        if self.differs(part, count) {
+            self.epoch += 1;
+            crate::pool::tick();
+        }
+        (self.part, self.count) = (Some(part), count);
+        let stalled = self.stall.observe(self.epoch, self.clock.now());
+        if self.deadline.as_ref().is_some_and(Deadline::passed) {
+            Verdict::Deadline
+        } else if stalled {
+            Verdict::Stalled
+        } else {
+            Verdict::Wait
+        }
     }
 
-    /// The time to the stall, if the store makes no progress from now.
+    /// True when the key with `part` differs from the key of the last check:
+    /// for the cancel check of a blocking wait (it reads only atomics).
+    pub(crate) fn changed(&self, part: (usize, u64)) -> bool {
+        self.differs(part, self.content.progress())
+    }
+
+    /// The time to the end of the wait if the key does not change: the
+    /// earlier of the stall and the deadline.
     pub(crate) fn left(&self) -> Duration {
-        self.stall.left(self.clock.now())
+        let stall = self.stall.left(self.clock.now());
+        self.deadline.as_ref().map_or(stall, |d| stall.min(d.remaining()))
+    }
+
+    /// True when the stop flag of the store is set.
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.is_set()
+    }
+
+    /// The deadline of the wait, if any.
+    pub(crate) fn deadline(&self) -> Option<Deadline> {
+        self.deadline.clone()
+    }
+
+    /// The clock of the wait: the clock of the store.
+    pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+}
+
+/// The part of the key of a wait that has no progress of its own (only the
+/// progress of the store counts).
+#[allow(dead_code, reason = "wait_step uses it from Task 3 of Plan 69-02")]
+pub(crate) const NO_PART: (usize, u64) = (0, 0);
+
+/// A pause of `d` on `clock` that `cancel` can end early; true when it was
+/// cancelled. For a wait loop that must see a stop at once: `clock.sleep`
+/// on a manual clock ends only when a test moves the clock. `nap` is a
+/// `SyncWait` that is never done: make one for each wait
+/// (`SyncWait::default()`), not one for each pause. `cancel` runs with the
+/// lock of `nap` held: it reads only atomics. Under `--cfg loom` it yields.
+#[allow(dead_code, reason = "Plans 69-03..69-05 use it")]
+pub(crate) fn pause_watch(nap: &SyncWait, clock: &dyn Clock, d: Duration, cancel: &dyn Fn() -> bool) -> bool {
+    #[cfg(not(loom))]
+    {
+        nap.wait_on_until(clock, d, cancel) == WaitEnd::Cancelled
+    }
+    #[cfg(loom)]
+    {
+        let _ = (nap, clock, d);
+        loom::thread::yield_now();
+        cancel()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
     use storage_engine::{ManualClock, SystemClock};
+    use tempfile::TempDir;
 
     /// How long a test waits in real time for another thread.
     const BOUND: Duration = Duration::from_secs(60);
@@ -409,5 +496,199 @@ mod tests {
             h.join().unwrap();
         });
         assert!(expired());
+    }
+    // ── Patience and the cancellable pause (Plan 69-02) ──────────────────────
+
+    /// The stall limit of the `Patience` tests.
+    const LIMIT: Duration = Duration::from_secs(60);
+    const NS: Duration = Duration::from_nanos(1);
+
+    /// A content store on a manual clock, with a handle on the progress count
+    /// of its engine store (+1 is "one pack upload ended").
+    struct Store {
+        manual: Arc<ManualClock>,
+        content: Content,
+        progress: Arc<AtomicU64>,
+        _dir: TempDir,
+    }
+
+    fn store() -> Store {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = ManualClock::new();
+        let mut engine = chunk_store::engine::dir_store(dir.path()).unwrap();
+        engine.clock = manual.clone();
+        let progress = Arc::clone(&engine.progress);
+        let content = Arc::new(chunk_store::ChunkStore::new(engine, metadata::refs::options()).unwrap());
+        Store { manual, content, progress, _dir: dir }
+    }
+
+    impl Store {
+        fn bump(&self, n: u64) {
+            self.progress.fetch_add(n, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn patience_stalls_at_exactly_the_limit_and_not_before() {
+        let st = store();
+        let mut p = Patience::start(&st.content, LIMIT, None);
+        st.manual.advance(LIMIT - NS);
+        assert_eq!(p.check(NO_PART), Verdict::Wait, "no stall before the limit");
+        st.manual.advance(NS);
+        assert_eq!(p.check(NO_PART), Verdict::Stalled, "the stall at exactly the limit");
+    }
+
+    /// Any change of the key starts the time again: the store count that
+    /// goes up, a part count that goes down, a part identity that goes down.
+    /// After each change the wait lasts a whole limit again.
+    #[test]
+    fn patience_restarts_on_any_change_also_a_smaller_count() {
+        let st = store();
+        let mut p = Patience::start(&st.content, LIMIT, None);
+        assert_eq!(p.check((2, 5)), Verdict::Wait);
+        let turn = |p: &mut Patience, part: (usize, u64), what: &str| {
+            st.manual.advance(LIMIT - NS);
+            assert_eq!(p.check(part), Verdict::Wait, "{what}: the check at the change");
+            st.manual.advance(LIMIT - NS);
+            assert_eq!(p.check(part), Verdict::Wait, "{what}: the time started again at the change");
+        };
+        st.bump(1);
+        turn(&mut p, (2, 5), "the store count goes up");
+        turn(&mut p, (2, 3), "the part count goes down (a new step token at a lower count)");
+        turn(&mut p, (1, 3), "the part identity goes down (another step token)");
+        st.manual.advance(NS);
+        assert_eq!(p.check((1, 3)), Verdict::Stalled, "no change for the whole limit");
+    }
+
+    /// The key is compared as a tuple: the part `(A, 5)` with the store
+    /// count `c`, then `(B, 0)` with `c + 5`. The sum of the counts is the
+    /// same; the tuple is not, so the time starts again.
+    #[test]
+    fn patience_key_is_a_tuple_not_a_sum() {
+        const A: usize = 7;
+        const B: usize = 9;
+        let st = store();
+        let mut p = Patience::start(&st.content, LIMIT, None);
+        assert_eq!(p.check((A, 5)), Verdict::Wait);
+        st.manual.advance(LIMIT - NS);
+        st.bump(5);
+        assert_eq!(p.check((B, 0)), Verdict::Wait, "the check at the change");
+        st.manual.advance(LIMIT - NS);
+        assert_eq!(p.check((B, 0)), Verdict::Wait, "the time started again at (B, 0) with c + 5");
+        st.manual.advance(NS);
+        assert_eq!(p.check((B, 0)), Verdict::Stalled);
+    }
+
+    /// The stop flag comes first: `Stopped` also when the deadline and the
+    /// stall limit have both passed, and the check moves no clock.
+    #[test]
+    fn patience_reads_the_stop_flag_first() {
+        let st = store();
+        let limit = Duration::from_secs(1);
+        let mut p = Patience::start(&st.content, limit, Deadline::after(st.manual.clone(), limit));
+        st.manual.advance(2 * limit);
+        st.content.stop_flag().stop_own();
+        let t = st.manual.now();
+        assert_eq!(p.check(NO_PART), Verdict::Stopped);
+        assert_eq!(st.manual.now(), t, "no clock advance");
+        assert_eq!(p.check((1, 1)), Verdict::Stopped, "also with a change of the key");
+    }
+
+    /// A deadline and a stall limit of 60 s from the same instant: at 60 s the
+    /// verdict is `Deadline` (the 67-04 rule: the deadline wins a tie).
+    #[test]
+    fn patience_deadline_wins_a_tie_with_the_stall() {
+        let st = store();
+        let mut p = Patience::start(&st.content, LIMIT, Deadline::after(st.manual.clone(), LIMIT));
+        st.manual.advance(LIMIT - NS);
+        assert_eq!(p.check(NO_PART), Verdict::Wait);
+        st.manual.advance(NS);
+        assert_eq!(p.check(NO_PART), Verdict::Deadline);
+    }
+
+    /// `left` is the earlier of the stall time left and the deadline.
+    #[test]
+    fn patience_left_is_the_earlier_of_stall_and_deadline() {
+        let st = store();
+        let near = Patience::start(&st.content, LIMIT, Deadline::after(st.manual.clone(), Duration::from_secs(10)));
+        let far = Patience::start(&st.content, LIMIT, Deadline::after(st.manual.clone(), Duration::from_secs(100)));
+        let none = Patience::start(&st.content, LIMIT, None);
+        assert_eq!(near.left(), Duration::from_secs(10), "the deadline is earlier");
+        assert_eq!(far.left(), LIMIT, "the stall is earlier");
+        assert_eq!(none.left(), LIMIT, "no deadline");
+        st.manual.advance(Duration::from_secs(4));
+        assert_eq!(near.left(), Duration::from_secs(6));
+        assert_eq!(far.left(), Duration::from_secs(56));
+    }
+
+    /// Each change of the key that a check sees ticks the pool watchdog
+    /// once; a check with no change does not. Off a pool a check does not
+    /// tick and does not fail.
+    #[test]
+    fn patience_ticks_the_pool_once_per_progress_change() {
+        let st = store();
+        let record = Arc::new(crate::pool::Progress::default());
+        crate::pool::with_current_progress(&record, || {
+            let mut p = Patience::start(&st.content, LIMIT, None);
+            assert_eq!(p.check(NO_PART), Verdict::Wait);
+            assert_eq!(record.read().0, 0, "no change: no tick");
+            st.bump(1);
+            p.check(NO_PART);
+            p.check((1, 0));
+            st.bump(2);
+            p.check((1, 0));
+            assert_eq!(record.read().0, 3, "three changes: three ticks");
+            p.check((1, 0));
+            p.check((1, 0));
+            assert_eq!(record.read().0, 3, "checks with no change: no more ticks");
+        });
+        let mut p = Patience::start(&st.content, LIMIT, None);
+        st.bump(1);
+        assert_eq!(p.check(NO_PART), Verdict::Wait, "off a pool: no tick and no failure");
+    }
+
+    /// A `pause_watch` that nothing cancels ends at the same virtual time as
+    /// a `sleep` of the clock of the same length.
+    #[test]
+    fn pause_watch_ends_at_the_same_virtual_time_as_a_clock_sleep() {
+        let d = Duration::from_millis(250);
+        let (step, bound) = (Duration::from_millis(1), Duration::from_secs(1));
+        let a = ManualClock::new();
+        let nap = SyncWait::default();
+        let cancelled = a.drive(step, bound, || pause_watch(&nap, a.as_ref(), d, &|| false));
+        let b = ManualClock::new();
+        b.drive(step, bound, || b.sleep(d));
+        assert!(!cancelled, "nothing cancelled the pause");
+        assert_eq!(a.now(), b.now(), "the pause and the sleep end at the same time");
+        assert_eq!(a.now(), d);
+    }
+
+    /// A thread in `pause_watch` ends at its cancel, with no clock advance.
+    #[test]
+    fn pause_watch_ends_on_cancel_with_no_clock_advance() {
+        let d = Duration::from_secs(10);
+        let manual = ManualClock::new();
+        let (nap, flag) = (SyncWait::default(), AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (got, at) = std::thread::scope(|s| {
+            let (nap, flag, manual) = (&nap, &flag, &manual);
+            s.spawn(move || tx.send(pause_watch(nap, manual.as_ref(), d, &|| flag.load(Ordering::SeqCst))).unwrap());
+            let start = std::time::Instant::now();
+            // real time: event poll: the pause waits on the manual clock
+            while manual.next_deadline() != Some(d) {
+                assert!(start.elapsed() < BOUND, "the pause does not wait on the manual clock");
+                std::thread::yield_now();
+            }
+            flag.store(true, Ordering::SeqCst);
+            let got = rx.recv_timeout(BOUND);
+            let at = manual.now();
+            if got.is_err() {
+                // The pause did not end: end it on the clock, so the scope ends.
+                manual.advance(d);
+            }
+            (got, at)
+        });
+        assert_eq!(got, Ok(true), "the pause ends at its cancel");
+        assert_eq!(at, Duration::ZERO, "no clock advance");
     }
 }
