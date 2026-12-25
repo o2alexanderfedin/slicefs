@@ -364,6 +364,13 @@ impl Filesystem for MountedFs {
 
     fn destroy(&mut self) {
         eprintln!("[{}][FUSE] destroy: ENTRY", ts());
+        // STALL-04: from here each wait on `Stall` of this mount ends at once.
+        // It is set before the pool drain and the park drain (not in
+        // `shutdown`, whose `is_shut_down` comes after both drains). Only the
+        // own part is set, so the other mounts of the store process go on.
+        // The final commit after the drains runs with the flag set; Phase 70
+        // decides how it waits.
+        self.fs.stop_flag().stop_own();
         // The reader has ended, so no new job comes. Run every queued job and
         // join the workers first: the destroy work assumes that no request
         // runs. The flusher still runs during the drain.
@@ -1446,6 +1453,42 @@ mod tests {
             "the job ran once, before the shutdown: (shut down, flusher running)"
         );
         assert!(fs.is_shut_down(), "destroy shut the file system down");
+    }
+
+    /// STALL-04: the entry of `destroy` sets the own stop flag of its mount,
+    /// before the pool drain and before `shutdown`. The process part stays
+    /// clear, so the other mounts of the store process go on.
+    #[test]
+    fn destroy_sets_the_stop_flag_before_the_drain() {
+        let dir = TempDir::new().unwrap();
+        let fs = make_fs(&dir);
+        assert!(!fs.stop_flag().is_set(), "the flag is clear before destroy");
+        // The pool is on a clock of its own, as in `destroy_drains_before_shutdown`.
+        let pool_clock = storage_engine::ManualClock::new();
+        let pool = Pool::with_clock(2, pool_clock.clone()).unwrap();
+        let mut mfs = MountedFs::new(Arc::clone(&fs), Some(pool));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (s, f) = (Arc::clone(&seen), Arc::clone(&fs));
+        // The job stays in flight until the test sees the drain wait for it.
+        mfs.run(0, move || {
+            // real time: watchdog: the job goes on by itself after 5 s; the test fails on the pair
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            s.lock().unwrap().push((f.stop_flag().is_set(), f.is_shut_down()));
+        });
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| Filesystem::destroy(&mut mfs));
+            let t = Instant::now();
+            while pool_clock.next_deadline().is_none() {
+                assert!(t.elapsed() < Duration::from_secs(5), "the drain of destroy did not start its wait");
+                std::thread::yield_now();
+            }
+            release_tx.send(()).unwrap();
+            h.join().unwrap();
+        });
+        assert_eq!(*seen.lock().unwrap(), vec![(true, false)], "the job in the drain saw: (flag set, not shut down)");
+        assert!(fs.is_shut_down(), "destroy shut the file system down");
+        assert!(!fs.stop_flag().for_store().is_set(), "destroy set the own part only, not the process part");
     }
 
     /// `destroy` runs every parked request to its end before it returns: the
