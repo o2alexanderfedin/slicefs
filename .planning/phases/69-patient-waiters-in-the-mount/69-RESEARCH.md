@@ -464,13 +464,15 @@ CI docs gates [CITED: .github/workflows/ci.yml:174-179]: `docs-check.py selftest
 | A9 | `Deadline::extend` acts on the effective deadline only; nested scopes exist only in tests. | Design 1 | A nested scope in production would give back an unextended outer deadline |
 | A10 | A real-FUSE slow-backend seam does not exist; the `SlowBackend` via `AppBuilder::backend` is a spike. | Tests | The "end to end" level may stay at the integration rig |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-1. **WAIT-03 scope vs Phase 71.** What we know: only `handle_flush`, the harness and one test call the two loops; commit calls neither. What is unclear: whether the verifier needs a production commit caller now. Recommendation: A5 (build typed `retry_busy`, wrap harness commit, test commit-shaped); put production commit and replay Write/Release in Phase 71 where the "outside the exclusive gate" design lives. Confirm with the owner when planning.
-2. **Deadline window.** `stall_limit` (recommended, A1) or keep a separate 120 s. Owner decision if a 60-120 s commit hold with no pack end is real.
-3. **`limits.md:282` now or Phase 73.** One-sentence edit now (recommended, it is false after this phase) or leave it all to DOC-02.
-4. **Event wake instead of a 1 s poll.** A notify on progress and stop would remove the poll; it needs the `Core.slot`/upload-end condvar of Phase 70. Not for this phase.
-5. **Typed busy error final shape** (`Retried<T>` / `GiveUp`) is research's reading of "typed busy error"; the roadmap text does not define it.
+All five are resolved in 69-CONTEXT.md "Planning decisions" (2026-12-25). They are reversible choices, which the owner delegates to the agent (memory: delegates reversible choices); each is reported to the owner.
+
+1. **WAIT-03 scope vs Phase 71.** What we know: only `handle_flush`, the harness and one test call the two loops; commit calls neither. What is unclear: whether the verifier needs a production commit caller now. Recommendation: A5 (build typed `retry_busy`, wrap harness commit, test commit-shaped); put production commit and replay Write/Release in Phase 71 where the "outside the exclusive gate" design lives. Confirm with the owner when planning. RESOLVED: Planning decision 1.
+2. **Deadline window.** `stall_limit` (recommended, A1) or keep a separate 120 s. Owner decision if a 60-120 s commit hold with no pack end is real. RESOLVED: Planning decision 2.
+3. **`limits.md:282` now or Phase 73.** One-sentence edit now (recommended, it is false after this phase) or leave it all to DOC-02. RESOLVED: Planning decision 3.
+4. **Event wake instead of a 1 s poll.** A notify on progress and stop would remove the poll; it needs the `Core.slot`/upload-end condvar of Phase 70. Not for this phase. RESOLVED: Planning decision 4.
+5. **Typed busy error final shape** (`Retried<T>` / `GiveUp`) is research's reading of "typed busy error"; the roadmap text does not define it. RESOLVED: Planning decision 5.
 
 ## Environment Availability
 
