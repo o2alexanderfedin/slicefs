@@ -1,0 +1,834 @@
+# Plan 69-02 mutation check (owner rule 2026-12-25)
+
+Each row: the tree under crates/ is clean; one break is applied; the named
+test runs alone (--exact); the output is below; the file is restored with
+git checkout. "RESULT Mn: red" is written only when the build worked, exactly
+one test ran, that test is FAILED with a panic, and the exit is not 0.
+Harness: a script in the session scratchpad (not in the repo).
+Base: 3fd34e64
+
+## M1: in wait_step, end the wait 120 s after it began, also with progress -> patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index e4bb5492..36fbee2a 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -725,7 +725,12 @@ impl CellGuard<'_> {
+         let _waiting = Waiting::enter(&ctl.step_waiters);
+         let stop = self.content.stop_flag();
+         let mut p = Patience::start(self.content, self.stall_limit, crate::request::deadline());
++        let began = clock.now();
+         while let Some(token) = self.stepping.clone() {
++            if clock.now().saturating_sub(began) >= Duration::from_secs(120) {
++                ctl.busy_sources.step_wait.fetch_add(1, Ordering::Relaxed);
++                return Err(libc::EIO);
++            }
+             let part = || (Arc::as_ptr(&token.progress) as usize, token.progress.load(Ordering::Relaxed));
+             match p.check(part()) {
+                 Verdict::Wait => {}
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress
+exit: 101
+
+```
+
+running 1 test
+test patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress ... FAILED
+
+failures:
+
+---- patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress stdout ----
+
+thread 'patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress' (81416098) panicked at crates/slicefs/src/patient_wait_tests.rs:388:5:
+the waiter got EIO at 177s, not 60s (+1s) after the last progress at 295s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 769 filtered out; finished in 0.28s
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.96s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M1: red
+
+## M2: Patience compares the sum of the part count and the store count -> request::tests::patience_key_is_a_tuple_not_a_sum (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index 7a2ead94..158e31b3 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -250,7 +250,7 @@ impl Patience {
+     /// element is compared; a sum would hide a change (a new step token at
+     /// 0 while the store count went up by the old token count).
+     fn differs(&self, part: (usize, u64), count: u64) -> bool {
+-        count != self.count || self.part.is_some_and(|seen| seen != part)
++        self.part.map_or(count != self.count, |seen| seen.1.wrapping_add(self.count) != part.1.wrapping_add(count))
+     }
+ 
+     /// One turn of the wait, with the part of the key of the wait
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact request::tests::patience_key_is_a_tuple_not_a_sum
+exit: 101
+
+```
+
+running 1 test
+test request::tests::patience_key_is_a_tuple_not_a_sum ... FAILED
+
+failures:
+
+---- request::tests::patience_key_is_a_tuple_not_a_sum stdout ----
+
+thread 'request::tests::patience_key_is_a_tuple_not_a_sum' (81417105) panicked at crates/slicefs/src/request.rs:577:9:
+assertion `left == right` failed: the time started again at (B, 0) with c + 5
+  left: Stalled
+ right: Wait
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    request::tests::patience_key_is_a_tuple_not_a_sum
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 769 filtered out; finished in 0.26s
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.81s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M2: red
+
+## M3: Patience sees a change only when the count (or the part) goes up -> request::tests::patience_restarts_on_any_change_also_a_smaller_count (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index 7a2ead94..bcdc2dff 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -250,7 +250,7 @@ impl Patience {
+     /// element is compared; a sum would hide a change (a new step token at
+     /// 0 while the store count went up by the old token count).
+     fn differs(&self, part: (usize, u64), count: u64) -> bool {
+-        count != self.count || self.part.is_some_and(|seen| seen != part)
++        count > self.count || self.part.is_some_and(|seen| part > seen)
+     }
+ 
+     /// One turn of the wait, with the part of the key of the wait
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact request::tests::patience_restarts_on_any_change_also_a_smaller_count
+exit: 101
+
+```
+
+running 1 test
+test request::tests::patience_restarts_on_any_change_also_a_smaller_count ... FAILED
+
+failures:
+
+---- request::tests::patience_restarts_on_any_change_also_a_smaller_count stdout ----
+
+thread 'request::tests::patience_restarts_on_any_change_also_a_smaller_count' (81417702) panicked at crates/slicefs/src/request.rs:551:13:
+assertion `left == right` failed: the part count goes down (a new step token at a lower count): the check at the change
+  left: Stalled
+ right: Wait
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    request::tests::patience_restarts_on_any_change_also_a_smaller_count
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 769 filtered out; finished in 0.26s
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 23.90s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M3: red
+
+## M4: remove crate::pool::tick() from Patience::check -> request::tests::patience_ticks_the_pool_once_per_progress_change (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index 7a2ead94..22e10f2b 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -265,7 +265,6 @@ impl Patience {
+         let count = self.content.progress();
+         if self.differs(part, count) {
+             self.epoch += 1;
+-            crate::pool::tick();
+         }
+         (self.part, self.count) = (Some(part), count);
+         let stalled = self.stall.observe(self.epoch, self.clock.now());
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact request::tests::patience_ticks_the_pool_once_per_progress_change
+exit: 101
+
+```
+
+running 1 test
+test request::tests::patience_ticks_the_pool_once_per_progress_change ... FAILED
+
+failures:
+
+---- request::tests::patience_ticks_the_pool_once_per_progress_change stdout ----
+
+thread 'request::tests::patience_ticks_the_pool_once_per_progress_change' (81418821) panicked at crates/slicefs/src/request.rs:639:13:
+assertion `left == right` failed: three changes: three ticks
+  left: 0
+ right: 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    request::tests::patience_ticks_the_pool_once_per_progress_change
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 769 filtered out; finished in 0.25s
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.24s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M4: red
+
+## M5: the cancel closure of wait_step does not read the stop flag -> patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index e4bb5492..a4e4df5e 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -742,7 +742,7 @@ impl CellGuard<'_> {
+             // The step ended, the time is up, or the key changed or the stop
+             // flag was set: the next turn sees which.
+             let left = p.left();
+-            self.unlocked(|| token.done.wait_on_until(&*clock, left, &|| stop.is_set() || p.changed(part())));
++            self.unlocked(|| token.done.wait_on_until(&*clock, left, &|| { let _ = &stop; p.changed(part()) }));
+         }
+         Ok(())
+     }
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once
+exit: 0
+
+```
+
+running 1 test
+test patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 769 filtered out; finished in 0.26s
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 23.36s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+```
+
+NOT RED M5: built=True ran_one=True failed_line=False panicked=False exit=0
+
+## M6: wait_on_until does not call cancel() -> sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance (-p chunk-store)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/chunk-store/src/sync.rs b/crates/chunk-store/src/sync.rs
+index 57327699..0978760e 100644
+--- a/crates/chunk-store/src/sync.rs
++++ b/crates/chunk-store/src/sync.rs
+@@ -800,9 +800,7 @@ impl SyncWait {
+             if *d {
+                 return WaitEnd::Done;
+             }
+-            if cancel() {
+-                return WaitEnd::Cancelled;
+-            }
++            let _ = cancel;
+             let left = until.saturating_sub(clock.now());
+             if left.is_zero() {
+                 return WaitEnd::TimedOut;
+```
+
+$ cargo test -p chunk-store --lib -- --test-threads=2 --exact sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance
+exit: 101
+
+```
+
+running 1 test
+test sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance ... FAILED
+
+failures:
+
+---- sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance stdout ----
+
+thread 'sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance' (81419853) panicked at crates/chunk-store/src/sync.rs:939:13:
+assertion `left == right` failed: the wait ends at the cancel
+  left: Err(Timeout)
+ right: Ok(Cancelled)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 81 filtered out; finished in 5.01s
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 18.44s
+     Running unittests src/lib.rs (target/debug/deps/chunk_store-cfb08273adb6103d)
+error: test failed, to rerun pass `-p chunk-store --lib`
+```
+
+RESULT M6: red
+
+## M5: the cancel closure of wait_step does not read the stop flag (run again after the test fix) -> patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index e4bb5492..a4e4df5e 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -742,7 +742,7 @@ impl CellGuard<'_> {
+             // The step ended, the time is up, or the key changed or the stop
+             // flag was set: the next turn sees which.
+             let left = p.left();
+-            self.unlocked(|| token.done.wait_on_until(&*clock, left, &|| stop.is_set() || p.changed(part())));
++            self.unlocked(|| token.done.wait_on_until(&*clock, left, &|| { let _ = &stop; p.changed(part()) }));
+         }
+         Ok(())
+     }
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once
+exit: 101
+
+```
+
+running 1 test
+test patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once ... FAILED
+
+failures:
+
+---- patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once stdout ----
+
+thread 'patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once' (81423865) panicked at crates/slicefs/src/patient_wait_tests.rs:719:26:
+the wait did not end at the stop: Timeout
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 769 filtered out; finished in 10.23s
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 23.55s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M5: red
+
+## M7: the Stopped exit of wait_step counts step_wait -> patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index e4bb5492..b9092163 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -729,7 +729,10 @@ impl CellGuard<'_> {
+             let part = || (Arc::as_ptr(&token.progress) as usize, token.progress.load(Ordering::Relaxed));
+             match p.check(part()) {
+                 Verdict::Wait => {}
+-                Verdict::Stopped => return Err(libc::EIO),
++                Verdict::Stopped => {
++                    ctl.busy_sources.step_wait.fetch_add(1, Ordering::Relaxed);
++                    return Err(libc::EIO);
++                }
+                 Verdict::Deadline => {
+                     ctl.busy_sources.request_deadline.fetch_add(1, Ordering::Relaxed);
+                     return Err(libc::EIO);
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once
+exit: 101
+
+```
+
+running 1 test
+test patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once ... FAILED
+
+failures:
+
+---- patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once stdout ----
+
+thread 'patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once' (81425641) panicked at crates/slicefs/src/patient_wait_tests.rs:721:9:
+assertion `left == right` failed: a stop counts nothing
+  left: BusySnapshot { slot_wait: 0, step_wait: 1, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 769 filtered out; finished in 0.27s
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.23s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M7: red
+
+## M8: delete fs.set_stall_limit(app.stall_limit()) in start_in -> mount::tests::the_stall_limit_of_the_config_reaches_the_file_system (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/mount.rs b/crates/slicefs/src/mount.rs
+index 35be4ab5..d058da27 100644
+--- a/crates/slicefs/src/mount.rs
++++ b/crates/slicefs/src/mount.rs
+@@ -1460,7 +1460,6 @@ pub(crate) fn start_in<A: MountServices>(
+     }
+ 
+     fs.set_dirty_config(&args.dirty);
+-    fs.set_stall_limit(app.stall_limit());
+ 
+     // The write log of a crash was replayed and committed before the switch
+     // (`recover_pending_log`), so the log of this mount is empty here. Not on a
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact mount::tests::the_stall_limit_of_the_config_reaches_the_file_system
+exit: 101
+
+```
+
+running 1 test
+01a2ac74-ad05-7ecc-834d-ef40f9307138
+test mount::tests::the_stall_limit_of_the_config_reaches_the_file_system ... FAILED
+
+failures:
+
+---- mount::tests::the_stall_limit_of_the_config_reaches_the_file_system stdout ----
+01a2ac74-ab6c-788a-b80d-e115092fca6c base
+Compression of new data: zstd default level (the engine has no setting for none).
+
+thread 'mount::tests::the_stall_limit_of_the_config_reaches_the_file_system' (81426231) panicked at crates/slicefs/src/mount.rs:2994:9:
+assertion `left == right` failed: the configured limit reaches the file system
+  left: 60s
+ right: 7s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    mount::tests::the_stall_limit_of_the_config_reaches_the_file_system
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 769 filtered out; finished in 1.31s
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 26.00s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M8: red
+
+## M9: delete the stop_own() line of Started::stop -> patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/mount.rs b/crates/slicefs/src/mount.rs
+index 35be4ab5..910a8f3c 100644
+--- a/crates/slicefs/src/mount.rs
++++ b/crates/slicefs/src/mount.rs
+@@ -1702,7 +1702,6 @@ impl Started {
+         // stop flag is set here: its waits end now. After a clean `destroy`
+         // the flag is already set (it is idempotent). Only the own part: the
+         // other mounts of the store process go on.
+-        fs.stop_flag().stop_own();
+         // A stop with no shutdown (a crash) joins the request thread here;
+         // after a clean unmount destroy() did it already. Then the flusher:
+         // after a clean unmount destroy() stopped it already; a second stop
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag
+exit: 101
+
+```
+
+running 1 test
+01a2ac75-30ea-73d2-8f0a-b93791fbbd58
+test patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag ... FAILED
+
+failures:
+
+---- patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag stdout ----
+01a2ac75-2f5e-7bd2-adbf-510f1de6fedb base
+
+thread 'patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag' (81426987) panicked at crates/slicefs/src/patient_wait_tests.rs:781:5:
+Started::stop with no destroy sets the own stop flag of the mount
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 769 filtered out; finished in 1.32s
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.63s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M9: red
+
+## M10: Patience::check tests the stall before the deadline -> request::tests::patience_deadline_wins_a_tie_with_the_stall (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index 7a2ead94..f8b92bf5 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -269,10 +269,10 @@ impl Patience {
+         }
+         (self.part, self.count) = (Some(part), count);
+         let stalled = self.stall.observe(self.epoch, self.clock.now());
+-        if self.deadline.as_ref().is_some_and(Deadline::passed) {
+-            Verdict::Deadline
+-        } else if stalled {
++        if stalled {
+             Verdict::Stalled
++        } else if self.deadline.as_ref().is_some_and(Deadline::passed) {
++            Verdict::Deadline
+         } else {
+             Verdict::Wait
+         }
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact request::tests::patience_deadline_wins_a_tie_with_the_stall
+exit: 101
+
+```
+
+running 1 test
+test request::tests::patience_deadline_wins_a_tie_with_the_stall ... FAILED
+
+failures:
+
+---- request::tests::patience_deadline_wins_a_tie_with_the_stall stdout ----
+
+thread 'request::tests::patience_deadline_wins_a_tie_with_the_stall' (81427655) panicked at crates/slicefs/src/request.rs:606:9:
+assertion `left == right` failed
+  left: Stalled
+ right: Deadline
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    request::tests::patience_deadline_wins_a_tie_with_the_stall
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 769 filtered out; finished in 0.31s
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.90s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M10: red
