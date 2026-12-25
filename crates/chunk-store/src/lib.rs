@@ -127,8 +127,7 @@ pub fn clear_store_busy() {
 /// `String` (as in a commit). Each `timed_out` on the thread sets the mark,
 /// also when the code that got the error handled it and went on. An error of
 /// this kind that was not marked before is now seen as busy by the retry
-/// loops that exist. This is accepted: the retries keep their own limits, so
-/// they do not wait longer.
+/// loops that exist. This is accepted: each retry loop keeps its own limits.
 pub fn take_store_busy() -> bool {
     STORE_BUSY.with(|b| b.replace(false))
 }
