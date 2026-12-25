@@ -1,0 +1,62 @@
+# #839: gates of the gate wait that sleeps until an event
+
+Head: fd96e8fa (the fix e655108f, its doc d0f4dbef and the test changes 168688b0, 7a86d581, fd96e8fa).
+Machine: macOS 26.2, 32 CPUs. The Linux suite ran in Docker (OrbStack) at the same time as some macOS gates, so the load was high (up to 186).
+
+## cargo test -p slicefs --lib (timeout 1500 s); HEAD fd96e8fa; load at start:  51.81 78.55 83.72 
+test result: ok. 809 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 218.87s
+exit 0; wall 274 s; load at end:  45.98 57.11 72.47 
+
+## cargo test -p chunk-store and cargo test -p storage-engine (timeout 1500 s each; storage-engine is touched: ManualClock::stops)
+
+## cargo test -p chunk-store (timeout 1500 s); load at start:  145.50 100.33 70.41 
+exit 0; wall 148 s
+## cargo test -p storage-engine (timeout 1500 s); load at start:  186.14 134.57 88.94 
+exit 0; wall 524 s
+chunk-store: every test binary ok (82 lib tests and the integration binaries; 0 failed)
+storage-engine: every test binary ok (157 lib tests and the integration binaries; 0 failed)
+
+## MODEL_CRATES=slicefs RUST_STABLE=stable scripts/safety/model.sh (timeout 580 s)
+
+MODEL bound=3
+test filesystem::loom_tests::loom_gate_bounded_read_wakes_at_the_end_of_an_exclusive_hold ... ok
+test filesystem::loom_tests::loom_gate_bounded_read_gives_up_or_gets_in ... ok
+test retry::loom_tests::loom_retry_one_inode_keeps_order ... ok
+test filesystem::loom_tests::loom_throttle_writer_leaves_after_a_pass_frees ... ok
+test retry::loom_tests::loom_retry_park_races_close_and_drain ... ok
+test filesystem::loom_tests::loom_gate_commit_excludes_requests ... ok
+test filesystem::loom_tests::loom_a_kick_from_before_an_empty_pass_makes_no_third_pass ... ok
+test pool::loom_tests::loom_pool_drop_without_drain_runs_the_job ... ok
+test pool::loom_tests::loom_pool_one_worker_full_queue_all_orders ... ok
+test retry::loom_tests::loom_retry_two_parkers_two_inodes ... ok
+test pool::loom_tests::loom_pool_two_workers_two_jobs_drain ... ok
+test filesystem::loom_tests::loom_throttle_stop_wakes_two_writers ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 768 filtered out; finished in 19.91s
+MODEL crate=slicefs passed=12
+MODEL ok
+exit 0
+(chunk-store models not run: chunk-store/src/sync.rs is not touched; SyncWait is not used by the new wait.)
+
+## RUST_STABLE=stable scripts/safety/clippy.sh (timeout 170 s)
+
+CLIPPY os=Darwin toolchain=stable result=ok
+UNSAFE files=38 tokens=184 result=ok
+exit 0 (only the warnings of the vendored fuser and the unused workspace dependencies, as before)
+
+## bash scripts/time-inventory.sh --gate
+
+total	prod=54	test=239	out-of-scope=73	bench=25	clock=14	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=42	event-wait=146	watchdog=41	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+exit 0 (prod 53 -> 54: the condvar wait of GateWake::wait, classified as a clock wait)
+
+## python3 -I scripts/docs-check.py pages docs/design/request-handling.md
+
+pages: ok
+exit 0
+
+## SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh test (Linux in Docker, timeout 3000 s)
+
+HEAD fd96e8fa, clean tree. Sum of the 218 "test result" lines:
+passed 3586, failed 0, ignored 33
+slicefs lib on Linux: test result: ok. 793 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 56.61s
+(793, not 809 as on macOS: some tests and modules of slicefs have cfg(target_os = "macos"); the g839 tests have no platform gate. The std RwLock on Linux is the futex one; the commit test, which needs a queued writer to block new readers, passed on it.)
+exit 0; wall 1371 s

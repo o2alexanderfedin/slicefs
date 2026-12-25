@@ -1,0 +1,353 @@
+# #839: mutation check of the gate wait that sleeps until an event
+
+Each row: one break is applied to a clean source file; the named tests run
+together (--exact, under timeout 500); the output is below; the file is
+restored with git checkout. "RESULT GWn: red" is written only when the
+exit is not 0 and at least one named test is FAILED (the line "failed: k of
+n" tells how many of the named tests failed).
+Harness: a script in the session scratchpad (not in the repo).
+Base: the fix e655108f and its doc (d0f4dbef), with the test changes below.
+
+A first run of GW1 on d0f4dbef found a masked test: the commit test passed
+with no wake at the end of the hold, because the rest of the commit makes
+store progress, and that progress woke the request. The commit test now
+holds the commit at Pause::CommitGateReleased until the request has its
+result (168688b0): rows GW1, GW2, GW4 and GW5 are from that base.
+A first run of GW3 and GW6 on 168688b0 found two more test gaps: GW3 was
+red for a wrong reason (the inline commit of the break does not count as
+an exclusive waiter, and the test waited for that count), and GW6
+survived (the race that it opens is short). 7a86d581 makes the commit
+test wait only for a writer that blocks new readers, and adds
+g839_the_end_of_an_exclusive_hold_tells_the_clock_that_its_waiter_runs.
+Rows GW3, GW6 and GW7 are from 7a86d581.
+IDs: GW1-GW7 (new prefix; no ID of Phase 69 is used again). GW7 is a loom
+break: it runs the loom models (scripts/safety/model.sh), not cargo test.
+
+
+## GW1: the end of an exclusive hold does not wake the waiters (GateEnd::drop does nothing)
+
+Tests: patient_wait_tests::g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move, patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end, patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 58d4fe4d..d260b332 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -2708,7 +2708,7 @@ struct GateEnd<'a>(&'a GateWake);
+ 
+ impl Drop for GateEnd<'_> {
+     fn drop(&mut self) {
+-        self.0.end();
++        let _ = self.0;
+     }
+ }
+ 
+```
+
+Output (build and libtest lines cut):
+
+```
+running 3 tests
+test patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end ... FAILED
+test patient_wait_tests::g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move ... FAILED
+test patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move ... FAILED
+thread 'patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end' (87112265) panicked at crates/slicefs/src/patient_wait_tests.rs:863:5:
+assertion `left == right` failed: the gate wait ended at 172s, not when the holder let go at 130s
+  left: 172s
+ right: 130s
+thread 'patient_wait_tests::g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move' (87112264) panicked at crates/slicefs/src/patient_wait_tests.rs:996:5:
+assertion `left == right` failed: the gate wait must end when the holder lets go, with no move of the clock
+  left: Err(Timeout)
+ right: Ok(Ok(()))
+thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (87112263) panicked at crates/slicefs/src/patient_wait_tests.rs:1040:5:
+assertion `left == right` failed: the gate wait must end when the commit lets go of the gate, with no move of the clock
+  left: Err(Timeout)
+ right: Ok(Ok(()))
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 805 filtered out; finished in 10.76s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+failed: 3 of 3 named tests
+RESULT GW1: red
+
+## GW2: store progress does not end the sleep (the cancel reads only the stop flag)
+
+Tests: patient_wait_tests::g839_store_progress_wakes_the_gate_wait_with_no_clock_move, patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 58d4fe4d..b4196917 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -2513,7 +2513,7 @@ impl SliceFsFilesystem {
+                 // Until an exclusive hold ends after `seen`, the store makes
+                 // progress, the stop flag is set, or the stall limit or the
+                 // deadline comes (`left`): the next turn sees which.
+-                self.gate_wake.wait(seen, &**p.clock(), p.left(), &|| p.stopped() || p.changed(NO_PART), &mut track);
++                self.gate_wake.wait(seen, &**p.clock(), p.left(), &|| p.stopped(), &mut track);
+                 true
+             };
+             hold_shared_until(&self.commit_gate, &self.gate_wake, Some(&mut turn))
+```
+
+Output (build and libtest lines cut):
+
+```
+running 2 tests
+test patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last ... FAILED
+test patient_wait_tests::g839_store_progress_wakes_the_gate_wait_with_no_clock_move ... FAILED
+thread 'the script of the test' (87119073) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: the gate waiter starts its stall again at the progress
+the gate wait took 10.00343842s of real time for 120s of the clock
+thread 'patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last' (87119070) panicked at crates/slicefs/src/patient_wait_tests.rs:209:23:
+thread 'patient_wait_tests::g839_store_progress_wakes_the_gate_wait_with_no_clock_move' (87119069) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: the gate wait sees the progress at 30 s with no move of the clock and waits until 90 s
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 806 filtered out; finished in 10.40s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+failed: 2 of 2 named tests
+RESULT GW2: red
+
+## GW4: the sleep is cut to 10 ms again (a poll: one clock stop for each pause)
+
+Tests: patient_wait_tests::g839_the_gate_wait_costs_a_few_clock_stops_for_each_event
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 58d4fe4d..ad54bbd9 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -2513,7 +2513,7 @@ impl SliceFsFilesystem {
+                 // Until an exclusive hold ends after `seen`, the store makes
+                 // progress, the stop flag is set, or the stall limit or the
+                 // deadline comes (`left`): the next turn sees which.
+-                self.gate_wake.wait(seen, &**p.clock(), p.left(), &|| p.stopped() || p.changed(NO_PART), &mut track);
++                self.gate_wake.wait(seen, &**p.clock(), p.left().min(Duration::from_millis(10)), &|| p.stopped() || p.changed(NO_PART), &mut track);
+                 true
+             };
+             hold_shared_until(&self.commit_gate, &self.gate_wake, Some(&mut turn))
+```
+
+Output (build and libtest lines cut):
+
+```
+running 1 test
+test patient_wait_tests::g839_the_gate_wait_costs_a_few_clock_stops_for_each_event ... FAILED
+the gate wait cost 35501 clock stops for 6 events and ended at 355s
+thread 'patient_wait_tests::g839_the_gate_wait_costs_a_few_clock_stops_for_each_event' (87120512) panicked at crates/slicefs/src/patient_wait_tests.rs:956:5:
+the gate wait cost 35501 clock stops for 6 events (it ended at 355s): it must sleep until an event, not pause
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 807 filtered out; finished in 1.10s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+failed: 1 of 1 named tests
+RESULT GW4: red
+
+## GW5: the sleep ignores the stall limit and the deadline (a limit of one hour)
+
+Tests: patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last, patient_wait_tests::g839_the_gate_wait_costs_a_few_clock_stops_for_each_event
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 58d4fe4d..ec625b11 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -2513,7 +2513,7 @@ impl SliceFsFilesystem {
+                 // Until an exclusive hold ends after `seen`, the store makes
+                 // progress, the stop flag is set, or the stall limit or the
+                 // deadline comes (`left`): the next turn sees which.
+-                self.gate_wake.wait(seen, &**p.clock(), p.left(), &|| p.stopped() || p.changed(NO_PART), &mut track);
++                self.gate_wake.wait(seen, &**p.clock(), Duration::from_secs(3600), &|| p.stopped() || p.changed(NO_PART), &mut track);
+                 true
+             };
+             hold_shared_until(&self.commit_gate, &self.gate_wake, Some(&mut turn))
+```
+
+Output (build and libtest lines cut):
+
+```
+running 2 tests
+test patient_wait_tests::g839_the_gate_wait_costs_a_few_clock_stops_for_each_event ... FAILED
+test patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last ... FAILED
+thread 'patient_wait_tests::g839_the_gate_wait_costs_a_few_clock_stops_for_each_event' (87122313) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+ManualClock::drive: the closure still waits after the limit of 415s of virtual time (now 420s)
+thread 'the script of the test' (87122319) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: the gate waiter starts its stall again at the progress
+thread 'patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last' (87122314) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+ManualClock::drive: the closure still waits after the limit of 415s of virtual time (now 415s)
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 806 filtered out; finished in 10.28s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+failed: 2 of 2 named tests
+RESULT GW5: red
+
+
+## GW3: the commit takes the gate with its old inline code (no wake at its end)
+
+Tests: patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/commit_timer.rs b/crates/slicefs/src/commit_timer.rs
+index ab60e83f..807bfc79 100644
+--- a/crates/slicefs/src/commit_timer.rs
++++ b/crates/slicefs/src/commit_timer.rs
+@@ -111,8 +111,8 @@ fn commit(
+     // test hook sees the queued commit), and at the end of the hold (also at
+     // the return below) the wake of the requests that wait for the gate
+     // (#839).
+-    debug_assert!(std::ptr::eq(gate, &*fs.commit_gate()), "a commit takes the commit gate of its own file system");
+-    let all = fs.gate_exclusive();
++    let _rank = chunk_store::sync::rank::enter(chunk_store::sync::Rank::Gate);
++    let all = gate.write().unwrap_or_else(|e| e.into_inner());
+     if fs.is_shut_down() {
+         return Ok(None);
+     }
+```
+
+Output (build and libtest lines cut):
+
+```
+running 1 test
+test patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move ... FAILED
+thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (87154561) panicked at crates/slicefs/src/patient_wait_tests.rs:1060:5:
+assertion `left == right` failed: the gate wait must end when the commit lets go of the gate, with no move of the clock
+  left: Err(Timeout)
+ right: Ok(Ok(()))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 808 filtered out; finished in 10.38s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+failed: 1 of 1 named tests
+RESULT GW3: red
+
+## GW6: the end does not mark the tracks of the waiters as running before the notify (the space_freed lesson)
+
+Tests: patient_wait_tests::g839_the_end_of_an_exclusive_hold_tells_the_clock_that_its_waiter_runs, patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 58d4fe4d..16a182b6 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -2762,7 +2762,7 @@ impl GateWake {
+         *ends = ends.wrapping_add(1);
+         let tracks = self.tracks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+         for t in tracks.iter().filter_map(std::sync::Weak::upgrade) {
+-            t.runs();
++            let _ = t;
+         }
+         drop(tracks);
+         drop(ends);
+```
+
+Output (build and libtest lines cut):
+
+```
+running 2 tests
+test patient_wait_tests::g839_the_end_of_an_exclusive_hold_tells_the_clock_that_its_waiter_runs ... FAILED
+test patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end ... ok
+thread 'patient_wait_tests::g839_the_end_of_an_exclusive_hold_tells_the_clock_that_its_waiter_runs' (87158364) panicked at crates/slicefs/src/patient_wait_tests.rs:1018:5:
+assertion `left == right` failed: at the end of the hold the clock must know that the waiter runs
+  left: Some(60s)
+ right: None
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 807 filtered out; finished in 0.62s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+failed: 1 of 2 named tests
+RESULT GW6: red
+GW6 repeat: red in 16 of 20 runs
+(The GW6 break was applied again, the test binary was built once, and the
+new test ran alone 20 times. In the runs that pass, the woken waiter ran
+before the holder thread read the clock, and the waiter made the change
+itself. On the fix the test cannot fail: the end marks the track under
+the lock of the count, before the notify.)
+
+## GW7: a waiter reads the count of ended holds after its ask, not before (a lost wake)
+
+Model: filesystem::loom_tests::loom_gate_bounded_read_wakes_at_the_end_of_an_exclusive_hold (M3c), run by
+MODEL_CRATES=slicefs RUST_STABLE=stable scripts/safety/model.sh (bound 3, timeout 580).
+
+First run, on the M3c of e655108f (the reader asks at any time): the model PASSED with this break,
+and also with the GW1 break (no wake at all). LOOM_LOG=info showed 5 schedules and no failed ask.
+fd96e8fa makes the reader ask only after the writer has the gate: 36 schedules; the GW1 break then
+gives "deadlock; threads = [(Id(0), Blocked(Location(None))), (Id(1), Terminated)]".
+The run below is on fd96e8fa.
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 388868ab..da3e0472 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -2669,10 +2669,10 @@ pub(crate) fn hold_shared_until<'a>(gate: &'a raw::RwLock<()>, wake: &GateWake,
+         return Some(GateGuard { _hold: GateHold::Shared { _g: g }, _rank: rank });
+     }
+     loop {
+-        let seen = wake.ends();
+         if let Some(g) = try_shared(gate) {
+             return Some(GateGuard { _hold: GateHold::Shared { _g: g }, _rank: rank });
+         }
++        let seen = wake.ends();
+         if !turn(seen) {
+             drop(rank);
+             return None;
+```
+
+Output (build lines cut):
+
+```
+MODEL bound=3
+test filesystem::loom_tests::loom_gate_bounded_read_wakes_at_the_end_of_an_exclusive_hold ... FAILED
+test filesystem::loom_tests::loom_gate_bounded_read_gives_up_or_gets_in ... ok
+test retry::loom_tests::loom_retry_one_inode_keeps_order ... ok
+test filesystem::loom_tests::loom_throttle_writer_leaves_after_a_pass_frees ... ok
+test retry::loom_tests::loom_retry_park_races_close_and_drain ... ok
+test filesystem::loom_tests::loom_gate_commit_excludes_requests ... ok
+test filesystem::loom_tests::loom_a_kick_from_before_an_empty_pass_makes_no_third_pass ... ok
+test pool::loom_tests::loom_pool_drop_without_drain_runs_the_job ... ok
+test pool::loom_tests::loom_pool_one_worker_full_queue_all_orders ... ok
+test retry::loom_tests::loom_retry_two_parkers_two_inodes ... ok
+test pool::loom_tests::loom_pool_two_workers_two_jobs_drain ... ok
+test filesystem::loom_tests::loom_throttle_stop_wakes_two_writers ... ok
+thread 'filesystem::loom_tests::loom_gate_bounded_read_wakes_at_the_end_of_an_exclusive_hold' (87201851) panicked at /Users/alexanderfedin/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/loom-0.7.3/src/rt/execution.rs:215:13:
+deadlock; threads = [(Id(0), Blocked(Location(None))), (Id(1), Terminated)]
+test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 768 filtered out; finished in 17.10s
+MODEL FAILED crate=slicefs: cargo exit 101
+```
+
+exit 1 (model.sh)
+RESULT GW7: red
+
+## Table
+
+| ID | Break | Killed by | Result |
+|----|-------|-----------|--------|
+| GW1 | the end of an exclusive hold wakes nobody | g839 hold-end test (Timeout), i02 gate (ended at 172 s, not 130 s), g839 commit test (Timeout) | red, 3 of 3 |
+| GW2 | store progress does not end the sleep | g839 progress test, w02 gate (seen_rounds: no event) | red, 2 of 2 |
+| GW3 | the commit takes the gate with its old inline code (no wake) | g839 commit test (Timeout) | red, 1 of 1 |
+| GW4 | the sleep is cut to 10 ms again (a poll) | g839 stop-count test (35501 stops for 6 events) | red, 1 of 1 |
+| GW5 | the sleep ignores the stall limit and the deadline | w02 gate (no event / drive limit), g839 stop-count test (drive limit 415 s) | red, 2 of 2 |
+| GW6 | no runs() on the waiter tracks before the notify | g839 tells-the-clock test (Some(60s)); i02 gate passed | red, 1 of 2; 16 of 20 runs |
+| GW7 | the count is read after the ask (lost wake) | loom M3c (deadlock) | red |
