@@ -113,6 +113,8 @@ struct State {
     /// Set when a `drive` fails: each wait of the clock panics with it, so
     /// the closure of `drive` does not wait on.
     failed: Option<String>,
+    /// The stops of `advance` so far (see [`ManualClock::stops`]).
+    stops: u64,
 }
 
 impl State {
@@ -274,6 +276,15 @@ impl ManualClock {
         )
     }
 
+    /// The number of stops of `advance` since the clock was made. Each step
+    /// of `advance` to the next deadline on its way, or to its target, is one
+    /// stop, with one settle. A test of a wait reads it: the real time of a
+    /// test on this clock grows with the stops, so a wait must cost a stop
+    /// for each event that it waits for, not one for each short pause (#839).
+    pub fn stops(&self) -> u64 {
+        self.lock().stops
+    }
+
     /// The least deadline after `now` that a thread waits for (in `sleep`, in a
     /// wait of slices, or as a tracked loop), if there is one.
     pub fn next_deadline(&self) -> Option<Duration> {
@@ -294,6 +305,7 @@ impl ManualClock {
         let target = st.now.saturating_add(d);
         while st.now < target {
             st.now = st.next_stop(target);
+            st.stops += 1;
             self.due.notify_all();
             // A loop that waits on a condvar of its own does not see the
             // clock move until its slice ends: wake it now. With no lock of
@@ -665,6 +677,24 @@ mod tests {
         let at = rx.recv_timeout(LIMIT).expect("the sleeper did not wake");
         assert_eq!(at, Duration::from_secs(1));
         assert_eq!(c.sleepers(), 0);
+    }
+
+    /// `stops` counts one stop for each deadline on the way of an `advance`
+    /// and one for its target; an advance of zero makes no stop.
+    #[test]
+    fn stops_counts_each_deadline_on_the_way_and_the_target() {
+        let c = ManualClock::new();
+        c.advance(Duration::ZERO);
+        assert_eq!(c.stops(), 0, "an advance of zero makes no stop");
+        c.advance(Duration::from_secs(1));
+        assert_eq!(c.stops(), 1, "no deadline: one stop at the target");
+        let (tx, rx) = mpsc::channel();
+        sleeper(&c, Duration::from_secs(3), tx.clone());
+        sleeper(&c, Duration::from_secs(1), tx);
+        c.advance(Duration::from_secs(5));
+        rx.recv_timeout(LIMIT).expect("the first sleeper did not wake");
+        rx.recv_timeout(LIMIT).expect("the second sleeper did not wake");
+        assert_eq!(c.stops(), 4, "stops at 2 s and 4 s (the two deadlines) and at 6 s (the target)");
     }
 
     #[test]
