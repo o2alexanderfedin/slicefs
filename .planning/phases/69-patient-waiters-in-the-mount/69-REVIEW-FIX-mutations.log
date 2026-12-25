@@ -1366,3 +1366,60 @@ error: test failed, to rerun pass `-p slicefs --lib`
 
 file restored byte for byte: True
 RESULT RF12: red
+
+## RF13: IN-03: extend moves a deadline with no length (no early return)
+
+Break:
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index 97e6087c..3913fe03 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -127,7 +127,8 @@ impl Deadline {
+ 
+     /// Move the deadline to `limit` after `now` (a time on its clock): a
+     /// wait of the request saw progress at `now`. It never moves back, and
+-    /// every clone sees the new time.
++    /// every clone sees the new time. A deadline with no length
++    /// ([`Deadline::at`]) does not move.
+     pub fn extend(&self, now: Duration) {
+         let to = now.checked_add(self.limit).and_then(nanos).unwrap_or(u64::MAX);
+         self.at.fetch_max(to, Ordering::AcqRel);
+@@ -596,7 +597,8 @@ mod tests {
+     }
+ 
+     /// A deadline at a time (a test deadline that has passed) has no
+-    /// length: it stays passed after an `extend`.
++    /// length: it stays passed after an `extend`, and its time does not move
++    /// (review IN-03).
+     #[test]
+     fn a_passed_test_deadline_stays_passed_after_extend() {
+         let clock = ManualClock::new();
+@@ -606,6 +608,7 @@ mod tests {
+         d.extend(clock.now());
+         assert!(d.passed(), "a deadline with no length stays passed");
+         assert_eq!(d.remaining(), Duration::ZERO);
++        assert_eq!(d.time(), Duration::ZERO, "an extend does not move a deadline with no length");
+     }
+ 
+     /// A change of the store progress that a check sees gives the deadline a
+```
+
+$ cargo test -p slicefs --lib -- --exact request::tests::a_passed_test_deadline_stays_passed_after_extend
+exit: 101 (32 s)
+
+```
+running 1 test
+test request::tests::a_passed_test_deadline_stays_passed_after_extend ... FAILED
+---- request::tests::a_passed_test_deadline_stays_passed_after_extend stdout ----
+thread 'request::tests::a_passed_test_deadline_stays_passed_after_extend' (84316900) panicked at crates/slicefs/src/request.rs:611:9:
+assertion `left == right` failed: an extend does not move a deadline with no length
+  left: 5s
+ right: 0ns
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 797 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+file restored byte for byte: True
+RESULT RF13: red

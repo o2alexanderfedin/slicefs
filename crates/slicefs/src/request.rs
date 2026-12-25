@@ -127,8 +127,12 @@ impl Deadline {
 
     /// Move the deadline to `limit` after `now` (a time on its clock): a
     /// wait of the request saw progress at `now`. It never moves back, and
-    /// every clone sees the new time.
+    /// every clone sees the new time. A deadline with no length
+    /// ([`Deadline::at`]) does not move.
     pub fn extend(&self, now: Duration) {
+        if self.limit.is_zero() {
+            return;
+        }
         let to = now.checked_add(self.limit).and_then(nanos).unwrap_or(u64::MAX);
         self.at.fetch_max(to, Ordering::AcqRel);
     }
@@ -596,7 +600,8 @@ mod tests {
     }
 
     /// A deadline at a time (a test deadline that has passed) has no
-    /// length: it stays passed after an `extend`.
+    /// length: it stays passed after an `extend`, and its time does not move
+    /// (review IN-03).
     #[test]
     fn a_passed_test_deadline_stays_passed_after_extend() {
         let clock = ManualClock::new();
@@ -606,6 +611,7 @@ mod tests {
         d.extend(clock.now());
         assert!(d.passed(), "a deadline with no length stays passed");
         assert_eq!(d.remaining(), Duration::ZERO);
+        assert_eq!(d.time(), Duration::ZERO, "an extend does not move a deadline with no length");
     }
 
     /// A change of the store progress that a check sees gives the deadline a
