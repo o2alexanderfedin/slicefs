@@ -308,10 +308,12 @@ Options:
 
       --stall-limit <SECONDS>
           The stall limit of the store process, in whole seconds. The range is 1 to 66. The default
-          is 60. A wait for the store ends with an error when no pack upload ends for this time. The
-          maximum is 66 because the pool watchdog needs `SUBMIT_WAIT > 3 x stall_limit`.
-          `SUBMIT_WAIT` is 200 s. This is an option of the whole store. The key `mount.stall_limit`
-          or the variable `SLICEFS_MOUNT_STALL_LIMIT` also sets it
+          is 60. In this release, no wait uses this value: SliceFS checks it and compares it between
+          mounts. A later release uses it as the time with no store progress. After this time, a
+          wait for the store ends with an error. The maximum is 66 because the pool watchdog needs
+          `SUBMIT_WAIT > 3 x stall_limit`. `SUBMIT_WAIT` is 200 s. This is an option of the whole
+          store. A later mount with a different value is refused. The key `mount.stall_limit` or the
+          variable `SLICEFS_MOUNT_STALL_LIMIT` also sets it
 
       --root <REF>
           The ref to mount: a branch mounts writable, a tag or a pin read-only (a write gives
