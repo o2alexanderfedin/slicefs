@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 69
 current_phase_name: Patient waiters in the mount
 status: planning
-stopped_at: Completed 69-01-PLAN.md
-last_updated: "2026-12-25T08:29:27.378Z"
+stopped_at: Completed 69-02-PLAN.md
+last_updated: "2026-12-25T09:18:06.962Z"
 last_activity: 2026-12-24
 last_activity_desc: Phase 68 complete, transitioned to Phase 69
-state_head: 7db8b6d71fb281bcc6071a4f78e1efcaaf999119
+state_head: 6158c7bd291c0ed2e531d1c1f162d6b970a2db58
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 15
-  completed_plans: 10
+  completed_plans: 11
   percent: 14
 ---
 
@@ -145,6 +145,7 @@ Last activity: 2026-12-24 — Phase 68 complete, transitioned to Phase 69
 | Phase 64 P02 | about 2 h | 3 tasks | 7 files |
 | Phase 64 P03 | 25 min | 3 tasks | 10 files |
 | Phase 69 P01 | 48min | 4 tasks | 7 files |
+| Phase 69 P02 | 34min | 4 tasks | 15 files |
 
 ## Accumulated Context
 
@@ -310,6 +311,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 66]: 66-01: SnapFile PageCache is LRU with its own slab list in snap_file.rs (not shared with index::PageCache); a second put of a kept offset replaces the page and counts its bytes once
 - [Phase 69]: 69-01: the SlowBackend seam through AppBuilder::backend + mount::start works (SEAM OK); the end-to-end level of Phase 69 is three e2e tests in patient_wait_tests.rs
 - [Phase 69]: 69-01: integration busy rounds are real upload ends; each round starts after a busy attempt and fills the open pack to the cap
+- [Phase 69]: 69-02: Patience feeds a local epoch (+1 per key change of (part, store count), compared element by element) to Stall::observe; the first check adopts the part with no change
+- [Phase 69]: 69-02: stall_limit reaches each fs through HostPlaces::stall_limit (DI), no StartArgs field; RecoverOpts carries it for the replay
+- [Phase 69]: 69-02: stop tests stop a waiter only when its slice deadline is on the clock (blocked), never at its entry (found by mutation M5)
 
 ### Pending Todos
 
@@ -404,8 +408,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-25T08:29:27.037Z
-Stopped at: Completed 69-01-PLAN.md
+Last session: 2026-12-25T09:18:06.536Z
+Stopped at: Completed 69-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
