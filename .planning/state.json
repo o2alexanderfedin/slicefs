@@ -16,12 +16,12 @@
     {
       "number": "69",
       "name": "Patient waiters in the mount",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "70",
       "name": "Engine slot wait (#734)",
-      "status": "pending"
+      "status": "in_progress"
     },
     {
       "number": "71",
@@ -41,8 +41,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step (plan phase 69)",
-    "reason": "Phase 3 of 7 — needs a plan"
+    "label": "Advance to the next step (plan phase 70)",
+    "reason": "Phase 4 of 7 — needs a plan"
   },
-  "updated_at": "2026-12-25T03:20:42.780Z"
+  "updated_at": "2026-12-25T23:38:54.410Z"
 }

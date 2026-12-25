@@ -2,14 +2,14 @@
 gsd_state_version: "1.0"
 milestone: v2.10
 milestone_name: Writes do not fail under load
-current_phase: 69
-current_phase_name: Patient waiters in the mount
+current_phase: 70
+current_phase_name: "Engine slot wait (#734)"
 status: planning
-stopped_at: Completed 69-06-PLAN.md
-last_updated: "2026-12-25T14:26:49.773Z"
-last_activity: 2026-12-24
-last_activity_desc: Phase 68 complete, transitioned to Phase 69
-state_head: d91ef026edf3e032bd175a1727abd5c19f50177a
+stopped_at: Phase 69 complete, ready to plan Phase 70
+last_updated: "2026-12-25T23:38:54.343Z"
+last_activity: 2026-12-25
+last_activity_desc: Phase 69 complete, transitioned to Phase 70
+state_head: 39e45f1ecdb4b55f078861793d866d925a227270
 progress:
   total_phases: 7
   completed_phases: 1
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase: 69 — Patient waiters in the mount
+Phase: 70 — Engine slot wait (#734)
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-24 — Phase 68 complete, transitioned to Phase 69
+Last activity: 2026-12-25 — Phase 69 complete, transitioned to Phase 70
 
 
 ## Performance Metrics
@@ -423,7 +423,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-25T14:26:49.315Z
-Stopped at: Completed 69-06-PLAN.md
+Stopped at: Phase 69 complete, ready to plan Phase 70
 Resume file: None
 
 ## Operator Next Steps
