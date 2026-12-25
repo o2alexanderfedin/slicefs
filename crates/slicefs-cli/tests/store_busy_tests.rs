@@ -545,6 +545,39 @@ fn a_busy_manifest_page_put_installs_no_zero_digest() {
     read_back("after the commit");
 }
 
+/// STALL-03, criterion 4: a commit on a busy store gives an error, and the
+/// thread that ran the commit still sees the busy mark, which `chunk_store`
+/// sets where the store wait ends. The commit runs on the test thread here.
+///
+/// The test does not fix the `MetaError` variant. In this rig the tree-apply
+/// puts of `finish_inner` (`metadata/src/store.rs` about line 1278) fail first
+/// and give `MetaError::Io`. The `Corrupted(String)` path (the root-record and
+/// commit-object puts, and the sync steps) is covered by the chunk-store test
+/// `a_store_wait_timeout_sets_the_busy_mark_for_any_error_type`. The full
+/// retry of a commit on a busy store is Phase 71.
+#[test]
+fn a_commit_that_meets_a_busy_store_keeps_the_busy_mark() {
+    let _dog = watchdog();
+    // The ordinary open pack is at its object count when `fill_to_the_cap`
+    // ends: a new small node finds no slot.
+    let r = rig_with(|t| t.pack_objects = 64);
+    // A new entry, made before the disk is held: the commit must put new nodes.
+    let (_ino, _fh) = create(&r.fs, "dirty", 0);
+    let (res, busy, busy_after_take, took) = with_slow_disk(&r, || {
+        fill_to_the_cap(&r.fs);
+        // The last put of the fill set the mark on this thread. Without this
+        // clear the test would pass with no mark from the commit.
+        chunk_store::clear_store_busy();
+        let t0 = r.manual.now();
+        let res = r.fs.meta().commit();
+        (res, chunk_store::take_store_busy(), chunk_store::take_store_busy(), r.manual.now() - t0)
+    });
+    assert!(res.is_err(), "the commit on a busy store gave {res:?}");
+    assert!(busy, "the commit thread lost the busy mark: {res:?}");
+    assert!(!busy_after_take, "take did not clear the mark");
+    assert!(took >= STORE_WAIT, "the commit did not wait for a slot: it took {took:?} on the clock ({res:?})");
+}
+
 /// A symlink create whose manifest-page put meets a busy store gives an I/O
 /// error and leaves no entry (#830, review of #831). The page is put before
 /// the entry is made, so a failed put has no side effect. When the store is
