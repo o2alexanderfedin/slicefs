@@ -7,16 +7,16 @@
 //! Each test runs on the memory backend, on a `ManualClock` or in the
 //! simulator, and has a real-time watchdog.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use storage::mem_shared::MemShared;
 use storage::{PackName, SharedPacks, SnapName};
 use storage_engine::conformance::model;
 use storage_engine::conformance::sim::{Fate, Host, Sim};
-use storage_engine::conformance::{TestRefs, collect_peak, node};
-use storage_engine::pack_list::{PackListCfg, commit_objects, commit_pack_vec};
-use storage_engine::{Clock, CollectOptions, Collected, Commit, ManualClock, ObjectId, Reader, Store, Tuning, Writer};
+use storage_engine::conformance::{Rng, TestRefs, collect_peak, node};
+use storage_engine::pack_list::{ListReader, PackListCfg, commit_objects, commit_pack_vec};
+use storage_engine::{Clock, CollectOptions, Collected, Commit, ManualClock, ObjectId, Reader, Store, Tuning, Writer, read_table};
 
 const LIMIT: Duration = Duration::from_secs(300);
 const STEP: Duration = Duration::from_secs(1);
@@ -357,4 +357,141 @@ fn a_crash_before_the_swap_leaves_list_objects_that_rounds_free() {
     assert!(s.branch("b").is_err(), "no commit landed");
     let wrong = model::check_end(&sim, &model::Shared::default());
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The packs of each page of a list.
+fn list_pages(s: &Store, list: SnapName) -> Vec<Vec<PackName>> {
+    let mut r = ListReader::open(s, list).unwrap();
+    let mut out = Vec::new();
+    while let Some(p) = r.next_page().unwrap() {
+        out.push(p);
+    }
+    out
+}
+
+/// The pages of a new build of `packs` by the cut rule alone (a page ends
+/// after a cut key or at `max_entries` packs).
+fn model_pages(cfg: PackListCfg, packs: &[PackName]) -> Vec<Vec<PackName>> {
+    let mut out = Vec::new();
+    let mut page = Vec::new();
+    for p in packs {
+        page.push(*p);
+        if cfg.cut(&p.key) || page.len() >= cfg.max_entries {
+            out.push(std::mem::take(&mut page));
+        }
+    }
+    if !page.is_empty() {
+        out.push(page);
+    }
+    out
+}
+
+/// #836, D-10: small list pages (one cut key in 8, at most 8 packs a page:
+/// about one page in three ends at `max_entries`). A branch makes 8
+/// commits, each from a writer opened from scratch: new objects (each in a
+/// pack of its own) and a part of the old objects dropped from the root.
+/// Between commits, collector rounds (with the store index build) free the
+/// packs of the dropped objects (a list can still name a freed pack: #838).
+/// After each commit and after each round:
+/// - each live object reads back with its bytes, through a reader of the
+///   branch opened from scratch (after a round, through the store index);
+/// - the list of the head is in rising order, each pack once, with the
+///   pages of a new build; each pack that holds a live object is in it and
+///   in the store (the rounds free no pack that a live object needs);
+/// - the commit wrote only the list objects of its changed pages and the
+///   index: the objects of the new list that the old list does not name are
+///   the pages whose packs are not a page of the old list, and the index.
+#[test]
+fn commits_and_rounds_on_small_pages_keep_every_live_pack_listed() {
+    let _dog = watchdog("commits_and_rounds_on_small_pages_keep_every_live_pack_listed", LIMIT);
+    let (mut s, m, clock) = driven();
+    let cfg = PackListCfg { cut_one_in: 8, max_entries: 8 };
+    s.t.pack_list = cfg;
+    let mut rng = Rng::new(836);
+    let mut live: BTreeMap<ObjectId, Vec<u8>> = BTreeMap::new();
+    let mut next = 1u64;
+    let mut old_list: Option<SnapName> = None;
+    let (mut removed, mut forced) = (0usize, 0usize);
+    for k in 0..8u64 {
+        let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+        for _ in 0..(10 + rng.below(30)) {
+            let bytes = noise(next, 200);
+            next += 1;
+            live.insert(w.put(&bytes).unwrap(), bytes);
+        }
+        if k > 0 {
+            let drop: Vec<ObjectId> = live.keys().filter(|_| rng.below(4) == 0).copied().collect();
+            for id in drop {
+                live.remove(&id);
+            }
+        }
+        let ids: Vec<ObjectId> = live.keys().copied().collect();
+        let refs: Vec<(ObjectId, u8)> = ids.iter().map(|i| (*i, 0)).collect();
+        let root = w.put_node(&node(&ids), &refs).unwrap();
+        let c = w.commit(root, 1, b"").unwrap();
+        w.close().unwrap();
+        let list = c.list.expect("a list");
+        if let Some(old) = old_list {
+            let old_objects: BTreeSet<SnapName> = commit_list_objects(&s, old);
+            let old_pages: BTreeSet<Vec<PackName>> = list_pages(&s, old).into_iter().collect();
+            let pages = list_pages(&s, list);
+            let fresh = pages.iter().filter(|p| !old_pages.contains(*p)).count();
+            let index = usize::from(pages.len() > 1);
+            let new_objects = commit_list_objects(&s, list).into_iter().filter(|o| !old_objects.contains(o)).count();
+            assert_eq!(new_objects, fresh + index, "commit {k}: the commit wrote a page that did not change");
+            let before: BTreeSet<PackName> = old_pages.iter().flatten().copied().collect();
+            let after: BTreeSet<PackName> = pages.iter().flatten().copied().collect();
+            removed += before.difference(&after).count();
+        }
+        check_branch(&s, &m, cfg, &live, root, &format!("commit {k}"));
+        for r in 0..3 {
+            round(&s, &clock);
+            check_branch(&s, &m, cfg, &live, root, &format!("commit {k}, round {r}"));
+        }
+        let pages = list_pages(&s, list);
+        forced += pages[..pages.len() - 1].iter().filter(|p| !cfg.cut(&p.last().unwrap().key)).count();
+        old_list = Some(list);
+    }
+    eprintln!("small pages: {} live objects, {removed} packs left the lists, {forced} pages at max_entries over the heads", live.len());
+    // #838: today a round can free a pack (it holds no live object) that the
+    // list of the head still names, and a later commit does not remove it,
+    // so `removed` can be 0. Do not assert that freed packs leave the lists
+    // until #838 is decided.
+    assert!(forced > 0, "pages that end at max_entries");
+}
+
+/// The objects of a list (one page, or its index and pages).
+fn commit_list_objects(s: &Store, list: SnapName) -> BTreeSet<SnapName> {
+    let mut out = BTreeSet::new();
+    ListReader::open(s, list).unwrap().objects(list, &mut |n| {
+        out.insert(n);
+    })
+    .unwrap();
+    out
+}
+
+/// The checks of the branch `b` of
+/// `commits_and_rounds_on_small_pages_keep_every_live_pack_listed`.
+fn check_branch(s: &Store, m: &MemShared, cfg: PackListCfg, live: &BTreeMap<ObjectId, Vec<u8>>, root: ObjectId, at: &str) {
+    let r = Reader::open_branch(s, "b", false).unwrap();
+    assert_eq!(r.commit().root, root, "{at}: the head");
+    for (id, bytes) in live {
+        assert_eq!(&r.get(id).unwrap(), bytes, "{at}: the object {id:?}");
+    }
+    r.get(&root).unwrap();
+    let head = s.branch("b").unwrap();
+    let packs = commit_pack_vec(s, &head).unwrap();
+    assert!(packs.windows(2).all(|w| w[0].key < w[1].key), "{at}: the list is in order, each pack once");
+    assert_eq!(list_pages(s, head.list.unwrap()), model_pages(cfg, &packs), "{at}: the pages of a new build");
+    let listed: BTreeSet<PackName> = packs.iter().copied().collect();
+    let in_store = stored(m);
+    let mut holders = 0;
+    for name in &in_store {
+        let table = read_table(m, *name).unwrap();
+        if table.entries.iter().any(|(id, _)| live.contains_key(id) || *id == root) {
+            holders += 1;
+            assert!(listed.contains(name), "{at}: the pack {name} of a live object is in the list of the head");
+        }
+    }
+    assert!(holders >= live.len().min(1), "{at}: {holders} packs hold live objects");
 }

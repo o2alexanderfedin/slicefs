@@ -411,3 +411,191 @@ fn a_duplicate_file_after_a_lazy_open_adds_no_pack() -> Result<()> {
     assert!(ids_of(&counting, &added)?.contains(&fresh_id), "a new chunk is in a new pack");
     Ok(())
 }
+
+/// The bytes of the files `paths` (relative to the root, `/` between parts)
+/// of the branch `branch`, read through a mount of it (the open of
+/// `mount --branch`) that changes nothing.
+fn read_through_mount(w: &World, branch: &str, files: &std::collections::BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let args = StartArgs { branch: Some(branch.to_owned()), commit_interval_secs: 0, ..StartArgs::default() };
+    let started = slicefs::mount::start(&w.app, &w.path, &args, None).map_err(|e| format!("mount: {e}"))?;
+    let fs = &started.fs;
+    let mut bad = Vec::new();
+    for (path, bytes) in files {
+        let mut ino = 1;
+        for part in path.split('/') {
+            match handlers::handle_lookup(fs, ino, part) {
+                handlers::EntryResult::Ok(child, _) => ino = child,
+                handlers::EntryResult::Error(e) => {
+                    bad.push(format!("{path}: lookup errno {e}"));
+                    ino = 0;
+                    break;
+                }
+            }
+        }
+        if ino == 0 {
+            continue;
+        }
+        let handlers::OpenResult::Ok(fh, _) = handlers::handle_open(fs, ino, libc::O_RDONLY) else {
+            bad.push(format!("{path}: open"));
+            continue;
+        };
+        match handlers::handle_read_fh(fs, ino, fh, 0, bytes.len() as u32 + 1) {
+            handlers::DataResult::Ok(got) if got == *bytes => {}
+            handlers::DataResult::Ok(got) => bad.push(format!("{path}: {} bytes differ from {}", got.len(), bytes.len())),
+            handlers::DataResult::Error(e) => bad.push(format!("{path}: read errno {e}")),
+        }
+        let _ = handlers::handle_release(fs, ino, fh);
+    }
+    let down = started.fs.shutdown();
+    started.stop();
+    if !bad.is_empty() || !down {
+        return Err(format!("reads of {branch}: {} bad (first {:?}), shutdown {down}", bad.len(), bad.first()).into());
+    }
+    Ok(())
+}
+
+/// A writable mount of `branch` that writes the files `add` at the root and
+/// unlinks the root files `remove`, and commits at its shutdown.
+fn change_through_mount(w: &World, branch: &str, add: &[(String, Vec<u8>)], remove: &[String]) -> Result<()> {
+    let args = StartArgs { branch: Some(branch.to_owned()), commit_interval_secs: 0, ..StartArgs::default() };
+    let started = slicefs::mount::start(&w.app, &w.path, &args, None).map_err(|e| format!("mount: {e}"))?;
+    let fs = &started.fs;
+    let mut ok = true;
+    for (name, bytes) in add {
+        let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+            return Err(format!("create {name}").into());
+        };
+        ok &= matches!(handlers::handle_write(fs, fh, 0, bytes), handlers::WriteResult::Ok(n) if n as usize == bytes.len());
+        ok &= matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok);
+    }
+    for name in remove {
+        ok &= matches!(handlers::handle_unlink(fs, 1, name), handlers::EmptyResult::Ok);
+    }
+    let down = started.fs.shutdown();
+    started.stop();
+    if !(ok && down) {
+        return Err(format!("changes of {branch}: ok {ok}, final commit {down}").into());
+    }
+    Ok(())
+}
+
+/// The packs of the head of the branch `name`, the pages of its list, and
+/// the pages of a new build of these packs by the cut rule alone.
+fn head_pages(w: &World, name: &str, cfg: PackListCfg) -> Result<(Vec<storage::PackName>, Vec<Vec<storage::PackName>>, Vec<Vec<storage::PackName>>)> {
+    let store = w.app.open_store(&w.at, &OpenMode::bare())?;
+    let head = store.branch(&engine_of(w, name)?)?;
+    let packs = commit_pack_vec(&store, &head)?;
+    let mut pages = Vec::new();
+    if let Some(list) = head.list {
+        let mut r = storage_engine::pack_list::ListReader::open(&store, list)?;
+        while let Some(p) = r.next_page()? {
+            pages.push(p);
+        }
+    }
+    let mut model = Vec::new();
+    let mut page = Vec::new();
+    for p in &packs {
+        page.push(*p);
+        if cfg.cut(&p.key) || page.len() >= cfg.max_entries {
+            model.push(std::mem::take(&mut page));
+        }
+    }
+    if !page.is_empty() {
+        model.push(page);
+    }
+    Ok((packs, pages, model))
+}
+
+/// #836 end to end, through `App`: a store whose pack lists have small pages
+/// (one cut key in 8, at most 8 packs a page, so about one page in three ends
+/// at `max_entries`), a seed of 300 files (a pack each), and a branch of it.
+/// Six mounts of the branch each write new files and unlink some files of
+/// the mounts before, and commit; `slicefs gc` runs after the third and at
+/// the end, and one more mount commits after the last gc.
+/// After each step a new mount reads every file back byte for byte, the
+/// list of the head is in order with the pages of a new build, and the
+/// commit wrote only the list pages that changed and the index. At the end `scrub` finds the store clean, and the
+/// reads pass again.
+#[test]
+fn small_list_pages_survive_commits_gc_scrub_and_remounts() -> Result<()> {
+    let _dog = watchdog("small_list_pages_survive_commits_gc_scrub_and_remounts", LIMIT);
+    let cfg = PackListCfg { cut_one_in: 8, max_entries: 8 };
+    let files = 300u64;
+    let w = world_with(files, cfg)?;
+    slicefs::roots::clone(&w.app, &w.path, "base", Some("work"), RefKind::Branch, true).map_err(|e| e.to_string())?;
+    let mut want: std::collections::BTreeMap<String, Vec<u8>> = (0..files)
+        .map(|k| (format!("d{:02}/f{k:05}", k / 100), noise(k + 1, 5_000)))
+        .collect();
+    let mut ours: Vec<String> = Vec::new();
+    let mut next = 1_000_000u64;
+    let last: Mutex<Option<(BTreeSet<storage::SnapName>, BTreeSet<Vec<storage::PackName>>)>> = Mutex::new(None);
+    let check = |want: &std::collections::BTreeMap<String, Vec<u8>>, at: &str| -> Result<()> {
+        read_through_mount(&w, "work", want).map_err(|e| format!("{at}: {e}"))?;
+        {
+            // The list objects that this head names and the last did not are
+            // its pages whose packs are not a page of the last list, and the
+            // index (D-10, #836).
+            let store = w.app.open_store(&w.at, &OpenMode::bare())?;
+            let head = store.branch(&engine_of(&w, "work")?)?;
+            let mut objs = BTreeSet::new();
+            commit_objects(&store, &head, &mut |n| {
+                objs.insert(n);
+            })?;
+            let (_, pages, _) = head_pages(&w, "work", cfg)?;
+            let page_set: BTreeSet<Vec<storage::PackName>> = pages.iter().cloned().collect();
+            let mut held = last.lock().unwrap();
+            if let Some((old_objs, old_pages)) = held.as_ref() {
+                let new = objs.difference(old_objs).count();
+                let fresh = pages.iter().filter(|p| !old_pages.contains(*p)).count() + usize::from(pages.len() > 1 && new > 0);
+                assert_eq!(new, fresh, "{at}: the commit wrote a list page that did not change");
+            }
+            *held = Some((objs, page_set));
+        }
+        let (packs, pages, model) = head_pages(&w, "work", cfg)?;
+        assert_eq!(pages, model, "{at}: the pages of a new build");
+        assert!(packs.windows(2).all(|p| p[0].key < p[1].key), "{at}: the list is in order, each pack once");
+        let stored = pack_names(&w.backend.counting())?;
+        // A list can name a pack that a gc freed (it held no live object),
+        // and today no later commit removes it (#838): the reads above are the
+        // check that no pack of a live file is gone.
+        let gone = packs.iter().filter(|p| !stored.contains(p)).count();
+        let forced = pages.iter().take(pages.len().saturating_sub(1)).filter(|p| !cfg.cut(&p.last().unwrap().key)).count();
+        eprintln!("e2e small pages {at}: {} packs, {} pages, {forced} at max_entries, {gone} freed packs still named", packs.len(), pages.len());
+        Ok(())
+    };
+    check(&want, "the clone")?;
+    for k in 0..6u64 {
+        let add: Vec<(String, Vec<u8>)> = (0..40)
+            .map(|_| {
+                next += 1;
+                (format!("n{next}"), noise(next, 5_000))
+            })
+            .collect();
+        // Every third file of the mounts before goes.
+        let remove: Vec<String> = ours.iter().enumerate().filter(|(i, _)| (*i as u64 + k) % 3 == 0).map(|(_, n)| n.clone()).collect();
+        change_through_mount(&w, "work", &add, &remove)?;
+        for n in &remove {
+            want.remove(n);
+            ours.retain(|o| o != n);
+        }
+        for (n, b) in add {
+            ours.push(n.clone());
+            want.insert(n, b);
+        }
+        check(&want, &format!("mount {k}"))?;
+        if k == 2 {
+            gc_report(&w.app, &w.path, &GcOptions::default())?;
+            check(&want, &format!("gc after mount {k}"))?;
+        }
+    }
+    gc_report(&w.app, &w.path, &GcOptions::default())?;
+    check(&want, "the last gc")?;
+    let report = slicefs::scrub::scrub(&w.app, &w.path, false)?;
+    assert!(report.is_clean(), "scrub: {report:?}");
+    // A commit after the last gc, then every file again.
+    change_through_mount(&w, "work", &[("last".to_owned(), noise(7, 5_000))], &[ours[0].clone()])?;
+    want.remove(&ours[0]);
+    want.insert("last".to_owned(), noise(7, 5_000));
+    check(&want, "after scrub")?;
+    Ok(())
+}
