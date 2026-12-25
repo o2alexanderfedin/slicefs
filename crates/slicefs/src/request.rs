@@ -333,19 +333,17 @@ impl Patience {
     }
 
     /// True when the stop flag of the store is set.
-    #[allow(dead_code, reason = "Plans 69-03..69-05 use it")]
     pub(crate) fn stopped(&self) -> bool {
         self.stop.is_set()
     }
 
     /// The deadline of the wait, if any.
-    #[allow(dead_code, reason = "Plans 69-03..69-05 use it")]
+    #[allow(dead_code, reason = "Plans 69-04..69-05 use it")]
     pub(crate) fn deadline(&self) -> Option<Deadline> {
         self.deadline.clone()
     }
 
     /// The clock of the wait: the clock of the store.
-    #[allow(dead_code, reason = "Plans 69-03..69-05 use it")]
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
         &self.clock
     }
@@ -353,7 +351,6 @@ impl Patience {
 
 /// The part of the key of a wait that has no progress of its own (only the
 /// progress of the store counts).
-#[allow(dead_code, reason = "Plans 69-03..69-05 use it")]
 pub(crate) const NO_PART: (usize, u64) = (0, 0);
 
 /// A pause of `d` on `clock` that `cancel` can end early; true when it was
@@ -362,7 +359,6 @@ pub(crate) const NO_PART: (usize, u64) = (0, 0);
 /// `SyncWait` that is never done: make one for each wait
 /// (`SyncWait::default()`), not one for each pause. `cancel` runs with the
 /// lock of `nap` held: it reads only atomics. Under `--cfg loom` it yields.
-#[allow(dead_code, reason = "Plans 69-03..69-05 use it")]
 pub(crate) fn pause_watch(nap: &SyncWait, clock: &dyn Clock, d: Duration, cancel: &dyn Fn() -> bool) -> bool {
     #[cfg(not(loom))]
     {

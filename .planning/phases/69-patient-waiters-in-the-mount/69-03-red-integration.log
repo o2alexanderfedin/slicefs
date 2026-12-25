@@ -59,3 +59,24 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 770 filtered out
 
 error: test failed, to rerun pass `-p slicefs --lib`
 exit: 101
+
+# HEAD 63d9a8e151fa322c4c172d4ea79eca7c81567356
+# changed vs HEAD: crates/slicefs/src/patient_wait_tests.rs (the new gate test only; the gate wait is unchanged)
+$ cargo test -p slicefs --lib -- --exact patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 30.34s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+running 1 test
+test patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end ... FAILED
+failures:
+---- patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end stdout ----
+thread 'patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end' (81554150) panicked at crates/slicefs/src/patient_wait_tests.rs:613:5:
+assertion `left == right` failed: the gate wait got Err(5) at 61s: it must wait while real uploads end
+  left: Err(5)
+ right: Ok(())
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 776 filtered out; finished in 0.57s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit: 101

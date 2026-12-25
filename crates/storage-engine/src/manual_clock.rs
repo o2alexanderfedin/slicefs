@@ -381,14 +381,17 @@ impl ManualClock {
         }
     }
 
-    /// Track the calling thread as a loop in the running state.
+    /// Track the calling thread as a loop in the running state. A thread
+    /// that has a track already (the closure of `drive` that waits in a
+    /// tracked wait) gets an inner track: the end of the inner track gives
+    /// the outer record back, as it was when the inner track started.
     fn start_loop(&self, name: &str) -> ManualLoop {
         let clock = self.me.upgrade().expect("a ManualClock is always in an Arc");
         let id = std::thread::current().id();
         let rec = LoopRec { name: format!("{name} (thread {})", thread_name()), phase: Phase::Running, wake: None };
-        self.lock().loops.insert(id, rec);
+        let outer = self.lock().loops.insert(id, rec);
         self.changed.notify_all();
-        ManualLoop { clock, id }
+        ManualLoop { clock, id, outer: Mutex::new(outer), ended: AtomicBool::new(false) }
     }
 }
 
@@ -409,16 +412,31 @@ impl Drop for DriveEnd<'_> {
     }
 }
 
-/// The track of one thread: see [`Clock::track`].
+/// The track of one thread: see [`Clock::track`]. Tracks of one thread
+/// nest: while an inner track lives, it is the record of the thread (a
+/// change of the outer track from another thread in that time goes to the
+/// inner record).
 struct ManualLoop {
     clock: Arc<ManualClock>,
     id: ThreadId,
+    /// The record of the outer track of the thread, if it had one.
+    outer: Mutex<Option<LoopRec>>,
+    /// The track has ended (`end` runs once: `drive` ends the track of its
+    /// caller before the drop).
+    ended: AtomicBool,
 }
 
 impl ManualLoop {
     fn end(&self) {
+        if self.ended.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let outer = self.outer.lock().unwrap_or_else(PoisonError::into_inner).take();
         let mut st = self.clock.lock();
-        st.loops.remove(&self.id);
+        match outer {
+            Some(rec) => st.loops.insert(self.id, rec),
+            None => st.loops.remove(&self.id),
+        };
         st.slices.remove(&self.id);
         drop(st);
         self.clock.changed.notify_all();
@@ -709,6 +727,27 @@ mod tests {
         rx.recv_timeout(LIMIT).expect("the loop did not start its wait");
         c.advance(Duration::from_secs(1));
         assert_eq!(h.join().unwrap(), Duration::from_secs(1));
+    }
+
+    /// A second track on a thread (a tracked wait inside the closure of
+    /// `drive`) is an inner track: while it lives its deadline is the one of
+    /// the thread, and its end gives the outer record back. The end of the
+    /// outer track then removes the thread. Before, the end of the inner
+    /// track removed the outer record too, and the clock no longer waited
+    /// for the outer loop.
+    #[test]
+    fn an_inner_track_gives_the_outer_record_back() {
+        let c = ManualClock::new();
+        let outer = c.track("outer").unwrap();
+        outer.waits(Some(Duration::from_secs(10)));
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(10)));
+        let inner = c.track("inner").unwrap();
+        inner.waits(Some(Duration::from_secs(5)));
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(5)), "the inner track is the record of the thread");
+        drop(inner);
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(10)), "the outer record is back");
+        drop(outer);
+        assert_eq!(c.next_deadline(), None, "the end of the outer track removes the thread");
     }
 
     #[test]

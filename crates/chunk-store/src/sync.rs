@@ -791,10 +791,29 @@ impl SyncWait {
     /// One slice blocks at most [`WAKE`] of real time, so a cancel is seen
     /// within that on the system clock and within a `TICK` on a manual
     /// clock, with no move of the clock.
+    ///
+    /// On a clock that a test moves, the wait is a tracked loop that waits
+    /// for `limit` and gives the clock a wake (`LoopTrack::on_due`, #490):
+    /// when the clock passes the end of the wait, it notifies this wait at
+    /// once, not at the end of a real-time slice. A short wait (the pauses of
+    /// a poll) so costs no real time for each stop of the clock. The system
+    /// clock does not track.
     pub fn wait_on_until(&self, clock: &dyn Clock, limit: Duration, cancel: &dyn Fn() -> bool) -> WaitEnd {
         // The whole wait in one scope.
         let scope = SliceScope::new(clock);
         let until = clock.now().saturating_add(limit);
+        // Dropped after the lock below, and before the scope.
+        let track = clock.track("a SyncWait::wait_on_until");
+        if let Some(t) = &track {
+            // Notify under the lock of the wait: the wait reads the clock
+            // and blocks under that lock, so no notify is lost.
+            let pair = Arc::clone(&self.0);
+            t.on_due(Arc::new(move || {
+                let _d = pair.0.lock();
+                pair.1.notify_all();
+            }));
+            t.waits(Some(until));
+        }
         let mut d = self.0 .0.lock();
         loop {
             if *d {

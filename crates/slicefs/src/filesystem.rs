@@ -20,7 +20,7 @@ use crate::util::ts;
 
 use slicefs_traits::key::ObjectKey;
 use crate::content::{self, Content, Stream};
-use crate::request::{Patience, Verdict};
+use crate::request::{pause_watch, Patience, Verdict, NO_PART};
 use crate::follow::{Following, View};
 use crate::locks::{NamespaceLocks, NsGuard};
 use crate::overlay::{next_gen, Overlay};
@@ -2477,15 +2477,46 @@ impl SliceFsFilesystem {
         hold_shared(&self.commit_gate)
     }
 
-    /// `gate_shared` for a request job: the wait for the gate ends at the
-    /// deadline of the request (`request::RequestScope`) with `Err(EIO)`, and
-    /// the job is not run. With no scope it waits as `gate_shared` does. The
-    /// FUSE `serve` takes the gate through this.
+    /// `gate_shared` for a request job (Phase 69, WAIT-02). A request waits
+    /// for the gate while the store makes progress (`request::Patience`: the
+    /// progress count of the store; each change extends the deadline of the
+    /// request). It ends with `Err(EIO)`, and the job is not run, after
+    /// `stall_limit` with no progress or at the deadline of the request (each
+    /// counts `gate_deadline`), or at once when the stop flag of the store is
+    /// set (counts nothing): a pause between two asks is a `pause_watch` that
+    /// the stop flag or a change of the progress ends. A gate that is free at
+    /// the first ask costs no `Patience`. A request with no deadline
+    /// (`release`, `releasedir` under `request::without_deadline`) waits as
+    /// `gate_shared` does: a release that gives up would leave its handle
+    /// open. The FUSE `serve` takes the gate through this.
     pub(crate) fn gate_shared_bounded(&self) -> Result<GateGuard<'_>, i32> {
-        match hold_shared_until(&self.commit_gate, crate::request::deadline()) {
+        let Some(deadline) = crate::request::deadline() else {
+            // A plain wait: with no turn the hold never gives up.
+            return hold_shared_until(&self.commit_gate, None).ok_or(libc::EIO);
+        };
+        let mut wait: Option<(Patience, SyncWait)> = None;
+        let mut verdict = Verdict::Wait;
+        let got = {
+            let mut turn = |pause: Duration| {
+                let (p, nap) = wait.get_or_insert_with(|| {
+                    (Patience::start(self.content(), self.stall_limit(), Some(deadline.clone())), SyncWait::default())
+                });
+                verdict = p.check(NO_PART);
+                if verdict != Verdict::Wait {
+                    return false;
+                }
+                let p = &*p;
+                pause_watch(nap, &**p.clock(), pause.min(p.left()), &|| p.stopped() || p.changed(NO_PART));
+                true
+            };
+            hold_shared_until(&self.commit_gate, Some(&mut turn))
+        };
+        match got {
             Some(guard) => Ok(guard),
             None => {
-                self.flush_ctl.busy_sources.gate_deadline.fetch_add(1, Ordering::Relaxed);
+                if verdict != Verdict::Stopped {
+                    self.flush_ctl.busy_sources.gate_deadline.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(libc::EIO)
             }
         }
@@ -2599,17 +2630,17 @@ pub(crate) fn hold_shared(gate: &raw::RwLock<()>) -> GateGuard<'_> {
     GateGuard { _hold: hold, _rank: rank }
 }
 
-/// `hold_shared` that gives up at `deadline`: `None` when the gate is not
-/// free before it (the `Rank::Gate` entry is removed again). With `None` as
-/// the deadline it is `hold_shared`. A reader that waits for a deadline asks
-/// for the gate again after a pause of 1 ms that doubles up to 10 ms, on the
-/// clock of the deadline; a gate that is free at the first ask costs no
-/// pause. A free function, so the gate model (`loom_tests`) runs it on a gate
-/// of its own.
-pub(crate) fn hold_shared_until(gate: &raw::RwLock<()>, deadline: Option<crate::request::Deadline>) -> Option<GateGuard<'_>> {
+/// `hold_shared` that can give up: `None` when `turn` gives up before the
+/// gate is free (the `Rank::Gate` entry is removed again). With `None` as the
+/// turn it is `hold_shared`. While the gate is not free, the reader calls
+/// `turn(pause)` before it asks again: the turn pauses for about `pause` (1 ms
+/// that doubles up to 10 ms) and returns `false` to give up. A gate that is
+/// free at the first ask costs no turn. A free function, so the gate model
+/// (`loom_tests`) runs it on a gate of its own, with a turn of its own.
+pub(crate) fn hold_shared_until<'a>(gate: &'a raw::RwLock<()>, turn: Option<&mut dyn FnMut(Duration) -> bool>) -> Option<GateGuard<'a>> {
     const PAUSE_FIRST: Duration = Duration::from_millis(1);
     const PAUSE_MAX: Duration = Duration::from_millis(10);
-    let Some(deadline) = deadline else {
+    let Some(turn) = turn else {
         return Some(hold_shared(gate));
     };
     let rank = sync::rank::enter(Rank::Gate);
@@ -2622,11 +2653,10 @@ pub(crate) fn hold_shared_until(gate: &raw::RwLock<()>, deadline: Option<crate::
             }
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
-        if deadline.passed() {
+        if !turn(pause) {
             drop(rank);
             return None;
         }
-        crate::request::pause(&**deadline.clock(), pause);
         pause = (pause * 2).min(PAUSE_MAX);
     }
 }
@@ -8570,17 +8600,16 @@ mod loom_tests {
     /// and a reader with no deadline). Bound: the `LOOM_MAX_PREEMPTIONS` of
     /// model.sh (default 3).
     ///
-    /// The main thread asks with a deadline that has passed: it gets the gate
-    /// (and then no writer holds it) or `None`, and it never blocks. The
-    /// reader with no deadline always gets in, after the writer drops. No
-    /// deadlock in any order, and no reader holds the gate while the writer
-    /// does. The model passes the deadline as an argument: the thread-local
-    /// deadline of `request` is not shared between model threads.
+    /// The main thread asks with a turn that gives up at once (as a wait
+    /// whose deadline has passed): it gets the gate (and then no writer holds
+    /// it) or `None`, and it never blocks. The reader with no turn always
+    /// gets in, after the writer drops. No deadlock in any order, and no
+    /// reader holds the gate while the writer does. The model passes the turn
+    /// as an argument: `gate_shared_bounded` needs a `ChunkStore` for its
+    /// `Patience`, which the model does not have.
     #[test]
     fn loom_gate_bounded_read_gives_up_or_gets_in() {
         loom::model(|| {
-            // A deadline at time zero of its clock: it has passed.
-            let past = crate::request::Deadline::at(Arc::new(storage_engine::SystemClock::default()), Duration::ZERO);
             let gate = Arc::new(raw::RwLock::new(()));
             let xwaiters = Arc::new(ModelUsize::new(0));
             let writing = Arc::new(ModelUsize::new(0));
@@ -8596,7 +8625,8 @@ mod loom_tests {
                 assert!(hold.is_some(), "a reader with no deadline gets in");
                 assert_eq!(w.load(Ordering::SeqCst), 0, "a reader holds the gate while the writer does");
             });
-            if let Some(_hold) = hold_shared_until(&gate, Some(past)) {
+            // A turn that gives up at once: as a deadline that has passed.
+            if let Some(_hold) = hold_shared_until(&gate, Some(&mut |_| false)) {
                 assert_eq!(writing.load(Ordering::SeqCst), 0, "a reader holds the gate while the writer does");
             }
             writer.join().unwrap();

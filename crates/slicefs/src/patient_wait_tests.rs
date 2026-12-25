@@ -572,6 +572,48 @@ fn i02_a_step_waiter_in_a_request_waits_while_real_uploads_end() {
     assert!(content.unwrap() == held.model(Some(&waiter)), "both writes read back");
 }
 
+/// The commit gate held exclusive by a thread that the clock does not track
+/// (it blocks on a std channel) until `go` has a message.
+fn hold_gate(rig: &Rig) -> (Sender<()>, JoinHandle<()>) {
+    let (held_tx, held_rx) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    let fs = Arc::clone(&rig.fs);
+    let holder = std::thread::spawn(move || {
+        let _x = fs.gate_exclusive();
+        held_tx.send(()).ok();
+        rt::hold(&go_rx);
+    });
+    rt::within(&held_rx).expect("the gate is held exclusive");
+    (go, holder)
+}
+
+/// WAIT-02, integration: a request (a scope of `LIMIT`) waits for the commit
+/// gate behind an exclusive holder, on a directory store. Real pack uploads
+/// end at 50 s and 100 s; the holder lets go at 130 s. The wait gets no EIO
+/// and gets the gate. On the base the wait ends at the fixed deadline of the
+/// scope, 60 s.
+#[test]
+fn i02_the_gate_wait_waits_while_real_uploads_end() {
+    let rig = rig();
+    let (go, holder) = hold_gate(&rig);
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> =
+        UPLOADS.iter().map(|&t| (Duration::from_secs(t), real_upload(&rig, 200 + t))).collect();
+    events.push((LET_GO, Box::new(move || {
+        go.send(()).ok();
+    })));
+    let script = script(&rig, events);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, LET_GO + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        fs.gate_shared_bounded().map(|_| ())
+    });
+    let at = rig.manual.now();
+    finish(&rig, script);
+    holder.join().expect("the holder of the gate ended");
+    assert_eq!(r, Ok(()), "the gate wait got {r:?} at {at:?}: it must wait while real uploads end");
+    assert!(at >= LET_GO, "the gate wait ended at {at:?}, before the holder let go at {LET_GO:?}");
+}
+
 /// WAIT-02, criterion 2: a request waits for the commit gate, which another
 /// thread holds exclusive. While the store makes progress (5 rounds of
 /// 59 s) the wait goes on; it ends with EIO `LIMIT` after the last progress
@@ -579,7 +621,6 @@ fn i02_a_step_waiter_in_a_request_waits_while_real_uploads_end() {
 /// deadline (60 s from the start). It prints the real time of the wait
 /// (research assumption A8: the 1-10 ms poll of the gate wait).
 #[test]
-#[ignore = "red until 69-03: WAIT-02 gate"]
 fn w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last() {
     let rig = rig();
     let before = rig.counters();
@@ -836,7 +877,6 @@ fn s04_a_failed_start_sets_the_own_stop_flag() {
 /// the base the poll sleeps on the clock until the deadline, which never
 /// comes with no advance.
 #[test]
-#[ignore = "red until 69-03: stop"]
 fn s04_a_stop_ends_a_gate_wait_at_once() {
     let rig = rig();
     let (held_tx, held_rx) = channel::<()>();
@@ -854,7 +894,9 @@ fn s04_a_stop_ends_a_gate_wait_at_once() {
         let _scope = RequestScope::enter(fs.clock(), LIMIT);
         tx.send(fs.gate_shared_bounded().map(|_| ())).ok();
     });
-    rt::until("the gate waiter pauses on the clock", || rig.manual.sleepers() >= 1);
+    // The first pause of the waiter (1 ms) is a slice wait on the clock
+    // (`pause_watch`, not a sleeper): it is blocked in it.
+    rt::until("the gate waiter pauses on the clock", || rig.manual.next_deadline() == Some(Duration::from_millis(1)));
     let mark = Mark::now(&rig);
     rig.fs.stop_flag().stop_own();
     let s = mark.wait(&rig, &rx);
