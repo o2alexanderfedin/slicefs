@@ -90,7 +90,7 @@ completed: 2026-12-25
 | docs/user/limits.md | #170 item: two sentences | yes | n/a (written in STE from the plan facts) |
 | docs/design/request-handling.md | deadline section, park step 4, park rules, constants table | yes | n/a (written in STE from the plan facts) |
 
-Each text was written under the `af:plain` / `af:writing-plainly` rules (ASD-STE100), not rewritten from an earlier draft, so `docs-check.py same-facts` has no draft to compare. A check of the added lines found no "-ing" verb form and no perfect tense. No home path, no e-mail address and no name of a program that embeds SliceFS is in a changed line (Task 1 diff check).
+**Process deviation:** the plan says "draft, then run the draft through `af:plain`, then use its output". I loaded the `af:plain` / `af:writing-plainly` rules (ASD-STE100) and wrote each text directly in STE, with no separate draft. So `docs-check.py same-facts` was not run, and the `same-facts` column is `n/a`; `docs-check.py summary` would flag the four `.md` rows for that reason (it is not a CI check). A check of the added lines found no "-ing" verb form and no perfect tense. No home path, no e-mail address and no name of a program that embeds SliceFS is in a changed line (Task 1 diff check).
 
 ## Phase gate (`69-06-gates.log`)
 
@@ -113,7 +113,7 @@ All commands are in `69-06-gates.log` with their output lines and exit codes.
 | `SUBMIT_WAIT`, `DRAIN_WAIT` (200 s), `THROTTLE_WAIT` (200 ms), `PAUSE_MIN` (50 ms), `PAUSE_MAX` (1 s), `QUEUE_BYTES` (`8 << 20`): each line equal to `09609318` | | pass |
 | `SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh test` | Linux, HEAD `eb601250` | **FAIL**: `w02_a_step_waiter_in_a_request_waits_through_five_rounds` (`advance_until`: still false after 354 s); cargo stopped at `slicefs --lib`. Cause and fix: deviation 3 |
 | the same, after `e5008532` | Linux | pass: 3559 passed, 0 failed, 32 ignored (218 result lines, whole workspace + vendored fuser) |
-| `COVERAGE_FLOOR=95.00 scripts/docker-linux-test/run.sh coverage` | Linux | **not run**: the plan gives the coverage floor to the verifier (note f) |
+| `COVERAGE_FLOOR=95.00 SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh coverage` | Linux, HEAD `630f9de4` | pass: `COVERAGE floor=95.00 result=ok`; tests workspace 95.51 (slicefs 94.58, slicefs-cli 94.19, fuse_callbacks 83.28); nextest 3423 passed, 32 skipped; merged with the FUSE smoke 95.52 |
 
 ## Mutation tally (`# mutations` in `69-06-gates.log`)
 
@@ -142,7 +142,7 @@ All commands are in `69-06-gates.log` with their output lines and exit codes.
 
 (e) **Recovery and follow paths.** The stall limit reaches the fs of a write-log recovery and of a follow view (69-02), but grep gates hold these paths, not a behaviour test.
 
-(f) **Linux and coverage.** This plan ran the Linux Docker gate (`scripts/docker-linux-test/run.sh test`): it passed after the fix `e5008532` (the first run found the flake of deviation 3). The coverage floor (`COVERAGE_FLOOR=95.00 scripts/docker-linux-test/run.sh coverage`) was not run here; it is for the verifier, in the background with a bounded wait.
+(f) **Linux and coverage.** This plan ran the Linux Docker gate (`scripts/docker-linux-test/run.sh test`): it passed after the fix `e5008532` (the first run found the flake of deviation 3). The coverage floor (`COVERAGE_FLOOR=95.00 scripts/docker-linux-test/run.sh coverage`) also ran here: workspace 95.51 (tests), `result=ok`. The verifier can run both again.
 
 (g) **Stop semantics.** A parked item and a busy retry get one last attempt after a stop; an attempt that succeeds completes. The process flag at the first signal ends the request waits of every mount of the process during the `unmount_limit` window (research A4, A7). **At unmount a parked request on a busy store gets one last attempt, then `EIO`** (69-05). Before, the park tried it again until it was done or reached its 60 s window.
 
@@ -176,7 +176,7 @@ Other behaviour changes to list in the PR body:
 - **Issue:** `w02_a_step_waiter_in_a_request_waits_through_five_rounds` failed with "`advance_until`: the condition is still false after 354 s". The test alone on Linux failed 3 times in about 97 runs. A debug run (not committed) showed: the waiter got `EIO` at 355 s as expected, the script had run all its events, and its thread had not ended. `finish()` moved the clock until `JoinHandle::is_finished()`. After the script ends its clock track, its thread still exits in real time. The clock does not see that exit, so `advance_until` ran the whole 354 s in microseconds.
 - **Fix:** the script sets a flag after its last event, while it is still a tracked loop, so the clock cannot pass that point before the flag is set. `advance_until` waits for the flag (or the thread end, for a panic). Then a bounded real-time wait for the exit, then the join. The same race was in `patient_waits.rs` (`finish`) and `store_busy_tests.rs` (the disk script of the commit test); both got the same fix. The three e2e sites that waited for `script.is_finished()` now wait for `script.ended()`.
 - **Not done:** no assert, limit, timeout or retry changed.
-- **Evidence:** before: 3 failures in about 97 runs of the test alone on Linux; after: 0 in 200 runs, and the whole Linux suite passed. This evidence is statistical; a deterministic test needs a hook between the end of the track and the thread exit, which the rig does not have.
+- **Evidence:** before: 3 failures in about 97 runs of the test alone on Linux; after: 0 in 200 runs, and the whole Linux suite passed. The two changed cli binaries (`patient_waits`, `store_busy_tests`): 0 failures in 20 runs on Linux after the fix. This evidence is statistical; a deterministic test needs a hook between the end of the track and the thread exit, which the rig does not have.
 - **Files:** `crates/slicefs/src/patient_wait_tests.rs`, `crates/slicefs-cli/tests/patient_waits.rs`, `crates/slicefs-cli/tests/store_busy_tests.rs` (not in `files_modified` of the plan). **Commit:** `e5008532`
 
 **4. Mutation table: 37 rows, not 31**

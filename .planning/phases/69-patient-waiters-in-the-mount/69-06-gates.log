@@ -626,7 +626,8 @@ event while it is still tracked; advance_until waits for that flag, then a
 bounded real-time wait for the exit, then the join (also in patient_waits.rs
 and store_busy_tests.rs). After the fix: 0 failures in 200 runs of the test
 alone on Linux, and the whole Linux suite passed (section
-linux-docker-test-after-fix).
+linux-docker-test-after-fix). The two changed cli binaries (patient_waits,
+store_busy_tests) on Linux after the fix: 0 failures in 20 runs.
 
 ## The plan's count
 $ cat 69-0[2-5]-mutations.log | grep -o "^RESULT M[0-9]*: red" | sort -u | wc -l
@@ -683,3 +684,14 @@ plus M32, statistical (red in 4 of 40 runs). All: 37 rows = 36 deterministic
 red (31 planned + 5 extra) + 1 statistical. The first run of M5 in the
 69-02 log stayed green; the test was fixed (a3d47de0) and the second run is
 red: only the red run is a row.
+
+## coverage
+$ COVERAGE_FLOOR=95.00 SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh coverage
+(run 2026-12-25T14:41:22Z, 681 s, HEAD 630f9de4)
+coverage: cargo-llvm-cov 0.9.2 cargo-nextest 0.9.152 (26ebeda79 2026-11-13) rustc 1.100.0 (0ef1bc386 2026-11-09)
+Summary [ 279.782s] 3423 tests run: 3423 passed (8 slow), 32 skipped
+COVERAGE tests workspace=95.51 chunk-store=96.44 metadata=96.17 object-core=95.77 pools=99.21 prolly=97.69 slicefs=94.58 slicefs-cli=94.19 slicefs-traits=100.00 storage=97.84 storage-cli=90.27 storage-engine=96.35 storage-s3=91.77 fuse_callbacks=83.28
+COVERAGE floor=95.00 result=ok
+coverage: smoke profiles=6
+COVERAGE merged workspace=95.52 fuse_callbacks=83.36
+exit: 0
