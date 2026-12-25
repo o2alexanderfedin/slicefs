@@ -238,8 +238,7 @@ fn open_view(app: &(impl crate::StoreOpener + crate::HostPlaces + crate::Hashers
     let cs = Arc::clone(node_io.store());
     let state = crate::mount::read_branch_state(&cs, Some(&commit), None)?;
     let (meta, io) = crate::mount::load_read_only_at(app, store_path, Arc::new(Mutex::new(node_io)), &state)?;
-    let mut fs = SliceFsFilesystem::new(meta, io, Some(store_path.to_path_buf()));
-    fs.set_stall_limit(app.stall_limit());
+    let mut fs = SliceFsFilesystem::with_stall_limit(meta, io, Some(store_path.to_path_buf()), app.stall_limit());
     fs.set_read_only(true);
     Ok(Arc::new(View { fs, mark: commit.mark, number: commit.number, lost: AtomicBool::new(false) }))
 }
@@ -409,5 +408,22 @@ mod tests {
         }
         assert!(poll_failed_text("b1", "disk").contains("disk"));
         assert!(open_failed_text("b1", "pack").contains("keeps the last commit"));
+    }
+
+    /// Review WR-05: the file system of a follow view gets `mount.stall_limit`
+    /// of the config, not the default of `SliceFsFilesystem::new`.
+    #[test]
+    #[cfg(not(loom))]
+    fn a_follow_view_gets_the_stall_limit_of_the_config() {
+        let config = crate::Config::builder().mount_stall_limit(7u64).build().unwrap();
+        let app = crate::App::builder(config).build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+        crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+        let branch = crate::HostPlaces::branch(&app).unwrap();
+        let view = open_view(&app, &store, &branch, metadata::store_io::NODE_CACHE_BYTES).expect("a view of the branch");
+        assert_eq!(view.fs.stall_limit(), std::time::Duration::from_secs(7), "the configured limit reaches the view");
     }
 }

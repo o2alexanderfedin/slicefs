@@ -1194,3 +1194,175 @@ error: test failed, to rerun pass `-p slicefs --lib`
 
 file restored byte for byte: True
 RESULT RF10: red
+
+## RF11: WR-05: with_stall_limit ignores its argument (the default, as the old setter-less path)
+
+Break:
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 3080cd1a..a8b5b4f9 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -1482,7 +1482,7 @@ pub struct SliceFsFilesystem {
+     /// Test hook (see `test_fail_steps`): rebase steps to fail with EIO.
+     fail_steps: AtomicUsize,
+     /// The stall limit of the waits of this file system, in ms
+-    /// (`mount.stall_limit`; see `set_stall_limit`).
++    /// (`mount.stall_limit`; see `with_stall_limit`).
+     stall_limit_ms: AtomicU64,
+     /// Write attempts that ended on a busy store and were tried again (for
+     /// the S7 line and tests).
+@@ -1572,10 +1572,32 @@ impl SliceFsFilesystem {
+     ///
+     /// Raw bytes flow directly into the Merkle tree (the chunk store compresses
+     /// each object).
++    ///
++    /// The stall limit of its waits is `STALL_LIMIT_DEFAULT` (60 s): for
++    /// tests and tools with no config. A file system of a mount, of a
++    /// write-log recovery or of a follow view is made with
++    /// [`SliceFsFilesystem::with_stall_limit`] and `mount.stall_limit` of the
++    /// config.
+     pub fn new(
+         meta: DictMetadataStore,
+         io: Arc<Mutex<StoreIo>>,
+         store_path: Option<PathBuf>,
++    ) -> Self {
++        Self::with_stall_limit(meta, io, store_path, crate::config::STALL_LIMIT_DEFAULT)
++    }
++
++    /// [`SliceFsFilesystem::new`] with the stall limit of its waits:
++    /// `mount.stall_limit` of the config, which the composition root gives
++    /// (`HostPlaces::stall_limit`). A wait for the store ends with an error
++    /// only after this time with no progress of the store. The limit is an
++    /// argument (review WR-05), so a builder of a file system for a mount
++    /// cannot forget it: the mount, the recovery of a write log and a follow
++    /// view make their file system with this.
++    pub fn with_stall_limit(
++        meta: DictMetadataStore,
++        io: Arc<Mutex<StoreIo>>,
++        store_path: Option<PathBuf>,
++        stall_limit: Duration,
+     ) -> Self {
+         // Metadata nodes and file content share one chunk store.
+         let content = Arc::clone(io.lock().unwrap().store());
+@@ -1617,7 +1639,7 @@ impl SliceFsFilesystem {
+             drop_every: AtomicUsize::new(0),
+             steps_seen: AtomicUsize::new(0),
+             fail_steps: AtomicUsize::new(0),
+-            stall_limit_ms: AtomicU64::new(crate::config::STALL_LIMIT_DEFAULT.as_millis() as u64),
++            stall_limit_ms: AtomicU64::new(crate::config::STALL_LIMIT_DEFAULT.as_millis() as u64 + 0 * stall_limit.as_millis() as u64),
+             store_busy_retries: AtomicU64::new(0),
+             flush_ctl: Arc::new(FlushCtl::new(clock, busy_sources)),
+             shut_down: AtomicBool::new(false),
+@@ -1652,22 +1674,13 @@ impl SliceFsFilesystem {
+         self.flush_ctl.expire_ms.store(cfg.expire_secs.saturating_mul(1000), Ordering::Relaxed);
+     }
+ 
+-    /// Set the stall limit of the waits of this file system:
+-    /// `mount.stall_limit` of the config, which the composition root gives
+-    /// (`HostPlaces::stall_limit`). A wait for the store ends with an error
+-    /// only after this time with no progress of the store. The mount, the
+-    /// recovery of a write log and a follow view call it.
+-    pub fn set_stall_limit(&self, limit: Duration) {
+-        self.stall_limit_ms.store(limit.as_millis() as u64, Ordering::Relaxed);
+-    }
+-
+     /// Test hook: set the stall limit to `limit` (any value, also zero).
+     pub fn test_set_stall_limit(&self, limit: Duration) {
+-        self.set_stall_limit(limit);
++        self.stall_limit_ms.store(limit.as_millis() as u64, Ordering::Relaxed);
+     }
+ 
+     /// The stall limit of the waits of this file system (see
+-    /// `set_stall_limit`; default `STALL_LIMIT_DEFAULT`).
++    /// `with_stall_limit`; `new` gives `STALL_LIMIT_DEFAULT`).
+     pub fn stall_limit(&self) -> Duration {
+         Duration::from_millis(self.stall_limit_ms.load(Ordering::Relaxed))
+     }
+```
+
+$ cargo test -p slicefs --lib -- --exact mount::tests::the_stall_limit_of_the_config_reaches_the_file_system follow::tests::a_follow_view_gets_the_stall_limit_of_the_config
+exit: 101 (31 s)
+
+```
+running 2 tests
+test follow::tests::a_follow_view_gets_the_stall_limit_of_the_config ... FAILED
+test mount::tests::the_stall_limit_of_the_config_reaches_the_file_system ... FAILED
+---- follow::tests::a_follow_view_gets_the_stall_limit_of_the_config stdout ----
+thread 'follow::tests::a_follow_view_gets_the_stall_limit_of_the_config' (84243507) panicked at crates/slicefs/src/follow.rs:427:9:
+assertion `left == right` failed: the configured limit reaches the view
+  left: 60s
+ right: 7s
+---- mount::tests::the_stall_limit_of_the_config_reaches_the_file_system stdout ----
+thread 'mount::tests::the_stall_limit_of_the_config_reaches_the_file_system' (84243508) panicked at crates/slicefs/src/mount.rs:2989:9:
+assertion `left == right` failed: the configured limit reaches the file system
+  left: 60s
+ right: 7s
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 795 filtered out; finished in 2.42s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+file restored byte for byte: True
+RESULT RF11: red
+
+## RF12: WR-05: a follow view gets the default stall limit, not the config
+
+Break:
+
+```diff
+diff --git a/crates/slicefs/src/follow.rs b/crates/slicefs/src/follow.rs
+index 5efdbde0..6fe694ce 100644
+--- a/crates/slicefs/src/follow.rs
++++ b/crates/slicefs/src/follow.rs
+@@ -238,8 +238,7 @@ fn open_view(app: &(impl crate::StoreOpener + crate::HostPlaces + crate::Hashers
+     let cs = Arc::clone(node_io.store());
+     let state = crate::mount::read_branch_state(&cs, Some(&commit), None)?;
+     let (meta, io) = crate::mount::load_read_only_at(app, store_path, Arc::new(Mutex::new(node_io)), &state)?;
+-    let mut fs = SliceFsFilesystem::new(meta, io, Some(store_path.to_path_buf()));
+-    fs.set_stall_limit(app.stall_limit());
++    let mut fs = SliceFsFilesystem::with_stall_limit(meta, io, Some(store_path.to_path_buf()), crate::config::STALL_LIMIT_DEFAULT);
+     fs.set_read_only(true);
+     Ok(Arc::new(View { fs, mark: commit.mark, number: commit.number, lost: AtomicBool::new(false) }))
+ }
+@@ -410,4 +409,21 @@ mod tests {
+         assert!(poll_failed_text("b1", "disk").contains("disk"));
+         assert!(open_failed_text("b1", "pack").contains("keeps the last commit"));
+     }
++
++    /// Review WR-05: the file system of a follow view gets `mount.stall_limit`
++    /// of the config, not the default of `SliceFsFilesystem::new`.
++    #[test]
++    #[cfg(not(loom))]
++    fn a_follow_view_gets_the_stall_limit_of_the_config() {
++        let config = crate::Config::builder().mount_stall_limit(7u64).build().unwrap();
++        let app = crate::App::builder(config).build().unwrap();
++        let dir = tempfile::tempdir().unwrap();
++        let (src, store) = (dir.path().join("src"), dir.path().join("store"));
++        std::fs::create_dir_all(&src).unwrap();
++        std::fs::write(src.join("seed.txt"), b"seed").unwrap();
++        crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
++        let branch = crate::HostPlaces::branch(&app).unwrap();
++        let view = open_view(&app, &store, &branch, metadata::store_io::NODE_CACHE_BYTES).expect("a view of the branch");
++        assert_eq!(view.fs.stall_limit(), std::time::Duration::from_secs(7), "the configured limit reaches the view");
++    }
+ }
+```
+
+$ cargo test -p slicefs --lib -- --exact follow::tests::a_follow_view_gets_the_stall_limit_of_the_config
+exit: 101 (32 s)
+
+```
+running 1 test
+test follow::tests::a_follow_view_gets_the_stall_limit_of_the_config ... FAILED
+---- follow::tests::a_follow_view_gets_the_stall_limit_of_the_config stdout ----
+thread 'follow::tests::a_follow_view_gets_the_stall_limit_of_the_config' (84246439) panicked at crates/slicefs/src/follow.rs:427:9:
+assertion `left == right` failed: the configured limit reaches the view
+  left: 60s
+ right: 7s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 796 filtered out; finished in 1.17s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+file restored byte for byte: True
+RESULT RF12: red

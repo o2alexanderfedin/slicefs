@@ -306,10 +306,9 @@ pub(crate) fn recover_pending(
     opts: &crate::mount_target::RecoverOpts,
 ) -> Result<crate::mount_target::Recovered, Box<dyn std::error::Error>> {
     let meta = open_meta(store_path, io, log, state.head, state.note.clone(), opts.header, opts.wal_config.clone(), None)?;
-    let fs = SliceFsFilesystem::new(meta, io.clone(), Some(store_path.to_path_buf()));
+    let fs = SliceFsFilesystem::with_stall_limit(meta, io.clone(), Some(store_path.to_path_buf()), opts.stall_limit);
     fs.content().set_zstd_level(opts.zstd_level);
     fs.set_dirty_config(opts.dirty);
-    fs.set_stall_limit(opts.stall_limit);
     let stop = |fs: &SliceFsFilesystem| {
         let _ = fs.meta().shutdown_wal();
     };
@@ -1418,11 +1417,7 @@ pub(crate) fn start_in<A: MountServices>(
     // root lives on, and a report reads the records while it lives.
     let mut record_guard = RecordGuard(record.as_ref().map(|(p, _)| p.clone()));
 
-    let mut fs = SliceFsFilesystem::new(
-        meta,
-        io,
-        Some(store_path.to_path_buf()),
-    );
+    let mut fs = SliceFsFilesystem::with_stall_limit(meta, io, Some(store_path.to_path_buf()), app.stall_limit());
     fs.set_read_only(!mount_writable);
     if mount_writable && matches!(location(store_path), Ok(crate::Location::Dir(_)))
         && matches!(parse_wal_config(args.wal_strategy.as_deref()), WalConfig::PerOp)
@@ -1460,7 +1455,6 @@ pub(crate) fn start_in<A: MountServices>(
     }
 
     fs.set_dirty_config(&args.dirty);
-    fs.set_stall_limit(app.stall_limit());
 
     // The write log of a crash was replayed and committed before the switch
     // (`recover_pending_log`), so the log of this mount is empty here. Not on a

@@ -1482,7 +1482,7 @@ pub struct SliceFsFilesystem {
     /// Test hook (see `test_fail_steps`): rebase steps to fail with EIO.
     fail_steps: AtomicUsize,
     /// The stall limit of the waits of this file system, in ms
-    /// (`mount.stall_limit`; see `set_stall_limit`).
+    /// (`mount.stall_limit`; see `with_stall_limit`).
     stall_limit_ms: AtomicU64,
     /// Write attempts that ended on a busy store and were tried again (for
     /// the S7 line and tests).
@@ -1572,10 +1572,32 @@ impl SliceFsFilesystem {
     ///
     /// Raw bytes flow directly into the Merkle tree (the chunk store compresses
     /// each object).
+    ///
+    /// The stall limit of its waits is `STALL_LIMIT_DEFAULT` (60 s): for
+    /// tests and tools with no config. A file system of a mount, of a
+    /// write-log recovery or of a follow view is made with
+    /// [`SliceFsFilesystem::with_stall_limit`] and `mount.stall_limit` of the
+    /// config.
     pub fn new(
         meta: DictMetadataStore,
         io: Arc<Mutex<StoreIo>>,
         store_path: Option<PathBuf>,
+    ) -> Self {
+        Self::with_stall_limit(meta, io, store_path, crate::config::STALL_LIMIT_DEFAULT)
+    }
+
+    /// [`SliceFsFilesystem::new`] with the stall limit of its waits:
+    /// `mount.stall_limit` of the config, which the composition root gives
+    /// (`HostPlaces::stall_limit`). A wait for the store ends with an error
+    /// only after this time with no progress of the store. The limit is an
+    /// argument (review WR-05), so a builder of a file system for a mount
+    /// cannot forget it: the mount, the recovery of a write log and a follow
+    /// view make their file system with this.
+    pub fn with_stall_limit(
+        meta: DictMetadataStore,
+        io: Arc<Mutex<StoreIo>>,
+        store_path: Option<PathBuf>,
+        stall_limit: Duration,
     ) -> Self {
         // Metadata nodes and file content share one chunk store.
         let content = Arc::clone(io.lock().unwrap().store());
@@ -1617,7 +1639,7 @@ impl SliceFsFilesystem {
             drop_every: AtomicUsize::new(0),
             steps_seen: AtomicUsize::new(0),
             fail_steps: AtomicUsize::new(0),
-            stall_limit_ms: AtomicU64::new(crate::config::STALL_LIMIT_DEFAULT.as_millis() as u64),
+            stall_limit_ms: AtomicU64::new(stall_limit.as_millis() as u64),
             store_busy_retries: AtomicU64::new(0),
             flush_ctl: Arc::new(FlushCtl::new(clock, busy_sources)),
             shut_down: AtomicBool::new(false),
@@ -1652,22 +1674,13 @@ impl SliceFsFilesystem {
         self.flush_ctl.expire_ms.store(cfg.expire_secs.saturating_mul(1000), Ordering::Relaxed);
     }
 
-    /// Set the stall limit of the waits of this file system:
-    /// `mount.stall_limit` of the config, which the composition root gives
-    /// (`HostPlaces::stall_limit`). A wait for the store ends with an error
-    /// only after this time with no progress of the store. The mount, the
-    /// recovery of a write log and a follow view call it.
-    pub fn set_stall_limit(&self, limit: Duration) {
+    /// Test hook: set the stall limit to `limit` (any value, also zero).
+    pub fn test_set_stall_limit(&self, limit: Duration) {
         self.stall_limit_ms.store(limit.as_millis() as u64, Ordering::Relaxed);
     }
 
-    /// Test hook: set the stall limit to `limit` (any value, also zero).
-    pub fn test_set_stall_limit(&self, limit: Duration) {
-        self.set_stall_limit(limit);
-    }
-
     /// The stall limit of the waits of this file system (see
-    /// `set_stall_limit`; default `STALL_LIMIT_DEFAULT`).
+    /// `with_stall_limit`; `new` gives `STALL_LIMIT_DEFAULT`).
     pub fn stall_limit(&self) -> Duration {
         Duration::from_millis(self.stall_limit_ms.load(Ordering::Relaxed))
     }
