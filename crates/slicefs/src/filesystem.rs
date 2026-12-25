@@ -701,9 +701,11 @@ impl CellGuard<'_> {
     /// only after `stall_limit` with no change of the key (counts
     /// `step_wait`), at the request deadline (counts `request_deadline`; the
     /// deadline wins a tie), or at once when the stop flag of the store is
-    /// set (counts nothing). Inside a request a second wait does not move
-    /// the deadline. The caller checks `retired` and the mode again after
-    /// it.
+    /// set (counts nothing). Store progress that came while no wait of the
+    /// request ran moves the deadline when the wait starts
+    /// (`Patience::start`, review CR-01); a new step token alone is the
+    /// start of the next wait, not progress, and does not move it. The
+    /// caller checks `retired` and the mode again after it.
     fn wait_step(&mut self) -> Result<(), i32> {
         if self.stepping.is_none() {
             return Ok(());
@@ -6487,7 +6489,8 @@ mod tests {
     /// A step in flight that never ends, inside a scope whose deadline has
     /// passed: `wait_step` gives EIO at once, before the stall limit (60 s).
     /// A second wait for a new step token in the same scope also gives EIO:
-    /// a new token is progress, but it does not move the deadline.
+    /// the store made no progress, and the new token is the start of that
+    /// wait, not a change that it saw.
     #[test]
     fn wait_step_ends_at_the_request_deadline() {
         let (fs, _dir) = fresh_fs();
@@ -6501,7 +6504,7 @@ mod tests {
             assert_eq!(g.wait_step(), Err(libc::EIO));
             assert_eq!(fs.busy_counters().snapshot(), by(1), "one exit at the deadline counts one request_deadline");
             g.stepping = Some(StepToken::default());
-            assert_eq!(g.wait_step(), Err(libc::EIO), "a new step token does not restart the clock");
+            assert_eq!(g.wait_step(), Err(libc::EIO), "a new step token with no store progress does not move the deadline");
             assert_eq!(fs.busy_counters().snapshot(), by(2));
         }
         g.stepping = None;

@@ -579,6 +579,52 @@ fn w02_a_step_waiter_in_a_request_waits_through_five_rounds() {
     assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
 }
 
+/// The time of the store progress of the CR-01 test, and the time at which
+/// its request begins to wait (no wait of the request runs before it).
+const QUIET_BUMP: Duration = Duration::from_secs(50);
+const FIRST_WAIT: Duration = Duration::from_secs(55);
+
+/// WAIT-02, review CR-01: store progress that comes while no wait of the
+/// request runs (here before its first wait) moves the deadline too. The
+/// request enters its scope as a FUSE job does (`request_scope`) at 0 s; the
+/// store makes progress at 50 s; the request starts to wait for a held step
+/// at 55 s, and the store makes no more progress. The request gets EIO
+/// exactly `LIMIT` after its wait began (115 s), at the deadline that the
+/// progress moved: one `request_deadline`. Before the fix the deadline did
+/// not see the progress, and the request got EIO at 60 s, 10 s after the
+/// last store progress.
+#[test]
+fn w02_store_progress_before_the_first_wait_of_a_request_moves_its_deadline() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let before = rig.counters();
+    let script = script(&rig, vec![(QUIET_BUMP, rig.bumper())]);
+    let waiter = seeded(3, CHUNK);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, FIRST_WAIT + 2 * LIMIT, || {
+        let _scope = crate::fuse_callbacks::request_scope(&fs);
+        // The request works with no wait until 55 s (the progress at 50 s
+        // comes in this time).
+        fs.clock().sleep(FIRST_WAIT);
+        fs.test_write(held.other, 2 * CHUNK as u64, &waiter)
+    });
+    let at = rig.manual.now();
+    let delta = rig.counters();
+    finish(&rig, script);
+    let holder = held.join(&rig);
+    assert_eq!(r, Err(libc::EIO), "the waiter got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, FIRST_WAIT),
+        "the waiter got EIO at {at:?}, not {LIMIT:?} (+{STEP:?}) after its wait began at {FIRST_WAIT:?}: the store progress at {QUIET_BUMP:?} must move the deadline"
+    );
+    assert_eq!(
+        delta,
+        BusySnapshot { request_deadline: before.request_deadline + 1, ..before },
+        "the deadline and the stall end together, and the deadline wins: one request_deadline"
+    );
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+}
+
 /// One real pack upload of the store, as an event of a script: a put of
 /// 64 KiB and a sync, which seals the open pack and uploads it. The event
 /// ends when the progress count of the store has moved.

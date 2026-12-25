@@ -120,10 +120,14 @@ impl MountedFs {
 /// The scope of one request job: one deadline, `fs.stall_limit()` after the
 /// job starts, on the clock of the mount. It ends the job only after
 /// `stall_limit` with no progress: each change of the store progress that a
-/// wait of the job sees moves it (`request::Patience`). Both entry points of
-/// a job (`MountedFs::run` and `write_job`) enter it here.
-fn request_scope(fs: &SliceFsFilesystem) -> RequestScope {
-    RequestScope::enter(fs.clock(), fs.stall_limit())
+/// wait of the job sees moves it (`request::Patience`). The deadline keeps
+/// the progress count of the store at the start of the job
+/// (`Deadline::seeing`), so progress before the first wait of the job moves
+/// it too (review CR-01). Both entry points of a job (`MountedFs::run` and
+/// `write_job`) enter it here.
+pub(crate) fn request_scope(fs: &SliceFsFilesystem) -> RequestScope {
+    let count = fs.content().progress();
+    RequestScope::enter_until(crate::request::Deadline::after(fs.clock(), fs.stall_limit()).map(|d| d.seeing(count)))
 }
 
 /// Run one handler inside one shared hold of the commit gate, and return

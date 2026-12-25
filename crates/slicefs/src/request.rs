@@ -9,7 +9,10 @@
 //! commit gate (`SliceFsFilesystem::gate_shared_bounded`). The deadline
 //! slides: each change of the store progress (or of the waited step) that a
 //! wait of the request sees ([`Patience::check`]) moves it to `stall_limit`
-//! after that time ([`Deadline::extend`]). So a request ends with EIO at its
+//! after that time ([`Deadline::extend`]). The deadline keeps the progress
+//! count that the request saw last, so progress that came while no wait ran
+//! (before the first wait, or between two waits) moves it when the next
+//! wait starts ([`Patience::start`]). So a request ends with EIO at its
 //! deadline only after `stall_limit` with no progress. The bound of the
 //! request pool (`pool::SUBMIT_WAIT`, `pool::DRAIN_WAIT`) holds because each
 //! wait of a job ends at most `stall_limit` after the last progress it saw,
@@ -49,6 +52,13 @@ use crate::content::Content;
 /// later inner deadline that was dropped is not extended. Production has no
 /// nested scope (the pool job of `MountedFs::run` and `write_job` are two
 /// separate paths); only tests nest.
+///
+/// The deadline also keeps the progress count of the store that the request
+/// saw last ([`Deadline::seeing`], review CR-01): at its start, then at each
+/// change that a wait saw. A wait that starts compares the count now with
+/// it ([`Patience::start`]), so progress that came while no wait of the
+/// request ran (before its first wait, or between two waits) moves the
+/// deadline too.
 #[derive(Clone)]
 pub struct Deadline {
     clock: Arc<dyn Clock>,
@@ -56,6 +66,11 @@ pub struct Deadline {
     at: Arc<AtomicU64>,
     /// The length that `extend` gives: zero for a deadline at a fixed time.
     limit: Duration,
+    /// The progress count of the store that the request saw last, plus 1;
+    /// 0: not known (a deadline made with no count). The count of the store
+    /// only goes up, so this only goes up (`fetch_max`), and a clone on
+    /// another thread that writes an older count cannot move it back.
+    seen: Arc<AtomicU64>,
 }
 
 /// `d` in nanoseconds, `None` when it does not fit in a `u64` (more than
@@ -69,14 +84,33 @@ impl Deadline {
     /// clock, no limit). Each `extend` moves it to `limit` after that time.
     pub fn after(clock: Arc<dyn Clock>, limit: Duration) -> Option<Deadline> {
         let at = nanos(clock.now().checked_add(limit)?)?;
-        Some(Deadline { clock, at: Arc::new(AtomicU64::new(at)), limit })
+        Some(Deadline { clock, at: Arc::new(AtomicU64::new(at)), limit, seen: Arc::new(AtomicU64::new(0)) })
     }
 
     /// The deadline at the time `at` of `clock`, with no length: an `extend`
     /// does not move it (a test builds a deadline that has passed with `at`
     /// zero, and it stays passed).
     pub fn at(clock: Arc<dyn Clock>, at: Duration) -> Deadline {
-        Deadline { clock, at: Arc::new(AtomicU64::new(nanos(at).unwrap_or(u64::MAX))), limit: Duration::ZERO }
+        Deadline { clock, at: Arc::new(AtomicU64::new(nanos(at).unwrap_or(u64::MAX))), limit: Duration::ZERO, seen: Arc::new(AtomicU64::new(0)) }
+    }
+
+    /// The deadline with `count` as the progress count of the store that the
+    /// request saw at its start (`fuse_callbacks::request_scope`). With no
+    /// count, the first wait of the request takes the count at its start as
+    /// the base, and progress before that wait does not move the deadline.
+    pub fn seeing(self, count: u64) -> Deadline {
+        self.seen.fetch_max(count.saturating_add(1), Ordering::AcqRel);
+        self
+    }
+
+    /// Record `count` as the progress count that the request saw last. True
+    /// when the deadline knew an earlier count that is lower: the store made
+    /// progress that no wait of the request saw. With no known count it only
+    /// records `count` (false).
+    fn saw(&self, count: u64) -> bool {
+        let new = count.saturating_add(1);
+        let old = self.seen.fetch_max(new, Ordering::AcqRel);
+        old != 0 && old < new
     }
 
     /// The clock of the deadline.
@@ -272,10 +306,23 @@ impl Patience {
     /// A wait that starts now on the clock of `content`, with the stall
     /// limit `limit` and the deadline of the request, if any. Start it
     /// before the first attempt of the wait.
+    ///
+    /// Progress of the store since the count that the deadline saw last
+    /// (review CR-01: progress that came while no wait of the request ran,
+    /// before its first wait or between two waits) extends the deadline now
+    /// and ticks the watchdog of the request pool, as a change that a check
+    /// sees does.
     pub(crate) fn start(content: &Content, limit: Duration, deadline: Option<Deadline>) -> Patience {
         let clock = content.clock();
+        let count = content.progress();
+        if let Some(d) = &deadline
+            && d.saw(count)
+        {
+            d.extend(d.clock().now());
+            crate::pool::tick();
+        }
         let stall = Stall::new(0, clock.now(), limit);
-        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), stall, deadline, part: None, count: content.progress(), epoch: 0 }
+        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), stall, deadline, part: None, count, epoch: 0 }
     }
 
     /// True when `(part, count)` is not the key of the last check. Each
@@ -305,6 +352,7 @@ impl Patience {
             // the read of the deadline below: a change that this check sees
             // at the time of the deadline keeps the request alive.
             if let Some(d) = &self.deadline {
+                d.saw(count);
                 d.extend(now);
             }
         }
@@ -607,6 +655,82 @@ mod tests {
         st.manual.advance(Duration::from_secs(10));
         assert_eq!(p.check(NO_PART), Verdict::Wait, "the change came before the deadline");
         assert_eq!(d.remaining(), LIMIT);
+    }
+
+    // ── Progress between two waits (review CR-01) ───────────────────────────
+
+    /// Progress of the store between two waits of a request (no wait ran):
+    /// the second wait sees it at its start, the deadline gets a whole limit
+    /// from that time, and the pool watchdog ticks once.
+    #[test]
+    fn a_wait_that_starts_after_unseen_progress_extends_the_deadline() {
+        let st = store();
+        let d = Deadline::after(st.manual.clone(), LIMIT).unwrap().seeing(st.content.progress());
+        let record = Arc::new(crate::pool::Progress::default());
+        crate::pool::with_current_progress(&record, || {
+            let mut first = Patience::start(&st.content, LIMIT, Some(d.clone()));
+            st.manual.advance(Duration::from_secs(10));
+            assert_eq!(first.check(NO_PART), Verdict::Wait);
+            drop(first);
+            st.manual.advance(Duration::from_secs(20));
+            st.bump(1);
+            st.manual.advance(Duration::from_secs(20));
+            assert_eq!(d.remaining(), Duration::from_secs(10), "no wait ran: the deadline did not move yet");
+            let _second = Patience::start(&st.content, LIMIT, Some(d.clone()));
+            assert_eq!(d.remaining(), LIMIT, "the second wait saw the progress at its start");
+            assert_eq!(record.read().0, 1, "the progress that the start saw ticks the pool once");
+        });
+    }
+
+    /// Progress that the first wait saw (and extended for) is not seen again
+    /// by the second wait: with no new progress the deadline does not move
+    /// at its start.
+    #[test]
+    fn progress_seen_by_one_wait_does_not_extend_again_at_the_next_wait() {
+        let st = store();
+        let d = Deadline::after(st.manual.clone(), LIMIT).unwrap().seeing(st.content.progress());
+        let mut first = Patience::start(&st.content, LIMIT, Some(d.clone()));
+        st.manual.advance(Duration::from_secs(10));
+        st.bump(1);
+        assert_eq!(first.check(NO_PART), Verdict::Wait);
+        assert_eq!(d.time(), Duration::from_secs(70), "the first wait saw the progress at 10 s");
+        drop(first);
+        st.manual.advance(Duration::from_secs(30));
+        let _second = Patience::start(&st.content, LIMIT, Some(d.clone()));
+        assert_eq!(d.time(), Duration::from_secs(70), "no new progress: the second start does not move the deadline");
+    }
+
+    /// The count that the request saw at its start is the base: progress
+    /// before the first wait moves the deadline at the start of that wait.
+    /// A deadline with no count takes the count at the first wait as the
+    /// base and does not move.
+    #[test]
+    fn the_first_wait_compares_with_the_count_at_the_request_start() {
+        let st = store();
+        let known = Deadline::after(st.manual.clone(), LIMIT).unwrap().seeing(st.content.progress());
+        let unknown = Deadline::after(st.manual.clone(), LIMIT).unwrap();
+        st.manual.advance(Duration::from_secs(40));
+        st.bump(1);
+        st.manual.advance(Duration::from_secs(10));
+        let _a = Patience::start(&st.content, LIMIT, Some(known.clone()));
+        let _b = Patience::start(&st.content, LIMIT, Some(unknown.clone()));
+        assert_eq!(known.time(), Duration::from_secs(110), "the progress before the first wait moves a deadline with a base");
+        assert_eq!(unknown.time(), LIMIT, "a deadline with no base takes the count now as its base, and does not move");
+        st.bump(1);
+        let _c = Patience::start(&st.content, LIMIT, Some(unknown.clone()));
+        assert_eq!(unknown.time(), Duration::from_secs(110), "after that it sees progress as a deadline with a base does");
+    }
+
+    /// A clone on another thread that records an older count cannot move
+    /// the count back: the next start does not see that progress again.
+    #[test]
+    fn the_seen_count_never_moves_back() {
+        let st = store();
+        let d = Deadline::after(st.manual.clone(), LIMIT).unwrap().seeing(5);
+        assert!(!d.clone().saw(3), "an older count is no progress");
+        assert!(!d.saw(5), "the same count is no progress");
+        assert!(d.saw(6), "a higher count is progress");
+        assert!(!d.saw(5), "the count did not move back to 5");
     }
 
     // ── Patience and the cancellable pause (Plan 69-02) ──────────────────────
