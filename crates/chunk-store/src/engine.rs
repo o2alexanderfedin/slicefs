@@ -1216,4 +1216,25 @@ mod tests {
             assert!(matches!(e, Error::UnknownHash(x) if x == other), "{e}");
         }
     }
+
+    /// STALL-01: the progress count is on the `Store`, so a new writer (the
+    /// writer is replaced when the zstd level changes) does not reset it.
+    #[test]
+    fn a_new_zstd_level_keeps_the_progress_count() {
+        let _dog = watchdog("a_new_zstd_level_keeps_the_progress_count", Duration::from_secs(60));
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(MemShared::new());
+        let cs = ChunkStore::new(mem_store(&m, dir.path()), Options::default()).unwrap();
+        cs.put(&xorshift(8 * KIB, 0x51a1_0001)).unwrap();
+        cs.sync().unwrap();
+        let c = cs.progress();
+        assert!(c >= 1, "the sync ended an upload: {c}");
+        let level = Options::default().zstd_level + 1;
+        cs.set_zstd_level(level);
+        assert_eq!(cs.level.load(Ordering::SeqCst), level, "the writer was replaced");
+        assert_eq!(cs.progress(), c, "the new writer did not reset the count");
+        cs.put(&xorshift(8 * KIB, 0x51a1_0002)).unwrap();
+        cs.sync().unwrap();
+        assert_eq!(cs.progress(), c + 1);
+    }
 }
