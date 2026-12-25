@@ -363,6 +363,7 @@ file. An environment variable overrides only the file.
 | `mount.meta_cache_size` | `SLICEFS_MOUNT_META_CACHE_SIZE` | `--meta-cache-size` | `64M` |
 | `mount.workers` | `SLICEFS_MOUNT_WORKERS` | `--workers` | the CPU count rule of `pool::default_workers` |
 | `mount.follow_interval` | `SLICEFS_MOUNT_FOLLOW_INTERVAL` | `--follow-interval` | `10` |
+| `mount.stall_limit` | `SLICEFS_MOUNT_STALL_LIMIT` | `--stall-limit` | `60` |
 | `gc.grace` | `SLICEFS_GC_GRACE` | `slicefs gc --grace` | `0` |
 | `gc.name_grace` | `SLICEFS_GC_NAME_GRACE` | `slicefs gc --name-grace` | `86400` |
 
