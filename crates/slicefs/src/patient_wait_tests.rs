@@ -1005,12 +1005,21 @@ fn g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move() {
 /// `RwLock` lets no new reader in while a writer waits). When the shared
 /// hold ends, the commit takes the gate, makes its cut and lets go. The end
 /// of its hold wakes the request: it gets the gate with no move of the
-/// clock. A commit that takes the gate with no wake leaves the request
-/// asleep until store progress or its deadline. On the base the wait paused
-/// on the clock between two asks.
+/// clock. The commit stays at `Pause::CommitGateReleased` (the gate is free,
+/// no node is written yet) until the request has its result: the rest of
+/// the commit makes store progress, which would wake the request too. A
+/// commit that takes the gate with no wake so leaves the request asleep. On
+/// the base the wait paused on the clock between two asks.
 #[test]
 fn g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move() {
     let rig = rig();
+    let (got_tx, got_rx) = channel::<()>();
+    let got_rx = Mutex::new(got_rx);
+    rig.fs.test_set_pause_hook(Some(Arc::new(move |at| {
+        if at == crate::filesystem::Pause::CommitGateReleased {
+            let _ = rt::within(&got_rx.lock().unwrap());
+        }
+    })));
     let shared = rig.fs.gate_shared();
     let (tx, commit_rx) = channel();
     let fs = Arc::clone(&rig.fs);
@@ -1025,7 +1034,9 @@ fn g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move() {
     let (rx, waiter) = gate_waiter(&rig);
     drop(shared);
     let r = rt::within(&rx);
+    got_tx.send(()).ok();
     let committed = rt::within(&commit_rx);
+    rig.fs.test_set_pause_hook(None);
     assert_eq!(r, Ok(Ok(())), "the gate wait must end when the commit lets go of the gate, with no move of the clock");
     assert_eq!(rig.manual.now(), Duration::ZERO, "the clock did not move");
     assert_eq!(committed, Ok(Ok(true)), "the commit ran");
