@@ -727,7 +727,6 @@ fn w02_a_parked_write_waits_through_five_rounds_of_store_progress() {
 /// EIO `LIMIT` after the last progress and counts one `busy_limit`. On the
 /// base: EIO 60 s after the first attempt.
 #[test]
-#[ignore = "red until 69-04: WAIT-03"]
 fn w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress() {
     let rig = rig();
     let before = rig.counters();
@@ -751,7 +750,6 @@ fn w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress() {
 /// at 10, 20 and 30 s), and ends `LIMIT` after the last one. On the base:
 /// no tick, and the end at 60 s.
 #[test]
-#[ignore = "red until 69-04: WAIT-03 pool tick"]
 fn w03_each_progress_step_of_a_busy_retry_ticks_the_pool_watchdog() {
     let rig = rig();
     let last = Duration::from_secs(30);
@@ -910,7 +908,6 @@ fn s04_a_stop_ends_a_gate_wait_at_once() {
 /// attempts at once, with EIO and no new attempt. On the base the pause
 /// sleeps on the clock (it reads no stop flag).
 #[test]
-#[ignore = "red until 69-04: stop"]
 fn s04_a_stop_ends_a_blocking_busy_retry_at_once() {
     let rig = rig();
     let (calls, quit) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
@@ -919,7 +916,11 @@ fn s04_a_stop_ends_a_blocking_busy_retry_at_once() {
     let retry = std::thread::spawn(move || {
         tx.send(handle_write_retrying(&fs, attempt)).ok();
     });
-    rt::until("the retry pauses after a busy attempt", || calls.load(Ordering::SeqCst) >= 1 && rig.manual.sleepers() >= 1);
+    // The first pause of the retry (`PAUSE_MIN`) is a slice wait on the
+    // clock (`pause_watch`, not a sleeper): it is blocked in it.
+    rt::until("the retry pauses after a busy attempt", || {
+        calls.load(Ordering::SeqCst) >= 1 && rig.manual.next_deadline() == Some(PAUSE_MIN)
+    });
     let n = calls.load(Ordering::SeqCst);
     let mark = Mark::now(&rig);
     rig.fs.stop_flag().stop_own();
@@ -937,7 +938,6 @@ fn s04_a_stop_ends_a_blocking_busy_retry_at_once() {
 /// EIO, one call, no clock advance, no count. On the base the retry pauses
 /// on the clock after the first attempt.
 #[test]
-#[ignore = "red until 69-04: stop"]
 fn s04_a_stop_before_a_busy_retry_allows_one_attempt() {
     let rig = rig();
     let (calls, quit) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));

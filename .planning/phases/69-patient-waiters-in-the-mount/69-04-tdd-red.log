@@ -1,0 +1,155 @@
+# 69-04 Task 1 RED: cargo test -p slicefs --lib handlers::tests::retry_busy (tests written, retry_busy not yet built)
+# tree: 20c0a625 + the five new handlers::tests
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+   Compiling storage-engine v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/storage-engine)
+   Compiling chunk-store v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/chunk-store)
+   Compiling prolly v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/prolly)
+   Compiling metadata v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/metadata)
+warning: ignoring -C extra-filename flag due to -o flag
+
+error[E0433]: failed to resolve: use of undeclared type `Retried`
+    --> crates/slicefs/src/handlers.rs:1242:13
+     |
+1242 |         let Retried::GaveUp { last, why, waited } = r else { panic!("the retry did not give up: {r:?}") };
+     |             ^^^^^^^ use of undeclared type `Retried`
+
+error[E0433]: failed to resolve: use of undeclared type `GiveUp`
+    --> crates/slicefs/src/handlers.rs:1243:25
+     |
+1243 |         assert_eq!(why, GiveUp::Stalled);
+     |                         ^^^^^^ use of undeclared type `GiveUp`
+
+error[E0433]: failed to resolve: use of undeclared type `Retried`
+    --> crates/slicefs/src/handlers.rs:1263:29
+     |
+1263 |         assert!(matches!(r, Retried::Done(EmptyResult::Error(libc::EIO))), "an EIO with no busy mark: {r:?}");
+     |                             ^^^^^^^ use of undeclared type `Retried`
+
+error[E0433]: failed to resolve: use of undeclared type `Retried`
+    --> crates/slicefs/src/handlers.rs:1274:29
+     |
+1274 |         assert!(matches!(r, Retried::Done(EmptyResult::Ok)), "two busy results, then Ok: {r:?}");
+     |                             ^^^^^^^ use of undeclared type `Retried`
+
+error[E0433]: failed to resolve: use of undeclared type `Retried`
+    --> crates/slicefs/src/handlers.rs:1296:13
+     |
+1296 |         let Retried::GaveUp { why, waited, .. } = r else { panic!("the retry did not give up: {r:?}") };
+     |             ^^^^^^^ use of undeclared type `Retried`
+
+error[E0433]: failed to resolve: use of undeclared type `GiveUp`
+    --> crates/slicefs/src/handlers.rs:1297:25
+     |
+1297 |         assert_eq!(why, GiveUp::Stalled);
+     |                         ^^^^^^ use of undeclared type `GiveUp`
+
+error[E0433]: failed to resolve: use of undeclared type `Retried`
+    --> crates/slicefs/src/handlers.rs:1310:13
+     |
+1310 |         let Retried::GaveUp { why, waited, .. } = r else { panic!("the retry did not give up: {r:?}") };
+     |             ^^^^^^^ use of undeclared type `Retried`
+
+error[E0433]: failed to resolve: use of undeclared type `GiveUp`
+    --> crates/slicefs/src/handlers.rs:1311:25
+     |
+1311 |         assert_eq!(why, GiveUp::Stalled);
+     |                         ^^^^^^ use of undeclared type `GiveUp`
+
+error[E0433]: failed to resolve: use of undeclared type `Retried`
+    --> crates/slicefs/src/handlers.rs:1334:29
+     |
+1334 |         assert!(matches!(r, Retried::Done(Ok(7))), "two busy errors, then Ok(7): {r:?}");
+     |                             ^^^^^^^ use of undeclared type `Retried`
+
+error[E0433]: failed to resolve: use of undeclared type `Retried`
+    --> crates/slicefs/src/handlers.rs:1343:13
+     |
+1343 |         let Retried::GaveUp { last, why, .. } = r else { panic!("the commit did not give up: {r:?}") };
+     |             ^^^^^^^ use of undeclared type `Retried`
+
+error[E0433]: failed to resolve: use of undeclared type `GiveUp`
+    --> crates/slicefs/src/handlers.rs:1344:25
+     |
+1344 |         assert_eq!(why, GiveUp::Stalled);
+     |                         ^^^^^^ use of undeclared type `GiveUp`
+
+error[E0425]: cannot find function `retry_busy` in this scope
+    --> crates/slicefs/src/handlers.rs:1237:13
+     |
+1237 |             retry_busy(&fs, "flush", || {
+     |             ^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `retry_busy` in this scope
+    --> crates/slicefs/src/handlers.rs:1258:13
+     |
+1258 |             retry_busy(&fs, "flush", || {
+     |             ^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `retry_busy` in this scope
+    --> crates/slicefs/src/handlers.rs:1269:13
+     |
+1269 |             retry_busy(&fs, "flush", || {
+     |             ^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `retry_busy` in this scope
+    --> crates/slicefs/src/handlers.rs:1290:13
+     |
+1290 |             retry_busy(&fs, "flush", || {
+     |             ^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `retry_busy` in this scope
+    --> crates/slicefs/src/handlers.rs:1309:81
+     |
+1309 |         let r = manual.drive(std::time::Duration::from_millis(1), 3 * limit, || retry_busy(&fs, "flush", busy_eio, is_eio));
+     |                                                                                 ^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `retry_busy` in this scope
+    --> crates/slicefs/src/handlers.rs:1324:13
+     |
+1324 |             retry_busy(&fs, "commit", || -> Result<u32, String> {
+     |             ^^^^^^^^^^ not found in this scope
+
+error[E0425]: cannot find function `retry_busy` in this scope
+    --> crates/slicefs/src/handlers.rs:1338:13
+     |
+1338 |             retry_busy(&fs, "commit", || -> Result<u32, String> {
+     |             ^^^^^^^^^^ not found in this scope
+
+Some errors have detailed explanations: E0425, E0433.
+For more information about an error, try `rustc --explain E0425`.
+warning: `slicefs` (lib test) generated 1 warning
+error: could not compile `slicefs` (lib test) due to 18 previous errors; 1 warning emitted
+exit: 101
