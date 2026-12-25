@@ -1117,3 +1117,80 @@ error: test failed, to rerun pass `-p slicefs --lib`
 
 file restored byte for byte: True
 RESULT RF8: red
+
+## RF9: WR-04: a stopped parked item gets no last attempt (it gives up before the attempt)
+
+Break:
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index d904f500..7e51024c 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -621,7 +621,7 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
+             // another head had no check while it waited). At its limit the
+             // item ends with no attempt; a stop still gets one last attempt.
+             let before = head.check();
+-            if matches!(before, WaitVerdict::Deadline | WaitVerdict::Stalled) {
++            if matches!(before, WaitVerdict::Deadline | WaitVerdict::Stalled | WaitVerdict::Stopped) {
+                 count_exit(&s.busy, before);
+                 st = give_up_head(s, st, ino, p);
+                 continue;
+```
+
+$ cargo test -p slicefs --lib -- --exact fuse_callbacks::tests::destroy_gives_a_parked_request_on_a_busy_store_one_last_attempt_then_eio
+exit: 101 (26 s)
+
+```
+running 1 test
+test fuse_callbacks::tests::destroy_gives_a_parked_request_on_a_busy_store_one_last_attempt_then_eio ... FAILED
+---- fuse_callbacks::tests::destroy_gives_a_parked_request_on_a_busy_store_one_last_attempt_then_eio stdout ----
+thread 'fuse_callbacks::tests::destroy_gives_a_parked_request_on_a_busy_store_one_last_attempt_then_eio' (84223002) panicked at crates/slicefs/src/fuse_callbacks.rs:1591:9:
+assertion `left == right` failed: one retry attempt in all
+  left: 0
+ right: 1
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 795 filtered out; finished in 0.39s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+file restored byte for byte: True
+RESULT RF9: red
+
+## RF10: WR-04: the stop exit of a parked item counts busy_limit
+
+Break:
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index d904f500..0be3decf 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -589,7 +589,8 @@ fn count_exit(busy: &storage_engine::BusyCounters, v: WaitVerdict) {
+     match v {
+         WaitVerdict::Deadline => busy.request_deadline.fetch_add(1, Ordering::Relaxed),
+         WaitVerdict::Stalled => busy.busy_limit.fetch_add(1, Ordering::Relaxed),
+-        WaitVerdict::Wait | WaitVerdict::Stopped => return,
++        WaitVerdict::Stopped => busy.busy_limit.fetch_add(1, Ordering::Relaxed),
++        WaitVerdict::Wait => return,
+     };
+ }
+ 
+```
+
+$ cargo test -p slicefs --lib -- --exact fuse_callbacks::tests::destroy_gives_a_parked_request_on_a_busy_store_one_last_attempt_then_eio
+exit: 101 (28 s)
+
+```
+running 1 test
+test fuse_callbacks::tests::destroy_gives_a_parked_request_on_a_busy_store_one_last_attempt_then_eio ... FAILED
+---- fuse_callbacks::tests::destroy_gives_a_parked_request_on_a_busy_store_one_last_attempt_then_eio stdout ----
+thread 'fuse_callbacks::tests::destroy_gives_a_parked_request_on_a_busy_store_one_last_attempt_then_eio' (84225904) panicked at crates/slicefs/src/fuse_callbacks.rs:1594:9:
+assertion `left == right` failed: a stop counts nothing
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 1 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 795 filtered out; finished in 0.39s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+file restored byte for byte: True
+RESULT RF10: red

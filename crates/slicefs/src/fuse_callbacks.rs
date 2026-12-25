@@ -1544,6 +1544,56 @@ mod tests {
         assert!(fs.is_shut_down());
     }
 
+    /// Review WR-04: at `destroy` a parked request on a store that stays
+    /// busy gets exactly one last attempt after the stop, then its reply is
+    /// `EIO`, the park is empty, and no busy counter changed (a stop counts
+    /// nothing). The park is on a manual clock that no test moves, so no
+    /// retry attempt runs before `destroy`: the stop makes the head due at
+    /// once.
+    #[test]
+    #[cfg(not(loom))]
+    fn destroy_gives_a_parked_request_on_a_busy_store_one_last_attempt_then_eio() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let rig = crate::patient_wait_tests::rig();
+        let fs = Arc::clone(&rig.fs);
+        let mut mfs = MountedFs::new(Arc::clone(&fs), None);
+        let before = rig.counters();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (attempts, after_stop) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (a, s, stop) = (Arc::clone(&attempts), Arc::clone(&after_stop), fs.stop_flag());
+        retry_or_park(
+            &fs,
+            &mfs.park,
+            "flush",
+            5,
+            0,
+            || {
+                crate::filesystem::mark_store_busy_for_test();
+                EmptyResult::Error(libc::EIO)
+            },
+            move || {
+                Box::new(move || {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    if stop.is_set() {
+                        s.fetch_add(1, Ordering::SeqCst);
+                    }
+                    crate::filesystem::mark_store_busy_for_test();
+                    EmptyResult::Error(libc::EIO)
+                })
+            },
+            move |r| tx.send(r).unwrap(),
+        );
+        assert!(rx.try_recv().is_err(), "the flush is parked: no reply before destroy");
+        assert_eq!(attempts.load(Ordering::SeqCst), 0, "no retry before destroy: the clock did not move");
+        rig.manual.drive(Duration::from_secs(1), Duration::from_secs(600), || Filesystem::destroy(&mut mfs));
+        let r = rx.try_recv();
+        assert!(matches!(r, Ok(EmptyResult::Error(libc::EIO))), "the parked flush on a busy store got {r:?} at destroy");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "one retry attempt in all");
+        assert_eq!(after_stop.load(Ordering::SeqCst), 1, "exactly one last attempt after the stop");
+        assert!(mfs.park.is_empty(), "the park is empty");
+        assert_eq!(rig.counters(), before, "a stop counts nothing");
+    }
+
     /// A request whose deadline has passed gets the failed result from
     /// `serve` and its handler does not run.
     #[test]
