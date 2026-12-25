@@ -1,0 +1,41 @@
+# Mutations of the stress-harness abort fix (macOS, 2026-12-25T18:12Z, on 951454d3; each restored with git checkout after its run).
+# M1 undoes the fix of e74ae579, M2 undoes the fix of 951454d3, M3 breaks the sync count of 3a94dfd7.
+# M4 is a coverage check, not a mutant of a fix: with M1 and without the worker counts, the setup and commit threads still fail the assert.
+
+## M1: new_fs_on opens the journal with open_log (DirHome::new, FileSync::Full) again
+ crates/slicefs-cli/tests/common/mod.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+assertion `left == right` failed: seed=1798222270833294000: the run on the manual clock made 12 disk syncs; its App says FileSync::Skip
+assertion `left == right` failed: seed=1798222270832649000: the run on the manual clock made 21 disk syncs; its App says FileSync::Skip
+assertion `left == right` failed: seed=1798222270833383000: the run on the manual clock made 26 disk syncs; its App says FileSync::Skip
+assertion `left == right` failed: seed=1798222270833245000: the run on the manual clock made 30 disk syncs; its App says FileSync::Skip
+assertion `left == right` failed: seed=1798222270833418000: the run on the manual clock made 74 disk syncs; its App says FileSync::Skip
+test result: FAILED. 2 passed; 5 failed; 6 ignored; 0 measured; 0 filtered out; finished in 5.10s
+
+## M2: the watchdog line goes through eprintln! again
+ crates/slicefs-cli/tests/stress_harness.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+thread 'a_watchdog_abort_prints_its_line_on_stderr' (85546960) panicked at crates/slicefs-cli/tests/stress_harness.rs:1770:5:
+the line of the watchdog is on the standard error of the child: status ExitStatus(unix_wait_status(6))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.08s
+
+## M3: FileSync::all (Full) does not count its sync
+ crates/storage/src/local.rs | 5 +----
+ 1 file changed, 1 insertion(+), 4 deletions(-)
+thread 'local::tests::a_full_sync_counts_on_its_thread_and_a_skipped_one_does_not' (85547825) panicked at crates/storage/src/local.rs:157:9:
+assertion `left == right` failed: each full sync counts one
+  left: 1
+ right: 3
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.08s
+
+## M4 (coverage check): the worker threads do not add their syncs to the run
+(with M1 applied too: the syncs of the workers alone must still fail the assert)
+ crates/slicefs-cli/tests/common/mod.rs     | 2 +-
+ crates/slicefs-cli/tests/stress_harness.rs | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+assertion `left == right` failed: seed=1798222307933245000: the run on the manual clock made 10 disk syncs; its App says FileSync::Skip
+assertion `left == right` failed: seed=1798222307933229000: the run on the manual clock made 10 disk syncs; its App says FileSync::Skip
+assertion `left == right` failed: seed=1798222307934013000: the run on the manual clock made 18 disk syncs; its App says FileSync::Skip
+assertion `left == right` failed: seed=1798222307933237000: the run on the manual clock made 26 disk syncs; its App says FileSync::Skip
+assertion `left == right` failed: seed=1798222307934175000: the run on the manual clock made 46 disk syncs; its App says FileSync::Skip
+test result: FAILED. 2 passed; 5 failed; 6 ignored; 0 measured; 0 filtered out; finished in 5.16s

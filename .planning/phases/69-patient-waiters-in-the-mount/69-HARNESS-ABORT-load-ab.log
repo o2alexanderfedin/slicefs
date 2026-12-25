@@ -1,0 +1,41 @@
+# Load A/B of the stress-harness abort (Docker on OrbStack, 8 vCPU; 2026-12-25).
+# Both binaries carry a DIAG build (not committed): the watchdog line on raw stderr with the stage, the commit pass and the clock,
+# and one 'STRESS idle' line per run: the longest real gap between two steps, by the stage of the step that ended it
+# (by_stage = [setup, workers, final commit, verify] ms), the longest commit pass, busy counters, store_busy_retries.
+# Load, the same for A and B: in the VM 4 loops of the stress_harness binary + 2 'dd bs=1M count=256 conv=fsync' writers;
+# on the host 6 loops of the macOS stress_harness binary (DIAG, journal sync Full) + 2 writers of 64 MiB with F_FULLFSYNC.
+# A: cebc06be + DIAG (journal of common::new_fs_on = DirHome::new, FileSync::Full).   B: A + the fix of e74ae579 (journal sync = the App's Skip).
+
+## A (HEAD): binary runs by exit code
+  20 rc=134
+## A: stage of the watchdog line of each abort
+  13 stage Setup; no commit pass runs
+  10 stage Workers; a commit pass runs for N ms
+   1 stage Workers; no commit pass runs
+## A: busy counters and store_busy_retries
+finished harness runs (STRESS idle lines): 22; with all busy counters 0: 22; with busy_retries=0: 22
+watchdog lines: 24; with a busy snapshot (the file system existed): 11, all of them 0: 11
+## A: sample watchdog lines (busy snapshot shortened)
+STRESS watchdog: no progress for 30 s, seed=1798220457072148558: stage Setup; no commit pass runs; 0 passes ended (longest 0 ms); 
+STRESS watchdog: no progress for 30 s, seed=1798220522968553133: stage Workers; no commit pass runs; 0 passes ended (longest 0 ms); busy counters {all 0}; clock at 100ms; not settled: []; loops: [stress commit loop (thread ThreadId(18)) waits for 500ms]; sleeps: []; slice waits: [ThreadId(18) until 500ms]
+STRESS watchdog: no progress for 30 s, seed=1798220543074755359: stage Workers; a commit pass runs for 33139 ms; 0 passes ended (longest 0 ms); busy counters {all 0}; clock at 250ms; not settled: [loop stress commit loop (thread ThreadId(30)) has not finished its pass]; loops: [stress commit loop (thread ThreadId(30)) runs its pass]; sleeps: []; slice waits: []
+STRESS watchdog: no progress for 30 s, seed=1798220542725889339: stage Workers; a commit pass runs for 34614 ms; 0 passes ended (longest 0 ms); busy counters {all 0}; clock at 250ms; not settled: [loop stress commit loop (thread ThreadId(23)) has not finished its pass]; loops: [stress commit loop (thread ThreadId(23)) runs its pass]; sleeps: []; slice waits: []
+STRESS watchdog: no progress for 30 s, seed=1798220636511659107: stage Workers; a commit pass runs for 30017 ms; 0 passes ended (longest 0 ms); busy counters {all 0}; clock at 250ms; not settled: [loop stress commit loop (thread ThreadId(20)) has not finished its pass]; loops: [stress commit loop (thread ThreadId(20)) runs its pass]; sleeps: []; slice waits: []
+STRESS watchdog: no progress for 30 s, seed=1798220636623111324: stage Workers; a commit pass runs for 40399 ms; 0 passes ended (longest 0 ms); busy counters {all 0}; clock at 250ms; not settled: [loop stress commit loop (thread ThreadId(28)) has not finished its pass]; loops: [stress commit loop (thread ThreadId(28)) runs its pass]; sleeps: []; slice waits: []
+## A: longest windows of the finished runs (ms)
+setup 27674 workers 23287 final commit 29496 verify 532
+25274 25378 27030 29359 33324 <- the 5 longest passes
+
+## B (fix): binary runs by exit code
+  21 rc=0
+finished harness runs (STRESS idle lines): 210; with all busy counters 0: 210; watchdog lines: 0
+ 210 busy_retries=0
+## B: longest windows (ms)
+setup 393 workers 550 final commit 254 verify 137
+348 350 436 465 549 <- the 5 longest passes
+## host loops (macOS binary, both phases): all exit 0
+A: 54 of       54; B: 79 of       79
+
+## After the commits (951454d3, no DIAG), scratchpad linux-loop: the binary alone and under the VM load (no host load)
+ALONE ok=40 fail=0
+LOAD 40 ok of 40
