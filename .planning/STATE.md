@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 69
 current_phase_name: Patient waiters in the mount
 status: planning
-stopped_at: Completed 69-05-PLAN.md
-last_updated: "2026-12-25T12:38:35.309Z"
+stopped_at: Completed 69-06-PLAN.md
+last_updated: "2026-12-25T14:26:49.773Z"
 last_activity: 2026-12-24
 last_activity_desc: Phase 68 complete, transitioned to Phase 69
-state_head: 6abd0999b5e9a4229579f8064151c3db29b4db12
+state_head: d91ef026edf3e032bd175a1727abd5c19f50177a
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 15
-  completed_plans: 14
+  completed_plans: 15
   percent: 14
 ---
 
@@ -149,6 +149,7 @@ Last activity: 2026-12-24 — Phase 68 complete, transitioned to Phase 69
 | Phase 69 P03 | 45min | 3 tasks | 12 files |
 | Phase 69 P04 | 38min | 3 tasks | 6 files |
 | Phase 69 P05 | 51min | 3 tasks | 8 files |
+| Phase 69 P06 | 105min | 3 tasks | 9 files |
 
 ## Accumulated Context
 
@@ -324,6 +325,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 69]: 69-05: the retry thread checks a parked item's Patience before each attempt too; an item whose time is up makes no attempt, an item that waited behind another head sees the progress and keeps its deadline
 - [Phase 69]: 69-05: the park space wait has a clock track and space_freed calls runs() before the notify (as has_work); cure of an i02 manual-clock flake; no change on the system clock
 - [Phase 69]: 69-05: at unmount a parked request on a busy store gets one last attempt, then EIO (destroy sets the stop flag first); before, the park retried until done or 60 s
+- [Phase 69]: 69-06: the mutation tally counts by plan log: 36 deterministic red rows (31 planned + 5 extra in 69-03) + 1 statistical (M32); the plan's sort -u count of 31 hides the duplicated IDs M17-M20
+- [Phase 69]: 69-06: a test script now sets a done flag while still tracked; advance_until waits for it, not JoinHandle::is_finished (cure of a Linux flake in w02_a_step_waiter_in_a_request_waits_through_five_rounds)
+- [Phase 69]: 69-06: WAIT-03 stays open (partial by decision, Phase 71); WAIT-01 and WAIT-02 are complete
 
 ### Pending Todos
 
@@ -418,8 +422,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-25T12:38:34.749Z
-Stopped at: Completed 69-05-PLAN.md
+Last session: 2026-12-25T14:26:49.315Z
+Stopped at: Completed 69-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
