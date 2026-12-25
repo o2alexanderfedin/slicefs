@@ -152,6 +152,12 @@ fn script(rig: &Rig, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> Scrip
 
 /// `script` on `manual`.
 fn script_on(manual: &Arc<ManualClock>, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> Script {
+    script_held(manual, events, None)
+}
+
+/// `script_on` whose thread, after its track ended and before it ends,
+/// blocks until `exit_hold` has a message (a test of `Script::ended`).
+fn script_held(manual: &Arc<ManualClock>, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>, exit_hold: Option<Receiver<()>>) -> Script {
     let clock: Arc<dyn Clock> = manual.clone();
     let (ready_tx, ready) = channel();
     let done = Arc::new(AtomicBool::new(false));
@@ -159,6 +165,9 @@ fn script_on(manual: &Arc<ManualClock>, events: Vec<(Duration, Box<dyn FnOnce() 
     let h = std::thread::Builder::new()
         .name("the script of the test".to_string())
         .spawn(move || {
+            // Dropped after `_track` (locals drop in reverse order): the hold
+            // is between the end of the track and the end of the thread.
+            let _exit_hold = exit_hold.map(BlockOnDrop);
             let _track = clock.track("the script of the test");
             ready_tx.send(()).ok();
             for (at, event) in events {
@@ -199,6 +208,39 @@ impl Script {
         rt::until("the script thread ended", || self.h.is_finished());
         self.h.join().expect("the script ended with no panic");
     }
+}
+
+/// A value whose drop blocks until its channel has a message (or after
+/// `rt::HOLD`). In a script thread it holds that thread after the track of
+/// the script ended: the gap that `Script::ended` covers (69-06 deviation
+/// 3). A thread-local destructor (the hook that the review proposed) does not
+/// do this: `JoinHandle::is_finished` is true before the thread-local
+/// destructors run.
+struct BlockOnDrop(Receiver<()>);
+
+impl Drop for BlockOnDrop {
+    fn drop(&mut self) {
+        rt::hold(&self.0);
+    }
+}
+
+/// Review IN-06: the clock stops at the last event of a script, also when
+/// the thread of the script still runs after its track ended (here a hold
+/// in its last drop). `advance_until` with `Script::ended` returns at the
+/// time of the event, while the thread is still alive. With `is_finished`
+/// alone the clock would run to the limit.
+#[test]
+fn script_end_is_seen_before_the_thread_exits() {
+    const EVENT_AT: Duration = Duration::from_secs(5);
+    let manual = ManualClock::new();
+    let (release, held) = channel::<()>();
+    let script = script_held(&manual, vec![(EVENT_AT, Box::new(|| {}))], Some(held));
+    let used = manual.advance_until(STEP, LIMIT, || script.ended());
+    let alive = !script.h.is_finished();
+    release.send(()).ok();
+    script.join();
+    assert_eq!(used, EVENT_AT, "the clock stopped at the last event");
+    assert!(alive, "the script thread was still alive (in its thread-local destructor) when the clock stopped");
 }
 
 /// A bump of the progress count at each round: 59 s, 118 s, ... 295 s.
