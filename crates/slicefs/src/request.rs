@@ -334,10 +334,12 @@ impl Patience {
             crate::pool::tick();
             // The progress gives the whole request a new stall limit. Before
             // the read of the deadline below: a change that this check sees
-            // at the time of the deadline keeps the request alive.
+            // at the time of the deadline keeps the request alive. The time
+            // is read on the clock of the deadline (review IN-04: in a mount
+            // it is the clock of the store, but a scope can be on another).
             if let Some(d) = &self.deadline {
                 d.saw(count);
-                d.extend(now);
+                d.extend(d.clock().now());
             }
         }
         (self.part, self.count) = (Some(part), count);
@@ -645,6 +647,22 @@ mod tests {
         st.manual.advance(Duration::from_secs(10));
         assert_eq!(p.check(NO_PART), Verdict::Wait, "the change came before the deadline");
         assert_eq!(d.remaining(), LIMIT);
+    }
+
+    /// Review IN-04: a deadline on another clock than the store is
+    /// extended with the time of its own clock.
+    #[test]
+    fn patience_extends_the_deadline_on_the_clock_of_the_deadline() {
+        let st = store();
+        let other = ManualClock::new();
+        other.advance(Duration::from_secs(1000));
+        let d = Deadline::after(other.clone(), LIMIT).unwrap();
+        let mut p = Patience::start(&st.content, LIMIT, Some(d.clone()));
+        other.advance(Duration::from_secs(30));
+        st.manual.advance(Duration::from_secs(30));
+        st.bump(1);
+        assert_eq!(p.check(NO_PART), Verdict::Wait);
+        assert_eq!(d.time(), Duration::from_secs(1090), "a whole limit from the time of the clock of the deadline");
     }
 
     // ── Progress between two waits (review CR-01) ───────────────────────────

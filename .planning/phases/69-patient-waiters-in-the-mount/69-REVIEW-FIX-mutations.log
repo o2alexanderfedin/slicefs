@@ -1423,3 +1423,66 @@ error: test failed, to rerun pass `-p slicefs --lib`
 
 file restored byte for byte: True
 RESULT RF13: red
+
+## RF14: IN-04: Patience::check extends the deadline with the time of the store clock
+
+Break:
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index 066d9cc6..3c9c1ca6 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -334,7 +334,9 @@ impl Patience {
+             crate::pool::tick();
+             // The progress gives the whole request a new stall limit. Before
+             // the read of the deadline below: a change that this check sees
+-            // at the time of the deadline keeps the request alive.
++            // at the time of the deadline keeps the request alive. The time
++            // is read on the clock of the deadline (review IN-04: in a mount
++            // it is the clock of the store, but a scope can be on another).
+             if let Some(d) = &self.deadline {
+                 d.saw(count);
+                 d.extend(now);
+@@ -647,6 +649,22 @@ mod tests {
+         assert_eq!(d.remaining(), LIMIT);
+     }
+ 
++    /// Review IN-04: a deadline on another clock than the store is
++    /// extended with the time of its own clock.
++    #[test]
++    fn patience_extends_the_deadline_on_the_clock_of_the_deadline() {
++        let st = store();
++        let other = ManualClock::new();
++        other.advance(Duration::from_secs(1000));
++        let d = Deadline::after(other.clone(), LIMIT).unwrap();
++        let mut p = Patience::start(&st.content, LIMIT, Some(d.clone()));
++        other.advance(Duration::from_secs(30));
++        st.manual.advance(Duration::from_secs(30));
++        st.bump(1);
++        assert_eq!(p.check(NO_PART), Verdict::Wait);
++        assert_eq!(d.time(), Duration::from_secs(1090), "a whole limit from the time of the clock of the deadline");
++    }
++
+     // ── Progress between two waits (review CR-01) ───────────────────────────
+ 
+     /// Progress of the store between two waits of a request (no wait ran):
+```
+
+$ cargo test -p slicefs --lib -- --exact request::tests::patience_extends_the_deadline_on_the_clock_of_the_deadline
+exit: 101 (29 s)
+
+```
+running 1 test
+test request::tests::patience_extends_the_deadline_on_the_clock_of_the_deadline ... FAILED
+---- request::tests::patience_extends_the_deadline_on_the_clock_of_the_deadline stdout ----
+thread 'request::tests::patience_extends_the_deadline_on_the_clock_of_the_deadline' (84322132) panicked at crates/slicefs/src/request.rs:665:9:
+assertion `left == right` failed: a whole limit from the time of the clock of the deadline
+  left: 1060s
+ right: 1090s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 798 filtered out; finished in 0.28s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+file restored byte for byte: True
+RESULT RF14: red
