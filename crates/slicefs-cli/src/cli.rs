@@ -203,6 +203,7 @@ pub struct Cli {
 
 /// Subcommands available via the `slicefs` binary.
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant, reason = "the parsed command line: one value for each run; `Mount` has the most flags")]
 pub enum Cmd {
     /// Mount a SliceFS store at the given mountpoint.
     ///
