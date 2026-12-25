@@ -38,7 +38,8 @@ log, which has only the records of finished requests.
   queue stays bounded.
 - The reader waits for a free slot as long as the workers make progress.
   Progress is any of these: a job ends, a store put or read on a worker, a
-  step wait that saw the step move, or a write-log sync in flight. When
+  wait of a request that saw the store or the step move, or a write-log
+  sync in flight. When
   nothing moves for 200 s (`SUBMIT_WAIT`), the daemon aborts: the workers
   are stuck. After a wait of 10 s, the reader prints one line of warning.
 - At unmount the pool runs every queued job and joins the workers. The
@@ -47,27 +48,75 @@ log, which has only the records of finished requests.
 
 ## The deadline of a request
 
-Each request job runs in one `RequestScope` with one deadline: 120 s after
-the job starts (`REQUEST_MAX` in `request.rs`). The time in the queue does
-not count. The deadline is a time on the clock of the mount (see
-[clocks.md](clocks.md)).
+Each request job runs in one `RequestScope` with one deadline:
+`stall_limit` after the job starts (`request_scope` in `fuse_callbacks.rs`).
+`stall_limit` is the key `mount.stall_limit` (default 60 s,
+`crates/slicefs/src/config.rs`). The time in the queue does not count. The
+deadline is a time on the clock of the mount (see [clocks.md](clocks.md)).
 
-These waits read the deadline. At the deadline, each one ends the request
-with `EIO`:
+The deadline slides. Each wait of the request reads the progress count of
+the store (`Patience::check` in `request.rs`). When the count changes, the
+wait moves the deadline to `stall_limit` after that time
+(`Deadline::extend`). The deadline never moves back. All clones of the
+deadline share one time. Thus a request ends at its deadline only after
+`stall_limit` with no store progress.
+
+The deadline also keeps the progress count of the store that the request
+saw last: the count at the start of the job (`Deadline::seeing`), then
+each count that a wait saw. When a wait starts (`Patience::start`), it
+compares the count now with that count. Thus progress that comes while no
+wait of the request runs (before the first wait, or between two waits)
+also moves the deadline. The deadline then moves to `stall_limit` after
+the start of that wait, not after the time of the progress. For example,
+with progress at 1 s and a first wait at 59 s, the request ends with
+`EIO` at 119 s if no more progress comes.
+
+These waits use this rule. Each one ends the request with `EIO` at the
+deadline:
 
 - the wait for the commit gate (`gate_shared_bounded`);
 - the wait for a step of a file that another thread runs now
-  (`CellGuard::wait_step`). Each slice of that wait is 15 s at most, and
-  the wait goes on only while the step makes progress;
-- the retries after a busy store;
-- the wait of a parked request for room in the retry park.
+  (`CellGuard::wait_step`). For this wait, a progress of the step also
+  counts as progress;
+- the retries after a busy store (`handlers::retry_busy`);
+- the wait of a parked request for room in the retry park
+  (`RetryPark::admit`).
 
-The clock starts one time for each request. A second wait in the same
-request does not start it again. Thus the sum of all waits of one request
-has a known bound: 120 s, plus one store wait of 10 s (`Tuning::slot_wait`),
-plus the throttle wait of 0.2 s, that is 130.2 s, plus store work and
-write-log syncs, which count as progress. The 200 s limits of the pool stay
-above this sum.
+A stop ends each of these waits within one second, and the stop adds to no counter. A
+stop is the stop flag of the mount: the first `SIGTERM`, `SIGINT` or
+`SIGHUP`, or the unmount of this mount. A blocked wait reads the flag at
+least one time each second.
+
+Each request gets one deadline, at its start. A second wait in the same
+request does not make a new deadline: it moves the same deadline, and
+only for progress. Thus one request job with no progress has
+a known bound: `stall_limit`, plus one store wait of 10 s
+(`Tuning::slot_wait`), plus the throttle wait of 0.2 s. With the default,
+this is 70.2 s, plus store work and write-log syncs, which count as
+progress. Each progress that a wait sees also tells the pool that the
+workers move (`pool::tick`). The 200 s limits of the pool (`SUBMIT_WAIT`,
+`DRAIN_WAIT`) stay above this sum: `check_stall_limit` allows at most
+66 s, so 200 s stays above 3 x `stall_limit`. When the store wait also
+uses `stall_limit` (Phase 70), the bound is 2 x `stall_limit` + 0.2 s,
+that is 120.2 s with the default. This is also below 200 s.
+
+The step wait and the gate wait have no upper limit while the store makes
+progress. Store progress also comes from work that is not the holder: the
+flusher, the commit timer, the writes of other files, and the other mounts
+of the store process. Thus a holder that is stuck (for example, on a lock)
+keeps its waiters in the wait while the store moves for other work. Each
+waiter also tells the pool that the workers move (a tick). Thus the pool
+limit of 200 s does not find the stuck holder. This is a known cost
+(review WR-01). A tick only when the waited step moves does not prevent
+this cost, and it can abort a correct wait. A holder that waits for the
+uploads of other work does not move its step. For example, with
+`background_uploads` on (the default), a put of a large object that finds
+the large upload slots full waits for an upload to end, with no limit.
+While other writers take the free slots, the step of the holder does not
+move, but each upload that ends is store progress. Thus its waiter can
+wait longer than 200 s. The gate wait has the same
+rule: the holder of the gate is a commit, and the commit waits for the
+uploads of the store.
 
 `release` and `releasedir` have no deadline
 (`request::without_deadline`). The kernel does not make the process wait
@@ -75,7 +124,13 @@ for them, and a release that stops at the deadline would leave the handle
 and its write state open.
 
 Code that runs with no scope (the flusher, the commit timer, the tests) has
-no deadline.
+no deadline. A step wait or a busy retry in such code still ends after
+`stall_limit` with no store progress. For a step wait or a busy retry in a
+request, the deadline and the stall end at the same time, and the deadline
+wins: the exit counts `request_deadline`. With no scope, the exit counts
+`step_wait` or `busy_limit`. The gate wait counts `gate_deadline`, and the
+wait for room in the retry park counts `parked_queue_space`, at both
+exits.
 
 ## The commit gate
 
@@ -93,6 +148,25 @@ The commit gate is a read-write lock of the file system.
   across a wait.
 - A request that waits for the gate stops at its deadline. A commit that
   waits for the gate has no deadline.
+- A request that waits for the gate does not pause for a fixed time
+  between two tries. It sleeps until one of these events occurs
+  (`GateWake` in `filesystem.rs`):
+  - An exclusive hold of the gate ends.
+  - The store makes progress.
+  - The stop flag is set.
+  - The stall limit or the deadline comes.
+
+  The end of each exclusive hold (a commit, or the start of a garbage
+  collection, GC) wakes all requests that wait. Before a request tries to
+  get the gate, it reads the count of ended holds. Thus, when a hold ends
+  after the try, the request always wakes. The std `RwLock` (the
+  read-write lock of the Rust standard library) lets no new reader in
+  while a writer waits. Thus a request can also wait behind a commit that
+  only waits for the gate. The end of that commit wakes the request. On
+  the clock of a test, one wait thus costs a few clock stops for each
+  event, not one stop for each pause (#839). Each stop is one step of the
+  test clock. Store progress and the stop flag are read at least one time
+  each second, as in the step wait.
 
 ## The retry park
 
@@ -112,9 +186,12 @@ the whole mount.
    (`PAUSE_MAX`). No lock is held between two attempts. Each attempt takes
    the commit gate for its own span only.
 4. The item ends when an attempt does not meet a busy store: the retry
-   thread sends the reply. After a busy attempt past the deadline of the
-   request, or past 60 s from the first attempt (`STORE_BUSY_RETRY_MAX`),
-   the item ends with `EIO`.
+   thread sends the reply. The item ends with `EIO` after `stall_limit`
+   with no store progress, or at the deadline of the request. The time
+   starts before the first attempt, on the request thread. The retry
+   thread checks the item before each attempt and after each busy attempt.
+   At a stop, the head item is due at once: it gets one last attempt, and
+   if the store is still busy, it ends with `EIO`.
 
 Rules of the park:
 
@@ -123,13 +200,18 @@ Rules of the park:
   waits behind them: it makes its first attempt on the retry thread.
 - **Memory.** The payload bytes of the parked items are at most 8 MiB
   (`QUEUE_BYTES`), the same bound as the queue of the pool. A write over the
-  bound waits for room until its deadline, then fails with `EIO`. A flush
-  or an fsync has no payload and is always admitted.
+  bound waits for room while the store makes progress. It fails with `EIO`
+  after `stall_limit` with no store progress or at its deadline. A stop
+  ends this wait within one second. A flush or an fsync has no payload and is always
+  admitted.
 - **fsync.** The flush part of an fsync can be parked. The sync of the write
   log then runs on the thread that finished the flush.
-- **Unmount.** After the drain of the pool, `close_and_drain` runs each
-  item until it is done or gives up, then joins the retry thread. The daemon
-  aborts only after 200 s with no progress (`DRAIN_WAIT`).
+- **Unmount.** `destroy` sets the stop flag first. After the drain of the
+  pool, `close_and_drain` runs each item until it is done or gives up, then
+  joins the retry thread. Because of the stop, each item gets one last
+  attempt: an attempt that succeeds sends its reply, and an item on a busy
+  store ends with `EIO`. The daemon aborts only after 200 s with no
+  progress (`DRAIN_WAIT`).
 - **Limit.** The first attempt still runs on the request thread, so it can
   wait one store wait of 10 s before it is parked.
 
@@ -149,13 +231,11 @@ See [write-log.md](write-log.md#overlays).
 
 | Constant | Value | Where |
 |---|---|---|
-| `REQUEST_MAX` | 120 s | `crates/slicefs/src/request.rs` |
+| `STALL_LIMIT_DEFAULT` (`mount.stall_limit`) | 60 s (default; 1 to 66) | `crates/slicefs/src/config.rs` |
 | `SUBMIT_WAIT`, `DRAIN_WAIT` | 200 s | `crates/slicefs/src/pool.rs` |
 | `DEFAULT_WORKERS_MAX` | 8 | `crates/slicefs/src/pool.rs` |
 | `WORKERS_LIMIT` | 65,536 | `crates/slicefs/src/pool.rs` |
 | `QUEUE_BYTES` | 8 MiB | `crates/slicefs/src/pool.rs` |
 | `PAUSE_MIN`, `PAUSE_MAX` | 50 ms, 1 s | `crates/slicefs/src/retry.rs` |
-| `STORE_BUSY_RETRY_MAX` | 60 s | `crates/slicefs/src/filesystem.rs` |
-| step wait slice, step wait max | 15 s, 120 s | `STEP_WAIT`, `STEP_WAIT_MAX` in `crates/slicefs/src/filesystem.rs` |
 | `THROTTLE_WAIT` | 200 ms | `crates/slicefs/src/filesystem.rs` |
 | `Tuning::slot_wait` | 10 s | `crates/storage-engine/src/store.rs` |

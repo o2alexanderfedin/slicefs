@@ -356,7 +356,15 @@ Plans:
   2. The request deadline, the commit-gate wait and the parked-queue space wait: with a finished upload every 59 s for several rounds, none of them ends in EIO; with no progress, each ends at the stall limit. The tests fail before the change (WAIT-02).
   3. Replay, commit and the test harness use one blocking busy-retry on `Stall`: it waits while uploads finish, gives the typed busy error at the stall limit, and each progress step ticks the pool watchdog, so the daemon is not stopped while a progressing store is waited on (WAIT-03). The new release and commit cases of Phase 71 use the same retry.
   4. The stop flag of Phase 68 ends each of these waits at once, tested on a manual clock with no advance of the clock.
-**Plans**: TBD
+**Plans**: 6/6 plans executed
+
+Plans:
+- [x] 69-01-PLAN.md — Wave 0: the criterion tests, red on the phase base (logs saved, committed ignored), and the SlowBackend end-to-end spike
+- [x] 69-02-PLAN.md — Patience, wait_on_until, pause_watch, stall_limit through the App to every fs, wait_step on Patience, Started::stop sets the own flag (WAIT-01)
+- [x] 69-03-PLAN.md — sliding request deadline of stall_limit (no fixed 120 s), the commit-gate wait on Patience (WAIT-02)
+- [x] 69-04-PLAN.md — retry_busy with Retried/GiveUp; the two loops, handle_flush and the S7 harness write and commit on it (WAIT-03)
+- [x] 69-05-PLAN.md — the park on Patience (item, space wait, retry thread, first attempt); the fixed busy window removed (WAIT-02)
+- [x] 69-06-PLAN.md — user and design text (af:plain), phase gate and the tally of 31 mutations
 
 ### Phase 70: Engine slot wait (#734)
 
@@ -381,6 +389,8 @@ Plans:
   2. Replay at mount waits on a busy store and does not stop. A record whose inode could not be finished is not marked as replayed; after the store is free, or after a crash and a new mount, the content is complete. If the EVID-03 test showed a loss, it now passes (REL-02).
   3. `root commit`, the commit after replay and the final commit at unmount try again on a busy store, outside the exclusive gate: readers and writers of the mount are not blocked while the retry waits. A store that is busy for several stall-limit periods but makes progress gives success; with no progress the caller gets the typed busy error and not `Corrupted` (REL-03).
   4. A test in the in-process crash suite (`crash_inproc/fault.rs`) shows that a whole-commit retry after a made cut loses no acknowledged data and leaves no damaged commit (REL-03).
+  5. The gate wait of `release` and `releasedir` has the stall limit and ends at the stop flag, like the other gate waits of Phase 69 (carried from the Phase 69 review).
+  6. A busy-retry pause on the manual clock cannot wait for a clock that nobody moves: the final commit of the stress harness on a busy store ends or moves the clock, and a test shows it (carried from the Phase 69 stress-harness debug session).
 **Plans**: TBD
 
 ### Phase 72: Pessimistic step fallback (#655)

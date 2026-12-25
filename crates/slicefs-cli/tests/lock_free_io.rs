@@ -872,12 +872,12 @@ fn fs_of(app: &slicefs::App) -> (SliceFsFilesystem, TempDir) {
     (fs, dir)
 }
 
-/// WR-05: a stream writer waits for the step in flight while the step makes
-/// progress (store work on its thread), and gets EIO only after a slice of
-/// the wait with no progress. The slice is 200 ms here. The step, the slice
-/// and the wait are on a `ManualClock` (Phase 45, VT-03): the step sleeps on
-/// the clock, and the test moves the clock only while the waiting writer and
-/// the step wait on it.
+/// WR-05, WAIT-01: a stream writer waits for the step in flight while the
+/// step makes progress (store work on its thread), and gets EIO only after
+/// the stall limit with no progress (200 ms here). The step and the wait
+/// are on a `ManualClock` (Phase 45, VT-03): the step sleeps on the clock,
+/// and the test moves the clock only while the waiting writer and the step
+/// wait on it.
 #[test]
 fn a_writer_waits_for_a_step_while_it_makes_progress() {
     /// One round of the step: a store put (or none), then a sleep of the clock.
@@ -890,7 +890,7 @@ fn a_writer_waits_for_a_step_while_it_makes_progress() {
     let manual = ManualClock::new();
     let app = common::manual_app(Arc::clone(&manual), storage_engine::Tuning::default());
     let (fs, _dir) = fs_of(&app);
-    fs.test_set_step_wait(Duration::from_millis(200));
+    fs.test_set_stall_limit(Duration::from_millis(200));
     let (ino, fh) = fs.test_create(1, "s", 0o644, 0, 0, 0).unwrap();
     let mut model = seeded(130, 64 * KIB);
     fs.test_write(fh, 0, &model).unwrap();
@@ -949,7 +949,7 @@ fn a_writer_waits_for_a_step_while_it_makes_progress() {
     put(&mut model, 64 * KIB, &a);
     put(&mut model, 128 * KIB, &b);
     let (a, _, r) = run(&fs, 192 * KIB, false);
-    assert_eq!(r, Err(libc::EIO), "a step with no progress for a slice gives EIO");
+    assert_eq!(r, Err(libc::EIO), "a step with no progress for the stall limit gives EIO");
     assert_eq!(
         counters.snapshot(),
         storage_engine::BusySnapshot { step_wait: before.step_wait + 1, ..before },
@@ -967,7 +967,7 @@ fn a_writer_waits_for_a_step_while_it_makes_progress() {
 #[test]
 fn a_panic_in_a_step_clears_the_step_token() {
     let (fs, _dir) = fresh_fs();
-    fs.test_set_step_wait(Duration::from_millis(200));
+    fs.test_set_stall_limit(Duration::from_millis(200));
     let (ino, fh) = fs.test_create(1, "s", 0o644, 0, 0, 0).unwrap();
     let mut model = seeded(140, 64 * KIB);
     fs.test_write(fh, 0, &model).unwrap();

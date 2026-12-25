@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use object_core::hash::ObjectHasher;
 use storage::FileSync;
@@ -54,6 +55,13 @@ pub trait HostPlaces {
     /// `FileSync::Full`).
     fn file_sync(&self) -> FileSync {
         FileSync::Full
+    }
+    /// The time with no progress of the store after which a wait for the
+    /// store ends with an error: `mount.stall_limit` of the config (default
+    /// [`crate::config::STALL_LIMIT_DEFAULT`]). Each file system that a mount
+    /// builds gets it.
+    fn stall_limit(&self) -> Duration {
+        crate::config::STALL_LIMIT_DEFAULT
     }
 }
 
@@ -298,6 +306,10 @@ impl HostPlaces for App {
 
     fn file_sync(&self) -> FileSync {
         self.inner.file_sync
+    }
+
+    fn stall_limit(&self) -> Duration {
+        crate::mount::stall_limit(&self.inner.config)
     }
 }
 

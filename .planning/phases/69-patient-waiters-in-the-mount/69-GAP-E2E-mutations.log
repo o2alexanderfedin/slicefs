@@ -1,0 +1,255 @@
+# Phase 69 verification gap: mutation check of the three new end-to-end tests
+
+The verification gap (69-VERIFICATION.md, truth 8) asked for end-to-end
+tests of three waits: the request deadline, the commit-gate wait and the
+wait for park space. The waits were already correct, so a new test cannot
+be red on the current code. These mutations are the red check: each one
+puts back a fixed limit on one wait, and the test of that wait must fail.
+
+Each row: one break is applied to a clean source file; the named test runs
+alone (--exact, under timeout 500); the output is below; the file is
+restored with git checkout. "RESULT GEn: red" is written only when exactly
+one test ran, that test is FAILED, and the exit is not 0.
+Harness: a script in the session scratchpad (not in the repo).
+Base: efd414b7 plus the uncommitted new tests in crates/slicefs/src/patient_wait_tests.rs.
+IDs: GE1-GE6 (new prefix; no ID of Phase 69 is used again).
+
+## GE1: the step wait of a request takes a fixed copy of the request deadline (no slide) -> patient_wait_tests::e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index f66fd319..e826bfbb 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -717,7 +717,7 @@ impl CellGuard<'_> {
+         let ctl = self.ctl;
+         let _waiting = Waiting::enter(&ctl.step_waiters);
+         let stop = self.content.stop_flag();
+-        let mut p = Patience::start(self.content, self.stall_limit, crate::request::deadline());
++        let mut p = Patience::start(self.content, self.stall_limit, crate::request::deadline().map(|d| crate::request::Deadline::at(Arc::clone(d.clock()), d.time())));
+         while let Some(token) = self.stepping.clone() {
+             let part = || (Arc::as_ptr(&token.progress) as usize, token.progress.load(Ordering::Relaxed));
+             match p.check(part()) {
+```
+
+Output (build and libtest lines cut):
+
+```
+running 1 test
+test patient_wait_tests::e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back ... FAILED
+thread 'patient_wait_tests::e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back' (86213213) panicked at crates/slicefs/src/patient_wait_tests.rs:1766:5:
+assertion `left == right` failed: the request got Err(5) at 61s: its deadline must slide while slow uploads end
+  left: Err(5)
+ right: Ok(65536)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 803 filtered out; finished in 1.98s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+
+RESULT GE1: red
+
+## GE2: Deadline::extend does nothing (the request deadline is fixed at stall_limit after the start) -> patient_wait_tests::e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index a5158b7e..cfdafd3f 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -130,7 +130,7 @@ impl Deadline {
+     /// every clone sees the new time. A deadline with no length
+     /// ([`Deadline::at`]) does not move.
+     pub fn extend(&self, now: Duration) {
+-        if self.limit.is_zero() {
++        if true || self.limit.is_zero() {
+             return;
+         }
+         let to = now.checked_add(self.limit).and_then(nanos).unwrap_or(u64::MAX);
+```
+
+Output (build and libtest lines cut):
+
+```
+running 1 test
+test patient_wait_tests::e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back ... FAILED
+thread 'patient_wait_tests::e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back' (86229476) panicked at crates/slicefs/src/patient_wait_tests.rs:1766:5:
+assertion `left == right` failed: the request got Err(5) at 61s: its deadline must slide while slow uploads end
+  left: Err(5)
+ right: Ok(65536)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 803 filtered out; finished in 0.79s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+
+RESULT GE2: red
+
+## GE3: the gate wait takes a fixed copy of the request deadline (no slide) -> patient_wait_tests::e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index f66fd319..7f4d4ce8 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -2497,7 +2497,7 @@ impl SliceFsFilesystem {
+         let got = {
+             let mut turn = |pause: Duration| {
+                 let (p, nap) = wait.get_or_insert_with(|| {
+-                    (Patience::start(self.content(), self.stall_limit(), Some(deadline.clone())), SyncWait::default())
++                    (Patience::start(self.content(), self.stall_limit(), Some(crate::request::Deadline::at(Arc::clone(deadline.clock()), deadline.time()))), SyncWait::default())
+                 });
+                 // Store-wide progress keeps the wait and ticks the pool
+                 // watchdog (review WR-01): the holder of the gate is a
+```
+
+Output (build and libtest lines cut):
+
+```
+running 1 test
+test patient_wait_tests::e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back ... FAILED
+thread 'patient_wait_tests::e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back' (86244064) panicked at crates/slicefs/src/patient_wait_tests.rs:1844:5:
+the request got Error(5) at 61s: its gate wait must go on while slow uploads end
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 803 filtered out; finished in 21.77s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+
+RESULT GE3: red
+
+## GE4: the gate wait gets a fixed cap of 60 s from its start, whatever the progress -> patient_wait_tests::e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index f66fd319..179923df 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -2492,6 +2492,7 @@ impl SliceFsFilesystem {
+             // A plain wait: with no turn the hold never gives up.
+             return hold_shared_until(&self.commit_gate, None).ok_or(libc::EIO);
+         };
++        let begun = self.clock().now();
+         let mut wait: Option<(Patience, SyncWait)> = None;
+         let mut verdict = Verdict::Wait;
+         let got = {
+@@ -2503,6 +2504,9 @@ impl SliceFsFilesystem {
+                 // watchdog (review WR-01): the holder of the gate is a
+                 // commit, and the commit waits for the uploads of the store.
+                 verdict = p.check(NO_PART);
++                if verdict == Verdict::Wait && p.clock().now() >= begun + Duration::from_secs(60) {
++                    verdict = Verdict::Deadline;
++                }
+                 if verdict != Verdict::Wait {
+                     return false;
+                 }
+```
+
+Output (build and libtest lines cut):
+
+```
+running 1 test
+test patient_wait_tests::e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back ... FAILED
+thread 'patient_wait_tests::e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back' (86273202) panicked at crates/slicefs/src/patient_wait_tests.rs:1844:5:
+the request got Error(5) at 62s: its gate wait must go on while slow uploads end
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 803 filtered out; finished in 23.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+
+RESULT GE4: red
+
+## GE5: the Patience of a parked request (wait for park space) takes a fixed copy of the request deadline -> patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 692fef21..a7de9019 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -796,7 +796,7 @@ pub fn retry_or_park<R: Retry>(
+     let start = clock.now();
+     // Before the first attempt (also of a request that queues behind
+     // others): the no-progress time of the request counts from here.
+-    let mut wait = Some(Patience::start(fs.content(), fs.stall_limit(), crate::request::deadline()));
++    let mut wait = Some(Patience::start(fs.content(), fs.stall_limit(), crate::request::deadline().map(|d| crate::request::Deadline::at(Arc::clone(d.clock()), d.time()))));
+     let build = |wait: Patience, attempt: Box<dyn FnMut() -> R + Send>, done: Box<dyn FnOnce(R) + Send>| {
+         let req = Req {
+             fs: Arc::clone(fs),
+```
+
+Output (build and libtest lines cut):
+
+```
+running 1 test
+test patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back ... FAILED
+[20:40:06.009][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+thread 'patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back' (86309245) panicked at crates/slicefs/src/patient_wait_tests.rs:1903:5:
+the wait for space ended at 61.05s, before the filler ended at 130s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 803 filtered out; finished in 0.83s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+
+RESULT GE5: red
+
+Note: the first GE6 run stopped in the harness before the break was applied (its anchor line was found 3 times in retry.rs). No file was changed and no test ran. The anchor was made unique, and GE6 ran again below.
+
+## GE6: the wait for park space (admit) gets a fixed cap of 60 s from its start, whatever the progress -> patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 692fef21..2ba81998 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -305,6 +305,7 @@ impl RetryPark {
+     ) -> Result<MutexGuard<'a, State>, MutexGuard<'a, State>> {
+         let s = &*self.shared;
+         let scope = SliceScope::new(&*s.clock);
++        let begun = s.clock.now();
+         // The track of this wait on a clock that a test moves (none on the
+         // system clock), made at the first turn that must wait.
+         let mut track: Option<Arc<dyn LoopTrack>> = None;
+@@ -322,7 +323,12 @@ impl RetryPark {
+             // (stall or deadline) counts `parked_queue_space`; a stop counts
+             // nothing. A turn ends at least once a `WAIT_SLICE`.
+             match wait.as_deref_mut().map_or(WaitVerdict::Wait, |p| p.check(NO_PART)) {
+-                WaitVerdict::Wait => {}
++                WaitVerdict::Wait => {
++                    if s.clock.now() >= begun + Duration::from_secs(60) {
++                        s.busy.parked_queue_space.fetch_add(1, Ordering::Relaxed);
++                        return Err(st);
++                    }
++                }
+                 WaitVerdict::Stopped => return Err(st),
+                 WaitVerdict::Deadline | WaitVerdict::Stalled => {
+                     s.busy.parked_queue_space.fetch_add(1, Ordering::Relaxed);
+```
+
+Output (build and libtest lines cut):
+
+```
+running 1 test
+test patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back ... FAILED
+[20:41:47.308][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+thread 'patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back' (86334346) panicked at crates/slicefs/src/patient_wait_tests.rs:1903:5:
+the wait for space ended at 62.05s, before the filler ended at 130s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 803 filtered out; finished in 0.85s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+exit 101
+
+RESULT GE6: red

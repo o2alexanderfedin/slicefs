@@ -1,0 +1,463 @@
+# Plan 69-05 mutation check (owner rule 2026-12-25)
+
+Each row: the tree under crates/ is clean; one break is applied; the named
+test runs alone (--exact, under timeout 300); the output is below; the file
+is restored with git checkout. "RESULT Mn: red" is written only when the
+build worked, exactly one test ran, that test is FAILED with a panic, and
+the exit is not 0.
+Harness: a script in the session scratchpad (not in the repo).
+Base: abd761c9
+
+IDs: M24-M31, as the plan names them. They are unique in Phase 69: the
+highest ID before this plan is M23 (69-04). Note: M17-M20 were used twice
+before this plan (69-03 and 69-04, for different breaks); this plan uses no
+ID that was used before.
+
+History: a first pass ran on 34f5a3a9. M30 was red there, but on a script
+panic, not on its time assert: the escape of space_rounds read the exit
+count at each round, so the script waited for turns of a waiter that had
+left at 60 s. The test was fixed in abd761c9 (the count is read once,
+before the wait). All eight rows below ran again on the fixed tree.
+
+## M24: pick ignores the stop of a head -> patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 00856193..fed6d69a 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -544,7 +544,7 @@ fn pick(st: &State, at: Duration) -> Option<u64> {
+         .filter_map(|(ino, q)| {
+             let h = q.front()?;
+             h.p.as_ref()?;
+-            let stopped = h.patience.as_ref().is_some_and(Patience::stopped);
++            let stopped = false;
+             (cfg!(loom) || stopped || h.due <= at).then_some((*ino, h.due))
+         })
+         .min_by_key(|&(_, due)| due)
+```
+
+Command: /Users/alexanderfedin/.cargo/bin/cargo test -p slicefs --lib -- --exact patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once --test-threads=1 (under timeout 300)
+
+Output (the libtest part):
+
+```
+running 1 test
+test patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once ... FAILED
+
+failures:
+
+---- patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once stdout ----
+[12:21:33.499][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[12:21:43.509][FUSE] flush: the chunk store stayed busy for 10.0 s (1 new tries); it fails with EIO
+[t=1798201303.509][slow-flush] ino=3 busy_wait_ms=10000
+
+thread 'patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once' (82909951) panicked at crates/slicefs/src/patient_wait_tests.rs:869:26:
+the wait did not end at the stop: Timeout
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 785 filtered out; finished in 10.27s
+
+```
+
+exit: 101
+RESULT M24: red
+
+## M25: admit does not check Patience (no stop, no progress rule) -> patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 00856193..60d2b4cf 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -321,7 +321,7 @@ impl RetryPark {
+             // again and moves the deadline of the request on. The limit
+             // (stall or deadline) counts `parked_queue_space`; a stop counts
+             // nothing. A turn ends at least once a `WAIT_SLICE`.
+-            match wait.as_deref_mut().map_or(WaitVerdict::Wait, |p| p.check(NO_PART)) {
++            match WaitVerdict::Wait {
+                 WaitVerdict::Wait => {}
+                 WaitVerdict::Stopped => return Err(st),
+                 WaitVerdict::Deadline | WaitVerdict::Stalled => {
+```
+
+Command: /Users/alexanderfedin/.cargo/bin/cargo test -p slicefs --lib -- --exact patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once --test-threads=1 (under timeout 300)
+
+Output (the libtest part):
+
+```
+running 1 test
+test patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once ... FAILED
+
+failures:
+
+---- patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once stdout ----
+[12:22:12.528][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[12:22:12.535][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[t=1798201342.541][slow-write] ino=1 busy_wait_ms=1050
+[12:22:22.542][FUSE] write: the chunk store stayed busy for 1.0 s (1 new tries); it fails with EIO
+[t=1798201342.542][slow-write] ino=2 busy_wait_ms=1000
+
+thread 'patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once' (82912618) panicked at crates/slicefs/src/patient_wait_tests.rs:869:26:
+the wait did not end at the stop: Timeout
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 785 filtered out; finished in 10.27s
+
+```
+
+exit: 101
+RESULT M25: red
+
+## M26: head.due = now + head.pause (not capped by p.left()) -> retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 00856193..47909395 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -637,7 +637,7 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
+                         // The pause ends at the limit at the latest, so the
+                         // exit is exact (the check before the next attempt).
+                         let left = head.patience.as_ref().map_or(head.pause, Patience::left);
+-                        head.due = s.clock.now().saturating_add(head.pause.min(left));
++                        head.due = s.clock.now().saturating_add(head.pause);
+                         head.pause = head.pause.saturating_mul(2).min(s.pause_max);
+                     } else {
+                         // One count per exit; a stop counts nothing.
+```
+
+Command: /Users/alexanderfedin/.cargo/bin/cargo test -p slicefs --lib -- --exact retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit --test-threads=1 (under timeout 300)
+
+Output (the libtest part):
+
+```
+running 1 test
+test retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit ... FAILED
+
+failures:
+
+---- retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit stdout ----
+[12:22:52.503][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[12:22:52.592][FUSE] flush: the chunk store stayed busy for 10.6 s (13 new tries); it fails with EIO
+[t=1798201372.592][slow-flush] ino=9 busy_wait_ms=10550
+
+thread 'retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit' (82916311) panicked at crates/slicefs/src/retry.rs:1315:9:
+assertion `left == right` failed: the item gives up at exactly its stall limit
+  left: 10.55s
+ right: 10s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 785 filtered out; finished in 0.35s
+
+```
+
+exit: 101
+RESULT M26: red
+
+## M27: retry_or_park starts its Patience after the first attempt -> retry::tests::a_busy_first_attempt_that_took_the_stall_limit_gives_up_at_once (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 00856193..902f6c60 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -814,6 +814,7 @@ pub fn retry_or_park<R: Retry>(
+     let mut wait = wait.take().expect("not built when the park does not take it");
+     clear_store_busy();
+     let r = first();
++    let mut wait = Patience::start(fs.content(), fs.stall_limit(), crate::request::deadline());
+     if !(r.is_eio() && take_store_busy()) {
+         done(r);
+         return;
+```
+
+Command: /Users/alexanderfedin/.cargo/bin/cargo test -p slicefs --lib -- --exact retry::tests::a_busy_first_attempt_that_took_the_stall_limit_gives_up_at_once --test-threads=1 (under timeout 300)
+
+Output (the libtest part):
+
+```
+running 1 test
+test retry::tests::a_busy_first_attempt_that_took_the_stall_limit_gives_up_at_once ... FAILED
+
+failures:
+
+---- retry::tests::a_busy_first_attempt_that_took_the_stall_limit_gives_up_at_once stdout ----
+[12:23:21.294][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[12:23:21.683][FUSE] flush: the chunk store stayed busy for 60.0 s (63 new tries); it fails with EIO
+[t=1798201401.683][slow-flush] ino=9 busy_wait_ms=60000
+
+thread 'retry::tests::a_busy_first_attempt_that_took_the_stall_limit_gives_up_at_once' (82918393) panicked at crates/slicefs/src/retry.rs:1350:9:
+the request ended with EIO at once: Err(Empty)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    retry::tests::a_busy_first_attempt_that_took_the_stall_limit_gives_up_at_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 785 filtered out; finished in 0.65s
+
+```
+
+exit: 101
+RESULT M27: red
+
+## M28: admit counts parked_queue_space on a Stopped exit -> patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 00856193..ef2b116d 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -323,7 +323,10 @@ impl RetryPark {
+             // nothing. A turn ends at least once a `WAIT_SLICE`.
+             match wait.as_deref_mut().map_or(WaitVerdict::Wait, |p| p.check(NO_PART)) {
+                 WaitVerdict::Wait => {}
+-                WaitVerdict::Stopped => return Err(st),
++                WaitVerdict::Stopped => {
++                    s.busy.parked_queue_space.fetch_add(1, Ordering::Relaxed);
++                    return Err(st);
++                }
+                 WaitVerdict::Deadline | WaitVerdict::Stalled => {
+                     s.busy.parked_queue_space.fetch_add(1, Ordering::Relaxed);
+                     return Err(st);
+```
+
+Command: /Users/alexanderfedin/.cargo/bin/cargo test -p slicefs --lib -- --exact patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once --test-threads=1 (under timeout 300)
+
+Output (the libtest part):
+
+```
+running 1 test
+test patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once ... FAILED
+
+failures:
+
+---- patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once stdout ----
+[12:23:57.964][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[12:23:57.969][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[12:23:57.975][FUSE] write: the chunk store stayed busy for 0.0 s (0 new tries); it fails with EIO
+[t=1798201437.975][slow-write] ino=2 busy_wait_ms=0
+[t=1798201437.975][slow-write] ino=1 busy_wait_ms=1050
+
+thread 'patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once' (82921869) panicked at crates/slicefs/src/patient_wait_tests.rs:871:9:
+assertion `left == right` failed: a stop counts nothing
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 1, busy_limit: 0 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 785 filtered out; finished in 0.27s
+
+```
+
+exit: 101
+RESULT M28: red
+
+## M29: the retry thread gives up 60 s after the first attempt, also with progress -> patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 00856193..fd0f3dbb 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -632,6 +632,8 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
+                 Step::Busy => {
+                     let head = st.queues.get_mut(&ino).and_then(VecDeque::front_mut).expect("the running head");
+                     let v = head.check();
++                    // The first attempt of the test is at clock 0: a fixed 60 s window.
++                    let v = if v == WaitVerdict::Wait && s.clock.now() >= Duration::from_secs(60) { WaitVerdict::Stalled } else { v };
+                     if v == WaitVerdict::Wait {
+                         head.p = Some(p);
+                         // The pause ends at the limit at the latest, so the
+```
+
+Command: /Users/alexanderfedin/.cargo/bin/cargo test -p slicefs --lib -- --exact patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress --test-threads=1 (under timeout 300)
+
+Output (the libtest part):
+
+```
+running 1 test
+test patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress ... FAILED
+
+failures:
+
+---- patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress stdout ----
+[12:24:26.616][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[12:24:27.008][FUSE] flush: the chunk store stayed busy for 60.5 s (64 new tries); it fails with EIO
+[t=1798201467.008][slow-flush] ino=3 busy_wait_ms=60550
+
+thread 'patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress' (82924119) panicked at crates/slicefs/src/patient_wait_tests.rs:778:5:
+the parked request gave up at 60.55s, not 60s (+1s) after the last progress at 295s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 785 filtered out; finished in 0.66s
+
+```
+
+exit: 101
+RESULT M29: red
+
+## M30: admit ends at the request deadline only (no check: the deadline is not extended by its turns) -> patient_wait_tests::w02_a_write_that_waits_for_park_space_waits_through_five_rounds (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 00856193..96edecf9 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -321,7 +321,7 @@ impl RetryPark {
+             // again and moves the deadline of the request on. The limit
+             // (stall or deadline) counts `parked_queue_space`; a stop counts
+             // nothing. A turn ends at least once a `WAIT_SLICE`.
+-            match wait.as_deref_mut().map_or(WaitVerdict::Wait, |p| p.check(NO_PART)) {
++            match if wait.as_deref().and_then(Patience::deadline).is_some_and(|d| d.passed()) { WaitVerdict::Deadline } else { WaitVerdict::Wait } {
+                 WaitVerdict::Wait => {}
+                 WaitVerdict::Stopped => return Err(st),
+                 WaitVerdict::Deadline | WaitVerdict::Stalled => {
+```
+
+Command: /Users/alexanderfedin/.cargo/bin/cargo test -p slicefs --lib -- --exact patient_wait_tests::w02_a_write_that_waits_for_park_space_waits_through_five_rounds --test-threads=1 (under timeout 300)
+
+Output (the libtest part):
+
+```
+running 1 test
+test patient_wait_tests::w02_a_write_that_waits_for_park_space_waits_through_five_rounds ... FAILED
+
+failures:
+
+---- patient_wait_tests::w02_a_write_that_waits_for_park_space_waits_through_five_rounds stdout ----
+[12:24:31.049][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[12:24:31.056][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[12:24:31.069][FUSE] write: the chunk store stayed busy for 60.0 s (0 new tries); it fails with EIO
+[t=1798201471.069][slow-write] ino=2 busy_wait_ms=60000
+[t=1798201471.076][slow-write] ino=1 busy_wait_ms=296050
+
+thread 'patient_wait_tests::w02_a_write_that_waits_for_park_space_waits_through_five_rounds' (82924524) panicked at crates/slicefs/src/patient_wait_tests.rs:713:5:
+the request gave up at 60.05s, not 60s (+1s) after the last progress at 295s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::w02_a_write_that_waits_for_park_space_waits_through_five_rounds
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 785 filtered out; finished in 0.29s
+
+```
+
+exit: 101
+RESULT M30: red
+
+## M31: no check before an attempt on the retry thread -> retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 00856193..c8f5ebbc 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -611,7 +611,7 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
+             // moves the deadline of the request on (an item that waited behind
+             // another head had no check while it waited). At its limit the
+             // item ends with no attempt; a stop still gets one last attempt.
+-            let before = head.check();
++            let before = WaitVerdict::Wait;
+             if matches!(before, WaitVerdict::Deadline | WaitVerdict::Stalled) {
+                 count_exit(&s.busy, before);
+                 st = give_up_head(s, st, ino, p);
+```
+
+Command: /Users/alexanderfedin/.cargo/bin/cargo test -p slicefs --lib -- --exact retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress --test-threads=1 (under timeout 300)
+
+Output (the libtest part):
+
+```
+running 1 test
+test retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress ... FAILED
+
+failures:
+
+---- retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress stdout ----
+[12:25:01.475][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[t=1798201502.554][slow-flush] ino=5 busy_wait_ms=170550
+[t=1798201502.554][slow-flush] ino=5 busy_wait_ms=170550
+
+thread 'retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress' (82927708) panicked at crates/slicefs/src/retry.rs:1419:9:
+assertion `left == right` failed: the attempt of the second request ran with a live deadline
+  left: Some(true)
+ right: Some(false)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 785 filtered out; finished in 1.34s
+
+```
+
+exit: 101
+RESULT M31: red
+
+## M32 (deviation 1, statistical): no space_freed() in pop_head and close_and_drain -> patient_wait_tests::i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end (-p slicefs)
+
+This row is not part of the 8 rows of the plan. Its result line has a
+different form, so the plan's verify (exactly 8 distinct lines that match
+`^RESULT M[0-9]*: red`) does not count it.
+
+The break removes the two `s.space_freed();` lines of retry.rs (the clock
+track of the space wait stays). The bug that it brings back is a race on the
+manual clock: a woken space waiter can miss its turn while the drive pump
+runs to the waiter's deadline. So the break does not make one run red every
+time. It ran 40 times in a loop, with the same 7 test filters in one
+`cargo test -p slicefs --lib` run each time (the tests run in parallel):
+
+- with the break: 4 of 40 runs red, each on
+  `i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end`:
+  "the request got Error(5) at 175.05s / 171.05s / 160.05s / 166.05s: it
+  must wait for space while real uploads end"
+- on the final tree (with space_freed): 0 of 40 runs red (run twice: 40 of
+  40 green after 34f5a3a9, and 40 of 40 green on the same loop before this
+  row)
+- before the track and space_freed (34f5a3a9 parent tree, first version of
+  the Task 2 change): 2 failures in about 14 runs (182.05 s, 187.05 s)
+
+No deterministic test holds this rule: the ManualClock has no public view
+of the phase of a loop, and `next_deadline()` also lists the slice wait of
+the waiter, so it is the same with and without the break.
+
+RESULT M32 (deviation 1, statistical): red in 4 of 40 runs

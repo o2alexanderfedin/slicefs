@@ -286,6 +286,16 @@ pub(crate) fn open_meta(
     Ok(meta)
 }
 
+/// The file system of a write-log recovery: the compression level, the
+/// dirty limits and the stall limit of `opts` (review WR-05: a test holds
+/// that the stall limit reaches it).
+fn recovery_fs(meta: DictMetadataStore, io: &Arc<Mutex<StoreIo>>, store_path: &Path, opts: &crate::mount_target::RecoverOpts) -> SliceFsFilesystem {
+    let fs = SliceFsFilesystem::with_stall_limit(meta, io.clone(), Some(store_path.to_path_buf()), opts.stall_limit);
+    fs.content().set_zstd_level(opts.zstd_level);
+    fs.set_dirty_config(opts.dirty);
+    fs
+}
+
 /// Replay the pending write log of the branch onto its head and commit it
 /// (MNT-03). The requests apply to the tree they were made on. No record
 /// leaves the journal before it is replayed and committed: the commit is the
@@ -306,9 +316,7 @@ pub(crate) fn recover_pending(
     opts: &crate::mount_target::RecoverOpts,
 ) -> Result<crate::mount_target::Recovered, Box<dyn std::error::Error>> {
     let meta = open_meta(store_path, io, log, state.head, state.note.clone(), opts.header, opts.wal_config.clone(), None)?;
-    let fs = SliceFsFilesystem::new(meta, io.clone(), Some(store_path.to_path_buf()));
-    fs.content().set_zstd_level(opts.zstd_level);
-    fs.set_dirty_config(opts.dirty);
+    let fs = recovery_fs(meta, io, store_path, opts);
     let stop = |fs: &SliceFsFilesystem| {
         let _ = fs.meta().shutdown_wal();
     };
@@ -1332,13 +1340,10 @@ pub(crate) fn start_in<A: MountServices>(
                 // the read after it shows the new head.
                 if state.pending > 0 {
                     let opts = crate::mount_target::RecoverOpts {
-                        hash: None,
                         wal_config: wal_config.clone(),
                         meta_cache_size,
                         zstd_level: args.zstd_level,
-                        dirty: &args.dirty,
-                        header: opened.header.as_ref(),
-                        message: None,
+                        ..crate::mount_target::RecoverOpts::of_app(app, &args.dirty, opened.header.as_ref(), None)
                     };
                     let recovered = recover_pending(store_path, &io, &log, &state, &opts)?;
                     out(Stream::Out, &recovered.line);
@@ -1416,11 +1421,7 @@ pub(crate) fn start_in<A: MountServices>(
     // root lives on, and a report reads the records while it lives.
     let mut record_guard = RecordGuard(record.as_ref().map(|(p, _)| p.clone()));
 
-    let mut fs = SliceFsFilesystem::new(
-        meta,
-        io,
-        Some(store_path.to_path_buf()),
-    );
+    let mut fs = SliceFsFilesystem::with_stall_limit(meta, io, Some(store_path.to_path_buf()), app.stall_limit());
     fs.set_read_only(!mount_writable);
     if mount_writable && matches!(location(store_path), Ok(crate::Location::Dir(_)))
         && matches!(parse_wal_config(args.wal_strategy.as_deref()), WalConfig::PerOp)
@@ -1695,6 +1696,11 @@ impl Started {
             mount_record,
             link_root: _,
         } = self;
+        // A mount whose start failed ends here with no `destroy`, so the own
+        // stop flag is set here: its waits end now. After a clean `destroy`
+        // the flag is already set (it is idempotent). Only the own part: the
+        // other mounts of the store process go on.
+        fs.stop_flag().stop_own();
         // A stop with no shutdown (a crash) joins the request thread here;
         // after a clean unmount destroy() did it already. Then the flusher:
         // after a clean unmount destroy() stopped it already; a second stop
@@ -2092,8 +2098,9 @@ pub(crate) fn unmount_limit(config: &crate::Config) -> Duration {
 }
 
 /// The stall limit of the store process (STALL-02): `mount.stall_limit` of
-/// `config`, else [`crate::config::STALL_LIMIT_DEFAULT`]. Phases 69-72 move
-/// the waits onto it; in Phase 68 only `store_options` reads it.
+/// `config`, else [`crate::config::STALL_LIMIT_DEFAULT`]. `store_options`
+/// reads it, and the waits of a mount read it through
+/// `HostPlaces::stall_limit` and `SliceFsFilesystem::stall_limit`.
 pub(crate) fn stall_limit(config: &crate::Config) -> Duration {
     config.mount.stall_limit.map_or(crate::config::STALL_LIMIT_DEFAULT, Duration::from_secs)
 }
@@ -2944,6 +2951,69 @@ mod tests {
         assert_eq!(unmount_limit(&config), Duration::from_secs(9));
     }
 
+    /// Plan 69-02 (tracer): `mount.stall_limit` of the config reaches the
+    /// file system of a mount through the `App` (the composition root). A
+    /// `Patience` on that file system stalls at exactly that limit of the
+    /// mount clock, and its stop flag ends it with no move of the clock. A
+    /// config with no key gives the default 60 s.
+    #[test]
+    fn the_stall_limit_of_the_config_reaches_the_file_system() {
+        use crate::request::{Patience, Verdict, NO_PART};
+        use storage_engine::Clock as _;
+        const NS: Duration = Duration::from_nanos(1);
+        // A seeded store in a new folder, and a mount of it on `manual`.
+        let mount = |config: crate::Config| {
+            let manual = storage_engine::ManualClock::new();
+            let app = crate::App::builder(config).clock(manual.clone()).build().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+            crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+            let started = start(&app, &store, &StartArgs::default(), None).expect("start");
+            (manual, started, dir)
+        };
+        // The end of a mount: `destroy`, then the stop while the clock moves
+        // until no thread of the mount waits on it.
+        let end = |manual: &Arc<storage_engine::ManualClock>, s: Started| {
+            fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                s.stop();
+                let _ = done_tx.send(());
+            });
+            manual.advance_until(Duration::from_secs(1), Duration::from_secs(60), || manual.next_deadline().is_none());
+            // real time: watchdog: the real-time bound of a stop that hangs
+            done_rx.recv_timeout(Duration::from_secs(60)).expect("the stop ends after the threads of the mount");
+        };
+
+        let limit = Duration::from_secs(7);
+        let config = crate::Config::builder().mount_stall_limit(7u64).build().unwrap();
+        let (manual, started, _dir) = mount(config);
+        assert_eq!(started.fs.stall_limit(), limit, "the configured limit reaches the file system");
+        let mut p = Patience::start(started.fs.content(), started.fs.stall_limit(), None);
+        manual.advance(limit - NS);
+        let before = p.check(NO_PART);
+        manual.advance(NS);
+        let at = p.check(NO_PART);
+        let mut q = Patience::start(started.fs.content(), started.fs.stall_limit(), None);
+        let t = manual.now();
+        started.fs.stop_flag().stop_own();
+        let stopped = q.check(NO_PART);
+        let after = manual.now();
+        end(&manual, started);
+        assert_eq!(before, Verdict::Wait, "no stall before the limit");
+        assert_eq!(at, Verdict::Stalled, "the stall at exactly the limit");
+        assert_eq!(stopped, Verdict::Stopped, "the stop flag ends the wait");
+        assert_eq!(after, t, "the stop needs no move of the clock");
+
+        let (manual, started, _dir) = mount(crate::Config::default());
+        let default = started.fs.stall_limit();
+        end(&manual, started);
+        assert_eq!(default, crate::config::STALL_LIMIT_DEFAULT, "no key: the default");
+        assert_eq!(default, Duration::from_secs(60));
+    }
+
     /// WR-03 of the Phase 68 review: the end of a `--tar` mount sets the own
     /// stop flag and shuts the file system down, and leaves the process part
     /// clear. The order (flag first) holds by the two lines of the hook.
@@ -2961,6 +3031,32 @@ mod tests {
         assert!(fs.stop_flag().is_set(), "the end set the own flag");
         assert!(fs.is_shut_down(), "the end shut the file system down");
         assert!(!fs.stop_flag().for_store().is_set(), "the process part stays clear");
+    }
+
+    /// Review WR-05: the settings of a recovery that a tool or the mount
+    /// runs take `mount.stall_limit` of the config of the app.
+    #[test]
+    fn recovery_settings_take_the_stall_limit_of_the_config() {
+        let config = crate::Config::builder().mount_stall_limit(7u64).build().unwrap();
+        let app = crate::App::builder(config).build().unwrap();
+        let dirty = crate::filesystem::DirtyConfig::default();
+        let opts = crate::mount_target::RecoverOpts::of_app(&app, &dirty, None, None);
+        assert_eq!(opts.stall_limit, Duration::from_secs(7), "the configured limit reaches the recovery settings");
+    }
+
+    /// Review WR-05: the file system of a write-log recovery gets the stall
+    /// limit of its settings, not the default of `SliceFsFilesystem::new`.
+    #[test]
+    fn the_recovery_file_system_gets_the_stall_limit_of_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        let dirty = crate::filesystem::DirtyConfig::default();
+        let app = crate::App::builder(crate::Config::default()).build().unwrap();
+        let opts = crate::mount_target::RecoverOpts { stall_limit: Duration::from_secs(7), ..crate::mount_target::RecoverOpts::of_app(&app, &dirty, None, None) };
+        let fs = recovery_fs(DictMetadataStore::new(io.clone()), &io, dir.path(), &opts);
+        assert_eq!(fs.stall_limit(), Duration::from_secs(7), "the limit of the settings reaches the recovery file system");
     }
 
     /// STALL-02: the stall limit is 60 s by default, else `mount.stall_limit`.
@@ -4689,6 +4785,7 @@ mod tests {
             dirty: &args.dirty,
             header: opened.header.as_ref(),
             message: None,
+            stall_limit: crate::config::STALL_LIMIT_DEFAULT,
         };
 
         // Ends the hold and stops the helpers, also on a panic.

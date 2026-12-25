@@ -116,8 +116,14 @@ pub const TEST_STORE_ID: [u8; 16] = *b"slicefs-test-sto";
 
 /// `BranchLog::open` with [`TEST_STORE_ID`].
 pub fn open_log(es: &storage_engine::Store, branch: &str, local: &Path) -> (storage_engine::Writer, storage_engine::BranchLog) {
+    open_log_with(es, branch, local, slicefs::FileSync::Full)
+}
+
+/// `open_log` with the sync `sync` of the journal files: the sync of the
+/// `App` of the store, as `slicefs::open` takes it (`HostPlaces::file_sync`).
+pub fn open_log_with(es: &storage_engine::Store, branch: &str, local: &Path, sync: slicefs::FileSync) -> (storage_engine::Writer, storage_engine::BranchLog) {
     let take = storage_engine::OpenOptions { store_id: Some(TEST_STORE_ID), ..storage_engine::OpenOptions::default() };
-    storage_engine::BranchLog::open_with(es, branch, &storage_engine::DirHome::new(local), &take).unwrap()
+    storage_engine::BranchLog::open_with(es, branch, &storage_engine::DirHome::new(local).with_sync(sync), &take).unwrap()
 }
 
 /// A front and a journal on the branch of this host, as `StoreIo::open_on_branch`
@@ -143,14 +149,16 @@ pub fn new_fs_with(store: &Path, config: WalConfig) -> SliceFsFilesystem {
 /// `new_fs_with` through `app`: the engine store comes from
 /// `App::open_store`, so the clock of the store (and of `fs.clock()` and of
 /// the lock rows of the `lock-stats` recorder) is the clock of `app`. The
-/// journal is `open_log` (salted with `TEST_STORE_ID`), so
-/// `reload_and_replay` takes the branch again at once.
+/// journal is `open_log_with` the sync of `app` (salted with
+/// `TEST_STORE_ID`), so `reload_and_replay` takes the branch again at once,
+/// and a `manual_app` (`FileSync::Skip`) makes no disk sync in its journal
+/// either.
 pub fn new_fs_on(app: &slicefs::App, store: &Path, config: WalConfig) -> SliceFsFilesystem {
-    use slicefs::StoreOpener;
+    use slicefs::{HostPlaces, StoreOpener};
     let opts = metadata::refs::options();
     let mode = slicefs::OpenMode { front: Some(opts.clone()), lease_proof: None, scratch: opts.scratch.clone(), local: None };
     let es = app.open_store(&slicefs::Location::Dir(store.to_path_buf()), &mode).unwrap();
-    let (writer, log) = open_log(&es, &branch(), &store.join("local"));
+    let (writer, log) = open_log_with(&es, &branch(), &store.join("local"), app.file_sync());
     let cs = Arc::new(chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap());
     let wal = create_wal(config, Arc::new(log)).unwrap();
     let io = Arc::new(Mutex::new(StoreIo::new(store, cs)));

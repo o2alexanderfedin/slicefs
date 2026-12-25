@@ -1,0 +1,61 @@
+# #839: real time of the w02 and i02 gate tests, 20 runs before and 20 runs after the fix
+
+Each run: one process of the lib test binary with the two tests (--exact, in parallel in it), timeout 300 s.
+"w02" is the line that the w02 test prints: the real time of its gate wait for the time of the clock.
+"wall" is the real time of the whole process. load(1m) is the 1-minute load average at the start of the run (32 CPUs).
+Harness: a script in the session scratchpad (not in the repo).
+
+## Before: 2351c88b (the base; the w02 wait ends at 356 s, the 1-10 ms poll)
+
+run 1: exit 0; load(1m) 28.36; w02: the gate wait took 2.473784517s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 2.94s; wall 4.067 s
+run 2: exit 0; load(1m) 28.89; w02: the gate wait took 3.029597177s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 3.47s; wall 3.522 s
+run 3: exit 0; load(1m) 28.66; w02: the gate wait took 2.900123075s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 3.32s; wall 3.377 s
+run 4: exit 0; load(1m) 28.66; w02: the gate wait took 2.784338557s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 3.13s; wall 3.173 s
+run 5: exit 0; load(1m) 28.12; w02: the gate wait took 3.20644138s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 3.61s; wall 3.657 s
+run 6: exit 0; load(1m) 28.03; w02: the gate wait took 2.84262497s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 3.14s; wall 3.195 s
+run 7: exit 0; load(1m) 28.03; w02: the gate wait took 2.958648975s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 3.46s; wall 3.503 s
+run 8: exit 0; load(1m) 28.27; w02: the gate wait took 2.792445916s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 3.27s; wall 3.328 s
+run 9: exit 0; load(1m) 27.93; w02: the gate wait took 3.046579469s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 3.54s; wall 3.594 s
+run 10: exit 0; load(1m) 27.93; w02: the gate wait took 3.038011226s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 3.37s; wall 3.422 s
+run 11: exit 0; load(1m) 27.85; w02: the gate wait took 2.597655253s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 2.98s; wall 3.026 s
+run 12: exit 0; load(1m) 27.30; w02: the gate wait took 2.736726544s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 3.11s; wall 3.162 s
+run 13: exit 0; load(1m) 27.30; w02: the gate wait took 4.440244649s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 4.89s; wall 4.958 s
+run 14: exit 0; load(1m) 27.20; w02: the gate wait took 6.804082245s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 7.19s; wall 7.255 s
+run 15: exit 0; load(1m) 28.31; w02: the gate wait took 9.505446915s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 9.99s; wall 10.038 s
+run 16: exit 0; load(1m) 30.45; w02: the gate wait took 4.806891443s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 5.25s; wall 5.311 s
+run 17: exit 0; load(1m) 30.49; w02: the gate wait took 3.798387468s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 4.36s; wall 4.420 s
+run 18: exit 0; load(1m) 30.93; w02: the gate wait took 3.746039847s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 4.26s; wall 4.317 s
+run 19: exit 0; load(1m) 30.78; w02: the gate wait took 2.959891699s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 3.27s; wall 3.319 s
+run 20: exit 0; load(1m) 30.78; w02: the gate wait took 2.494866935s of real time for 356s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 802 filtered out; finished in 2.89s; wall 2.940 s
+LOOP RESULT: 20 of 20 runs passed, 0 failed
+
+## After: e655108f (the fix; the w02 wait ends at 355 s, the exact time of its rounds)
+
+run 1: exit 0; load(1m) 39.23; w02: the gate wait took 28.70883ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.64s; wall 1.957 s
+run 2: exit 0; load(1m) 39.23; w02: the gate wait took 61.138608ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.65s; wall .709 s
+run 3: exit 0; load(1m) 39.23; w02: the gate wait took 52.06268ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.57s; wall .639 s
+run 4: exit 0; load(1m) 46.50; w02: the gate wait took 53.383095ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.73s; wall .795 s
+run 5: exit 0; load(1m) 46.50; w02: the gate wait took 51.548045ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.64s; wall .701 s
+run 6: exit 0; load(1m) 46.50; w02: the gate wait took 51.474708ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.57s; wall .633 s
+run 7: exit 0; load(1m) 46.50; w02: the gate wait took 51.566316ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.61s; wall .673 s
+run 8: exit 0; load(1m) 46.50; w02: the gate wait took 51.60596ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.70s; wall .766 s
+run 9: exit 0; load(1m) 46.50; w02: the gate wait took 51.44001ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.60s; wall .665 s
+run 10: exit 0; load(1m) 47.98; w02: the gate wait took 51.630755ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.82s; wall .878 s
+run 11: exit 0; load(1m) 47.98; w02: the gate wait took 51.380735ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.62s; wall .680 s
+run 12: exit 0; load(1m) 47.98; w02: the gate wait took 51.379012ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.73s; wall .796 s
+run 13: exit 0; load(1m) 47.98; w02: the gate wait took 51.469684ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.57s; wall .628 s
+run 14: exit 0; load(1m) 47.98; w02: the gate wait took 51.423644ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.56s; wall .620 s
+run 15: exit 0; load(1m) 47.98; w02: the gate wait took 54.688001ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.67s; wall .747 s
+run 16: exit 0; load(1m) 48.54; w02: the gate wait took 51.502384ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.78s; wall .843 s
+run 17: exit 0; load(1m) 48.54; w02: the gate wait took 51.894722ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 1.02s; wall 1.087 s
+run 18: exit 0; load(1m) 48.54; w02: the gate wait took 28.952124ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.76s; wall .826 s
+run 19: exit 0; load(1m) 48.54; w02: the gate wait took 29.394208ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.85s; wall .918 s
+run 20: exit 0; load(1m) 48.54; w02: the gate wait took 30.603772ms of real time for 355s of the clock; test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 806 filtered out; finished in 0.75s; wall .816 s
+LOOP RESULT: 20 of 20 runs passed, 0 failed
+
+## Summary
+
+- w02 gate wait, before: 2.47-9.51 s of real time at load 27.2-30.9 (the issue saw more than 120 s at load 50-57).
+- w02 gate wait, after: 28.7-61.1 ms of real time at load 39.2-48.5 (a higher load than the before runs).
+- Whole run of the two tests, before: 2.9-10.0 s; after: 0.6-2.0 s (each run includes the start of the process).
+- Clock stops of one gate wait of 355 s with 5 progress events (g839 test, steps of 60 s): 35514 before, 11 after.

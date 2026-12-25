@@ -1,0 +1,18 @@
+# Red: the watchdog of stress_harness prints its line with eprintln!, on a thread that inherits the libtest output capture;
+# at the abort the capture is lost, so the child ends by SIGABRT with no line on stderr (the symptom of the full Linux suite).
+# cmd: cargo test -q -p slicefs-cli --test stress_harness a_watchdog_abort   (macOS, 2026-12-25T18:09Z)
+
+running 1 test
+a_watchdog_abort_prints_its_line_on_stderr --- FAILED
+failures:
+---- a_watchdog_abort_prints_its_line_on_stderr stdout ----
+thread 'a_watchdog_abort_prints_its_line_on_stderr' (85539777) panicked at crates/slicefs-cli/tests/stress_harness.rs:1765:5:
+the line of the watchdog is on the standard error of the child: status ExitStatus(unix_wait_status(6))
+--- stdout
+running 1 test
+test watchdog_child ... --- stderr
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    a_watchdog_abort_prints_its_line_on_stderr
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.08s
+error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`

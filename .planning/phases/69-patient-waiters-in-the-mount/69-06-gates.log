@@ -1,0 +1,697 @@
+# Phase 69 gate (Plan 69-06, Task 3)
+
+Each section: the command, the time of the run, the lines of the output
+that give the result (test result lines, failures, tool verdicts), and the
+exit code. The full output of each run is kept outside the repo.
+Machine: macOS (darwin) unless the section says Linux (Docker).
+
+## check
+$ cargo check --workspace --all-targets
+(run 2026-12-25T13:01:16Z, 19 s, HEAD eb601250)
+exit: 0
+
+## time-inventory
+$ scripts/time-inventory.sh --gate
+(run 2026-12-25T13:02:00Z, 10 s, HEAD eb601250)
+total	prod=53	test=234	out-of-scope=73	bench=25	clock=13	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=40	event-wait=143	watchdog=41	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+exit: 0
+
+## docs
+$ python3 -I scripts/docs-check.py commands target/debug/slicefs && python3 -I scripts/docs-check.py selftest && python3 -I scripts/docs-check.py pages docs/user/*.md README.md && python3 -I scripts/docs-check.py index && python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md && python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md
+(run 2026-12-25T13:02:14Z, 14 s, HEAD eb601250)
+commands: ok
+SELFTEST ok
+pages: ok
+index: ok
+facts: ok
+facts: ok
+exit: 0
+
+## no-ignored-red
+$ ! git grep -q 'ignore = "red until 69-' -- crates
+(run 2026-12-25T13:02:14Z, 0 s, HEAD eb601250)
+exit: 0
+
+## no-removed-names
+$ ! git grep -q -e REQUEST_MAX -e STORE_BUSY_RETRY_MAX -e STEP_WAIT_MAX -e store_busy_limit -- crates docs
+(run 2026-12-25T13:02:14Z, 0 s, HEAD eb601250)
+exit: 0
+
+## no-dep-or-limit-change
+$ git diff --quiet 09609318 -- Cargo.lock crates/*/Cargo.toml crates/slicefs/src/config.rs crates/storage-engine/src/store.rs crates/metadata
+(run 2026-12-25T13:02:15Z, 0 s, HEAD eb601250)
+exit: 0
+
+## unchanged-constants
+$ consts.sh  (a script in the session scratchpad, not in the repo: for each constant, grep its line in the file now and in `git show 09609318:<file>`, print both, "same" when equal, exit 1 on a difference)
+(run 2026-12-25T13:02:30Z, 1 s, HEAD eb601250)
+crates/slicefs/src/pool.rs: now:  pub const SUBMIT_WAIT: Duration = Duration::from_secs(200);
+crates/slicefs/src/pool.rs: base: pub const SUBMIT_WAIT: Duration = Duration::from_secs(200);
+same
+crates/slicefs/src/pool.rs: now:  pub const DRAIN_WAIT: Duration = Duration::from_secs(200);
+crates/slicefs/src/pool.rs: base: pub const DRAIN_WAIT: Duration = Duration::from_secs(200);
+same
+crates/slicefs/src/pool.rs: now:  pub const QUEUE_BYTES: usize = 8 << 20;
+crates/slicefs/src/pool.rs: base: pub const QUEUE_BYTES: usize = 8 << 20;
+same
+crates/slicefs/src/filesystem.rs: now:  const THROTTLE_WAIT: Duration = Duration::from_millis(200);
+crates/slicefs/src/filesystem.rs: base: const THROTTLE_WAIT: Duration = Duration::from_millis(200);
+same
+crates/slicefs/src/retry.rs: now:  pub const PAUSE_MIN: Duration = Duration::from_millis(50);
+crates/slicefs/src/retry.rs: base: pub const PAUSE_MIN: Duration = Duration::from_millis(50);
+same
+crates/slicefs/src/retry.rs: now:  pub const PAUSE_MAX: Duration = Duration::from_secs(1);
+crates/slicefs/src/retry.rs: base: pub const PAUSE_MAX: Duration = Duration::from_secs(1);
+same
+exit: 0
+
+## tests
+$ cargo test -p storage-engine -p chunk-store -p slicefs -p slicefs-cli
+(run 2026-12-25T13:31:55Z, 1835 s, HEAD eb601250)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.53s
+     Running tests/mount_clock_tests.rs (target/debug/deps/mount_clock_tests-5d029915907b4066)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.02s
+     Running tests/mount_lifecycle_tests.rs (target/debug/deps/mount_lifecycle_tests-61957c9aa762dec5)
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 28.65s
+     Running tests/mount_options_tests.rs (target/debug/deps/mount_options_tests-36cf79b55dd1089d)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s
+     Running tests/mount_roots_tests.rs (target/debug/deps/mount_roots_tests-8bd1bc0042ea9734)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.24s
+     Running tests/multi_handle_posix.rs (target/debug/deps/multi_handle_posix-1ccad693baae0fa2)
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.13s
+     Running tests/no_take_out.rs (target/debug/deps/no_take_out-7b46a7e328b35047)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/patient_waits.rs (target/debug/deps/patient_waits-288a4d6f17e35b98)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.69s
+     Running tests/pin_expiry_tests.rs (target/debug/deps/pin_expiry_tests-951cea8d65ec3cc7)
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.28s
+     Running tests/pool_panic_tests.rs (target/debug/deps/pool_panic_tests-dbe30457da6d1d25)
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.69s
+     Running tests/pool_tests.rs (target/debug/deps/pool_tests-780aa6b589b2cd0d)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/posix_compliance_tests.rs (target/debug/deps/posix_compliance_tests-1fc32fd8013a7252)
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.62s
+     Running tests/race_closed_size_tests.rs (target/debug/deps/race_closed_size_tests-90f1309692c240ed)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.41s
+     Running tests/raw_names_mount_tests.rs (target/debug/deps/raw_names_mount_tests-95d6a0c1f51a2b91)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.82s
+     Running tests/raw_objects_tests.rs (target/debug/deps/raw_objects_tests-b3129c70fb50e009)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.84s
+     Running tests/read_buffers_tests.rs (target/debug/deps/read_buffers_tests-f557ea99a75e323d)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.86s
+     Running tests/read_slot_tests.rs (target/debug/deps/read_slot_tests-f8e7ad23e357e766)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.75s
+     Running tests/rebase_step_tests.rs (target/debug/deps/rebase_step_tests-36ae0682549d2ec0)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.21s
+     Running tests/rehash_tests.rs (target/debug/deps/rehash_tests-c52fea0229f9f08a)
+test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 219.67s
+     Running tests/rename_ancestor_tests.rs (target/debug/deps/rename_ancestor_tests-2125bf710505224c)
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+     Running tests/replay_memory_tests.rs (target/debug/deps/replay_memory_tests-e16b24650aa0ef25)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.39s
+     Running tests/reply_after_locks.rs (target/debug/deps/reply_after_locks-49d68e70800af931)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/report_tests.rs (target/debug/deps/report_tests-7047cc4b055aa8c3)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.55s
+     Running tests/root_commands_tests.rs (target/debug/deps/root_commands_tests-1d43b4ae06db6f29)
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.78s
+     Running tests/root_commit_tests.rs (target/debug/deps/root_commit_tests-a470d6b989914eba)
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.32s
+     Running tests/s3_front_tests.rs (target/debug/deps/s3_front_tests-b0967ecb8d3e57d4)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/scrub_report_tests.rs (target/debug/deps/scrub_report_tests-2bea48af950a0577)
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.12s
+     Running tests/seed_dedup_tests.rs (target/debug/deps/seed_dedup_tests-9d3f02667c0b4d41)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.14s
+     Running tests/seed_existing_tests.rs (target/debug/deps/seed_existing_tests-4d49f9bc7b0cf8ba)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.24s
+     Running tests/seed_facts_tests.rs (target/debug/deps/seed_facts_tests-e4f2625b83735362)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.78s
+     Running tests/seed_parallel_tests.rs (target/debug/deps/seed_parallel_tests-49945f530d699e77)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.75s
+     Running tests/seed_repeat_tests.rs (target/debug/deps/seed_repeat_tests-42f167015a570958)
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 28.21s
+     Running tests/seed_snapshot_tests.rs (target/debug/deps/seed_snapshot_tests-c68a86bcbc762296)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.99s
+     Running tests/signal_tests.rs (target/debug/deps/signal_tests-7bfb852f288fcb4c)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/sigterm_mount_tests.rs (target/debug/deps/sigterm_mount_tests-719856048d169c10)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/small_file_bench.rs (target/debug/deps/small_file_bench-044c47b7d150a34c)
+test result: ok. 0 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/statfs_tests.rs (target/debug/deps/statfs_tests-fa3c6ae1ce7f4f4f)
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s
+     Running tests/store_busy_tests.rs (target/debug/deps/store_busy_tests-2aafe60b936f57ff)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.49s
+     Running tests/store_create_tests.rs (target/debug/deps/store_create_tests-58138d5bd459980d)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.47s
+     Running tests/store_header_tests.rs (target/debug/deps/store_header_tests-730bc1c752ff19ef)
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.47s
+     Running tests/store_spec_tests.rs (target/debug/deps/store_spec_tests-90282829dae057ff)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.56s
+     Running tests/streaming_tests.rs (target/debug/deps/streaming_tests-fb1d06407323dfc6)
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.54s
+     Running tests/stress_harness.rs (target/debug/deps/stress_harness-66ae414a81674451)
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 7.31s
+     Running tests/tar_import_tests.rs (target/debug/deps/tar_import_tests-47be0123b509b908)
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.96s
+     Running tests/tar_view_mount_tests.rs (target/debug/deps/tar_view_mount_tests-ac1f591ccde5956b)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.97s
+     Running tests/tar_view_tests.rs (target/debug/deps/tar_view_tests-3c078ae90614f17d)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.14s
+     Running tests/temp_branch_tests.rs (target/debug/deps/temp_branch_tests-e8ff0619a3d8b2a4)
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 20.64s
+     Running tests/v3_store_tests.rs (target/debug/deps/v3_store_tests-6103baa42ab3d8df)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+     Running tests/wal_durability_tests.rs (target/debug/deps/wal_durability_tests-174913d609dd586a)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+     Running tests/wal_strategy_tests.rs (target/debug/deps/wal_strategy_tests-bbcbaa5db02c5145)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/write_log_replay_tests.rs (target/debug/deps/write_log_replay_tests-e34c1b561a73cc16)
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 71.20s
+     Running tests/write_path_tests.rs (target/debug/deps/write_path_tests-f1a57cd12ab0cb15)
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.58s
+     Running unittests examples/crash_load/main.rs (target/debug/examples/crash_load-eb45c28d4aae5a99)
+test result: ok. 79 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.72s
+     Running unittests examples/gen_assets.rs (target/debug/examples/gen_assets-1e446d663be57080)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+     Running unittests src/lib.rs (target/debug/deps/storage_engine-510ba548e0a112f2)
+test result: ok. 155 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.68s
+     Running tests/adaptive_io.rs (target/debug/deps/adaptive_io-7a51a75f1defb3a8)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+     Running tests/attacks.rs (target/debug/deps/attacks-a4af4cced576ef51)
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.54s
+     Running tests/bad_copies.rs (target/debug/deps/bad_copies-68fab9e5cb77e8d7)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running tests/bad_copies_index.rs (target/debug/deps/bad_copies_index-095c536d4c3dd731)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+     Running tests/big_objects.rs (target/debug/deps/big_objects-42a12b94ce549934)
+test result: ok. 11 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 14.48s
+     Running tests/branch_log_faults.rs (target/debug/deps/branch_log_faults-e2e3999e60444a8e)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/branch_open_gets.rs (target/debug/deps/branch_open_gets-fa9bcc5eab733be8)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+     Running tests/build.rs (target/debug/deps/build-af5b379632a23d57)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.89s
+     Running tests/check_in_place.rs (target/debug/deps/check_in_place-e17e140a2c6123da)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/collect_index.rs (target/debug/deps/collect_index-602f00e42763813a)
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+     Running tests/collect_lists.rs (target/debug/deps/collect_lists-aa5eaa92c3b403de)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.76s
+     Running tests/collect_snapshots.rs (target/debug/deps/collect_snapshots-d0aa8636abdbea32)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+     Running tests/dead_leases.rs (target/debug/deps/dead_leases-7c0072efe87ca408)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+     Running tests/dedup.rs (target/debug/deps/dedup-709e8b0bca34344e)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+     Running tests/each_step.rs (target/debug/deps/each_step-ad3db08d1e6b070d)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 233.87s
+     Running tests/fork.rs (target/debug/deps/fork-c3a3daef7931b71b)
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+     Running tests/hashes.rs (target/debug/deps/hashes-4d9fb1b7f6b174f4)
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.85s
+     Running tests/index_memory.rs (target/debug/deps/index_memory-8d45a0c059c7bf6b)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s
+     Running tests/index_reads.rs (target/debug/deps/index_reads-d55dc46ed5c0f0e3)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.92s
+     Running tests/manual_clock.rs (target/debug/deps/manual_clock-36121217bd1e4d55)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+     Running tests/mem_shared.rs (target/debug/deps/mem_shared-883122eb47e381db)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+     Running tests/model.rs (target/debug/deps/model-e6c7ca9efce2e1d1)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.65s
+     Running tests/pack_keys.rs (target/debug/deps/pack_keys-4fb131cca440299d)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+     Running tests/pack_list.rs (target/debug/deps/pack_list-8bdccb1481f6ae3f)
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 60.83s
+     Running tests/progress.rs (target/debug/deps/progress-ffe9dc28fb9b6a3c)
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/put_bench.rs (target/debug/deps/put_bench-7bd33f7056af6926)
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/read_batch.rs (target/debug/deps/read_batch-594ed51f9d4ed060)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+     Running tests/review.rs (target/debug/deps/review-191c936b9884a13e)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.96s
+     Running tests/same_seed.rs (target/debug/deps/same_seed-36c60b00f73032b9)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+     Running tests/seal.rs (target/debug/deps/seal-125ce435e81288c5)
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+     Running tests/siblings.rs (target/debug/deps/siblings-4a53991ad58aedc0)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running tests/snapshot.rs (target/debug/deps/snapshot-3e62e35c4764af9a)
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.56s
+     Running tests/snapshot_publish.rs (target/debug/deps/snapshot_publish-7bf8a7ec953f9472)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s
+     Running tests/snapshot_store.rs (target/debug/deps/snapshot_store-48eb8cf220bee9ee)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+     Running tests/stop.rs (target/debug/deps/stop-5fa8cb2a7168e3e7)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/store_index.rs (target/debug/deps/store_index-725d05e96a803d61)
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.93s
+     Running tests/store_index_objects.rs (target/debug/deps/store_index_objects-1aff7163d7814fa6)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.67s
+     Running tests/store_index_writer.rs (target/debug/deps/store_index_writer-06e269aff9418561)
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.90s
+     Running tests/takeover.rs (target/debug/deps/takeover-4100fefd28b40548)
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.24s
+     Running tests/tiers.rs (target/debug/deps/tiers-8c4f31d0824928c3)
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+     Running tests/tombstones.rs (target/debug/deps/tombstones-c433f433df313dd8)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+     Running tests/writer_get.rs (target/debug/deps/writer_get-dc078e9289272aa3)
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.59s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+exit: 0
+
+## crash-inproc-vt04
+$ SLICEFS_CRASH_SEEDS=18 cargo test -p slicefs-cli --test crash_inproc -- --exact crash_rounds the_fixed_seeds_hit_every_kind_of_stop --nocapture
+(run 2026-12-25T13:33:17Z, 25 s, HEAD eb601250)
+     Running tests/crash_inproc/main.rs (target/debug/deps/crash_inproc-63d6ade7a69d5853)
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out; finished in 1.55s
+exit: 0
+
+## model
+$ MODEL_CRATES=slicefs RUST_STABLE=stable scripts/safety/model.sh
+(run 2026-12-25T13:33:27Z, 10 s, HEAD eb601250)
+MODEL bound=3
+     Running unittests src/lib.rs (target/loom/release/build/slicefs/d31bdbf437694c5b/out/slicefs-d31bdbf437694c5b)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 758 filtered out; finished in 9.49s
+MODEL crate=slicefs passed=11
+MODEL ok
+exit: 0
+
+## clippy
+$ RUST_STABLE=stable scripts/safety/clippy.sh
+(run 2026-12-25T13:33:47Z, 20 s, HEAD eb601250)
+CLIPPY os=Darwin toolchain=stable result=ok
+UNSAFE files=38 tokens=184 result=ok
+exit: 0
+
+## model-chunk-store
+$ MODEL_CRATES=chunk-store RUST_STABLE=stable scripts/safety/model.sh
+(run 2026-12-25T13:36:19Z, 17 s, HEAD eb601250)
+MODEL bound=3
+     Running unittests src/lib.rs (target/loom/release/build/chunk-store/a0c5730bd879b1e1/out/chunk_store-a0c5730bd879b1e1)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.00s
+MODEL crate=chunk-store passed=1
+MODEL ok
+exit: 0
+
+## linux-docker-test
+$ SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh test
+(run 2026-12-25T13:41:49Z, 322 s, HEAD eb601250)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 82 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.79s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.26s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.44s
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.74s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.87s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.36s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+test result: ok. 178 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.91s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.78s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.99s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.39s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.59s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.96s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.88s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 39.23s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.73s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.91s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.82s
+test result: ok. 13 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.22s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.39s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.11s
+patient_wait_tests::w02_a_step_waiter_in_a_request_waits_through_five_rounds --- FAILED
+thread 'patient_wait_tests::w02_a_step_waiter_in_a_request_waits_through_five_rounds' (14607) panicked at crates/storage-engine/src/manual_clock.rs:386:17:
+test result: FAILED. 769 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.65s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit: 101
+
+## linux-docker-test-after-fix
+$ SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh test
+(run 2026-12-25T14:19:36Z, 1248 s, HEAD e5008532)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 82 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.12s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.75s
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.43s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.10s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.18s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.56s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.94s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+test result: ok. 178 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.75s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.62s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.73s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.25s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.36s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.57s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.74s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 42.17s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.48s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.76s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.99s
+test result: ok. 13 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.16s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.02s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.25s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.05s
+test result: ok. 770 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.58s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.08s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.32s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.64s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.18s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+test result: ok. 87 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.72s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.52s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.01s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.94s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+test result: ok. 105 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+test result: ok. 54 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.95s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.59s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.37s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.48s
+test result: ok. 74 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.92s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.80s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.11s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.73s
+test result: ok. 10 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 8.20s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.60s
+test result: ok. 18 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.04s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.33s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.99s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.09s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.84s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.93s
+test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.32s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.09s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.89s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.69s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.26s
+test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.06s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.87s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.16s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.15s
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.09s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.32s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.40s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.88s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.12s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.83s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.55s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test result: ok. 0 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.43s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.63s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.71s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.80s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 1.06s
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.75s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.58s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.76s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.19s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s
+test result: ok. 79 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.88s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.98s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 12.38s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.88s
+test result: ok. 154 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.63s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.19s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 11 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 7.15s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.59s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.26s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.61s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.67s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 127.32s
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.94s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.36s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.70s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.69s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.09s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.39s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.56s
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.91s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.39s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.19s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.43s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 129 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.04s
+exit: 0
+
+## tests-after-fix-macos
+$ cargo test -p slicefs --lib && cargo test -p slicefs-cli --test patient_waits --test store_busy_tests
+(run 2026-12-25T14:24:01Z, 219 s, HEAD e5008532)
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+test opener::tests::a_finished_upload_and_a_stop_reach_each_store_of_an_app ... umount: ok
+test result: ok. 786 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 178.78s
+     Running tests/patient_waits.rs (target/debug/deps/patient_waits-ec83eac9be107bb2)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.98s
+     Running tests/store_busy_tests.rs (target/debug/deps/store_busy_tests-a256c464546c3b90)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+exit: 0
+
+## clippy-after-fix
+$ RUST_STABLE=stable scripts/safety/clippy.sh
+(run 2026-12-25T14:24:27Z, 26 s, HEAD e5008532)
+CLIPPY os=Darwin toolchain=stable result=ok
+UNSAFE files=38 tokens=184 result=ok
+exit: 0
+
+## time-inventory-after-fix
+$ scripts/time-inventory.sh --gate
+(run 2026-12-25T14:24:35Z, 8 s, HEAD e5008532)
+total	prod=53	test=235	out-of-scope=73	bench=25	clock=13	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=41	event-wait=143	watchdog=41	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+exit: 0
+
+## check-after-fix
+$ cargo check --workspace --all-targets
+(run 2026-12-25T14:24:54Z, 19 s, HEAD e5008532)
+exit: 0
+
+## Linux flake of the first run, and its fix
+The first Linux run (section linux-docker-test, HEAD eb601250) failed in
+patient_wait_tests::w02_a_step_waiter_in_a_request_waits_through_five_rounds:
+"advance_until: the condition is still false after 354s". The test alone in
+the same container: 1 failure in 30 runs, then 1 in 3, then 1 in 64 (3 in
+about 97 runs). A debug run (not committed) showed at the failure: the waiter
+got EIO at 355 s as expected, the script had run all its events, and its
+thread had not yet ended. Cause: finish() moved the clock until
+JoinHandle::is_finished(); after its track ends, the script thread still
+exits in real time, which the clock does not see, so advance_until ran the
+354 s in microseconds. Fix e5008532: the script sets a flag after its last
+event while it is still tracked; advance_until waits for that flag, then a
+bounded real-time wait for the exit, then the join (also in patient_waits.rs
+and store_busy_tests.rs). After the fix: 0 failures in 200 runs of the test
+alone on Linux, and the whole Linux suite passed (section
+linux-docker-test-after-fix). The two changed cli binaries (patient_waits,
+store_busy_tests) on Linux after the fix: 0 failures in 20 runs.
+
+## The plan's count
+$ cat 69-0[2-5]-mutations.log | grep -o "^RESULT M[0-9]*: red" | sort -u | wc -l
+31
+This is 31 only by chance: sort -u merges the IDs M17-M20, which 69-03 and
+69-04 both use for different breaks, and the regex does not match M17b or
+the M32 line. The table below has one row per RESULT row of each plan log.
+
+# mutations
+
+| # | plan | M | break | test | red | kind |
+|---|---|---|---|---|---|---|
+| 1 | 69-02 | M1 | in wait_step, end the wait 120 s after it began, also with progress | `patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress` (slicefs) | red | planned |
+| 2 | 69-02 | M2 | Patience compares the sum of the part count and the store count | `request::tests::patience_key_is_a_tuple_not_a_sum` (slicefs) | red | planned |
+| 3 | 69-02 | M3 | Patience sees a change only when the count (or the part) goes up | `request::tests::patience_restarts_on_any_change_also_a_smaller_count` (slicefs) | red | planned |
+| 4 | 69-02 | M4 | remove crate::pool::tick() from Patience::check | `request::tests::patience_ticks_the_pool_once_per_progress_change` (slicefs) | red | planned |
+| 5 | 69-02 | M6 | wait_on_until does not call cancel() | `sync::tests::wait_on_until_ends_on_cancel_with_no_clock_advance` (chunk-store) | red | planned |
+| 6 | 69-02 | M5 | the cancel closure of wait_step does not read the stop flag (run again after the test fix) | `patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once` (slicefs) | red | planned |
+| 7 | 69-02 | M7 | the Stopped exit of wait_step counts step_wait | `patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once` (slicefs) | red | planned |
+| 8 | 69-02 | M8 | delete fs.set_stall_limit(app.stall_limit()) in start_in | `mount::tests::the_stall_limit_of_the_config_reaches_the_file_system` (slicefs) | red | planned |
+| 9 | 69-02 | M9 | delete the stop_own() line of Started::stop | `patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag` (slicefs) | red | planned |
+| 10 | 69-02 | M10 | Patience::check tests the stall before the deadline | `request::tests::patience_deadline_wins_a_tie_with_the_stall` (slicefs) | red | planned |
+| 11 | 69-03 | M11 | remove the extend call from Patience::check | `patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last` (slicefs) | red | planned |
+| 12 | 69-03 | M12 | a hand-written Clone for Deadline that copies the time into a new atomic | `request::tests::a_deadline_extend_is_seen_by_every_clone` (slicefs) | red | planned |
+| 13 | 69-03 | M13 | the shared request-scope helper enters a fixed 120 s instead of fs.stall_limit() | `fuse_callbacks::tests::a_request_ends_at_its_deadline_on_the_mount_clock` (slicefs) | red | planned |
+| 14 | 69-03 | M14 | the gate turn sleeps with request::pause instead of pause_watch | `patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once` (slicefs) | red | planned |
+| 15 | 69-03 | M15 | the gate counts gate_deadline on a Stopped exit | `patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once` (slicefs) | red | planned |
+| 16 | 69-03 | M16 | extend stores now + limit (it can move back) | `request::tests::a_deadline_never_moves_back` (slicefs) | red | planned |
+| 17 | 69-03 | M17 | ManualClock: an inner track does not keep the outer record (its end removes the thread) | `manual_clock::tests::an_inner_track_gives_the_outer_record_back` (storage-engine) | red | extra |
+| 18 | 69-03 | M18 | SyncWait::wait_on_until gives the clock no track and no wake | `patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last` (slicefs) | red | extra |
+| 19 | 69-03 | M19 | Patience::check reads the deadline before it extends it | `request::tests::patience_extends_the_deadline_before_it_reads_it` (slicefs) | red | extra |
+| 20 | 69-03 | M17b | ManualClock (serial version): an inner track does not keep the outer record in the hidden stack | `manual_clock::tests::an_inner_track_gives_the_outer_record_back` (storage-engine) | red | extra |
+| 21 | 69-03 | M20 | ManualClock: a track that ends out of order leaves its hidden record | `manual_clock::tests::tracks_that_end_out_of_order_leave_no_record` (storage-engine) | red | extra |
+| 22 | 69-04 | M17 | start the Patience of retry_busy after the first attempt (it starts again after attempt 1) | `handlers::tests::retry_busy_starts_its_stall_before_the_first_attempt` (slicefs) | red | planned |
+| 23 | 69-04 | M18 | pause for the full pause, not pause.min(p.left()) | `handlers::tests::retry_busy_gives_up_at_exactly_the_stall_limit` (slicefs) | red | planned |
+| 24 | 69-04 | M19 | after a pause, attempt again before check (no check after the pause) | `patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once` (slicefs) | red | planned |
+| 25 | 69-04 | M20 | the Stopped exit counts busy_limit | `patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt` (slicefs) | red | planned |
+| 26 | 69-04 | M21 | check the stop flag before the first attempt (in the write wrapper: a set flag gives EIO with no attempt; retry_busy has no result T to give before an attempt) | `patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt` (slicefs) | red | planned |
+| 27 | 69-04 | M22 | pause with request::pause instead of pause_watch | `patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once` (slicefs) | red | planned |
+| 28 | 69-04 | M23 | retry_busy ignores store progress: a fixed window of stall_limit from the start | `patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress` (slicefs) | red | planned |
+| 29 | 69-05 | M24 | pick ignores the stop of a head | `patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once` (slicefs) | red | planned |
+| 30 | 69-05 | M25 | admit does not check Patience (no stop, no progress rule) | `patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once` (slicefs) | red | planned |
+| 31 | 69-05 | M26 | head.due = now + head.pause (not capped by p.left()) | `retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit` (slicefs) | red | planned |
+| 32 | 69-05 | M27 | retry_or_park starts its Patience after the first attempt | `retry::tests::a_busy_first_attempt_that_took_the_stall_limit_gives_up_at_once` (slicefs) | red | planned |
+| 33 | 69-05 | M28 | admit counts parked_queue_space on a Stopped exit | `patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once` (slicefs) | red | planned |
+| 34 | 69-05 | M29 | the retry thread gives up 60 s after the first attempt, also with progress | `patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress` (slicefs) | red | planned |
+| 35 | 69-05 | M30 | admit ends at the request deadline only (no check: the deadline is not extended by its turns) | `patient_wait_tests::w02_a_write_that_waits_for_park_space_waits_through_five_rounds` (slicefs) | red | planned |
+| 36 | 69-05 | M31 | no check before an attempt on the retry thread | `retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress` (slicefs) | red | planned |
+| 37 | 69-05 | M32 | no space_freed() in pop_head and close_and_drain | `patient_wait_tests::i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end` (slicefs) | red in 4 of 40 runs | extra, statistical |
+
+Totals by plan log: 69-02 10 red; 69-03 11 red (6 planned M11-M16, 5 extra
+M17, M18, M19, M17b, M20); 69-04 7 red (M17-M23); 69-05 8 red (M24-M31)
+plus M32, statistical (red in 4 of 40 runs). All: 37 rows = 36 deterministic
+red (31 planned + 5 extra) + 1 statistical. The first run of M5 in the
+69-02 log stayed green; the test was fixed (a3d47de0) and the second run is
+red: only the red run is a row.
+
+## coverage
+$ COVERAGE_FLOOR=95.00 SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh coverage
+(run 2026-12-25T14:41:22Z, 681 s, HEAD 630f9de4)
+coverage: cargo-llvm-cov 0.9.2 cargo-nextest 0.9.152 (26ebeda79 2026-11-13) rustc 1.100.0 (0ef1bc386 2026-11-09)
+Summary [ 279.782s] 3423 tests run: 3423 passed (8 slow), 32 skipped
+COVERAGE tests workspace=95.51 chunk-store=96.44 metadata=96.17 object-core=95.77 pools=99.21 prolly=97.69 slicefs=94.58 slicefs-cli=94.19 slicefs-traits=100.00 storage=97.84 storage-cli=90.27 storage-engine=96.35 storage-s3=91.77 fuse_callbacks=83.28
+COVERAGE floor=95.00 result=ok
+coverage: smoke profiles=6
+COVERAGE merged workspace=95.52 fuse_callbacks=83.36
+exit: 0

@@ -1,0 +1,18 @@
+# 69 review fix CR-01 RED: the regression test on the code before the fix
+# tree: ee75ec7d + the new test (request_scope made pub(crate) for it)
+$ cargo test -p slicefs --lib -- --exact patient_wait_tests::w02_store_progress_before_the_first_wait_of_a_request_moves_its_deadline
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 30.85s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+running 1 test
+test patient_wait_tests::w02_store_progress_before_the_first_wait_of_a_request_moves_its_deadline ... FAILED
+failures:
+---- patient_wait_tests::w02_store_progress_before_the_first_wait_of_a_request_moves_its_deadline stdout ----
+thread 'patient_wait_tests::w02_store_progress_before_the_first_wait_of_a_request_moves_its_deadline' (84056296) panicked at crates/slicefs/src/patient_wait_tests.rs:616:5:
+the waiter got EIO at 60s, not 60s (+1s) after its wait began at 55s: the store progress at 50s must move the deadline
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::w02_store_progress_before_the_first_wait_of_a_request_moves_its_deadline
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 786 filtered out; finished in 0.27s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit: 101

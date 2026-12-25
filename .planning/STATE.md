@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 69
 current_phase_name: Patient waiters in the mount
 status: planning
-stopped_at: Phase 68 complete, ready to plan Phase 69
-last_updated: "2026-12-25T03:20:42.556Z"
+stopped_at: Completed 69-06-PLAN.md
+last_updated: "2026-12-25T14:26:49.773Z"
 last_activity: 2026-12-24
 last_activity_desc: Phase 68 complete, transitioned to Phase 69
-state_head: 6492ec263a449fcbd4643fee1812dae17497a09d
+state_head: d91ef026edf3e032bd175a1727abd5c19f50177a
 progress:
   total_phases: 7
   completed_phases: 1
-  total_plans: 9
-  completed_plans: 9
+  total_plans: 15
+  completed_plans: 15
   percent: 14
 ---
 
@@ -144,6 +144,12 @@ Last activity: 2026-12-24 — Phase 68 complete, transitioned to Phase 69
 | Phase 64 P01 | 50 min (approx.) | 3 tasks | 5 files |
 | Phase 64 P02 | about 2 h | 3 tasks | 7 files |
 | Phase 64 P03 | 25 min | 3 tasks | 10 files |
+| Phase 69 P01 | 48min | 4 tasks | 7 files |
+| Phase 69 P02 | 34min | 4 tasks | 15 files |
+| Phase 69 P03 | 45min | 3 tasks | 12 files |
+| Phase 69 P04 | 38min | 3 tasks | 6 files |
+| Phase 69 P05 | 51min | 3 tasks | 8 files |
+| Phase 69 P06 | 105min | 3 tasks | 9 files |
 
 ## Accumulated Context
 
@@ -307,6 +313,21 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 64]: 64-02: the stop thread of stop_all waits poll by poll, so a test clock cannot run past the last report (Linux flake fix)
 - [Phase 64]: The FUSE-T unmount watcher takes a volume as gone only when sysctl vfs.generic.vfsidlist no longer has its fsid: getfsstat hides a mount while a failed unmount of a busy volume runs
 - [Phase 66]: 66-01: SnapFile PageCache is LRU with its own slab list in snap_file.rs (not shared with index::PageCache); a second put of a kept offset replaces the page and counts its bytes once
+- [Phase 69]: 69-01: the SlowBackend seam through AppBuilder::backend + mount::start works (SEAM OK); the end-to-end level of Phase 69 is three e2e tests in patient_wait_tests.rs
+- [Phase 69]: 69-01: integration busy rounds are real upload ends; each round starts after a busy attempt and fills the open pack to the cap
+- [Phase 69]: 69-02: Patience feeds a local epoch (+1 per key change of (part, store count), compared element by element) to Stall::observe; the first check adopts the part with no change
+- [Phase 69]: 69-02: stall_limit reaches each fs through HostPlaces::stall_limit (DI), no StartArgs field; RecoverOpts carries it for the replay
+- [Phase 69]: 69-02: stop tests stop a waiter only when its slice deadline is on the clock (blocked), never at its entry (found by mutation M5)
+- [Phase 69]: 69-03: the no-progress limit of a request is now stall_limit (60 s default), was a fixed 120 s from the job start; REQUEST_MAX removed
+- [Phase 69]: 69-03: SyncWait::wait_on_until is a tracked loop with a wake on a ManualClock, and ManualClock tracks of one thread nest (cure for 1-10 ms gate polls costing a 5 ms real slice per clock stop)
+- [Phase 69]: 69-04: retry_busy pause ends early only at a stop (cancel = stop), not at store progress; progress is seen at the next check, at most PAUSE_MAX later
+- [Phase 69]: 69-04: WAIT-03 PARTIAL by decision: retry_busy + Retried/GiveUp built; handle_flush (replay Flush, fsync), S7 harness write/commit and a commit test use it; production commit and replay Write/Release move in Phase 71
+- [Phase 69]: 69-05: the retry thread checks a parked item's Patience before each attempt too; an item whose time is up makes no attempt, an item that waited behind another head sees the progress and keeps its deadline
+- [Phase 69]: 69-05: the park space wait has a clock track and space_freed calls runs() before the notify (as has_work); cure of an i02 manual-clock flake; no change on the system clock
+- [Phase 69]: 69-05: at unmount a parked request on a busy store gets one last attempt, then EIO (destroy sets the stop flag first); before, the park retried until done or 60 s
+- [Phase 69]: 69-06: the mutation tally counts by plan log: 36 deterministic red rows (31 planned + 5 extra in 69-03) + 1 statistical (M32); the plan's sort -u count of 31 hides the duplicated IDs M17-M20
+- [Phase 69]: 69-06: a test script now sets a done flag while still tracked; advance_until waits for it, not JoinHandle::is_finished (cure of a Linux flake in w02_a_step_waiter_in_a_request_waits_through_five_rounds)
+- [Phase 69]: 69-06: WAIT-03 stays open (partial by decision, Phase 71); WAIT-01 and WAIT-02 are complete
 
 ### Pending Todos
 
@@ -401,8 +422,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-23
-Stopped at: Phase 68 complete, ready to plan Phase 69
+Last session: 2026-12-25T14:26:49.315Z
+Stopped at: Completed 69-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

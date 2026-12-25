@@ -716,6 +716,24 @@ impl Condvar {
 
 // ── SyncWait ─────────────────────────────────────────────────────────────────
 
+/// The most real time that one condvar wait of [`SyncWait::wait_on_until`]
+/// blocks: a waiter on the system clock reads its cancel check (the stop
+/// flag, the progress of the store) at least once a second. No exit depends
+/// on it; it only bounds how late a cancel is seen. (`WAIT_SLICE` of the
+/// request pool and of the retry park is the same idea.)
+pub const WAKE: Duration = Duration::from_secs(1);
+
+/// How [`SyncWait::wait_on_until`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitEnd {
+    /// The sync has ended.
+    Done,
+    /// The limit of the clock has passed.
+    TimedOut,
+    /// The cancel check of the caller said stop.
+    Cancelled,
+}
+
 /// The end of a background sync: one thread calls [`SyncWait::done`], others
 /// wait for it. Used by the write-ahead log and the write log of the file
 /// system.
@@ -764,6 +782,52 @@ impl SyncWait {
             self.0 .1.wait_for(&mut d, scope.slice(left));
         }
         true
+    }
+
+    /// Wait until the sync has ended, at most `limit` of `clock`, or until
+    /// `cancel` says stop. Each turn reads `done`, then `cancel`, then the
+    /// time left. `cancel` runs with the lock of this wait held (rank
+    /// `Store`): it must only read atomics (a stop flag, a progress count).
+    /// One slice blocks at most [`WAKE`] of real time, so a cancel is seen
+    /// within that on the system clock and within a `TICK` on a manual
+    /// clock, with no move of the clock.
+    ///
+    /// On a clock that a test moves, the wait is a tracked loop that waits
+    /// for `limit` and gives the clock a wake (`LoopTrack::on_due`, #490):
+    /// when the clock passes the end of the wait, it notifies this wait at
+    /// once, not at the end of a real-time slice. A short wait (the pauses of
+    /// a poll) so costs no real time for each stop of the clock. The system
+    /// clock does not track.
+    pub fn wait_on_until(&self, clock: &dyn Clock, limit: Duration, cancel: &dyn Fn() -> bool) -> WaitEnd {
+        // The whole wait in one scope.
+        let scope = SliceScope::new(clock);
+        let until = clock.now().saturating_add(limit);
+        // Dropped after the lock below, and before the scope.
+        let track = clock.track("a SyncWait::wait_on_until");
+        if let Some(t) = &track {
+            // Notify under the lock of the wait: the wait reads the clock
+            // and blocks under that lock, so no notify is lost.
+            let pair = Arc::clone(&self.0);
+            t.on_due(Arc::new(move || {
+                let _d = pair.0.lock();
+                pair.1.notify_all();
+            }));
+            t.waits(Some(until));
+        }
+        let mut d = self.0 .0.lock();
+        loop {
+            if *d {
+                return WaitEnd::Done;
+            }
+            if cancel() {
+                return WaitEnd::Cancelled;
+            }
+            let left = until.saturating_sub(clock.now());
+            if left.is_zero() {
+                return WaitEnd::TimedOut;
+            }
+            self.0 .1.wait_for(&mut d, scope.slice(left).min(WAKE));
+        }
     }
 
     /// Wait until the sync has ended, at most `limit` of the system clock.
@@ -819,6 +883,83 @@ mod tests {
         assert!(w.wait_on(manual.as_ref(), Duration::from_secs(1)), "after done the wait ends at once");
         assert!(w.wait_timeout(Duration::from_secs(1)), "wait_timeout sees done");
         assert!(!SyncWait::default().wait_timeout(Duration::ZERO), "a zero limit with no done is false");
+    }
+
+    /// The waiter of the `wait_on_until` tests: it blocks on `w` with the
+    /// limit `limit` of `manual` and the cancel flag `cancel`, and sends how
+    /// it ended. The caller holds a `DoneOnDrop` of `w`, so a failed assert
+    /// does not leave the waiter blocked.
+    fn until_waiter<'s>(
+        s: &'s std::thread::Scope<'s, '_>,
+        w: &'s SyncWait,
+        manual: &'s Arc<storage_engine::ManualClock>,
+        cancel: &'s std::sync::atomic::AtomicBool,
+        tx: std::sync::mpsc::Sender<WaitEnd>,
+    ) {
+        s.spawn(move || {
+            let end = w.wait_on_until(manual.as_ref(), Duration::from_secs(1), &|| cancel.load(std::sync::atomic::Ordering::SeqCst));
+            tx.send(end).unwrap();
+        });
+        // The waiter has its deadline on the clock before the test acts.
+        let start = std::time::Instant::now();
+        while manual.next_deadline() != Some(Duration::from_secs(1)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "the waiter does not wait on the manual clock");
+            std::thread::yield_now();
+        }
+    }
+
+    /// `wait_on_until` ends with `Done` when the sync ends, with no move of
+    /// the clock.
+    #[test]
+    fn wait_on_until_ends_when_done() {
+        let manual = storage_engine::ManualClock::new();
+        let (w, cancel) = (SyncWait::default(), std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let _end = DoneOnDrop(&w);
+            until_waiter(s, &w, &manual, &cancel, tx);
+            w.done();
+            let r = rx.recv_timeout(Duration::from_secs(5)).expect("the wait ends when the sync ends");
+            assert_eq!(r, WaitEnd::Done);
+        });
+        assert_eq!(storage_engine::Clock::now(&*manual), Duration::ZERO, "no move of the clock");
+        assert_eq!(w.wait_on_until(manual.as_ref(), Duration::ZERO, &|| true), WaitEnd::Done, "done comes first");
+    }
+
+    /// `wait_on_until` with no done and no cancel ends with `TimedOut` when
+    /// the manual clock passes its limit.
+    #[test]
+    fn wait_on_until_times_out_at_its_limit_on_the_clock() {
+        let manual = storage_engine::ManualClock::new();
+        let (w, cancel) = (SyncWait::default(), std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let _end = DoneOnDrop(&w);
+            until_waiter(s, &w, &manual, &cancel, tx);
+            manual.advance(Duration::from_secs(1) - Duration::from_nanos(1));
+            assert!(rx.try_recv().is_err(), "no end before the limit");
+            manual.advance(Duration::from_nanos(1));
+            let r = rx.recv_timeout(Duration::from_secs(5)).expect("the wait ends when the clock passes its limit");
+            assert_eq!(r, WaitEnd::TimedOut);
+        });
+        assert_eq!(SyncWait::default().wait_on_until(manual.as_ref(), Duration::ZERO, &|| false), WaitEnd::TimedOut, "a zero limit");
+    }
+
+    /// A thread blocked in `wait_on_until` ends with `Cancelled` when its
+    /// cancel check says stop, with no move of the clock (STALL-04).
+    #[test]
+    fn wait_on_until_ends_on_cancel_with_no_clock_advance() {
+        let manual = storage_engine::ManualClock::new();
+        let (w, cancel) = (SyncWait::default(), std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let _end = DoneOnDrop(&w);
+            until_waiter(s, &w, &manual, &cancel, tx);
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            let r = rx.recv_timeout(Duration::from_secs(5));
+            assert_eq!(r, Ok(WaitEnd::Cancelled), "the wait ends at the cancel");
+        });
+        assert_eq!(storage_engine::Clock::now(&*manual), Duration::ZERO, "no move of the clock");
     }
 
     #[test]

@@ -1,0 +1,82 @@
+# HEAD 99e0a84577588bfd7c1c127d2265ca63a9cdab91
+# changed vs HEAD: crates/slicefs/src/patient_wait_tests.rs (the new test only; no production file changed)
+$ cargo test -p slicefs --lib -- --exact patient_wait_tests::i02_a_step_waiter_in_a_request_waits_while_real_uploads_end
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 26.65s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+test patient_wait_tests::i02_a_step_waiter_in_a_request_waits_while_real_uploads_end ... FAILED
+
+failures:
+
+---- patient_wait_tests::i02_a_step_waiter_in_a_request_waits_while_real_uploads_end stdout ----
+
+thread 'patient_wait_tests::i02_a_step_waiter_in_a_request_waits_while_real_uploads_end' (81506285) panicked at crates/slicefs/src/patient_wait_tests.rs:569:5:
+assertion `left == right` failed: the waiter got Err(5) at 60s: it must wait while real uploads end
+  left: Err(5)
+ right: Ok(65536)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::i02_a_step_waiter_in_a_request_waits_while_real_uploads_end
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 770 filtered out; finished in 0.44s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit: 101
+
+# HEAD 63d9a8e151fa322c4c172d4ea79eca7c81567356
+# changed vs HEAD: crates/slicefs/src/patient_wait_tests.rs (the new gate test only; the gate wait is unchanged)
+$ cargo test -p slicefs --lib -- --exact patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 30.34s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+running 1 test
+test patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end ... FAILED
+failures:
+---- patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end stdout ----
+thread 'patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end' (81554150) panicked at crates/slicefs/src/patient_wait_tests.rs:613:5:
+assertion `left == right` failed: the gate wait got Err(5) at 61s: it must wait while real uploads end
+  left: Err(5)
+ right: Ok(())
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 776 filtered out; finished in 0.57s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit: 101

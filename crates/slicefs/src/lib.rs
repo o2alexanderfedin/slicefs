@@ -98,6 +98,8 @@ pub mod tar;
 pub mod test_flow;
 pub(crate) mod util;
 pub mod unmount;
+#[cfg(all(test, not(loom)))]
+mod patient_wait_tests;
 
 pub use app::{App, AppBuilder, CollectorService, Hashers, HostPlaces, MountServices, StoreOpener};
 pub use backend::{Backend, DirBackend, Parts};

@@ -85,6 +85,8 @@ enum Phase {
 }
 
 struct LoopRec {
+    /// The track that owns the record (see [`ManualLoop`]).
+    serial: u64,
     name: String,
     phase: Phase,
     /// The wake of the loop ([`LoopTrack::on_due`]), if it gave one.
@@ -99,12 +101,20 @@ struct State {
     now: Duration,
     sleepers: HashMap<ThreadId, Sleeper>,
     slices: HashMap<ThreadId, SliceWait>,
+    /// The record of the innermost live track of each thread.
     loops: HashMap<ThreadId, LoopRec>,
+    /// The records of the outer live tracks of each thread, oldest first:
+    /// an inner track hides them until it ends.
+    hidden: HashMap<ThreadId, Vec<LoopRec>>,
+    /// The serial of the next track.
+    serial: u64,
     /// For each thread, the virtual time that its last `now()` returned.
     seen: HashMap<ThreadId, Duration>,
     /// Set when a `drive` fails: each wait of the clock panics with it, so
     /// the closure of `drive` does not wait on.
     failed: Option<String>,
+    /// The stops of `advance` so far (see [`ManualClock::stops`]).
+    stops: u64,
 }
 
 impl State {
@@ -235,6 +245,46 @@ impl ManualClock {
         self.lock().sleepers.len()
     }
 
+    /// What the clock waits for now, in one line, for the message of a hang
+    /// guard of a test: the time, what is not settled (as in the panic of
+    /// `advance` at the settle cap), each tracked loop and what it does, and
+    /// each sleep and slice wait. It reads the state only: it records no
+    /// time for the calling thread.
+    pub fn describe(&self) -> String {
+        let st = self.lock();
+        let mut loops: Vec<String> = st
+            .loops
+            .values()
+            .map(|l| match l.phase {
+                Phase::Running => format!("{} runs its pass", l.name),
+                Phase::Waiting(None) => format!("{} waits for an event", l.name),
+                Phase::Waiting(Some(dl)) => format!("{} waits for {dl:?}", l.name),
+            })
+            .collect();
+        loops.sort();
+        let mut sleeps: Vec<String> = st.sleepers.values().map(|s| format!("{} until {:?}", s.name, s.deadline)).collect();
+        sleeps.sort();
+        let mut slices: Vec<String> = st.slices.values().map(|w| format!("{} until {:?}", w.name, w.deadline)).collect();
+        slices.sort();
+        format!(
+            "clock at {:?}; not settled: [{}]; loops: [{}]; sleeps: [{}]; slice waits: [{}]",
+            st.now,
+            st.unsettled().join("; "),
+            loops.join("; "),
+            sleeps.join("; "),
+            slices.join("; ")
+        )
+    }
+
+    /// The number of stops of `advance` since the clock was made. Each step
+    /// of `advance` to the next deadline on its way, or to its target, is one
+    /// stop, with one settle. A test of a wait reads it: the real time of a
+    /// test on this clock grows with the stops, so a wait must cost a stop
+    /// for each event that it waits for, not one for each short pause (#839).
+    pub fn stops(&self) -> u64 {
+        self.lock().stops
+    }
+
     /// The least deadline after `now` that a thread waits for (in `sleep`, in a
     /// wait of slices, or as a tracked loop), if there is one.
     pub fn next_deadline(&self) -> Option<Duration> {
@@ -255,6 +305,7 @@ impl ManualClock {
         let target = st.now.saturating_add(d);
         while st.now < target {
             st.now = st.next_stop(target);
+            st.stops += 1;
             self.due.notify_all();
             // A loop that waits on a condvar of its own does not see the
             // clock move until its slice ends: wake it now. With no lock of
@@ -381,14 +432,23 @@ impl ManualClock {
         }
     }
 
-    /// Track the calling thread as a loop in the running state.
+    /// Track the calling thread as a loop in the running state. A thread
+    /// that has a track already (the closure of `drive` that waits in a
+    /// tracked wait) gets an inner track: the end of the inner track gives
+    /// the outer record back, as it was when the inner track started.
     fn start_loop(&self, name: &str) -> ManualLoop {
         let clock = self.me.upgrade().expect("a ManualClock is always in an Arc");
         let id = std::thread::current().id();
-        let rec = LoopRec { name: format!("{name} (thread {})", thread_name()), phase: Phase::Running, wake: None };
-        self.lock().loops.insert(id, rec);
+        let mut st = self.lock();
+        st.serial += 1;
+        let serial = st.serial;
+        let rec = LoopRec { serial, name: format!("{name} (thread {})", thread_name()), phase: Phase::Running, wake: None };
+        if let Some(outer) = st.loops.insert(id, rec) {
+            st.hidden.entry(id).or_default().push(outer);
+        }
+        drop(st);
         self.changed.notify_all();
-        ManualLoop { clock, id }
+        ManualLoop { clock, id, serial, ended: AtomicBool::new(false) }
     }
 }
 
@@ -409,24 +469,56 @@ impl Drop for DriveEnd<'_> {
     }
 }
 
-/// The track of one thread: see [`Clock::track`].
+/// The track of one thread: see [`Clock::track`]. Tracks of one thread
+/// nest: the record of the innermost live track is the record of the
+/// thread, and the end of a track gives the thread the record of the next
+/// outer live track. A track that ends while an inner one lives (an end out
+/// of order) only removes its own hidden record. A change of a hidden track
+/// (from another thread) goes to its own record.
 struct ManualLoop {
     clock: Arc<ManualClock>,
     id: ThreadId,
+    /// The serial of the record of this track.
+    serial: u64,
+    /// The track has ended (`end` runs once: `drive` ends the track of its
+    /// caller before the drop).
+    ended: AtomicBool,
 }
 
 impl ManualLoop {
     fn end(&self) {
+        if self.ended.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let mut st = self.clock.lock();
-        st.loops.remove(&self.id);
-        st.slices.remove(&self.id);
+        if st.loops.get(&self.id).is_some_and(|l| l.serial == self.serial) {
+            st.loops.remove(&self.id);
+            if let Some(outer) = st.hidden.get_mut(&self.id).and_then(Vec::pop) {
+                st.loops.insert(self.id, outer);
+            }
+            st.slices.remove(&self.id);
+        } else if let Some(hidden) = st.hidden.get_mut(&self.id) {
+            hidden.retain(|l| l.serial != self.serial);
+        }
+        if st.hidden.get(&self.id).is_some_and(Vec::is_empty) {
+            st.hidden.remove(&self.id);
+        }
         drop(st);
         self.clock.changed.notify_all();
     }
 
+    /// The record of this track, live or hidden.
+    fn rec<'a>(&self, st: &'a mut State) -> Option<&'a mut LoopRec> {
+        let serial = self.serial;
+        match st.loops.get_mut(&self.id) {
+            Some(l) if l.serial == serial => Some(l),
+            _ => st.hidden.get_mut(&self.id)?.iter_mut().find(|l| l.serial == serial),
+        }
+    }
+
     fn set(&self, phase: Phase) {
         let mut st = self.clock.lock();
-        if let Some(l) = st.loops.get_mut(&self.id) {
+        if let Some(l) = self.rec(&mut st) {
             l.phase = phase;
         }
         if matches!(phase, Phase::Running) {
@@ -448,7 +540,7 @@ impl LoopTrack for ManualLoop {
     }
 
     fn on_due(&self, wake: Wake) {
-        if let Some(l) = self.clock.lock().loops.get_mut(&self.id) {
+        if let Some(l) = self.rec(&mut self.clock.lock()) {
             l.wake = Some(wake);
         }
     }
@@ -587,6 +679,24 @@ mod tests {
         assert_eq!(c.sleepers(), 0);
     }
 
+    /// `stops` counts one stop for each deadline on the way of an `advance`
+    /// and one for its target; an advance of zero makes no stop.
+    #[test]
+    fn stops_counts_each_deadline_on_the_way_and_the_target() {
+        let c = ManualClock::new();
+        c.advance(Duration::ZERO);
+        assert_eq!(c.stops(), 0, "an advance of zero makes no stop");
+        c.advance(Duration::from_secs(1));
+        assert_eq!(c.stops(), 1, "no deadline: one stop at the target");
+        let (tx, rx) = mpsc::channel();
+        sleeper(&c, Duration::from_secs(3), tx.clone());
+        sleeper(&c, Duration::from_secs(1), tx);
+        c.advance(Duration::from_secs(5));
+        rx.recv_timeout(LIMIT).expect("the first sleeper did not wake");
+        rx.recv_timeout(LIMIT).expect("the second sleeper did not wake");
+        assert_eq!(c.stops(), 4, "stops at 2 s and 4 s (the two deadlines) and at 6 s (the target)");
+    }
+
     #[test]
     fn sleepers_wake_in_the_order_of_their_deadlines() {
         let c = ManualClock::new();
@@ -709,6 +819,89 @@ mod tests {
         rx.recv_timeout(LIMIT).expect("the loop did not start its wait");
         c.advance(Duration::from_secs(1));
         assert_eq!(h.join().unwrap(), Duration::from_secs(1));
+    }
+
+    /// A second track on a thread (a tracked wait inside the closure of
+    /// `drive`) is an inner track: while it lives its deadline is the one of
+    /// the thread, and its end gives the outer record back. The end of the
+    /// outer track then removes the thread. Before, the end of the inner
+    /// track removed the outer record too, and the clock no longer waited
+    /// for the outer loop.
+    #[test]
+    fn an_inner_track_gives_the_outer_record_back() {
+        let c = ManualClock::new();
+        let outer = c.track("outer").unwrap();
+        outer.waits(Some(Duration::from_secs(10)));
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(10)));
+        let inner = c.track("inner").unwrap();
+        inner.waits(Some(Duration::from_secs(5)));
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(5)), "the inner track is the record of the thread");
+        drop(inner);
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(10)), "the outer record is back");
+        drop(outer);
+        assert_eq!(c.next_deadline(), None, "the end of the outer track removes the thread");
+    }
+
+    /// Two tracks of one thread that end out of order: the outer ends first
+    /// and only removes its hidden record; the end of the inner track then
+    /// leaves no record (no loop that the clock waits for forever).
+    #[test]
+    fn tracks_that_end_out_of_order_leave_no_record() {
+        let c = ManualClock::new();
+        let outer = c.track("outer").unwrap();
+        outer.waits(Some(Duration::from_secs(10)));
+        let inner = c.track("inner").unwrap();
+        inner.waits(Some(Duration::from_secs(5)));
+        drop(outer);
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(5)), "the inner track is still the record of the thread");
+        drop(inner);
+        assert_eq!(c.next_deadline(), None, "no record is left");
+        c.advance(Duration::from_secs(20));
+        assert_eq!(c.now(), Duration::from_secs(20), "the clock does not wait for a removed loop");
+    }
+
+    /// A change of a hidden outer track (from another thread, as a kick of
+    /// the flusher) goes to its own record, not to the inner one.
+    #[test]
+    fn a_change_of_a_hidden_track_goes_to_its_own_record() {
+        let c = ManualClock::new();
+        let outer = c.track("outer").unwrap();
+        outer.waits(Some(Duration::from_secs(10)));
+        let inner = c.track("inner").unwrap();
+        inner.waits(Some(Duration::from_secs(5)));
+        outer.waits(Some(Duration::from_secs(30)));
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(5)), "the inner record did not change");
+        drop(inner);
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(30)), "the outer record has its change");
+    }
+
+    /// `describe` names the time, what holds the clock, each loop with what
+    /// it does, and each sleep and slice wait; it does not record a time for
+    /// the calling thread (a hang guard reads it from its own thread).
+    #[test]
+    fn describe_names_what_holds_the_clock() {
+        let c = ManualClock::new();
+        assert_eq!(c.describe(), "clock at 0ns; not settled: []; loops: []; sleeps: []; slice waits: []");
+        assert!(c.lock().seen.is_empty(), "describe records no time for its thread");
+        let pass = c.track("the pass").unwrap();
+        let line = c.describe();
+        assert!(line.contains("not settled: [loop the pass (thread ") && line.contains("has not finished its pass]"), "{line}");
+        assert!(line.contains("runs its pass"), "{line}");
+        pass.waits(Some(Duration::from_secs(2)));
+        let line = c.describe();
+        assert!(line.contains("not settled: []") && line.contains("waits for 2s"), "{line}");
+        drop(pass);
+        let scope = crate::SliceScope::new(c.as_ref());
+        scope.slice(Duration::from_secs(1));
+        let line = c.describe();
+        assert!(line.contains("slice waits: [") && line.contains("until 1s]"), "{line}");
+        drop(scope);
+        let (tx, rx) = mpsc::channel();
+        sleeper(&c, Duration::from_secs(3), tx);
+        let line = c.describe();
+        assert!(line.contains("sleeps: [") && line.contains("until 3s]"), "{line}");
+        c.advance(Duration::from_secs(3));
+        rx.recv_timeout(LIMIT).expect("the sleeper did not wake");
     }
 
     #[test]

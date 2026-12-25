@@ -172,6 +172,7 @@ crates/slicefs/src/filesystem[.]rs@new_entry@ns[.]try_lock@not-storage@a namespa
 crates/slicefs/src/filesystem[.]rs@lock_cell@state[.]try_lock@not-storage@the lock of a file cell (a shim mutex)
 crates/slicefs/src/locks[.]rs@try_lock@try_lock@not-storage@a namespace stripe lock (std::sync mutex)
 crates/slicefs/src/filesystem[.]rs@hold_shared_until@TryLockError@not-storage@a std::sync lock of the commit gate (a bounded wait)
+crates/slicefs/src/filesystem[.]rs@try_shared@TryLockError@not-storage@a std::sync lock of the commit gate (one ask of the gate wait, #839)
 crates/slicefs/src/header[.]rs@refuse_format_file|has_engine_dirs|has_data|only_engine_leftovers|install_new@*@store-path@the store dir checks and create of header.rs (43-05)
 crates/slicefs/src/content[.]rs@require_store@*@store-path@the store dir probes of require_store (43-05)
 crates/slicefs/src/content[.]rs@fs_space@*@store-path@the free space of the store dir (43-04)

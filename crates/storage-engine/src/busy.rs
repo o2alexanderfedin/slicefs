@@ -12,17 +12,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 ///
 /// - `slot_wait`: an engine put found no free upload slot for `slot_wait` and
 ///   gave `Busy`.
-/// - `step_wait`: a wait for the step of another request ended with no
-///   progress in a slice, or after `STEP_WAIT_MAX`.
+/// - `step_wait`: a wait for the step of another request saw no progress
+///   of the store or of the step for `stall_limit`.
 /// - `step_tries`: `STEP_TRIES` steps in a row were dropped (the hard-cap
 ///   site does not fail the write).
 /// - `request_deadline`: a wait or a busy retry ended because the request
 ///   deadline passed.
 /// - `gate_deadline`: the commit-gate wait of a request ended at its deadline.
-/// - `parked_queue_space`: a wait for space in the retry park ended at its
-///   deadline (a closed park counts nothing).
-/// - `busy_limit`: a busy retry ended because the store-busy limit (60 s)
-///   passed while the request deadline had not.
+/// - `parked_queue_space`: a wait for space in the retry park ended after
+///   `stall_limit` with no store progress, or at the request deadline (a
+///   closed park and a stop count nothing).
+/// - `busy_limit`: a busy retry or a parked request ended after
+///   `stall_limit` with no store progress while the request deadline had
+///   not passed.
 ///
 /// When one condition tests both the deadline and the limit, the deadline
 /// wins. A shutdown exit counts nothing.

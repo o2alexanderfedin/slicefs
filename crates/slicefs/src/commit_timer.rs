@@ -106,12 +106,13 @@ fn commit(
     // The times of the log line are on the clock of the mount.
     let clock = fs.clock();
     let w = clock.now();
-    // The gate's rank entry, for the span of the hold (D-16).
-    let rank = chunk_store::sync::rank::enter(chunk_store::sync::Rank::Gate);
-    // Counted while it waits for the gate (a test hook sees the queued commit).
-    let waiting = fs.exclusive_wait();
-    let all = gate.write().unwrap_or_else(|e| e.into_inner());
-    drop(waiting);
+    // The gate of `fs` through `gate_exclusive`: its rank entry for the span
+    // of the hold (D-16), the count of exclusive waiters while it waits (a
+    // test hook sees the queued commit), and at the end of the hold (also at
+    // the return below) the wake of the requests that wait for the gate
+    // (#839).
+    debug_assert!(std::ptr::eq(gate, &*fs.commit_gate()), "a commit takes the commit gate of its own file system");
+    let all = fs.gate_exclusive();
     if fs.is_shut_down() {
         return Ok(None);
     }
@@ -120,7 +121,6 @@ fn commit(
     // Only the generation switch runs under the gate (#108).
     let cut = fs.commit_cut_begin_with(message);
     drop(all);
-    drop(rank);
     let hold = clock.now().saturating_sub(t);
     let cut = cut?;
     fs.pause(Pause::CommitGateReleased);

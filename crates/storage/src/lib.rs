@@ -26,7 +26,7 @@ mod shared_dir;
 
 pub use error::{ErrorKind, Result, StoreError};
 pub use journal::{try_lock_brief, FileJournal, Gather, JournalClock, JournalWait, SystemJournalClock};
-pub use local::FileSync;
+pub use local::{syncs_on_this_thread, FileSync};
 pub use scratch::TempScratch;
 pub use shared::{
     check_key, check_pack, check_snap, check_value, decode, encode, read_snap, swap_sure, Listed,

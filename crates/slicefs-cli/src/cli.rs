@@ -358,12 +358,15 @@ pub enum Cmd {
         #[arg(long, value_name = "N", value_parser = parse_workers)]
         workers: Option<usize>,
         /// The stall limit of the store process, in whole seconds. The range
-        /// is 1 to 66. The default is 60. In this release, no wait uses this
-        /// value: SliceFS only checks it and compares it between mounts. A later
-        /// release uses it as the time with no store progress. After this
-        /// time, a wait for the store ends with an error. The maximum is 66
-        /// because the pool watchdog needs `SUBMIT_WAIT > 3 x stall_limit`.
-        /// `SUBMIT_WAIT` is 200 s. This is an option of the whole store. A
+        /// is 1 to 66. The default is 60. When the store makes no progress for
+        /// this time, a wait for the store ends with an error (EIO). One pack
+        /// upload that ends is one step of progress. Each step starts the time
+        /// again. A pack that needs more time than the limit to upload looks
+        /// like no progress. A stop signal or the unmount ends the wait within
+        /// one second. The maximum is 66 because the pool watchdog (the check
+        /// that stops the daemon when the workers do not move) needs
+        /// `SUBMIT_WAIT > 3 x stall_limit`. `SUBMIT_WAIT` is 200 s. This is an
+        /// option of the whole store. A
         /// later mount with a different value is refused. The key
         /// `mount.stall_limit` or the variable `SLICEFS_MOUNT_STALL_LIMIT`
         /// also sets it.

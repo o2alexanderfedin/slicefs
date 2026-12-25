@@ -20,6 +20,7 @@ use crate::util::ts;
 
 use slicefs_traits::key::ObjectKey;
 use crate::content::{self, Content, Stream};
+use crate::request::{Patience, Verdict, NO_PART};
 use crate::follow::{Following, View};
 use crate::locks::{NamespaceLocks, NsGuard};
 use crate::overlay::{next_gen, Overlay};
@@ -271,30 +272,9 @@ impl DirtyConfig {
     }
 }
 
-/// One slice of a wait for the step in flight of a cell (with the cell
-/// unlocked; see `CellGuard::wait_step`). The waiter waits another slice
-/// only if the step made progress in this one (a store put or read of the
-/// holder, or a store wait of it that ended), else it gives EIO. Above the
-/// 10 s `STORE_WAIT` of the chunk store: every store wait ends within that,
-/// so a holder that is slow but not stuck moves its count in each slice.
-const STEP_WAIT: Duration = Duration::from_secs(15);
-
-/// Most time a writer waits for one step in flight, even while the step
-/// makes progress (WR-05), then EIO.
-const STEP_WAIT_MAX: Duration = Duration::from_secs(120);
-
 /// Most dropped steps in a row one write tries again (with the I/O
 /// unlocked), then EIO.
 const STEP_TRIES: usize = 16;
-
-/// The longest time that one write request keeps trying again after the
-/// chunk store was busy (a wait of `STORE_WAIT` 10 s for a slow seal or
-/// background sync ended with a busy error, issue #170), then EIO. A new
-/// attempt starts only before this time has passed since the first one. The
-/// retry window is also cut by the deadline of the request
-/// (`request::REQUEST_MAX`, 120 s from the start of the job), which is the
-/// bound that `pool::SUBMIT_WAIT` relies on.
-pub const STORE_BUSY_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// Unlocked attempts of the rebase step of a write over the dirty limit. If
 /// all are dropped the write returns (its bytes are in the overlay, under
@@ -678,8 +658,11 @@ struct CellGuard<'a> {
     no_drop_hook: bool,
     /// This writer is counted in `CellState::cap_writers`.
     at_cap: bool,
-    /// One slice of `wait_step` (`STEP_WAIT`; tests set it lower).
-    step_wait: Duration,
+    /// The content store of the file system: its progress count and its
+    /// stop flag feed `wait_step`.
+    content: &'a Content,
+    /// The stall limit of the file system (`mount.stall_limit`).
+    stall_limit: Duration,
 }
 
 impl CellGuard<'_> {
@@ -711,51 +694,55 @@ impl CellGuard<'_> {
     }
 
     /// Wait, with the cell unlocked, until no step of the cell is in flight
-    /// (WR-05). The wait for one step goes in slices of `step_wait`: after a
-    /// slice in which the step moved its progress count, it waits again;
-    /// after a slice with no progress, or `STEP_WAIT_MAX` for that step, it
-    /// gives EIO. Inside a request (`request::RequestScope`) the wait also
-    /// ends with EIO at the request deadline, and each slice is cut to the
-    /// time left: a second wait in the same request does not restart the
-    /// clock. The caller checks `retired` and the mode again after it.
-    /// An exit at the request deadline counts `request_deadline`; an exit
-    /// for no progress or `STEP_WAIT_MAX` counts `step_wait`. The deadline
-    /// check comes first, so one exit counts one of them.
+    /// (WR-05, WAIT-01). The wait goes on while the store or the step makes
+    /// progress: its key is the identity and the progress count of the step
+    /// token and the progress count of the store (`request::Patience`); a
+    /// new step token (another holder) is a change too. It ends with EIO
+    /// only after `stall_limit` with no change of the key (counts
+    /// `step_wait`), at the request deadline (counts `request_deadline`; the
+    /// deadline wins a tie), or at once when the stop flag of the store is
+    /// set (counts nothing). Store progress that came while no wait of the
+    /// request ran moves the deadline when the wait starts
+    /// (`Patience::start`, review CR-01); a new step token alone is the
+    /// start of the next wait, not progress, and does not move it. The
+    /// caller checks `retired` and the mode again after it.
     fn wait_step(&mut self) -> Result<(), i32> {
+        if self.stepping.is_none() {
+            return Ok(());
+        }
         // The clock of the request deadline, else the clock of the file
         // system (in a mount they are the same).
         let clock = crate::request::deadline().map_or_else(|| Arc::clone(&self.ctl.clock), |d| Arc::clone(d.clock()));
         // A test sees this request in the wait (`test_step_waiters`).
         let ctl = self.ctl;
-        let _waiting = self.stepping.is_some().then(|| Waiting::enter(&ctl.step_waiters));
-        let mut since: Option<(Arc<AtomicU64>, Duration)> = None;
+        let _waiting = Waiting::enter(&ctl.step_waiters);
+        let stop = self.content.stop_flag();
+        let mut p = Patience::start(self.content, self.stall_limit, crate::request::deadline());
         while let Some(token) = self.stepping.clone() {
-            if crate::request::expired() {
-                ctl.busy_sources.request_deadline.fetch_add(1, Ordering::Relaxed);
-                return Err(libc::EIO);
+            let part = || (Arc::as_ptr(&token.progress) as usize, token.progress.load(Ordering::Relaxed));
+            match p.check(part()) {
+                Verdict::Wait => {}
+                Verdict::Stopped => return Err(libc::EIO),
+                Verdict::Deadline => {
+                    ctl.busy_sources.request_deadline.fetch_add(1, Ordering::Relaxed);
+                    return Err(libc::EIO);
+                }
+                Verdict::Stalled => {
+                    ctl.busy_sources.step_wait.fetch_add(1, Ordering::Relaxed);
+                    return Err(libc::EIO);
+                }
             }
-            let slice = crate::request::clamp(self.step_wait);
-            let start = match &since {
-                Some((p, t)) if Arc::ptr_eq(p, &token.progress) => *t,
-                _ => clock.now(),
-            };
-            since = Some((Arc::clone(&token.progress), start));
-            let seen = token.progress.load(Ordering::Relaxed);
-            if self.unlocked(|| token.done.wait_on(&*clock, slice)) {
-                continue;
-            }
-            // A step that moved in this slice is progress of the request pool.
-            if token.progress.load(Ordering::Relaxed) != seen {
-                crate::pool::tick();
-            }
-            if crate::request::expired() {
-                ctl.busy_sources.request_deadline.fetch_add(1, Ordering::Relaxed);
-                return Err(libc::EIO);
-            }
-            if token.progress.load(Ordering::Relaxed) == seen || clock.now().saturating_sub(start) >= STEP_WAIT_MAX {
-                ctl.busy_sources.step_wait.fetch_add(1, Ordering::Relaxed);
-                return Err(libc::EIO);
-            }
+            // The step ended, the time is up, or the key changed or the stop
+            // flag was set: the next turn sees which. A change of the store
+            // count alone (the step token is still) also ticks the pool
+            // watchdog in `check` (review WR-01, owner choice): a holder that
+            // waits for the uploads of other work does not move its token,
+            // and a tick only on the token would abort such a wait after
+            // `SUBMIT_WAIT`. The cost: a stuck holder is not seen by the
+            // watchdog while the store moves for other work
+            // (docs/design/request-handling.md).
+            let left = p.left();
+            self.unlocked(|| token.done.wait_on_until(&*clock, left, &|| stop.is_set() || p.changed(part())));
         }
         Ok(())
     }
@@ -1243,7 +1230,8 @@ pub(crate) enum FlushStep {
 }
 
 /// Counts one waiter for the exclusive commit gate while it lives
-/// (`SliceFsFilesystem::exclusive_wait`).
+/// (`hold_exclusive`: taken just before the wait, dropped when the gate is
+/// held).
 pub(crate) struct ExclusiveWait<'a>(&'a raw::atomic::AtomicUsize);
 
 impl<'a> ExclusiveWait<'a> {
@@ -1447,6 +1435,9 @@ pub struct SliceFsFilesystem {
     pub(crate) checkpoint_log: Option<std::sync::Weak<storage_engine::BranchLog>>,
     /// Shared by FUSE callbacks, exclusive for a timed commit (see `commit_gate()`).
     commit_gate: Arc<raw::RwLock<()>>,
+    /// The wake of the requests that wait for `commit_gate`: the end of each
+    /// exclusive hold of the gate calls it (#839; see `GateWake`).
+    gate_wake: GateWake,
     /// True while the write log is replayed: requests are not logged again.
     replaying: std::sync::atomic::AtomicBool,
     /// Dirty limit of one overlay (`DIRTY_LIMIT`; tests set it lower).
@@ -1494,12 +1485,9 @@ pub struct SliceFsFilesystem {
     steps_seen: AtomicUsize,
     /// Test hook (see `test_fail_steps`): rebase steps to fail with EIO.
     fail_steps: AtomicUsize,
-    /// One slice of a wait for a step in flight, in ms (`STEP_WAIT`; tests
-    /// set it lower).
-    step_wait_ms: AtomicU64,
-    /// The longest time that one write request keeps trying again after a
-    /// busy store, in ms (`STORE_BUSY_RETRY_MAX`; tests set it lower).
-    store_busy_limit_ms: AtomicU64,
+    /// The stall limit of the waits of this file system, in ms
+    /// (`mount.stall_limit`; see `with_stall_limit`).
+    stall_limit_ms: AtomicU64,
     /// Write attempts that ended on a busy store and were tried again (for
     /// the S7 line and tests).
     store_busy_retries: AtomicU64,
@@ -1588,10 +1576,32 @@ impl SliceFsFilesystem {
     ///
     /// Raw bytes flow directly into the Merkle tree (the chunk store compresses
     /// each object).
+    ///
+    /// The stall limit of its waits is `STALL_LIMIT_DEFAULT` (60 s): for
+    /// tests and tools with no config. A file system of a mount, of a
+    /// write-log recovery or of a follow view is made with
+    /// [`SliceFsFilesystem::with_stall_limit`] and `mount.stall_limit` of the
+    /// config.
     pub fn new(
         meta: DictMetadataStore,
         io: Arc<Mutex<StoreIo>>,
         store_path: Option<PathBuf>,
+    ) -> Self {
+        Self::with_stall_limit(meta, io, store_path, crate::config::STALL_LIMIT_DEFAULT)
+    }
+
+    /// [`SliceFsFilesystem::new`] with the stall limit of its waits:
+    /// `mount.stall_limit` of the config, which the composition root gives
+    /// (`HostPlaces::stall_limit`). A wait for the store ends with an error
+    /// only after this time with no progress of the store. The limit is an
+    /// argument (review WR-05), so a builder of a file system for a mount
+    /// cannot forget it: the mount, the recovery of a write log and a follow
+    /// view make their file system with this.
+    pub fn with_stall_limit(
+        meta: DictMetadataStore,
+        io: Arc<Mutex<StoreIo>>,
+        store_path: Option<PathBuf>,
+        stall_limit: Duration,
     ) -> Self {
         // Metadata nodes and file content share one chunk store.
         let content = Arc::clone(io.lock().unwrap().store());
@@ -1616,6 +1626,7 @@ impl SliceFsFilesystem {
             read_only: false,
             checkpoint_log: None,
             commit_gate: Arc::new(raw::RwLock::new(())),
+            gate_wake: GateWake::default(),
             replaying: std::sync::atomic::AtomicBool::new(false),
             dirty_limit: AtomicUsize::new(DIRTY_LIMIT),
             dirty_budget: AtomicUsize::new(DIRTY_BUDGET),
@@ -1633,8 +1644,7 @@ impl SliceFsFilesystem {
             drop_every: AtomicUsize::new(0),
             steps_seen: AtomicUsize::new(0),
             fail_steps: AtomicUsize::new(0),
-            step_wait_ms: AtomicU64::new(STEP_WAIT.as_millis() as u64),
-            store_busy_limit_ms: AtomicU64::new(STORE_BUSY_RETRY_MAX.as_millis() as u64),
+            stall_limit_ms: AtomicU64::new(stall_limit.as_millis() as u64),
             store_busy_retries: AtomicU64::new(0),
             flush_ctl: Arc::new(FlushCtl::new(clock, busy_sources)),
             shut_down: AtomicBool::new(false),
@@ -1669,6 +1679,17 @@ impl SliceFsFilesystem {
         self.flush_ctl.expire_ms.store(cfg.expire_secs.saturating_mul(1000), Ordering::Relaxed);
     }
 
+    /// Test hook: set the stall limit to `limit` (any value, also zero).
+    pub fn test_set_stall_limit(&self, limit: Duration) {
+        self.stall_limit_ms.store(limit.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// The stall limit of the waits of this file system (see
+    /// `with_stall_limit`; `new` gives `STALL_LIMIT_DEFAULT`).
+    pub fn stall_limit(&self) -> Duration {
+        Duration::from_millis(self.stall_limit_ms.load(Ordering::Relaxed))
+    }
+
     /// Test hook: the dirty-data values now in use.
     pub fn test_dirty_config(&self) -> DirtyConfig {
         DirtyConfig {
@@ -1682,18 +1703,6 @@ impl SliceFsFilesystem {
     /// Test hook: set the step of the last release to `bytes`.
     pub fn test_set_final_step(&self, bytes: usize) {
         self.final_step.store(bytes, Ordering::Relaxed);
-    }
-
-    /// Test hook: set the longest time that one write request keeps trying
-    /// again after a busy store (`STORE_BUSY_RETRY_MAX`).
-    pub fn test_set_store_busy_limit(&self, limit: Duration) {
-        self.store_busy_limit_ms.store(limit.as_millis() as u64, Ordering::Relaxed);
-    }
-
-    /// The longest time that one write request keeps trying again after a
-    /// busy store (see `handlers::handle_write_retrying`).
-    pub(crate) fn store_busy_limit(&self) -> Duration {
-        Duration::from_millis(self.store_busy_limit_ms.load(Ordering::Relaxed))
     }
 
     /// Count one write attempt that ended on a busy store and is tried again.
@@ -1822,12 +1831,6 @@ impl SliceFsFilesystem {
         self.drop_every.store(k, Ordering::Relaxed);
     }
 
-    /// Test hook: set one slice of a wait for a step in flight (see
-    /// `STEP_WAIT`) to `d`.
-    pub fn test_set_step_wait(&self, d: Duration) {
-        self.step_wait_ms.store(d.as_millis() as u64, Ordering::Relaxed);
-    }
-
     /// Test hook: the next `n` unlocked rebase steps fail with EIO after
     /// their I/O phase, as a store error does (nothing is published).
     pub fn test_fail_steps(&self, n: usize) {
@@ -1933,13 +1936,6 @@ impl SliceFsFilesystem {
     /// Test hook: commits (or GC starts) that wait for the exclusive gate now.
     pub fn test_gate_exclusive_waiters(&self) -> usize {
         self.gate_xwaiters.load(Ordering::Relaxed)
-    }
-
-    /// Count this thread as one that waits for the exclusive commit gate
-    /// until the returned guard drops (also on a panic). Take it just
-    /// before the wait and drop it when the gate is held.
-    pub(crate) fn exclusive_wait(&self) -> ExclusiveWait<'_> {
-        ExclusiveWait::enter(&self.gate_xwaiters)
     }
 
     /// Test hook: the counters of the flusher and the throttle.
@@ -2199,7 +2195,8 @@ impl SliceFsFilesystem {
             notes: Vec::new(),
             no_drop_hook: false,
             at_cap: false,
-            step_wait: Duration::from_millis(self.step_wait_ms.load(Ordering::Relaxed)),
+            content: &self.content,
+            stall_limit: self.stall_limit(),
         }
     }
 
@@ -2474,24 +2471,71 @@ impl SliceFsFilesystem {
         hold_shared(&self.commit_gate)
     }
 
-    /// `gate_shared` for a request job: the wait for the gate ends at the
-    /// deadline of the request (`request::RequestScope`) with `Err(EIO)`, and
-    /// the job is not run. With no scope it waits as `gate_shared` does. The
-    /// FUSE `serve` takes the gate through this.
+    /// `gate_shared` for a request job (Phase 69, WAIT-02). A request waits
+    /// for the gate while the store makes progress (`request::Patience`: the
+    /// progress count of the store; each change extends the deadline of the
+    /// request). It ends with `Err(EIO)`, and the job is not run, after
+    /// `stall_limit` with no progress or at the deadline of the request (each
+    /// counts `gate_deadline`; the deadline wins a tie), or when the stop
+    /// flag of the store is set (counts nothing). Between two asks the
+    /// request sleeps (`GateWake::wait`, #839) until one of these events:
+    /// an exclusive hold of the gate ends (the gate can be free now), the
+    /// store makes progress, the stop flag is set, or the stall limit or the
+    /// deadline comes. It has no pause of its own: on a clock that a test
+    /// moves, one wait costs a few clock stops for each event, not one stop
+    /// for each pause. Progress and the stop flag are read at least once a
+    /// second (`chunk_store::sync::WAKE`). A gate that is free at the first
+    /// ask costs no `Patience`. A request with no deadline (`release`,
+    /// `releasedir` under `request::without_deadline`) waits as
+    /// `gate_shared` does: a release that gives up would leave its handle
+    /// open. The FUSE `serve` takes the gate through this.
     pub(crate) fn gate_shared_bounded(&self) -> Result<GateGuard<'_>, i32> {
-        match hold_shared_until(&self.commit_gate, crate::request::deadline()) {
+        let Some(deadline) = crate::request::deadline() else {
+            // A plain wait: with no turn the hold never gives up.
+            return hold_shared_until(&self.commit_gate, &self.gate_wake, None).ok_or(libc::EIO);
+        };
+        let mut wait: Option<Patience> = None;
+        // The track of this wait on a clock that a test moves (made at the
+        // first sleep, kept until the wait ends).
+        let mut track = None;
+        let mut verdict = Verdict::Wait;
+        let got = {
+            let mut turn = |seen: u64| {
+                let p = wait.get_or_insert_with(|| Patience::start(self.content(), self.stall_limit(), Some(deadline.clone())));
+                // Store-wide progress keeps the wait and ticks the pool
+                // watchdog (review WR-01): the holder of the gate is a
+                // commit, and the commit waits for the uploads of the store.
+                verdict = p.check(NO_PART);
+                if verdict != Verdict::Wait {
+                    return false;
+                }
+                let p = &*p;
+                // Until an exclusive hold ends after `seen`, the store makes
+                // progress, the stop flag is set, or the stall limit or the
+                // deadline comes (`left`): the next turn sees which.
+                self.gate_wake.wait(seen, &**p.clock(), p.left(), &|| p.stopped() || p.changed(NO_PART), &mut track);
+                true
+            };
+            hold_shared_until(&self.commit_gate, &self.gate_wake, Some(&mut turn))
+        };
+        match got {
             Some(guard) => Ok(guard),
             None => {
-                self.flush_ctl.busy_sources.gate_deadline.fetch_add(1, Ordering::Relaxed);
+                if verdict != Verdict::Stopped {
+                    self.flush_ctl.busy_sources.gate_deadline.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(libc::EIO)
             }
         }
     }
 
     /// Hold the commit gate exclusively (a commit, the start of a GC), with
-    /// its `Rank::Gate` entry (see `gate_shared`).
+    /// its `Rank::Gate` entry (see `gate_shared`). The end of the hold wakes
+    /// the requests that wait for the gate (`GateWake`, #839). Every
+    /// exclusive hold of the gate goes through this: a hold of
+    /// `commit_gate().write()` would wake no waiter.
     pub fn gate_exclusive(&self) -> GateGuard<'_> {
-        hold_exclusive(&self.commit_gate, &self.gate_xwaiters)
+        hold_exclusive(&self.commit_gate, &self.gate_xwaiters, &self.gate_wake)
     }
 
     /// Access the metadata store (used by the mount command after unmount).
@@ -2596,55 +2640,196 @@ pub(crate) fn hold_shared(gate: &raw::RwLock<()>) -> GateGuard<'_> {
     GateGuard { _hold: hold, _rank: rank }
 }
 
-/// `hold_shared` that gives up at `deadline`: `None` when the gate is not
-/// free before it (the `Rank::Gate` entry is removed again). With `None` as
-/// the deadline it is `hold_shared`. A reader that waits for a deadline asks
-/// for the gate again after a pause of 1 ms that doubles up to 10 ms, on the
-/// clock of the deadline; a gate that is free at the first ask costs no
-/// pause. A free function, so the gate model (`loom_tests`) runs it on a gate
-/// of its own.
-pub(crate) fn hold_shared_until(gate: &raw::RwLock<()>, deadline: Option<crate::request::Deadline>) -> Option<GateGuard<'_>> {
-    const PAUSE_FIRST: Duration = Duration::from_millis(1);
-    const PAUSE_MAX: Duration = Duration::from_millis(10);
-    let Some(deadline) = deadline else {
+/// One ask for `gate` shared, with no wait (a poisoned gate is held too).
+fn try_shared(gate: &raw::RwLock<()>) -> Option<raw::RwLockReadGuard<'_, ()>> {
+    match gate.try_read() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// `hold_shared` that can give up: `None` when `turn` gives up before the
+/// gate is free (the `Rank::Gate` entry is removed again). With `None` as the
+/// turn it is `hold_shared`. While the gate is not free, the reader calls
+/// `turn(seen)` before it asks again. `seen` is the count of ended exclusive
+/// holds (`GateWake::ends`) that the reader read before the ask that failed:
+/// the turn sleeps until the count is not `seen` any more (or another event
+/// of its own) and returns `false` to give up. The count is read before the
+/// ask, so an exclusive hold that ends after the ask always changes it, and
+/// no wake is lost (#839). A gate that is free at the first ask costs no turn
+/// and no read of the count. A free function, so the gate models
+/// (`loom_tests`) run it on a gate of their own, with a turn of their own.
+pub(crate) fn hold_shared_until<'a>(gate: &'a raw::RwLock<()>, wake: &GateWake, turn: Option<&mut dyn FnMut(u64) -> bool>) -> Option<GateGuard<'a>> {
+    let Some(turn) = turn else {
         return Some(hold_shared(gate));
     };
     let rank = sync::rank::enter(Rank::Gate);
-    let mut pause = PAUSE_FIRST;
+    if let Some(g) = try_shared(gate) {
+        return Some(GateGuard { _hold: GateHold::Shared { _g: g }, _rank: rank });
+    }
     loop {
-        match gate.try_read() {
-            Ok(g) => return Some(GateGuard { _hold: GateHold::Shared { _g: g }, _rank: rank }),
-            Err(std::sync::TryLockError::Poisoned(e)) => {
-                return Some(GateGuard { _hold: GateHold::Shared { _g: e.into_inner() }, _rank: rank });
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {}
+        let seen = wake.ends();
+        if let Some(g) = try_shared(gate) {
+            return Some(GateGuard { _hold: GateHold::Shared { _g: g }, _rank: rank });
         }
-        if deadline.passed() {
+        if !turn(seen) {
             drop(rank);
             return None;
         }
-        crate::request::pause(&**deadline.clock(), pause);
-        pause = (pause * 2).min(PAUSE_MAX);
     }
 }
 
 /// Hold `gate` exclusively with its `Rank::Gate` entry, counted in
 /// `xwaiters` while it waits (the body of
-/// `SliceFsFilesystem::gate_exclusive`; see `hold_shared`).
-pub(crate) fn hold_exclusive<'a>(gate: &'a raw::RwLock<()>, xwaiters: &'a raw::atomic::AtomicUsize) -> GateGuard<'a> {
+/// `SliceFsFilesystem::gate_exclusive`; see `hold_shared`). The end of the
+/// hold calls `wake.end()`, after the gate is free.
+pub(crate) fn hold_exclusive<'a>(gate: &'a raw::RwLock<()>, xwaiters: &'a raw::atomic::AtomicUsize, wake: &'a GateWake) -> GateGuard<'a> {
     let rank = sync::rank::enter(Rank::Gate);
     let waiting = ExclusiveWait::enter(xwaiters);
-    let hold = GateHold::Exclusive { _g: gate.write().unwrap_or_else(|e| e.into_inner()) };
+    let hold = GateHold::Exclusive { _g: gate.write().unwrap_or_else(|e| e.into_inner()), _end: GateEnd(wake) };
     drop(waiting);
     GateGuard { _hold: hold, _rank: rank }
 }
 
 /// The commit gate held, shared or exclusive (each guard is kept only for
 /// its drop). The gate is a std `RwLock`; under `--cfg loom` it is the loom
-/// one (`sync::raw`).
+/// one (`sync::raw`). The fields of a variant drop in their order: an
+/// exclusive hold frees the gate first, then wakes the waiters (`GateEnd`).
 enum GateHold<'a> {
     Shared { _g: raw::RwLockReadGuard<'a, ()> },
-    Exclusive { _g: raw::RwLockWriteGuard<'a, ()> },
+    Exclusive { _g: raw::RwLockWriteGuard<'a, ()>, _end: GateEnd<'a> },
+}
+
+/// The end of an exclusive hold of the commit gate: its drop calls
+/// `GateWake::end`. In `GateHold::Exclusive` it comes after the lock guard,
+/// so the gate is free when the waiters wake.
+struct GateEnd<'a>(&'a GateWake);
+
+impl Drop for GateEnd<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// The wake of the requests that wait for the commit gate (#839). A request
+/// waits for the gate when an exclusive hold (a commit, the start of a GC)
+/// has it, or when a writer waits for it: a std `RwLock` then lets no new
+/// reader in. In both cases an exclusive hold ends before the gate is free
+/// for the request, and the end of each exclusive hold counts here and wakes
+/// the waiters. A waiter reads the count before it asks for the gate
+/// (`ends`), and sleeps until the count is not that value (`wait`): an end
+/// after the ask is never lost.
+///
+/// The locks are std (`raw`) and have no rank: the end runs in the drop of a
+/// gate guard, under any lock of the thread. The order of the locks: the
+/// count, then the list of tracks, then the lock of the clock.
+pub(crate) struct GateWake {
+    /// The count of ended exclusive holds, and the condvar of the waiters.
+    /// In an `Arc`: the clock wake of a waiter (`LoopTrack::on_due`) keeps it.
+    pair: Arc<(raw::Mutex<u64>, raw::Condvar)>,
+    /// The tracks of the waiters now, on a clock that a test moves (none on
+    /// the system clock). A std mutex: it is not in a loom model (a loom
+    /// run has no track).
+    tracks: Mutex<Vec<std::sync::Weak<dyn storage_engine::LoopTrack>>>,
+}
+
+impl Default for GateWake {
+    fn default() -> Self {
+        GateWake { pair: Arc::new((raw::Mutex::new(0), raw::Condvar::new())), tracks: Mutex::new(Vec::new()) }
+    }
+}
+
+impl GateWake {
+    fn lock(&self) -> raw::MutexGuard<'_, u64> {
+        self.pair.0.lock().unwrap_or_else(raw::PoisonError::into_inner)
+    }
+
+    /// The count of ended exclusive holds. A waiter reads it before it asks
+    /// for the gate and gives it to `wait`.
+    pub(crate) fn ends(&self) -> u64 {
+        *self.lock()
+    }
+
+    /// An exclusive hold of the gate has ended (call it after the gate is
+    /// free): count it, tell a clock that a test moves that each waiter runs
+    /// now, and wake the waiters. The tracks are told before the notify, as
+    /// in `RetryPark` (`space_freed`): else the clock sees a waiter as one
+    /// that waits for its deadline, and can move on to that deadline before
+    /// the woken waiter asks for the gate.
+    pub(crate) fn end(&self) {
+        let mut ends = self.lock();
+        *ends = ends.wrapping_add(1);
+        let tracks = self.tracks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for t in tracks.iter().filter_map(std::sync::Weak::upgrade) {
+            t.runs();
+        }
+        drop(tracks);
+        drop(ends);
+        self.pair.1.notify_all();
+    }
+
+    /// Sleep until the count of ended exclusive holds is not `seen`, `cancel`
+    /// says stop, or `limit` of `clock` has passed. `cancel` runs with the
+    /// lock of the count held: it reads only atomics (the stop flag, the
+    /// progress count of the store). One slice blocks at most
+    /// `chunk_store::sync::WAKE` of real time, so `cancel` is read at least
+    /// once a second on the system clock, and once a `TICK` on a clock that
+    /// a test moves, with no move of the clock. On a clock that a test moves
+    /// the wait is a tracked loop that waits for `limit` (`track`: made at
+    /// the first sleep of a wait and kept for the next ones of the same
+    /// wait), with a clock wake: when the clock reaches the end of the
+    /// sleep, it wakes this wait at once. So the sleep costs one clock stop
+    /// at most, and none when an event ends it first.
+    pub(crate) fn wait(
+        &self,
+        seen: u64,
+        clock: &dyn storage_engine::Clock,
+        limit: Duration,
+        cancel: &dyn Fn() -> bool,
+        track: &mut Option<Arc<dyn storage_engine::LoopTrack>>,
+    ) {
+        // The whole sleep in one scope.
+        let scope = storage_engine::SliceScope::new(clock);
+        let until = clock.now().saturating_add(limit);
+        let mut ends = self.lock();
+        if track.is_none() {
+            *track = self.track(clock);
+        }
+        loop {
+            if *ends != seen || cancel() {
+                return;
+            }
+            let left = until.saturating_sub(clock.now());
+            if left.is_zero() {
+                return;
+            }
+            if let Some(t) = track.as_deref() {
+                t.waits(Some(until));
+            }
+            ends = self.pair.1.wait_timeout(ends, scope.slice(left).min(chunk_store::sync::WAKE)).unwrap_or_else(raw::PoisonError::into_inner).0;
+            if let Some(t) = track.as_deref() {
+                t.runs();
+            }
+        }
+    }
+
+    /// A track on `clock` for a waiter, if the clock tracks loops (a clock
+    /// that a test moves). It is listed for `end`, and its clock wake
+    /// notifies the waiters under the lock of the count. The caller holds
+    /// that lock.
+    fn track(&self, clock: &dyn storage_engine::Clock) -> Option<Arc<dyn storage_engine::LoopTrack>> {
+        let t: Arc<dyn storage_engine::LoopTrack> = clock.track("a wait for the commit gate").map(Arc::from)?;
+        let pair = Arc::clone(&self.pair);
+        t.on_due(Arc::new(move || {
+            let _ends = pair.0.lock().unwrap_or_else(raw::PoisonError::into_inner);
+            pair.1.notify_all();
+        }));
+        let mut tracks = self.tracks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracks.retain(|w| w.strong_count() > 0);
+        tracks.push(Arc::downgrade(&t));
+        Some(t)
+    }
 }
 
 /// A hold of the commit gate and its rank-1 entry (D-16, D-18: the gate
@@ -4212,8 +4397,9 @@ impl SliceFsFilesystem {
     /// The join waits for at most one flusher step: the flusher checks the
     /// stop flag before each gate hold and each step, and its sleep wakes
     /// on the stop. One step is bounded by its own timed waits (store waits
-    /// of `STORE_WAIT` 10 s each, step-token waits in `STEP_WAIT` slices
-    /// with progress, at most `STEP_WAIT_MAX` 120 s).
+    /// of `STORE_WAIT` 10 s each, step-token waits that end after
+    /// `stall_limit` with no progress of the store or of the step, or at
+    /// once at a stop of the store).
     pub fn stop_flusher(&self) {
         debug_assert!(
             sync::rank::held().is_empty(),
@@ -6477,14 +6663,13 @@ mod tests {
     }
 
     /// A step in flight that never ends, inside a scope whose deadline has
-    /// passed: `wait_step` gives EIO at once. The slice is one hour, so only
-    /// the deadline can end the wait (with no scope, it would wait the hour).
+    /// passed: `wait_step` gives EIO at once, before the stall limit (60 s).
     /// A second wait for a new step token in the same scope also gives EIO:
-    /// the clock does not restart.
+    /// the store made no progress, and the new token is the start of that
+    /// wait, not a change that it saw.
     #[test]
     fn wait_step_ends_at_the_request_deadline() {
         let (fs, _dir) = fresh_fs();
-        fs.test_set_step_wait(Duration::from_secs(3600));
         let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let mut g = fs.lock_cell(&cell);
         g.stepping = Some(StepToken::default());
@@ -6495,7 +6680,7 @@ mod tests {
             assert_eq!(g.wait_step(), Err(libc::EIO));
             assert_eq!(fs.busy_counters().snapshot(), by(1), "one exit at the deadline counts one request_deadline");
             g.stepping = Some(StepToken::default());
-            assert_eq!(g.wait_step(), Err(libc::EIO), "a new step token does not restart the clock");
+            assert_eq!(g.wait_step(), Err(libc::EIO), "a new step token with no store progress does not move the deadline");
             assert_eq!(fs.busy_counters().snapshot(), by(2));
         }
         g.stepping = None;
@@ -6512,7 +6697,7 @@ mod tests {
         SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None)
     }
 
-    /// A step in flight with no progress, a step slice of one hour, and a
+    /// A step in flight with no progress, the stall limit of 60 s, and a
     /// request of 10 s on a manual clock: the waiter gets EIO when the
     /// clock passes the request deadline, with no real wait of 10 s.
     #[test]
@@ -6520,7 +6705,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manual = storage_engine::ManualClock::new();
         let fs = fs_on(&dir, manual.clone());
-        fs.test_set_step_wait(Duration::from_secs(3600));
         let before = fs.busy_counters().snapshot();
         let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
@@ -6555,49 +6739,55 @@ mod tests {
         assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { request_deadline: 1, ..before });
     }
 
-    /// A step that moves its progress in every slice, with no request
-    /// deadline, on a manual clock: slices of 50 s end at 50 s and 100 s with
-    /// progress and no exit. The slice that ends at 150 s is past
-    /// `STEP_WAIT_MAX` (120 s) since the wait began, so the waiter gives EIO and
-    /// counts one `step_wait`, and no other source (review W6).
+    /// A step token whose count moves every 5 s for 5 rounds (25 s, more
+    /// than twice the limit), a stall limit of 10 s and no request scope, on
+    /// a manual clock: no exit while it moves. Then no move: EIO exactly
+    /// 10 s after the last move, with one `step_wait` and no other count
+    /// (review W6).
     #[test]
-    fn wait_step_ends_at_step_wait_max_and_counts_step_wait() {
+    fn wait_step_ends_at_the_stall_limit_and_counts_step_wait() {
+        const ROUNDS: u32 = 5;
         let dir = tempfile::tempdir().unwrap();
         let manual = storage_engine::ManualClock::new();
         let fs = fs_on(&dir, manual.clone());
-        let slice = Duration::from_secs(50);
-        fs.test_set_step_wait(slice);
+        let (limit, round) = (Duration::from_secs(10), Duration::from_secs(5));
+        fs.test_set_stall_limit(limit);
         let before = fs.busy_counters().snapshot();
         let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
         let token = StepToken::default();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
+        let (r, at) = std::thread::scope(|s| {
             let (fs, cell, manual, token) = (&fs, &cell, &manual, &token);
             s.spawn(move || {
                 let mut g = fs.lock_cell(cell);
                 g.stepping = Some(token.clone());
                 let r = g.wait_step();
                 g.stepping = None;
-                tx.send(r).unwrap();
+                tx.send((r, storage_engine::Clock::now(&**manual))).unwrap();
             });
-            for n in 1..=3u32 {
-                // The waiter is in the wait of slice `n` before the step moves
-                // and the clock moves.
-                let end = slice * n;
+            // The waiter waits on the clock until `end` (its stall).
+            let waits_until = |end: Duration| {
                 let start = Instant::now();
                 while manual.next_deadline() != Some(end) {
-                    assert!(start.elapsed() < Duration::from_secs(5), "the step waiter is not in slice {n} on the manual clock");
+                    assert!(start.elapsed() < Duration::from_secs(5), "the step waiter does not wait until {end:?} on the manual clock");
                     std::thread::yield_now();
                 }
+            };
+            waits_until(limit);
+            for n in 1..=ROUNDS {
+                manual.advance(round);
                 token.progress.fetch_add(1, Ordering::Relaxed);
-                manual.advance(slice);
-                if n < 3 {
-                    assert_eq!(fs.busy_counters().snapshot(), before, "slice {n} had progress and 120 s are not over: no exit, no count");
-                }
+                // The waiter saw the move: its stall starts again now.
+                waits_until(round * n + limit);
+                assert_eq!(fs.busy_counters().snapshot(), before, "round {n} moved the step: no exit, no count");
             }
-            let r = rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at STEP_WAIT_MAX");
-            assert_eq!(r, Err(libc::EIO));
+            manual.advance(limit - Duration::from_nanos(1));
+            assert!(rx.try_recv().is_err(), "no exit before the limit after the last move");
+            manual.advance(Duration::from_nanos(1));
+            rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at the stall limit")
         });
+        assert_eq!(r, Err(libc::EIO));
+        assert_eq!(at, round * ROUNDS + limit, "EIO exactly the stall limit after the last move");
         assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { step_wait: before.step_wait + 1, ..before });
     }
 
@@ -8514,9 +8704,9 @@ mod loom_tests {
     /// harness. `Mutex<StoreIo>` is not modeled: it is a std lock of rank 6
     /// (a leaf), with no condvar, held only for short store calls; the
     /// models replace the store with closures, and TSan and the stress run
-    /// cover it. `commit_timer::commit` takes the gate with its own inline
-    /// code, not through `hold_exclusive`, so this model covers the steps of
-    /// `hold_exclusive` only.
+    /// cover it. `commit_timer::commit` takes the gate through
+    /// `SliceFsFilesystem::gate_exclusive`, so through `hold_exclusive` too
+    /// (#839).
     #[test]
     fn loom_gate_commit_excludes_requests() {
         loom::model(|| {
@@ -8524,6 +8714,7 @@ mod loom_tests {
             assert_ne!(stripe(a), stripe(b), "the two inodes need two stripes");
             let gate = Arc::new(raw::RwLock::new(()));
             let xwaiters = Arc::new(ModelUsize::new(0));
+            let wake = Arc::new(GateWake::default());
             let ns = Arc::new(NamespaceLocks::new());
             let cells = Arc::new([sync::Mutex::new_keyed(Rank::Cell, a, ()), sync::Mutex::new_keyed(Rank::Cell, b, ())]);
             let started = Arc::new(ModelUsize::new(0));
@@ -8541,7 +8732,7 @@ mod loom_tests {
                 }));
             }
             threads.push(raw::thread::spawn(move || {
-                let _gate = hold_exclusive(&gate, &xwaiters);
+                let _gate = hold_exclusive(&gate, &xwaiters, &wake);
                 assert_eq!(
                     started.load(Ordering::SeqCst),
                     finished.load(Ordering::SeqCst),
@@ -8563,37 +8754,86 @@ mod loom_tests {
     /// and a reader with no deadline). Bound: the `LOOM_MAX_PREEMPTIONS` of
     /// model.sh (default 3).
     ///
-    /// The main thread asks with a deadline that has passed: it gets the gate
-    /// (and then no writer holds it) or `None`, and it never blocks. The
-    /// reader with no deadline always gets in, after the writer drops. No
-    /// deadlock in any order, and no reader holds the gate while the writer
-    /// does. The model passes the deadline as an argument: the thread-local
-    /// deadline of `request` is not shared between model threads.
+    /// The main thread asks with a turn that gives up at once (as a wait
+    /// whose deadline has passed): it gets the gate (and then no writer holds
+    /// it) or `None`, and it never blocks. The reader with no turn always
+    /// gets in, after the writer drops. No deadlock in any order, and no
+    /// reader holds the gate while the writer does. The model passes the turn
+    /// as an argument: `gate_shared_bounded` needs a `ChunkStore` for its
+    /// `Patience`, which the model does not have.
     #[test]
     fn loom_gate_bounded_read_gives_up_or_gets_in() {
         loom::model(|| {
-            // A deadline at time zero of its clock: it has passed.
-            let past = crate::request::Deadline::at(Arc::new(storage_engine::SystemClock::default()), Duration::ZERO);
             let gate = Arc::new(raw::RwLock::new(()));
             let xwaiters = Arc::new(ModelUsize::new(0));
+            let wake = Arc::new(GateWake::default());
             let writing = Arc::new(ModelUsize::new(0));
-            let (g, x, w) = (Arc::clone(&gate), Arc::clone(&xwaiters), Arc::clone(&writing));
+            let (g, x, k, w) = (Arc::clone(&gate), Arc::clone(&xwaiters), Arc::clone(&wake), Arc::clone(&writing));
             let writer = raw::thread::spawn(move || {
-                let _gate = hold_exclusive(&g, &x);
+                let _gate = hold_exclusive(&g, &x, &k);
                 w.fetch_add(1, Ordering::SeqCst);
                 w.fetch_sub(1, Ordering::SeqCst);
             });
-            let (g, w) = (Arc::clone(&gate), Arc::clone(&writing));
+            let (g, k, w) = (Arc::clone(&gate), Arc::clone(&wake), Arc::clone(&writing));
             let patient = raw::thread::spawn(move || {
-                let hold = hold_shared_until(&g, None);
+                let hold = hold_shared_until(&g, &k, None);
                 assert!(hold.is_some(), "a reader with no deadline gets in");
                 assert_eq!(w.load(Ordering::SeqCst), 0, "a reader holds the gate while the writer does");
             });
-            if let Some(_hold) = hold_shared_until(&gate, Some(past)) {
+            // A turn that gives up at once: as a deadline that has passed.
+            if let Some(_hold) = hold_shared_until(&gate, &wake, Some(&mut |_| false)) {
                 assert_eq!(writing.load(Ordering::SeqCst), 0, "a reader holds the gate while the writer does");
             }
             writer.join().unwrap();
             patient.join().unwrap();
+        });
+    }
+
+    /// M3c, the wake of the bounded read (#839): the real
+    /// `hold_shared_until` with the real `GateWake::wait` as its turn, with
+    /// no cancel and a limit of one hour, against the real `hold_exclusive`.
+    /// Threads: 2 (main, a writer). Bound: the `LOOM_MAX_PREEMPTIONS` of
+    /// model.sh (default 3).
+    ///
+    /// loom waits never time out, so the reader leaves its sleep only by a
+    /// wake: the end of the exclusive hold (`GateWake::end` in the drop of
+    /// the guard). The reader reads the count of ended holds before each ask
+    /// for the gate, so an end after a failed ask always wakes it. A lost
+    /// wake shows as a deadlock report. Invariants: the reader gets the gate
+    /// in every order, and never while the writer holds it.
+    ///
+    /// The reader asks only after the writer has the gate (`held`): with no
+    /// such order, loom ran 5 schedules and none of them had a failed ask,
+    /// so a break with no wake at all passed (69-839-mutations.log, GW7).
+    #[test]
+    fn loom_gate_bounded_read_wakes_at_the_end_of_an_exclusive_hold() {
+        loom::model(|| {
+            let gate = Arc::new(raw::RwLock::new(()));
+            let xwaiters = Arc::new(ModelUsize::new(0));
+            let wake = Arc::new(GateWake::default());
+            let writing = Arc::new(ModelUsize::new(0));
+            let held = Arc::new(ModelUsize::new(0));
+            let (g, x, k, w, h) = (Arc::clone(&gate), Arc::clone(&xwaiters), Arc::clone(&wake), Arc::clone(&writing), Arc::clone(&held));
+            let writer = raw::thread::spawn(move || {
+                let _gate = hold_exclusive(&g, &x, &k);
+                h.store(1, Ordering::SeqCst);
+                w.fetch_add(1, Ordering::SeqCst);
+                w.fetch_sub(1, Ordering::SeqCst);
+            });
+            while held.load(Ordering::SeqCst) == 0 {
+                raw::thread::yield_now();
+            }
+            let clock = storage_engine::SystemClock::default();
+            let mut track = None;
+            let mut turn = |seen: u64| {
+                wake.wait(seen, &clock, Duration::from_secs(3600), &|| false, &mut track);
+                true
+            };
+            let hold = hold_shared_until(&gate, &wake, Some(&mut turn));
+            assert!(hold.is_some(), "the reader gets the gate after the writer lets go");
+            assert_eq!(writing.load(Ordering::SeqCst), 0, "a reader holds the gate while the writer does");
+            drop(hold);
+            writer.join().unwrap();
         });
     }
 

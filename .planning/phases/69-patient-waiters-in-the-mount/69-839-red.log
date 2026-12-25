@@ -1,0 +1,59 @@
+# #839: red run of the four new gate-wait tests on the base
+
+Base: 789c0803 (2351c88b plus ManualClock::stops) plus the four new tests (#[ignore], run with --ignored).
+Machine: macOS 26.2, 32 CPUs; load average at the start:  44.93 41.48 40.19 
+Command: cargo test -p slicefs --lib -- --ignored --exact <the four g839_ tests> (timeout 400 s)
+
+Each test is red for its own reason:
+- the stop count: 35514 clock stops for 6 events (one stop for each 1-10 ms pause of the wait);
+- the end of an exclusive hold and the end of a commit do not wake the wait (no clock move, so the paused waiter never asks again);
+- store progress does not wake the wait (its pause ends only by time or the stop flag).
+
+```
+running 4 tests
+test patient_wait_tests::g839_the_gate_wait_costs_a_few_clock_stops_for_each_event ... FAILED
+test patient_wait_tests::g839_store_progress_wakes_the_gate_wait_with_no_clock_move ... FAILED
+test patient_wait_tests::g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move ... FAILED
+test patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move ... FAILED
+
+failures:
+
+---- patient_wait_tests::g839_the_gate_wait_costs_a_few_clock_stops_for_each_event stdout ----
+
+thread 'patient_wait_tests::g839_the_gate_wait_costs_a_few_clock_stops_for_each_event' (86928559) panicked at crates/slicefs/src/patient_wait_tests.rs:941:5:
+the gate wait cost 35514 clock stops for 6 events (it ended at 355.005s): it must sleep until an event, not pause
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- patient_wait_tests::g839_store_progress_wakes_the_gate_wait_with_no_clock_move stdout ----
+
+thread 'patient_wait_tests::g839_store_progress_wakes_the_gate_wait_with_no_clock_move' (86928556) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+no event: the gate wait sees the progress at 30 s with no move of the clock and waits until 90 s
+
+---- patient_wait_tests::g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move stdout ----
+
+thread 'patient_wait_tests::g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move' (86928558) panicked at crates/slicefs/src/patient_wait_tests.rs:982:5:
+assertion `left == right` failed: the gate wait must end when the holder lets go, with no move of the clock
+  left: Err(Timeout)
+ right: Ok(Ok(()))
+
+---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+[t=1798234228.299][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798234228.364][commit-cut] finish_ms=0 commit=1e9bcf98594612260d7f76974a0b9835b3f8e1276d41995ab4ddf8490b004ff921 parent=-
+
+thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (86928557) panicked at crates/slicefs/src/patient_wait_tests.rs:1016:5:
+assertion `left == right` failed: the gate wait must end when the commit lets go of the gate, with no move of the clock
+  left: Err(Timeout)
+ right: Ok(Ok(()))
+
+
+failures:
+    patient_wait_tests::g839_store_progress_wakes_the_gate_wait_with_no_clock_move
+    patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    patient_wait_tests::g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move
+    patient_wait_tests::g839_the_gate_wait_costs_a_few_clock_stops_for_each_event
+
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 804 filtered out; finished in 10.67s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit 101 (cargo test: failed tests)
+```

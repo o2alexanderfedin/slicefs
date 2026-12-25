@@ -1,0 +1,2110 @@
+//! The criterion tests of Phase 69 (patient waiters in the mount).
+//!
+//! Each test here was written first and was red on the phase base (commit
+//! `09609318`): there, a wait ended with EIO at a fixed limit (15 s, 60 s or
+//! 120 s) while the store still made progress, and a stop did not end a
+//! wait. The plan named in the ignore text of a test makes it green and
+//! removes the ignore.
+//!
+//! Every test runs on a `ManualClock`. The default stall limit
+//! (`STALL_LIMIT_DEFAULT`, 60 s) is the limit. "Progress" is one pack upload
+//! that ended: the rig adds 1 to the progress count of the store
+//! (`Store.progress`), as the end of an upload does. Real time is used only
+//! as the bound of an event wait (module `rt`).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use metadata::store::DictMetadataStore;
+use metadata::store_io::StoreIo;
+use storage_engine::{BusySnapshot, Clock, LoopTrack, ManualClock};
+use tempfile::TempDir;
+
+use crate::filesystem::{mark_store_busy_for_test, SliceFsFilesystem};
+use crate::handlers::{busy_retrying, handle_write_retrying, EmptyResult, WriteResult};
+use crate::pool::{self, Progress};
+use crate::request::RequestScope;
+use crate::retry::{retry_or_park, RetryPark, PAUSE_MAX, PAUSE_MIN};
+
+/// The no-progress limit of every wait: the default `mount.stall_limit`.
+const LIMIT: Duration = crate::config::STALL_LIMIT_DEFAULT;
+/// The time between two progress events of a round test.
+const ROUND: Duration = Duration::from_secs(59);
+/// The rounds of progress of a round test (5 x 59 s = 295 s, past 120 s).
+const ROUNDS: u32 = 5;
+/// The step of each drive and advance. It divides 59 s and 60 s.
+const STEP: Duration = Duration::from_secs(1);
+/// 64 KiB.
+const CHUNK: usize = 64 << 10;
+
+/// The real-time bounds of the event waits. A test that fails at one of
+/// them fails; it does not hang. (The `cfg(test)` is for
+/// `scripts/time-inventory.sh`: it reads a test region from that line.)
+#[cfg(test)]
+mod rt {
+    use std::sync::mpsc::{Receiver, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+
+    /// The bound of a wait for an event that comes at once in a passing run.
+    pub(super) const EVENT: Duration = Duration::from_secs(10);
+    /// The bound of a hold in a hook: longer than any test of this file.
+    const HOLD: Duration = Duration::from_secs(120);
+
+    /// Yield until `cond` is true; fail the test after `EVENT`.
+    pub(super) fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < EVENT, "no event: {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    /// `f`, and the real time that it took (printed by a test).
+    pub(super) fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+        let start = Instant::now();
+        let out = f();
+        (out, start.elapsed())
+    }
+
+    /// The next message of `rx`, or an error after `EVENT`. The caller
+    /// asserts on the result.
+    pub(super) fn within<T>(rx: &Receiver<T>) -> Result<T, RecvTimeoutError> {
+        // real time: watchdog: the bound of an event wait; the caller asserts on the result
+        rx.recv_timeout(EVENT)
+    }
+
+    /// Block while `held()` is true (the hold of a pack write of the slow
+    /// backend, ended by an event). After `HOLD` it goes on by itself.
+    pub(super) fn wait_while(lock: &std::sync::Mutex<()>, cv: &std::sync::Condvar, mut held: impl FnMut() -> bool) {
+        let g = lock.lock().unwrap();
+        // real time: watchdog: a held pack write goes on by itself after HOLD, so a test that fails does not hang
+        let _ = cv.wait_timeout_while(g, HOLD, |_| held());
+    }
+
+    /// Block until `go` has a message (or its sender is gone). After `HOLD`
+    /// it goes on by itself.
+    pub(super) fn hold(go: &Receiver<()>) {
+        // real time: watchdog: the hook goes on by itself after HOLD, so a test that fails does not hang
+        let _ = go.recv_timeout(HOLD);
+    }
+}
+
+/// Bytes from a seed (xorshift), so two writes differ.
+fn seeded(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed.max(1);
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// A file system on a directory store on a manual clock, with a handle on
+/// the progress count of the store. (Also the rig of
+/// `fuse_callbacks::tests::a_request_ends_at_its_deadline_on_the_mount_clock`.)
+pub(crate) struct Rig {
+    pub(crate) fs: Arc<SliceFsFilesystem>,
+    progress: Arc<AtomicU64>,
+    pub(crate) manual: Arc<ManualClock>,
+    _dir: TempDir,
+}
+
+pub(crate) fn rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let manual = ManualClock::new();
+    let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+    store.clock = manual.clone();
+    let progress = Arc::clone(&store.progress);
+    let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+    let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
+    Rig { fs, progress, manual, _dir: dir }
+}
+
+impl Rig {
+    /// One pack upload of the store ended, as an event of a script.
+    fn bumper(&self) -> Box<dyn FnOnce() + Send> {
+        let p = Arc::clone(&self.progress);
+        Box::new(move || {
+            p.fetch_add(1, Ordering::Release);
+        })
+    }
+
+    /// The counters of the file system now.
+    pub(crate) fn counters(&self) -> BusySnapshot {
+        self.fs.busy_counters().snapshot()
+    }
+}
+
+/// The events of a test on the clock: a thread that is a tracked loop of the
+/// clock sleeps to each time (absolute virtual time) and runs its event. The
+/// clock does not pass an event time before the event ran. It returns when
+/// the thread has its track.
+fn script(rig: &Rig, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> Script {
+    script_on(&rig.manual, events)
+}
+
+/// `script` on `manual`.
+fn script_on(manual: &Arc<ManualClock>, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> Script {
+    script_held(manual, events, None)
+}
+
+/// `script_on` whose thread, after its track ended and before it ends,
+/// blocks until `exit_hold` has a message (a test of `Script::ended`).
+fn script_held(manual: &Arc<ManualClock>, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>, exit_hold: Option<Receiver<()>>) -> Script {
+    let clock: Arc<dyn Clock> = manual.clone();
+    let (ready_tx, ready) = channel();
+    let done = Arc::new(AtomicBool::new(false));
+    let set = Arc::clone(&done);
+    let h = std::thread::Builder::new()
+        .name("the script of the test".to_string())
+        .spawn(move || {
+            // Dropped after `_track` (locals drop in reverse order): the hold
+            // is between the end of the track and the end of the thread.
+            let _exit_hold = exit_hold.map(BlockOnDrop);
+            let _track = clock.track("the script of the test");
+            ready_tx.send(()).ok();
+            for (at, event) in events {
+                let now = clock.now();
+                if at > now {
+                    clock.sleep(at - now);
+                }
+                event();
+            }
+            // Still a tracked loop: the clock cannot move before this store.
+            set.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+    rt::within(&ready).expect("the script has its track on the clock");
+    Script { done, h }
+}
+
+/// The thread of a script.
+struct Script {
+    /// Set after the last event, before the track of the thread ends.
+    done: Arc<AtomicBool>,
+    h: JoinHandle<()>,
+}
+
+impl Script {
+    /// True when the last event ran, or when the thread ended (also by a
+    /// panic). A condition of `advance_until` must not be `is_finished`
+    /// alone: after its track ends, the thread still exits in real time,
+    /// which the clock does not see, so the clock could run to the limit
+    /// before `is_finished` is true.
+    fn ended(&self) -> bool {
+        self.done.load(Ordering::SeqCst) || self.h.is_finished()
+    }
+
+    /// Wait for the exit of the thread (real time, after `ended`); a panic
+    /// of the script fails the test.
+    fn join(self) {
+        rt::until("the script thread ended", || self.h.is_finished());
+        self.h.join().expect("the script ended with no panic");
+    }
+}
+
+/// A value whose drop blocks until its channel has a message (or after
+/// `rt::HOLD`). In a script thread it holds that thread after the track of
+/// the script ended: the gap that `Script::ended` covers (69-06 deviation
+/// 3). A thread-local destructor (the hook that the review proposed) does not
+/// do this: `JoinHandle::is_finished` is true before the thread-local
+/// destructors run.
+struct BlockOnDrop(Receiver<()>);
+
+impl Drop for BlockOnDrop {
+    fn drop(&mut self) {
+        rt::hold(&self.0);
+    }
+}
+
+/// Review IN-06: the clock stops at the last event of a script, also when
+/// the thread of the script still runs after its track ended (here a hold
+/// in its last drop). `advance_until` with `Script::ended` returns at the
+/// time of the event, while the thread is still alive. With `is_finished`
+/// alone the clock would run to the limit.
+#[test]
+fn script_end_is_seen_before_the_thread_exits() {
+    const EVENT_AT: Duration = Duration::from_secs(5);
+    let manual = ManualClock::new();
+    let (release, held) = channel::<()>();
+    let script = script_held(&manual, vec![(EVENT_AT, Box::new(|| {}))], Some(held));
+    let used = manual.advance_until(STEP, LIMIT, || script.ended());
+    let alive = !script.h.is_finished();
+    release.send(()).ok();
+    script.join();
+    assert_eq!(used, EVENT_AT, "the clock stopped at the last event");
+    assert!(alive, "the script thread was still alive (in its thread-local destructor) when the clock stopped");
+}
+
+/// A bump of the progress count at each round: 59 s, 118 s, ... 295 s.
+fn rounds(rig: &Rig) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
+    (1..=ROUNDS).map(|n| (ROUND * n, rig.bumper())).collect()
+}
+
+/// `rounds`, for a waiter that sees a bump only at its next turn (within a
+/// `TICK` of real time, while the pump of a drive can run ahead to the end
+/// of its stall). After each bump the script stays in its pass, so the
+/// clock does not move, until the waiter has started its stall again at the
+/// bump (`next_deadline` is the bump + `LIMIT`) or has left its wait
+/// (`left`). The waiter then sees each bump at its time, and its exit is
+/// exact.
+fn seen_rounds(rig: &Rig, what: &'static str, left: Arc<dyn Fn() -> bool + Send + Sync>) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
+    (1..=ROUNDS)
+        .map(|n| {
+            let at = ROUND * n;
+            let (bump, manual, left) = (rig.bumper(), Arc::clone(&rig.manual), Arc::clone(&left));
+            let event: Box<dyn FnOnce() + Send> = Box::new(move || {
+                bump();
+                rt::until(what, || manual.next_deadline() == Some(at + LIMIT) || left());
+            });
+            (at, event)
+        })
+        .collect()
+}
+
+/// `seen_rounds` for a step waiter.
+fn step_rounds(rig: &Rig) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
+    let fs = Arc::clone(&rig.fs);
+    seen_rounds(rig, "the step waiter starts its stall again at the progress", Arc::new(move || fs.test_step_waiters() == 0))
+}
+
+/// `rounds`, for a request that waits for park space: it sees a bump only
+/// at its next turn (a slice of real time), while the pump of a drive can run
+/// ahead (the filler sleeps on the clock, so the clock stops each second).
+/// After each bump the script stays in its pass, so the clock does not move,
+/// until the waiter has made two more turns (the second one checked after
+/// the bump) or has left its wait (it counted its exit, at this round or
+/// before). The waiter then sees each bump at its time, and its exit is
+/// exact.
+fn space_rounds(rig: &Rig, park: &Arc<RetryPark>) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
+    // The exits before the wait began: a change means that the waiter left.
+    let exits = rig.counters().parked_queue_space;
+    (1..=ROUNDS)
+        .map(|n| {
+            let (bump, park, fs) = (rig.bumper(), Arc::clone(park), Arc::clone(&rig.fs));
+            let event: Box<dyn FnOnce() + Send> = Box::new(move || {
+                let turns = park.space_waits();
+                bump();
+                rt::until("the request that waits for space checks after the progress", || {
+                    park.space_waits() >= turns + 2 || fs.busy_counters().snapshot().parked_queue_space != exits
+                });
+            });
+            (ROUND * n, event)
+        })
+        .collect()
+}
+
+/// The time of the last round.
+fn last_round() -> Duration {
+    ROUND * ROUNDS
+}
+
+/// Move the clock until `h` has run its last event, then wait for its end.
+fn finish(rig: &Rig, h: Script) {
+    rig.manual.advance_until(STEP, ROUND * (ROUNDS + 1), || h.ended());
+    h.join();
+}
+
+/// True when `at` is in `[from + LIMIT, from + LIMIT + STEP]`.
+fn at_limit(at: Duration, from: Duration) -> bool {
+    at >= from + LIMIT && at <= from + LIMIT + STEP
+}
+
+/// The end of a hold in the push hook: it lets the holder step go on and
+/// waits until the holder has its track on the clock, so the clock does not
+/// run ahead of the rest of that step.
+struct Release {
+    go: Sender<()>,
+    tracked: Receiver<()>,
+}
+
+impl Release {
+    fn run(self) {
+        self.go.send(()).ok();
+        rt::within(&self.tracked).expect("the holder took its track after the release");
+    }
+}
+
+/// A file whose holder write is held in the I/O phase of its stream step,
+/// and a second handle of the same file for the waiter.
+pub(crate) struct Held {
+    ino: u64,
+    /// The handle of the holder write.
+    fh: u64,
+    pub(crate) other: u64,
+    /// The bytes at 0 (before the hold) and of the holder at `CHUNK`.
+    first: Vec<u8>,
+    holder: Vec<u8>,
+    result: Receiver<Result<u32, i32>>,
+    release: Option<Release>,
+}
+
+impl Held {
+    /// Make the file, write 64 KiB, open a second handle, set the hook and
+    /// start the holder write on a thread that the clock does not track (it
+    /// blocks on a std channel). It returns when the step is held.
+    pub(crate) fn start(rig: &Rig) -> Held {
+        Held::start_on(&rig.fs)
+    }
+
+    /// `start` on the file system `fs` (a mount).
+    fn start_on(fs: &Arc<SliceFsFilesystem>) -> Held {
+        let (ino, fh) = fs.test_create(1, "held", 0o644, 0, 0, 0).unwrap();
+        let first = seeded(1, CHUNK);
+        assert_eq!(fs.test_write(fh, 0, &first), Ok(CHUNK as u32));
+        let (other, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+        let (parked_tx, parked) = channel::<()>();
+        let (go, go_rx) = channel::<()>();
+        let (tracked_tx, tracked) = channel::<()>();
+        let slot: Arc<Mutex<Option<Box<dyn LoopTrack>>>> = Arc::new(Mutex::new(None));
+        let (once, go_rx, hook_slot, clock) = (AtomicBool::new(true), Mutex::new(go_rx), Arc::clone(&slot), fs.clock());
+        let (parked_tx, tracked_tx) = (Mutex::new(parked_tx), Mutex::new(tracked_tx));
+        fs.test_set_push_hook(Some(Arc::new(move || {
+            if once.swap(false, Ordering::SeqCst) {
+                parked_tx.lock().unwrap().send(()).ok();
+                rt::hold(&go_rx.lock().unwrap());
+                // From the release to the send of its result the holder is a
+                // tracked loop of the clock.
+                *hook_slot.lock().unwrap() = clock.track("the holder of the step");
+                tracked_tx.lock().unwrap().send(()).ok();
+            }
+        })));
+        let holder = seeded(2, CHUNK);
+        let (result_tx, result) = channel();
+        let (fs2, data) = (Arc::clone(fs), holder.clone());
+        std::thread::Builder::new()
+            .name("the holder of the step".to_string())
+            .spawn(move || {
+                let r = fs2.test_write(fh, CHUNK as u64, &data);
+                result_tx.send(r).ok();
+                drop(slot.lock().unwrap().take());
+            })
+            .unwrap();
+        rt::within(&parked).expect("the holder step reached its I/O phase");
+        Held { ino, fh, other, first, holder, result, release: Some(Release { go, tracked }) }
+    }
+
+    /// The release, for a script.
+    fn take_release(&mut self) -> Release {
+        self.release.take().expect("one release")
+    }
+
+    /// Release the hold now (if no script did) and move the clock until the
+    /// holder write ended; its result.
+    pub(crate) fn join(&mut self, rig: &Rig) -> Result<u32, i32> {
+        self.join_on(&rig.manual, &rig.fs)
+    }
+
+    /// `join` on the clock `manual` and the file system `fs` (a mount).
+    fn join_on(&mut self, manual: &ManualClock, fs: &SliceFsFilesystem) -> Result<u32, i32> {
+        if let Some(r) = self.release.take() {
+            r.run();
+        }
+        let mut got = None;
+        manual.advance_until(STEP, 2 * LIMIT, || {
+            got = got.take().or_else(|| self.result.try_recv().ok());
+            got.is_some()
+        });
+        fs.test_set_push_hook(None);
+        got.unwrap()
+    }
+
+    /// The content of the file: the first bytes, the holder bytes, and the
+    /// waiter bytes at `2 * CHUNK` when `waiter` is given.
+    fn model(&self, waiter: Option<&[u8]>) -> Vec<u8> {
+        let mut m = self.first.clone();
+        m.extend_from_slice(&self.holder);
+        if let Some(w) = waiter {
+            m.extend_from_slice(w);
+        }
+        m
+    }
+}
+
+// ── WAIT-01: the wait for a step in flight ───────────────────────────────────
+
+/// WAIT-01, criterion 1: the holder of a step waits 40 s for its pack upload
+/// (the upload ends at 40 s: a progress event, then the step ends). The
+/// waiter on the second handle gets no EIO. On the base it got EIO at 15 s
+/// (one slice with no progress of the step).
+#[test]
+fn w01_a_step_waiter_gets_no_eio_while_the_holder_upload_takes_40_s() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let before = rig.counters();
+    let (bump, release) = (rig.bumper(), held.take_release());
+    let script = script(&rig, vec![(Duration::from_secs(40), Box::new(move || {
+        bump();
+        release.run();
+    }))]);
+    let waiter = seeded(3, CHUNK);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, 2 * LIMIT, || fs.test_write(held.other, 2 * CHUNK as u64, &waiter));
+    let at = rig.manual.now();
+    let delta = rig.counters();
+    let holder = held.join(&rig);
+    finish(&rig, script);
+    let content = rig.fs.test_read(held.ino, 0, 1 << 20);
+    assert_eq!(r, Ok(CHUNK as u32), "the waiter got {r:?} at {at:?}: it must wait while the holder upload takes 40 s");
+    assert!(at >= Duration::from_secs(40), "the waiter ended at {at:?}, before the holder step ended at 40 s");
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+    assert_eq!(delta, before, "a wait that ends well counts nothing");
+    assert!(content.unwrap() == held.model(Some(&waiter)), "both writes read back");
+}
+
+/// WAIT-01: a holder with no progress at all. The waiter gets EIO exactly
+/// `LIMIT` after its wait began, and counts one `step_wait` (no scope). The
+/// holder write is not hurt. On the base: EIO at 15 s.
+#[test]
+fn w01_a_step_waiter_gets_eio_at_the_stall_limit_with_no_progress() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let before = rig.counters();
+    let waiter = seeded(3, CHUNK);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, 3 * LIMIT, || fs.test_write(held.other, 2 * CHUNK as u64, &waiter));
+    let at = rig.manual.now();
+    let delta = rig.counters();
+    let holder = held.join(&rig);
+    let content = rig.fs.test_read(held.ino, 0, 1 << 20);
+    assert_eq!(r, Err(libc::EIO), "the waiter got {r:?} at {at:?}");
+    assert!(at_limit(at, Duration::ZERO), "the waiter got EIO at {at:?}, not at the stall limit {LIMIT:?} (+{STEP:?})");
+    assert_eq!(delta, BusySnapshot { step_wait: before.step_wait + 1, ..before }, "one stall exit with no scope counts one step_wait");
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+    assert!(content.unwrap() == held.model(None), "the holder data, and not the waiter data");
+}
+
+/// WAIT-01: the store makes progress every 59 s for 5 rounds (295 s, past
+/// the old 120 s), then none. The waiter waits through all rounds and gets
+/// EIO exactly `LIMIT` after the last progress, with one `step_wait`. On
+/// the base: EIO at 15 s.
+#[test]
+fn w01_a_step_waiter_waits_through_five_rounds_of_store_progress() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let before = rig.counters();
+    let script = script(&rig, step_rounds(&rig));
+    let waiter = seeded(3, CHUNK);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, last_round() + 2 * LIMIT, || fs.test_write(held.other, 2 * CHUNK as u64, &waiter));
+    let at = rig.manual.now();
+    let delta = rig.counters();
+    finish(&rig, script);
+    let holder = held.join(&rig);
+    assert_eq!(r, Err(libc::EIO), "the waiter got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, last_round()),
+        "the waiter got EIO at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(delta, BusySnapshot { step_wait: before.step_wait + 1, ..before }, "one stall exit with no scope counts one step_wait");
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+}
+
+/// Review WR-01 (the tick of the pool watchdog): the step waiter of
+/// `w01_a_step_waiter_waits_through_five_rounds_of_store_progress` runs as a
+/// job of a request pool. Its step token does not move; only the store
+/// moves, for 5 rounds of 59 s (295 s, more than `pool::SUBMIT_WAIT`). A live
+/// holder can be in this state: with `background_uploads` on (the default),
+/// a put of a large object that finds the large slots full waits for an
+/// upload end with no limit, and while other writers take the freed slots
+/// its token does not move, but each upload that ends is store progress.
+/// The waiter ticks the pool once at each round, so the watchdog of the pool
+/// (`pool::Watch` with `SUBMIT_WAIT`), read at each round and at the exit,
+/// never aborts. A tick only on a move of the step token would give no tick
+/// in 355 s, and the watchdog would abort at 200 s. The cost of this rule: a
+/// holder that is stuck while the store moves elsewhere is not seen by the
+/// watchdog either; its waiter ends `stall_limit` after the last store
+/// progress (docs/design/request-handling.md).
+#[test]
+fn wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let record = Arc::new(Progress::default());
+    // The watchdog reads the record at each round, after the waiter saw it.
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let events = step_rounds(&rig)
+        .into_iter()
+        .map(|(at, event)| {
+            let (record, reads, clock) = (Arc::clone(&record), Arc::clone(&reads), rig.fs.clock());
+            let read: Box<dyn FnOnce() + Send> = Box::new(move || {
+                event();
+                reads.lock().unwrap().push((clock.now(), record.read()));
+            });
+            (at, read)
+        })
+        .collect();
+    let script = script(&rig, events);
+    let waiter = seeded(3, CHUNK);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, last_round() + 2 * LIMIT, || {
+        pool::with_current_progress(&record, || fs.test_write(held.other, 2 * CHUNK as u64, &waiter))
+    });
+    let at = rig.manual.now();
+    let (ticks, _, _) = record.read();
+    finish(&rig, script);
+    let holder = held.join(&rig);
+    let mut reads = reads.lock().unwrap().clone();
+    reads.push((at, record.read()));
+    let mut watch = pool::Watch::new(0, 0, Duration::ZERO);
+    let verdicts: Vec<_> = reads.iter().map(|&(t, (a, b, u))| (t, watch.check(a, b, u, t, pool::SUBMIT_WAIT))).collect();
+    assert_eq!(r, Err(libc::EIO), "the waiter got {r:?} at {at:?}");
+    assert!(at_limit(at, last_round()), "the waiter got EIO at {at:?}, not {LIMIT:?} after the last progress");
+    assert!(
+        verdicts.iter().all(|&(_, v)| v == pool::Verdict::Wait),
+        "the pool watchdog must not abort while the stall rule keeps the wait: {verdicts:?}"
+    );
+    assert_eq!(ticks, u64::from(ROUNDS), "one tick of the pool at each round of store progress, with a still step token");
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+}
+
+// ── Helpers of the busy retries and the park ─────────────────────────────────
+
+/// An attempt that meets a busy store (EIO with the busy mark).
+fn busy_empty() -> EmptyResult {
+    mark_store_busy_for_test();
+    EmptyResult::Error(libc::EIO)
+}
+
+/// `busy_empty` for a write.
+fn busy_write() -> WriteResult {
+    mark_store_busy_for_test();
+    WriteResult::Error(libc::EIO)
+}
+
+/// The reply of a parked request (its `done`).
+type Done<R> = Box<dyn FnOnce(R) + Send>;
+
+/// The `done` of a parked request: it sends the result and the time of the
+/// clock when it ran.
+fn reply<R: Send + 'static>(rig: &Rig) -> (Done<R>, Receiver<(R, Duration)>) {
+    reply_on(&rig.fs)
+}
+
+/// `reply` on the clock of `fs`.
+fn reply_on<R: Send + 'static>(fs: &SliceFsFilesystem) -> (Done<R>, Receiver<(R, Duration)>) {
+    let (tx, rx) = channel();
+    let clock = fs.clock();
+    (Box::new(move |r| tx.send((r, clock.now())).unwrap_or(())), rx)
+}
+
+/// Move the clock until `rx` has a message; the message.
+fn await_reply<T>(rig: &Rig, rx: &Receiver<T>, limit: Duration) -> T {
+    await_on(&rig.manual, rx, limit)
+}
+
+/// `await_reply` on the clock `manual`.
+fn await_on<T>(manual: &ManualClock, rx: &Receiver<T>, limit: Duration) -> T {
+    let mut got = None;
+    manual.advance_until(STEP, limit, || {
+        got = got.take().or_else(|| rx.try_recv().ok());
+        got.is_some()
+    });
+    got.unwrap()
+}
+
+/// A park on the clock of `rig` with a byte bound of `max_bytes`.
+fn small_park(rig: &Rig, max_bytes: usize) -> RetryPark {
+    small_park_on(&rig.fs, max_bytes)
+}
+
+/// `small_park` on the clock of `fs`.
+fn small_park_on(fs: &SliceFsFilesystem, max_bytes: usize) -> RetryPark {
+    RetryPark::with_limits(Arc::new(Progress::default()), fs.clock(), PAUSE_MIN, PAUSE_MAX, max_bytes, fs.busy_counters()).unwrap()
+}
+
+/// A parked request of 1024 bytes (inode 1, no scope) whose retry attempt
+/// stays in flight until `filler.end` is set: the park then holds its bytes
+/// and the request cannot give up. It returns when that attempt runs.
+struct Filler {
+    end: Arc<AtomicBool>,
+    reply: Receiver<(EmptyResult, Duration)>,
+}
+
+impl Filler {
+    fn start(rig: &Rig, park: &RetryPark) -> Filler {
+        Filler::start_on(&rig.fs, &rig.manual, park)
+    }
+
+    /// `start` on the file system `fs` (a mount) and the clock `manual`.
+    fn start_on(fs: &Arc<SliceFsFilesystem>, manual: &ManualClock, park: &RetryPark) -> Filler {
+        let (end, running) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (e, r, clock) = (Arc::clone(&end), Arc::clone(&running), fs.clock());
+        let (done, reply) = reply_on(fs);
+        retry_or_park(fs, park, "write", 1, 1024, busy_empty, move || {
+            Box::new(move || {
+                r.store(true, Ordering::SeqCst);
+                while !e.load(Ordering::SeqCst) {
+                    clock.sleep(STEP);
+                }
+                EmptyResult::Ok
+            })
+        }, done);
+        // The first retry is due `PAUSE_MIN` after the park.
+        manual.advance_until(PAUSE_MIN, LIMIT, || running.load(Ordering::SeqCst));
+        Filler { end, reply }
+    }
+
+    /// End the attempt in flight; its result.
+    fn finish(self, rig: &Rig) -> EmptyResult {
+        self.finish_on(&rig.manual)
+    }
+
+    /// `finish` on the clock `manual`.
+    fn finish_on(self, manual: &ManualClock) -> EmptyResult {
+        self.end.store(true, Ordering::SeqCst);
+        await_on(manual, &self.reply, LIMIT).0
+    }
+}
+
+/// Run the items of the park to their end (the clock moves only while one
+/// is in the park), then close it. The close waits for the retry thread in
+/// slices of the clock with a far deadline; a pump of the clock would run
+/// ahead of that real-time event, so the clock does not move in the close.
+fn drain(rig: &Rig, park: &RetryPark) {
+    drain_on(&rig.manual, park);
+}
+
+/// `drain` on the clock `manual`.
+fn drain_on(manual: &ManualClock, park: &RetryPark) {
+    manual.advance_until(STEP, 2 * LIMIT, || park.is_empty());
+    assert_eq!(park.close_and_drain(LIMIT), Ok(()), "the park drained");
+}
+
+/// The end of a thread that the clock does not track and that waits on the
+/// clock (a sleep): one step wakes it, then it ends with no clock wait.
+fn end_thread(rig: &Rig, h: &JoinHandle<()>) {
+    rig.manual.advance(STEP);
+    rt::until("the thread ended", || h.is_finished());
+}
+
+// ── WAIT-02: the request deadline, the gate, the park ───────────────────────
+
+/// WAIT-02, criterion 2: `w01_a_step_waiter_waits_through_five_rounds_of_store_progress`
+/// inside a request scope of `LIMIT` (the request length of Planning
+/// decision 2). The deadline slides while the store makes progress; at the
+/// end the deadline and the stall limit are at the same time, and the
+/// deadline wins: one `request_deadline`, no `step_wait`. On the base: EIO
+/// at 15 s.
+#[test]
+fn w02_a_step_waiter_in_a_request_waits_through_five_rounds() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let before = rig.counters();
+    let script = script(&rig, step_rounds(&rig));
+    let waiter = seeded(3, CHUNK);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, last_round() + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        fs.test_write(held.other, 2 * CHUNK as u64, &waiter)
+    });
+    let at = rig.manual.now();
+    let delta = rig.counters();
+    finish(&rig, script);
+    let holder = held.join(&rig);
+    assert_eq!(r, Err(libc::EIO), "the waiter got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, last_round()),
+        "the waiter got EIO at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(
+        delta,
+        BusySnapshot { request_deadline: before.request_deadline + 1, ..before },
+        "in a scope the deadline wins the tie: one request_deadline, no step_wait"
+    );
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+}
+
+/// The time of the store progress of the CR-01 test, and the time at which
+/// its request begins to wait (no wait of the request runs before it).
+const QUIET_BUMP: Duration = Duration::from_secs(50);
+const FIRST_WAIT: Duration = Duration::from_secs(55);
+
+/// WAIT-02, review CR-01: store progress that comes while no wait of the
+/// request runs (here before its first wait) moves the deadline too. The
+/// request enters its scope as a FUSE job does (`request_scope`) at 0 s; the
+/// store makes progress at 50 s; the request starts to wait for a held step
+/// at 55 s, and the store makes no more progress. The request gets EIO
+/// exactly `LIMIT` after its wait began (115 s), at the deadline that the
+/// progress moved: one `request_deadline`. Before the fix the deadline did
+/// not see the progress, and the request got EIO at 60 s, 10 s after the
+/// last store progress.
+#[test]
+fn w02_store_progress_before_the_first_wait_of_a_request_moves_its_deadline() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let before = rig.counters();
+    let script = script(&rig, vec![(QUIET_BUMP, rig.bumper())]);
+    let waiter = seeded(3, CHUNK);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, FIRST_WAIT + 2 * LIMIT, || {
+        let _scope = crate::fuse_callbacks::request_scope(&fs);
+        // The request works with no wait until 55 s (the progress at 50 s
+        // comes in this time).
+        fs.clock().sleep(FIRST_WAIT);
+        fs.test_write(held.other, 2 * CHUNK as u64, &waiter)
+    });
+    let at = rig.manual.now();
+    let delta = rig.counters();
+    finish(&rig, script);
+    let holder = held.join(&rig);
+    assert_eq!(r, Err(libc::EIO), "the waiter got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, FIRST_WAIT),
+        "the waiter got EIO at {at:?}, not {LIMIT:?} (+{STEP:?}) after its wait began at {FIRST_WAIT:?}: the store progress at {QUIET_BUMP:?} must move the deadline"
+    );
+    assert_eq!(
+        delta,
+        BusySnapshot { request_deadline: before.request_deadline + 1, ..before },
+        "the deadline and the stall end together, and the deadline wins: one request_deadline"
+    );
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+}
+
+/// One real pack upload of the store, as an event of a script: a put of
+/// 64 KiB and a sync, which seals the open pack and uploads it. The event
+/// ends when the progress count of the store has moved.
+fn real_upload(rig: &Rig, seed: u64) -> Box<dyn FnOnce() + Send> {
+    let content = Arc::clone(rig.fs.content());
+    Box::new(move || {
+        let before = content.progress();
+        content.put(&seeded(seed, CHUNK)).expect("the put of a real upload");
+        content.sync().expect("the sync of a real upload");
+        rt::until("the real upload ended", || content.progress() != before);
+    })
+}
+
+/// The real uploads of the integration tests of WAIT-02.
+const UPLOADS: [u64; 2] = [50, 100];
+/// The holder (of the step or of the gate) lets go at this time.
+const LET_GO: Duration = Duration::from_secs(130);
+
+/// WAIT-02, integration: a step waiter inside a request scope of `LIMIT`,
+/// on a directory store. Real pack uploads end at 50 s and 100 s (past the
+/// first 60 s of the request); the holder step ends at 130 s. The request
+/// gets no EIO, and both writes read back. On the base the fixed deadline of
+/// the scope ends the wait at 60 s.
+#[test]
+fn i02_a_step_waiter_in_a_request_waits_while_real_uploads_end() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let release = held.take_release();
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> =
+        UPLOADS.iter().map(|&t| (Duration::from_secs(t), real_upload(&rig, 100 + t))).collect();
+    events.push((LET_GO, Box::new(move || release.run())));
+    let script = script(&rig, events);
+    let waiter = seeded(3, CHUNK);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, LET_GO + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        fs.test_write(held.other, 2 * CHUNK as u64, &waiter)
+    });
+    let at = rig.manual.now();
+    finish(&rig, script);
+    let holder = held.join(&rig);
+    let content = rig.fs.test_read(held.ino, 0, 1 << 20);
+    assert_eq!(r, Ok(CHUNK as u32), "the waiter got {r:?} at {at:?}: it must wait while real uploads end");
+    assert!(at >= LET_GO, "the waiter ended at {at:?}, before the holder let go at {LET_GO:?}");
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+    assert!(content.unwrap() == held.model(Some(&waiter)), "both writes read back");
+}
+
+/// The commit gate held exclusive by a thread that the clock does not track
+/// (it blocks on a std channel) until `go` has a message.
+fn hold_gate(rig: &Rig) -> (Sender<()>, JoinHandle<()>) {
+    let (held_tx, held_rx) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    let fs = Arc::clone(&rig.fs);
+    let holder = std::thread::spawn(move || {
+        let _x = fs.gate_exclusive();
+        held_tx.send(()).ok();
+        rt::hold(&go_rx);
+    });
+    rt::within(&held_rx).expect("the gate is held exclusive");
+    (go, holder)
+}
+
+/// WAIT-02, integration: a request (a scope of `LIMIT`) waits for the commit
+/// gate behind an exclusive holder, on a directory store. Real pack uploads
+/// end at 50 s and 100 s; the holder lets go at 130 s. The wait gets no EIO
+/// and gets the gate at 130 s: the end of the hold wakes it (#839). The
+/// event of the script stays in its pass until the holder thread (which the
+/// clock does not track) has let go, so the clock does not move before the
+/// gate is free. On the base the wait ends at the fixed deadline of the
+/// scope, 60 s.
+#[test]
+fn i02_the_gate_wait_waits_while_real_uploads_end() {
+    let rig = rig();
+    let (go, holder) = hold_gate(&rig);
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> =
+        UPLOADS.iter().map(|&t| (Duration::from_secs(t), real_upload(&rig, 200 + t))).collect();
+    events.push((LET_GO, Box::new(move || {
+        go.send(()).ok();
+        rt::until("the holder of the gate let go", || holder.is_finished());
+        holder.join().expect("the holder of the gate ended");
+    })));
+    let script = script(&rig, events);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, LET_GO + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        fs.gate_shared_bounded().map(|_| ())
+    });
+    let at = rig.manual.now();
+    finish(&rig, script);
+    assert_eq!(r, Ok(()), "the gate wait got {r:?} at {at:?}: it must wait while real uploads end");
+    assert_eq!(at, LET_GO, "the gate wait ended at {at:?}, not when the holder let go at {LET_GO:?}");
+}
+
+/// WAIT-02, criterion 2: a request waits for the commit gate, which another
+/// thread holds exclusive. While the store makes progress (5 rounds of
+/// 59 s) the wait goes on; it ends with EIO `LIMIT` after the last progress
+/// and counts one `gate_deadline`. On the base: EIO at the fixed request
+/// deadline (60 s from the start). The waiter sees a progress event at its
+/// next turn (`seen_rounds`). It prints the real time of the wait (research
+/// assumption A8; #839: a poll of 1-10 ms made this more than 120 s under a
+/// high machine load).
+#[test]
+fn w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last() {
+    let rig = rig();
+    let before = rig.counters();
+    // The holder of the gate is not tracked: it blocks on a std channel.
+    let (held_tx, held_rx) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    let fs = Arc::clone(&rig.fs);
+    let holder = std::thread::spawn(move || {
+        let _x = fs.gate_exclusive();
+        held_tx.send(()).ok();
+        rt::hold(&go_rx);
+    });
+    rt::within(&held_rx).expect("the gate is held exclusive");
+    let gone = Arc::new(AtomicBool::new(false));
+    let left = Arc::clone(&gone);
+    let script = script(&rig, seen_rounds(&rig, "the gate waiter starts its stall again at the progress", Arc::new(move || left.load(Ordering::SeqCst))));
+    let fs = Arc::clone(&rig.fs);
+    let (r, wall) = rt::timed(|| {
+        rig.manual.drive(STEP, last_round() + 2 * LIMIT, || {
+            let _scope = RequestScope::enter(fs.clock(), LIMIT);
+            let r = fs.gate_shared_bounded().map(|_| ());
+            gone.store(true, Ordering::SeqCst);
+            r
+        })
+    });
+    let at = rig.manual.now();
+    let delta = rig.counters();
+    eprintln!("the gate wait took {wall:?} of real time for {at:?} of the clock");
+    finish(&rig, script);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    let free = rig.fs.gate_shared_bounded().map(|_| ());
+    assert_eq!(r, Err(libc::EIO), "the gate wait got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, last_round()),
+        "the gate wait got EIO at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(delta, BusySnapshot { gate_deadline: before.gate_deadline + 1, ..before }, "one gate_deadline, no other count");
+    assert_eq!(free, Ok(()), "no scope, the gate is free");
+}
+
+// ── #839: the gate wait sleeps until an event ────────────────────────────────
+
+/// The most clock stops of one gate wait for each event that it waits for
+/// (`g839_the_gate_wait_costs_a_few_clock_stops_for_each_event`).
+const STOPS_PER_EVENT: u64 = 4;
+
+/// #839: one gate wait of a request costs a few clock stops for each event
+/// that it waits for, not one stop for each pause. The gate is held
+/// exclusive the whole time. The store makes progress 5 times (each 59 s),
+/// and the wait ends with EIO `LIMIT` after the last progress it saw. The
+/// clock moves in steps of `LIMIT`, so the steps of the test add only about
+/// 6 stops. The events: 5 progress events and the end of the wait. The
+/// script does not hold the clock after a progress event, so the waiter can
+/// see an event as late as the next stop of the clock: the end is between
+/// 355 s and 355 s + `LIMIT`. (`w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last`
+/// checks the exact time.) On the base the wait paused 1-10 ms on the clock
+/// between two asks for the gate, and each pause was one stop: about 35,500
+/// stops, which took more than 120 s of real time under a machine load of
+/// 50 on 32 CPUs.
+#[test]
+fn g839_the_gate_wait_costs_a_few_clock_stops_for_each_event() {
+    let rig = rig();
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let script = script(&rig, rounds(&rig));
+    let fs = Arc::clone(&rig.fs);
+    let first = rig.manual.stops();
+    let (r, at) = rig.manual.drive(LIMIT, last_round() + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        let r = fs.gate_shared_bounded().map(|_| ());
+        (r, fs.clock().now())
+    });
+    let stops = rig.manual.stops() - first;
+    let delta = rig.counters();
+    finish(&rig, script);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    let events = u64::from(ROUNDS) + 1;
+    eprintln!("the gate wait cost {stops} clock stops for {events} events and ended at {at:?}");
+    assert!(
+        stops <= STOPS_PER_EVENT * events,
+        "the gate wait cost {stops} clock stops for {events} events (it ended at {at:?}): it must sleep until an event, not pause"
+    );
+    assert_eq!(r, Err(libc::EIO), "the gate wait got {r:?} at {at:?}");
+    assert!(
+        at >= last_round() + LIMIT && at <= last_round() + 2 * LIMIT,
+        "the gate wait got EIO at {at:?}, not {LIMIT:?} (to the next stop) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(delta, BusySnapshot { gate_deadline: before.gate_deadline + 1, ..before }, "one gate_deadline, no other count");
+}
+
+/// A request (a scope of `LIMIT`) that waits for the commit gate on its own
+/// thread, which the clock does not track. It sends the result of the wait.
+fn gate_waiter(rig: &Rig) -> (Receiver<Result<(), i32>>, JoinHandle<()>) {
+    let (tx, rx) = channel();
+    let fs = Arc::clone(&rig.fs);
+    let waiter = std::thread::spawn(move || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        tx.send(fs.gate_shared_bounded().map(|_| ())).ok();
+    });
+    // The waiter waits on the clock: its deadline is on it.
+    rt::until("the gate waiter waits on the clock", || rig.manual.next_deadline().is_some());
+    (rx, waiter)
+}
+
+/// #839: the end of an exclusive hold wakes a request that waits for the
+/// gate. It gets the gate at once, with no move of the clock, and nothing
+/// counts. On the base the wait paused on the clock between two asks, so it
+/// saw the free gate only after the clock moved.
+#[test]
+fn g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move() {
+    let rig = rig();
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let (rx, waiter) = gate_waiter(&rig);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    let r = rt::within(&rx);
+    assert_eq!(r, Ok(Ok(())), "the gate wait must end when the holder lets go, with no move of the clock");
+    assert_eq!(rig.manual.now(), Duration::ZERO, "the clock did not move");
+    assert_eq!(rig.counters(), before, "a wait that gets the gate counts nothing");
+    rt::until("the waiter ended", || waiter.is_finished());
+    waiter.join().expect("the waiter ended with no panic");
+}
+
+/// #839, the lesson of `RetryPark::space_freed` (69-05): the end of an
+/// exclusive hold tells a clock that a test moves that its waiter runs,
+/// before the waiter wakes. Right after the drop of the guard, on the thread
+/// of the holder, the deadline of the waiter is not on the clock any more:
+/// else the clock could move on to that deadline before the woken waiter
+/// asks for the gate.
+#[test]
+fn g839_the_end_of_an_exclusive_hold_tells_the_clock_that_its_waiter_runs() {
+    let rig = rig();
+    let held = rig.fs.gate_exclusive();
+    let (rx, waiter) = gate_waiter(&rig);
+    assert_eq!(rig.manual.next_deadline(), Some(LIMIT), "the waiter sleeps until its stall limit");
+    drop(held);
+    let next = rig.manual.next_deadline();
+    let r = rt::within(&rx);
+    assert_eq!(next, None, "at the end of the hold the clock must know that the waiter runs");
+    assert_eq!(r, Ok(Ok(())), "the waiter gets the gate");
+    rt::until("the waiter ended", || waiter.is_finished());
+    waiter.join().expect("the waiter ended with no panic");
+}
+
+/// #839: a commit (`commit_timer::timed_commit`) waits for the gate behind a
+/// shared hold, and a request waits for the gate behind that commit (a std
+/// `RwLock` lets no new reader in while a writer waits). When the shared
+/// hold ends, the commit takes the gate, makes its cut and lets go. The end
+/// of its hold wakes the request: it gets the gate with no move of the
+/// clock. The commit stays at `Pause::CommitGateReleased` (the gate is free,
+/// no node is written yet) until the request has its result: the rest of
+/// the commit makes store progress, which would wake the request too. A
+/// commit that takes the gate with no wake so leaves the request asleep. On
+/// the base the wait paused on the clock between two asks.
+#[test]
+fn g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move() {
+    let rig = rig();
+    let (got_tx, got_rx) = channel::<()>();
+    let got_rx = Mutex::new(got_rx);
+    rig.fs.test_set_pause_hook(Some(Arc::new(move |at| {
+        if at == crate::filesystem::Pause::CommitGateReleased {
+            let _ = rt::within(&got_rx.lock().unwrap());
+        }
+    })));
+    let shared = rig.fs.gate_shared();
+    let (tx, commit_rx) = channel();
+    let fs = Arc::clone(&rig.fs);
+    let commit = std::thread::spawn(move || {
+        let r = crate::commit_timer::timed_commit(&fs, &fs.commit_gate()).map(|t| t.is_some()).map_err(|e| e.to_string());
+        tx.send(r).ok();
+    });
+    let gate = rig.fs.commit_gate();
+    // Only the commit can be the writer: the shared hold lets no other one in.
+    rt::until("the commit waits for the gate (no new reader gets in)", || gate.try_read().is_err());
+    let (rx, waiter) = gate_waiter(&rig);
+    drop(shared);
+    let r = rt::within(&rx);
+    got_tx.send(()).ok();
+    let committed = rt::within(&commit_rx);
+    rig.fs.test_set_pause_hook(None);
+    assert_eq!(r, Ok(Ok(())), "the gate wait must end when the commit lets go of the gate, with no move of the clock");
+    assert_eq!(rig.manual.now(), Duration::ZERO, "the clock did not move");
+    assert_eq!(committed, Ok(Ok(true)), "the commit ran");
+    rt::until("the commit and the waiter ended", || commit.is_finished() && waiter.is_finished());
+    commit.join().expect("the commit thread ended with no panic");
+    waiter.join().expect("the waiter ended with no panic");
+}
+
+/// The time at which the store makes progress in
+/// `g839_store_progress_wakes_the_gate_wait_with_no_clock_move`.
+const MID_WAIT: Duration = Duration::from_secs(30);
+
+/// #839: store progress wakes a request that waits for the gate. At 30 s
+/// (the wait ends at 60 s) the store makes progress, and the clock does not
+/// move: the wait sees the progress at once and waits again until 90 s
+/// (`LIMIT` after the progress). Then the holder lets go, and the wait gets
+/// the gate. On the base the wait paused on the clock and saw the progress
+/// only after the clock moved.
+#[test]
+fn g839_store_progress_wakes_the_gate_wait_with_no_clock_move() {
+    let rig = rig();
+    let (go, holder) = hold_gate(&rig);
+    let (rx, waiter) = gate_waiter(&rig);
+    rig.manual.advance(MID_WAIT);
+    rig.bumper()();
+    rt::until("the gate wait sees the progress at 30 s with no move of the clock and waits until 90 s", || {
+        rig.manual.next_deadline() == Some(MID_WAIT + LIMIT)
+    });
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    let r = rt::within(&rx);
+    assert_eq!(r, Ok(Ok(())), "the gate wait gets the gate when the holder lets go");
+    rt::until("the waiter ended", || waiter.is_finished());
+    waiter.join().expect("the waiter ended with no panic");
+}
+
+/// WAIT-02, criterion 2: the park is full (a filler of 1024 bytes in a park
+/// of 1024 bytes), so a parked request of 512 bytes waits for space, in a
+/// request scope. While the store makes progress the wait goes on; it gives
+/// up `LIMIT` after the last progress and counts one `parked_queue_space`.
+/// On the base: give-up at the request deadline, 60 s from the start.
+#[test]
+fn w02_a_write_that_waits_for_park_space_waits_through_five_rounds() {
+    let rig = rig();
+    let park = Arc::new(small_park(&rig, 1024));
+    let filler = Filler::start(&rig, &park);
+    let before = rig.counters();
+    let script = script(&rig, space_rounds(&rig, &park));
+    let (done, reply) = reply::<EmptyResult>(&rig);
+    let fs = Arc::clone(&rig.fs);
+    rig.manual.drive(STEP, last_round() + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        retry_or_park(&fs, &park, "write", 2, 512, busy_empty, || Box::new(busy_empty), done);
+    });
+    let got = reply.try_recv();
+    let delta = rig.counters();
+    finish(&rig, script);
+    let filled = filler.finish(&rig);
+    drain(&rig, &park);
+    let (r, at) = got.expect("the request that waits for space has its reply when retry_or_park returns");
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the request got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, last_round()),
+        "the request gave up at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(delta, BusySnapshot { parked_queue_space: before.parked_queue_space + 1, ..before }, "one parked_queue_space");
+    assert!(matches!(filled, EmptyResult::Ok), "the filler ends well: {filled:?}");
+}
+
+/// WAIT-02, integration: a write waits for park space (the park is full of
+/// the filler) in a request scope of `LIMIT`, on a directory store. Real
+/// pack uploads end at 50 s and 100 s; the filler ends at 130 s. The wait
+/// does not give up at 60 s or 120 s: the request is admitted, its retry
+/// completes, and nothing is counted. On the base the fixed deadline of the
+/// scope ends the wait at 60 s.
+#[test]
+fn i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end() {
+    let rig = rig();
+    let park = small_park(&rig, 1024);
+    let filler = Filler::start(&rig, &park);
+    let before = rig.counters();
+    let end = Arc::clone(&filler.end);
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> =
+        UPLOADS.iter().map(|&t| (Duration::from_secs(t), real_upload(&rig, 300 + t))).collect();
+    events.push((LET_GO, Box::new(move || end.store(true, Ordering::SeqCst))));
+    let script = script(&rig, events);
+    let (done, reply) = reply::<EmptyResult>(&rig);
+    let fs = Arc::clone(&rig.fs);
+    rig.manual.drive(STEP, LET_GO + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        retry_or_park(&fs, &park, "write", 2, 512, busy_empty, || Box::new(|| EmptyResult::Ok), done);
+    });
+    let admitted = rig.manual.now();
+    let got = match reply.try_recv() {
+        Ok(x) => x,
+        Err(_) => await_reply(&rig, &reply, LIMIT),
+    };
+    let delta = rig.counters();
+    finish(&rig, script);
+    let filled = filler.finish(&rig);
+    drain(&rig, &park);
+    let (r, at) = got;
+    assert!(matches!(r, EmptyResult::Ok), "the request got {r:?} at {at:?}: it must wait for space while real uploads end");
+    assert!(admitted >= LET_GO, "the wait for space ended at {admitted:?}, before the filler ended at {LET_GO:?}");
+    assert_eq!(delta, before, "a wait that ends well counts nothing");
+    assert!(matches!(filled, EmptyResult::Ok), "the filler ends well: {filled:?}");
+}
+
+/// WAIT-02, criterion 2: a parked request (no scope) whose store stays busy
+/// while it makes progress (5 rounds of 59 s). It gives up `LIMIT` after the
+/// last progress and counts one `busy_limit`. On the base: EIO 60 s after
+/// the first attempt.
+#[test]
+fn w02_a_parked_write_waits_through_five_rounds_of_store_progress() {
+    let rig = rig();
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &rig.fs).unwrap();
+    let before = rig.counters();
+    let script = script(&rig, rounds(&rig));
+    let (done, reply) = reply::<EmptyResult>(&rig);
+    retry_or_park(&rig.fs, &park, "flush", 3, 0, busy_empty, || Box::new(busy_empty), done);
+    let (r, at) = await_reply(&rig, &reply, last_round() + 2 * LIMIT);
+    let delta = rig.counters();
+    finish(&rig, script);
+    drain(&rig, &park);
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the parked request got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, last_round()),
+        "the parked request gave up at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(delta, BusySnapshot { busy_limit: before.busy_limit + 1, ..before }, "one busy_limit");
+}
+
+// ── WAIT-03: the blocking busy-retry ─────────────────────────────────────────
+
+/// WAIT-03, criterion 3: the blocking retry of a write (no scope) whose
+/// store stays busy while it makes progress (5 rounds of 59 s). It ends with
+/// EIO `LIMIT` after the last progress and counts one `busy_limit`. On the
+/// base: EIO 60 s after the first attempt.
+#[test]
+fn w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress() {
+    let rig = rig();
+    let before = rig.counters();
+    let script = script(&rig, rounds(&rig));
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, last_round() + 2 * LIMIT, || handle_write_retrying(&fs, busy_write));
+    let at = rig.manual.now();
+    let delta = rig.counters();
+    finish(&rig, script);
+    assert!(matches!(r, WriteResult::Error(libc::EIO)), "the retry got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, last_round()),
+        "the retry ended at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(delta, BusySnapshot { busy_limit: before.busy_limit + 1, ..before }, "one busy_limit");
+}
+
+/// WAIT-03, criterion 3: a busy retry on a thread of the request pool ticks
+/// the pool watchdog once for each change of the store progress (3 changes
+/// at 10, 20 and 30 s), and ends `LIMIT` after the last one. On the base:
+/// no tick, and the end at 60 s.
+#[test]
+fn w03_each_progress_step_of_a_busy_retry_ticks_the_pool_watchdog() {
+    let rig = rig();
+    let last = Duration::from_secs(30);
+    let events = [10, 20, 30].into_iter().map(|t| (Duration::from_secs(t), rig.bumper())).collect();
+    let script = script(&rig, events);
+    let pp = Arc::new(Progress::default());
+    let fs = Arc::clone(&rig.fs);
+    let r = pool::with_current_progress(&pp, || rig.manual.drive(STEP, last + 2 * LIMIT, || busy_retrying(&fs, "flush", busy_empty)));
+    let at = rig.manual.now();
+    let ticks = pp.read().0;
+    finish(&rig, script);
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the retry got {r:?} at {at:?}");
+    assert!(at_limit(at, last), "the retry ended at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {last:?}");
+    assert_eq!(ticks, 3, "one pool tick for each change of the store progress");
+}
+
+// ── Criterion 4: a stop ends each wait at once ───────────────────────────────
+
+/// What a stop test saw: the result of the wait (or the bound of `EVENT`),
+/// and the clock and the counters at the stop and after the result. Each
+/// test sets the own stop flag of the mount while the wait is blocked.
+struct AtStop<T> {
+    got: Result<T, RecvTimeoutError>,
+    at: Duration,
+    after: Duration,
+    snap: BusySnapshot,
+    snap_after: BusySnapshot,
+}
+
+/// The clock and the counters just before a stop.
+struct Mark {
+    at: Duration,
+    snap: BusySnapshot,
+}
+
+impl Mark {
+    fn now(rig: &Rig) -> Mark {
+        Mark { at: rig.manual.now(), snap: rig.counters() }
+    }
+
+    /// After the stop: move no clock, and wait (real time, `EVENT`) for the
+    /// result in `rx`.
+    fn wait<T>(self, rig: &Rig, rx: &Receiver<T>) -> AtStop<T> {
+        let got = rt::within(rx);
+        AtStop { got, at: self.at, after: rig.manual.now(), snap: self.snap, snap_after: rig.counters() }
+    }
+}
+
+impl<T> AtStop<T> {
+
+    /// The result; it fails the test when the wait did not end. It checks
+    /// that the clock did not move and that the stop counted nothing.
+    fn result(self) -> T {
+        let r = self.got.expect("the wait did not end at the stop");
+        assert_eq!(self.after, self.at, "the wait ended with a clock advance");
+        assert_eq!(self.snap_after, self.snap, "a stop counts nothing");
+        r
+    }
+}
+
+/// An attempt that counts its calls; it meets a busy store until `quit`.
+fn counting(calls: &Arc<AtomicUsize>, quit: &Arc<AtomicBool>) -> impl FnMut() -> WriteResult + Send + 'static {
+    let (calls, quit) = (Arc::clone(calls), Arc::clone(quit));
+    move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        if quit.load(Ordering::SeqCst) { WriteResult::Ok(0) } else { busy_write() }
+    }
+}
+
+/// Criterion 4: a stop ends a step wait at once with EIO. On the base the
+/// wait goes on (it reads no stop flag). The stop comes while the waiter is
+/// blocked in its wait (its stall deadline is on the clock), not before its
+/// first check: a check of the flag only before the wait does not pass.
+#[test]
+fn s04_a_stop_ends_a_step_wait_at_once() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let (tx, rx) = channel();
+    let (fs, other) = (Arc::clone(&rig.fs), held.other);
+    std::thread::spawn(move || {
+        tx.send(fs.test_write(other, 2 * CHUNK as u64, &seeded(3, CHUNK))).ok();
+    });
+    rt::until("the waiter is blocked in its wait for the held step", || {
+        rig.fs.test_step_waiters() == 1 && rig.manual.next_deadline() == Some(LIMIT)
+    });
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &rx);
+    let holder = held.join(&rig);
+    assert_eq!(s.result(), Err(libc::EIO), "the step wait ends with EIO at the stop");
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+}
+
+/// [Failed start]: `Started::stop` with no `destroy` before it (the path of
+/// a mount whose start failed) sets the own stop flag of that mount, and
+/// not the flag of the process. On the base the flag stays clear.
+#[test]
+fn s04_a_failed_start_sets_the_own_stop_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"seed").unwrap();
+    let store = dir.path().join("store");
+    let plain = crate::App::builder(crate::Config::default()).build().unwrap();
+    crate::test_flow::create_seed_clone(&plain, &store, &src, "base", None).unwrap();
+    let manual = ManualClock::new();
+    let app = crate::App::builder(crate::Config::default()).clock(manual.clone()).build().unwrap();
+    // The lines of the start go nowhere. (The seed above still prints a
+    // commit id from a thread that libtest does not capture.)
+    let quiet: crate::lease::Sink = Arc::new(|_: &str| {});
+    let started = crate::mount::start_with_lines(&app, &store, &crate::mount::StartArgs::default(), None, quiet).unwrap();
+    let flag = started.fs.stop_flag();
+    let set_before = flag.is_set();
+    started.stop();
+    assert!(!set_before, "the flag is clear while the mount runs");
+    assert!(flag.is_set(), "Started::stop with no destroy sets the own stop flag of the mount");
+    assert!(!app.stop_flag().is_set(), "only the own part: the stop flag of the process stays clear");
+}
+
+/// Criterion 4: a stop ends a wait for the commit gate at once with EIO and
+/// counts no `gate_deadline`. The wait is in a request scope (with no scope
+/// the gate wait is a plain blocking hold, on purpose, for `release`). On
+/// the base the poll sleeps on the clock until the deadline, which never
+/// comes with no advance.
+#[test]
+fn s04_a_stop_ends_a_gate_wait_at_once() {
+    let rig = rig();
+    let (held_tx, held_rx) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    let fs = Arc::clone(&rig.fs);
+    let holder = std::thread::spawn(move || {
+        let _x = fs.gate_exclusive();
+        held_tx.send(()).ok();
+        rt::hold(&go_rx);
+    });
+    rt::within(&held_rx).expect("the gate is held exclusive");
+    let (tx, rx) = channel();
+    let fs = Arc::clone(&rig.fs);
+    let waiter = std::thread::spawn(move || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        tx.send(fs.gate_shared_bounded().map(|_| ())).ok();
+    });
+    // The waiter sleeps on the clock until its stall limit and deadline
+    // (`GateWake::wait`, a slice wait, not a sleeper): it is blocked in it.
+    rt::until("the gate waiter sleeps on the clock", || rig.manual.next_deadline() == Some(LIMIT));
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &rx);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    end_thread(&rig, &waiter);
+    assert_eq!(s.result(), Err(libc::EIO), "the gate wait ends with EIO at the stop");
+}
+
+/// Criterion 4: a stop ends a blocking busy-retry that pauses between two
+/// attempts at once, with EIO and no new attempt. On the base the pause
+/// sleeps on the clock (it reads no stop flag).
+#[test]
+fn s04_a_stop_ends_a_blocking_busy_retry_at_once() {
+    let rig = rig();
+    let (calls, quit) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let (tx, rx) = channel();
+    let (fs, attempt) = (Arc::clone(&rig.fs), counting(&calls, &quit));
+    let retry = std::thread::spawn(move || {
+        tx.send(handle_write_retrying(&fs, attempt)).ok();
+    });
+    // The first pause of the retry (`PAUSE_MIN`) is a slice wait on the
+    // clock (`pause_watch`, not a sleeper): it is blocked in it.
+    rt::until("the retry pauses after a busy attempt", || {
+        calls.load(Ordering::SeqCst) >= 1 && rig.manual.next_deadline() == Some(PAUSE_MIN)
+    });
+    let n = calls.load(Ordering::SeqCst);
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &rx);
+    let after = calls.load(Ordering::SeqCst);
+    quit.store(true, Ordering::SeqCst);
+    end_thread(&rig, &retry);
+    let r = s.result();
+    assert!(matches!(r, WriteResult::Error(libc::EIO)), "the retry ends with EIO at the stop: {r:?}");
+    assert_eq!(after, n, "no attempt after the stop");
+}
+
+/// Criterion 4: a stop that comes before a blocking busy-retry starts
+/// allows its first attempt (research assumption A4) and no second one:
+/// EIO, one call, no clock advance, no count. On the base the retry pauses
+/// on the clock after the first attempt.
+#[test]
+fn s04_a_stop_before_a_busy_retry_allows_one_attempt() {
+    let rig = rig();
+    let (calls, quit) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let (tx, rx) = channel();
+    let (fs, attempt) = (Arc::clone(&rig.fs), counting(&calls, &quit));
+    let retry = std::thread::spawn(move || {
+        tx.send(handle_write_retrying(&fs, attempt)).ok();
+    });
+    let s = mark.wait(&rig, &rx);
+    let n = calls.load(Ordering::SeqCst);
+    quit.store(true, Ordering::SeqCst);
+    end_thread(&rig, &retry);
+    let r = s.result();
+    assert!(matches!(r, WriteResult::Error(libc::EIO)), "the retry ends with EIO: {r:?}");
+    assert_eq!(n, 1, "the first attempt runs, and no other");
+}
+
+/// Criterion 4: a stop ends a wait for park space at once: the request gives
+/// up with EIO and counts no `parked_queue_space`. On the base the wait goes
+/// on to the request deadline.
+#[test]
+fn s04_a_stop_ends_a_wait_for_park_space_at_once() {
+    let rig = rig();
+    let park = Arc::new(small_park(&rig, 1024));
+    let filler = Filler::start(&rig, &park);
+    let (done, reply) = reply::<EmptyResult>(&rig);
+    let (fs, p) = (Arc::clone(&rig.fs), Arc::clone(&park));
+    std::thread::spawn(move || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        retry_or_park(&fs, &p, "write", 2, 512, busy_empty, || Box::new(busy_empty), done);
+    });
+    rt::until("the request waits for park space", || park.space_waits() >= 1);
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &reply);
+    let filled = filler.finish(&rig);
+    drain(&rig, &park);
+    let (r, _) = s.result();
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the request gives up at the stop: {r:?}");
+    assert!(matches!(filled, EmptyResult::Ok), "the filler ends well: {filled:?}");
+}
+
+/// Criterion 4: a stop ends a parked item whose next attempt is not due (a
+/// pause of 10 s): it gives up with EIO at once and counts nothing. On the
+/// base the item waits for its due time.
+#[test]
+fn s04_a_stop_ends_a_parked_item_at_once() {
+    let rig = rig();
+    let fs = &rig.fs;
+    let pause = Duration::from_secs(10);
+    let park = RetryPark::with_limits(Arc::new(Progress::default()), fs.clock(), pause, pause, crate::pool::QUEUE_BYTES, fs.busy_counters()).unwrap();
+    let (done, reply) = reply::<EmptyResult>(&rig);
+    retry_or_park(fs, &park, "flush", 3, 0, busy_empty, || Box::new(busy_empty), done);
+    rt::until("the item is parked", || !park.is_empty());
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &reply);
+    drain(&rig, &park);
+    let (r, _) = s.result();
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the parked item gives up at the stop: {r:?}");
+}
+
+// ── End to end: a mount (`mount::start`) with a slow backend ────────────────
+
+/// The directory backend, but while the hold is on each pack write waits on
+/// the manual clock (in sleeps of `STEP`) until the test ends the hold: an
+/// upload that takes as long as the test wants, in virtual time. In the shape
+/// of the `ReplayHook` of the `mount.rs` tests.
+struct SlowBackend {
+    clock: Arc<ManualClock>,
+    hold: AtomicBool,
+    /// With `event` on, a held write waits for the end of the hold as an
+    /// event (a std condvar), not on the clock: the test can end a hold, see
+    /// the upload end and hold again with no move of the clock.
+    event: AtomicBool,
+    lock: Mutex<()>,
+    changed: std::sync::Condvar,
+    /// The pack writes that wait in the hold now.
+    held: AtomicUsize,
+    /// While on, each pack write on the thread named [`COMMIT_THREAD`] waits
+    /// on the clock (in sleeps of `STEP`) until it is off. The other threads
+    /// do not see it: their uploads end while the commit stays in its upload.
+    commit_hold: AtomicBool,
+}
+
+/// The name of the thread of the commit whose uploads `commit_hold` holds.
+const COMMIT_THREAD: &str = "the commit of the test";
+
+impl SlowBackend {
+    fn hold(&self, on: bool) {
+        let _g = self.lock.lock().unwrap();
+        self.hold.store(on, Ordering::SeqCst);
+        self.changed.notify_all();
+    }
+
+    fn held(&self) -> usize {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    fn before_write(&self) {
+        if self.commit_hold.load(Ordering::SeqCst) && std::thread::current().name() == Some(COMMIT_THREAD) {
+            self.held.fetch_add(1, Ordering::SeqCst);
+            while self.commit_hold.load(Ordering::SeqCst) {
+                self.clock.sleep(STEP);
+            }
+            self.held.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        if !self.hold.load(Ordering::SeqCst) {
+            return;
+        }
+        self.held.fetch_add(1, Ordering::SeqCst);
+        if self.event.load(Ordering::SeqCst) {
+            rt::wait_while(&self.lock, &self.changed, || self.hold.load(Ordering::SeqCst));
+        } else {
+            while self.hold.load(Ordering::SeqCst) {
+                self.clock.sleep(STEP);
+            }
+        }
+        self.held.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl crate::Backend for Arc<SlowBackend> {
+    fn scheme(&self) -> &str {
+        crate::DirBackend.scheme()
+    }
+
+    fn home_key(&self, at: &crate::Location) -> Vec<u8> {
+        crate::DirBackend.home_key(at)
+    }
+
+    fn connect(&self, at: &crate::Location, home: &std::path::Path) -> std::io::Result<crate::Parts> {
+        let inner = crate::DirBackend.connect_with(at, home, storage::FileSync::Skip)?;
+        Ok(crate::Parts { packs: Arc::new(SlowPacks { inner: inner.packs, slow: Arc::clone(self) }), values: inner.values, scratch: inner.scratch })
+    }
+}
+
+struct SlowPacks {
+    inner: Arc<dyn storage::SharedPacks>,
+    slow: Arc<SlowBackend>,
+}
+
+impl storage::SharedPacks for SlowPacks {
+    fn max_pack(&self) -> u64 {
+        self.inner.max_pack()
+    }
+    fn write(&self, name: storage::PackName, data: &[u8]) -> storage::Result<()> {
+        self.slow.before_write();
+        self.inner.write(name, data)
+    }
+    fn write_shared(&self, name: storage::PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
+        self.slow.before_write();
+        self.inner.write_shared(name, data)
+    }
+    fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.inner.read(name, off, buf)
+    }
+    fn remove(&self, names: &[storage::PackName]) -> storage::Result<()> {
+        self.inner.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.each(f)
+    }
+    fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.inner.snap_write(name, from)
+    }
+    fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.inner.snap_read(name, off, buf)
+    }
+    fn snap_copy(&self, name: storage::SnapName, to: &mut dyn FnMut(u64, &[u8]) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_copy(name, to)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+        self.inner.snap_remove(names)
+    }
+}
+
+/// A store with a slow backend, seeded, and the `App` of its mounts (on a
+/// manual clock, with packs of four objects so a write of 64 KiB fills packs).
+struct SlowMount {
+    manual: Arc<ManualClock>,
+    slow: Arc<SlowBackend>,
+    app: crate::App,
+    store: std::path::PathBuf,
+    _dir: TempDir,
+}
+
+fn slow_mount() -> SlowMount {
+    let dir = tempfile::tempdir().unwrap();
+    let manual = ManualClock::new();
+    let slow = Arc::new(SlowBackend {
+        clock: manual.clone(),
+        hold: AtomicBool::new(false),
+        event: AtomicBool::new(false),
+        lock: Mutex::new(()),
+        changed: std::sync::Condvar::new(),
+        held: AtomicUsize::new(0),
+        commit_hold: AtomicBool::new(false),
+    });
+    // A short slot wait: a put that needs an upload slot while both wait in
+    // the held backend gives the busy error after it.
+    let tuning = storage_engine::Tuning { pack_objects: 4, slot_wait: Duration::from_millis(150), ..storage_engine::Tuning::default() };
+    let app = crate::App::builder(crate::Config::default()).clock(manual.clone()).tuning(tuning).backend(Arc::new(Arc::clone(&slow))).build().unwrap();
+    let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+    crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+    SlowMount { manual, slow, app, store, _dir: dir }
+}
+
+impl SlowMount {
+    /// `mount::start` with no FUSE; the lines of the start go nowhere.
+    fn start(&self) -> crate::mount::Started {
+        let quiet: crate::lease::Sink = Arc::new(|_: &str| {});
+        crate::mount::start_with_lines(&self.app, &self.store, &crate::mount::StartArgs::default(), None, quiet).unwrap()
+    }
+
+    /// A clean unmount (the final commit, with the clock moved) and the stop.
+    fn unmount(&self, started: crate::mount::Started) -> bool {
+        let fs = Arc::clone(&started.fs);
+        let ok = self.manual.drive(STEP, LIMIT, || fs.shutdown());
+        drop(fs);
+        started.stop();
+        ok
+    }
+
+    /// Mount again and read the file `name` of the root.
+    fn read_back(&self, name: &str) -> Vec<u8> {
+        let started = self.start();
+        let ino = match crate::handlers::handle_lookup(&started.fs, 1, name) {
+            crate::handlers::EntryResult::Ok(ino, _) => ino,
+            crate::handlers::EntryResult::Error(e) => panic!("lookup {name}: errno {e}"),
+        };
+        let data = started.fs.test_read(ino, 0, 1 << 20).unwrap();
+        assert!(self.unmount(started), "the second unmount commits");
+        data
+    }
+}
+
+/// WAIT-01 end to end: on a mount (`mount::start`), the holder write's stream
+/// step uploads a pack that the slow backend holds for 40 s of the clock;
+/// the waiter on a second handle gets no EIO. After a clean unmount, a new
+/// mount reads back both writes. On the base: EIO at 15 s.
+#[test]
+fn e2e_a_step_waiter_on_a_mount_with_a_40_s_upload_gets_no_eio_and_reads_back() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "e2e", 0o644, 0, 0, 0).unwrap();
+    let first = seeded(1, CHUNK);
+    assert_eq!(fs.test_write(fh, 0, &first), Ok(CHUNK as u32));
+    let (other, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+    m.slow.hold(true);
+    let holder = seeded(2, CHUNK);
+    let (result_tx, result) = channel();
+    let (fs2, data, clock) = (Arc::clone(&fs), holder.clone(), fs.clock());
+    let holder_thread = std::thread::spawn(move || {
+        // The clock waits for the holder while it runs (not while its upload sleeps).
+        let _track = clock.track("the holder of the step");
+        result_tx.send(fs2.test_write(fh, CHUNK as u64, &data)).ok();
+    });
+    rt::until("the holder step uploads a pack into the held backend", || m.slow.held() >= 1);
+    let free_at = Duration::from_secs(40);
+    let slow = Arc::clone(&m.slow);
+    let script = script_on(&m.manual, vec![(free_at, Box::new(move || slow.hold(false)))]);
+    let waiter = seeded(3, CHUNK);
+    let got = m.manual.drive(STEP, 2 * LIMIT, || fs.test_write(other, 2 * CHUNK as u64, &waiter));
+    let at = m.manual.now();
+    m.manual.advance_until(STEP, 2 * LIMIT, || script.ended());
+    let mut held = None;
+    m.manual.advance_until(STEP, LIMIT, || {
+        held = held.take().or_else(|| result.try_recv().ok());
+        held.is_some()
+    });
+    holder_thread.join().expect("the holder thread");
+    let released = (fs.test_release(ino, other), fs.test_release(ino, fh));
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("e2e");
+    assert_eq!(got, Ok(CHUNK as u32), "the waiter got {got:?} at {at:?}: it must wait while the upload takes 40 s");
+    assert!(at >= free_at, "the waiter ended at {at:?}, before the upload ended at {free_at:?}");
+    assert_eq!(held, Some(Ok(CHUNK as u32)), "the holder write");
+    assert_eq!(released, (Ok(()), Ok(())), "the releases");
+    assert!(committed, "the unmount commits");
+    let mut model = first;
+    model.extend_from_slice(&holder);
+    model.extend_from_slice(&waiter);
+    assert!(content == model, "a new mount reads back both writes");
+}
+
+/// The step of the clock while a round looks for the end of a busy attempt.
+const LOOK: Duration = Duration::from_millis(10);
+
+/// Two helper threads that put until each one waits in a held upload of the
+/// slow backend (event hold), so both upload slots of the store wait. They
+/// are not tracked by the clock (they block on a std condvar).
+struct Helpers {
+    slow: Arc<SlowBackend>,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Helpers {
+    fn start(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> Helpers {
+        m.slow.event.store(true, Ordering::SeqCst);
+        m.slow.hold(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads = (0..2u64)
+            .map(|h| {
+                let (fs, stop) = (Arc::clone(fs), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::SeqCst) {
+                        // An error is a busy store: the loop looks at `stop` and goes on.
+                        let _ = fs.content().put(&seeded(1000 * (h + 1) + n, 4 << 10));
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+        rt::until("both upload slots wait in the held backend", || m.slow.held() >= 2);
+        Helpers { slow: Arc::clone(&m.slow), stop, threads }
+    }
+
+    /// Stop the helpers, end the hold, and wait until the helpers ended.
+    fn free(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.slow.hold(false);
+        let threads = std::mem::take(&mut self.threads);
+        rt::until("the helpers ended", || threads.iter().all(JoinHandle::is_finished));
+        for t in threads {
+            t.join().expect("a helper panicked");
+        }
+    }
+}
+
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        if !self.threads.is_empty() {
+            self.free();
+        }
+    }
+}
+
+/// Put small objects until a put meets the busy store (the open pack is
+/// full and both upload slots wait): the next put of a request then needs a
+/// slot too. The put that meets it waits the slot wait on the clock.
+fn fill_open_pack(fs: &SliceFsFilesystem, seed: u64) {
+    for i in 0u64..64 {
+        if let Err(e) = fs.content().put(&seeded(seed * 1_000_003 + i, 4 << 10)) {
+            assert!(chunk_store::is_store_busy(&e), "put {i}: {e}");
+            return;
+        }
+    }
+    panic!("the store never met the cap of its upload slots");
+}
+
+/// One round of real uploads (an event of a script): just after a busy
+/// attempt of the request ended (the count of busy retries moved; the
+/// request then sleeps its pause, 50 ms or more, on the clock, which does
+/// not move in the round), the held uploads end (progress of the store),
+/// the hold comes back, the helpers fill both slots again, and the open
+/// pack is filled to the cap. With no busy attempt for 5 s of the clock,
+/// the round runs anyway.
+fn slow_round(manual: &ManualClock, slow: &SlowBackend, fs: &SliceFsFilesystem, seed: u64) {
+    let seen = fs.store_busy_retries();
+    for _ in 0..500 {
+        if fs.store_busy_retries() != seen {
+            break;
+        }
+        manual.sleep(LOOK);
+    }
+    end_held_uploads(slow, fs, seed);
+}
+
+/// The held uploads of the helpers end (progress of the store); then the
+/// hold comes back, the helpers fill both slots again, and the open pack is
+/// filled to the cap. An event of a script: the clock does not move in it.
+fn end_held_uploads(slow: &SlowBackend, fs: &SliceFsFilesystem, seed: u64) {
+    let before = fs.content().progress();
+    slow.hold(false);
+    rt::until("a held upload ended", || fs.content().progress() != before);
+    slow.hold(true);
+    rt::until("the helpers fill both upload slots again", || slow.held() >= 2);
+    fill_open_pack(fs, seed);
+}
+
+/// The script of the busy end-to-end tests: real uploads end at 59 s and
+/// 118 s (past the old 60 s busy window), the disk is free at 150 s.
+const FREE_AT: Duration = Duration::from_secs(150);
+
+fn slow_script(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers) -> Script {
+    let round = |n: u64| -> (Duration, Box<dyn FnOnce() + Send>) {
+        let (manual, slow, fs) = (Arc::clone(&m.manual), Arc::clone(&m.slow), Arc::clone(fs));
+        (ROUND * n as u32, Box::new(move || slow_round(&manual, &slow, &fs, 100 + n)))
+    };
+    script_on(&m.manual, vec![round(1), round(2), (FREE_AT, Box::new(move || helpers.free()))])
+}
+
+/// WAIT-03 end to end: on a mount, a flush of a dirty file meets a store whose
+/// upload slots wait in the slow backend; uploads end at 59 s and 118 s; the
+/// disk is free at 150 s. The flush gets no EIO (not at 60 s), and a new
+/// mount reads the file back. On the base: EIO 60 s after the first busy
+/// attempt.
+#[test]
+fn e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "flushed", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(5, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let script = slow_script(&m, &fs, helpers);
+    let retries = fs.store_busy_retries();
+    let r = m.manual.drive(STEP, 4 * LIMIT, || crate::handlers::handle_flush(&fs, ino, fh));
+    let at = m.manual.now();
+    m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
+    let met_busy = fs.store_busy_retries() > retries;
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("flushed");
+    assert!(matches!(r, EmptyResult::Ok), "the flush got {r:?} at {at:?}: it must wait while uploads end");
+    assert!(met_busy, "the flush did not meet a busy store: the test did not run the case");
+    assert!(at >= FREE_AT, "the flush ended at {at:?}, before the disk was free at {FREE_AT:?}");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// WAIT-02 end to end: on a mount, a write whose first attempt meets the busy
+/// store is parked (`retry_or_park` with the park of the mount's file
+/// system); uploads end at 59 s and 118 s; the disk is free at 150 s. The
+/// parked write completes with no EIO, and a new mount reads the file back.
+/// On the base: EIO 60 s after the first attempt.
+#[test]
+fn e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+    let (ino, fh) = fs.test_create(1, "parked", 0o644, 0, 0, 0).unwrap();
+    let first = seeded(1, CHUNK);
+    assert_eq!(fs.test_write(fh, 0, &first), Ok(CHUNK as u32));
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let script = slow_script(&m, &fs, helpers);
+    let data = seeded(6, CHUNK);
+    let attempt = move |fs: &SliceFsFilesystem, data: &[u8]| {
+        let admit = fs.throttle_write();
+        let _op = fs.gate_shared();
+        crate::handlers::handle_write_admitted(fs, fh, CHUNK as u64, data, 0, admit)
+    };
+    let (done, reply) = {
+        let (tx, rx) = channel();
+        let clock = fs.clock();
+        (move |r: WriteResult| tx.send((r, clock.now())).unwrap_or(()), rx)
+    };
+    let (fs2, d2) = (Arc::clone(&fs), data.clone());
+    m.manual.drive(STEP, LIMIT, || {
+        retry_or_park(&fs, &park, "write", ino, data.len(), || attempt(&fs, &data), move || Box::new(move || attempt(&fs2, &d2)), done);
+    });
+    let parked = reply.try_recv().is_err();
+    let mut got = None;
+    m.manual.advance_until(STEP, 4 * LIMIT, || {
+        got = got.take().or_else(|| reply.try_recv().ok());
+        got.is_some()
+    });
+    m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
+    m.manual.advance_until(STEP, LIMIT, || park.is_empty());
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("parked");
+    let (r, at) = got.unwrap();
+    assert!(parked, "the first attempt did not meet a busy store: the test did not run the case");
+    assert!(matches!(r, WriteResult::Ok(n) if n as usize == CHUNK), "the parked write got {r:?} at {at:?}: it must wait while uploads end");
+    assert!(at >= FREE_AT, "the parked write completed at {at:?}, before the disk was free at {FREE_AT:?}");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    let mut model = first;
+    model.extend_from_slice(&data);
+    assert!(content == model, "a new mount reads back both writes");
+}
+
+/// The script of the end-to-end tests of WAIT-02: the held uploads of the
+/// helpers end at 50 s and 100 s (`UPLOADS`: an upload of 50 s, and the
+/// second one past the first 60 s of a request); at `LET_GO` the disk is
+/// free (the helpers stop), then `after` runs.
+fn upload_script(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers, after: Box<dyn FnOnce() + Send>) -> Script {
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> = UPLOADS
+        .iter()
+        .map(|&t| {
+            let (slow, fs) = (Arc::clone(&m.slow), Arc::clone(fs));
+            let event: Box<dyn FnOnce() + Send> = Box::new(move || end_held_uploads(&slow, &fs, 400 + t));
+            (Duration::from_secs(t), event)
+        })
+        .collect();
+    events.push((LET_GO, Box::new(move || {
+        helpers.free();
+        after();
+    })));
+    script_on(&m.manual, events)
+}
+
+/// WAIT-02 end to end, the request deadline: on a mount (`mount::start`), a
+/// request (`fuse_callbacks::request_scope`, a deadline of `stall_limit`)
+/// waits for a held step of another writer of the file. The slow backend
+/// holds the uploads of the store; they end at 50 s and 100 s, and the disk
+/// is free and the holder lets go at 130 s. The deadline of the request
+/// slides with each upload end, so the request gets no EIO (not at 60 s).
+/// After a clean unmount, a new mount reads back the three writes.
+#[test]
+fn e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let mut held = Held::start_on(&fs);
+    let before = fs.busy_counters().snapshot();
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let release = held.take_release();
+    let script = upload_script(&m, &fs, helpers, Box::new(move || release.run()));
+    let waiter = seeded(3, CHUNK);
+    let r = m.manual.drive(STEP, LET_GO + 2 * LIMIT, || {
+        let _scope = crate::fuse_callbacks::request_scope(&fs);
+        fs.test_write(held.other, 2 * CHUNK as u64, &waiter)
+    });
+    let at = m.manual.now();
+    let delta = fs.busy_counters().snapshot();
+    m.manual.advance_until(STEP, 2 * LIMIT, || script.ended());
+    script.join();
+    let holder = held.join_on(&m.manual, &fs);
+    let released = (fs.test_release(held.ino, held.other), fs.test_release(held.ino, held.fh));
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("held");
+    assert_eq!(r, Ok(CHUNK as u32), "the request got {r:?} at {at:?}: its deadline must slide while slow uploads end");
+    assert!(at >= LET_GO, "the request ended at {at:?}, before the holder let go at {LET_GO:?}");
+    assert_eq!(
+        (delta.request_deadline, delta.step_wait),
+        (before.request_deadline, before.step_wait),
+        "a wait that ends well counts no request_deadline and no step_wait"
+    );
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+    assert_eq!(released, (Ok(()), Ok(())), "the releases");
+    assert!(committed, "the unmount commits");
+    assert!(content == held.model(Some(&waiter)), "a new mount reads back the three writes");
+}
+
+/// WAIT-02 end to end, the commit-gate wait: on a mount, a commit (as
+/// `file_fence` does it: the head, the exclusive gate, `commit_cut`) holds
+/// the gate while the slow backend holds its pack upload until 130 s. A
+/// request (`request_scope`) waits for the gate, then writes. Other uploads
+/// of the store end at 50 s and 100 s. The gate wait goes on while they end,
+/// gets the gate when the commit ends, and the write completes. After a
+/// clean unmount, a new mount reads back both writes.
+#[test]
+fn e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "gated", 0o644, 0, 0, 0).unwrap();
+    let first = seeded(1, CHUNK);
+    assert_eq!(fs.test_write(fh, 0, &first), Ok(CHUNK as u32));
+    // An object in the open pack: the sync of the commit uploads a pack.
+    fs.content().put(&seeded(7, 4 << 10)).expect("a put before the commit");
+    let before = fs.busy_counters().snapshot();
+    m.slow.commit_hold.store(true, Ordering::SeqCst);
+    let (gate_tx, gate) = channel::<()>();
+    let (result_tx, result) = channel();
+    let (f, clock) = (Arc::clone(&fs), fs.clock());
+    let commit = std::thread::Builder::new()
+        .name(COMMIT_THREAD.to_string())
+        .spawn(move || {
+            // The clock waits for the commit while it runs (not while its upload sleeps).
+            let _track = clock.track("the commit of the test");
+            let r = {
+                let _head = f.hold_head();
+                let _all = f.gate_exclusive();
+                gate_tx.send(()).ok();
+                f.commit_cut().map(|_| ()).map_err(|e| format!("{e:?}"))
+            };
+            result_tx.send(r).ok();
+        })
+        .unwrap();
+    rt::within(&gate).expect("the commit holds the gate");
+    rt::until("the commit uploads a pack into the held backend", || m.slow.held() >= 1);
+    // The commit holds one upload slot; the helpers fill the other one.
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let slow = Arc::clone(&m.slow);
+    let script = upload_script(&m, &fs, helpers, Box::new(move || slow.commit_hold.store(false, Ordering::SeqCst)));
+    let second = seeded(2, CHUNK);
+    let r = m.manual.drive(STEP, LET_GO + 2 * LIMIT, || {
+        let _scope = crate::fuse_callbacks::request_scope(&fs);
+        let admit = fs.throttle_write();
+        match fs.gate_shared_bounded() {
+            Ok(_op) => crate::handlers::handle_write_admitted(&fs, fh, CHUNK as u64, &second, 0, admit),
+            Err(e) => WriteResult::Error(e),
+        }
+    });
+    let at = m.manual.now();
+    let delta = fs.busy_counters().snapshot();
+    // The script first: a request that ended early (a bug) does not keep
+    // the commit in its hold.
+    m.manual.advance_until(STEP, 2 * LIMIT, || script.ended());
+    script.join();
+    let committed_first = await_on(&m.manual, &result, LIMIT);
+    rt::until("the commit thread ended", || commit.is_finished());
+    commit.join().expect("the commit thread");
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("gated");
+    assert!(matches!(r, WriteResult::Ok(n) if n as usize == CHUNK), "the request got {r:?} at {at:?}: its gate wait must go on while slow uploads end");
+    assert!(at >= LET_GO, "the request ended at {at:?}, before the commit let go of the gate at {LET_GO:?}");
+    assert_eq!(delta.gate_deadline, before.gate_deadline, "a gate wait that ends well counts no gate_deadline");
+    assert_eq!(committed_first, Ok(()), "the commit that held the gate");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    let mut model = first;
+    model.extend_from_slice(&second);
+    assert!(content == model, "a new mount reads back both writes");
+}
+
+/// WAIT-02 end to end, the wait for park space: on a mount, the park of the
+/// test is full (a filler of 1024 bytes in a park of 1024 bytes). A write
+/// in a request (`request_scope`) meets the busy store (both upload slots
+/// wait in the slow backend), so it must be parked, and it waits for space.
+/// The held uploads end at 50 s and 100 s; at 130 s the disk is free and the
+/// filler ends. The write is admitted (not given up at 60 s), its retry
+/// completes, and a new mount reads back both writes.
+#[test]
+fn e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let park = small_park_on(&fs, 1024);
+    let filler = Filler::start_on(&fs, &m.manual, &park);
+    let (ino, fh) = fs.test_create(1, "spaced", 0o644, 0, 0, 0).unwrap();
+    let first = seeded(1, CHUNK);
+    assert_eq!(fs.test_write(fh, 0, &first), Ok(CHUNK as u32));
+    let before = fs.busy_counters().snapshot();
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let end = Arc::clone(&filler.end);
+    let script = upload_script(&m, &fs, helpers, Box::new(move || end.store(true, Ordering::SeqCst)));
+    let data = seeded(6, CHUNK);
+    let attempt = move |fs: &SliceFsFilesystem, data: &[u8]| {
+        let admit = fs.throttle_write();
+        let _op = fs.gate_shared();
+        crate::handlers::handle_write_admitted(fs, fh, CHUNK as u64, data, 0, admit)
+    };
+    let (done, reply) = reply_on::<WriteResult>(&fs);
+    let (fs2, d2) = (Arc::clone(&fs), data.clone());
+    m.manual.drive(STEP, LET_GO + 2 * LIMIT, || {
+        let _scope = crate::fuse_callbacks::request_scope(&fs);
+        retry_or_park(&fs, &park, "write", ino, data.len(), || attempt(&fs, &data), move || Box::new(move || attempt(&fs2, &d2)), done);
+    });
+    let admitted = m.manual.now();
+    let space_waits = park.space_waits();
+    let (r, at) = await_on(&m.manual, &reply, LIMIT);
+    let delta = fs.busy_counters().snapshot();
+    m.manual.advance_until(STEP, 2 * LIMIT, || script.ended());
+    script.join();
+    let filled = filler.finish_on(&m.manual);
+    drain_on(&m.manual, &park);
+    drop(park);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("spaced");
+    assert!(space_waits >= 1, "the write did not wait for park space: the test did not run the case");
+    assert!(admitted >= LET_GO, "the wait for space ended at {admitted:?}, before the filler ended at {LET_GO:?}");
+    assert!(matches!(r, WriteResult::Ok(n) if n as usize == CHUNK), "the write got {r:?} at {at:?}: its wait for park space must go on while slow uploads end");
+    assert_eq!(
+        (delta.parked_queue_space, delta.request_deadline, delta.busy_limit),
+        (before.parked_queue_space, before.request_deadline, before.busy_limit),
+        "a wait that ends well counts no parked_queue_space, request_deadline or busy_limit"
+    );
+    assert!(matches!(filled, EmptyResult::Ok), "the filler ends well: {filled:?}");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    let mut model = first;
+    model.extend_from_slice(&data);
+    assert!(content == model, "a new mount reads back both writes");
+}
