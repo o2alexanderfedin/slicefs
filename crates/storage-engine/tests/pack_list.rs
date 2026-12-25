@@ -856,11 +856,9 @@ fn snap_count(s: &Store) -> usize {
 /// - `written` is the count of objects of the new list that the base does
 ///   not name, and the store got exactly that many new objects;
 /// - no written page has the packs of a page of the base (no page is written
-///   again with no change), when no pack of `added` is in the base already
-///   (a pack that comes again in a closed page with a new pack after it
-///   makes the merge read that page and write it again: see
-///   `a_pack_that_comes_again_with_a_new_pack_after_it`; the writer sends
-///   such packs, so this check does not cover the merges of its commits);
+///   again with no change), also when packs of `added` are in the base
+///   already (the writer sends such packs: see
+///   `a_pack_that_comes_again_with_a_new_pack_after_it`);
 /// - with no change the result is `base`, and nothing is written;
 /// - the merge holds at most two pages and the index buffer.
 fn check_merge(s: &Store, base: Option<SnapName>, added: &[PackName], removed: &[PackName], writer: u128) -> storage_engine::pack_list::Merged {
@@ -896,7 +894,6 @@ fn check_merge(s: &Store, base: Option<SnapName>, added: &[PackName], removed: &
     let fresh: Vec<SnapName> = new_objects.iter().filter(|o| !old_objects.contains(o)).copied().collect();
     assert_eq!(m.written as usize, fresh.len(), "written: the objects of the new list that the base does not name");
     assert_eq!(snap_count(s) - before, fresh.len(), "the merge stored only the objects of its list");
-    let readd = added.iter().any(|p| old.binary_search(p).is_ok());
     let names = page_objects(s, m.list);
     assert_eq!(names.len(), new_pages.len());
     let mut reused = 0u64;
@@ -906,7 +903,7 @@ fn check_merge(s: &Store, base: Option<SnapName>, added: &[PackName], removed: &
             assert!(there(s, *name), "the page {name} that the list names again is there");
             assert_eq!(read_pages(s, Some(*name)), vec![page.clone()], "the page {name} that the list names again has its packs");
             assert!(old_page_set.contains(page), "a page named again is a page of the base");
-        } else if !readd {
+        } else {
             assert!(!old_page_set.contains(page), "a page with no change is written again: {} packs", page.len());
         }
     }
@@ -915,7 +912,7 @@ fn check_merge(s: &Store, base: Option<SnapName>, added: &[PackName], removed: &
         assert_eq!(m.written, 0, "no change writes nothing");
         assert_eq!(got, old);
     }
-    if got == old && !readd {
+    if got == old {
         assert_eq!((m.list, m.written), (base, 0), "with no change the result is the base");
     }
     assert!(m.peak <= 2 * cfg.max_entries + 64, "peak {}", m.peak);
@@ -1239,22 +1236,24 @@ fn merge_edge_cases_around_pages_that_end_at_max_entries() {
 /// #836: the last pack of a closed page comes again with a new pack after
 /// it. A commit of the writer sends such packs: a pin of an old object (a
 /// `put_node` that names it) adds the pack of that object to the added
-/// packs, and that pack is in the list already. The added packs of the key
-/// range of the page do not all come after its last pack, so the merge
-/// reads the page and writes it again with the same packs under a new
-/// name: one object more than the least. The list is still right (packs
-/// and pages of a new build). This pins the count of today; it is a gap of
-/// the fix of #836, not the target.
+/// packs, and that pack is in the list already. A pack that the page has
+/// already is no change, so the page is named again and the new pack starts
+/// the next page: the same objects as for the new pack alone.
 #[test]
 fn a_pack_that_comes_again_with_a_new_pack_after_it() {
     let _dog = watchdog("a_pack_that_comes_again_with_a_new_pack_after_it", LIMIT);
     let (s, _) = store(PackListCfg { cut_one_in: 64, max_entries: 4 });
     let base = edge_base(&s);
     let (list, _) = build(&s, 1, &base);
-    let m = check_merge(&s, list, &[key_at(&s, 20, true), key_at(&s, 25, false)], &[], 2);
-    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (4, 1, vec![2, 4, 4, 1]));
-    assert_eq!(read_pages(&s, m.list)[0], read_pages(&s, list)[0], "page 0 has the same packs");
-    assert_ne!(page_objects(&s, m.list)[0], page_objects(&s, list)[0], "page 0 is written again");
+    for again in [key_at(&s, 20, true), key_at(&s, 10, false)] {
+        let m = check_merge(&s, list, &[again, key_at(&s, 25, false)], &[], 2 + u128::from(again.len));
+        assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (3, 2, vec![2, 4, 4, 1]));
+        assert_eq!(page_objects(&s, m.list)[0], page_objects(&s, list)[0], "page 0 is named again");
+    }
+    // A pack that comes again and a removed pack in the same page: the page
+    // changes.
+    let m = check_merge(&s, list, &[key_at(&s, 20, true), key_at(&s, 25, false)], &[key_at(&s, 10, false)], 99);
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (4, 1, vec![1, 4, 4, 1]));
 }
 
 /// The inputs of the probe of #836 (`.planning/debug/836-pack-list-four-objects.md`):
