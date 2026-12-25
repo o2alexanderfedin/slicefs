@@ -1698,8 +1698,9 @@ impl SliceFsFilesystem {
         self.store_busy_limit_ms.store(limit.as_millis() as u64, Ordering::Relaxed);
     }
 
-    /// The longest time that one write request keeps trying again after a
-    /// busy store (see `handlers::handle_write_retrying`).
+    /// The longest time that a parked write keeps trying again after a busy
+    /// store (`retry::retry_or_park`). The blocking busy-retry
+    /// (`handlers::retry_busy`) does not read it: it ends on the stall limit.
     pub(crate) fn store_busy_limit(&self) -> Duration {
         Duration::from_millis(self.store_busy_limit_ms.load(Ordering::Relaxed))
     }
