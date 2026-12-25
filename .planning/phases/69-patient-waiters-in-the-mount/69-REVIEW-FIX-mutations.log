@@ -1584,3 +1584,80 @@ error: test failed, to rerun pass `-p slicefs --lib`
 
 file restored byte for byte: True
 RESULT RF15: red
+
+## RF5b: WR-01 (test with the Watch verdict): a wait ticks the pool only when its step token changes
+
+Break:
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index a5158b7e..bfeb04ab 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -331,7 +331,9 @@ impl Patience {
+         let now = self.clock.now();
+         if self.differs(part, count) {
+             self.epoch += 1;
+-            crate::pool::tick();
++            if self.part.is_some_and(|seen| seen != part) {
++                crate::pool::tick();
++            }
+             // The progress gives the whole request a new stall limit. Before
+             // the read of the deadline below: a change that this check sees
+             // at the time of the deadline keeps the request alive. The time
+```
+
+$ cargo test -p slicefs --lib -- --exact patient_wait_tests::wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress
+exit: 101 (36 s)
+
+```
+running 1 test
+test patient_wait_tests::wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress ... FAILED
+---- patient_wait_tests::wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress stdout ----
+thread 'patient_wait_tests::wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress' (84697925) panicked at crates/slicefs/src/patient_wait_tests.rs:544:5:
+assertion `left == right` failed: one tick of the pool at each round of store progress, with a still step token
+  left: 0
+ right: 5
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 798 filtered out; finished in 0.34s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+file restored byte for byte: True
+RESULT RF5b: red
+
+## RF5c: WR-01 (the Watch assert first): a wait ticks the pool only when its step token changes
+
+Break:
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index a5158b7e..bfeb04ab 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -331,7 +331,9 @@ impl Patience {
+         let now = self.clock.now();
+         if self.differs(part, count) {
+             self.epoch += 1;
+-            crate::pool::tick();
++            if self.part.is_some_and(|seen| seen != part) {
++                crate::pool::tick();
++            }
+             // The progress gives the whole request a new stall limit. Before
+             // the read of the deadline below: a change that this check sees
+             // at the time of the deadline keeps the request alive. The time
+```
+
+$ cargo test -p slicefs --lib -- --exact patient_wait_tests::wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress
+exit: 101 (34 s)
+
+```
+running 1 test
+test patient_wait_tests::wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress ... FAILED
+---- patient_wait_tests::wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress stdout ----
+thread 'patient_wait_tests::wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress' (84702493) panicked at crates/slicefs/src/patient_wait_tests.rs:544:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 798 filtered out; finished in 0.33s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+file restored byte for byte: True
+RESULT RF5c: red

@@ -494,22 +494,40 @@ fn w01_a_step_waiter_waits_through_five_rounds_of_store_progress() {
 
 /// Review WR-01 (the tick of the pool watchdog): the step waiter of
 /// `w01_a_step_waiter_waits_through_five_rounds_of_store_progress` runs as a
-/// job of a request pool. Its holder does not move at all; only the store
-/// moves, for 5 rounds of 59 s (295 s, more than `pool::SUBMIT_WAIT`). The
-/// waiter ticks the pool once at each round, so the watchdog sees a tick at
-/// most `ROUND` apart and a wait that the stall rule keeps alive does not
-/// make the daemon abort. A tick only on a move of the step token would give
-/// no tick in 355 s. The cost of this rule: a holder that is stuck while the
-/// store moves elsewhere is not seen by the watchdog either; its waiter ends
-/// `stall_limit` after the last store progress (docs/design/request-handling.md).
+/// job of a request pool. Its step token does not move; only the store
+/// moves, for 5 rounds of 59 s (295 s, more than `pool::SUBMIT_WAIT`). A live
+/// holder can be in this state: with `background_uploads` on (the default),
+/// a put of a large object that finds the large slots full waits for an
+/// upload end with no limit, and while other writers take the freed slots
+/// its token does not move, but each upload that ends is store progress.
+/// The waiter ticks the pool once at each round, so the watchdog of the pool
+/// (`pool::Watch` with `SUBMIT_WAIT`), read at each round and at the exit,
+/// never aborts. A tick only on a move of the step token would give no tick
+/// in 355 s, and the watchdog would abort at 200 s. The cost of this rule: a
+/// holder that is stuck while the store moves elsewhere is not seen by the
+/// watchdog either; its waiter ends `stall_limit` after the last store
+/// progress (docs/design/request-handling.md).
 #[test]
 fn wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress() {
     let rig = rig();
     let mut held = Held::start(&rig);
-    let script = script(&rig, step_rounds(&rig));
+    let record = Arc::new(Progress::default());
+    // The watchdog reads the record at each round, after the waiter saw it.
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let events = step_rounds(&rig)
+        .into_iter()
+        .map(|(at, event)| {
+            let (record, reads, clock) = (Arc::clone(&record), Arc::clone(&reads), rig.fs.clock());
+            let read: Box<dyn FnOnce() + Send> = Box::new(move || {
+                event();
+                reads.lock().unwrap().push((clock.now(), record.read()));
+            });
+            (at, read)
+        })
+        .collect();
+    let script = script(&rig, events);
     let waiter = seeded(3, CHUNK);
     let fs = Arc::clone(&rig.fs);
-    let record = Arc::new(Progress::default());
     let r = rig.manual.drive(STEP, last_round() + 2 * LIMIT, || {
         pool::with_current_progress(&record, || fs.test_write(held.other, 2 * CHUNK as u64, &waiter))
     });
@@ -517,12 +535,17 @@ fn wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress() {
     let (ticks, _, _) = record.read();
     finish(&rig, script);
     let holder = held.join(&rig);
+    let mut reads = reads.lock().unwrap().clone();
+    reads.push((at, record.read()));
+    let mut watch = pool::Watch::new(0, 0, Duration::ZERO);
+    let verdicts: Vec<_> = reads.iter().map(|&(t, (a, b, u))| (t, watch.check(a, b, u, t, pool::SUBMIT_WAIT))).collect();
     assert_eq!(r, Err(libc::EIO), "the waiter got {r:?} at {at:?}");
     assert!(at_limit(at, last_round()), "the waiter got EIO at {at:?}, not {LIMIT:?} after the last progress");
+    assert!(
+        verdicts.iter().all(|&(_, v)| v == pool::Verdict::Wait),
+        "the pool watchdog must not abort while the stall rule keeps the wait: {verdicts:?}"
+    );
     assert_eq!(ticks, u64::from(ROUNDS), "one tick of the pool at each round of store progress, with a still step token");
-    // A tick at least each ROUND (and the exit LIMIT after the last one)
-    // keeps the watchdog quiet.
-    const _: () = assert!(ROUND.as_secs() < pool::SUBMIT_WAIT.as_secs() && LIMIT.as_secs() < pool::SUBMIT_WAIT.as_secs());
     assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
 }
 
