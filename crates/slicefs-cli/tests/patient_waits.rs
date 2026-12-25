@@ -381,7 +381,6 @@ fn a_step_waiter_gets_no_eio_while_a_real_pack_upload_takes_40_s() {
 /// write gets no EIO (not at 60 s, not at 120 s) and the file reads back.
 /// On the base: EIO 60 s after the first busy attempt.
 #[test]
-#[ignore = "red until 69-04: WAIT-03"]
 fn a_blocking_write_retry_waits_while_real_uploads_end() {
     let _dog = watchdog();
     let r = rig();

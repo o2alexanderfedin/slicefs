@@ -37,7 +37,7 @@ use slicefs_cli::pool::Progress;
 use slicefs_cli::request::RequestScope;
 use slicefs_cli::retry::{retry_or_park, RetryPark};
 use slicefs_traits::metadata::MetadataStore;
-use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, EntryResult, WriteResult};
+use slicefs_cli::handlers::{self as h, retry_busy, CreateResult, DataResult, EmptyResult, EntryResult, GiveUp, Retried, WriteResult};
 use storage::mem_shared::{MemShared, Switch};
 use slicefs_cli::retry::PAUSE_MIN;
 use storage_engine::{Clock, ManualClock};
@@ -346,13 +346,16 @@ fn an_append_that_meets_a_busy_store_is_in_the_file_once() {
     }
 }
 
+/// A store that stays busy with no progress: the disk is held, and no pack
+/// upload ends while it is held (an upload end is progress of the store).
+/// The write ends with EIO at the stall limit and counts one `busy_limit`.
 #[test]
 fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
     let _dog = watchdog();
     let r = rig();
     let (_ino, fh) = create(&r.fs, "stuck", 0);
     let limit = Duration::from_millis(500);
-    r.fs.test_set_store_busy_limit(limit);
+    r.fs.test_set_stall_limit(limit);
     let counted_before = r.fs.busy_counters().snapshot();
     // The upper bound: the limit, one more attempt that waits `STORE_WAIT` for
     // a slot, and the steps of the clock. A write that the limit does not end
@@ -363,8 +366,9 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
         slow_disk(&r, s, &stop);
         // The helpers stop and the disk is freed also when an assert below fails.
         let _end = FreeDisk(&r, &stop);
-        // The hold ends only when this test ends it: only the limit ends the
-        // write. The times are on the manual clock.
+        // The hold ends only when this test ends it, so no upload ends: only
+        // the stall limit ends the write. The times are on the manual clock.
+        let ended_before = r.fs.content().progress();
         let failed = r.manual.drive(STEP, drive_limit, || {
             for i in 0..PIECES {
                 let started = r.manual.now();
@@ -374,6 +378,7 @@ fn a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit() {
             }
             None
         });
+        assert_eq!(r.fs.content().progress(), ended_before, "an upload ended while the disk was held");
         stop.store(true, Ordering::SeqCst);
         r.mem.hold_writes(false);
         failed
@@ -576,6 +581,119 @@ fn a_commit_that_meets_a_busy_store_keeps_the_busy_mark() {
     assert!(busy, "the commit thread lost the busy mark: {res:?}");
     assert!(!busy_after_take, "take did not clear the mark");
     assert!(took >= STORE_WAIT, "the commit did not wait for a slot: it took {took:?} on the clock ({res:?})");
+}
+
+/// One round of real uploads on the clock (for a script thread that is a
+/// tracked loop of the clock): first it waits until a busy attempt of the
+/// retry has ended (the count of busy retries moved), so the retry now
+/// sleeps its pause, and the clock does not move in the round. Then the held
+/// uploads end (the store makes progress), the hold comes back, the helpers
+/// fill both upload slots again, and the open pack is filled to the cap. So
+/// the retry cannot take a slot that the round frees, and the store is busy
+/// for it again.
+fn upload_round(r: &Rig) {
+    let seen = r.fs.store_busy_retries();
+    let start = r.manual.now();
+    while r.fs.store_busy_retries() == seen {
+        assert!(r.manual.now() - start < LIMIT, "no busy attempt of the retry before the upload round");
+        r.manual.sleep(Duration::from_millis(10));
+    }
+    let before = r.fs.content().progress();
+    r.mem.hold_writes(false);
+    let t = Instant::now();
+    while r.fs.content().progress() == before {
+        assert!(t.elapsed() < HELD_WAIT, "no held upload ended");
+        // real time: event poll: the progress count of the store (no event)
+        thread::sleep(Duration::from_millis(1));
+    }
+    r.mem.hold_writes(true);
+    let t = Instant::now();
+    while r.mem.held_writes() < 2 {
+        assert!(t.elapsed() < HELD_WAIT, "the helpers did not fill both upload slots again");
+        // real time: event poll: the held-writes count of the test backend (no event)
+        thread::sleep(Duration::from_millis(2));
+    }
+    fill_to_the_cap(&r.fs);
+}
+
+/// WAIT-03: a commit (the caller that Phase 71 moves to `retry_busy`) on a
+/// busy store waits in `retry_busy` while real uploads end. The disk holds
+/// the uploads of both slots and the open pack is full. At 50 s real uploads
+/// end (progress) and the slots fill again; at 80 s the disk is free. The
+/// commit gives `Done(Ok)`: it does not give up at 60 s, the stall limit
+/// from its start. Then, with the disk held and no upload end, a commit
+/// gives the typed give-up `Stalled` at the stall limit and counts one
+/// `busy_limit`. No code is changed for this test: a commit has the shape
+/// that `retry_busy` takes (`failed` = `Result::is_err`).
+#[test]
+fn a_commit_on_a_busy_store_waits_in_retry_busy_while_uploads_end() {
+    let _dog = watchdog();
+    // The ordinary open pack is at its object count when `fill_to_the_cap`
+    // ends: a new small node finds no slot.
+    let r = rig_with(|t| t.pack_objects = 64);
+    let stall = r.fs.stall_limit();
+    let (round_at, free_at) = (Duration::from_secs(50), Duration::from_secs(80));
+    assert!(free_at > stall && free_at - round_at < stall, "the times of the test");
+    // A new entry, made before the disk is held: the commit must put new nodes.
+    create(&r.fs, "dirty", 0);
+    let retries_before = r.fs.store_busy_retries();
+    let stop = AtomicBool::new(false);
+    let (got, at) = thread::scope(|s| {
+        let helpers = slow_disk(&r, s, &stop);
+        let _end = FreeDisk(&r, &stop);
+        let start = r.manual.now();
+        let (tracked, is_tracked) = mpsc::channel();
+        let (stop, r) = (&stop, &r);
+        let script = s.spawn(move || {
+            let _track = r.manual.track("the disk script of the commit test");
+            tracked.send(()).unwrap();
+            r.manual.sleep(start + round_at - r.manual.now());
+            upload_round(r);
+            r.manual.sleep(start + free_at - r.manual.now());
+            stop.store(true, Ordering::SeqCst);
+            r.mem.hold_writes(false);
+            // An event: the channel disconnects when both helpers have ended.
+            for () in helpers.iter() {}
+        });
+        is_tracked.recv().expect("the script ended before it was tracked");
+        // The fill waits one slot wait on the clock: it runs in `drive` too.
+        let got = r.manual.drive(STEP, 2 * free_at, || {
+            fill_to_the_cap(&r.fs);
+            retry_busy(&r.fs, "commit", || r.fs.meta().commit(), Result::is_err)
+        });
+        let at = r.manual.now() - start;
+        r.manual.advance_until(STEP, LIMIT, || script.is_finished());
+        script.join().expect("the disk script");
+        (got, at)
+    });
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
+    assert!(r.fs.store_busy_retries() - retries_before >= 2, "the commit did not meet a busy store: the test did not run the case");
+    assert!(matches!(got, Retried::Done(Ok(_))), "the commit gave {got:?} at {at:?}: it must wait while uploads end");
+    assert!(at >= free_at, "the commit ended at {at:?}, before the disk was free at {free_at:?}");
+
+    // The disk held, no upload end: the typed give-up at the stall limit.
+    create(&r.fs, "dirty again", 0);
+    let counted_before = r.fs.busy_counters().snapshot();
+    let stop = AtomicBool::new(false);
+    let got = thread::scope(|s| {
+        slow_disk(&r, s, &stop);
+        let _end = FreeDisk(&r, &stop);
+        let ended_before = r.fs.content().progress();
+        let got = r.manual.drive(STEP, 2 * stall, || {
+            fill_to_the_cap(&r.fs);
+            retry_busy(&r.fs, "commit", || r.fs.meta().commit(), Result::is_err)
+        });
+        assert_eq!(r.fs.content().progress(), ended_before, "an upload ended while the disk was held");
+        got
+    });
+    let Retried::GaveUp { last, why, waited } = got else { panic!("the commit on a disk that stays held gave {got:?}") };
+    assert_eq!(why, GiveUp::Stalled);
+    assert!(last.is_err(), "the last result is the busy error: {last:?}");
+    assert!(waited >= stall, "the commit gave up after {waited:?}, before the stall limit {stall:?}");
+    let counted = r.fs.busy_counters().snapshot();
+    assert_eq!(counted.busy_limit - counted_before.busy_limit, 1, "the give-up counts one busy_limit");
+    assert_eq!(counted.request_deadline, counted_before.request_deadline, "no request deadline passed");
+    r.fs.meta().commit().expect("the commit after the disk is free");
 }
 
 /// A symlink create whose manifest-page put meets a busy store gives an I/O

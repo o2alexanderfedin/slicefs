@@ -39,8 +39,8 @@ use slicefs_cli::commit_timer::timed_commit;
 use slicefs_cli::filesystem::{Admit, SliceFsFilesystem, DIRTY_BUDGET};
 use slicefs_cli::flusher;
 use slicefs_cli::handlers::{
-    self as h, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, OpenResult,
-    ReaddirResult, WriteResult,
+    self as h, retry_busy, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, OpenResult,
+    ReaddirResult, Retried, WriteResult,
 };
 use storage_engine::{Clock, ManualClock};
 use tempfile::TempDir;
@@ -1003,7 +1003,13 @@ impl Ctx {
             let stopped = stop.wait(every);
             let tail = self.cfg.crash && (stopped || self.deadline.is_some_and(|d| self.clock.now() + every > d));
             if !tail {
-                match timed_commit(&self.fs, &self.gate) {
+                // A commit that meets a busy store tries again while the store
+                // makes progress (the one blocking busy-retry, WAIT-03).
+                let (r, why) = match retry_busy(&self.fs, "commit", || timed_commit(&self.fs, &self.gate), Result::is_err) {
+                    Retried::Done(r) => (r, None),
+                    Retried::GaveUp { last, why, .. } => (last, Some(why)),
+                };
+                match r {
                     Ok(Some(t)) => {
                         ch.gate_wait.saturating_record(ns(t.gate_wait));
                         ch.hold.saturating_record(ns(t.hold));
@@ -1022,7 +1028,13 @@ impl Ctx {
                         }
                     }
                     Ok(None) => out.push(mm("commit", "no commit: the file system is shut down".to_string())),
-                    Err(e) => out.push(mm("commit", format!("{e:?}"))),
+                    Err(e) => out.push(mm(
+                        "commit",
+                        match why {
+                            Some(why) => format!("the store stayed busy, the retry gave up ({why:?}): {e:?}"),
+                            None => format!("{e:?}"),
+                        },
+                    )),
                 }
             }
             if stopped {

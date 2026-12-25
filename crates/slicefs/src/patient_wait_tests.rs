@@ -1328,7 +1328,6 @@ fn slow_script(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers)
 /// mount reads the file back. On the base: EIO 60 s after the first busy
 /// attempt.
 #[test]
-#[ignore = "red until 69-04: WAIT-03 end to end"]
 fn e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back() {
     let m = slow_mount();
     let started = m.start();
