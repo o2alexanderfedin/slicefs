@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 69
 current_phase_name: Patient waiters in the mount
 status: planning
-stopped_at: Completed 69-04-PLAN.md
-last_updated: "2026-12-25T11:31:29.967Z"
+stopped_at: Completed 69-05-PLAN.md
+last_updated: "2026-12-25T12:38:35.309Z"
 last_activity: 2026-12-24
 last_activity_desc: Phase 68 complete, transitioned to Phase 69
-state_head: d1a6919e6df5a5ff5a01fafa86054eab77c46be3
+state_head: 6abd0999b5e9a4229579f8064151c3db29b4db12
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 15
-  completed_plans: 13
+  completed_plans: 14
   percent: 14
 ---
 
@@ -148,6 +148,7 @@ Last activity: 2026-12-24 — Phase 68 complete, transitioned to Phase 69
 | Phase 69 P02 | 34min | 4 tasks | 15 files |
 | Phase 69 P03 | 45min | 3 tasks | 12 files |
 | Phase 69 P04 | 38min | 3 tasks | 6 files |
+| Phase 69 P05 | 51min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -320,6 +321,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 69]: 69-03: SyncWait::wait_on_until is a tracked loop with a wake on a ManualClock, and ManualClock tracks of one thread nest (cure for 1-10 ms gate polls costing a 5 ms real slice per clock stop)
 - [Phase 69]: 69-04: retry_busy pause ends early only at a stop (cancel = stop), not at store progress; progress is seen at the next check, at most PAUSE_MAX later
 - [Phase 69]: 69-04: WAIT-03 PARTIAL by decision: retry_busy + Retried/GiveUp built; handle_flush (replay Flush, fsync), S7 harness write/commit and a commit test use it; production commit and replay Write/Release move in Phase 71
+- [Phase 69]: 69-05: the retry thread checks a parked item's Patience before each attempt too; an item whose time is up makes no attempt, an item that waited behind another head sees the progress and keeps its deadline
+- [Phase 69]: 69-05: the park space wait has a clock track and space_freed calls runs() before the notify (as has_work); cure of an i02 manual-clock flake; no change on the system clock
+- [Phase 69]: 69-05: at unmount a parked request on a busy store gets one last attempt, then EIO (destroy sets the stop flag first); before, the park retried until done or 60 s
 
 ### Pending Todos
 
@@ -414,8 +418,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-25T11:31:29.498Z
-Stopped at: Completed 69-04-PLAN.md
+Last session: 2026-12-25T12:38:34.749Z
+Stopped at: Completed 69-05-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
