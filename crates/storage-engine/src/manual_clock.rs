@@ -85,6 +85,8 @@ enum Phase {
 }
 
 struct LoopRec {
+    /// The track that owns the record (see [`ManualLoop`]).
+    serial: u64,
     name: String,
     phase: Phase,
     /// The wake of the loop ([`LoopTrack::on_due`]), if it gave one.
@@ -99,7 +101,13 @@ struct State {
     now: Duration,
     sleepers: HashMap<ThreadId, Sleeper>,
     slices: HashMap<ThreadId, SliceWait>,
+    /// The record of the innermost live track of each thread.
     loops: HashMap<ThreadId, LoopRec>,
+    /// The records of the outer live tracks of each thread, oldest first:
+    /// an inner track hides them until it ends.
+    hidden: HashMap<ThreadId, Vec<LoopRec>>,
+    /// The serial of the next track.
+    serial: u64,
     /// For each thread, the virtual time that its last `now()` returned.
     seen: HashMap<ThreadId, Duration>,
     /// Set when a `drive` fails: each wait of the clock panics with it, so
@@ -388,10 +396,16 @@ impl ManualClock {
     fn start_loop(&self, name: &str) -> ManualLoop {
         let clock = self.me.upgrade().expect("a ManualClock is always in an Arc");
         let id = std::thread::current().id();
-        let rec = LoopRec { name: format!("{name} (thread {})", thread_name()), phase: Phase::Running, wake: None };
-        let outer = self.lock().loops.insert(id, rec);
+        let mut st = self.lock();
+        st.serial += 1;
+        let serial = st.serial;
+        let rec = LoopRec { serial, name: format!("{name} (thread {})", thread_name()), phase: Phase::Running, wake: None };
+        if let Some(outer) = st.loops.insert(id, rec) {
+            st.hidden.entry(id).or_default().push(outer);
+        }
+        drop(st);
         self.changed.notify_all();
-        ManualLoop { clock, id, outer: Mutex::new(outer), ended: AtomicBool::new(false) }
+        ManualLoop { clock, id, serial, ended: AtomicBool::new(false) }
     }
 }
 
@@ -413,14 +427,16 @@ impl Drop for DriveEnd<'_> {
 }
 
 /// The track of one thread: see [`Clock::track`]. Tracks of one thread
-/// nest: while an inner track lives, it is the record of the thread (a
-/// change of the outer track from another thread in that time goes to the
-/// inner record).
+/// nest: the record of the innermost live track is the record of the
+/// thread, and the end of a track gives the thread the record of the next
+/// outer live track. A track that ends while an inner one lives (an end out
+/// of order) only removes its own hidden record. A change of a hidden track
+/// (from another thread) goes to its own record.
 struct ManualLoop {
     clock: Arc<ManualClock>,
     id: ThreadId,
-    /// The record of the outer track of the thread, if it had one.
-    outer: Mutex<Option<LoopRec>>,
+    /// The serial of the record of this track.
+    serial: u64,
     /// The track has ended (`end` runs once: `drive` ends the track of its
     /// caller before the drop).
     ended: AtomicBool,
@@ -431,20 +447,35 @@ impl ManualLoop {
         if self.ended.swap(true, Ordering::SeqCst) {
             return;
         }
-        let outer = self.outer.lock().unwrap_or_else(PoisonError::into_inner).take();
         let mut st = self.clock.lock();
-        match outer {
-            Some(rec) => st.loops.insert(self.id, rec),
-            None => st.loops.remove(&self.id),
-        };
-        st.slices.remove(&self.id);
+        if st.loops.get(&self.id).is_some_and(|l| l.serial == self.serial) {
+            st.loops.remove(&self.id);
+            if let Some(outer) = st.hidden.get_mut(&self.id).and_then(Vec::pop) {
+                st.loops.insert(self.id, outer);
+            }
+            st.slices.remove(&self.id);
+        } else if let Some(hidden) = st.hidden.get_mut(&self.id) {
+            hidden.retain(|l| l.serial != self.serial);
+        }
+        if st.hidden.get(&self.id).is_some_and(Vec::is_empty) {
+            st.hidden.remove(&self.id);
+        }
         drop(st);
         self.clock.changed.notify_all();
     }
 
+    /// The record of this track, live or hidden.
+    fn rec<'a>(&self, st: &'a mut State) -> Option<&'a mut LoopRec> {
+        let serial = self.serial;
+        match st.loops.get_mut(&self.id) {
+            Some(l) if l.serial == serial => Some(l),
+            _ => st.hidden.get_mut(&self.id)?.iter_mut().find(|l| l.serial == serial),
+        }
+    }
+
     fn set(&self, phase: Phase) {
         let mut st = self.clock.lock();
-        if let Some(l) = st.loops.get_mut(&self.id) {
+        if let Some(l) = self.rec(&mut st) {
             l.phase = phase;
         }
         if matches!(phase, Phase::Running) {
@@ -466,7 +497,7 @@ impl LoopTrack for ManualLoop {
     }
 
     fn on_due(&self, wake: Wake) {
-        if let Some(l) = self.clock.lock().loops.get_mut(&self.id) {
+        if let Some(l) = self.rec(&mut self.clock.lock()) {
             l.wake = Some(wake);
         }
     }
@@ -748,6 +779,39 @@ mod tests {
         assert_eq!(c.next_deadline(), Some(Duration::from_secs(10)), "the outer record is back");
         drop(outer);
         assert_eq!(c.next_deadline(), None, "the end of the outer track removes the thread");
+    }
+
+    /// Two tracks of one thread that end out of order: the outer ends first
+    /// and only removes its hidden record; the end of the inner track then
+    /// leaves no record (no loop that the clock waits for forever).
+    #[test]
+    fn tracks_that_end_out_of_order_leave_no_record() {
+        let c = ManualClock::new();
+        let outer = c.track("outer").unwrap();
+        outer.waits(Some(Duration::from_secs(10)));
+        let inner = c.track("inner").unwrap();
+        inner.waits(Some(Duration::from_secs(5)));
+        drop(outer);
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(5)), "the inner track is still the record of the thread");
+        drop(inner);
+        assert_eq!(c.next_deadline(), None, "no record is left");
+        c.advance(Duration::from_secs(20));
+        assert_eq!(c.now(), Duration::from_secs(20), "the clock does not wait for a removed loop");
+    }
+
+    /// A change of a hidden outer track (from another thread, as a kick of
+    /// the flusher) goes to its own record, not to the inner one.
+    #[test]
+    fn a_change_of_a_hidden_track_goes_to_its_own_record() {
+        let c = ManualClock::new();
+        let outer = c.track("outer").unwrap();
+        outer.waits(Some(Duration::from_secs(10)));
+        let inner = c.track("inner").unwrap();
+        inner.waits(Some(Duration::from_secs(5)));
+        outer.waits(Some(Duration::from_secs(30)));
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(5)), "the inner record did not change");
+        drop(inner);
+        assert_eq!(c.next_deadline(), Some(Duration::from_secs(30)), "the outer record has its change");
     }
 
     #[test]
