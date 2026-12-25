@@ -37,7 +37,7 @@ use slicefs_cli::pool::Progress;
 use slicefs_cli::request::{RequestScope, REQUEST_MAX};
 use slicefs_cli::retry::{retry_or_park, RetryPark};
 use slicefs_traits::metadata::MetadataStore;
-use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, WriteResult};
+use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, EntryResult, WriteResult};
 use storage::mem_shared::{MemShared, Switch};
 use slicefs_cli::retry::PAUSE_MIN;
 use storage_engine::{Clock, ManualClock};
@@ -72,6 +72,11 @@ struct Rig {
 /// slot wait, on a new `ManualClock` (the store gets the clock before the
 /// front starts).
 fn rig() -> Rig {
+    rig_with(|_| {})
+}
+
+/// [`rig`] with a change of the tuning of the engine store before it opens.
+fn rig_with(tune: impl FnOnce(&mut storage_engine::Tuning)) -> Rig {
     let manual = ManualClock::new();
     let mem = Arc::new(MemShared::new());
     // Only an event or the test ends a hold, never real time.
@@ -80,6 +85,7 @@ fn rig() -> Rig {
     let mut store = storage_engine::Store::new(mem.clone(), mem.clone(), scratch.path().to_path_buf());
     store.t.pack_bytes = PACK;
     store.t.slot_wait = STORE_WAIT;
+    tune(&mut store.t);
     store.clock = manual.clone() as Arc<dyn Clock>;
     let cs = ChunkStore::new(store, metadata::refs::options()).unwrap();
     let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::new(cs))));
@@ -463,6 +469,118 @@ fn a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again() {
         DataResult::Error(e) => panic!("read: errno {e}"),
     }
     assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
+}
+
+/// A busy manifest-page put installs no ZERO digest (EVID-04 of Phase 67,
+/// issue #830).
+///
+/// The seam: a flush of a streamed file ends the stream (`end_padded`: the data
+/// chunk and the root node of the content), then puts the manifest page
+/// (`prepare_manifest`), then installs the digest (`set_manifest_digest`).
+/// Before #830 a failed page put gave `ObjectKey::ZERO` with no error: the
+/// flush installed ZERO and gave Ok, a read after the release gave EIO, the
+/// first commit failed once, and the next commit made ZERO durable.
+///
+/// Here both upload slots are held and the ordinary open pack is at its object
+/// count (`fill_to_the_cap`), so a new node (class Ordinary) finds no slot. The
+/// data chunk and the root node of the file are in the store before the disk is
+/// held (a put of the same bytes), so `end_padded` meets only hits. Only the
+/// manifest page of the flush is new, and its put is the busy one.
+///
+/// The contract: the busy page put is a busy outcome of the flush, as a busy
+/// content put is. The flush waits and tries again (busy retries on the
+/// clock); when the disk is free it installs a real digest and gives Ok. The
+/// data then reads back intact before and after the release, and after a
+/// commit, which succeeds (no stale put error is kept for it).
+#[test]
+fn a_busy_manifest_page_put_installs_no_zero_digest() {
+    use slicefs_traits::key::ObjectKey;
+    let _dog = watchdog();
+    // The ordinary open pack is at its object count when `fill_to_the_cap`
+    // ends: a pack with room for bytes would still take the small page (a put
+    // that is busy leaves the open pack as it was).
+    let r = rig_with(|t| t.pack_objects = 64);
+    let (ino, fh) = create(&r.fs, "page", 0);
+    // Fresh bytes, below the small object bound: one data chunk.
+    let data = filler(7, 0)[..1000].to_vec();
+    match request_write(&r.fs, fh, 0, &data, 0) {
+        WriteResult::Ok(n) => assert_eq!(n as usize, data.len()),
+        WriteResult::Error(e) => panic!("the write: errno {e}"),
+    }
+    // The data chunk and the root node of the content, with no manifest page.
+    let content = slicefs_cli::content::put_all(r.fs.content(), &data).expect("the put of the content before the disk is held");
+    let (flush, took, again_took) = with_slow_disk(&r, || {
+        fill_to_the_cap(&r.fs);
+        // The content of the file needs no new object: no wait for a slot.
+        let before = r.manual.now();
+        let again = slicefs_cli::content::put_all(r.fs.content(), &data).expect("the content of the file met a busy store: end_padded would be busy");
+        assert_eq!(again, content, "the same bytes gave another content key");
+        let again_took = r.manual.now() - before;
+        let t0 = r.manual.now();
+        let flush = h::handle_flush(&r.fs, ino, fh);
+        (flush, r.manual.now() - t0, again_took)
+    });
+    let digest = r.fs.meta().manifest_digest(ino);
+    let retries = r.fs.store_busy_retries();
+    assert_eq!(again_took, Duration::ZERO, "the content put moved the clock: it was not a hit");
+    assert!(took >= STORE_WAIT, "the seam did not reach the page put: the flush waited only {took:?} on the clock");
+    assert!(retries > 0, "the busy page put was not a busy outcome of the flush: no busy retry (flush took {took:?})");
+    assert!(matches!(flush, EmptyResult::Ok), "the flush failed after the store was free: {flush:?}");
+    assert!(digest.is_some_and(|d| d != ObjectKey::ZERO), "a busy manifest-page put installed the digest {digest:?}");
+    let read_back = |when: &str| {
+        let _op = r.fs.gate_shared();
+        match h::handle_read(&r.fs, ino, 0, 4096) {
+            DataResult::Ok(d) => assert!(d == data, "the file differs {when}"),
+            DataResult::Error(e) => panic!("read {when}: errno {e}"),
+        }
+    };
+    read_back("after the flush");
+    {
+        let _op = r.fs.gate_shared();
+        assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok));
+    }
+    read_back("after the release");
+    r.fs.meta().commit().expect("the commit after the busy page put");
+    assert_eq!(r.fs.meta().manifest_digest(ino), digest, "the commit changed the manifest digest");
+    read_back("after the commit");
+}
+
+/// A symlink create whose manifest-page put meets a busy store gives an I/O
+/// error and leaves no entry (#830, review of #831). The page is put before
+/// the entry is made, so a failed put has no side effect. When the store is
+/// free, the same symlink is made and reads back.
+///
+/// The target bytes are in the store before the disk is held (a put of the
+/// same bytes), so only the manifest page of the symlink is new, and its put
+/// is the busy one (as in `a_busy_manifest_page_put_installs_no_zero_digest`).
+/// A symlink has no busy retry: it fails with EIO, as a busy put of its
+/// target did before.
+#[test]
+fn a_busy_manifest_page_put_of_a_symlink_leaves_no_entry() {
+    let _dog = watchdog();
+    let r = rig_with(|t| t.pack_objects = 64);
+    let target = "a/target/of/the/symlink";
+    slicefs_cli::content::put_all(r.fs.content(), target.as_bytes()).expect("the put of the target before the disk is held");
+    let (made, took) = with_slow_disk(&r, || {
+        fill_to_the_cap(&r.fs);
+        let t0 = r.manual.now();
+        let _op = r.fs.gate_shared();
+        let made = h::handle_symlink(&r.fs, 1, "l", target, 501, 20);
+        (made, r.manual.now() - t0)
+    });
+    assert!(took >= STORE_WAIT, "the seam did not reach the page put: the symlink waited only {took:?} on the clock");
+    assert!(matches!(made, EntryResult::Error(libc::EIO)), "a busy page put did not fail the symlink with EIO: {made:?}");
+    let _op = r.fs.gate_shared();
+    assert!(matches!(h::handle_lookup(&r.fs, 1, "l"), EntryResult::Error(libc::ENOENT)), "the failed symlink left an entry");
+    // The store is free: the same symlink is made (no EEXIST) and reads back.
+    let ino = match h::handle_symlink(&r.fs, 1, "l", target, 501, 20) {
+        EntryResult::Ok(ino, _) => ino,
+        EntryResult::Error(e) => panic!("the symlink after the store was free: errno {e}"),
+    };
+    match h::handle_readlink(&r.fs, ino) {
+        DataResult::Ok(d) => assert_eq!(d, target.as_bytes()),
+        DataResult::Error(e) => panic!("readlink: errno {e}"),
+    }
 }
 
 // ── The park: a busy write does not keep its thread (Phase 44, CORR-04) ─────
