@@ -638,12 +638,14 @@ fn a_commit_on_a_busy_store_waits_in_retry_busy_while_uploads_end() {
     create(&r.fs, "dirty", 0);
     let retries_before = r.fs.store_busy_retries();
     let stop = AtomicBool::new(false);
+    // Set by the disk script after its last event, while it is still tracked.
+    let done = AtomicBool::new(false);
     let (got, at) = thread::scope(|s| {
         let helpers = slow_disk(&r, s, &stop);
         let _end = FreeDisk(&r, &stop);
         let start = r.manual.now();
         let (tracked, is_tracked) = mpsc::channel();
-        let (stop, r) = (&stop, &r);
+        let (stop, r, done) = (&stop, &r, &done);
         let script = s.spawn(move || {
             let _track = r.manual.track("the disk script of the commit test");
             tracked.send(()).unwrap();
@@ -654,6 +656,8 @@ fn a_commit_on_a_busy_store_waits_in_retry_busy_while_uploads_end() {
             r.mem.hold_writes(false);
             // An event: the channel disconnects when both helpers have ended.
             for () in helpers.iter() {}
+            // Still a tracked loop: the clock cannot move before this store.
+            done.store(true, Ordering::SeqCst);
         });
         is_tracked.recv().expect("the script ended before it was tracked");
         // The fill waits one slot wait on the clock: it runs in `drive` too.
@@ -662,7 +666,15 @@ fn a_commit_on_a_busy_store_waits_in_retry_busy_while_uploads_end() {
             retry_busy(&r.fs, "commit", || r.fs.meta().commit(), Result::is_err)
         });
         let at = r.manual.now() - start;
-        r.manual.advance_until(STEP, LIMIT, || script.is_finished());
+        // Not `is_finished` alone: after its track ends, the script still
+        // exits in real time, which the clock does not see.
+        r.manual.advance_until(STEP, LIMIT, || done.load(Ordering::SeqCst) || script.is_finished());
+        let t = Instant::now();
+        while !script.is_finished() {
+            assert!(t.elapsed() < HELD_WAIT, "the disk script did not end");
+            // real time: event poll: the exit of the script thread (no event)
+            thread::sleep(Duration::from_millis(1));
+        }
         script.join().expect("the disk script");
         (got, at)
     });

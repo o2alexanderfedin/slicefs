@@ -146,14 +146,16 @@ impl Rig {
 /// clock sleeps to each time (absolute virtual time) and runs its event. The
 /// clock does not pass an event time before the event ran. It returns when
 /// the thread has its track.
-fn script(rig: &Rig, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> JoinHandle<()> {
+fn script(rig: &Rig, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> Script {
     script_on(&rig.manual, events)
 }
 
 /// `script` on `manual`.
-fn script_on(manual: &Arc<ManualClock>, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> JoinHandle<()> {
+fn script_on(manual: &Arc<ManualClock>, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> Script {
     let clock: Arc<dyn Clock> = manual.clone();
     let (ready_tx, ready) = channel();
+    let done = Arc::new(AtomicBool::new(false));
+    let set = Arc::clone(&done);
     let h = std::thread::Builder::new()
         .name("the script of the test".to_string())
         .spawn(move || {
@@ -166,10 +168,37 @@ fn script_on(manual: &Arc<ManualClock>, events: Vec<(Duration, Box<dyn FnOnce() 
                 }
                 event();
             }
+            // Still a tracked loop: the clock cannot move before this store.
+            set.store(true, Ordering::SeqCst);
         })
         .unwrap();
     rt::within(&ready).expect("the script has its track on the clock");
-    h
+    Script { done, h }
+}
+
+/// The thread of a script.
+struct Script {
+    /// Set after the last event, before the track of the thread ends.
+    done: Arc<AtomicBool>,
+    h: JoinHandle<()>,
+}
+
+impl Script {
+    /// True when the last event ran, or when the thread ended (also by a
+    /// panic). A condition of `advance_until` must not be `is_finished`
+    /// alone: after its track ends, the thread still exits in real time,
+    /// which the clock does not see, so the clock could run to the limit
+    /// before `is_finished` is true.
+    fn ended(&self) -> bool {
+        self.done.load(Ordering::SeqCst) || self.h.is_finished()
+    }
+
+    /// Wait for the exit of the thread (real time, after `ended`); a panic
+    /// of the script fails the test.
+    fn join(self) {
+        rt::until("the script thread ended", || self.h.is_finished());
+        self.h.join().expect("the script ended with no panic");
+    }
 }
 
 /// A bump of the progress count at each round: 59 s, 118 s, ... 295 s.
@@ -230,10 +259,10 @@ fn last_round() -> Duration {
     ROUND * ROUNDS
 }
 
-/// Move the clock until `h` has ended (a script after its last event).
-fn finish(rig: &Rig, h: JoinHandle<()>) {
-    rig.manual.advance_until(STEP, ROUND * (ROUNDS + 1), || h.is_finished());
-    h.join().expect("the script ended with no panic");
+/// Move the clock until `h` has run its last event, then wait for its end.
+fn finish(rig: &Rig, h: Script) {
+    rig.manual.advance_until(STEP, ROUND * (ROUNDS + 1), || h.ended());
+    h.join();
 }
 
 /// True when `at` is in `[from + LIMIT, from + LIMIT + STEP]`.
@@ -1259,7 +1288,7 @@ fn e2e_a_step_waiter_on_a_mount_with_a_40_s_upload_gets_no_eio_and_reads_back() 
     let waiter = seeded(3, CHUNK);
     let got = m.manual.drive(STEP, 2 * LIMIT, || fs.test_write(other, 2 * CHUNK as u64, &waiter));
     let at = m.manual.now();
-    m.manual.advance_until(STEP, 2 * LIMIT, || script.is_finished());
+    m.manual.advance_until(STEP, 2 * LIMIT, || script.ended());
     let mut held = None;
     m.manual.advance_until(STEP, LIMIT, || {
         held = held.take().or_else(|| result.try_recv().ok());
@@ -1375,7 +1404,7 @@ fn slow_round(manual: &ManualClock, slow: &SlowBackend, fs: &SliceFsFilesystem, 
 /// 118 s (past the old 60 s busy window), the disk is free at 150 s.
 const FREE_AT: Duration = Duration::from_secs(150);
 
-fn slow_script(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers) -> JoinHandle<()> {
+fn slow_script(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers) -> Script {
     let round = |n: u64| -> (Duration, Box<dyn FnOnce() + Send>) {
         let (manual, slow, fs) = (Arc::clone(&m.manual), Arc::clone(&m.slow), Arc::clone(fs));
         (ROUND * n as u32, Box::new(move || slow_round(&manual, &slow, &fs, 100 + n)))
@@ -1402,7 +1431,7 @@ fn e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back() {
     let retries = fs.store_busy_retries();
     let r = m.manual.drive(STEP, 4 * LIMIT, || crate::handlers::handle_flush(&fs, ino, fh));
     let at = m.manual.now();
-    m.manual.advance_until(STEP, 4 * LIMIT, || script.is_finished());
+    m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
     let met_busy = fs.store_busy_retries() > retries;
     let released = fs.test_release(ino, fh);
     drop(fs);
@@ -1454,7 +1483,7 @@ fn e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back() {
         got = got.take().or_else(|| reply.try_recv().ok());
         got.is_some()
     });
-    m.manual.advance_until(STEP, 4 * LIMIT, || script.is_finished());
+    m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
     m.manual.advance_until(STEP, LIMIT, || park.is_empty());
     let drained = park.close_and_drain(LIMIT);
     drop(park);

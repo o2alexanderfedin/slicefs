@@ -226,9 +226,11 @@ impl Drop for Disk {
 /// clock sleeps to each time (absolute virtual time) and runs its event. The
 /// clock does not pass an event time before the event ran. It returns when
 /// the thread has its track.
-fn script(rig: &Rig, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> JoinHandle<()> {
+fn script(rig: &Rig, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> Script {
     let clock = rig.fs.clock();
     let (ready_tx, ready) = mpsc::channel();
+    let done = Arc::new(AtomicBool::new(false));
+    let set = Arc::clone(&done);
     let h = thread::spawn(move || {
         let _track = clock.track("the script of patient_waits");
         ready_tx.send(()).ok();
@@ -239,14 +241,24 @@ fn script(rig: &Rig, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> JoinH
             }
             event();
         }
+        // Still a tracked loop: the clock cannot move before this store.
+        set.store(true, Ordering::SeqCst);
     });
     recv(&ready, "the script has its track on the clock");
-    h
+    (done, h)
 }
 
-/// Move the clock until the script has ended.
-fn finish(rig: &Rig, h: JoinHandle<()>) {
-    rig.manual.advance_until(STEP, 3 * LIMIT, || h.is_finished());
+/// The thread of a script, and its flag that is set after the last event,
+/// before the track of the thread ends.
+type Script = (Arc<AtomicBool>, JoinHandle<()>);
+
+/// Move the clock until the script has run its last event, then wait for
+/// its end. Not `is_finished` alone as the condition: after its track ends,
+/// the thread still exits in real time, which the clock does not see, so the
+/// clock could run to the limit before `is_finished` is true.
+fn finish(rig: &Rig, (done, h): Script) {
+    rig.manual.advance_until(STEP, 3 * LIMIT, || done.load(Ordering::SeqCst) || h.is_finished());
+    until("the script thread ended", || h.is_finished());
     h.join().expect("the script ended with no panic");
 }
 
@@ -302,7 +314,7 @@ fn upload_round(r: &Rig, seed: u64) {
 /// The disk script of the busy tests: a round of real uploads at 50 s and
 /// at 100 s (past the old 60 s busy window and 120 s request limit with
 /// no 60 s gap), then the disk is free at 130 s.
-fn busy_script(r: &Arc<Rig>, disk: Disk) -> JoinHandle<()> {
+fn busy_script(r: &Arc<Rig>, disk: Disk) -> Script {
     let (a, b) = (Arc::clone(r), Arc::clone(r));
     let mut disk = disk;
     script(
