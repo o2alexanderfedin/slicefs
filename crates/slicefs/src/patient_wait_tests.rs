@@ -23,7 +23,11 @@ use metadata::store_io::StoreIo;
 use storage_engine::{BusySnapshot, Clock, LoopTrack, ManualClock};
 use tempfile::TempDir;
 
-use crate::filesystem::SliceFsFilesystem;
+use crate::filesystem::{mark_store_busy_for_test, SliceFsFilesystem};
+use crate::handlers::{busy_retrying, handle_write_retrying, EmptyResult, WriteResult};
+use crate::pool::{self, Progress};
+use crate::request::RequestScope;
+use crate::retry::{retry_or_park, RetryPark, PAUSE_MAX, PAUSE_MIN};
 
 /// The no-progress limit of every wait: the default `mount.stall_limit`.
 const LIMIT: Duration = crate::config::STALL_LIMIT_DEFAULT;
@@ -42,12 +46,19 @@ const CHUNK: usize = 64 << 10;
 #[cfg(test)]
 mod rt {
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// The bound of a wait for an event that comes at once in a passing run.
     pub(super) const EVENT: Duration = Duration::from_secs(10);
     /// The bound of a hold in a hook: longer than any test of this file.
     const HOLD: Duration = Duration::from_secs(120);
+
+    /// `f`, and the real time that it took (printed by a test).
+    pub(super) fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+        let start = Instant::now();
+        let out = f();
+        (out, start.elapsed())
+    }
 
     /// The next message of `rx`, or an error after `EVENT`. The caller
     /// asserts on the result.
@@ -340,4 +351,276 @@ fn w01_a_step_waiter_waits_through_five_rounds_of_store_progress() {
     );
     assert_eq!(delta, BusySnapshot { step_wait: before.step_wait + 1, ..before }, "one stall exit with no scope counts one step_wait");
     assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+}
+
+// ── Helpers of the busy retries and the park ─────────────────────────────────
+
+/// An attempt that meets a busy store (EIO with the busy mark).
+fn busy_empty() -> EmptyResult {
+    mark_store_busy_for_test();
+    EmptyResult::Error(libc::EIO)
+}
+
+/// `busy_empty` for a write.
+fn busy_write() -> WriteResult {
+    mark_store_busy_for_test();
+    WriteResult::Error(libc::EIO)
+}
+
+/// The `done` of a parked request: it sends the result and the time of the
+/// clock when it ran.
+fn reply<R: Send + 'static>(rig: &Rig) -> (Box<dyn FnOnce(R) + Send>, Receiver<(R, Duration)>) {
+    let (tx, rx) = channel();
+    let clock = rig.fs.clock();
+    (Box::new(move |r| tx.send((r, clock.now())).unwrap_or(())), rx)
+}
+
+/// Move the clock until `rx` has a message; the message.
+fn await_reply<T>(rig: &Rig, rx: &Receiver<T>, limit: Duration) -> T {
+    let mut got = None;
+    rig.manual.advance_until(STEP, limit, || {
+        got = got.take().or_else(|| rx.try_recv().ok());
+        got.is_some()
+    });
+    got.unwrap()
+}
+
+/// A park on the clock of `rig` with a byte bound of `max_bytes`.
+fn small_park(rig: &Rig, max_bytes: usize) -> RetryPark {
+    let fs = &rig.fs;
+    RetryPark::with_limits(Arc::new(Progress::default()), fs.clock(), PAUSE_MIN, PAUSE_MAX, max_bytes, fs.busy_counters()).unwrap()
+}
+
+/// A parked request of 1024 bytes (inode 1, no scope) whose retry attempt
+/// stays in flight until `filler.end` is set: the park then holds its bytes
+/// and the request cannot give up. It returns when that attempt runs.
+struct Filler {
+    end: Arc<AtomicBool>,
+    reply: Receiver<(EmptyResult, Duration)>,
+}
+
+impl Filler {
+    fn start(rig: &Rig, park: &RetryPark) -> Filler {
+        let (end, running) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (e, r, clock) = (Arc::clone(&end), Arc::clone(&running), rig.fs.clock());
+        let (done, reply) = reply(rig);
+        retry_or_park(&rig.fs, park, "write", 1, 1024, busy_empty, move || {
+            Box::new(move || {
+                r.store(true, Ordering::SeqCst);
+                while !e.load(Ordering::SeqCst) {
+                    clock.sleep(STEP);
+                }
+                EmptyResult::Ok
+            })
+        }, done);
+        // The first retry is due `PAUSE_MIN` after the park.
+        rig.manual.advance_until(PAUSE_MIN, LIMIT, || running.load(Ordering::SeqCst));
+        Filler { end, reply }
+    }
+
+    /// End the attempt in flight; its result.
+    fn finish(self, rig: &Rig) -> EmptyResult {
+        self.end.store(true, Ordering::SeqCst);
+        await_reply(rig, &self.reply, LIMIT).0
+    }
+}
+
+/// Close the park and run its items to their end, with the clock moved.
+fn drain(rig: &Rig, park: &RetryPark) {
+    let r = rig.manual.drive(STEP, 2 * LIMIT, || park.close_and_drain(2 * LIMIT));
+    assert_eq!(r, Ok(()), "the park drained");
+}
+
+// ── WAIT-02: the request deadline, the gate, the park ───────────────────────
+
+/// WAIT-02, criterion 2: `w01_a_step_waiter_waits_through_five_rounds_of_store_progress`
+/// inside a request scope of `LIMIT` (the request length of Planning
+/// decision 2). The deadline slides while the store makes progress; at the
+/// end the deadline and the stall limit are at the same time, and the
+/// deadline wins: one `request_deadline`, no `step_wait`. On the base: EIO
+/// at 15 s.
+#[test]
+#[ignore = "red until 69-03: WAIT-02 request deadline"]
+fn w02_a_step_waiter_in_a_request_waits_through_five_rounds() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let before = rig.counters();
+    let script = script(&rig, rounds(&rig));
+    let waiter = seeded(3, CHUNK);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, last_round() + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        fs.test_write(held.other, 2 * CHUNK as u64, &waiter)
+    });
+    let at = rig.manual.now();
+    let delta = rig.counters();
+    finish(&rig, script);
+    let holder = held.join(&rig);
+    assert_eq!(r, Err(libc::EIO), "the waiter got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, last_round()),
+        "the waiter got EIO at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(
+        delta,
+        BusySnapshot { request_deadline: before.request_deadline + 1, ..before },
+        "in a scope the deadline wins the tie: one request_deadline, no step_wait"
+    );
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+}
+
+/// WAIT-02, criterion 2: a request waits for the commit gate, which another
+/// thread holds exclusive. While the store makes progress (5 rounds of
+/// 59 s) the wait goes on; it ends with EIO `LIMIT` after the last progress
+/// and counts one `gate_deadline`. On the base: EIO at the fixed request
+/// deadline (60 s from the start). It prints the real time of the wait
+/// (research assumption A8: the 1-10 ms poll of the gate wait).
+#[test]
+#[ignore = "red until 69-03: WAIT-02 gate"]
+fn w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last() {
+    let rig = rig();
+    let before = rig.counters();
+    // The holder of the gate is not tracked: it blocks on a std channel.
+    let (held_tx, held_rx) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    let fs = Arc::clone(&rig.fs);
+    let holder = std::thread::spawn(move || {
+        let _x = fs.gate_exclusive();
+        held_tx.send(()).ok();
+        rt::hold(&go_rx);
+    });
+    rt::within(&held_rx).expect("the gate is held exclusive");
+    let script = script(&rig, rounds(&rig));
+    let fs = Arc::clone(&rig.fs);
+    let (r, wall) = rt::timed(|| {
+        rig.manual.drive(STEP, last_round() + 2 * LIMIT, || {
+            let _scope = RequestScope::enter(fs.clock(), LIMIT);
+            fs.gate_shared_bounded().map(|_| ())
+        })
+    });
+    let at = rig.manual.now();
+    let delta = rig.counters();
+    eprintln!("the gate wait took {wall:?} of real time for {at:?} of the clock");
+    finish(&rig, script);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    let free = rig.fs.gate_shared_bounded().map(|_| ());
+    assert_eq!(r, Err(libc::EIO), "the gate wait got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, last_round()),
+        "the gate wait got EIO at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(delta, BusySnapshot { gate_deadline: before.gate_deadline + 1, ..before }, "one gate_deadline, no other count");
+    assert_eq!(free, Ok(()), "no scope, the gate is free");
+}
+
+/// WAIT-02, criterion 2: the park is full (a filler of 1024 bytes in a park
+/// of 1024 bytes), so a parked request of 512 bytes waits for space, in a
+/// request scope. While the store makes progress the wait goes on; it gives
+/// up `LIMIT` after the last progress and counts one `parked_queue_space`.
+/// On the base: give-up at the request deadline, 60 s from the start.
+#[test]
+#[ignore = "red until 69-05: WAIT-02 park space"]
+fn w02_a_write_that_waits_for_park_space_waits_through_five_rounds() {
+    let rig = rig();
+    let park = small_park(&rig, 1024);
+    let filler = Filler::start(&rig, &park);
+    let before = rig.counters();
+    let script = script(&rig, rounds(&rig));
+    let (done, reply) = reply::<EmptyResult>(&rig);
+    let fs = Arc::clone(&rig.fs);
+    rig.manual.drive(STEP, last_round() + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        retry_or_park(&fs, &park, "write", 2, 512, busy_empty, || Box::new(busy_empty), done);
+    });
+    let got = reply.try_recv();
+    let delta = rig.counters();
+    finish(&rig, script);
+    let filled = filler.finish(&rig);
+    drain(&rig, &park);
+    let (r, at) = got.expect("the request that waits for space has its reply when retry_or_park returns");
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the request got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, last_round()),
+        "the request gave up at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(delta, BusySnapshot { parked_queue_space: before.parked_queue_space + 1, ..before }, "one parked_queue_space");
+    assert!(matches!(filled, EmptyResult::Ok), "the filler ends well: {filled:?}");
+}
+
+/// WAIT-02, criterion 2: a parked request (no scope) whose store stays busy
+/// while it makes progress (5 rounds of 59 s). It gives up `LIMIT` after the
+/// last progress and counts one `busy_limit`. On the base: EIO 60 s after
+/// the first attempt.
+#[test]
+#[ignore = "red until 69-05: WAIT-02 parked item"]
+fn w02_a_parked_write_waits_through_five_rounds_of_store_progress() {
+    let rig = rig();
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &rig.fs).unwrap();
+    let before = rig.counters();
+    let script = script(&rig, rounds(&rig));
+    let (done, reply) = reply::<EmptyResult>(&rig);
+    retry_or_park(&rig.fs, &park, "flush", 3, 0, busy_empty, || Box::new(busy_empty), done);
+    let (r, at) = await_reply(&rig, &reply, last_round() + 2 * LIMIT);
+    let delta = rig.counters();
+    finish(&rig, script);
+    drain(&rig, &park);
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the parked request got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, last_round()),
+        "the parked request gave up at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(delta, BusySnapshot { busy_limit: before.busy_limit + 1, ..before }, "one busy_limit");
+}
+
+// ── WAIT-03: the blocking busy-retry ─────────────────────────────────────────
+
+/// WAIT-03, criterion 3: the blocking retry of a write (no scope) whose
+/// store stays busy while it makes progress (5 rounds of 59 s). It ends with
+/// EIO `LIMIT` after the last progress and counts one `busy_limit`. On the
+/// base: EIO 60 s after the first attempt.
+#[test]
+#[ignore = "red until 69-04: WAIT-03"]
+fn w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress() {
+    let rig = rig();
+    let before = rig.counters();
+    let script = script(&rig, rounds(&rig));
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, last_round() + 2 * LIMIT, || handle_write_retrying(&fs, busy_write));
+    let at = rig.manual.now();
+    let delta = rig.counters();
+    finish(&rig, script);
+    assert!(matches!(r, WriteResult::Error(libc::EIO)), "the retry got {r:?} at {at:?}");
+    assert!(
+        at_limit(at, last_round()),
+        "the retry ended at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(delta, BusySnapshot { busy_limit: before.busy_limit + 1, ..before }, "one busy_limit");
+}
+
+/// WAIT-03, criterion 3: a busy retry on a thread of the request pool ticks
+/// the pool watchdog once for each change of the store progress (3 changes
+/// at 10, 20 and 30 s), and ends `LIMIT` after the last one. On the base:
+/// no tick, and the end at 60 s.
+#[test]
+#[ignore = "red until 69-04: WAIT-03 pool tick"]
+fn w03_each_progress_step_of_a_busy_retry_ticks_the_pool_watchdog() {
+    let rig = rig();
+    let last = Duration::from_secs(30);
+    let events = [10, 20, 30].into_iter().map(|t| (Duration::from_secs(t), rig.bumper())).collect();
+    let script = script(&rig, events);
+    let pp = Arc::new(Progress::default());
+    let fs = Arc::clone(&rig.fs);
+    let r = pool::with_current_progress(&pp, || rig.manual.drive(STEP, last + 2 * LIMIT, || busy_retrying(&fs, "flush", busy_empty)));
+    let at = rig.manual.now();
+    let ticks = pp.read().0;
+    finish(&rig, script);
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the retry got {r:?} at {at:?}");
+    assert!(at_limit(at, last), "the retry ended at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {last:?}");
+    assert_eq!(ticks, 3, "one pool tick for each change of the store progress");
 }
