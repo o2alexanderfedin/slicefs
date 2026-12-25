@@ -52,7 +52,7 @@ To start, read the [user guide](docs/user/README.md). The [quick start](docs/use
   See [Stability](docs/design/store-format.md#stability). This build reads and
   writes stores of format 11 only. For an older store, see
   [docs/user/upgrade.md](docs/user/upgrade.md).
-- The newest release is v2.8.1. See [Releases](#releases).
+- The newest release is v2.9.1. See [Releases](#releases).
 - To install a release, see [docs/user/install.md](docs/user/install.md).
 - A write or a truncate in a mount cannot make a file larger than 1 TiB.
   `slicefs seed` has no such limit.
@@ -263,8 +263,8 @@ scripts/docker-linux-test/run.sh pjdfstest   # POSIX conformance
 
 ## Releases
 
-The newest release is v2.8.1. Its files are on the
-[release page](https://github.com/o2alexanderfedin/slicefs/releases/tag/v2.8.1).
+The newest release is v2.9.1. Its files are on the
+[release page](https://github.com/o2alexanderfedin/slicefs/releases/tag/v2.9.1).
 Release v2.6.0 was the first published release with binaries.
 You can also build from source (see [Build](#build)).
 

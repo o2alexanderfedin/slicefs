@@ -850,8 +850,10 @@ fn apply_in_order(a: &mut Apply<'_>, ops: mpsc::Receiver<Op>, done: mpsc::Receiv
                 applied.fetch_add(1, Ordering::Release);
                 let _ = slots.recv();
                 meta.size = size;
+                // The manifest page before the entry (#830).
+                let digest = a.meta.prepare_manifest(&[content])?;
                 let ino = a.create(parent, &name, &meta)?;
-                a.meta.set_manifest(ino, &[content])?;
+                a.meta.set_manifest_digest(ino, digest)?;
                 a.stats.files += 1;
                 if let Some(f) = a.after_file {
                     f();
@@ -861,8 +863,10 @@ fn apply_in_order(a: &mut Apply<'_>, ops: mpsc::Receiver<Op>, done: mpsc::Receiv
             Op::Symlink { name, mut meta, target, key } => {
                 let content = content::put_all(a.cs, &target)?;
                 meta.size = target.len() as u64;
+                // The manifest page before the entry (#830).
+                let digest = a.meta.prepare_manifest(&[content])?;
                 let ino = a.create(parent, &name, &meta)?;
-                a.meta.set_manifest(ino, &[content])?;
+                a.meta.set_manifest_digest(ino, digest)?;
                 a.stats.symlinks += 1;
                 a.remember(key, ino)?;
             }
