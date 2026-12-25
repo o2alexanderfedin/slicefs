@@ -1500,15 +1500,17 @@ mod tests {
     }
 
     /// `destroy` runs every parked request to its end before it returns: the
-    /// reply of a flush that was parked is sent by then.
+    /// reply of a flush that was parked is sent by then. `destroy` sets the
+    /// stop flag first (Phase 69), so the parked flush gets one last attempt
+    /// at once; here the store is busy until the stop, so that last attempt
+    /// completes (an attempt that succeeds after a stop is not lost).
     #[test]
     fn destroy_drains_the_park() {
         let dir = TempDir::new().unwrap();
         let fs = make_fs(&dir);
         let mut mfs = MountedFs::new(Arc::clone(&fs), None);
         let (tx, rx) = std::sync::mpsc::channel();
-        let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let t2 = Arc::clone(&tries);
+        let stop = fs.stop_flag();
         retry_or_park(
             &fs,
             &mfs.park,
@@ -1521,16 +1523,17 @@ mod tests {
             },
             move || {
                 Box::new(move || {
-                    if t2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                    if stop.is_set() {
+                        EmptyResult::Ok
+                    } else {
                         crate::filesystem::mark_store_busy_for_test();
                         EmptyResult::Error(libc::EIO)
-                    } else {
-                        EmptyResult::Ok
                     }
                 })
             },
             move |r| tx.send(r).unwrap(),
         );
+        assert!(rx.try_recv().is_err(), "the flush is parked: no reply before destroy");
         Filesystem::destroy(&mut mfs);
         assert!(matches!(rx.try_recv(), Ok(EmptyResult::Ok)), "the parked flush was finished by destroy");
         assert!(mfs.park.is_empty());
