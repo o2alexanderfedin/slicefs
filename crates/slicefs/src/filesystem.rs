@@ -280,9 +280,10 @@ const STEP_TRIES: usize = 16;
 /// chunk store was busy (a wait of `STORE_WAIT` 10 s for a slow seal or
 /// background sync ended with a busy error, issue #170), then EIO. A new
 /// attempt starts only before this time has passed since the first one. The
-/// retry window is also cut by the deadline of the request
-/// (`request::REQUEST_MAX`, 120 s from the start of the job), which is the
-/// bound that `pool::SUBMIT_WAIT` relies on.
+/// retry window is also cut by the deadline of the request (`stall_limit`
+/// after the start of the job, moved on by each progress of the store that a
+/// wait of the job sees), which is the bound that `pool::SUBMIT_WAIT` relies
+/// on.
 pub const STORE_BUSY_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// Unlocked attempts of the rebase step of a write over the dirty limit. If

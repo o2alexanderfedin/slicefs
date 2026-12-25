@@ -1065,7 +1065,7 @@ mod tests {
     // ── retry_or_park with a file system ────────────────────────────────────
 
     use crate::filesystem::mark_store_busy_for_test;
-    use crate::request::{self, RequestScope, REQUEST_MAX};
+    use crate::request::{self, RequestScope};
     use metadata::store::DictMetadataStore;
     use metadata::store_io::StoreIo;
     use metadata::wal::{create_wal, WalConfig};
@@ -1086,7 +1086,7 @@ mod tests {
         let fs = make_fs(&dir);
         let park = Arc::new(park0(1 << 20));
         let (tx, rx) = mpsc::channel();
-        let _scope = RequestScope::enter(fs.clock(), REQUEST_MAX);
+        let _scope = RequestScope::enter(fs.clock(), fs.stall_limit());
         let want = request::deadline();
         assert!(want.is_some());
         // Hold the retry thread's first attempt: it ends busy until `open`.

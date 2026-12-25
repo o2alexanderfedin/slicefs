@@ -39,11 +39,15 @@ pub const DEFAULT_WORKERS_MAX_MACOS: usize = 4;
 ///
 /// Progress is any of these (see [`Progress`]): a job ends; a store put or
 /// read on a worker; a step wait that saw the step move; a `flush_wal` in
-/// flight (`uninterruptible`). A slow daemon that still moves does not
-/// abort. This value is not raised: one request ends by itself within
-/// `request::REQUEST_MAX` 120 s + one store wait of 10 s (`STORE_WAIT`) + the
-/// 0.2 s throttle wait = 130.2 s, plus its store work and its `flush_wal`,
-/// which count as progress. The margin to this limit is 69.8 s.
+/// flight (`uninterruptible`); a wait of a request that saw the store
+/// progress. A slow daemon that still moves does not abort. This value is not
+/// raised: one job with no progress ends by itself within `stall_limit` (its
+/// request deadline, which slides only while the store makes progress, and
+/// each such progress ticks this watchdog) + one store wait of 10 s
+/// (`STORE_WAIT`) + the 0.2 s throttle wait = 70.2 s with the default
+/// `stall_limit` of 60 s, plus its store work and its `flush_wal`, which count
+/// as progress. `check_stall_limit` keeps this value above 3 x
+/// `stall_limit`.
 pub const SUBMIT_WAIT: Duration = Duration::from_secs(200);
 
 /// The longest time that the drain at unmount waits for the workers with no

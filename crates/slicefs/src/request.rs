@@ -1,14 +1,19 @@
-//! One total time for each request job (Phase 44, CORR-03).
+//! One deadline for each request job (Phase 44, CORR-03; sliding since
+//! Phase 69).
 //!
 //! A request job runs inside one [`RequestScope`] that holds one deadline,
-//! [`REQUEST_MAX`] after the job starts. The waits of the request read it:
-//! the wait for a step in flight (`CellGuard::wait_step`), the retries after
-//! a busy store (`handlers::busy_retrying`, `handle_write_retrying`) and the
-//! wait for the commit gate (`SliceFsFilesystem::gate_shared_bounded`). At
-//! the deadline each of them ends the request with EIO. Because the clock
-//! starts once and does not restart for a second wait, the sum of the waits
-//! of one request has a known upper bound, and the 200 s limits of the
-//! request pool (`pool::SUBMIT_WAIT`, `pool::DRAIN_WAIT`) stay above it.
+//! `stall_limit` (`mount.stall_limit`, default 60 s) after the job starts.
+//! The waits of the request read it: the wait for a step in flight
+//! (`CellGuard::wait_step`), the retries after a busy store
+//! (`handlers::busy_retrying`, `handle_write_retrying`) and the wait for the
+//! commit gate (`SliceFsFilesystem::gate_shared_bounded`). The deadline
+//! slides: each change of the store progress (or of the waited step) that a
+//! wait of the request sees ([`Patience::check`]) moves it to `stall_limit`
+//! after that time ([`Deadline::extend`]). So a request ends with EIO at its
+//! deadline only after `stall_limit` with no progress. The bound of the
+//! request pool (`pool::SUBMIT_WAIT`, `pool::DRAIN_WAIT`) holds because each
+//! wait of a job ends at most `stall_limit` after the last progress it saw,
+//! and each progress that a wait sees ticks the pool watchdog.
 //!
 //! Code that runs with no scope (the test harness, the flusher, the commit
 //! timer) has no deadline here and behaves as before.
@@ -16,11 +21,13 @@
 //! The deadline is a time on the clock of the mount (Phase 45, VT-01:
 //! `SliceFsFilesystem::clock`), and it carries that clock ([`Deadline`]). A
 //! deadline that a request thread reads and another thread enters (the retry
-//! thread of a parked request) is so read on the same clock. With a clock
-//! that a test moves, the deadline passes when the test moves the clock, and
-//! the pauses of a request wait on that clock ([`pause`]).
+//! thread of a parked request) is so read on the same clock, and the two
+//! share one time. With a clock that a test moves, the deadline passes when
+//! the test moves the clock, and the pauses of a request wait on that clock
+//! ([`pause`]).
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,29 +36,47 @@ use storage_engine::{Clock, Stall, StopFlag};
 
 use crate::content::Content;
 
-/// The most time one request job runs, counted from its start.
-pub const REQUEST_MAX: Duration = Duration::from_secs(120);
-
 /// The deadline of a request: a time on a clock, with that clock. All reads
 /// of the time for a deadline are on its own clock.
+///
+/// The deadline slides (Phase 69): [`Deadline::extend`] moves it to `now +
+/// limit` when a wait of the request sees progress of the store. The time
+/// is shared: every clone (the request thread, a park item, the retry
+/// thread) sees one time, and an `extend` on any clone moves it for all.
+/// `extend` acts on the deadline of the current scope only. A nested scope
+/// that keeps an earlier outer deadline (`RequestScope::enter_until`) holds
+/// that outer deadline itself, so an `extend` in it moves the outer one; a
+/// later inner deadline that was dropped is not extended. Production has no
+/// nested scope (the pool job of `MountedFs::run` and `write_job` are two
+/// separate paths); only tests nest.
 #[derive(Clone)]
 pub struct Deadline {
     clock: Arc<dyn Clock>,
-    at: Duration,
+    /// The time of the deadline on `clock`, in nanoseconds. It only goes up.
+    at: Arc<AtomicU64>,
+    /// The length that `extend` gives: zero for a deadline at a fixed time.
+    limit: Duration,
+}
+
+/// `d` in nanoseconds, `None` when it does not fit in a `u64` (more than
+/// 584 years).
+fn nanos(d: Duration) -> Option<u64> {
+    u64::try_from(d.as_nanos()).ok()
 }
 
 impl Deadline {
     /// The deadline `limit` from now on `clock` (`None`: too far for the
-    /// clock, no limit).
+    /// clock, no limit). Each `extend` moves it to `limit` after that time.
     pub fn after(clock: Arc<dyn Clock>, limit: Duration) -> Option<Deadline> {
-        let at = clock.now().checked_add(limit)?;
-        Some(Deadline { clock, at })
+        let at = nanos(clock.now().checked_add(limit)?)?;
+        Some(Deadline { clock, at: Arc::new(AtomicU64::new(at)), limit })
     }
 
-    /// The deadline at the time `at` of `clock` (a test builds a deadline that
-    /// has passed with `at` zero).
+    /// The deadline at the time `at` of `clock`, with no length: an `extend`
+    /// does not move it (a test builds a deadline that has passed with `at`
+    /// zero, and it stays passed).
     pub fn at(clock: Arc<dyn Clock>, at: Duration) -> Deadline {
-        Deadline { clock, at }
+        Deadline { clock, at: Arc::new(AtomicU64::new(nanos(at).unwrap_or(u64::MAX))), limit: Duration::ZERO }
     }
 
     /// The clock of the deadline.
@@ -61,12 +86,20 @@ impl Deadline {
 
     /// The time of the deadline on its clock.
     pub fn time(&self) -> Duration {
-        self.at
+        Duration::from_nanos(self.at.load(Ordering::Acquire))
+    }
+
+    /// Move the deadline to `limit` after `now` (a time on its clock): a
+    /// wait of the request saw progress at `now`. It never moves back, and
+    /// every clone sees the new time.
+    pub fn extend(&self, now: Duration) {
+        let to = now.checked_add(self.limit).and_then(nanos).unwrap_or(u64::MAX);
+        self.at.fetch_max(to, Ordering::AcqRel);
     }
 
     /// The time that is left to the deadline, zero after it.
     pub fn remaining(&self) -> Duration {
-        self.at.saturating_sub(self.clock.now())
+        self.time().saturating_sub(self.clock.now())
     }
 
     /// True when the deadline has passed.
@@ -82,7 +115,7 @@ impl Deadline {
     /// The earlier of two deadlines. On one clock it compares the times; on
     /// two clocks (not in a mount: a mount has one clock) the time left.
     fn earlier(self, other: Deadline) -> Deadline {
-        let first = if self.same_clock(&other) { self.at <= other.at } else { self.remaining() <= other.remaining() };
+        let first = if self.same_clock(&other) { self.time() <= other.time() } else { self.remaining() <= other.remaining() };
         if first { self } else { other }
     }
 }
@@ -90,13 +123,13 @@ impl Deadline {
 impl PartialEq for Deadline {
     /// The same time on the same clock.
     fn eq(&self, other: &Deadline) -> bool {
-        self.same_clock(other) && self.at == other.at
+        self.same_clock(other) && self.time() == other.time()
     }
 }
 
 impl std::fmt::Debug for Deadline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Deadline").field("at", &self.at).finish_non_exhaustive()
+        f.debug_struct("Deadline").field("at", &self.time()).field("limit", &self.limit).finish_non_exhaustive()
     }
 }
 
@@ -254,20 +287,29 @@ impl Patience {
 
     /// One turn of the wait, with the part of the key of the wait
     /// ([`NO_PART`] for a wait with none). In this order: `Stopped` when the
-    /// stop flag is set; a change of the key starts the time again; then
-    /// `Deadline` when the deadline has passed, `Stalled` when the key did not
-    /// change for the stall limit, else `Wait`.
+    /// stop flag is set; a change of the key starts the time again and
+    /// extends the deadline of the request ([`Deadline::extend`]: progress
+    /// of the store or of the waited step gives the whole request a new
+    /// stall limit); then `Deadline` when the deadline has passed, `Stalled`
+    /// when the key did not change for the stall limit, else `Wait`.
     pub(crate) fn check(&mut self, part: (usize, u64)) -> Verdict {
         if self.stop.is_set() {
             return Verdict::Stopped;
         }
         let count = self.content.progress();
+        let now = self.clock.now();
         if self.differs(part, count) {
             self.epoch += 1;
             crate::pool::tick();
+            // The progress gives the whole request a new stall limit. Before
+            // the read of the deadline below: a change that this check sees
+            // at the time of the deadline keeps the request alive.
+            if let Some(d) = &self.deadline {
+                d.extend(now);
+            }
         }
         (self.part, self.count) = (Some(part), count);
-        let stalled = self.stall.observe(self.epoch, self.clock.now());
+        let stalled = self.stall.observe(self.epoch, now);
         if self.deadline.as_ref().is_some_and(Deadline::passed) {
             Verdict::Deadline
         } else if stalled {
@@ -496,6 +538,82 @@ mod tests {
         });
         assert!(expired());
     }
+    // ── The sliding deadline (Plan 69-03) ────────────────────────────────────
+
+    /// A clone of a deadline shares its time: an `extend` on the clone (the
+    /// retry thread, a park item) moves the deadline of the request too.
+    #[test]
+    fn a_deadline_extend_is_seen_by_every_clone() {
+        let clock = ManualClock::new();
+        let d = Deadline::after(clock.clone(), Duration::from_secs(60)).unwrap();
+        let c = d.clone();
+        clock.advance(Duration::from_secs(30));
+        c.extend(clock.now());
+        assert_eq!(d.time(), Duration::from_secs(90), "the original sees the extend of its clone");
+        assert_eq!(c.time(), Duration::from_secs(90));
+        assert_eq!(d, c, "one time on one clock");
+    }
+
+    /// `extend` with an earlier `now` keeps the later time.
+    #[test]
+    fn a_deadline_never_moves_back() {
+        let clock = ManualClock::new();
+        let d = Deadline::after(clock.clone(), Duration::from_secs(60)).unwrap();
+        clock.advance(Duration::from_secs(30));
+        d.extend(clock.now());
+        assert_eq!(d.time(), Duration::from_secs(90));
+        d.extend(Duration::from_secs(10));
+        assert_eq!(d.time(), Duration::from_secs(90), "an earlier now does not move the deadline back");
+        d.extend(Duration::ZERO);
+        assert_eq!(d.time(), Duration::from_secs(90));
+    }
+
+    /// A deadline at a time (a test deadline that has passed) has no
+    /// length: it stays passed after an `extend`.
+    #[test]
+    fn a_passed_test_deadline_stays_passed_after_extend() {
+        let clock = ManualClock::new();
+        clock.advance(Duration::from_secs(5));
+        let d = Deadline::at(clock.clone(), Duration::ZERO);
+        assert!(d.passed());
+        d.extend(clock.now());
+        assert!(d.passed(), "a deadline with no length stays passed");
+        assert_eq!(d.remaining(), Duration::ZERO);
+    }
+
+    /// A change of the store progress that a check sees gives the deadline a
+    /// whole limit again from that time; a check with no change does not
+    /// move it.
+    #[test]
+    fn patience_extends_the_deadline_on_progress() {
+        let st = store();
+        let d = Deadline::after(st.manual.clone(), LIMIT).unwrap();
+        let mut p = Patience::start(&st.content, LIMIT, Some(d.clone()));
+        st.manual.advance(Duration::from_secs(30));
+        assert_eq!(p.check(NO_PART), Verdict::Wait);
+        assert_eq!(d.remaining(), Duration::from_secs(30), "no change: the deadline does not move");
+        st.bump(1);
+        assert_eq!(p.check(NO_PART), Verdict::Wait);
+        assert_eq!(d.remaining(), LIMIT, "a change: a whole limit from now");
+        st.manual.advance(Duration::from_secs(10));
+        assert_eq!(p.check(NO_PART), Verdict::Wait);
+        assert_eq!(d.remaining(), Duration::from_secs(50), "no change: the deadline does not move");
+    }
+
+    /// A change that a check sees when the deadline is due at that same
+    /// time moves the deadline first: the wait goes on.
+    #[test]
+    fn patience_extends_the_deadline_before_it_reads_it() {
+        let st = store();
+        let d = Deadline::after(st.manual.clone(), LIMIT).unwrap();
+        let mut p = Patience::start(&st.content, LIMIT, Some(d.clone()));
+        st.manual.advance(Duration::from_secs(50));
+        st.bump(1);
+        st.manual.advance(Duration::from_secs(10));
+        assert_eq!(p.check(NO_PART), Verdict::Wait, "the change came before the deadline");
+        assert_eq!(d.remaining(), LIMIT);
+    }
+
     // ── Patience and the cancellable pause (Plan 69-02) ──────────────────────
 
     /// The stall limit of the `Patience` tests.

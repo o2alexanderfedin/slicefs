@@ -106,15 +106,16 @@ fn seeded(seed: u64, n: usize) -> Vec<u8> {
 }
 
 /// A file system on a directory store on a manual clock, with a handle on
-/// the progress count of the store.
-struct Rig {
-    fs: Arc<SliceFsFilesystem>,
+/// the progress count of the store. (Also the rig of
+/// `fuse_callbacks::tests::a_request_ends_at_its_deadline_on_the_mount_clock`.)
+pub(crate) struct Rig {
+    pub(crate) fs: Arc<SliceFsFilesystem>,
     progress: Arc<AtomicU64>,
-    manual: Arc<ManualClock>,
+    pub(crate) manual: Arc<ManualClock>,
     _dir: TempDir,
 }
 
-fn rig() -> Rig {
+pub(crate) fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
     let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
@@ -136,7 +137,7 @@ impl Rig {
     }
 
     /// The counters of the file system now.
-    fn counters(&self) -> BusySnapshot {
+    pub(crate) fn counters(&self) -> BusySnapshot {
         self.fs.busy_counters().snapshot()
     }
 }
@@ -231,9 +232,9 @@ impl Release {
 
 /// A file whose holder write is held in the I/O phase of its stream step,
 /// and a second handle of the same file for the waiter.
-struct Held {
+pub(crate) struct Held {
     ino: u64,
-    other: u64,
+    pub(crate) other: u64,
     /// The bytes at 0 (before the hold) and of the holder at `CHUNK`.
     first: Vec<u8>,
     holder: Vec<u8>,
@@ -245,7 +246,7 @@ impl Held {
     /// Make the file, write 64 KiB, open a second handle, set the hook and
     /// start the holder write on a thread that the clock does not track (it
     /// blocks on a std channel). It returns when the step is held.
-    fn start(rig: &Rig) -> Held {
+    pub(crate) fn start(rig: &Rig) -> Held {
         let fs = &rig.fs;
         let (ino, fh) = fs.test_create(1, "held", 0o644, 0, 0, 0).unwrap();
         let first = seeded(1, CHUNK);
@@ -289,7 +290,7 @@ impl Held {
 
     /// Release the hold now (if no script did) and move the clock until the
     /// holder write ended; its result.
-    fn join(&mut self, rig: &Rig) -> Result<u32, i32> {
+    pub(crate) fn join(&mut self, rig: &Rig) -> Result<u32, i32> {
         if let Some(r) = self.release.take() {
             r.run();
         }
@@ -494,12 +495,11 @@ fn end_thread(rig: &Rig, h: &JoinHandle<()>) {
 /// deadline wins: one `request_deadline`, no `step_wait`. On the base: EIO
 /// at 15 s.
 #[test]
-#[ignore = "red until 69-03: WAIT-02 request deadline"]
 fn w02_a_step_waiter_in_a_request_waits_through_five_rounds() {
     let rig = rig();
     let mut held = Held::start(&rig);
     let before = rig.counters();
-    let script = script(&rig, rounds(&rig));
+    let script = script(&rig, step_rounds(&rig));
     let waiter = seeded(3, CHUNK);
     let fs = Arc::clone(&rig.fs);
     let r = rig.manual.drive(STEP, last_round() + 2 * LIMIT, || {
@@ -522,6 +522,54 @@ fn w02_a_step_waiter_in_a_request_waits_through_five_rounds() {
         "in a scope the deadline wins the tie: one request_deadline, no step_wait"
     );
     assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+}
+
+/// One real pack upload of the store, as an event of a script: a put of
+/// 64 KiB and a sync, which seals the open pack and uploads it. The event
+/// ends when the progress count of the store has moved.
+fn real_upload(rig: &Rig, seed: u64) -> Box<dyn FnOnce() + Send> {
+    let content = Arc::clone(rig.fs.content());
+    Box::new(move || {
+        let before = content.progress();
+        content.put(&seeded(seed, CHUNK)).expect("the put of a real upload");
+        content.sync().expect("the sync of a real upload");
+        rt::until("the real upload ended", || content.progress() != before);
+    })
+}
+
+/// The real uploads of the integration tests of WAIT-02.
+const UPLOADS: [u64; 2] = [50, 100];
+/// The holder (of the step or of the gate) lets go at this time.
+const LET_GO: Duration = Duration::from_secs(130);
+
+/// WAIT-02, integration: a step waiter inside a request scope of `LIMIT`,
+/// on a directory store. Real pack uploads end at 50 s and 100 s (past the
+/// first 60 s of the request); the holder step ends at 130 s. The request
+/// gets no EIO, and both writes read back. On the base the fixed deadline of
+/// the scope ends the wait at 60 s.
+#[test]
+fn i02_a_step_waiter_in_a_request_waits_while_real_uploads_end() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let release = held.take_release();
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> =
+        UPLOADS.iter().map(|&t| (Duration::from_secs(t), real_upload(&rig, 100 + t))).collect();
+    events.push((LET_GO, Box::new(move || release.run())));
+    let script = script(&rig, events);
+    let waiter = seeded(3, CHUNK);
+    let fs = Arc::clone(&rig.fs);
+    let r = rig.manual.drive(STEP, LET_GO + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        fs.test_write(held.other, 2 * CHUNK as u64, &waiter)
+    });
+    let at = rig.manual.now();
+    finish(&rig, script);
+    let holder = held.join(&rig);
+    let content = rig.fs.test_read(held.ino, 0, 1 << 20);
+    assert_eq!(r, Ok(CHUNK as u32), "the waiter got {r:?} at {at:?}: it must wait while real uploads end");
+    assert!(at >= LET_GO, "the waiter ended at {at:?}, before the holder let go at {LET_GO:?}");
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+    assert!(content.unwrap() == held.model(Some(&waiter)), "both writes read back");
 }
 
 /// WAIT-02, criterion 2: a request waits for the commit gate, which another

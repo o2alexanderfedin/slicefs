@@ -24,7 +24,7 @@ use fuser::{
 
 use crate::filesystem::{SliceFsFilesystem, TTL};
 use crate::pool::{Pool, DRAIN_WAIT};
-use crate::request::{RequestScope, REQUEST_MAX};
+use crate::request::RequestScope;
 use crate::retry::{retry_or_park, RetryPark};
 use crate::util::ts;
 use crate::handlers::{
@@ -95,11 +95,13 @@ impl MountedFs {
     /// (0 for most requests).
     ///
     /// The job runs in one `RequestScope` that starts when the job starts
-    /// (not when it waits in the queue): one `REQUEST_MAX` for all its waits.
+    /// (not when it waits in the queue): one deadline for all its waits
+    /// (`request_scope`).
     fn run(&self, weight: usize, job: impl FnOnce() + Send + 'static) {
-        let clock = self.fs.clock();
+        let fs = Arc::clone(&self.fs);
         let job = move || {
-            let _scope = RequestScope::enter(clock, REQUEST_MAX);
+            let _scope = request_scope(&fs);
+            drop(fs);
             job();
         };
         match &self.pool {
@@ -113,6 +115,15 @@ impl MountedFs {
             Some(pool) => pool.submit(weight, Box::new(job)),
         }
     }
+}
+
+/// The scope of one request job: one deadline, `fs.stall_limit()` after the
+/// job starts, on the clock of the mount. It ends the job only after
+/// `stall_limit` with no progress: each change of the store progress that a
+/// wait of the job sees moves it (`request::Patience`). Both entry points of
+/// a job (`MountedFs::run` and `write_job`) enter it here.
+fn request_scope(fs: &SliceFsFilesystem) -> RequestScope {
+    RequestScope::enter(fs.clock(), fs.stall_limit())
 }
 
 /// Run one handler inside one shared hold of the commit gate, and return
@@ -294,7 +305,7 @@ struct WriteReq {
 fn write_job(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, w: WriteReq, data: &[u8], reply: ReplyWrite) {
     // The deadline and the times of the slow-write line are on the clock of the mount.
     let clock = fs.clock();
-    let _scope = RequestScope::enter(Arc::clone(&clock), REQUEST_MAX);
+    let _scope = request_scope(fs);
     // The time of the first attempt: the throttle, the gate wait, the handler.
     let mut first = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     retry_or_park(
@@ -1333,55 +1344,52 @@ mod tests {
         Arc::new(SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf())))
     }
 
-    /// A file system as `make_fs` builds it, but with no write log, whose
-    /// content store runs on `clock`: the engine store is made as
-    /// `ChunkStore::open` makes it, and gets the clock before the front starts.
-    fn make_fs_on(dir: &TempDir, clock: Arc<dyn storage_engine::Clock>) -> Arc<SliceFsFilesystem> {
-        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
-        store.clock = clock;
-        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
-        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
-        Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, Some(dir.path().to_path_buf())))
-    }
-
-    /// Tracer of VT-01: the deadline of a request is a time on the clock of
-    /// the mount. Another thread holds the commit gate; a request job (one
-    /// worker: it runs on this thread) waits for the gate. The job ends with
-    /// EIO when the manual clock has passed `REQUEST_MAX`, with no real wait
-    /// of 120 s: `drive` moves the clock while the job waits on it.
+    /// Tracer of VT-01 and Phase 69: the deadline of a request job is
+    /// `fs.stall_limit()` on the clock of the mount. A request job run
+    /// through `MountedFs::run` (one worker: it runs on this thread) waits
+    /// for a step of another writer that is held with no progress. It ends
+    /// with EIO after `limit` of the manual clock, with no real wait: `drive`
+    /// moves the clock while the job waits on it. The scope and the stall
+    /// limit end at the same time and the deadline wins: one
+    /// `request_deadline`, no `step_wait`. A longer scope would end by the
+    /// stall and count `step_wait`; so the counters show the length of the
+    /// scope.
     #[test]
+    #[cfg(not(loom))]
     fn a_request_ends_at_its_deadline_on_the_mount_clock() {
-        let dir = TempDir::new().unwrap();
-        let manual = storage_engine::ManualClock::new();
-        let fs = make_fs_on(&dir, manual.clone());
-        let mfs = MountedFs::new(Arc::clone(&fs), None);
-        let held = std::sync::Barrier::new(2);
-        let (end_tx, end_rx) = std::sync::mpsc::channel::<()>();
+        use crate::patient_wait_tests::{rig, Held};
+        let rig = rig();
+        let mut held = Held::start(&rig);
+        let mfs = MountedFs::new(Arc::clone(&rig.fs), None);
+        let (limit, step) = (rig.fs.stall_limit(), Duration::from_secs(1));
+        let before = rig.counters();
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::scope(|sc| {
-            // Dropped at the end of this closure, also on a panic: the holder ends.
-            let _end = end_tx;
-            let (fs2, held2) = (&fs, &held);
-            sc.spawn(move || {
-                let _x = fs2.gate_exclusive();
-                held2.wait();
-                // real time: watchdog: a bound of real time only for a test that fails
-                let _ = end_rx.recv_timeout(Duration::from_secs(600));
-            });
-            held.wait();
-            let start = manual.now();
-            let f = Arc::clone(&fs);
-            manual.drive(Duration::from_secs(1), REQUEST_MAX + Duration::from_secs(60), || {
-                mfs.run(0, move || {
-                    // The gate wait of a request goes through `serve` (test `reply_after_locks`).
-                    let r = serve(&f, || EmptyResult::Ok);
-                    tx.send(matches!(r, EmptyResult::Error(libc::EIO))).unwrap();
+        let (f, other) = (Arc::clone(&rig.fs), held.other);
+        let start = rig.manual.now();
+        rig.manual.drive(step, limit + Duration::from_secs(60), || {
+            mfs.run(0, move || {
+                // The write of a request goes through `serve` (test `reply_after_locks`).
+                let r = serve(&f, || match f.test_write(other, 128 << 10, &[7u8; 64 << 10]) {
+                    Ok(_) => EmptyResult::Ok,
+                    Err(e) => EmptyResult::Error(e),
                 });
+                tx.send(r).unwrap();
             });
-            let used = manual.now().saturating_sub(start);
-            assert!(rx.try_recv().expect("the job sent its result"), "the gate wait ends at the deadline with EIO");
-            assert!(used >= REQUEST_MAX, "the job ended after {used:?} of the mount clock, before REQUEST_MAX");
         });
+        // `run` with no pool turned the strict-gate rule on for this thread.
+        chunk_store::sync::rank::require_gate(false);
+        let used = rig.manual.now().saturating_sub(start);
+        let delta = rig.counters();
+        let holder = held.join(&rig);
+        let r = rx.try_recv().expect("the job sent its result");
+        assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the job got {r:?} after {used:?}");
+        assert!(used >= limit && used <= limit + step, "the job ended after {used:?} of the mount clock, not at the stall limit {limit:?} (+{step:?})");
+        assert_eq!(
+            delta,
+            storage_engine::BusySnapshot { request_deadline: before.request_deadline + 1, ..before },
+            "the scope of stall_limit ends with the stall: one request_deadline, no step_wait"
+        );
+        assert_eq!(holder, Ok(64 << 10), "the holder write");
     }
 
     #[test]

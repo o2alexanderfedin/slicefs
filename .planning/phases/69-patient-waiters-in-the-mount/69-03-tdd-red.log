@@ -1,0 +1,48 @@
+# Plan 69-03 Task 1: RED run (the request tests written first; no Deadline::extend yet)
+# Tree: 99e0a845 + the uncommitted tests
+$ cargo test -p slicefs --lib request::tests
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+635 | pub(crate) struct cuse_init_in {
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+644 | pub(crate) struct cuse_init_out {
+689 | pub(crate) struct fuse_ioctl_iovec {
+815 | pub(crate) struct fuse_notify_retrieve_out {
+825 | pub(crate) struct fuse_notify_retrieve_in {
+error[E0599]: no method named `extend` found for struct `request::Deadline` in the current scope
+ 38 | pub struct Deadline {
+...
+509 |         c.extend(clock.now());
+    = help: items from traits can only be used if the trait is implemented and in scope
+    = note: the following trait defines an item `extend`, perhaps you need to implement it:
+            candidate #1: `Extend`
+error[E0599]: no method named `extend` found for struct `request::Deadline` in the current scope
+ 38 | pub struct Deadline {
+...
+521 |         d.extend(clock.now());
+    = help: items from traits can only be used if the trait is implemented and in scope
+    = note: the following trait defines an item `extend`, perhaps you need to implement it:
+            candidate #1: `Extend`
+error[E0599]: no method named `extend` found for struct `request::Deadline` in the current scope
+ 38 | pub struct Deadline {
+...
+523 |         d.extend(Duration::from_secs(10));
+    = help: items from traits can only be used if the trait is implemented and in scope
+    = note: the following trait defines an item `extend`, perhaps you need to implement it:
+            candidate #1: `Extend`
+error[E0599]: no method named `extend` found for struct `request::Deadline` in the current scope
+ 38 | pub struct Deadline {
+...
+525 |         d.extend(Duration::ZERO);
+    = help: items from traits can only be used if the trait is implemented and in scope
+    = note: the following trait defines an item `extend`, perhaps you need to implement it:
+            candidate #1: `Extend`
+error[E0599]: no method named `extend` found for struct `request::Deadline` in the current scope
+ 38 | pub struct Deadline {
+...
+537 |         d.extend(clock.now());
+    = help: items from traits can only be used if the trait is implemented and in scope
+    = note: the following trait defines an item `extend`, perhaps you need to implement it:
+            candidate #1: `Extend`
+For more information about this error, try `rustc --explain E0599`.
+error: could not compile `slicefs` (lib test) due to 5 previous errors
+exit: 101 (the lib test target does not build: Deadline has no extend)

@@ -34,7 +34,7 @@ use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::pool::Progress;
-use slicefs_cli::request::{RequestScope, REQUEST_MAX};
+use slicefs_cli::request::RequestScope;
 use slicefs_cli::retry::{retry_or_park, RetryPark};
 use slicefs_traits::metadata::MetadataStore;
 use slicefs_cli::handlers::{self as h, CreateResult, DataResult, EmptyResult, EntryResult, WriteResult};
@@ -832,7 +832,7 @@ fn a_parked_write_gives_up_on_the_manual_clock() {
         // The helpers stop and the disk is freed also when an assert below fails.
         let _end = FreeDisk(&r, &stop);
         let parked = {
-            let _scope = RequestScope::enter(r.fs.clock(), REQUEST_MAX);
+            let _scope = RequestScope::enter(r.fs.clock(), r.fs.stall_limit());
             // The first attempt waits for a slot on the clock: a pump moves
             // the clock until the write is parked.
             manual.drive(Duration::from_millis(50), STORE_WAIT * 2, || write_until_parked(&r, &park, fh, 0, &tx, &rx))
