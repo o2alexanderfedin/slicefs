@@ -61,6 +61,16 @@ wait moves the deadline to `stall_limit` after that time
 deadline share one time. Thus a request ends at its deadline only after
 `stall_limit` with no store progress.
 
+The deadline also keeps the progress count of the store that the request
+saw last: the count at the start of the job (`Deadline::seeing`), then
+each count that a wait saw. When a wait starts (`Patience::start`), it
+compares the count now with that count. Thus progress that comes while no
+wait of the request runs (before the first wait, or between two waits)
+also moves the deadline. The deadline then moves to `stall_limit` after
+the start of that wait, not after the time of the progress. For example,
+with progress at 1 s and a first wait at 59 s, the request ends with
+`EIO` at 119 s if no more progress comes.
+
 These waits use this rule. Each one ends the request with `EIO` at the
 deadline:
 
@@ -77,8 +87,9 @@ stop is the stop flag of the mount: the first `SIGTERM`, `SIGINT` or
 `SIGHUP`, or the unmount of this mount. A blocked wait reads the flag at
 least one time each second.
 
-The deadline starts one time for each request. A second wait in the same
-request does not start it again. Thus one request job with no progress has
+Each request gets one deadline, at its start. A second wait in the same
+request does not make a new deadline: it moves the same deadline, and
+only for progress. Thus one request job with no progress has
 a known bound: `stall_limit`, plus one store wait of 10 s
 (`Tuning::slot_wait`), plus the throttle wait of 0.2 s. With the default,
 this is 70.2 s, plus store work and write-log syncs, which count as
@@ -98,8 +109,12 @@ waiter also tells the pool that the workers move (a tick). Thus the pool
 limit of 200 s does not find the stuck holder. This is a known cost
 (review WR-01). A tick only when the waited step moves does not prevent
 this cost, and it can abort a correct wait. A holder that waits for the
-uploads of other work does not move its step. Its waiter can wait longer
-than 200 s (for example, 5 rounds of 59 s). The gate wait has the same
+uploads of other work does not move its step. For example, with
+`background_uploads` on (the default), a put of a large object that finds
+the large upload slots full waits for an upload to end, with no limit.
+While other writers take the free slots, the step of the holder does not
+move, but each upload that ends is store progress. Thus its waiter can
+wait longer than 200 s. The gate wait has the same
 rule: the holder of the gate is a commit, and the commit waits for the
 uploads of the store.
 
