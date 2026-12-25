@@ -733,7 +733,9 @@ fn counting(calls: &Arc<AtomicUsize>, quit: &Arc<AtomicBool>) -> impl FnMut() ->
 }
 
 /// Criterion 4: a stop ends a step wait at once with EIO. On the base the
-/// wait goes on (it reads no stop flag).
+/// wait goes on (it reads no stop flag). The stop comes while the waiter is
+/// blocked in its wait (its stall deadline is on the clock), not before its
+/// first check: a check of the flag only before the wait does not pass.
 #[test]
 fn s04_a_stop_ends_a_step_wait_at_once() {
     let rig = rig();
@@ -743,7 +745,9 @@ fn s04_a_stop_ends_a_step_wait_at_once() {
     std::thread::spawn(move || {
         tx.send(fs.test_write(other, 2 * CHUNK as u64, &seeded(3, CHUNK))).ok();
     });
-    rt::until("the waiter waits for the held step", || rig.fs.test_step_waiters() == 1);
+    rt::until("the waiter is blocked in its wait for the held step", || {
+        rig.fs.test_step_waiters() == 1 && rig.manual.next_deadline() == Some(LIMIT)
+    });
     let mark = Mark::now(&rig);
     rig.fs.stop_flag().stop_own();
     let s = mark.wait(&rig, &rx);
