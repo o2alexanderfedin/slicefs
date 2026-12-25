@@ -1,0 +1,343 @@
+# Plan 69-04 mutation check (owner rule 2026-12-25)
+
+Each row: the tree under crates/ is clean; one break is applied; the named
+test runs alone (--exact); the output is below; the file is restored with
+git checkout. "RESULT Mn: red" is written only when the build worked, exactly
+one test ran, that test is FAILED with a panic, and the exit is not 0.
+Harness: a script in the session scratchpad (not in the repo).
+Base: 9d1846ad
+
+## M17: start the Patience of retry_busy after the first attempt (it starts again after attempt 1) -> handlers::tests::retry_busy_starts_its_stall_before_the_first_attempt (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/handlers.rs b/crates/slicefs/src/handlers.rs
+index e511d0a3..6d9724dc 100644
+--- a/crates/slicefs/src/handlers.rs
++++ b/crates/slicefs/src/handlers.rs
+@@ -630,9 +630,14 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
+             }
+         }
+     };
++    let mut first = true;
+     loop {
+         clear_store_busy();
+         let r = attempt();
++        if first {
++            first = false;
++            p = Patience::start(fs.content(), fs.stall_limit(), crate::request::deadline());
++        }
+         if !(failed(&r) && take_store_busy()) {
+             return Retried::Done(r);
+         }
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact handlers::tests::retry_busy_starts_its_stall_before_the_first_attempt
+exit: 101
+
+```
+running 1 test
+test handlers::tests::retry_busy_starts_its_stall_before_the_first_attempt ... FAILED
+failures:
+---- handlers::tests::retry_busy_starts_its_stall_before_the_first_attempt stdout ----
+[11:15:15.340][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[11:15:15.341][FUSE] flush: the chunk store stayed busy for 140.1 s (1 new tries); it gives up (Stalled) with the last error
+thread 'handlers::tests::retry_busy_starts_its_stall_before_the_first_attempt' (82393252) panicked at crates/slicefs/src/handlers.rs:1330:9:
+assertion `left == right` failed: no second attempt
+  left: 2
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    handlers::tests::retry_busy_starts_its_stall_before_the_first_attempt
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 781 filtered out; finished in 0.22s
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 45.83s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+tree under crates/ clean after restore: True
+RESULT M17: red
+
+## M18: pause for the full pause, not pause.min(p.left()) -> handlers::tests::retry_busy_gives_up_at_exactly_the_stall_limit (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/handlers.rs b/crates/slicefs/src/handlers.rs
+index e511d0a3..a0d87163 100644
+--- a/crates/slicefs/src/handlers.rs
++++ b/crates/slicefs/src/handlers.rs
+@@ -653,7 +653,7 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
+             // (the pause is at most one slice of `pause_watch`), and in a
+             // test a wake on progress would start an attempt while the test
+             // still changes the store.
+-            pause_watch(&nap, &**p.clock(), pause.min(p.left()), &|| p.stopped());
++            pause_watch(&nap, &**p.clock(), pause, &|| p.stopped());
+             pause = (pause * 2).min(crate::retry::PAUSE_MAX);
+             // Check again before a new attempt: no attempt after a stop.
+             why = give_up(&mut p);
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact handlers::tests::retry_busy_gives_up_at_exactly_the_stall_limit
+exit: 101
+
+```
+running 1 test
+test handlers::tests::retry_busy_gives_up_at_exactly_the_stall_limit ... FAILED
+failures:
+---- handlers::tests::retry_busy_gives_up_at_exactly_the_stall_limit stdout ----
+[11:16:00.303][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[11:16:00.308][FUSE] flush: the chunk store stayed busy for 10.6 s (14 new tries); it gives up (Stalled) with the last error
+thread 'handlers::tests::retry_busy_gives_up_at_exactly_the_stall_limit' (82397682) panicked at crates/slicefs/src/handlers.rs:1339:9:
+assertion `left == right` failed: the give-up is at exactly the stall limit
+  left: 10.55s
+ right: 10s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    handlers::tests::retry_busy_gives_up_at_exactly_the_stall_limit
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 781 filtered out; finished in 0.25s
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 43.33s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+tree under crates/ clean after restore: True
+RESULT M18: red
+
+## M19: after a pause, attempt again before check (no check after the pause) -> patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/handlers.rs b/crates/slicefs/src/handlers.rs
+index e511d0a3..4e35dc68 100644
+--- a/crates/slicefs/src/handlers.rs
++++ b/crates/slicefs/src/handlers.rs
+@@ -655,8 +655,6 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
+             // still changes the store.
+             pause_watch(&nap, &**p.clock(), pause.min(p.left()), &|| p.stopped());
+             pause = (pause * 2).min(crate::retry::PAUSE_MAX);
+-            // Check again before a new attempt: no attempt after a stop.
+-            why = give_up(&mut p);
+         }
+         if let Some(why) = why {
+             let waited = clock.now().saturating_sub(start);
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once
+exit: 101
+
+```
+running 1 test
+test patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once ... FAILED
+failures:
+---- patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once stdout ----
+[11:16:41.818][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[11:16:41.823][FUSE] write: the chunk store stayed busy for 0.0 s (1 new tries); it gives up (Stopped) with the last error
+thread 'patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once' (82404520) panicked at crates/slicefs/src/patient_wait_tests.rs:933:5:
+assertion `left == right` failed: no attempt after the stop
+  left: 2
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 781 filtered out; finished in 0.28s
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 40.10s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+tree under crates/ clean after restore: True
+RESULT M19: red
+
+## M20: the Stopped exit counts busy_limit -> patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/handlers.rs b/crates/slicefs/src/handlers.rs
+index e511d0a3..31391d29 100644
+--- a/crates/slicefs/src/handlers.rs
++++ b/crates/slicefs/src/handlers.rs
+@@ -619,7 +619,10 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
+         }
+         match p.check(NO_PART) {
+             Verdict::Wait => None,
+-            Verdict::Stopped => Some(GiveUp::Stopped),
++            Verdict::Stopped => {
++                busy.busy_limit.fetch_add(1, Ordering::Relaxed);
++                Some(GiveUp::Stopped)
++            }
+             Verdict::Deadline => {
+                 busy.request_deadline.fetch_add(1, Ordering::Relaxed);
+                 Some(GiveUp::Deadline)
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt
+exit: 101
+
+```
+running 1 test
+test patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt ... FAILED
+failures:
+---- patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt stdout ----
+[11:17:31.887][FUSE] write: the chunk store stayed busy for 0.0 s (0 new tries); it gives up (Stopped) with the last error
+thread 'patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt' (82410191) panicked at crates/slicefs/src/patient_wait_tests.rs:808:9:
+assertion `left == right` failed: a stop counts nothing
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 1 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 781 filtered out; finished in 0.30s
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 43.84s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+tree under crates/ clean after restore: True
+RESULT M20: red
+
+## M21: check the stop flag before the first attempt (in the write wrapper: a set flag gives EIO with no attempt; retry_busy has no result T to give before an attempt) -> patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/handlers.rs b/crates/slicefs/src/handlers.rs
+index e511d0a3..4011201b 100644
+--- a/crates/slicefs/src/handlers.rs
++++ b/crates/slicefs/src/handlers.rs
+@@ -683,6 +683,9 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
+ /// up (see `retry_busy`), the last EIO goes to the caller. Any other result
+ /// goes to the caller at once.
+ pub fn handle_write_retrying(fs: &SliceFsFilesystem, attempt: impl FnMut() -> WriteResult) -> WriteResult {
++    if fs.stop_flag().is_set() {
++        return WriteResult::Error(libc::EIO);
++    }
+     match retry_busy(fs, "write", attempt, |r| matches!(r, WriteResult::Error(libc::EIO))) {
+         Retried::Done(r) | Retried::GaveUp { last: r, .. } => r,
+     }
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt
+exit: 101
+
+```
+running 1 test
+test patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt ... FAILED
+failures:
+---- patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt stdout ----
+thread 'patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt' (82415510) panicked at crates/slicefs/src/patient_wait_tests.rs:957:5:
+assertion `left == right` failed: the first attempt runs, and no other
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 781 filtered out; finished in 0.31s
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 48.65s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+tree under crates/ clean after restore: True
+RESULT M21: red
+
+## M22: pause with request::pause instead of pause_watch -> patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/handlers.rs b/crates/slicefs/src/handlers.rs
+index e511d0a3..956f5aba 100644
+--- a/crates/slicefs/src/handlers.rs
++++ b/crates/slicefs/src/handlers.rs
+@@ -653,7 +653,8 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
+             // (the pause is at most one slice of `pause_watch`), and in a
+             // test a wake on progress would start an attempt while the test
+             // still changes the store.
+-            pause_watch(&nap, &**p.clock(), pause.min(p.left()), &|| p.stopped());
++            let _ = &nap;
++            crate::request::pause(&**p.clock(), pause.min(p.left()));
+             pause = (pause * 2).min(crate::retry::PAUSE_MAX);
+             // Check again before a new attempt: no attempt after a stop.
+             why = give_up(&mut p);
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once
+exit: 101
+
+```
+running 1 test
+test patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once ... FAILED
+failures:
+---- patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once stdout ----
+[11:19:06.505][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[11:19:16.512][FUSE] write: the chunk store stayed busy for 1.0 s (1 new tries); it gives up (Stopped) with the last error
+thread 'patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once' (82428970) panicked at crates/slicefs/src/patient_wait_tests.rs:806:26:
+the wait did not end at the stop: Timeout
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 781 filtered out; finished in 10.27s
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 42.64s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+tree under crates/ clean after restore: True
+RESULT M22: red
+
+## M23: retry_busy ignores store progress: a fixed window of stall_limit from the start -> patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/handlers.rs b/crates/slicefs/src/handlers.rs
+index e511d0a3..61b34833 100644
+--- a/crates/slicefs/src/handlers.rs
++++ b/crates/slicefs/src/handlers.rs
+@@ -617,6 +617,10 @@ pub fn retry_busy<T>(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut
+         if fs.is_shut_down() {
+             return Some(GiveUp::ShutDown);
+         }
++        if clock.now().saturating_sub(start) >= fs.stall_limit() {
++            busy.busy_limit.fetch_add(1, Ordering::Relaxed);
++            return Some(GiveUp::Stalled);
++        }
+         match p.check(NO_PART) {
+             Verdict::Wait => None,
+             Verdict::Stopped => Some(GiveUp::Stopped),
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress
+exit: 101
+
+```
+running 1 test
+test patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress ... FAILED
+failures:
+---- patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress stdout ----
+[11:19:53.745][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[11:19:53.752][FUSE] write: the chunk store stayed busy for 60.5 s (64 new tries); it gives up (Stalled) with the last error
+thread 'patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress' (82433467) panicked at crates/slicefs/src/patient_wait_tests.rs:740:5:
+the retry ended at 61s, not 60s (+1s) after the last progress at 295s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 781 filtered out; finished in 0.30s
+   Compiling slicefs v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 35.63s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+tree under crates/ clean after restore: True
+RESULT M23: red
