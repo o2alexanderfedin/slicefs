@@ -106,26 +106,29 @@ thread_local! {
     static STORE_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// The busy mark of this thread. It is set where the store wait ends
-// (`timed_out`), so a caller on the same thread can tell "busy, try again"
-// from a real failure for an error of any type, also after the error became
-// a `String` (as in a commit). A caller that can wait clears the mark before
-// its call and takes it after an error. The mark is for this thread only: an
-// error that another thread kept does not carry it.
-
-/// Set the busy mark of this thread. `timed_out` does it; tests of the
-/// retry loops also call it.
+/// Set the busy mark of this thread. `timed_out` does it, at the place where
+/// a store wait ends; tests of the retry loops also call it. The mark is for
+/// this thread only: an error that another thread kept does not carry it.
 pub fn mark_store_busy() {
     STORE_BUSY.with(|b| b.set(true));
 }
 
-/// Clear the busy mark of this thread.
+/// Clear the busy mark of this thread. A caller that can wait clears the mark
+/// before its call, and takes it after an error ([`take_store_busy`]).
 pub fn clear_store_busy() {
     STORE_BUSY.with(|b| b.set(false));
 }
 
 /// True if a store call of this thread ended on a busy store since the mark
 /// was last cleared; clears the mark.
+///
+/// The mark lets a caller on the same thread tell "busy, try again" from a
+/// real failure for an error of any type, also after the error became a
+/// `String` (as in a commit). Each `timed_out` on the thread sets the mark,
+/// also when the code that got the error handled it and went on. An error of
+/// this kind that was not marked before is now seen as busy by the retry
+/// loops that exist. This is accepted: the retries keep their own limits, so
+/// they do not wait longer.
 pub fn take_store_busy() -> bool {
     STORE_BUSY.with(|b| b.replace(false))
 }
