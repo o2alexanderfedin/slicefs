@@ -433,6 +433,7 @@ pub fn keep(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: 
             dirty: &dirty,
             header: opened.header.as_ref(),
             message: None,
+            stall_limit: app.stall_limit(),
         };
         let recovered = crate::mount_target::recover_pending_log(app, store, &temp.engine_name, &opts)
             .map_err(|e| format!("the write log of {} did not replay, so nothing was kept: {e}", printable(&temp.engine_name)))?;
@@ -707,6 +708,7 @@ pub fn commit(
             dirty: &dirty,
             header: opened.header.as_ref(),
             message: if mine { message } else { None },
+            stall_limit: app.stall_limit(),
         };
         if let Some(recovered) = crate::mount_target::recover_pending_log(app, store, &host, &opts)? {
             eprintln!("{}", recovered.line);

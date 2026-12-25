@@ -724,6 +724,7 @@ fn recover_src(app: &(impl StoreOpener + HostPlaces + Hashers), src: &Path, head
         dirty: &dirty,
         header,
         message: None,
+        stall_limit: app.stall_limit(),
     };
     let mut replayed = 0;
     for r in todo.iter().filter(|r| r.requests > 0) {

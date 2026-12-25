@@ -756,7 +756,6 @@ fn s04_a_stop_ends_a_step_wait_at_once() {
 /// a mount whose start failed) sets the own stop flag of that mount, and
 /// not the flag of the process. On the base the flag stays clear.
 #[test]
-#[ignore = "red until 69-02: failed start"]
 fn s04_a_failed_start_sets_the_own_stop_flag() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");

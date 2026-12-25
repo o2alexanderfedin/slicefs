@@ -239,6 +239,7 @@ fn open_view(app: &(impl crate::StoreOpener + crate::HostPlaces + crate::Hashers
     let state = crate::mount::read_branch_state(&cs, Some(&commit), None)?;
     let (meta, io) = crate::mount::load_read_only_at(app, store_path, Arc::new(Mutex::new(node_io)), &state)?;
     let mut fs = SliceFsFilesystem::new(meta, io, Some(store_path.to_path_buf()));
+    fs.set_stall_limit(app.stall_limit());
     fs.set_read_only(true);
     Ok(Arc::new(View { fs, mark: commit.mark, number: commit.number, lost: AtomicBool::new(false) }))
 }

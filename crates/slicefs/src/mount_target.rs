@@ -23,6 +23,7 @@
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use metadata::names::{RefInfo, RefKind, RefMap};
 use metadata::store::CommitOutcome;
@@ -57,6 +58,9 @@ pub(crate) struct RecoverOpts<'a> {
     /// The message of the recovery commit (`root commit -m`, only when the
     /// log belongs to the selected ref). `mount::start` gives `None`.
     pub(crate) message: Option<&'a str>,
+    /// `mount.stall_limit` of the mount (`HostPlaces::stall_limit`): the
+    /// waits of the replay read it.
+    pub(crate) stall_limit: Duration,
 }
 
 /// What a recovery did ([`recover_pending_log`]).

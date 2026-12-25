@@ -309,6 +309,7 @@ pub(crate) fn recover_pending(
     let fs = SliceFsFilesystem::new(meta, io.clone(), Some(store_path.to_path_buf()));
     fs.content().set_zstd_level(opts.zstd_level);
     fs.set_dirty_config(opts.dirty);
+    fs.set_stall_limit(opts.stall_limit);
     let stop = |fs: &SliceFsFilesystem| {
         let _ = fs.meta().shutdown_wal();
     };
@@ -1339,6 +1340,7 @@ pub(crate) fn start_in<A: MountServices>(
                         dirty: &args.dirty,
                         header: opened.header.as_ref(),
                         message: None,
+                        stall_limit: app.stall_limit(),
                     };
                     let recovered = recover_pending(store_path, &io, &log, &state, &opts)?;
                     out(Stream::Out, &recovered.line);
@@ -1696,6 +1698,11 @@ impl Started {
             mount_record,
             link_root: _,
         } = self;
+        // A mount whose start failed ends here with no `destroy`, so the own
+        // stop flag is set here: its waits end now. After a clean `destroy`
+        // the flag is already set (it is idempotent). Only the own part: the
+        // other mounts of the store process go on.
+        fs.stop_flag().stop_own();
         // A stop with no shutdown (a crash) joins the request thread here;
         // after a clean unmount destroy() did it already. Then the flusher:
         // after a clean unmount destroy() stopped it already; a second stop
@@ -4754,6 +4761,7 @@ mod tests {
             dirty: &args.dirty,
             header: opened.header.as_ref(),
             message: None,
+            stall_limit: crate::config::STALL_LIMIT_DEFAULT,
         };
 
         // Ends the hold and stops the helpers, also on a panic.
