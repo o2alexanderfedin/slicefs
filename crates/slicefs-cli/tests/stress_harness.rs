@@ -1453,7 +1453,10 @@ fn run(cfg: Config) -> Outcome {
     // from the last step, and on the manual clock the store setup and each
     // commit pass hold every worker: with disk syncs, such a window follows
     // the disk of the host, and under load it took 30 s and more (the abort
-    // of .planning/debug/69-stress-harness-abort.md).
+    // of .planning/debug/69-stress-harness-abort.md). The count covers the
+    // threads of the run (this one, the workers and the commit thread), not
+    // a background thread of the store; the store backend of the App skips
+    // its syncs too.
     let syncs = ctx.syncs.load(Ordering::SeqCst) + (storage::syncs_on_this_thread() - syncs_at_start);
     if !cfg.real_time {
         assert_eq!(syncs, 0, "seed={}: the run on the manual clock made {syncs} disk syncs; its App says FileSync::Skip", cfg.seed);
