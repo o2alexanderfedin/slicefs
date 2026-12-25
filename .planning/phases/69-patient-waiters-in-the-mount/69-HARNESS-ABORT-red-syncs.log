@@ -1,0 +1,230 @@
+# Red on HEAD (cebc06be) + the no-sync assert of run(): every run of the default suite of stress_harness on the manual clock makes disk syncs
+# (the journal of common::new_fs_on uses DirHome::new = FileSync::Full; the App of the run says FileSync::Skip).
+# cmd: cargo test -q -p slicefs-cli --test stress_harness   (macOS, 2026-12-25T18:01Z)
+
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+
+running 11 tests
+iiiii 5/11
+model_detects_planted_bug --- FAILED
+. 7/11
+crash_replay_matches_apply --- FAILED
+short_many_files --- FAILED
+serialize_off_target --- FAILED
+short_one_file --- FAILED
+
+failures:
+
+---- model_detects_planted_bug stdout ----
+STRESS seed=1798221632182001000 mode=one-file threads=1 serialize=true ops_per_thread=30 secs=-
+[18:00:35.157][FUSE] write: fh=2 ino=2 switches to overlay (offset=2691072 len=49152 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221635.603][rebase] ino=2 size=4194304 free=8388608 cost_before=525248 taken=15/524288 rechunked=1146880 base_read=848450 reused_entries=4 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221635.610][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798221636.893][commit-cut] finish_ms=0 commit=1e568b0a5b693df07d8ecaa3b60b715259f42071deb0c43f295700d795a4a7555f parent=1eccb1ea2d5aa6e9c1095fe4608e893cb24178a7dfa4dd6ec0238c51265bbc6069
+
+thread 'model_detects_planted_bug' (85468676) panicked at crates/slicefs-cli/tests/stress_harness.rs:1375:9:
+assertion `left == right` failed: seed=1798221632182001000: the run on the manual clock made 10 disk syncs; its App says FileSync::Skip
+  left: 10
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- crash_replay_matches_apply stdout ----
+STRESS seed=1798221632182001000 mode=many-files threads=4 serialize=false ops_per_thread=timed secs=1
+[18:00:35.586][FUSE] write: fh=7 ino=9 switches to overlay (offset=53248 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221635.596][rebase] ino=9 size=61440 free=8388608 cost_before=12352 taken=1/12288 rechunked=56082 base_read=6930 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:35.600][FUSE] write: fh=6 ino=12 switches to overlay (offset=0 len=4096 expected=4096 pending=4096 fresh=true overlap=false)
+[t=1798221635.611][rebase] ino=12 size=24576 free=8388608 cost_before=8320 taken=2/8192 rechunked=24576 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:35.615][FUSE] write: fh=17 ino=17 switches to overlay (offset=40960 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[18:00:35.622][FUSE] write: fh=18 ino=16 switches to overlay (offset=40960 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[18:00:35.623][FUSE] write: fh=19 ino=14 switches to overlay (offset=32768 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221635.624][rebase] ino=16 size=57344 free=8388608 cost_before=16448 taken=1/16384 rechunked=34348 base_read=1580 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:35.628][FUSE] write: fh=21 ino=21 switches to overlay (offset=4096 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[18:00:35.631][FUSE] write: fh=24 ino=23 switches to overlay (offset=16384 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[18:00:35.633][FUSE] write: fh=26 ino=24 switches to overlay (offset=61440 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221635.634][rebase] ino=24 size=65536 free=8388608 cost_before=4160 taken=1/4096 rechunked=10310 base_read=2118 reused_entries=3 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:35.634][FUSE] write: fh=27 ino=10 switches to overlay (offset=16384 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221635.636][rebase] ino=23 size=57344 free=8388608 cost_before=16448 taken=1/16384 rechunked=50783 base_read=40960 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:35.646][FUSE] write: fh=31 ino=27 switches to overlay (offset=0 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[18:00:35.647][FUSE] write: fh=32 ino=26 switches to overlay (offset=24576 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[18:00:35.991][FUSE] write: fh=34 ino=15 switches to overlay (offset=53248 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[18:00:36.383][FUSE] write: fh=38 ino=29 switches to overlay (offset=8192 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221636.396][commit-cut] begin_ms=0 relog_bytes=212992 relog_ms=0
+[t=1798221637.112][commit-cut] finish_ms=0 commit=1ec794ca438257f3503608058b41827a63aae15798b8ed54417e4a86ef4419e5e2 parent=1e142716d4405120b6713d985ae94b8780c840589b589c2f74d0a566a0210f17c6
+[t=1798221637.114][rebase] ino=10 size=32768 free=8388608 cost_before=16448 taken=1/16384 rechunked=32768 base_read=16384 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221637.114][rebase] ino=29 size=45056 free=8388608 cost_before=4160 taken=1/4096 rechunked=45056 base_read=40960 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:37.188][FUSE] write: fh=42 ino=30 switches to overlay (offset=32768 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221637.188][rebase] ino=17 size=61440 free=8388608 cost_before=20544 taken=1/20480 rechunked=26335 base_read=1759 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1798221637.189][rebase] ino=15 size=61440 free=8388608 cost_before=8256 taken=1/8192 rechunked=53519 base_read=271 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:37.191][FUSE] write: fh=44 ino=17 switches to overlay (offset=32768 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221637.199][rebase] ino=17 size=61440 free=8388608 cost_before=16448 taken=1/16384 rechunked=33771 base_read=17387 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:37.204][FUSE] write: fh=41 ino=33 switches to overlay (offset=4096 len=8192 expected=0 pending=24576 fresh=true overlap=true)
+[18:00:37.205][FUSE] write: fh=43 ino=34 switches to overlay (offset=36864 len=12288 expected=0 pending=4096 fresh=true overlap=true)
+[t=1798221637.211][rebase] ino=14 size=61440 free=8388608 cost_before=36992 taken=2/36864 rechunked=61440 base_read=24576 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[18:00:37.214][FUSE] write: fh=59 ino=47 switches to overlay (offset=28672 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[18:00:37.214][FUSE] write: fh=57 ino=44 switches to overlay (offset=57344 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221637.216][rebase] ino=47 size=40960 free=8388608 cost_before=24704 taken=2/24576 rechunked=40960 base_read=4096 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:37.221][FUSE] write: fh=65 ino=49 switches to overlay (offset=16384 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[18:00:37.222][FUSE] write: fh=66 ino=48 switches to overlay (offset=4096 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221637.224][rebase] ino=21 size=65536 free=8388608 cost_before=32896 taken=2/32768 rechunked=65536 base_read=32768 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221637.224][rebase] ino=26 size=45056 free=8388608 cost_before=20544 taken=1/20480 rechunked=22847 base_read=2367 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[18:00:37.228][FUSE] write: fh=49 ino=39 switches to overlay (offset=8192 len=4096 expected=12288 pending=4096 fresh=true overlap=false)
+[18:00:37.229][FUSE] write: fh=47 ino=37 switches to overlay (offset=40960 len=8192 expected=4096 pending=20480 fresh=true overlap=true)
+[t=1798221637.234][rebase] ino=27 size=57344 free=8388608 cost_before=32896 taken=2/32768 rechunked=57344 base_read=24576 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221637.235][rebase] ino=44 size=65536 free=8388608 cost_before=4160 taken=1/4096 rechunked=32768 base_read=28672 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221637.236][rebase] ino=39 size=28672 free=8388608 cost_before=8320 taken=2/8192 rechunked=28672 base_read=8192 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221637.237][rebase] ino=37 size=57344 free=8388608 cost_before=20544 taken=1/20480 rechunked=57344 base_read=4096 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221637.340][rebase] ino=34 size=49152 free=8388608 cost_before=12352 taken=1/12288 rechunked=16384 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=0 splice_ms=0.0
+[t=1798221637.342][rebase] ino=30 size=61440 free=8388608 cost_before=24768 taken=3/24576 rechunked=61440 base_read=8192 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221637.343][rebase] ino=33 size=40960 free=8388608 cost_before=24704 taken=2/24576 rechunked=40960 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=0 splice_ms=0.0
+[t=1798221637.528][rebase] ino=49 size=61440 free=8388608 cost_before=4160 taken=1/4096 rechunked=47246 base_read=49152 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221637.626][rebase] ino=48 size=20480 free=8388608 cost_before=4160 taken=1/4096 rechunked=8857 base_read=12288 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+
+thread 'crash_replay_matches_apply' (85468675) panicked at crates/slicefs-cli/tests/stress_harness.rs:1375:9:
+assertion `left == right` failed: seed=1798221632182001000: the run on the manual clock made 14 disk syncs; its App says FileSync::Skip
+  left: 14
+ right: 0
+
+---- short_many_files stdout ----
+STRESS seed=1798221632182040000 mode=many-files threads=4 serialize=true ops_per_thread=40 secs=-
+[18:00:35.743][FUSE] write: fh=12 ino=13 switches to overlay (offset=32768 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[18:00:35.797][FUSE] write: fh=14 ino=14 switches to overlay (offset=45056 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221635.847][rebase] ino=14 size=49152 free=8388608 cost_before=4160 taken=1/4096 rechunked=49152 base_read=8192 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221636.387][rebase] ino=13 size=65536 free=8388608 cost_before=20544 taken=1/20480 rechunked=30632 base_read=12288 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:36.552][FUSE] write: fh=23 ino=20 switches to overlay (offset=45056 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221636.552][rebase] ino=20 size=65536 free=8388608 cost_before=12352 taken=1/12288 rechunked=29739 base_read=20480 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:36.554][FUSE] write: fh=25 ino=19 switches to overlay (offset=16384 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[18:00:36.556][FUSE] write: fh=26 ino=18 switches to overlay (offset=61440 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221636.556][rebase] ino=18 size=65536 free=8388608 cost_before=4160 taken=1/4096 rechunked=7276 base_read=3180 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221636.571][commit-cut] begin_ms=0 relog_bytes=57344 relog_ms=0
+[t=1798221637.529][commit-cut] finish_ms=0 commit=1e87d17dad1903869844dbbbd2e51ccb2b267b294f8d621290e7c92277655a6b24 parent=1e583b6cb58d9ad3c320221fce031418ef4b82da10d6700d06e3018cfd1df044f8
+[t=1798221637.677][rebase] ino=19 size=53248 free=8388608 cost_before=32896 taken=2/32768 rechunked=53248 base_read=20480 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:37.784][FUSE] write: fh=29 ino=23 switches to overlay (offset=36864 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[18:00:37.822][FUSE] write: fh=30 ino=20 switches to overlay (offset=28672 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[18:00:37.971][FUSE] write: fh=21 ino=22 switches to overlay (offset=8192 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221638.012][rebase] ino=20 size=65536 free=8388608 cost_before=12352 taken=1/12288 rechunked=47128 base_read=40960 reused_entries=3 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:38.058][FUSE] write: fh=36 ino=28 switches to overlay (offset=16384 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[18:00:38.127][FUSE] write: fh=38 ino=29 switches to overlay (offset=4096 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[18:00:38.132][FUSE] write: fh=40 ino=20 switches to overlay (offset=12288 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[18:00:38.135][FUSE] write: fh=41 ino=27 switches to overlay (offset=12288 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221638.136][rebase] ino=22 size=28672 free=8388608 cost_before=20544 taken=1/20480 rechunked=28672 base_read=8192 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1798221638.311][rebase] ino=28 size=28672 free=8388608 cost_before=20544 taken=1/20480 rechunked=28672 base_read=8192 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1798221638.954][commit-cut] begin_ms=0 relog_bytes=126976 relog_ms=0
+[t=1798221640.005][commit-cut] finish_ms=0 commit=1ee5fee1403aa69a3c8c984a4e1c0c921dd8388dea1129eedb8260dd13a3b47335 parent=1e87d17dad1903869844dbbbd2e51ccb2b267b294f8d621290e7c92277655a6b24
+[18:00:40.037][FUSE] write: fh=32 ino=26 switches to overlay (offset=24576 len=16384 expected=0 pending=16384 fresh=true overlap=true)
+[18:00:40.132][FUSE] write: fh=3 ino=9 switches to overlay (offset=4096 len=16384 expected=0 pending=28672 fresh=true overlap=true)
+[18:00:40.195][FUSE] write: fh=46 ino=25 switches to overlay (offset=16384 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[18:00:40.475][FUSE] write: fh=49 ino=37 switches to overlay (offset=28672 len=12288 expected=0 pending=24576 fresh=true overlap=true)
+[18:00:40.526][FUSE] write: fh=48 ino=16 switches to overlay (offset=24576 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[18:00:40.588][FUSE] write: fh=50 ino=34 switches to overlay (offset=40960 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221640.699][rebase] ino=20 size=65536 free=8388608 cost_before=20736 taken=4/20480 rechunked=57329 base_read=40664 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[18:00:40.728][FUSE] write: fh=51 ino=31 switches to overlay (offset=16384 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221640.899][rebase] ino=34 size=53248 free=8388608 cost_before=12352 taken=1/12288 rechunked=33497 base_read=8921 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221640.948][rebase] ino=31 size=45056 free=8388608 cost_before=12352 taken=1/12288 rechunked=45056 base_read=32768 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221640.970][rebase] ino=25 size=57344 free=8388608 cost_before=28800 taken=2/28672 rechunked=57344 base_read=16384 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221641.120][rebase] ino=27 size=28672 free=8388608 cost_before=16448 taken=1/16384 rechunked=20230 base_read=3846 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221641.261][rebase] ino=16 size=28672 free=8388608 cost_before=4160 taken=1/4096 rechunked=9475 base_read=5379 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221641.300][rebase] ino=37 size=65536 free=8388608 cost_before=32896 taken=2/32768 rechunked=65536 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=0 splice_ms=0.0
+[t=1798221641.328][rebase] ino=29 size=40960 free=8388608 cost_before=4160 taken=1/4096 rechunked=32768 base_read=36864 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221641.437][rebase] ino=9 size=49152 free=8388608 cost_before=28800 taken=2/28672 rechunked=49152 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221641.461][rebase] ino=26 size=40960 free=8388608 cost_before=24704 taken=2/24576 rechunked=40960 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221641.498][rebase] ino=23 size=53248 free=8388608 cost_before=16448 taken=1/16384 rechunked=20480 base_read=4096 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221641.788][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798221642.707][commit-cut] finish_ms=0 commit=1e6a0992d9f962bf687d87a914381200d855d128af06c701a09d0c98f57c86de0f parent=1ee5fee1403aa69a3c8c984a4e1c0c921dd8388dea1129eedb8260dd13a3b47335
+
+thread 'short_many_files' (85468678) panicked at crates/slicefs-cli/tests/stress_harness.rs:1375:9:
+assertion `left == right` failed: seed=1798221632182040000: the run on the manual clock made 22 disk syncs; its App says FileSync::Skip
+  left: 22
+ right: 0
+
+---- serialize_off_target stdout ----
+STRESS seed=1798221632182001000 mode=one-file threads=4 serialize=false ops_per_thread=timed secs=1
+[18:00:35.018][FUSE] write: fh=2 ino=2 switches to overlay (offset=2572288 len=45056 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221635.624][commit-cut] begin_ms=0 relog_bytes=860160 relog_ms=0
+[t=1798221636.846][commit-cut] finish_ms=0 commit=1e2aac6ab892913d08cc9f362d80d11a104c63b78e97209b8bb62b7dc2ca557b9f parent=1eb7ab803409dfa866372ff27bd4dde01eca776b341396e981651f76f13463745a
+[t=1798221637.189][commit-cut] begin_ms=0 relog_bytes=1388544 relog_ms=0
+[t=1798221638.008][commit-cut] finish_ms=0 commit=1e2aac6ab892913d08cc9f362d80d11a104c63b78e97209b8bb62b7dc2ca557b9f parent=-
+[t=1798221639.164][commit-cut] begin_ms=0 relog_bytes=2203648 relog_ms=0
+[t=1798221640.132][commit-cut] finish_ms=0 commit=1e2aac6ab892913d08cc9f362d80d11a104c63b78e97209b8bb62b7dc2ca557b9f parent=-
+[t=1798221642.109][commit-cut] begin_ms=0 relog_bytes=2662400 relog_ms=0
+[t=1798221642.791][commit-cut] finish_ms=0 commit=1e2aac6ab892913d08cc9f362d80d11a104c63b78e97209b8bb62b7dc2ca557b9f parent=-
+[t=1798221642.891][rebase] ino=2 size=4194304 free=8388608 cost_before=2679744 taken=63/2666496 rechunked=3833856 base_read=1281983 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221643.173][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798221643.963][commit-cut] finish_ms=0 commit=1ebbf049c0178ce9012dc43de53201fef36cc6c6095536a5523eb2f3cfded32943 parent=1e2aac6ab892913d08cc9f362d80d11a104c63b78e97209b8bb62b7dc2ca557b9f
+
+thread 'serialize_off_target' (85468677) panicked at crates/slicefs-cli/tests/stress_harness.rs:1375:9:
+assertion `left == right` failed: seed=1798221632182001000: the run on the manual clock made 33 disk syncs; its App says FileSync::Skip
+  left: 33
+ right: 0
+
+---- short_one_file stdout ----
+STRESS seed=1798221632182002000 mode=one-file threads=4 serialize=true ops_per_thread=150 secs=-
+[18:00:35.073][FUSE] write: fh=3 ino=2 switches to overlay (offset=606208 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798221636.569][commit-cut] begin_ms=0 relog_bytes=696320 relog_ms=0
+[t=1798221637.529][commit-cut] finish_ms=0 commit=1e712a2c00cf92626bbea016e262bf73bf976bb160de4005e704001fc0dbd7d8e5 parent=1e53014b40c30a52078a547cf40a1b6e2151babfe170d99d2ae19f22254e09732a
+[t=1798221639.005][commit-cut] begin_ms=0 relog_bytes=1638400 relog_ms=0
+[t=1798221639.871][commit-cut] finish_ms=0 commit=1e712a2c00cf92626bbea016e262bf73bf976bb160de4005e704001fc0dbd7d8e5 parent=-
+[t=1798221641.877][commit-cut] begin_ms=0 relog_bytes=2260992 relog_ms=0
+[t=1798221642.566][commit-cut] finish_ms=0 commit=1e712a2c00cf92626bbea016e262bf73bf976bb160de4005e704001fc0dbd7d8e5 parent=-
+[t=1798221644.210][commit-cut] begin_ms=0 relog_bytes=2928640 relog_ms=0
+[t=1798221645.044][commit-cut] finish_ms=0 commit=1e712a2c00cf92626bbea016e262bf73bf976bb160de4005e704001fc0dbd7d8e5 parent=-
+[t=1798221647.127][commit-cut] begin_ms=0 relog_bytes=3108864 relog_ms=0
+[t=1798221648.222][commit-cut] finish_ms=0 commit=1e712a2c00cf92626bbea016e262bf73bf976bb160de4005e704001fc0dbd7d8e5 parent=-
+[t=1798221649.813][commit-cut] begin_ms=0 relog_bytes=3395584 relog_ms=0
+[t=1798221651.741][commit-cut] finish_ms=0 commit=1e712a2c00cf92626bbea016e262bf73bf976bb160de4005e704001fc0dbd7d8e5 parent=-
+[t=1798221653.486][commit-cut] begin_ms=0 relog_bytes=3510272 relog_ms=0
+[t=1798221655.361][commit-cut] finish_ms=0 commit=1e712a2c00cf92626bbea016e262bf73bf976bb160de4005e704001fc0dbd7d8e5 parent=-
+[t=1798221658.241][commit-cut] begin_ms=0 relog_bytes=3637248 relog_ms=0
+[t=1798221660.346][commit-cut] finish_ms=0 commit=1e712a2c00cf92626bbea016e262bf73bf976bb160de4005e704001fc0dbd7d8e5 parent=-
+[t=1798221663.363][commit-cut] begin_ms=0 relog_bytes=3772416 relog_ms=0
+[t=1798221665.328][commit-cut] finish_ms=0 commit=1e712a2c00cf92626bbea016e262bf73bf976bb160de4005e704001fc0dbd7d8e5 parent=-
+[t=1798221666.927][rebase] ino=2 size=4194304 free=8388608 cost_before=3845504 taken=38/3825664 rechunked=4194304 base_read=368640 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798221667.159][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798221668.144][commit-cut] finish_ms=0 commit=1e9f3753782fd9f3e0616dfec2c28eac87f8e339ebcc7aff2bf5ece988d6cddf93 parent=1e712a2c00cf92626bbea016e262bf73bf976bb160de4005e704001fc0dbd7d8e5
+
+thread 'short_one_file' (85468679) panicked at crates/slicefs-cli/tests/stress_harness.rs:1375:9:
+assertion `left == right` failed: seed=1798221632182002000: the run on the manual clock made 67 disk syncs; its App says FileSync::Skip
+  left: 67
+ right: 0
+
+
+failures:
+    crash_replay_matches_apply
+    model_detects_planted_bug
+    serialize_off_target
+    short_many_files
+    short_one_file
+
+test result: FAILED. 1 passed; 5 failed; 5 ignored; 0 measured; 0 filtered out; finished in 37.82s
+
+error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`

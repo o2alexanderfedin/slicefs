@@ -477,6 +477,9 @@ struct Ctx {
     ops_done: AtomicUsize,
     /// Each handler call that ends is a step for the watchdog of `run`.
     progress: Arc<Progress>,
+    /// The disk syncs (`FileSync::Full`) that the worker and commit threads
+    /// of the run made (`storage::syncs_on_this_thread`).
+    syncs: AtomicU64,
 }
 
 /// What `run` returns: the context, the many-files models, the mismatches and
@@ -1205,6 +1208,7 @@ struct Report {
 }
 
 fn run(cfg: Config) -> Outcome {
+    let syncs_at_start = storage::syncs_on_this_thread();
     start_deadlock_watchdog();
     let progress = Progress::new();
     let _watchdog = stall_watchdog(cfg.watchdog, cfg.seed, progress.clone());
@@ -1273,6 +1277,7 @@ fn run(cfg: Config) -> Outcome {
         halt: AtomicBool::new(false),
         ops_done: AtomicUsize::new(0),
         progress,
+        syncs: AtomicU64::new(0),
     };
     println!(
         "STRESS seed={} mode={} threads={} serialize={} ops_per_thread={} secs={}",
@@ -1299,7 +1304,10 @@ fn run(cfg: Config) -> Outcome {
             chunk_store::sync::rank::require_gate(true);
             let _track = stop.track("stress commit loop");
             drop(tracked_tx);
-            ctx.commit_loop(&stop)
+            let syncs = storage::syncs_on_this_thread();
+            let r = ctx.commit_loop(&stop);
+            ctx.syncs.fetch_add(storage::syncs_on_this_thread() - syncs, Ordering::SeqCst);
+            r
         });
         // The commit loop has its track before the first op moves the clock,
         // so its first commit is at `commit_every`. (An error: it ended first.)
@@ -1309,12 +1317,14 @@ fn run(cfg: Config) -> Outcome {
                 let ctx = &ctx;
                 s.spawn(move || {
                     chunk_store::sync::rank::require_gate(true);
+                    let syncs = storage::syncs_on_this_thread();
                     let mut hs = Hists::new();
                     let w = match ctx.cfg.mode {
                         Mode::OneFile => ctx.worker_one_file(t, &mut hs),
                         Mode::ManyFiles => ctx.worker_many_files(t, &mut hs),
                         Mode::MultiHandle => ctx.worker_multi_handle(t, &mut hs),
                     };
+                    ctx.syncs.fetch_add(storage::syncs_on_this_thread() - syncs, Ordering::SeqCst);
                     (hs, w)
                 })
             })
@@ -1353,6 +1363,16 @@ fn run(cfg: Config) -> Outcome {
             mismatches.extend(verify_files(&ctx));
             mismatches.extend(verify_appends(&ctx));
         }
+    }
+    // A run on the manual clock makes no disk sync: its App says
+    // `FileSync::Skip`, for the journal too. The watchdog counts real time
+    // from the last step, and on the manual clock the store setup and each
+    // commit pass hold every worker: with disk syncs, such a window follows
+    // the disk of the host, and under load it took 30 s and more (the abort
+    // of .planning/debug/69-stress-harness-abort.md).
+    let syncs = ctx.syncs.load(Ordering::SeqCst) + (storage::syncs_on_this_thread() - syncs_at_start);
+    if !cfg.real_time {
+        assert_eq!(syncs, 0, "seed={}: the run on the manual clock made {syncs} disk syncs; its App says FileSync::Skip", cfg.seed);
     }
     let ops = ctx.ops_done.load(Ordering::SeqCst);
     let max_inflight = ctx.max_inflight.load(Ordering::SeqCst);
@@ -1788,6 +1808,7 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
         halt: AtomicBool::new(false),
         ops_done: AtomicUsize::new(0),
         progress: Progress::new(),
+        syncs: AtomicU64::new(0),
     }
 }
 

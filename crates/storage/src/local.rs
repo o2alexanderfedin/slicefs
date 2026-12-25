@@ -31,11 +31,32 @@ pub enum FileSync {
     Skip,
 }
 
+thread_local! {
+    /// The sync calls of `FileSync::Full` that this thread made.
+    static SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The sync calls of [`FileSync::Full`] that the calling thread made so far.
+/// A test reads it before and after its work on a thread: work on a store in
+/// a temporary folder with [`FileSync::Skip`] must make none (a disk sync
+/// would make the real time of the test follow the disk of the host).
+pub fn syncs_on_this_thread() -> u64 {
+    SYNCS.with(std::cell::Cell::get)
+}
+
+/// One sync call of `FileSync::Full` on this thread.
+fn count_sync() {
+    SYNCS.with(|n| n.set(n.get() + 1));
+}
+
 impl FileSync {
     /// Syncs the data and the metadata of `f` (a file or a directory).
     pub fn all(self, f: &File) -> io::Result<()> {
         match self {
-            FileSync::Full => f.sync_all(),
+            FileSync::Full => {
+                count_sync();
+                f.sync_all()
+            }
             FileSync::Skip => Ok(()),
         }
     }
@@ -43,7 +64,10 @@ impl FileSync {
     /// Syncs the data of `f`.
     pub fn data(self, f: &File) -> io::Result<()> {
         match self {
-            FileSync::Full => f.sync_data(),
+            FileSync::Full => {
+                count_sync();
+                f.sync_data()
+            }
             FileSync::Skip => Ok(()),
         }
     }
@@ -51,7 +75,7 @@ impl FileSync {
     /// [`FileSync::all`] as a function.
     pub(crate) fn all_fn(self) -> fn(&File) -> io::Result<()> {
         match self {
-            FileSync::Full => File::sync_all,
+            FileSync::Full => |f| FileSync::Full.all(f),
             FileSync::Skip => |_| Ok(()),
         }
     }
@@ -117,6 +141,25 @@ pub(crate) fn remove_dead(dir: &Path, end: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each sync of `Full` counts on the thread that makes it, in each of
+    /// the three forms; `Skip` counts nothing; another thread does not see
+    /// the count.
+    #[test]
+    fn a_full_sync_counts_on_its_thread_and_a_skipped_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = File::create(dir.path().join("f")).unwrap();
+        let before = syncs_on_this_thread();
+        FileSync::Skip.all(&f).unwrap();
+        FileSync::Skip.data(&f).unwrap();
+        (FileSync::Skip.all_fn())(&f).unwrap();
+        assert_eq!(syncs_on_this_thread(), before, "a skipped sync counts nothing");
+        FileSync::Full.all(&f).unwrap();
+        FileSync::Full.data(&f).unwrap();
+        (FileSync::Full.all_fn())(&f).unwrap();
+        assert_eq!(syncs_on_this_thread(), before + 3, "each full sync counts one");
+        assert_eq!(std::thread::spawn(syncs_on_this_thread).join().unwrap(), 0, "another thread has its own count");
+    }
 
     #[test]
     fn a_relative_directory_works() {
