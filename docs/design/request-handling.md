@@ -72,7 +72,7 @@ deadline:
 - the wait of a parked request for room in the retry park
   (`RetryPark::admit`).
 
-A stop ends each of these waits at once, and the stop adds to no counter. A
+A stop ends each of these waits within one second, and the stop adds to no counter. A
 stop is the stop flag of the mount: the first `SIGTERM`, `SIGINT` or
 `SIGHUP`, or the unmount of this mount. A blocked wait reads the flag at
 least one time each second.
@@ -167,7 +167,7 @@ Rules of the park:
   (`QUEUE_BYTES`), the same bound as the queue of the pool. A write over the
   bound waits for room while the store makes progress. It fails with `EIO`
   after `stall_limit` with no store progress or at its deadline. A stop
-  ends this wait at once. A flush or an fsync has no payload and is always
+  ends this wait within one second. A flush or an fsync has no payload and is always
   admitted.
 - **fsync.** The flush part of an fsync can be parked. The sync of the write
   log then runs on the thread that finished the flush.

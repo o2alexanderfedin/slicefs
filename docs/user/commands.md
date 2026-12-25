@@ -311,9 +311,9 @@ Options:
           is 60. A wait for the store ends with an error (EIO) when the store makes no progress for
           this time. One pack upload that ends is one step of progress, and each step starts the
           time again. A pack that needs more time than the limit to upload looks like no progress. A
-          stop signal or the unmount ends the wait at once. The maximum is 66 because the pool
-          watchdog needs `SUBMIT_WAIT > 3 x stall_limit`. `SUBMIT_WAIT` is 200 s. This is an option
-          of the whole store. A later mount with a different value is refused. The key
+          stop signal or the unmount ends the wait within one second. The maximum is 66 because the
+          pool watchdog needs `SUBMIT_WAIT > 3 x stall_limit`. `SUBMIT_WAIT` is 200 s. This is an
+          option of the whole store. A later mount with a different value is refused. The key
           `mount.stall_limit` or the variable `SLICEFS_MOUNT_STALL_LIMIT` also sets it
 
       --root <REF>

@@ -363,7 +363,7 @@ pub enum Cmd {
         /// upload that ends is one step of progress, and each step starts the
         /// time again. A pack that needs more time than the limit to upload
         /// looks like no progress. A stop signal or the unmount ends the wait
-        /// at once. The maximum is 66 because the pool watchdog needs
+        /// within one second. The maximum is 66 because the pool watchdog needs
         /// `SUBMIT_WAIT > 3 x stall_limit`. `SUBMIT_WAIT` is 200 s. This is an
         /// option of the whole store. A
         /// later mount with a different value is refused. The key

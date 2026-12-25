@@ -105,7 +105,7 @@ The key `mount.stall_limit` is the stall limit in whole seconds. The range is 1 
 - the wait of a write for space in the queue of parked (put aside) requests;
 - a write, a `flush` and an `fsync` that try again on a busy store.
 
-The first stop signal (`SIGTERM`, `SIGINT` or `SIGHUP`) or the unmount of the mount ends these waits at once. The wait of 10 s for a free upload slot does not use this limit. The maximum is 66 because the pool watchdog needs `SUBMIT_WAIT > 3 x stall_limit`. `SUBMIT_WAIT` is 200 s. A value outside 1 to 66 stops the mount at start. The message names this bound. This key is a setting of the whole store. If a later mount gives a different value, the mount is refused.
+The first stop signal (`SIGTERM`, `SIGINT` or `SIGHUP`) or the unmount of the mount ends these waits within one second. The wait of 10 s for a free upload slot does not use this limit. The maximum is 66 because the pool watchdog needs `SUBMIT_WAIT > 3 x stall_limit`. `SUBMIT_WAIT` is 200 s. A value outside 1 to 66 stops the mount at start. The message names this bound. This key is a setting of the whole store. If a later mount gives a different value, the mount is refused.
 
 The variable `SLICEFS_MACHINE_ID_FILE` has the same function as in earlier releases. The page [The machine id](machine-id.md) tells you when SliceFS uses this file.
 
