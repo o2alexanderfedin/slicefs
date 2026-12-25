@@ -2522,6 +2522,14 @@ impl SliceFsFilesystem {
         Arc::clone(&self.flush_ctl.busy_sources)
     }
 
+    /// The stop flag of the store of this mount. The process part is shared by
+    /// every store of the `App`; it is set at the first stop signal. The own
+    /// part belongs to this mount; it is set at the entry of `destroy`. Each
+    /// wait on `Stall` (Phases 69-72) reads it.
+    pub fn stop_flag(&self) -> storage_engine::StopFlag {
+        self.content.stop_flag()
+    }
+
     /// All bytes of the content `key` (for tests and tools).
     pub fn read_content(&self, key: &ObjectKey) -> Option<Vec<u8>> {
         content::get_all(&self.content, key)

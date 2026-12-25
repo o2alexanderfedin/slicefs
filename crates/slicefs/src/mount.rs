@@ -1978,6 +1978,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         let host = started.host().cloned();
         let own_ended = Arc::clone(&own_ended);
         let clock = started.fs.clock();
+        let stop_flag = started.fs.stop_flag();
         let limit = unmount_limit(config);
         let on_stop = move |sig| {
             eprintln!("{}", crate::signals::stop_text(sig, &[]));
@@ -1996,7 +1997,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
                 late: Arc::new(move |mp| eprintln!("{}", crate::signals::late_text(sig, mp, limit))),
             };
             let times = crate::store_host::StopTimes::with_limit(limit);
-            let stopped = crate::store_host::signal_stop(host.as_ref(), own, &ops, &clock, times);
+            let stopped = crate::store_host::signal_stop(host.as_ref(), own, &stop_flag, &ops, &clock, times);
             if stopped.starting > 0 {
                 eprintln!("[{}] the store process stops; {} mount(s) that are still starting end when their start ends", ts(), stopped.starting);
             }
