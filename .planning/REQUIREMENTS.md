@@ -27,7 +27,7 @@
 
 - [x] **WAIT-01**: A writer that waits for another writer's step does not get EIO while the store makes progress, also when one pack upload takes longer than 15 s. `STEP_WAIT_MAX` is removed.
 - [x] **WAIT-02**: The request deadline, the commit-gate wait and the parked-queue space wait do not end in EIO while the store makes progress.
-- [ ] **WAIT-03**: Replay, commit and the test harness use one blocking busy-retry on `Stall`. The pool watchdog sees progress from these waits.
+- [ ] **WAIT-03**: Replay, commit and the test harness use one blocking busy-retry on `Stall`. The pool watchdog sees progress from these waits. Partly done in Phase 69 (the harness, the flush retry and the parked write); the production commit and replay Write and Release move in Phase 71.
 
 ### Engine slot wait (ENG, #734)
 
@@ -101,7 +101,7 @@
 | STALL-04 | Phase 68 | Complete |
 | WAIT-01 | Phase 69 | Complete |
 | WAIT-02 | Phase 69 | Complete |
-| WAIT-03 | Phase 69 | Pending |
+| WAIT-03 | Phase 69, 71 | Partial (rest in Phase 71) |
 | ENG-01 | Phase 70 | Pending |
 | ENG-02 | Phase 70 | Pending |
 | ENG-03 | Phase 70 | Pending |

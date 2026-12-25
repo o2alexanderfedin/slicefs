@@ -294,7 +294,7 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 
 - [x] **Phase 67: Evidence, counters and red tests** - every source of EIO or `Busy` on the write path counts itself; one S7 run on current code names each cause (#170) (completed 2026-12-24)
 - [x] **Phase 68: Stall primitive and progress sources** - one no-progress detector, one store-wide progress count, `stall_limit` in `Config`, a stop flag (completed 2026-12-24)
-- [ ] **Phase 69: Patient waiters in the mount** - step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (#655, #422 wait cases)
+- [x] **Phase 69: Patient waiters in the mount** - step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (#655, #422 wait cases) (completed 2026-12-25)
 - [ ] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit
 - [ ] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss
 - [ ] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
@@ -356,7 +356,7 @@ Plans:
   2. The request deadline, the commit-gate wait and the parked-queue space wait: with a finished upload every 59 s for several rounds, none of them ends in EIO; with no progress, each ends at the stall limit. The tests fail before the change (WAIT-02).
   3. Replay, commit and the test harness use one blocking busy-retry on `Stall`: it waits while uploads finish, gives the typed busy error at the stall limit, and each progress step ticks the pool watchdog, so the daemon is not stopped while a progressing store is waited on (WAIT-03). The new release and commit cases of Phase 71 use the same retry.
   4. The stop flag of Phase 68 ends each of these waits at once, tested on a manual clock with no advance of the clock.
-**Plans**: 6/6 plans executed
+**Plans**: 6/6 plans complete
 
 Plans:
 - [x] 69-01-PLAN.md — Wave 0: the criterion tests, red on the phase base (logs saved, committed ignored), and the SlowBackend end-to-end spike
