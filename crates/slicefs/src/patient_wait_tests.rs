@@ -248,26 +248,31 @@ fn rounds(rig: &Rig) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
     (1..=ROUNDS).map(|n| (ROUND * n, rig.bumper())).collect()
 }
 
-/// `rounds`, for a step waiter that sees a bump only at its next turn
-/// (within a `TICK` of real time, while the pump of a drive can run ahead to
-/// the end of its stall). After each bump the script stays in its pass, so
-/// the clock does not move, until the waiter has started its stall again at
-/// the bump (`next_deadline` is the bump + `LIMIT`) or has left its wait.
-/// The waiter then sees each bump at its time, and its exit is exact.
-fn step_rounds(rig: &Rig) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
+/// `rounds`, for a waiter that sees a bump only at its next turn (within a
+/// `TICK` of real time, while the pump of a drive can run ahead to the end
+/// of its stall). After each bump the script stays in its pass, so the
+/// clock does not move, until the waiter has started its stall again at the
+/// bump (`next_deadline` is the bump + `LIMIT`) or has left its wait
+/// (`left`). The waiter then sees each bump at its time, and its exit is
+/// exact.
+fn seen_rounds(rig: &Rig, what: &'static str, left: Arc<dyn Fn() -> bool + Send + Sync>) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
     (1..=ROUNDS)
         .map(|n| {
             let at = ROUND * n;
-            let (bump, manual, fs) = (rig.bumper(), Arc::clone(&rig.manual), Arc::clone(&rig.fs));
+            let (bump, manual, left) = (rig.bumper(), Arc::clone(&rig.manual), Arc::clone(&left));
             let event: Box<dyn FnOnce() + Send> = Box::new(move || {
                 bump();
-                rt::until("the step waiter starts its stall again at the progress", || {
-                    manual.next_deadline() == Some(at + LIMIT) || fs.test_step_waiters() == 0
-                });
+                rt::until(what, || manual.next_deadline() == Some(at + LIMIT) || left());
             });
             (at, event)
         })
         .collect()
+}
+
+/// `seen_rounds` for a step waiter.
+fn step_rounds(rig: &Rig) -> Vec<(Duration, Box<dyn FnOnce() + Send>)> {
+    let fs = Arc::clone(&rig.fs);
+    seen_rounds(rig, "the step waiter starts its stall again at the progress", Arc::new(move || fs.test_step_waiters() == 0))
 }
 
 /// `rounds`, for a request that waits for park space: it sees a bump only
@@ -830,7 +835,10 @@ fn hold_gate(rig: &Rig) -> (Sender<()>, JoinHandle<()>) {
 /// WAIT-02, integration: a request (a scope of `LIMIT`) waits for the commit
 /// gate behind an exclusive holder, on a directory store. Real pack uploads
 /// end at 50 s and 100 s; the holder lets go at 130 s. The wait gets no EIO
-/// and gets the gate. On the base the wait ends at the fixed deadline of the
+/// and gets the gate at 130 s: the end of the hold wakes it (#839). The
+/// event of the script stays in its pass until the holder thread (which the
+/// clock does not track) has let go, so the clock does not move before the
+/// gate is free. On the base the wait ends at the fixed deadline of the
 /// scope, 60 s.
 #[test]
 fn i02_the_gate_wait_waits_while_real_uploads_end() {
@@ -840,6 +848,8 @@ fn i02_the_gate_wait_waits_while_real_uploads_end() {
         UPLOADS.iter().map(|&t| (Duration::from_secs(t), real_upload(&rig, 200 + t))).collect();
     events.push((LET_GO, Box::new(move || {
         go.send(()).ok();
+        rt::until("the holder of the gate let go", || holder.is_finished());
+        holder.join().expect("the holder of the gate ended");
     })));
     let script = script(&rig, events);
     let fs = Arc::clone(&rig.fs);
@@ -849,17 +859,18 @@ fn i02_the_gate_wait_waits_while_real_uploads_end() {
     });
     let at = rig.manual.now();
     finish(&rig, script);
-    holder.join().expect("the holder of the gate ended");
     assert_eq!(r, Ok(()), "the gate wait got {r:?} at {at:?}: it must wait while real uploads end");
-    assert!(at >= LET_GO, "the gate wait ended at {at:?}, before the holder let go at {LET_GO:?}");
+    assert_eq!(at, LET_GO, "the gate wait ended at {at:?}, not when the holder let go at {LET_GO:?}");
 }
 
 /// WAIT-02, criterion 2: a request waits for the commit gate, which another
 /// thread holds exclusive. While the store makes progress (5 rounds of
 /// 59 s) the wait goes on; it ends with EIO `LIMIT` after the last progress
 /// and counts one `gate_deadline`. On the base: EIO at the fixed request
-/// deadline (60 s from the start). It prints the real time of the wait
-/// (research assumption A8: the 1-10 ms poll of the gate wait).
+/// deadline (60 s from the start). The waiter sees a progress event at its
+/// next turn (`seen_rounds`). It prints the real time of the wait (research
+/// assumption A8; #839: a poll of 1-10 ms made this more than 120 s under a
+/// high machine load).
 #[test]
 fn w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last() {
     let rig = rig();
@@ -874,12 +885,16 @@ fn w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_th
         rt::hold(&go_rx);
     });
     rt::within(&held_rx).expect("the gate is held exclusive");
-    let script = script(&rig, rounds(&rig));
+    let gone = Arc::new(AtomicBool::new(false));
+    let left = Arc::clone(&gone);
+    let script = script(&rig, seen_rounds(&rig, "the gate waiter starts its stall again at the progress", Arc::new(move || left.load(Ordering::SeqCst))));
     let fs = Arc::clone(&rig.fs);
     let (r, wall) = rt::timed(|| {
         rig.manual.drive(STEP, last_round() + 2 * LIMIT, || {
             let _scope = RequestScope::enter(fs.clock(), LIMIT);
-            fs.gate_shared_bounded().map(|_| ())
+            let r = fs.gate_shared_bounded().map(|_| ());
+            gone.store(true, Ordering::SeqCst);
+            r
         })
     });
     let at = rig.manual.now();
@@ -919,7 +934,6 @@ const STOPS_PER_EVENT: u64 = 4;
 /// stops, which took more than 120 s of real time under a machine load of
 /// 50 on 32 CPUs.
 #[test]
-#[ignore = "red until the fix of #839"]
 fn g839_the_gate_wait_costs_a_few_clock_stops_for_each_event() {
     let rig = rig();
     let before = rig.counters();
@@ -938,6 +952,7 @@ fn g839_the_gate_wait_costs_a_few_clock_stops_for_each_event() {
     go.send(()).ok();
     holder.join().expect("the holder of the gate ended");
     let events = u64::from(ROUNDS) + 1;
+    eprintln!("the gate wait cost {stops} clock stops for {events} events and ended at {at:?}");
     assert!(
         stops <= STOPS_PER_EVENT * events,
         "the gate wait cost {stops} clock stops for {events} events (it ended at {at:?}): it must sleep until an event, not pause"
@@ -970,7 +985,6 @@ fn gate_waiter(rig: &Rig) -> (Receiver<Result<(), i32>>, JoinHandle<()>) {
 /// counts. On the base the wait paused on the clock between two asks, so it
 /// saw the free gate only after the clock moved.
 #[test]
-#[ignore = "red until the fix of #839"]
 fn g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move() {
     let rig = rig();
     let before = rig.counters();
@@ -995,7 +1009,6 @@ fn g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move() {
 /// asleep until store progress or its deadline. On the base the wait paused
 /// on the clock between two asks.
 #[test]
-#[ignore = "red until the fix of #839"]
 fn g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move() {
     let rig = rig();
     let shared = rig.fs.gate_shared();
@@ -1032,7 +1045,6 @@ const MID_WAIT: Duration = Duration::from_secs(30);
 /// the gate. On the base the wait paused on the clock and saw the progress
 /// only after the clock moved.
 #[test]
-#[ignore = "red until the fix of #839"]
 fn g839_store_progress_wakes_the_gate_wait_with_no_clock_move() {
     let rig = rig();
     let (go, holder) = hold_gate(&rig);
@@ -1320,9 +1332,9 @@ fn s04_a_stop_ends_a_gate_wait_at_once() {
         let _scope = RequestScope::enter(fs.clock(), LIMIT);
         tx.send(fs.gate_shared_bounded().map(|_| ())).ok();
     });
-    // The first pause of the waiter (1 ms) is a slice wait on the clock
-    // (`pause_watch`, not a sleeper): it is blocked in it.
-    rt::until("the gate waiter pauses on the clock", || rig.manual.next_deadline() == Some(Duration::from_millis(1)));
+    // The waiter sleeps on the clock until its stall limit and deadline
+    // (`GateWake::wait`, a slice wait, not a sleeper): it is blocked in it.
+    rt::until("the gate waiter sleeps on the clock", || rig.manual.next_deadline() == Some(LIMIT));
     let mark = Mark::now(&rig);
     rig.fs.stop_flag().stop_own();
     let s = mark.wait(&rig, &rx);

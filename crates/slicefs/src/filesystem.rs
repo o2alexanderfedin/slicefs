@@ -20,7 +20,7 @@ use crate::util::ts;
 
 use slicefs_traits::key::ObjectKey;
 use crate::content::{self, Content, Stream};
-use crate::request::{pause_watch, Patience, Verdict, NO_PART};
+use crate::request::{Patience, Verdict, NO_PART};
 use crate::follow::{Following, View};
 use crate::locks::{NamespaceLocks, NsGuard};
 use crate::overlay::{next_gen, Overlay};
@@ -1230,7 +1230,8 @@ pub(crate) enum FlushStep {
 }
 
 /// Counts one waiter for the exclusive commit gate while it lives
-/// (`SliceFsFilesystem::exclusive_wait`).
+/// (`hold_exclusive`: taken just before the wait, dropped when the gate is
+/// held).
 pub(crate) struct ExclusiveWait<'a>(&'a raw::atomic::AtomicUsize);
 
 impl<'a> ExclusiveWait<'a> {
@@ -1434,6 +1435,9 @@ pub struct SliceFsFilesystem {
     pub(crate) checkpoint_log: Option<std::sync::Weak<storage_engine::BranchLog>>,
     /// Shared by FUSE callbacks, exclusive for a timed commit (see `commit_gate()`).
     commit_gate: Arc<raw::RwLock<()>>,
+    /// The wake of the requests that wait for `commit_gate`: the end of each
+    /// exclusive hold of the gate calls it (#839; see `GateWake`).
+    gate_wake: GateWake,
     /// True while the write log is replayed: requests are not logged again.
     replaying: std::sync::atomic::AtomicBool,
     /// Dirty limit of one overlay (`DIRTY_LIMIT`; tests set it lower).
@@ -1622,6 +1626,7 @@ impl SliceFsFilesystem {
             read_only: false,
             checkpoint_log: None,
             commit_gate: Arc::new(raw::RwLock::new(())),
+            gate_wake: GateWake::default(),
             replaying: std::sync::atomic::AtomicBool::new(false),
             dirty_limit: AtomicUsize::new(DIRTY_LIMIT),
             dirty_budget: AtomicUsize::new(DIRTY_BUDGET),
@@ -1931,13 +1936,6 @@ impl SliceFsFilesystem {
     /// Test hook: commits (or GC starts) that wait for the exclusive gate now.
     pub fn test_gate_exclusive_waiters(&self) -> usize {
         self.gate_xwaiters.load(Ordering::Relaxed)
-    }
-
-    /// Count this thread as one that waits for the exclusive commit gate
-    /// until the returned guard drops (also on a panic). Take it just
-    /// before the wait and drop it when the gate is held.
-    pub(crate) fn exclusive_wait(&self) -> ExclusiveWait<'_> {
-        ExclusiveWait::enter(&self.gate_xwaiters)
     }
 
     /// Test hook: the counters of the flusher and the throttle.
@@ -2478,27 +2476,32 @@ impl SliceFsFilesystem {
     /// progress count of the store; each change extends the deadline of the
     /// request). It ends with `Err(EIO)`, and the job is not run, after
     /// `stall_limit` with no progress or at the deadline of the request (each
-    /// counts `gate_deadline`), or at once when the stop flag of the store is
-    /// set (counts nothing): a pause between two asks is a `pause_watch` that
-    /// only the stop flag ends, as the pause of `retry_busy` (69-04, review
-    /// IN-05). The pause is at most 10 ms, and each turn begins with a check
-    /// that sees any progress. A gate that is free at
-    /// the first ask costs no `Patience`. A request with no deadline
-    /// (`release`, `releasedir` under `request::without_deadline`) waits as
+    /// counts `gate_deadline`; the deadline wins a tie), or when the stop
+    /// flag of the store is set (counts nothing). Between two asks the
+    /// request sleeps (`GateWake::wait`, #839) until one of these events:
+    /// an exclusive hold of the gate ends (the gate can be free now), the
+    /// store makes progress, the stop flag is set, or the stall limit or the
+    /// deadline comes. It has no pause of its own: on a clock that a test
+    /// moves, one wait costs a few clock stops for each event, not one stop
+    /// for each pause. Progress and the stop flag are read at least once a
+    /// second (`chunk_store::sync::WAKE`). A gate that is free at the first
+    /// ask costs no `Patience`. A request with no deadline (`release`,
+    /// `releasedir` under `request::without_deadline`) waits as
     /// `gate_shared` does: a release that gives up would leave its handle
     /// open. The FUSE `serve` takes the gate through this.
     pub(crate) fn gate_shared_bounded(&self) -> Result<GateGuard<'_>, i32> {
         let Some(deadline) = crate::request::deadline() else {
             // A plain wait: with no turn the hold never gives up.
-            return hold_shared_until(&self.commit_gate, None).ok_or(libc::EIO);
+            return hold_shared_until(&self.commit_gate, &self.gate_wake, None).ok_or(libc::EIO);
         };
-        let mut wait: Option<(Patience, SyncWait)> = None;
+        let mut wait: Option<Patience> = None;
+        // The track of this wait on a clock that a test moves (made at the
+        // first sleep, kept until the wait ends).
+        let mut track = None;
         let mut verdict = Verdict::Wait;
         let got = {
-            let mut turn = |pause: Duration| {
-                let (p, nap) = wait.get_or_insert_with(|| {
-                    (Patience::start(self.content(), self.stall_limit(), Some(deadline.clone())), SyncWait::default())
-                });
+            let mut turn = |seen: u64| {
+                let p = wait.get_or_insert_with(|| Patience::start(self.content(), self.stall_limit(), Some(deadline.clone())));
                 // Store-wide progress keeps the wait and ticks the pool
                 // watchdog (review WR-01): the holder of the gate is a
                 // commit, and the commit waits for the uploads of the store.
@@ -2507,10 +2510,13 @@ impl SliceFsFilesystem {
                     return false;
                 }
                 let p = &*p;
-                pause_watch(nap, &**p.clock(), pause.min(p.left()), &|| p.stopped());
+                // Until an exclusive hold ends after `seen`, the store makes
+                // progress, the stop flag is set, or the stall limit or the
+                // deadline comes (`left`): the next turn sees which.
+                self.gate_wake.wait(seen, &**p.clock(), p.left(), &|| p.stopped() || p.changed(NO_PART), &mut track);
                 true
             };
-            hold_shared_until(&self.commit_gate, Some(&mut turn))
+            hold_shared_until(&self.commit_gate, &self.gate_wake, Some(&mut turn))
         };
         match got {
             Some(guard) => Ok(guard),
@@ -2524,9 +2530,12 @@ impl SliceFsFilesystem {
     }
 
     /// Hold the commit gate exclusively (a commit, the start of a GC), with
-    /// its `Rank::Gate` entry (see `gate_shared`).
+    /// its `Rank::Gate` entry (see `gate_shared`). The end of the hold wakes
+    /// the requests that wait for the gate (`GateWake`, #839). Every
+    /// exclusive hold of the gate goes through this: a hold of
+    /// `commit_gate().write()` would wake no waiter.
     pub fn gate_exclusive(&self) -> GateGuard<'_> {
-        hold_exclusive(&self.commit_gate, &self.gate_xwaiters)
+        hold_exclusive(&self.commit_gate, &self.gate_xwaiters, &self.gate_wake)
     }
 
     /// Access the metadata store (used by the mount command after unmount).
@@ -2631,54 +2640,196 @@ pub(crate) fn hold_shared(gate: &raw::RwLock<()>) -> GateGuard<'_> {
     GateGuard { _hold: hold, _rank: rank }
 }
 
+/// One ask for `gate` shared, with no wait (a poisoned gate is held too).
+fn try_shared(gate: &raw::RwLock<()>) -> Option<raw::RwLockReadGuard<'_, ()>> {
+    match gate.try_read() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// `hold_shared` that can give up: `None` when `turn` gives up before the
 /// gate is free (the `Rank::Gate` entry is removed again). With `None` as the
 /// turn it is `hold_shared`. While the gate is not free, the reader calls
-/// `turn(pause)` before it asks again: the turn pauses for about `pause` (1 ms
-/// that doubles up to 10 ms) and returns `false` to give up. A gate that is
-/// free at the first ask costs no turn. A free function, so the gate model
-/// (`loom_tests`) runs it on a gate of its own, with a turn of its own.
-pub(crate) fn hold_shared_until<'a>(gate: &'a raw::RwLock<()>, turn: Option<&mut dyn FnMut(Duration) -> bool>) -> Option<GateGuard<'a>> {
-    const PAUSE_FIRST: Duration = Duration::from_millis(1);
-    const PAUSE_MAX: Duration = Duration::from_millis(10);
+/// `turn(seen)` before it asks again. `seen` is the count of ended exclusive
+/// holds (`GateWake::ends`) that the reader read before the ask that failed:
+/// the turn sleeps until the count is not `seen` any more (or another event
+/// of its own) and returns `false` to give up. The count is read before the
+/// ask, so an exclusive hold that ends after the ask always changes it, and
+/// no wake is lost (#839). A gate that is free at the first ask costs no turn
+/// and no read of the count. A free function, so the gate models
+/// (`loom_tests`) run it on a gate of their own, with a turn of their own.
+pub(crate) fn hold_shared_until<'a>(gate: &'a raw::RwLock<()>, wake: &GateWake, turn: Option<&mut dyn FnMut(u64) -> bool>) -> Option<GateGuard<'a>> {
     let Some(turn) = turn else {
         return Some(hold_shared(gate));
     };
     let rank = sync::rank::enter(Rank::Gate);
-    let mut pause = PAUSE_FIRST;
+    if let Some(g) = try_shared(gate) {
+        return Some(GateGuard { _hold: GateHold::Shared { _g: g }, _rank: rank });
+    }
     loop {
-        match gate.try_read() {
-            Ok(g) => return Some(GateGuard { _hold: GateHold::Shared { _g: g }, _rank: rank }),
-            Err(std::sync::TryLockError::Poisoned(e)) => {
-                return Some(GateGuard { _hold: GateHold::Shared { _g: e.into_inner() }, _rank: rank });
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {}
+        let seen = wake.ends();
+        if let Some(g) = try_shared(gate) {
+            return Some(GateGuard { _hold: GateHold::Shared { _g: g }, _rank: rank });
         }
-        if !turn(pause) {
+        if !turn(seen) {
             drop(rank);
             return None;
         }
-        pause = (pause * 2).min(PAUSE_MAX);
     }
 }
 
 /// Hold `gate` exclusively with its `Rank::Gate` entry, counted in
 /// `xwaiters` while it waits (the body of
-/// `SliceFsFilesystem::gate_exclusive`; see `hold_shared`).
-pub(crate) fn hold_exclusive<'a>(gate: &'a raw::RwLock<()>, xwaiters: &'a raw::atomic::AtomicUsize) -> GateGuard<'a> {
+/// `SliceFsFilesystem::gate_exclusive`; see `hold_shared`). The end of the
+/// hold calls `wake.end()`, after the gate is free.
+pub(crate) fn hold_exclusive<'a>(gate: &'a raw::RwLock<()>, xwaiters: &'a raw::atomic::AtomicUsize, wake: &'a GateWake) -> GateGuard<'a> {
     let rank = sync::rank::enter(Rank::Gate);
     let waiting = ExclusiveWait::enter(xwaiters);
-    let hold = GateHold::Exclusive { _g: gate.write().unwrap_or_else(|e| e.into_inner()) };
+    let hold = GateHold::Exclusive { _g: gate.write().unwrap_or_else(|e| e.into_inner()), _end: GateEnd(wake) };
     drop(waiting);
     GateGuard { _hold: hold, _rank: rank }
 }
 
 /// The commit gate held, shared or exclusive (each guard is kept only for
 /// its drop). The gate is a std `RwLock`; under `--cfg loom` it is the loom
-/// one (`sync::raw`).
+/// one (`sync::raw`). The fields of a variant drop in their order: an
+/// exclusive hold frees the gate first, then wakes the waiters (`GateEnd`).
 enum GateHold<'a> {
     Shared { _g: raw::RwLockReadGuard<'a, ()> },
-    Exclusive { _g: raw::RwLockWriteGuard<'a, ()> },
+    Exclusive { _g: raw::RwLockWriteGuard<'a, ()>, _end: GateEnd<'a> },
+}
+
+/// The end of an exclusive hold of the commit gate: its drop calls
+/// `GateWake::end`. In `GateHold::Exclusive` it comes after the lock guard,
+/// so the gate is free when the waiters wake.
+struct GateEnd<'a>(&'a GateWake);
+
+impl Drop for GateEnd<'_> {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// The wake of the requests that wait for the commit gate (#839). A request
+/// waits for the gate when an exclusive hold (a commit, the start of a GC)
+/// has it, or when a writer waits for it: a std `RwLock` then lets no new
+/// reader in. In both cases an exclusive hold ends before the gate is free
+/// for the request, and the end of each exclusive hold counts here and wakes
+/// the waiters. A waiter reads the count before it asks for the gate
+/// (`ends`), and sleeps until the count is not that value (`wait`): an end
+/// after the ask is never lost.
+///
+/// The locks are std (`raw`) and have no rank: the end runs in the drop of a
+/// gate guard, under any lock of the thread. The order of the locks: the
+/// count, then the list of tracks, then the lock of the clock.
+pub(crate) struct GateWake {
+    /// The count of ended exclusive holds, and the condvar of the waiters.
+    /// In an `Arc`: the clock wake of a waiter (`LoopTrack::on_due`) keeps it.
+    pair: Arc<(raw::Mutex<u64>, raw::Condvar)>,
+    /// The tracks of the waiters now, on a clock that a test moves (none on
+    /// the system clock). A std mutex: it is not in a loom model (a loom
+    /// run has no track).
+    tracks: Mutex<Vec<std::sync::Weak<dyn storage_engine::LoopTrack>>>,
+}
+
+impl Default for GateWake {
+    fn default() -> Self {
+        GateWake { pair: Arc::new((raw::Mutex::new(0), raw::Condvar::new())), tracks: Mutex::new(Vec::new()) }
+    }
+}
+
+impl GateWake {
+    fn lock(&self) -> raw::MutexGuard<'_, u64> {
+        self.pair.0.lock().unwrap_or_else(raw::PoisonError::into_inner)
+    }
+
+    /// The count of ended exclusive holds. A waiter reads it before it asks
+    /// for the gate and gives it to `wait`.
+    pub(crate) fn ends(&self) -> u64 {
+        *self.lock()
+    }
+
+    /// An exclusive hold of the gate has ended (call it after the gate is
+    /// free): count it, tell a clock that a test moves that each waiter runs
+    /// now, and wake the waiters. The tracks are told before the notify, as
+    /// in `RetryPark` (`space_freed`): else the clock sees a waiter as one
+    /// that waits for its deadline, and can move on to that deadline before
+    /// the woken waiter asks for the gate.
+    pub(crate) fn end(&self) {
+        let mut ends = self.lock();
+        *ends = ends.wrapping_add(1);
+        let tracks = self.tracks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for t in tracks.iter().filter_map(std::sync::Weak::upgrade) {
+            t.runs();
+        }
+        drop(tracks);
+        drop(ends);
+        self.pair.1.notify_all();
+    }
+
+    /// Sleep until the count of ended exclusive holds is not `seen`, `cancel`
+    /// says stop, or `limit` of `clock` has passed. `cancel` runs with the
+    /// lock of the count held: it reads only atomics (the stop flag, the
+    /// progress count of the store). One slice blocks at most
+    /// `chunk_store::sync::WAKE` of real time, so `cancel` is read at least
+    /// once a second on the system clock, and once a `TICK` on a clock that
+    /// a test moves, with no move of the clock. On a clock that a test moves
+    /// the wait is a tracked loop that waits for `limit` (`track`: made at
+    /// the first sleep of a wait and kept for the next ones of the same
+    /// wait), with a clock wake: when the clock reaches the end of the
+    /// sleep, it wakes this wait at once. So the sleep costs one clock stop
+    /// at most, and none when an event ends it first.
+    pub(crate) fn wait(
+        &self,
+        seen: u64,
+        clock: &dyn storage_engine::Clock,
+        limit: Duration,
+        cancel: &dyn Fn() -> bool,
+        track: &mut Option<Arc<dyn storage_engine::LoopTrack>>,
+    ) {
+        // The whole sleep in one scope.
+        let scope = storage_engine::SliceScope::new(clock);
+        let until = clock.now().saturating_add(limit);
+        let mut ends = self.lock();
+        if track.is_none() {
+            *track = self.track(clock);
+        }
+        loop {
+            if *ends != seen || cancel() {
+                return;
+            }
+            let left = until.saturating_sub(clock.now());
+            if left.is_zero() {
+                return;
+            }
+            if let Some(t) = track.as_deref() {
+                t.waits(Some(until));
+            }
+            ends = self.pair.1.wait_timeout(ends, scope.slice(left).min(chunk_store::sync::WAKE)).unwrap_or_else(raw::PoisonError::into_inner).0;
+            if let Some(t) = track.as_deref() {
+                t.runs();
+            }
+        }
+    }
+
+    /// A track on `clock` for a waiter, if the clock tracks loops (a clock
+    /// that a test moves). It is listed for `end`, and its clock wake
+    /// notifies the waiters under the lock of the count. The caller holds
+    /// that lock.
+    fn track(&self, clock: &dyn storage_engine::Clock) -> Option<Arc<dyn storage_engine::LoopTrack>> {
+        let t: Arc<dyn storage_engine::LoopTrack> = clock.track("a wait for the commit gate").map(Arc::from)?;
+        let pair = Arc::clone(&self.pair);
+        t.on_due(Arc::new(move || {
+            let _ends = pair.0.lock().unwrap_or_else(raw::PoisonError::into_inner);
+            pair.1.notify_all();
+        }));
+        let mut tracks = self.tracks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        tracks.retain(|w| w.strong_count() > 0);
+        tracks.push(Arc::downgrade(&t));
+        Some(t)
+    }
 }
 
 /// A hold of the commit gate and its rank-1 entry (D-16, D-18: the gate
@@ -8553,9 +8704,9 @@ mod loom_tests {
     /// harness. `Mutex<StoreIo>` is not modeled: it is a std lock of rank 6
     /// (a leaf), with no condvar, held only for short store calls; the
     /// models replace the store with closures, and TSan and the stress run
-    /// cover it. `commit_timer::commit` takes the gate with its own inline
-    /// code, not through `hold_exclusive`, so this model covers the steps of
-    /// `hold_exclusive` only.
+    /// cover it. `commit_timer::commit` takes the gate through
+    /// `SliceFsFilesystem::gate_exclusive`, so through `hold_exclusive` too
+    /// (#839).
     #[test]
     fn loom_gate_commit_excludes_requests() {
         loom::model(|| {
@@ -8563,6 +8714,7 @@ mod loom_tests {
             assert_ne!(stripe(a), stripe(b), "the two inodes need two stripes");
             let gate = Arc::new(raw::RwLock::new(()));
             let xwaiters = Arc::new(ModelUsize::new(0));
+            let wake = Arc::new(GateWake::default());
             let ns = Arc::new(NamespaceLocks::new());
             let cells = Arc::new([sync::Mutex::new_keyed(Rank::Cell, a, ()), sync::Mutex::new_keyed(Rank::Cell, b, ())]);
             let started = Arc::new(ModelUsize::new(0));
@@ -8580,7 +8732,7 @@ mod loom_tests {
                 }));
             }
             threads.push(raw::thread::spawn(move || {
-                let _gate = hold_exclusive(&gate, &xwaiters);
+                let _gate = hold_exclusive(&gate, &xwaiters, &wake);
                 assert_eq!(
                     started.load(Ordering::SeqCst),
                     finished.load(Ordering::SeqCst),
@@ -8614,25 +8766,65 @@ mod loom_tests {
         loom::model(|| {
             let gate = Arc::new(raw::RwLock::new(()));
             let xwaiters = Arc::new(ModelUsize::new(0));
+            let wake = Arc::new(GateWake::default());
             let writing = Arc::new(ModelUsize::new(0));
-            let (g, x, w) = (Arc::clone(&gate), Arc::clone(&xwaiters), Arc::clone(&writing));
+            let (g, x, k, w) = (Arc::clone(&gate), Arc::clone(&xwaiters), Arc::clone(&wake), Arc::clone(&writing));
             let writer = raw::thread::spawn(move || {
-                let _gate = hold_exclusive(&g, &x);
+                let _gate = hold_exclusive(&g, &x, &k);
                 w.fetch_add(1, Ordering::SeqCst);
                 w.fetch_sub(1, Ordering::SeqCst);
             });
-            let (g, w) = (Arc::clone(&gate), Arc::clone(&writing));
+            let (g, k, w) = (Arc::clone(&gate), Arc::clone(&wake), Arc::clone(&writing));
             let patient = raw::thread::spawn(move || {
-                let hold = hold_shared_until(&g, None);
+                let hold = hold_shared_until(&g, &k, None);
                 assert!(hold.is_some(), "a reader with no deadline gets in");
                 assert_eq!(w.load(Ordering::SeqCst), 0, "a reader holds the gate while the writer does");
             });
             // A turn that gives up at once: as a deadline that has passed.
-            if let Some(_hold) = hold_shared_until(&gate, Some(&mut |_| false)) {
+            if let Some(_hold) = hold_shared_until(&gate, &wake, Some(&mut |_| false)) {
                 assert_eq!(writing.load(Ordering::SeqCst), 0, "a reader holds the gate while the writer does");
             }
             writer.join().unwrap();
             patient.join().unwrap();
+        });
+    }
+
+    /// M3c, the wake of the bounded read (#839): the real
+    /// `hold_shared_until` with the real `GateWake::wait` as its turn, with
+    /// no cancel and a limit of one hour, against the real `hold_exclusive`.
+    /// Threads: 2 (main, a writer). Bound: the `LOOM_MAX_PREEMPTIONS` of
+    /// model.sh (default 3).
+    ///
+    /// loom waits never time out, so the reader leaves its sleep only by a
+    /// wake: the end of the exclusive hold (`GateWake::end` in the drop of
+    /// the guard). The reader reads the count of ended holds before each ask
+    /// for the gate, so an end after a failed ask always wakes it. A lost
+    /// wake shows as a deadlock report. Invariants: the reader gets the gate
+    /// in every order, and never while the writer holds it.
+    #[test]
+    fn loom_gate_bounded_read_wakes_at_the_end_of_an_exclusive_hold() {
+        loom::model(|| {
+            let gate = Arc::new(raw::RwLock::new(()));
+            let xwaiters = Arc::new(ModelUsize::new(0));
+            let wake = Arc::new(GateWake::default());
+            let writing = Arc::new(ModelUsize::new(0));
+            let (g, x, k, w) = (Arc::clone(&gate), Arc::clone(&xwaiters), Arc::clone(&wake), Arc::clone(&writing));
+            let writer = raw::thread::spawn(move || {
+                let _gate = hold_exclusive(&g, &x, &k);
+                w.fetch_add(1, Ordering::SeqCst);
+                w.fetch_sub(1, Ordering::SeqCst);
+            });
+            let clock = storage_engine::SystemClock::default();
+            let mut track = None;
+            let mut turn = |seen: u64| {
+                wake.wait(seen, &clock, Duration::from_secs(3600), &|| false, &mut track);
+                true
+            };
+            let hold = hold_shared_until(&gate, &wake, Some(&mut turn));
+            assert!(hold.is_some(), "the reader gets the gate after the writer lets go");
+            assert_eq!(writing.load(Ordering::SeqCst), 0, "a reader holds the gate while the writer does");
+            drop(hold);
+            writer.join().unwrap();
         });
     }
 
