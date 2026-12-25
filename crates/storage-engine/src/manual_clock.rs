@@ -243,6 +243,37 @@ impl ManualClock {
         self.lock().sleepers.len()
     }
 
+    /// What the clock waits for now, in one line, for the message of a hang
+    /// guard of a test: the time, what is not settled (as in the panic of
+    /// `advance` at the settle cap), each tracked loop and what it does, and
+    /// each sleep and slice wait. It reads the state only: it records no
+    /// time for the calling thread.
+    pub fn describe(&self) -> String {
+        let st = self.lock();
+        let mut loops: Vec<String> = st
+            .loops
+            .values()
+            .map(|l| match l.phase {
+                Phase::Running => format!("{} runs its pass", l.name),
+                Phase::Waiting(None) => format!("{} waits for an event", l.name),
+                Phase::Waiting(Some(dl)) => format!("{} waits for {dl:?}", l.name),
+            })
+            .collect();
+        loops.sort();
+        let mut sleeps: Vec<String> = st.sleepers.values().map(|s| format!("{} until {:?}", s.name, s.deadline)).collect();
+        sleeps.sort();
+        let mut slices: Vec<String> = st.slices.values().map(|w| format!("{} until {:?}", w.name, w.deadline)).collect();
+        slices.sort();
+        format!(
+            "clock at {:?}; not settled: [{}]; loops: [{}]; sleeps: [{}]; slice waits: [{}]",
+            st.now,
+            st.unsettled().join("; "),
+            loops.join("; "),
+            sleeps.join("; "),
+            slices.join("; ")
+        )
+    }
+
     /// The least deadline after `now` that a thread waits for (in `sleep`, in a
     /// wait of slices, or as a tracked loop), if there is one.
     pub fn next_deadline(&self) -> Option<Duration> {
@@ -812,6 +843,35 @@ mod tests {
         assert_eq!(c.next_deadline(), Some(Duration::from_secs(5)), "the inner record did not change");
         drop(inner);
         assert_eq!(c.next_deadline(), Some(Duration::from_secs(30)), "the outer record has its change");
+    }
+
+    /// `describe` names the time, what holds the clock, each loop with what
+    /// it does, and each sleep and slice wait; it does not record a time for
+    /// the calling thread (a hang guard reads it from its own thread).
+    #[test]
+    fn describe_names_what_holds_the_clock() {
+        let c = ManualClock::new();
+        assert_eq!(c.describe(), "clock at 0ns; not settled: []; loops: []; sleeps: []; slice waits: []");
+        assert!(c.lock().seen.is_empty(), "describe records no time for its thread");
+        let pass = c.track("the pass").unwrap();
+        let line = c.describe();
+        assert!(line.contains("not settled: [loop the pass (thread ") && line.contains("has not finished its pass]"), "{line}");
+        assert!(line.contains("runs its pass"), "{line}");
+        pass.waits(Some(Duration::from_secs(2)));
+        let line = c.describe();
+        assert!(line.contains("not settled: []") && line.contains("waits for 2s"), "{line}");
+        drop(pass);
+        let scope = crate::SliceScope::new(c.as_ref());
+        scope.slice(Duration::from_secs(1));
+        let line = c.describe();
+        assert!(line.contains("slice waits: [") && line.contains("until 1s]"), "{line}");
+        drop(scope);
+        let (tx, rx) = mpsc::channel();
+        sleeper(&c, Duration::from_secs(3), tx);
+        let line = c.describe();
+        assert!(line.contains("sleeps: [") && line.contains("until 3s]"), "{line}");
+        c.advance(Duration::from_secs(3));
+        rx.recv_timeout(LIMIT).expect("the sleeper did not wake");
     }
 
     #[test]

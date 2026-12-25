@@ -230,43 +230,113 @@ fn watchdog(limit: Duration, seed: u64) -> mpsc::Sender<()> {
     tx
 }
 
+/// What a run does now, for the line of `stall_watchdog`.
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    /// The store setup and the files or directories of the mode.
+    Setup,
+    /// The workers run, with the commit passes between their ops.
+    Workers,
+    /// The workers have ended: the last commit runs.
+    FinalCommit,
+    /// The check of the data against the model.
+    Verify,
+}
+
+const STAGES: [Stage; 4] = [Stage::Setup, Stage::Workers, Stage::FinalCommit, Stage::Verify];
+
 /// The progress of a run, for `stall_watchdog`: the real time at which the
 /// last step ended (a setup step, a handler call, the end of the commit
-/// thread).
+/// thread), and what the run does now, for the line of the watchdog.
 struct Progress {
     start: Instant,
     last_ms: AtomicU64,
+    /// The `Stage` of the run (its index in `STAGES`).
+    stage: AtomicUsize,
+    /// The real time (ms from `start`) at which the commit pass that runs
+    /// now began, plus one; 0 when no pass runs.
+    pass_since: AtomicU64,
+    /// The commit passes that ended.
+    passes: AtomicU64,
+    /// The manual clock of the run, and the busy counters of its store once
+    /// the file system exists.
+    clock: std::sync::OnceLock<Arc<ManualClock>>,
+    busy: std::sync::OnceLock<Arc<storage_engine::BusyCounters>>,
 }
 
 impl Progress {
     fn new() -> Arc<Self> {
-        Arc::new(Progress { start: Instant::now(), last_ms: AtomicU64::new(0) })
+        Arc::new(Progress {
+            start: Instant::now(),
+            last_ms: AtomicU64::new(0),
+            stage: AtomicUsize::new(0),
+            pass_since: AtomicU64::new(0),
+            passes: AtomicU64::new(0),
+            clock: std::sync::OnceLock::new(),
+            busy: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// The real time from `start`, in ms.
+    fn ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
     }
 
     /// A step ended.
     fn tick(&self) {
-        self.last_ms.store(self.start.elapsed().as_millis() as u64, Ordering::SeqCst);
+        self.last_ms.store(self.ms(), Ordering::SeqCst);
     }
 
     /// The real time since the last step ended.
     fn idle(&self) -> Duration {
         self.start.elapsed().saturating_sub(Duration::from_millis(self.last_ms.load(Ordering::SeqCst)))
     }
+
+    fn set_stage(&self, stage: Stage) {
+        self.stage.store(stage as usize, Ordering::SeqCst);
+    }
+
+    /// A commit pass begins (on the commit thread).
+    fn pass_begins(&self) {
+        self.pass_since.store(self.ms() + 1, Ordering::SeqCst);
+    }
+
+    /// The commit pass ends.
+    fn pass_ends(&self) {
+        self.pass_since.store(0, Ordering::SeqCst);
+        self.passes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// What the run does now, in one line: the stage, the commit pass that
+    /// runs and for how long, the busy counters of the store and what the
+    /// manual clock waits for (`ManualClock::describe`).
+    fn describe(&self) -> String {
+        let stage = STAGES[self.stage.load(Ordering::SeqCst).min(STAGES.len() - 1)];
+        let since = self.pass_since.load(Ordering::SeqCst);
+        let pass = match since {
+            0 => "no commit pass runs".to_string(),
+            s => format!("a commit pass runs for {} ms", self.ms().saturating_sub(s - 1)),
+        };
+        let busy = self.busy.get().map_or_else(|| "none yet".to_string(), |b| format!("{:?}", b.snapshot()));
+        let clock = self.clock.get().map_or_else(|| "the system clock".to_string(), |m| m.describe());
+        format!("stage {stage:?}; {pass}; {} passes ended; busy counters {busy}; {clock}", self.passes.load(Ordering::SeqCst))
+    }
 }
 
 /// The hang guard of `run` (#582): if no step of the run ends in `limit`,
-/// print the seed and abort the process. The run does real disk I/O (the
-/// setup of the store, fsyncs, commits), so its whole time grows with the
-/// load of the host; a slow run that makes progress is not a hang. A commit
-/// is not a step: the commit thread commits for as long as the workers run,
-/// so its commits would hide a worker that does not come back. Dropping the
-/// sender (the end of the run) stops the thread.
+/// print the seed and what the run does (`Progress::describe`) and abort
+/// the process. The run does real disk I/O (the setup of the store,
+/// fsyncs, commits), so its whole time grows with the load of the host; a
+/// slow run that makes progress is not a hang. A commit is not a step: the
+/// commit thread commits for as long as the workers run, so its commits
+/// would hide a worker that does not come back. Dropping the sender (the
+/// end of the run) stops the thread.
 fn stall_watchdog(limit: Duration, seed: u64, progress: Arc<Progress>) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || loop {
         let idle = progress.idle();
         if idle >= limit {
-            eprintln!("STRESS watchdog: no progress for {} s, seed={seed}", limit.as_secs());
+            eprintln!("STRESS watchdog: no progress for {} s, seed={seed}: {}", limit.as_secs(), progress.describe());
             std::process::abort();
         }
         if let Err(mpsc::RecvTimeoutError::Disconnected) | Ok(()) = rx.recv_timeout(limit - idle) {
@@ -1008,10 +1078,12 @@ impl Ctx {
             if !tail {
                 // A commit that meets a busy store tries again while the store
                 // makes progress (the one blocking busy-retry, WAIT-03).
+                self.progress.pass_begins();
                 let (r, why) = match retry_busy(&self.fs, "commit", || timed_commit(&self.fs, &self.gate), Result::is_err) {
                     Retried::Done(r) => (r, None),
                     Retried::GaveUp { last, why, .. } => (last, Some(why)),
                 };
+                self.progress.pass_ends();
                 match r {
                     Ok(Some(t)) => {
                         ch.gate_wait.saturating_record(ns(t.gate_wait));
@@ -1215,6 +1287,9 @@ fn run(cfg: Config) -> Outcome {
     chunk_store::lock_stats::reset();
     let dir = TempDir::new().unwrap();
     let manual = (!cfg.real_time).then(ManualClock::new);
+    if let Some(m) = &manual {
+        let _ = progress.clock.set(Arc::clone(m));
+    }
     let fs = match &manual {
         Some(m) => common::new_fs_on(&common::manual_app(Arc::clone(m), storage_engine::Tuning::default()), dir.path(), cfg.wal.clone()),
         None => new_fs(dir.path(), cfg.wal.clone()),
@@ -1223,6 +1298,7 @@ fn run(cfg: Config) -> Outcome {
     if let Some(m) = &manual {
         assert!(std::ptr::addr_eq(Arc::as_ptr(&clock), Arc::as_ptr(m)), "the file system of the run is not on its ManualClock");
     }
+    let _ = progress.busy.set(fs.busy_counters());
     progress.tick();
     // The forced-drop knobs of the long run (`Config::from_env`); off by default.
     if cfg.drop_every > 0 {
@@ -1312,6 +1388,7 @@ fn run(cfg: Config) -> Outcome {
         // The commit loop has its track before the first op moves the clock,
         // so its first commit is at `commit_every`. (An error: it ended first.)
         let _ = tracked.recv();
+        ctx.progress.set_stage(Stage::Workers);
         let handles: Vec<_> = (0..cfg.threads)
             .map(|t| {
                 let ctx = &ctx;
@@ -1334,9 +1411,11 @@ fn run(cfg: Config) -> Outcome {
         let joined: Vec<_> = handles.into_iter().map(|j| j.join()).collect();
         dirty_total = ctx.fs.test_dirty_total();
         virtual_time = ctx.manual.as_ref().map(|m| m.now());
+        ctx.progress.set_stage(Stage::FinalCommit);
         stop.stop();
         let (ch, cm) = committer.join().expect("commit thread panicked");
         ctx.progress.tick();
+        ctx.progress.set_stage(Stage::Verify);
         commit = ch;
         mismatches.extend(cm);
         for j in joined {
@@ -1618,6 +1697,72 @@ fn strict_gate_catches_a_request_without_the_gate() {
     let _off = Off;
     chunk_store::sync::rank::require_gate(true);
     let _ = h::handle_write(&fs, fh, 0, b"x");
+}
+
+/// The real time that `a_watchdog_abort_prints_its_line_on_stderr` waits
+/// for its child process to end.
+const CHILD_LIMIT: Duration = Duration::from_secs(60);
+
+/// The child of `a_watchdog_abort_prints_its_line_on_stderr` (with
+/// `STRESS_WATCHDOG_CHILD` set): the watchdog of a run with a limit of zero,
+/// so it aborts the process at once. The child runs under the output
+/// capture of the test harness, as the suite does.
+#[test]
+#[ignore = "runs as the child of a_watchdog_abort_prints_its_line_on_stderr, with STRESS_WATCHDOG_CHILD set"]
+fn watchdog_child() {
+    if std::env::var_os("STRESS_WATCHDOG_CHILD").is_none() {
+        return;
+    }
+    let progress = Progress::new();
+    let _ = progress.clock.set(ManualClock::new());
+    let _watchdog = stall_watchdog(Duration::ZERO, 7, progress);
+    // The abort ends the process; the parent bounds the wait.
+    loop {
+        std::thread::park();
+    }
+}
+
+/// An abort of the watchdog of a run prints its line on the standard error
+/// of the process, also under the output capture of the test harness: the
+/// line names the seed, the stage of the run and what the manual clock waits
+/// for. (The abort of .planning/debug/69-stress-harness-abort.md came with
+/// no text: the line went to the capture, and the abort lost it.)
+#[test]
+fn a_watchdog_abort_prints_its_line_on_stderr() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let out_dir = TempDir::new().unwrap();
+    let (out, err) = (out_dir.path().join("out"), out_dir.path().join("err"));
+    let start = Instant::now();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "watchdog_child", "--ignored", "--test-threads", "1"])
+        .env("STRESS_WATCHDOG_CHILD", "1")
+        .env("RUST_BACKTRACE", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .spawn()
+        .unwrap();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if start.elapsed() >= CHILD_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child did not end in {CHILD_LIMIT:?}; killed\n--- stderr\n{}", std::fs::read_to_string(&err).unwrap_or_default());
+        }
+        // real time: event poll: the end of a real child process
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let text = format!(
+        "status {status:?}\n--- stdout\n{}--- stderr\n{}",
+        std::fs::read_to_string(&out).unwrap_or_default(),
+        std::fs::read_to_string(&err).unwrap_or_default()
+    );
+    assert_eq!(status.signal(), Some(libc::SIGABRT), "the child ended by the abort of the watchdog: {text}");
+    let want = "STRESS watchdog: no progress for 0 s, seed=7: stage Setup; no commit pass runs; 0 passes ended; busy counters none yet; clock at 0ns; not settled: []";
+    let line = std::fs::read_to_string(&err).unwrap_or_default();
+    assert!(line.contains(want), "the line of the watchdog is on the standard error of the child: {text}");
 }
 
 /// The long run, by hand (use `--release`). Env vars: see `Config::from_env`.
