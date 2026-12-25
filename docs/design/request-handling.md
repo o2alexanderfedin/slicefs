@@ -95,10 +95,12 @@ and its write state open.
 
 Code that runs with no scope (the flusher, the commit timer, the tests) has
 no deadline. A step wait or a busy retry in such code still ends after
-`stall_limit` with no store progress. In a request, the deadline and the
-stall end at the same time, and the deadline wins: the exit counts
-`request_deadline`. With no scope, the exit counts `step_wait` or
-`busy_limit`.
+`stall_limit` with no store progress. For a step wait or a busy retry in a
+request, the deadline and the stall end at the same time, and the deadline
+wins: the exit counts `request_deadline`. With no scope, the exit counts
+`step_wait` or `busy_limit`. The gate wait counts `gate_deadline`, and the
+wait for room in the retry park counts `parked_queue_space`, at both
+exits.
 
 ## The commit gate
 
