@@ -433,16 +433,21 @@ impl Drop for Uploads {
 /// failed upload (WR-01 of the phase 57 review): the pack is no longer busy,
 /// an upload thread keeps an error in `Flight::failed`, and the waiters wake.
 /// Without it a flush, a commit and the unmount wait for the pack for ever.
-/// It does nothing when the upload ends with no panic.
+/// It does nothing when the upload ends with no panic. `counted` is set when
+/// `Core::upload` counted its end: then a later unwind of the thread, which
+/// has no link to this upload, must not count the end again.
 struct Unwound<'a> {
     core: &'a Core,
     seq: u64,
     background: bool,
+    counted: std::cell::Cell<bool>,
 }
 
 impl Drop for Unwound<'_> {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
+        // `panicking` is true for any unwind of the thread. The end counted
+        // already when `Core::upload` reached its block: nothing to do then.
+        if !std::thread::panicking() || self.counted.get() {
             return;
         }
         let mut fl = lock(&self.core.flight);
@@ -3151,7 +3156,7 @@ impl Core {
     /// same lock that marks the pack failed: a flush never sees the failed
     /// pack without the error.
     fn upload(&self, job: Job, background: bool) -> Result<()> {
-        let _unwound = Unwound { core: self, seq: job.seq, background };
+        let unwound = Unwound { core: self, seq: job.seq, background, counted: std::cell::Cell::new(false) };
         let done = self.write_pack(&job);
         {
             let mut fl = lock(&self.flight);
@@ -3179,6 +3184,7 @@ impl Core {
             // waiter that sees the new count under the lock also sees the
             // pack list as this end left it.
             self.store.progress.fetch_add(1, Ordering::Release);
+            unwound.counted.set(true);
         }
         self.slot.notify_all();
         done

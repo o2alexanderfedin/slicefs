@@ -143,3 +143,33 @@ fn the_count_is_on_the_store_and_a_new_writer_does_not_reset_it() {
     w2.flush().unwrap();
     assert_eq!(w2.progress(), c + 1);
 }
+
+/// WR-02 of the Phase 68 review: an upload that ends ok on a thread that
+/// already unwinds counts once. The guard of the upload must not count the
+/// end again just because the thread is panicking.
+#[test]
+fn an_upload_end_inside_an_unwind_counts_once() {
+    /// Flushes the writer when it drops, so the upload runs during the unwind.
+    struct FlushOnDrop<'a>(&'a Writer);
+    impl Drop for FlushOnDrop<'_> {
+        fn drop(&mut self) {
+            assert!(std::thread::panicking(), "the flush runs during an unwind");
+            self.0.flush().unwrap();
+        }
+    }
+
+    let _dog = watchdog("an_upload_end_inside_an_unwind_counts_once", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let s = store(&m, Tuning::default());
+    let w = branch(&s);
+    let before = w.progress();
+    let packs = packs_of(&m).len();
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _flush = FlushOnDrop(&w);
+        w.put(&noise(400, OBJECT)).unwrap();
+        panic!("an unrelated panic of the caller");
+    }));
+    assert!(run.is_err());
+    assert_eq!(packs_of(&m).len() - packs, 1, "the flush wrote one pack");
+    assert_eq!(w.progress(), before + 1, "one upload end, one step");
+}
