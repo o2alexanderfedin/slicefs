@@ -47,10 +47,10 @@ requirements-completed: [WAIT-02]
 actuals:
   tokens: 22412
   tasks: 3
-  commits: 5
+  commits: 7
 plan_head_before: 04e69a6b6f4bf3eb041237d9f040a5e3be74743d
-plan_head_after: 6abd0999b5e9a4229579f8064151c3db29b4db12
-commits: 5
+plan_head_after: 205521c8fa9400999c269ed8a897df21ece48bea
+commits: 7
 
 duration: 51min
 completed: 2026-12-25
@@ -73,6 +73,8 @@ completed: 2026-12-25
 3. **Fix of the round script `space_rounds`** (found by mutation M30): `abd761c9`
 4. **Task 3: mutation log**: `31fe009e`
 5. **`destroy_drains_the_park` under the stop rule**: `6abd0999`
+6. **First SUMMARY and state**: `955c5995`
+7. **Statistical mutation row M32 for `space_freed`**: `205521c8`
 
 ## What changed
 
@@ -125,7 +127,7 @@ completed: 2026-12-25
 | `cargo test -p slicefs-cli --lib` | 87 passed |
 | `--test store_busy_tests --test lock_free_io --test reply_after_locks --test patient_waits` | 11, 32, 2, 3 passed |
 | The 8 new or un-ignored park tests, 40 runs in a row (after deviation 1) | 40 of 40 green |
-| `MODEL_CRATES=slicefs RUST_STABLE=stable scripts/safety/model.sh` | MODEL ok (11 models), after Task 1 and after Task 2 |
+| `MODEL_CRATES=slicefs RUST_STABLE=stable scripts/safety/model.sh` | MODEL ok (11 models), after Task 1, after Task 2 and on the final tree |
 | `RUST_STABLE=stable scripts/safety/clippy.sh` | CLIPPY result=ok, UNSAFE result=ok (on the final tree) |
 | `scripts/time-inventory.sh --gate` | exit 0; unclassified 0, fixed-wait 0, busy-wait 0 |
 | `cargo check --workspace --all-targets` | ok |
@@ -160,6 +162,7 @@ Tracer gate after Task 1 (end-of-phase mode, automated verify only): the Task 1 
 - For each row: the build worked, exactly one `--exact` test ran under `timeout 300`, that test failed with a panic on its own assert, and the exit was 101. After each row, `git status --short -- crates` was empty.
 - **The IDs are M24-M31, as the plan names them.** The highest ID before this plan is M23 (69-04), so these IDs are new and unique. M17-M20 were used two times before this plan, in 69-03 and in 69-04. This plan does not use them again. The log header says this. I kept the plan's IDs and did not use a `69-05-M1` form, because the verify regex `^RESULT M[0-9]*: red` does not match that form.
 - The first run of M30 was red on a script panic, not on its time assert. The fix is deviation 2. The log was then written again, and all 8 rows ran on the fixed tree.
+- **M32** is an extra row for deviation 1. It removes the two `space_freed()` calls. It is statistical: red in 4 of 40 runs. Its result line has a different form (`RESULT M32 (deviation 1, statistical): ...`), so the plan's verify still counts exactly 8 rows.
 
 ## Deviations from Plan
 
@@ -173,7 +176,11 @@ Tracer gate after Task 1 (end-of-phase mode, automated verify only): the Task 1 
   - The track has an `on_due` wake that notifies `space` under the state lock, as `SyncWait::wait_on_until` does (69-03).
   - `Shared::space_freed` calls `runs()` on each live space track. `pop_head` and `close_and_drain` call it under the state lock, before the notify. This is what `has_work` already does for the retry thread.
   - The system clock does not track, so production does not change. No timeout, limit or assert changed.
-- **Evidence:** after the fix, the 8 park tests passed 40 runs in a row.
+- **Evidence (statistical, see M32 in the mutation log):**
+  - Without the track and `space_freed`: 2 failures in about 14 runs.
+  - With the track but without the two `space_freed()` calls: 4 of 40 runs failed, with EIO at 160-175 s.
+  - With both: 40 of 40 runs green, two times.
+  - So `space_freed` is the cure. No deterministic test holds it (see "Open").
 - **Files:** `crates/slicefs/src/retry.rs`. **Commit:** `34f5a3a9`
 
 **2. [Rule 1 - Bug in a test] `space_rounds` did not see a waiter that left before a round (found by M30)**
@@ -207,6 +214,10 @@ Tracer gate after Task 1 (end-of-phase mode, automated verify only): the Task 1 
 **6. [Rule 2] Test helpers that do not panic before the park is empty**
 - `advance_to` and `empty_on` in `retry::tests` capture the result first, then empty and drain the park, and assert last. A failed test therefore does not hang in `RetryPark::drop`, which drains on a frozen manual clock.
 
+## Open
+
+- **No deterministic test for `space_freed`.** The only evidence is statistical (M32: 4 of 40 red without it, 0 of 40 with it). A deterministic test needs a view of the phase of a loop of the `ManualClock`. `next_deadline()` also lists the slice wait of the waiter, so it is the same with and without the break. Adding such a view to `storage-engine` was outside the scope of this plan.
+
 ## Notes for later plans
 
 - **69-06:** `docs/design/request-handling.md:116,158` still names `STORE_BUSY_RETRY_MAX`. That page belongs to 69-06. The gate of this plan is `-- crates` only.
@@ -237,4 +248,4 @@ None. There is no new endpoint, auth path, file access or schema change.
 ## Self-Check: PASSED
 
 - The SUMMARY and the three logs exist.
-- Commits `607d1df8`, `34f5a3a9`, `abd761c9`, `31fe009e` and `6abd0999` are in HEAD.
+- Commits `607d1df8`, `34f5a3a9`, `abd761c9`, `31fe009e`, `6abd0999`, `955c5995` and `205521c8` are in HEAD.
