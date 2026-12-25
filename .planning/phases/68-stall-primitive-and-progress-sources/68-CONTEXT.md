@@ -72,6 +72,7 @@ It delivers:
 <deferred>
 ## Deferred Ideas
 
+- Phases 69 and 70 (found in 68-01): a real-time condvar wait does not wake when the stop flag is set, because `SystemClock::slice` gives the full wait time. A wait that must end at a stop needs a wake source, for example the `notify_all` of `Core.slot` when the flag is set, or a cap on the wait slice.
 - Phase 70: the final commit after `destroy` runs with the stop flag set. If the engine wait ends at once on the flag, a final commit with full upload slots fails. Phase 70 decides how the final commit waits (research 68, finding 3).
 - Phase 71: the commit loses the busy mark where `metadata/src/store.rs` turns put and sync errors into `MetaError::Corrupted(String)`, and errors kept from other threads (`begin_put_sync`) are out of reach of a thread-local mark.
 - A part-level progress tick from the backend (S3 multipart parts, chunked local write), for one pack that takes longer than `stall_limit`. Research: do not add in v2.10 unless evidence shows a real case.
