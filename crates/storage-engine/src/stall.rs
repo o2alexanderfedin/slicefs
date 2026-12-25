@@ -101,3 +101,101 @@ impl StopFlag {
         StopFlag { process: Arc::clone(&self.process), own: Arc::new(AtomicBool::new(false)) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Clock, ManualClock};
+
+    const LIMIT: Duration = Duration::from_secs(60);
+    const NS: Duration = Duration::from_nanos(1);
+
+    #[test]
+    fn no_progress_is_seen_at_exactly_the_limit_and_not_before() {
+        let clock = ManualClock::new();
+        let mut stall = Stall::new(7, clock.now(), LIMIT);
+        clock.advance(LIMIT - NS);
+        assert!(!stall.observe(7, clock.now()));
+        clock.advance(NS);
+        assert!(stall.observe(7, clock.now()));
+        assert_eq!(stall.left(clock.now()), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_change_of_the_count_starts_the_time_again() {
+        let clock = ManualClock::new();
+        let mut stall = Stall::new(7, clock.now(), LIMIT);
+        clock.advance(LIMIT);
+        assert!(!stall.observe(8, clock.now()));
+        assert_eq!(stall.left(clock.now()), LIMIT);
+        clock.advance(LIMIT - NS);
+        assert!(!stall.observe(8, clock.now()));
+        clock.advance(NS);
+        assert!(stall.observe(8, clock.now()));
+        // A smaller count is also a change: the rule is `!=`, as in `pool::Watch`.
+        assert!(!stall.observe(5, clock.now()));
+        assert_eq!(stall.left(clock.now()), LIMIT);
+    }
+
+    #[test]
+    fn left_is_the_time_to_the_limit() {
+        let clock = ManualClock::new();
+        let stall = Stall::new(1, clock.now(), LIMIT);
+        clock.advance(Duration::from_secs(20));
+        assert_eq!(stall.left(clock.now()), Duration::from_secs(40));
+        clock.advance(Duration::from_secs(100));
+        assert_eq!(stall.left(clock.now()), Duration::ZERO);
+    }
+
+    /// A small wait loop: `check` before each sleep.
+    fn wait_on(clock: &ManualClock, stall: &mut Stall, stop: &StopFlag) -> StallVerdict {
+        loop {
+            match stall.check(0, clock.now(), stop) {
+                StallVerdict::Wait => clock.sleep(stall.left(clock.now())),
+                other => return other,
+            }
+        }
+    }
+
+    #[test]
+    fn the_stop_flag_ends_a_wait_at_once_with_no_clock_advance() {
+        let clock = ManualClock::new();
+        let mut stall = Stall::new(0, clock.now(), LIMIT);
+        let process = StopFlag::default();
+        process.stop_process();
+        assert_eq!(stall.check(0, clock.now(), &process), StallVerdict::Stopped);
+        let own = StopFlag::default();
+        own.stop_own();
+        assert_eq!(stall.check(0, clock.now(), &own), StallVerdict::Stopped);
+        // The flag wins over the time.
+        clock.advance(LIMIT * 2);
+        assert_eq!(stall.check(0, clock.now(), &process), StallVerdict::Stopped);
+        // The loop returns with no sleep.
+        let mut stall = Stall::new(0, clock.now(), LIMIT);
+        let before = clock.now();
+        assert_eq!(wait_on(&clock, &mut stall, &process), StallVerdict::Stopped);
+        assert_eq!(clock.now(), before);
+        assert_eq!(clock.next_deadline(), None);
+        // With no flag and no progress the loop ends at the limit.
+        let start = clock.now();
+        let mut stall = Stall::new(0, start, LIMIT);
+        let none = StopFlag::default();
+        let verdict = clock.drive(Duration::from_secs(1), Duration::from_secs(120), || wait_on(&clock, &mut stall, &none));
+        assert_eq!(verdict, StallVerdict::Stalled);
+        assert_eq!(clock.now() - start, LIMIT);
+    }
+
+    #[test]
+    fn a_stop_of_one_store_leaves_the_others_and_the_process_stop_reaches_all() {
+        let p = StopFlag::default();
+        let (a, b) = (p.for_store(), p.for_store());
+        a.stop_own();
+        assert!(a.is_set());
+        assert!(!b.is_set());
+        assert!(!p.is_set());
+        assert!(a.clone().is_set());
+        p.stop_process();
+        assert!(b.is_set());
+        assert!(!StopFlag::default().is_set());
+    }
+}
