@@ -290,10 +290,10 @@ and lists affected files; it does not scan every physical pack or copy. See [Che
   order. The parked data is limited to 8 MiB. At unmount, the daemon gives
   every parked request one last try. If the store is still busy, that request
   fails with `EIO`. The first stop signal (`SIGTERM`, `SIGINT` or `SIGHUP`)
-  does the same before the unmount: from that signal, a write, a `flush` or
-  an `fsync` that meets a busy store fails with `EIO` and is not tried
-  again. This applies to each mount of the store process, also while the
-  mount still serves other requests. The journal of the write log has no
+  does the same before the unmount. From that signal on, a write, a `flush`
+  or an `fsync` that meets a busy store fails with `EIO`, and SliceFS does
+  not try it again. This applies to each mount of the store process. It also
+  applies while the mount still serves other requests. The journal of the write log has no
   write-behind. On a slow disk, the kernel can keep many unsynced bytes of the
   journal. The next sync then waits for all of them. A release or a commit that
   meets a busy store loses no data. The file stays in memory and in the write

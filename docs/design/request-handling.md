@@ -57,7 +57,7 @@ deadline is a time on the clock of the mount (see [clocks.md](clocks.md)).
 The deadline slides. Each wait of the request reads the progress count of
 the store (`Patience::check` in `request.rs`). When the count changes, the
 wait moves the deadline to `stall_limit` after that time
-(`Deadline::extend`). The deadline never moves back, and all clones of the
+(`Deadline::extend`). The deadline never moves back. All clones of the
 deadline share one time. Thus a request ends at its deadline only after
 `stall_limit` with no store progress.
 
@@ -92,15 +92,16 @@ that is 120.2 s with the default. This is also below 200 s.
 The step wait and the gate wait have no upper limit while the store makes
 progress. Store progress also comes from work that is not the holder: the
 flusher, the commit timer, the writes of other files, and the other mounts
-of the store process. Thus a holder that is stuck (for example on a lock)
+of the store process. Thus a holder that is stuck (for example, on a lock)
 keeps its waiters in the wait while the store moves for other work. Each
-waiter also tells the pool that the workers move, so the pool limit of
-200 s does not find the stuck holder. This is a known cost (review WR-01).
-A tick only when the waited step moves does not prevent it, and it can
-abort a correct wait: a holder that waits for the uploads of other work
-does not move its step, and its waiter can wait longer than 200 s (for
-example 5 rounds of 59 s). The gate wait has the same rule: the holder of
-the gate is a commit, and the commit waits for the uploads of the store.
+waiter also tells the pool that the workers move (a tick). Thus the pool
+limit of 200 s does not find the stuck holder. This is a known cost
+(review WR-01). A tick only when the waited step moves does not prevent
+this cost, and it can abort a correct wait. A holder that waits for the
+uploads of other work does not move its step. Its waiter can wait longer
+than 200 s (for example, 5 rounds of 59 s). The gate wait has the same
+rule: the holder of the gate is a commit, and the commit waits for the
+uploads of the store.
 
 `release` and `releasedir` have no deadline
 (`request::without_deadline`). The kernel does not make the process wait
