@@ -107,6 +107,13 @@ pub fn parse_secs_nonzero(s: &str) -> Result<u64, String> {
     }
 }
 
+/// Parse `--stall-limit` and its key `mount.stall_limit`: whole seconds from 1
+/// to the maximum that the pool watchdog allows. One check for the flag, the
+/// variable and the key of the file.
+pub fn parse_stall_limit(s: &str) -> Result<u64, String> {
+    slicefs::config::check_stall_limit(parse_secs(s)?)
+}
+
 /// SliceFS deduplicating filesystem
 #[derive(Parser, Debug)]
 #[command(name = "slicefs", version, about = "SliceFS deduplicating filesystem")]
@@ -210,8 +217,8 @@ pub enum Cmd {
     /// `--follow-interval`, `--tar`, `--force-takeover`, `--hash` and
     /// `--chunk-profile`. The options that set how the store process runs are
     /// options of the whole store (for example `--local-dir`, `--workers`,
-    /// `--commit-interval`, `--gc-interval`, `--compression` and
-    /// `--dirty-limit`). The first mount sets them. A later mount can give an
+    /// `--commit-interval`, `--gc-interval`, `--compression`, `--stall-limit`
+    /// and `--dirty-limit`). The first mount sets them. A later mount can give an
     /// option of the whole store as a flag, as an environment variable or as a
     /// key of the configuration file. If that value is not the value of the store
     /// process, the mount is refused. The message names the option and the two
@@ -349,6 +356,15 @@ pub enum Cmd {
         /// is allowed.
         #[arg(long, value_name = "N", value_parser = parse_workers)]
         workers: Option<usize>,
+        /// The stall limit of the store process, in whole seconds. The range
+        /// is 1 to 66. The default is 60. A wait for the store ends with an
+        /// error when no pack upload ends for this time. The maximum is 66
+        /// because the pool watchdog needs `SUBMIT_WAIT > 3 x stall_limit`.
+        /// `SUBMIT_WAIT` is 200 s. This is an option of the whole store. The
+        /// key `mount.stall_limit` or the variable `SLICEFS_MOUNT_STALL_LIMIT`
+        /// also sets it.
+        #[arg(long, value_name = "SECONDS", value_parser = parse_stall_limit)]
+        stall_limit: Option<u64>,
         /// The ref to mount: a branch mounts writable, a tag or a pin
         /// read-only (a write gives "Read-only file system"). A tag mount
         /// holds its commit, so the collector keeps it while the mount runs,
