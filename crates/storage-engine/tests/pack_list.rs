@@ -785,3 +785,527 @@ fn a_page_that_ends_at_max_entries_moves_its_end() {
     assert_eq!(m.written, 2);
     assert_eq!(counts(m.list.unwrap()), vec![2, 4, 3, 2]);
 }
+
+// ---------------------------------------------------------------------------
+// #836: the merge checked against a model of the cut rule, with seeded keys.
+// ---------------------------------------------------------------------------
+
+/// The pages of a new build of `packs` (rising order of the key) by the cut
+/// rule alone: a page ends after a cut key or at `max_entries` packs, and the
+/// last page ends with the list. A model that uses no code of the builder.
+fn model_pages(cfg: PackListCfg, packs: &[PackName]) -> Vec<Vec<PackName>> {
+    let mut out = Vec::new();
+    let mut page = Vec::new();
+    for p in packs {
+        page.push(*p);
+        if cfg.cut(&p.key) || page.len() >= cfg.max_entries {
+            out.push(std::mem::take(&mut page));
+        }
+    }
+    if !page.is_empty() {
+        out.push(page);
+    }
+    out
+}
+
+/// The packs of each page of `list`, in order (no page for `None`).
+fn read_pages(s: &Store, list: Option<SnapName>) -> Vec<Vec<PackName>> {
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    let mut r = ListReader::open(s, list).unwrap();
+    let mut out = Vec::new();
+    while let Some(p) = r.next_page().unwrap() {
+        out.push(p);
+    }
+    out
+}
+
+/// The page objects of `list`, in the order of its pages: a list of one page
+/// is that page; a longer list is its index and then its pages.
+fn page_objects(s: &Store, list: Option<SnapName>) -> Vec<SnapName> {
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    let all = objects(s, list);
+    match all.len() {
+        1 => all,
+        _ => all[1..].to_vec(),
+    }
+}
+
+/// The count of all objects of the snapshot space of the store.
+fn snap_count(s: &Store) -> usize {
+    let mut n = 0;
+    s.packs
+        .snap_each(&mut |_| {
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+    n
+}
+
+/// One merge of `base` with `added` and `removed` (each in rising order of
+/// the key), with the origins of `writer`, and every check of #836 on it:
+/// - the new list holds exactly `base + added - removed`, in order, each
+///   pack once (no loss, no duplicate);
+/// - its pages are those of a new build by the cut rule ([`model_pages`]);
+/// - each page object that the base names too stands for the same packs
+///   (it reads alone as that page), and `reused` counts these;
+/// - `written` is the count of objects of the new list that the base does
+///   not name, and the store got exactly that many new objects;
+/// - no written page has the packs of a page of the base (no page is written
+///   again with no change), when no pack of `added` is in the base already
+///   (a pack that comes again in a closed page with a new pack after it
+///   makes the merge read that page and write it again: see
+///   `a_pack_that_comes_again_with_a_new_pack_after_it`);
+/// - with no change the result is `base`, and nothing is written;
+/// - the merge holds at most two pages and the index buffer.
+fn check_merge(s: &Store, base: Option<SnapName>, added: &[PackName], removed: &[PackName], writer: u128) -> storage_engine::pack_list::Merged {
+    let cfg = s.t.pack_list;
+    let old_pages = read_pages(s, base);
+    let old: Vec<PackName> = old_pages.iter().flatten().copied().collect();
+    let old_objects: BTreeSet<SnapName> = base.map(|b| objects(s, b)).unwrap_or_default().into_iter().collect();
+    let old_page_set: BTreeSet<&Vec<PackName>> = old_pages.iter().collect();
+    let before = snap_count(s);
+
+    let mut num = 0u64;
+    let origin = Box::new(move || {
+        num += 1;
+        Origin { writer: WriterId(writer), num }
+    });
+    let m = ListBuilder::merge(s, origin, base, added, removed).unwrap();
+
+    let mut want: BTreeSet<PackName> = old.iter().copied().collect();
+    want.extend(added);
+    for p in removed {
+        want.remove(p);
+    }
+    let want: Vec<PackName> = want.into_iter().collect();
+    let new_pages = read_pages(s, m.list);
+    let got: Vec<PackName> = new_pages.iter().flatten().copied().collect();
+    assert_eq!(got.len(), want.len(), "the count of packs of the merge");
+    assert_eq!(got, want, "the packs of the merge");
+    assert!(got.windows(2).all(|w| w[0].key < w[1].key), "the packs are in rising order, each once");
+    assert_eq!(new_pages, model_pages(cfg, &want), "the pages of a new build");
+    assert_eq!(m.list.is_none(), want.is_empty(), "an empty list has no object");
+
+    let new_objects = m.list.map(|l| objects(s, l)).unwrap_or_default();
+    let fresh: Vec<SnapName> = new_objects.iter().filter(|o| !old_objects.contains(o)).copied().collect();
+    assert_eq!(m.written as usize, fresh.len(), "written: the objects of the new list that the base does not name");
+    assert_eq!(snap_count(s) - before, fresh.len(), "the merge stored only the objects of its list");
+    let readd = added.iter().any(|p| old.binary_search(p).is_ok());
+    let names = page_objects(s, m.list);
+    assert_eq!(names.len(), new_pages.len());
+    let mut reused = 0u64;
+    for (name, page) in names.iter().zip(&new_pages) {
+        if old_objects.contains(name) {
+            reused += 1;
+            assert!(there(s, *name), "the page {name} that the list names again is there");
+            assert_eq!(read_pages(s, Some(*name)), vec![page.clone()], "the page {name} that the list names again has its packs");
+            assert!(old_page_set.contains(page), "a page named again is a page of the base");
+        } else if !readd {
+            assert!(!old_page_set.contains(page), "a page with no change is written again: {} packs", page.len());
+        }
+    }
+    assert_eq!(m.reused, reused, "reused: the pages of the base that the new list names");
+    if m.list == base {
+        assert_eq!(m.written, 0, "no change writes nothing");
+        assert_eq!(got, old);
+    }
+    if got == old && !readd {
+        assert_eq!((m.list, m.written), (base, 0), "with no change the result is the base");
+    }
+    assert!(m.peak <= 2 * cfg.max_entries + 64, "peak {}", m.peak);
+    m
+}
+
+/// A free place of the key order in the open range (`lo`, `hi`), next to
+/// `lo` when `near_lo`, else next to `hi`; `None` when the range is full.
+fn free_place(used: &BTreeSet<u64>, lo: u64, hi: u64, near_lo: bool) -> Option<u64> {
+    let mut at = if near_lo { lo.checked_add(1)? } else { hi.checked_sub(1)? };
+    loop {
+        if at <= lo || at >= hi {
+            return None;
+        }
+        if !used.contains(&at) {
+            return Some(at);
+        }
+        at = if near_lo { at + 1 } else { at - 1 };
+    }
+}
+
+/// The change of one merge of the seeded test: packs added and removed,
+/// aimed at the pages of `cur` (a list with the pages `pages`). Places are
+/// the order of the keys ([`key_at`]).
+fn seeded_change(s: &Store, rng: &mut Rng, cfg: PackListCfg, cur: &[PackName], pages: &[Vec<PackName>]) -> (Vec<PackName>, Vec<PackName>) {
+    let place = |p: &PackName| p.len;
+    let mut used: BTreeSet<u64> = cur.iter().map(place).collect();
+    let mut added: BTreeSet<PackName> = BTreeSet::new();
+    let mut removed: BTreeSet<PackName> = BTreeSet::new();
+    let cut = |rng: &mut Rng| rng.below(u64::from(cfg.cut_one_in)) == 0;
+    let add = |used: &mut BTreeSet<u64>, added: &mut BTreeSet<PackName>, at: Option<u64>, c: bool| {
+        if let Some(at) = at {
+            used.insert(at);
+            added.insert(key_at(s, at, c));
+        }
+    };
+    // The open range after page `i`: from its last pack to the next page.
+    let gap = |i: usize| {
+        let lo = place(pages[i].last().unwrap());
+        let hi = pages.get(i + 1).map_or(u64::MAX, |p| place(&p[0]));
+        (lo, hi)
+    };
+    let ops = 1 + rng.below(4);
+    for _ in 0..ops {
+        let n = pages.len() as u64;
+        let op = rng.below(12);
+        if n == 0 {
+            let c = cut(rng);
+            let at = 1 + rng.below(1 << 40);
+            if !used.contains(&at) {
+                add(&mut used, &mut added, Some(at), c);
+            }
+            continue;
+        }
+        let i = rng.below(n) as usize;
+        match op {
+            // Just after the last pack of a page (a closed page, or the last).
+            0 => {
+                let (lo, hi) = gap(i);
+                let c = cut(rng);
+                let at = free_place(&used, lo, hi, true);
+                add(&mut used, &mut added, at, c);
+            }
+            // Just before the first pack of the next page.
+            1 => {
+                let (lo, hi) = gap(i);
+                let c = cut(rng);
+                let at = free_place(&used, lo, hi, false);
+                add(&mut used, &mut added, at, c);
+            }
+            // Inside a page.
+            2 if pages[i].len() >= 2 => {
+                let j = rng.below(pages[i].len() as u64 - 1) as usize;
+                let c = cut(rng);
+                let at = free_place(&used, place(&pages[i][j]), place(&pages[i][j + 1]), rng.below(2) == 0);
+                add(&mut used, &mut added, at, c);
+            }
+            // `max_entries` plain packs in the gap after a page: they fill
+            // whole pages, so the next page starts where it started.
+            3 => {
+                let (lo, hi) = gap(i);
+                let mut at = lo;
+                for _ in 0..cfg.max_entries {
+                    let Some(next) = free_place(&used, at, hi, true) else { break };
+                    add(&mut used, &mut added, Some(next), false);
+                    at = next;
+                }
+            }
+            // Before the first pack, or after the last pack.
+            4 => {
+                let c = cut(rng);
+                let at = match rng.below(2) {
+                    0 => free_place(&used, 0, place(&cur[0]), rng.below(2) == 0),
+                    _ => free_place(&used, place(cur.last().unwrap()), u64::MAX, true),
+                };
+                add(&mut used, &mut added, at, c);
+            }
+            // A pack of the list goes.
+            5 => {
+                removed.insert(cur[rng.below(cur.len() as u64) as usize]);
+            }
+            // The last pack of a page goes (the pack that ends the page).
+            6 => {
+                removed.insert(*pages[i].last().unwrap());
+            }
+            // The last pack of a page comes again, with a new pack after it.
+            7 => {
+                added.insert(*pages[i].last().unwrap());
+                let (lo, hi) = gap(i);
+                let c = cut(rng);
+                let at = free_place(&used, lo, hi, true);
+                add(&mut used, &mut added, at, c);
+            }
+            // A pack that the list does not have goes; a new pack comes and
+            // goes in the same merge.
+            8 => {
+                let (lo, hi) = gap(i);
+                if let Some(at) = free_place(&used, lo, hi, rng.below(2) == 0) {
+                    used.insert(at);
+                    let p = key_at(s, at, cut(rng));
+                    removed.insert(p);
+                    if rng.below(2) == 0 {
+                        added.insert(p);
+                    }
+                }
+            }
+            // A pack of the list comes and goes in the same merge.
+            9 => {
+                let p = cur[rng.below(cur.len() as u64) as usize];
+                added.insert(p);
+                removed.insert(p);
+            }
+            // A page goes whole.
+            10 => {
+                removed.extend(pages[i].iter().copied());
+            }
+            // A new pack at a random place.
+            _ => {
+                let c = cut(rng);
+                let at = 1 + rng.below(1 << 40);
+                if !used.contains(&at) {
+                    add(&mut used, &mut added, Some(at), c);
+                }
+            }
+        }
+    }
+    (added.into_iter().collect(), removed.into_iter().collect())
+}
+
+/// #836, T-49-22: thousands of seeded merges on small pages (`max_entries`
+/// 4 to 16, `cut_one_in` 2 to 16): many pages end at `max_entries`. Each seed
+/// builds a list of up to 80 packs (or starts with no list) and makes a
+/// chain of merges, each on the list of the last one. The changes aim at the
+/// pages: packs just after the last pack of a page, just before the next
+/// page, inside a page, a run of `max_entries` packs in one gap, before the
+/// first and after the last pack, removed packs (also the last pack of a
+/// page and a whole page), a pack that comes and goes in one merge, a pack
+/// that comes again. Each merge passes [`check_merge`].
+#[test]
+fn seeded_merges_keep_every_pack_and_the_pages_of_a_new_build() {
+    let _dog = watchdog("seeded_merges_keep_every_pack_and_the_pages_of_a_new_build", LIMIT);
+    const SEEDS: u64 = 1_200;
+    const STEPS: u64 = 6;
+    let mut merges = 0u64;
+    let (mut reused, mut written, mut new_arm) = (0u64, 0u64, 0u64);
+    for seed in 0..SEEDS {
+        let mut rng = Rng::new(seed);
+        let cfg = PackListCfg { cut_one_in: 1 << (1 + rng.below(4)), max_entries: 4 + rng.below(13) as usize };
+        let (s, _) = store(cfg);
+        let n = match rng.below(8) {
+            0 => 0,
+            _ => rng.below(81),
+        };
+        let mut cur: Vec<PackName> = (1..=n).map(|k| key_at(&s, k << 24, rng.below(u64::from(cfg.cut_one_in)) == 0)).collect();
+        let (mut list, _) = build(&s, 1, &cur);
+        assert_eq!(read_pages(&s, list), model_pages(cfg, &cur), "seed {seed}: the model is the cut rule of the builder");
+        for step in 0..STEPS {
+            let pages = model_pages(cfg, &cur);
+            let (added, removed) = seeded_change(&s, &mut rng, cfg, &cur, &pages);
+            let m = check_merge(&s, list, &added, &removed, 1_000 + u128::from(step));
+            // A page named again that a change of its key range came after:
+            // the new arm of the merge (#836).
+            let gap_add = pages.iter().enumerate().any(|(i, p)| {
+                let last = p.last().unwrap().key;
+                let end = pages.get(i + 1).map(|q| q[0].key);
+                added.iter().any(|a| a.key > last && end.is_none_or(|e| a.key < e))
+            });
+            if gap_add && m.reused > 0 {
+                new_arm += 1;
+            }
+            merges += 1;
+            reused += m.reused;
+            written += m.written;
+            list = m.list;
+            cur = read_pages(&s, list).into_iter().flatten().collect();
+        }
+    }
+    eprintln!("seeded merges: {SEEDS} seeds, {merges} merges, {reused} pages named again, {written} objects written, {new_arm} merges with a gap add and a page named again");
+    assert!(new_arm > 2_000, "the seeds reach the case of #836: {new_arm}");
+}
+
+/// The base of the edge cases (`max_entries` 4; `c` = a cut key):
+/// [10 20c] [30 40 50 60] (ends at max_entries) [70 75 80c] [90c].
+fn edge_base(s: &Store) -> Vec<PackName> {
+    let ks = [(10, false), (20, true), (30, false), (40, false), (50, false), (60, false), (70, false), (75, false), (80, true), (90, true)];
+    ks.iter().map(|&(k, c)| key_at(s, k, c)).collect()
+}
+
+/// The count of packs of each page of `list`.
+fn counts_of(s: &Store, list: Option<SnapName>) -> Vec<usize> {
+    read_pages(s, list).iter().map(Vec::len).collect()
+}
+
+/// #836: edge cases of the merge, each through [`check_merge`] (packs, pages
+/// of a new build, pages named again, exact written count), with the exact
+/// counts here too: no list, a list of one page, a pack at the very start
+/// and the very end, a pack after the last pack of the last page, the last
+/// pack of a page that ends at `max_entries` removed, a pack added and one
+/// removed in one merge, a page named again before a page that becomes too
+/// big, a run of `max_entries` packs after a page that ends at max_entries,
+/// a pack that comes and goes, and all packs removed.
+#[test]
+fn merge_edge_cases_around_pages_that_end_at_max_entries() {
+    let _dog = watchdog("merge_edge_cases_around_pages_that_end_at_max_entries", LIMIT);
+    let (s, _) = store(PackListCfg { cut_one_in: 64, max_entries: 4 });
+    let at = |k: u64, c: bool| key_at(&s, k, c);
+    let mut writer = 10u128;
+    let mut next = || {
+        writer += 1;
+        writer
+    };
+    let base = edge_base(&s);
+    let fresh = |packs: &[PackName], w: u128| build(&s, w, packs).0;
+
+    // No list: a merge with no pack gives no list; packs give a new build.
+    let m = check_merge(&s, None, &[], &[], next());
+    assert_eq!((m.list, m.written, m.reused), (None, 0, 0));
+    let m = check_merge(&s, None, &[at(10, false), at(20, true), at(30, false)], &[], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (3, 0, vec![2, 1]));
+
+    // A list of one open page [10 20 30]: it is the list, with no index.
+    let one = fresh(&[at(10, false), at(20, false), at(30, false)], next());
+    let m = check_merge(&s, one, &[at(5, false)], &[], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (1, 0, vec![4]));
+    let m = check_merge(&s, one, &[at(40, false)], &[], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (1, 0, vec![4]));
+    let m = check_merge(&s, one, &[at(40, false), at(50, false)], &[], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (3, 0, vec![4, 1]));
+    // A list of one closed page [10 20c]: a pack after it starts a new page,
+    // and the page is named again.
+    let closed = fresh(&[at(10, false), at(20, true)], next());
+    let m = check_merge(&s, closed, &[at(30, false)], &[], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (2, 1, vec![2, 1]));
+    assert_eq!(page_objects(&s, m.list)[0], closed.unwrap());
+
+    let list = fresh(&base, next());
+    // At the very start: the first page and the index.
+    let m = check_merge(&s, list, &[at(5, false)], &[], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (2, 3, vec![3, 4, 3, 1]));
+    // After the last pack of the last page (it ends at the cut key 90): the
+    // last page is named again, the new pack starts a new page.
+    let m = check_merge(&s, list, &[at(95, false)], &[], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (2, 4, vec![2, 4, 3, 1, 1]));
+    // The last pack of the page that ends at max_entries goes: its end moves
+    // to 70, and [75 80c] is new.
+    let m = check_merge(&s, list, &[], &[at(60, false)], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (3, 2, vec![2, 4, 2, 1]));
+    // A pack comes in the gap after page 0 and the first pack of page 0
+    // goes: page 0 changes, so it is not named again.
+    let m = check_merge(&s, list, &[at(25, false)], &[at(10, false)], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (4, 1, vec![1, 4, 4, 1]));
+    // Two packs in the gap after page 0, before the page that ends at
+    // max_entries: page 0 is named again, the next page gets too big and
+    // splits, up to [80c]; [90c] is named again.
+    let m = check_merge(&s, list, &[at(25, false), at(27, false)], &[], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (4, 2, vec![2, 4, 4, 1, 1]));
+    let names = page_objects(&s, m.list);
+    let old = page_objects(&s, list);
+    assert_eq!((names[0], names[4]), (old[0], old[3]));
+    // A pack in the gap and the remove of a pack that the list does not
+    // have: as the pack alone.
+    let m = check_merge(&s, list, &[at(25, false)], &[at(26, false)], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (3, 2, vec![2, 4, 4, 1]));
+    // `max_entries` packs after the page that ends at max_entries: that page
+    // is named again, the new packs fill one page, and the next pages are
+    // named again.
+    let run: Vec<PackName> = (61..=64).map(|k| at(k, false)).collect();
+    let m = check_merge(&s, list, &run, &[], next());
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (2, 4, vec![2, 4, 4, 3, 1]));
+    // A new pack that comes and goes: no change, the result is the base.
+    let m = check_merge(&s, list, &[at(25, false)], &[at(25, false)], next());
+    assert_eq!((m.list, m.written, m.reused), (list, 0, 4));
+    // A pack of the list that comes and goes: it is removed.
+    let m = check_merge(&s, list, &[at(40, false)], &[at(40, false)], next());
+    assert_eq!(counts_of(&s, m.list), vec![2, 4, 2, 1]);
+    // All packs go: no list, nothing written.
+    let m = check_merge(&s, list, &[], &base, next());
+    assert_eq!((m.list, m.written), (None, 0));
+    // All packs but page 0 go: the list is page 0 alone, named again, and
+    // nothing is written.
+    let m = check_merge(&s, list, &[], &base[2..], next());
+    assert_eq!((m.list, m.written, m.reused), (Some(page_objects(&s, list)[0]), 0, 1));
+}
+
+/// #836: the last pack of a closed page comes again (the writer does not
+/// send such a pack, but the merge takes it) with a new pack after it. The
+/// added packs of the key range of the page do not all come after its last
+/// pack, so the merge reads the page and writes it again with the same
+/// packs under a new name: one object more than the least. The list is
+/// still right (packs and pages of a new build). This pins that count.
+#[test]
+fn a_pack_that_comes_again_with_a_new_pack_after_it() {
+    let _dog = watchdog("a_pack_that_comes_again_with_a_new_pack_after_it", LIMIT);
+    let (s, _) = store(PackListCfg { cut_one_in: 64, max_entries: 4 });
+    let base = edge_base(&s);
+    let (list, _) = build(&s, 1, &base);
+    let m = check_merge(&s, list, &[key_at(&s, 20, true), key_at(&s, 25, false)], &[], 2);
+    assert_eq!((m.written, m.reused, counts_of(&s, m.list)), (4, 1, vec![2, 4, 4, 1]));
+    assert_eq!(read_pages(&s, m.list)[0], read_pages(&s, list)[0], "page 0 has the same packs");
+    assert_ne!(page_objects(&s, m.list)[0], page_objects(&s, list)[0], "page 0 is written again");
+}
+
+/// The inputs of the probe of #836 (`.planning/debug/836-pack-list-four-objects.md`):
+/// the 20,000 packs of `names(.., 20_000, 7)` with the SMALL pages, built
+/// with the origins of writer 1, and for seed `i` the root pack and the new
+/// pack of the two commits of the D-10 tracer.
+fn probe_inputs(s: &Store, i: u64) -> (PackName, PackName) {
+    let r1 = PackName { key: PackKey(s.object_id(&[b"r1".as_slice(), &i.to_le_bytes()].concat()).0), len: 7 };
+    let n = PackName { key: PackKey(s.object_id(&[b"nn".as_slice(), &i.to_le_bytes()].concat()).0), len: 8 };
+    (r1, n)
+}
+
+/// #836 regression: the 17 seeds of the probe that wrote 4 list objects for
+/// one new pack before the fix, with the exact counts now. In the 12 gap
+/// seeds the new pack comes after the cut key that ends page P, and the next
+/// page ends at max_entries: P is named again (before the fix it was written
+/// again with the same packs), the next page moves its end, and one more
+/// page and the index are written (3). In the 5 split seeds the new pack is
+/// a cut key inside a page that ends at max_entries: the page splits, the
+/// rest and the next page pass max_entries, so three pages and the index are
+/// written (4, also before the fix: those pages all change).
+#[test]
+fn the_seeds_of_836_write_their_exact_counts() {
+    let _dog = watchdog("the_seeds_of_836_write_their_exact_counts", LIMIT);
+    let (s, _, _) = driven();
+    let (base, _) = build(&s, 1, &names(&s, 20_000, 7));
+    let gap = [2825u64, 3732, 4439, 5870, 5926, 6059, 6977, 8595, 13716, 16725, 17362, 18835];
+    let split = [2048u64, 3256, 3483, 4900, 10009];
+    for (seeds, want) in [(&gap[..], 3u64), (&split[..], 4)] {
+        for &i in seeds {
+            let (r1, n) = probe_inputs(&s, i);
+            let id = 1000 + 2 * u128::from(i);
+            let m1 = check_merge(&s, base, &[r1], &[], id);
+            let m2 = check_merge(&s, m1.list, &[n], &[], id + 1);
+            let l1 = m1.list.unwrap();
+            let pages = read_pages(&s, Some(l1));
+            // The page whose key range holds the new pack, and the page that
+            // holds the keys around it.
+            let range = pages.iter().rposition(|p| p[0].key <= n.key).unwrap_or(0);
+            let inside = n.key <= pages[range].last().unwrap().key;
+            let forced = |p: &Vec<PackName>| !SMALL.cut(&p.last().unwrap().key);
+            eprintln!("seed {i}: written {}, page {range} inside {inside}, n cut {}", m2.written, SMALL.cut(&n.key));
+            assert_eq!(m2.written, want, "seed {i}: the list objects of the commit of the new pack");
+            match want {
+                3 => {
+                    assert!(!inside && !forced(&pages[range]) && forced(&pages[range + 1]), "seed {i}: a gap before a page at max_entries");
+                    assert!(page_objects(&s, m2.list).contains(&page_objects(&s, Some(l1))[range]), "seed {i}: the page before the new pack is named again");
+                }
+                _ => assert!(inside && SMALL.cut(&n.key) && forced(&pages[range]), "seed {i}: a cut key inside a page at max_entries"),
+            }
+        }
+    }
+}
+
+/// #836, the shape of the CI case: the 20,000 packs of SMALL pages, a root
+/// pack and one new pack, over 300 seeds (after the 17 above). Each merge
+/// passes [`check_merge`]: the list is the packs and the pages of a new
+/// build, and it writes only the pages whose packs changed and the index.
+#[test]
+fn one_new_pack_on_20000_packs_writes_only_changed_pages() {
+    let _dog = watchdog("one_new_pack_on_20000_packs_writes_only_changed_pages", LIMIT);
+    let (s, _, _) = driven();
+    let (base, _) = build(&s, 1, &names(&s, 20_000, 7));
+    let mut hist = std::collections::BTreeMap::<u64, u64>::new();
+    for i in 20_000..20_300u64 {
+        let (r1, n) = probe_inputs(&s, i);
+        let id = 1000 + 2 * u128::from(i);
+        let m1 = check_merge(&s, base, &[r1], &[], id);
+        let m2 = check_merge(&s, m1.list, &[n], &[], id + 1);
+        assert!((2..=4).contains(&m2.written), "seed {i}: {} objects", m2.written);
+        *hist.entry(m2.written).or_default() += 1;
+    }
+    eprintln!("one new pack on 20,000 packs: objects written {hist:?}");
+}
