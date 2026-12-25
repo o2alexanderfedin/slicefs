@@ -2480,7 +2480,9 @@ impl SliceFsFilesystem {
     /// `stall_limit` with no progress or at the deadline of the request (each
     /// counts `gate_deadline`), or at once when the stop flag of the store is
     /// set (counts nothing): a pause between two asks is a `pause_watch` that
-    /// the stop flag or a change of the progress ends. A gate that is free at
+    /// only the stop flag ends, as the pause of `retry_busy` (69-04, review
+    /// IN-05). The pause is at most 10 ms, and each turn begins with a check
+    /// that sees any progress. A gate that is free at
     /// the first ask costs no `Patience`. A request with no deadline
     /// (`release`, `releasedir` under `request::without_deadline`) waits as
     /// `gate_shared` does: a release that gives up would leave its handle
@@ -2505,7 +2507,7 @@ impl SliceFsFilesystem {
                     return false;
                 }
                 let p = &*p;
-                pause_watch(nap, &**p.clock(), pause.min(p.left()), &|| p.stopped() || p.changed(NO_PART));
+                pause_watch(nap, &**p.clock(), pause.min(p.left()), &|| p.stopped());
                 true
             };
             hold_shared_until(&self.commit_gate, Some(&mut turn))
