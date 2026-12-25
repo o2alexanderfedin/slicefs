@@ -1,0 +1,304 @@
+# HEAD 9407ba16aeb40fe58a4dcb8eb0bb5556efce13f0
+# changed vs 09609318:
+#   crates/slicefs-cli/tests/patient_waits.rs
+#   crates/slicefs/src/lib.rs
+#   crates/slicefs/src/patient_wait_tests.rs
+# (only test files of this plan; no production file changed)
+# run 1: integration tests on a real store (MemShared), --test-threads=1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.08s
+     Running tests/patient_waits.rs (target/debug/deps/patient_waits-ec83eac9be107bb2)
+running 3 tests
+test a_blocking_write_retry_waits_while_real_uploads_end ... FAILED
+test a_parked_write_waits_while_real_uploads_end ... FAILED
+test a_step_waiter_gets_no_eio_while_a_real_pack_upload_takes_40_s ... FAILED
+failures:
+---- a_blocking_write_retry_waits_while_real_uploads_end stdout ----
+[08:19:38.054][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.055][FUSE] write: the chunk store is busy (a slow seal or sync); the write waits and tries again for up to 60 s
+[08:19:38.065][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.074][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.082][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.091][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.100][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.109][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.120][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.128][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.136][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.147][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.155][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.164][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.174][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.184][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.194][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.202][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.210][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.221][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.230][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.238][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.247][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.254][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.264][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.272][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.279][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.290][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.299][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.310][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.319][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.328][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.341][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.349][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.358][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.367][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.378][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.385][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.395][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.404][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.414][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.423][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.433][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.442][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.451][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.460][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.469][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.479][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.490][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.662][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.671][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.680][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.688][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.697][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.705][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.714][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.722][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.730][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:38.730][FUSE] write: the chunk store stayed busy for 60.1 s (56 new tries); the write fails with EIO
+thread 'a_blocking_write_retry_waits_while_real_uploads_end' (81176923) panicked at crates/slicefs-cli/tests/patient_waits.rs:405:5:
+assertion `left == right` failed: a write failed (piece, errno, time) while real uploads ended
+  left: Some((3, 5, 60.15s))
+ right: None
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- a_parked_write_waits_while_real_uploads_end stdout ----
+[08:19:39.138][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.138][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
+[08:19:39.154][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.171][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.187][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.201][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.216][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.233][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.248][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.263][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.279][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.295][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.308][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.325][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.341][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.360][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.376][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.389][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.403][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.416][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.432][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.448][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.463][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.477][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.494][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.508][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.523][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.540][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.554][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.571][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.586][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.602][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.618][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.633][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.647][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.663][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.681][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.697][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.712][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.727][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.741][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.758][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.772][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.786][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.801][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.815][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.830][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.845][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:39.858][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:40.028][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:40.044][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:40.058][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:40.074][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:40.091][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:40.108][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:40.123][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:40.138][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:40.153][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:40.154][FUSE] write: the chunk store stayed busy for 61.0 s (56 new tries); it fails with EIO
+[t=1798186780.154][slow-write] ino=1 busy_wait_ms=60950
+thread 'a_parked_write_waits_while_real_uploads_end' (81176978) panicked at crates/slicefs-cli/tests/patient_waits.rs:482:47:
+the parked write 3 failed with errno 5 at 62s
+---- a_step_waiter_gets_no_eio_while_a_real_pack_upload_takes_40_s stdout ----
+thread 'a_step_waiter_gets_no_eio_while_a_real_pack_upload_takes_40_s' (81177038) panicked at crates/slicefs-cli/tests/patient_waits.rs:370:5:
+assertion `left == right` failed: the waiter got Err(5) at 15s: it must wait while the upload takes 40 s
+  left: Err(5)
+ right: Ok(65536)
+failures:
+    a_blocking_write_retry_waits_while_real_uploads_end
+    a_parked_write_waits_while_real_uploads_end
+    a_step_waiter_gets_no_eio_while_a_real_pack_upload_takes_40_s
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.68s
+error: test failed, to rerun pass `-p slicefs-cli --test patient_waits`
+# run 2: end-to-end tests through mount::start with the SlowBackend, --test-threads=2: the store seed prints a commit id on stdout from a thread that libtest does not capture; with one test thread libtest prints the test name first and that id lands inside the result line
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.08s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+running 3 tests
+01a2ac48-d6fd-7eff-a8e5-72167a1baad9
+01a2ac48-d6fc-7c79-922d-0f361c7844c6
+test patient_wait_tests::e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back ... FAILED
+01a2ac48-dbec-7fea-a22a-1f2880ffa140
+test patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back ... FAILED
+test patient_wait_tests::e2e_a_step_waiter_on_a_mount_with_a_40_s_upload_gets_no_eio_and_reads_back ... FAILED
+failures:
+---- patient_wait_tests::e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back stdout ----
+01a2ac48-d6eb-73d5-b6c5-3206ff05810e base
+[08:19:44.799][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.799][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
+[08:19:44.807][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.814][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.821][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.830][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.837][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.850][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.858][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.872][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.880][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.887][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.898][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.904][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.917][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.924][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.934][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.948][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.958][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.966][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.977][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.983][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.996][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.002][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.009][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.022][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.028][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.039][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.047][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.059][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.072][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.082][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.089][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.100][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.106][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.118][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.127][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.137][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.151][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.156][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.167][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.174][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.187][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.200][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.207][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.215][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.223][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.230][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.240][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.249][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.261][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.273][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.279][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.294][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.300][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.310][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.331][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.337][FUSE] content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.337][FUSE] flush: the chunk store stayed busy for 60.1 s (56 new tries); it fails with EIO
+thread 'patient_wait_tests::e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back' (81177133) panicked at crates/slicefs/src/patient_wait_tests.rs:1238:5:
+the flush got Error(5) at 62s: it must wait while uploads end
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back stdout ----
+01a2ac48-d6eb-7c20-a4e6-9f343019621e base
+[08:19:44.804][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.804][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
+[08:19:44.818][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.830][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.843][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.858][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.869][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.890][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.904][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.924][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.938][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.953][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.963][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.977][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:44.995][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.009][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.028][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.047][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.061][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.075][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.095][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.106][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.118][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.129][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.143][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.162][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.174][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.188][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.200][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.213][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.226][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.237][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.251][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.265][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.279][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.299][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.310][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.323][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.334][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.345][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.357][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.370][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.382][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.400][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.412][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.425][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.443][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.457][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.476][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.489][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.509][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.523][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.537][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.550][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.563][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.582][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.608][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.620][FUSE] stream: content store error: chunk store I/O: the chunk store waited 150 ms for a free upload slot of a pack
+[08:19:45.620][FUSE] write: the chunk store stayed busy for 61.0 s (56 new tries); it fails with EIO
+[t=1798186785.620][slow-write] ino=3 busy_wait_ms=60950
+thread 'patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back' (81177134) panicked at crates/slicefs/src/patient_wait_tests.rs:1295:5:
+the parked write got Error(5) at 62.1s: it must wait while uploads end
+---- patient_wait_tests::e2e_a_step_waiter_on_a_mount_with_a_40_s_upload_gets_no_eio_and_reads_back stdout ----
+01a2ac48-dbe0-711a-b701-2ef5f594c62d base
+thread 'patient_wait_tests::e2e_a_step_waiter_on_a_mount_with_a_40_s_upload_gets_no_eio_and_reads_back' (81177268) panicked at crates/slicefs/src/patient_wait_tests.rs:1099:5:
+assertion `left == right` failed: the waiter got Err(5) at 15s: it must wait while the upload takes 40 s
+  left: Err(5)
+ right: Ok(65536)
+failures:
+    patient_wait_tests::e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back
+    patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back
+    patient_wait_tests::e2e_a_step_waiter_on_a_mount_with_a_40_s_upload_gets_no_eio_and_reads_back
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 757 filtered out; finished in 1.72s
+error: test failed, to rerun pass `-p slicefs --lib`
