@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 69
 current_phase_name: Patient waiters in the mount
 status: planning
-stopped_at: Completed 69-02-PLAN.md
-last_updated: "2026-12-25T09:18:06.962Z"
+stopped_at: Completed 69-03-PLAN.md
+last_updated: "2026-12-25T10:06:48.280Z"
 last_activity: 2026-12-24
 last_activity_desc: Phase 68 complete, transitioned to Phase 69
-state_head: 6158c7bd291c0ed2e531d1c1f162d6b970a2db58
+state_head: 35a398d8c6c7598c2ca8bbb7e237d9ccf725eebf
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 15
-  completed_plans: 11
+  completed_plans: 12
   percent: 14
 ---
 
@@ -146,6 +146,7 @@ Last activity: 2026-12-24 — Phase 68 complete, transitioned to Phase 69
 | Phase 64 P03 | 25 min | 3 tasks | 10 files |
 | Phase 69 P01 | 48min | 4 tasks | 7 files |
 | Phase 69 P02 | 34min | 4 tasks | 15 files |
+| Phase 69 P03 | 45min | 3 tasks | 12 files |
 
 ## Accumulated Context
 
@@ -314,6 +315,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 69]: 69-02: Patience feeds a local epoch (+1 per key change of (part, store count), compared element by element) to Stall::observe; the first check adopts the part with no change
 - [Phase 69]: 69-02: stall_limit reaches each fs through HostPlaces::stall_limit (DI), no StartArgs field; RecoverOpts carries it for the replay
 - [Phase 69]: 69-02: stop tests stop a waiter only when its slice deadline is on the clock (blocked), never at its entry (found by mutation M5)
+- [Phase 69]: 69-03: the no-progress limit of a request is now stall_limit (60 s default), was a fixed 120 s from the job start; REQUEST_MAX removed
+- [Phase 69]: 69-03: SyncWait::wait_on_until is a tracked loop with a wake on a ManualClock, and ManualClock tracks of one thread nest (cure for 1-10 ms gate polls costing a 5 ms real slice per clock stop)
 
 ### Pending Todos
 
@@ -408,8 +411,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-25T09:18:06.536Z
-Stopped at: Completed 69-02-PLAN.md
+Last session: 2026-12-25T10:06:47.856Z
+Stopped at: Completed 69-03-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
