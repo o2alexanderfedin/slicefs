@@ -7,11 +7,13 @@ use crate::codecs::{Codecs, DEFAULT_CODECS};
 use crate::error::{Error, Result, bad, corrupt};
 use crate::pack::{self, Table};
 use crate::record::{Branch, Commit, Gc, TOMBSTONE, Tag, moved_from_bytes};
+use crate::stall::StopFlag;
 use object_core::ObjectId;
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use storage::{
@@ -557,6 +559,15 @@ pub struct Store {
     /// own, shared by every store that it opens; [`Store::new`] makes a new
     /// set.
     pub busy: Arc<BusyCounters>,
+    /// The store-wide progress count (STALL-01): +1 at each end of a pack
+    /// upload (ok, error or panic) of every writer that is opened from this
+    /// `Store` or a clone of it. It only goes up. One atomic load reads it.
+    /// Each [`Store::new`] makes a new count, so each store that an `App`
+    /// opens has its own.
+    pub progress: Arc<AtomicU64>,
+    /// The stop flag of this store (STALL-04). The composition root gives
+    /// `App::stop_flag().for_store()`; [`Store::new`] makes a new one.
+    pub stop: StopFlag,
     /// The writers of this store location in this process, for the sibling
     /// lookup of a put ([`Siblings`], MULTI-01). `None` (the default of
     /// [`Store::new`]): each writer finds only its own places, as before.
@@ -649,6 +660,8 @@ impl Store {
             codecs: Arc::new(Codecs::pooled(DEFAULT_CODECS)),
             buffers: Arc::new(Buffers::pooled()),
             busy: Arc::new(BusyCounters::default()),
+            progress: Arc::new(AtomicU64::new(0)),
+            stop: StopFlag::default(),
             siblings: None,
         }
     }

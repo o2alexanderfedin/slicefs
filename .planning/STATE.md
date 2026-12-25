@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v2.10
 milestone_name: Writes do not fail under load
-current_phase: 68
-current_phase_name: Stall primitive and progress sources
+current_phase: 69
+current_phase_name: Patient waiters in the mount
 status: planning
-stopped_at: Phase 67 complete, ready to plan Phase 68
-last_updated: "2026-12-24T23:33:18.442Z"
+stopped_at: Phase 68 complete, ready to plan Phase 69
+last_updated: "2026-12-25T03:20:42.556Z"
 last_activity: 2026-12-24
-last_activity_desc: Phase 67 complete, transitioned to Phase 68
-state_head: 7d096db26cd8989cfb7a616e6ba202da813e217f
+last_activity_desc: Phase 68 complete, transitioned to Phase 69
+state_head: 6492ec263a449fcbd4643fee1812dae17497a09d
 progress:
   total_phases: 7
   completed_phases: 1
-  total_plans: 5
-  completed_plans: 5
+  total_plans: 9
+  completed_plans: 9
   percent: 14
 ---
 
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-23)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 67 — Evidence, counters and red tests
+**Current focus:** Phase 68 — Stall primitive and progress sources
 
 ## Current Position
 
-Phase: 68 — Stall primitive and progress sources
+Phase: 69 — Patient waiters in the mount
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-24 — Phase 67 complete, transitioned to Phase 68
+Last activity: 2026-12-24 — Phase 68 complete, transitioned to Phase 69
 
 
 ## Performance Metrics
@@ -402,7 +402,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-23
-Stopped at: Phase 67 complete, ready to plan Phase 68
+Stopped at: Phase 68 complete, ready to plan Phase 69
 Resume file: None
 
 ## Operator Next Steps

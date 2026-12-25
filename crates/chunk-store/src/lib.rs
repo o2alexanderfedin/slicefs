@@ -52,8 +52,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// The error of a wait that reached `limit` (the `slot_wait` of the engine:
 /// a put waited for a free upload slot of a pack). The call can be tried
-/// again later.
+/// again later. It also sets the busy mark of the calling thread (see
+/// [`take_store_busy`]).
 fn timed_out(what: &str, limit: Duration) -> Error {
+    mark_store_busy();
     let secs = if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) };
     let msg = format!("the chunk store waited {secs} for {what}");
     Error::Io(io::Error::new(io::ErrorKind::TimedOut, StoreWaitTimeout(msg)))
@@ -99,6 +101,35 @@ thread_local! {
     /// first (see `with_progress`).
     static PROGRESS: std::cell::RefCell<Vec<Arc<std::sync::atomic::AtomicU64>>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// A store call of this thread ended on a busy store (the timeout of a
+    /// store wait, issue #170) since the mark was last cleared.
+    static STORE_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Set the busy mark of this thread. `timed_out` does it, at the place where
+/// a store wait ends; tests of the retry loops also call it. The mark is for
+/// this thread only: an error that another thread kept does not carry it.
+pub fn mark_store_busy() {
+    STORE_BUSY.with(|b| b.set(true));
+}
+
+/// Clear the busy mark of this thread. A caller that can wait clears the mark
+/// before its call, and takes it after an error ([`take_store_busy`]).
+pub fn clear_store_busy() {
+    STORE_BUSY.with(|b| b.set(false));
+}
+
+/// True if a store call of this thread ended on a busy store since the mark
+/// was last cleared; clears the mark.
+///
+/// The mark lets a caller on the same thread tell "busy, try again" from a
+/// real failure for an error of any type, also after the error became a
+/// `String` (as in a commit). Each `timed_out` on the thread sets the mark,
+/// also when the code that got the error handled it and went on. An error of
+/// this kind that was not marked before is now seen as busy by the retry
+/// loops that exist. This is accepted: each retry loop keeps its own limits.
+pub fn take_store_busy() -> bool {
+    STORE_BUSY.with(|b| b.replace(false))
 }
 
 /// Run `f` with `count` as a progress count of this thread: each put and
@@ -192,5 +223,38 @@ mod progress_tests {
         });
         assert_eq!(a.load(Ordering::Relaxed), 1);
         assert_eq!(b.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod store_busy_tests {
+    use super::*;
+
+    #[test]
+    fn a_store_wait_timeout_sets_the_busy_mark_for_any_error_type() {
+        clear_store_busy();
+        let e = crate::engine::map_err(storage_engine::Error::Busy(Duration::from_secs(1)));
+        // The type is gone, as in `MetaError::Corrupted(String)`.
+        let text = format!("commit: node write failed: {e}");
+        assert!(take_store_busy(), "the mark is set after a busy error: {text}");
+        assert!(!take_store_busy(), "take clears the mark");
+
+        let e = crate::engine::map_err(storage_engine::Error::LeaseLost);
+        assert!(!take_store_busy(), "a lost lease is not busy: {e}");
+        let e = crate::engine::map_err(storage_engine::Error::Stopped);
+        assert!(!take_store_busy(), "a stopped call is not busy: {e}");
+    }
+
+    #[test]
+    fn the_busy_mark_is_per_thread_and_take_clears_it() {
+        clear_store_busy();
+        mark_store_busy();
+        let other = std::thread::spawn(take_store_busy).join().unwrap();
+        assert!(!other, "another thread does not see the mark");
+        assert!(take_store_busy(), "this thread still has the mark");
+        assert!(!take_store_busy(), "take cleared it");
+        mark_store_busy();
+        clear_store_busy();
+        assert!(!take_store_busy(), "clear removes the mark");
     }
 }

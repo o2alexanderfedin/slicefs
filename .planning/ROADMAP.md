@@ -293,7 +293,7 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 **Milestone Goal:** Under heavy load or a busy store, a write, a release, a write-log replay and a commit wait while the store makes progress, or succeed. They do not return EIO or `Busy` only because of contention or a slow store. A wait ends with an error only when the store makes no progress for the stall limit (default 60 s), so no call hangs forever. Each fix has a test on virtual time that fails before the fix. No timeout is raised and no retry is added to hide a cause.
 
 - [x] **Phase 67: Evidence, counters and red tests** - every source of EIO or `Busy` on the write path counts itself; one S7 run on current code names each cause (#170) (completed 2026-12-24)
-- [ ] **Phase 68: Stall primitive and progress sources** - one no-progress detector, one store-wide progress count, `stall_limit` in `Config`, a stop flag
+- [x] **Phase 68: Stall primitive and progress sources** - one no-progress detector, one store-wide progress count, `stall_limit` in `Config`, a stop flag (completed 2026-12-24)
 - [ ] **Phase 69: Patient waiters in the mount** - step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (#655, #422 wait cases)
 - [ ] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit
 - [ ] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss
@@ -335,7 +335,16 @@ Plans:
   3. `stall_limit` can be set by flag, environment variable and TOML, with the default 60 s. A start check refuses a value that breaks `SUBMIT_WAIT > 3 x stall_limit`, with a message that names the bound (STALL-02).
   4. The busy mark is set where the store wait ends: for an error of any type at that point, a caller on the same thread (the commit) can still tell "busy" from a real error (STALL-03).
   5. A stop flag is set at the first stop signal and at the entry of `destroy`; a wait that uses `Stall` and sees the flag ends at once, with no advance of the clock (STALL-04).
-**Plans**: TBD
+**Plans**: 4/4 plans complete
+
+Plans:
+**Wave 1**
+- [x] 68-01-PLAN.md — tracer: `Stall`, `StopFlag`, progress count on `Store` (+1 per upload end), `ChunkStore::progress`, `App::stop_flag` (wave 1)
+- [x] 68-02-PLAN.md — `mount.stall_limit` (flag, env, TOML), 1..=66 check against `SUBMIT_WAIT`, store-wide row, docs (wave 1)
+- [x] 68-03-PLAN.md — busy mark moves into chunk-store, set at `timed_out`; commit keeps the mark (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 68-04-PLAN.md — stop flag set at the first signal (`signal_stop`) and at `destroy` entry (wave 2)
 
 ### Phase 69: Patient waiters in the mount
 

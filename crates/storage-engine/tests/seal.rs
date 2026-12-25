@@ -1165,14 +1165,17 @@ fn a_panic_in_an_upload_thread_gives_an_error_and_no_hang() {
     *gate.panics.lock().unwrap() = 2;
     let mut ids = Vec::new();
     for (n, d) in large[..2].iter().enumerate() {
+        let p = w.progress();
         ids.push(w.put(d).unwrap());
         let e = w.flush().unwrap_err();
         assert!(matches!(&e, Error::Store(se) if se.kind == ErrorKind::Io), "{e:?}");
         assert_eq!(large_packs(&m), n, "the panicked write stored nothing");
+        assert_eq!(w.progress(), p + 1, "the panicked upload is one end");
         assert_eq!(&w.get(&ids[n]).unwrap(), d, "the object stays in the sealed pack");
         // The error was given once: this flush uploads the pack itself.
         w.flush().unwrap();
         assert_eq!(large_packs(&m), n + 1);
+        assert_eq!(w.progress(), p + 2, "the flush uploads the pack: one more end");
     }
     assert_eq!(*gate.panics.lock().unwrap(), 0, "both panics ran");
     // Two uploads panicked; the slots of the upload threads are not lost.

@@ -333,27 +333,24 @@ thread_local! {
     /// Most bytes one unlocked rebase step of this thread's last write
     /// copied in its Phase A hold (for tests).
     static WRITE_MAX_COPY: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// A store call of this thread ended on a busy store since the mark was
-    /// last cleared (see `note_store_busy`).
-    static STORE_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Note that the store call that gave `e` ended on a busy store (the timeout
-/// of a store wait, issue #170): its caller still maps `e` to EIO, as every
-/// other store error. A step runs on the thread of its caller, so a caller
-/// that can wait (the retry of a write request, the flusher) clears the mark
+/// Note that the store call that gave `e` ended on a busy store. The source
+/// (`chunk_store::timed_out`) already sets the busy mark on the thread that
+/// waited; this wrapper also marks a busy error that keeps its type. The
+/// caller still maps `e` to EIO, as every other store error. A caller that
+/// can wait (the retry of a write request, the flusher) clears the mark
 /// before its call and asks `take_store_busy` after an error, and tells "the
-/// store was busy, try again" from a real failure. No errno is added: the
-/// chain of `Result<_, i32>` below the write path stays as it was.
+/// store was busy, try again" from a real failure. No errno is added.
 fn note_store_busy(e: &(dyn std::error::Error + 'static)) {
     if chunk_store::is_store_busy(e) {
-        STORE_BUSY.with(|b| b.set(true));
+        chunk_store::mark_store_busy();
     }
 }
 
 /// The errno of a failed `prepare_manifest` (the put of a manifest page):
 /// EIO, as for a failed content put. A busy store sets the busy mark of this
-/// thread (`note_store_busy`), so the caller that can wait tries again, as
+/// thread (the chunk-store mark), so the caller that can wait tries again, as
 /// after a busy content put (#830). The caller installs no digest.
 fn manifest_err(e: MetaError) -> i32 {
     eprintln!("[{}][FUSE] manifest store error: {e}", ts());
@@ -364,21 +361,21 @@ fn manifest_err(e: MetaError) -> i32 {
 }
 
 /// Set the busy mark of this thread, as a busy store call does (tests of
-/// the retry loops).
+/// the retry loops). See `chunk_store::mark_store_busy`.
 #[cfg(test)]
 pub(crate) fn mark_store_busy_for_test() {
-    STORE_BUSY.with(|b| b.set(true));
+    chunk_store::mark_store_busy();
 }
 
-/// Clear the busy mark of this thread (see `note_store_busy`).
+/// Clear the busy mark of this thread. See `chunk_store::clear_store_busy`.
 pub(crate) fn clear_store_busy() {
-    STORE_BUSY.with(|b| b.set(false));
+    chunk_store::clear_store_busy();
 }
 
 /// True if a store call of this thread ended on a busy store since the last
-/// `clear_store_busy`; clears the mark.
+/// `clear_store_busy`; clears the mark. See `chunk_store::take_store_busy`.
 pub(crate) fn take_store_busy() -> bool {
-    STORE_BUSY.with(|b| b.replace(false))
+    chunk_store::take_store_busy()
 }
 
 /// Add `n` to a thread-local counter.
@@ -2523,6 +2520,14 @@ impl SliceFsFilesystem {
     /// opened its store. For `stats`, tests and the S7 harness.
     pub fn busy_counters(&self) -> Arc<storage_engine::BusyCounters> {
         Arc::clone(&self.flush_ctl.busy_sources)
+    }
+
+    /// The stop flag of the store of this mount. The process part is shared by
+    /// every store of the `App`; it is set at the first stop signal. The own
+    /// part belongs to this mount; it is set at the entry of `destroy`. Each
+    /// wait on `Stall` (Phases 69-72) reads it.
+    pub fn stop_flag(&self) -> storage_engine::StopFlag {
+        self.content.stop_flag()
     }
 
     /// All bytes of the content `key` (for tests and tools).

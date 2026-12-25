@@ -897,6 +897,8 @@ pub fn store_options(opts: &MountOptions) -> Vec<StoreValue> {
         v("--dirty-expire", a.dirty.expire_secs.to_string(), c.mount.dirty_expire.is_some()),
         v("--meta-cache-size", a.meta_cache_size.unwrap_or(NODE_CACHE_BYTES).to_string(), c.mount.meta_cache_size.is_some()),
         v("--workers", opts.workers.unwrap_or_else(crate::pool::default_workers).to_string(), c.mount.workers.is_some()),
+        // Phase 68: a value of the whole store; named by its flag.
+        v("--stall-limit", stall_limit(c).as_secs().to_string(), c.mount.stall_limit.is_some()),
         // Phase 64: the store process stops every mount of the store with its
         // own limit, so a later mount that gives another one is refused (it
         // has no flag: the name is the key).
@@ -1551,10 +1553,7 @@ pub(crate) fn start_in<A: MountServices>(
     // The end of the session of a `--tar` mount shuts the tree file system
     // down, as the `destroy` of a tree session does.
     if let Some(view) = tar.as_mut() {
-        let fs = Arc::clone(&fs);
-        view.set_on_destroy(Box::new(move || {
-            fs.shutdown();
-        }));
+        view.set_on_destroy(tar_destroy_hook(Arc::clone(&fs)));
     }
     let mut started = Started {
         fs,
@@ -1976,6 +1975,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         let host = started.host().cloned();
         let own_ended = Arc::clone(&own_ended);
         let clock = started.fs.clock();
+        let stop_flag = started.fs.stop_flag();
         let limit = unmount_limit(config);
         let on_stop = move |sig| {
             eprintln!("{}", crate::signals::stop_text(sig, &[]));
@@ -1994,7 +1994,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
                 late: Arc::new(move |mp| eprintln!("{}", crate::signals::late_text(sig, mp, limit))),
             };
             let times = crate::store_host::StopTimes::with_limit(limit);
-            let stopped = crate::store_host::signal_stop(host.as_ref(), own, &ops, &clock, times);
+            let stopped = crate::store_host::signal_stop(host.as_ref(), own, &stop_flag, &ops, &clock, times);
             if stopped.starting > 0 {
                 eprintln!("[{}] the store process stops; {} mount(s) that are still starting end when their start ends", ts(), stopped.starting);
             }
@@ -2073,11 +2073,29 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     report.result()
 }
 
+/// What the end of the session of a `--tar` mount runs (WR-03 of the
+/// Phase 68 review): the own stop flag of the mount first, as at the entry of
+/// `MountedFs::destroy`, then the shutdown of the tree file system. The
+/// flag is set before the shutdown, so a wait of the shutdown can see it.
+fn tar_destroy_hook(fs: Arc<SliceFsFilesystem>) -> Box<dyn FnOnce() + Send + Sync> {
+    Box::new(move || {
+        fs.stop_flag().stop_own();
+        fs.shutdown();
+    })
+}
+
 /// The time that each mount has at the first stop signal to unmount before
 /// its FUSE session is stopped: `mount.unmount_limit` of `config`, else
 /// [`crate::store_host::UNMOUNT_LIMIT`] (D-03 of Phase 64).
 pub(crate) fn unmount_limit(config: &crate::Config) -> Duration {
     config.mount.unmount_limit.map_or(crate::store_host::UNMOUNT_LIMIT, Duration::from_secs)
+}
+
+/// The stall limit of the store process (STALL-02): `mount.stall_limit` of
+/// `config`, else [`crate::config::STALL_LIMIT_DEFAULT`]. Phases 69-72 move
+/// the waits onto it; in Phase 68 only `store_options` reads it.
+pub(crate) fn stall_limit(config: &crate::Config) -> Duration {
+    config.mount.stall_limit.map_or(crate::config::STALL_LIMIT_DEFAULT, Duration::from_secs)
 }
 
 /// What a signal stop knows of one mount point (CR-01 and WR-01 of the
@@ -2924,6 +2942,33 @@ mod tests {
         assert_eq!(unmount_limit(&crate::Config::default()), Duration::from_secs(5));
         let config = crate::Config::builder().mount_unmount_limit(9u64).build().unwrap();
         assert_eq!(unmount_limit(&config), Duration::from_secs(9));
+    }
+
+    /// WR-03 of the Phase 68 review: the end of a `--tar` mount sets the own
+    /// stop flag and shuts the file system down, and leaves the process part
+    /// clear. The order (flag first) holds by the two lines of the hook.
+    #[test]
+    fn the_end_of_a_tar_mount_sets_the_own_stop_flag() {
+        let app = crate::App::new(crate::Config::default()).unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        write_seeded_store_segments(&store_dir);
+        let (meta, io, _lock) = load_store(&app, store_dir.path(), WalConfig::NoWal, None).unwrap();
+        let fs = Arc::new(SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf())));
+        assert!(!fs.stop_flag().is_set(), "the flag is clear before the end");
+        let hook = tar_destroy_hook(Arc::clone(&fs));
+        assert!(!fs.is_shut_down());
+        hook();
+        assert!(fs.stop_flag().is_set(), "the end set the own flag");
+        assert!(fs.is_shut_down(), "the end shut the file system down");
+        assert!(!fs.stop_flag().for_store().is_set(), "the process part stays clear");
+    }
+
+    /// STALL-02: the stall limit is 60 s by default, else `mount.stall_limit`.
+    #[test]
+    fn the_stall_limit_comes_from_the_config() {
+        assert_eq!(stall_limit(&crate::Config::default()), Duration::from_secs(60));
+        let config = crate::Config::builder().mount_stall_limit(30u64).build().unwrap();
+        assert_eq!(stall_limit(&config), Duration::from_secs(30));
     }
 
     /// The fake end of the FUSE-T server of a stop test: it records each
@@ -4976,6 +5021,19 @@ mod join_tests {
             end.unwrap_err(),
             format!(
                 "this mount gives other values for options of the whole store than the store process of {} runs with:\n--commit-interval: the store process has 10, this mount has 30\ngive the same values, or leave these options out, or unmount the other mounts of the store first",
+                store.display()
+            )
+        );
+        assert_eq!(host.roots(), 1, "the refused join added no root");
+        // STALL-02: `--stall-limit` is a value of the whole store too.
+        let (_, end) = join_with(&app, &store, &dir.path().join("m4"), root(), vec![given("--stall-limit", "60")]);
+        assert_eq!(end.map(|e| e.error), Ok(None), "the host default: the join runs");
+        let (start, end) = join_with(&app, &store, &dir.path().join("m5"), root(), vec![given("--stall-limit", "30")]);
+        assert_eq!(start, Vec::new());
+        assert_eq!(
+            end.unwrap_err(),
+            format!(
+                "this mount gives other values for options of the whole store than the store process of {} runs with:\n--stall-limit: the store process has 60, this mount has 30\ngive the same values, or leave these options out, or unmount the other mounts of the store first",
                 store.display()
             )
         );

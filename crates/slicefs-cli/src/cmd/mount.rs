@@ -78,7 +78,7 @@ pub fn options(command: Cmd, config: &Config, json: bool) -> MountOptions {
 /// other than `mount` does not change.
 pub fn with_config(command: Cmd, c: &MountConfig) -> Cmd {
     match command {
-        Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, dirty_budget, dirty_limit, dirty_idle, dirty_expire, meta_cache_size, workers, root, commit, temp, force_takeover, read_only, follow_interval, tar, #[cfg(debug_assertions)] test_panic_create } => Cmd::Mount {
+        Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, dirty_budget, dirty_limit, dirty_idle, dirty_expire, meta_cache_size, workers, stall_limit, root, commit, temp, force_takeover, read_only, follow_interval, tar, #[cfg(debug_assertions)] test_panic_create } => Cmd::Mount {
             mountpoint,
             store,
             noatime: c.noatime.unwrap_or(noatime),
@@ -98,6 +98,7 @@ pub fn with_config(command: Cmd, c: &MountConfig) -> Cmd {
             dirty_expire: c.dirty_expire.unwrap_or(dirty_expire),
             meta_cache_size: c.meta_cache_size.unwrap_or(meta_cache_size),
             workers: c.workers.or(workers),
+            stall_limit: c.stall_limit.or(stall_limit),
             root,
             commit,
             temp,
@@ -267,6 +268,15 @@ mod tests {
         assert_eq!(value(&none, "mount.unmount_limit"), "5", "the default of the store process");
         let limit = loaded(&base, &[("SLICEFS_MOUNT_UNMOUNT_LIMIT", "7")]);
         assert_eq!(given(&limit), vec![("mount.unmount_limit", "7".to_owned())]);
+        // Phase 68: the stall limit is a value of the whole store, from a
+        // flag, a variable or a key of the file.
+        assert_eq!(value(&none, "--stall-limit"), "60", "the default of the store process");
+        let want = vec![("--stall-limit", "30".to_owned())];
+        assert_eq!(given(&loaded(&[&base[..], &["--stall-limit", "30"]].concat(), &[])), want);
+        assert_eq!(given(&loaded(&base, &[("SLICEFS_MOUNT_STALL_LIMIT", "30")])), want);
+        let stall = dir.path().join("stall.toml");
+        std::fs::write(&stall, "[mount]\nstall_limit = 30\n").unwrap();
+        assert_eq!(given(&loaded(&["--config", stall.to_str().unwrap(), "mount", "/mnt", "--store", "/s"], &[])), want);
     }
 
     /// D3: the options of one root are never values of the whole store.

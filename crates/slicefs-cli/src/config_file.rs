@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use clap::ArgMatches;
 use clap::parser::ValueSource;
 use slicefs::{Config, ConfigBuilder};
-use crate::cli::{Cli, parse_pools, parse_secs, parse_secs_nonzero, parse_wal_strategy, parse_workers};
+use crate::cli::{Cli, parse_pools, parse_secs, parse_secs_nonzero, parse_stall_limit, parse_wal_strategy, parse_workers};
 use crate::content::{parse_compression, parse_dirty_bytes, parse_meta_cache_bytes};
 
 /// One configuration key.
@@ -93,6 +93,7 @@ pub static KEYS: &[Key] = &[
     Key { name: "mount.workers", env: "SLICEFS_MOUNT_WORKERS", sub: Some("mount"), arg: "workers", set: |b, v| put(b, text(v).and_then(parse_workers), ConfigBuilder::mount_workers) },
     Key { name: "mount.follow_interval", env: "SLICEFS_MOUNT_FOLLOW_INTERVAL", sub: Some("mount"), arg: "follow_interval", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::mount_follow_interval) },
     Key { name: "mount.unmount_limit", env: "SLICEFS_MOUNT_UNMOUNT_LIMIT", sub: Some("mount"), arg: NO_FLAG, set: |b, v| put(b, text(v).and_then(parse_secs_nonzero), ConfigBuilder::mount_unmount_limit) },
+    Key { name: "mount.stall_limit", env: "SLICEFS_MOUNT_STALL_LIMIT", sub: Some("mount"), arg: "stall_limit", set: |b, v| put(b, text(v).and_then(parse_stall_limit), ConfigBuilder::mount_stall_limit) },
     Key { name: "gc.grace", env: "SLICEFS_GC_GRACE", sub: Some("gc"), arg: "grace", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::gc_grace) },
     Key { name: "gc.name_grace", env: "SLICEFS_GC_NAME_GRACE", sub: Some("gc"), arg: "name_grace", set: |b, v| put(b, text(v).and_then(parse_secs), ConfigBuilder::gc_name_grace) },
 ];
@@ -519,11 +520,11 @@ mod tests {
 
     /// The key table: each variable name follows from the key name, each flag
     /// is an argument of clap at its level (or the key has no flag), and
-    /// there are 27 keys.
+    /// there are 28 keys.
     #[test]
     fn the_key_table_matches_the_names_and_the_flags() {
         let cmd = Cli::command();
-        assert_eq!(KEYS.len(), 27);
+        assert_eq!(KEYS.len(), 28);
         for (i, key) in KEYS.iter().enumerate() {
             assert_eq!(key.env, format!("SLICEFS_{}", key.name.to_uppercase().replace('.', "_")));
             assert!(KEYS[..i].iter().all(|k| k.name != key.name), "{} twice", key.name);
@@ -579,6 +580,7 @@ mod tests {
             ("mount.dirty_budget", "--dirty-budget", "3M"),
             ("mount.meta_cache_size", "--meta-cache-size", "0"),
             ("mount.commit_interval", "--commit-interval", "x"),
+            ("mount.stall_limit", "--stall-limit", "67"),
         ];
         for (name, flag, bad) in cases {
             let why = (find(name).unwrap().set)(&mut Config::builder(), OsStr::new(bad)).unwrap_err();
@@ -608,6 +610,30 @@ mod tests {
         assert!(e.contains("SLICEFS_MOUNT_UNMOUNT_LIMIT") && e.contains("not in 1-"), "{e}");
         assert!(run(&mount("/dev/null", &["--unmount-limit", "3"]), &[]).is_err(), "no flag");
         assert!(env_names().contains(&"SLICEFS_MOUNT_UNMOUNT_LIMIT"));
+    }
+
+    /// STALL-02: `mount.stall_limit` comes from the flag, the variable or the
+    /// file (flag, then variable, then file), 1 to 66; each bad value names
+    /// its source and the bound of the pool watchdog.
+    #[test]
+    fn the_stall_limit_key_comes_from_a_flag_a_variable_or_the_file() {
+        let limit = |c: Result<Config, String>| c.unwrap().mount.stall_limit;
+        let (_d, f) = file("[mount]\nstall_limit = 9\n");
+        assert_eq!(limit(run(&mount(&f, &[]), &[])), Some(9));
+        assert_eq!(limit(run(&mount(&f, &[]), &[("SLICEFS_MOUNT_STALL_LIMIT", "3")])), Some(3));
+        assert_eq!(limit(run(&mount(&f, &["--stall-limit", "5"]), &[("SLICEFS_MOUNT_STALL_LIMIT", "3")])), Some(5));
+        assert_eq!(limit(run(&mount("/dev/null", &[]), &[])), None);
+        let bound = "SUBMIT_WAIT > 3 x stall_limit";
+        let (_d, zero) = file("[mount]\nstall_limit = 0\n");
+        let e = run(&mount(&zero, &[]), &[]).unwrap_err();
+        assert!(e.contains("mount.stall_limit") && e.contains(bound), "{e}");
+        let e = run(&mount("/dev/null", &[]), &[("SLICEFS_MOUNT_STALL_LIMIT", "67")]).unwrap_err();
+        assert!(e.contains("SLICEFS_MOUNT_STALL_LIMIT") && e.contains(bound), "{e}");
+        for bad in ["0", "67"] {
+            let e = run(&mount("/dev/null", &["--stall-limit", bad]), &[]).unwrap_err();
+            assert!(e.contains(bound), "{bad}: {e}");
+        }
+        assert!(env_names().contains(&"SLICEFS_MOUNT_STALL_LIMIT"));
     }
 
     /// `mount.follow_interval` needs `--read-only` as a flag; from the file

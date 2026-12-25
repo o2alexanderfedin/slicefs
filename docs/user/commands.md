@@ -108,11 +108,11 @@ ends after the last mount of the store ends.
 Each mount has its own root (`--branch`, `--root`, `--commit` or `--temp`), its own mount point, and
 its own values of `--read-only`, `--follow-interval`, `--tar`, `--force-takeover`, `--hash` and
 `--chunk-profile`. The options that set how the store process runs are options of the whole store
-(for example `--local-dir`, `--workers`, `--commit-interval`, `--gc-interval`, `--compression` and
-`--dirty-limit`). The first mount sets them. A later mount can give an option of the whole store as
-a flag, as an environment variable or as a key of the configuration file. If that value is not the
-value of the store process, the mount is refused. The message names the option and the two values.
-An option that the later mount does not give takes the value of the store process.
+(for example `--local-dir`, `--workers`, `--commit-interval`, `--gc-interval`, `--compression`,
+`--stall-limit` and `--dirty-limit`). The first mount sets them. A later mount can give an option of
+the whole store as a flag, as an environment variable or as a key of the configuration file. If that
+value is not the value of the store process, the mount is refused. The message names the option and
+the two values. An option that the later mount does not give takes the value of the store process.
 
 A branch has one writable mount. When no store process of the store runs on this machine, a
 `--read-only` mount runs alone in its own process.
@@ -305,6 +305,15 @@ Options:
           Request worker threads. Default: half the CPUs, at least 1 and at most 8 on Linux, at most
           4 on macOS. With 1, each request runs on the FUSE reader thread. At least 1; an explicit
           value above 8 is allowed
+
+      --stall-limit <SECONDS>
+          The stall limit of the store process, in whole seconds. The range is 1 to 66. The default
+          is 60. In this release, no wait uses this value: SliceFS only checks it and compares it
+          between mounts. A later release uses it as the time with no store progress. After this
+          time, a wait for the store ends with an error. The maximum is 66 because the pool watchdog
+          needs `SUBMIT_WAIT > 3 x stall_limit`. `SUBMIT_WAIT` is 200 s. This is an option of the
+          whole store. A later mount with a different value is refused. The key `mount.stall_limit`
+          or the variable `SLICEFS_MOUNT_STALL_LIMIT` also sets it
 
       --root <REF>
           The ref to mount: a branch mounts writable, a tag or a pin read-only (a write gives

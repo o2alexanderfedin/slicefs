@@ -47,7 +47,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use fuser::SessionStop;
-use storage_engine::Clock;
+use storage_engine::{Clock, StopFlag};
 
 use crate::ctl::{self, MountRoot, Op, Responder, StoreOption};
 use crate::filesystem::{CtlState, SliceFsFilesystem};
@@ -613,13 +613,19 @@ pub(crate) struct SignalStop {
 /// So each session ends in bounded time, and `destroy` does its final commit.
 /// A signal after the first mount point ended does not try that mount point
 /// (Pitfall 4).
+///
+/// It first sets the process stop flag (STALL-04), so each wait on `Stall` of
+/// every mount of the process ends at once. The flag is set here, on the
+/// signal-stop thread, and not in the C signal handler.
 pub(crate) fn signal_stop(
     host: Option<&StoreHost>,
     own: Option<(PathBuf, SessionStop)>,
+    stop_flag: &StopFlag,
     ops: &StopOps,
     clock: &Arc<dyn Clock>,
     times: StopTimes,
 ) -> SignalStop {
+    stop_flag.stop_process();
     let (sessions, starting) = host.map(StoreHost::begin_stop).unwrap_or_default();
     let late = stop_all(sessions.into_iter().chain(own).collect(), ops, clock, times);
     SignalStop { late, starting }
@@ -1497,7 +1503,9 @@ mod tests {
         let calls = Arc::new(Calls::default());
         let ops = fake_ops(&clock, &[(PathBuf::from("/m/b"), stop_b.clone())], &calls, |_, _| true);
         let dyn_clock: Arc<dyn Clock> = clock.clone();
-        let stopped = clock.drive(Duration::from_millis(100), Duration::from_secs(60), || signal_stop(Some(&host), None, &ops, &dyn_clock, TIMES));
+        assert!(!app.stop_flag().is_set() && !a.fs.stop_flag().is_set() && !b.fs.stop_flag().is_set(), "no flag is set before the signal");
+        let stopped = clock.drive(Duration::from_millis(100), Duration::from_secs(60), || signal_stop(Some(&host), None, &app.stop_flag(), &ops, &dyn_clock, TIMES));
+        assert!(app.stop_flag().is_set() && a.fs.stop_flag().is_set() && b.fs.stop_flag().is_set(), "the signal sets the process flag of each root");
         assert!(stopped.late.is_empty(), "no late mount point: {:?}", stopped.late);
         assert_eq!(stopped.starting, 0);
         assert!(stop_b.is_stopped(), "the session of b is stopped");
@@ -1531,10 +1539,15 @@ mod tests {
         let ops = fake_ops(&clock, &mounts, &calls, |mp, _| mp != Path::new("/m/b"));
         let dyn_clock: Arc<dyn Clock> = clock.clone();
         let own = Some((PathBuf::from("/m/a"), stop_a.clone()));
-        let stopped = clock.drive(Duration::from_millis(100), Duration::from_secs(60), || signal_stop(Some(&host), own, &ops, &dyn_clock, TIMES));
+        assert!(!a.fs.stop_flag().is_set() && !b.fs.stop_flag().is_set() && !c.fs.stop_flag().is_set(), "no flag is set before the signal");
+        b.fs.stop_flag().stop_own();
+        assert!(b.fs.stop_flag().is_set(), "the own stop sets b");
+        assert!(!a.fs.stop_flag().is_set() && !c.fs.stop_flag().is_set(), "the own stop of b leaves a and c");
+        let stopped = clock.drive(Duration::from_millis(100), Duration::from_secs(60), || signal_stop(Some(&host), own, &a.fs.stop_flag(), &ops, &dyn_clock, TIMES));
         assert_eq!(stopped.late, vec![PathBuf::from("/m/b")], "the busy mount point is named late");
         assert_eq!(stopped.starting, 0);
         assert_eq!(*calls.late.lock().unwrap(), vec![(PathBuf::from("/m/b"), false)], "b is named before its session stop");
+        assert!(a.fs.stop_flag().is_set() && b.fs.stop_flag().is_set() && c.fs.stop_flag().is_set(), "the signal sets the process flag of each root");
         assert!(stop_a.is_stopped() && stop_b.is_stopped() && stop_c.is_stopped(), "each session is stopped, also the busy one");
         end(c);
         end(b);

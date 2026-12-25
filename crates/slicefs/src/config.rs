@@ -5,6 +5,7 @@
 //! An error names the key ([`ConfigError`]).
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// All the configuration of SliceFS. Each field that is `None` has the default
 /// of its key (ADR 0002, "The configuration keys").
@@ -95,6 +96,10 @@ pub struct MountConfig {
     /// Seconds. The time that a mount has at the first stop signal to
     /// unmount before its FUSE session is stopped.
     pub unmount_limit: Option<u64>,
+    /// Seconds. The stall limit of the store process: the time with no
+    /// finished pack upload after which a wait for the store ends with an
+    /// error. 1 to [`STALL_LIMIT_MAX`]. A value of the whole store.
+    pub stall_limit: Option<u64>,
 }
 
 /// The defaults of `slicefs gc`. `None`: the default of the flag.
@@ -189,6 +194,8 @@ impl ConfigBuilder {
         mount_follow_interval: mount.follow_interval: u64;
         /// `mount.unmount_limit` (seconds).
         mount_unmount_limit: mount.unmount_limit: u64;
+        /// `mount.stall_limit` (seconds).
+        mount_stall_limit: mount.stall_limit: u64;
         /// `gc.grace` (seconds).
         gc_grace: gc.grace: u64;
         /// `gc.name_grace` (seconds).
@@ -215,8 +222,35 @@ impl ConfigBuilder {
         if let Some(dir) = &self.config.host.run_dir {
             check_run_dir(dir).map_err(|why| ConfigError { key: "run_dir", why })?;
         }
+        if let Some(secs) = self.config.mount.stall_limit {
+            check_stall_limit(secs).map_err(|why| ConfigError { key: "mount.stall_limit", why })?;
+        }
         Ok(self.config)
     }
+}
+
+/// The default of `mount.stall_limit`: 60 s.
+pub const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(60);
+
+/// The largest `mount.stall_limit` in seconds. Each wait of a request job
+/// ends at most `stall_limit` after its last progress, so the pool watchdog
+/// needs `SUBMIT_WAIT > 3 x stall_limit`. The maximum comes from
+/// [`crate::pool::SUBMIT_WAIT`]: a change of `SUBMIT_WAIT` moves it.
+pub const STALL_LIMIT_MAX: u64 = (crate::pool::SUBMIT_WAIT.as_secs() - 1) / 3;
+
+const _: () = assert!(STALL_LIMIT_DEFAULT.as_secs() >= 1 && STALL_LIMIT_DEFAULT.as_secs() <= STALL_LIMIT_MAX);
+
+/// The one check of `mount.stall_limit` for the flag, the variable, the key
+/// of the file and [`ConfigBuilder::build`]: whole seconds from 1 to
+/// [`STALL_LIMIT_MAX`]. The text names a number and the bound only.
+pub fn check_stall_limit(secs: u64) -> Result<u64, String> {
+    if (1..=STALL_LIMIT_MAX).contains(&secs) {
+        return Ok(secs);
+    }
+    Err(format!(
+        "{secs} s is not in 1-{STALL_LIMIT_MAX}: the pool watchdog needs SUBMIT_WAIT > 3 x stall_limit, and SUBMIT_WAIT is {} s",
+        crate::pool::SUBMIT_WAIT.as_secs()
+    ))
 }
 
 /// Refuses a relative run folder (WR-04 of the Phase 61 review): it would
@@ -275,6 +309,23 @@ mod tests {
         assert_eq!((c.mount.commit_interval, c.mount.compression, c.gc.name_grace), (Some(10), Some(6), Some(5)));
         assert_eq!(c.mount.unmount_limit, Some(9));
         assert_eq!(Config::builder().build().unwrap(), Config::default());
+    }
+
+    /// STALL-02: the limit is 1 to 66 (from `SUBMIT_WAIT`), checked the same
+    /// way by `check_stall_limit` and by `build`.
+    #[test]
+    fn the_stall_limit_is_checked_against_the_pool_bound() {
+        assert_eq!(STALL_LIMIT_MAX, 66);
+        assert_eq!(check_stall_limit(1), Ok(1));
+        assert_eq!(check_stall_limit(60), Ok(60));
+        assert_eq!(check_stall_limit(66), Ok(66));
+        for bad in [0, 67] {
+            let why = check_stall_limit(bad).unwrap_err();
+            assert!(why.contains("1-66") && why.contains("SUBMIT_WAIT > 3 x stall_limit") && why.contains("200 s"), "{why}");
+        }
+        assert_eq!(Config::builder().mount_stall_limit(67u64).build().unwrap_err().key, "mount.stall_limit");
+        assert_eq!(Config::builder().mount_stall_limit(30u64).build().unwrap().mount.stall_limit, Some(30));
+        assert_eq!(Config::default().mount.stall_limit, None);
     }
 
     #[test]

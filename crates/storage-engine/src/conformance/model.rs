@@ -107,6 +107,8 @@ pub fn store(host: &Arc<Host>) -> Store {
         codecs: Default::default(),
         buffers: Default::default(),
         busy: Default::default(),
+        progress: Default::default(),
+        stop: Default::default(),
         siblings: None,
     }
 }

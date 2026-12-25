@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use object_core::hash::ObjectHasher;
 use storage::FileSync;
-use storage_engine::{Buffers, BusyCounters, Clock, Codecs, HostIds, Siblings, Store, SystemClock, Tuning, DEFAULT_CODECS};
+use storage_engine::{Buffers, BusyCounters, Clock, Codecs, HostIds, Siblings, StopFlag, Store, SystemClock, Tuning, DEFAULT_CODECS};
 
 use crate::backend::{Backend, DirBackend, DirBackendWith};
 use crate::collector::{Collector, EngineCollector};
@@ -112,6 +112,10 @@ struct Inner {
     buffers: Arc<Buffers>,
     /// The busy-source counters of every store that this `App` opens.
     busy: Arc<BusyCounters>,
+    /// The process stop flag of every store that this `App` opens. It is set
+    /// at the first stop signal. Each store gets its own per-mount part
+    /// through `StopFlag::for_store`.
+    stop: StopFlag,
 }
 
 impl App {
@@ -156,6 +160,15 @@ impl App {
     /// process share it. Only memory.
     pub fn busy_counters(&self) -> Arc<BusyCounters> {
         Arc::clone(&self.inner.busy)
+    }
+
+    /// The stop flag of this `App`. Call `stop_process` on it at the first
+    /// stop signal: every wait of every store that this `App` opened then
+    /// ends. A program that embeds SliceFS and has its own signal handling
+    /// uses it. Each store has its own part too (`for_store`), which one
+    /// mount sets when it ends.
+    pub fn stop_flag(&self) -> StopFlag {
+        self.inner.stop.clone()
     }
 
     pub(crate) fn tuning(&self) -> &Tuning {
@@ -449,6 +462,7 @@ impl AppBuilder {
                 codecs,
                 buffers,
                 busy: Arc::new(BusyCounters::default()),
+                stop: StopFlag::default(),
                 siblings: self.share_dedup.then(Mutex::default),
             }),
         })
