@@ -1,0 +1,517 @@
+# Plan 69-03 mutation check (owner rule 2026-12-25)
+
+Each row: the tree under crates/ is clean; one break is applied; the named
+test runs alone (--exact); the output is below; the file is restored with
+git checkout. "RESULT Mn: red" is written only when the build worked, exactly
+one test ran, that test is FAILED with a panic, and the exit is not 0.
+Harness: a script in the session scratchpad (not in the repo).
+Base: b2391631
+
+## M11: remove the extend call from Patience::check -> patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index 41ba7582..526701b7 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -304,8 +304,7 @@ impl Patience {
+             // The progress gives the whole request a new stall limit. Before
+             // the read of the deadline below: a change that this check sees
+             // at the time of the deadline keeps the request alive.
+-            if let Some(d) = &self.deadline {
+-                d.extend(now);
++            if let Some(_d) = &self.deadline {
+             }
+         }
+         (self.part, self.count) = (Some(part), count);
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last
+exit: 101
+
+```
+
+
+
+
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 23.23s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+test patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last ... FAILED
+
+failures:
+
+---- patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last stdout ----
+the gate wait took 154.492347ms of real time for 60s of the clock
+
+thread 'patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last' (81708361) panicked at crates/slicefs/src/patient_wait_tests.rs:653:5:
+the gate wait got EIO at 60s, not 60s (+1s) after the last progress at 295s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 776 filtered out; finished in 0.41s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+RESULT M11: red
+
+## M12: a hand-written Clone for Deadline that copies the time into a new atomic -> request::tests::a_deadline_extend_is_seen_by_every_clone (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index 41ba7582..39d38571 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -49,7 +49,12 @@ use crate::content::Content;
+ /// later inner deadline that was dropped is not extended. Production has no
+ /// nested scope (the pool job of `MountedFs::run` and `write_job` are two
+ /// separate paths); only tests nest.
+-#[derive(Clone)]
++impl Clone for Deadline {
++    fn clone(&self) -> Self {
++        Deadline { clock: Arc::clone(&self.clock), at: Arc::new(AtomicU64::new(self.at.load(Ordering::Acquire))), limit: self.limit }
++    }
++}
++
+ pub struct Deadline {
+     clock: Arc<dyn Clock>,
+     /// The time of the deadline on `clock`, in nanoseconds. It only goes up.
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact request::tests::a_deadline_extend_is_seen_by_every_clone
+exit: 101
+
+```
+
+
+
+
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 22.90s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+test request::tests::a_deadline_extend_is_seen_by_every_clone ... FAILED
+
+failures:
+
+---- request::tests::a_deadline_extend_is_seen_by_every_clone stdout ----
+
+thread 'request::tests::a_deadline_extend_is_seen_by_every_clone' (81711358) panicked at crates/slicefs/src/request.rs:553:9:
+assertion `left == right` failed: the original sees the extend of its clone
+  left: 60s
+ right: 90s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    request::tests::a_deadline_extend_is_seen_by_every_clone
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 776 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+RESULT M12: red
+
+## M13: the shared request-scope helper enters a fixed 120 s instead of fs.stall_limit() -> fuse_callbacks::tests::a_request_ends_at_its_deadline_on_the_mount_clock (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/fuse_callbacks.rs b/crates/slicefs/src/fuse_callbacks.rs
+index 2e9c360f..76dc374f 100644
+--- a/crates/slicefs/src/fuse_callbacks.rs
++++ b/crates/slicefs/src/fuse_callbacks.rs
+@@ -123,7 +123,7 @@ impl MountedFs {
+ /// wait of the job sees moves it (`request::Patience`). Both entry points of
+ /// a job (`MountedFs::run` and `write_job`) enter it here.
+ fn request_scope(fs: &SliceFsFilesystem) -> RequestScope {
+-    RequestScope::enter(fs.clock(), fs.stall_limit())
++    RequestScope::enter(fs.clock(), Duration::from_secs(120))
+ }
+ 
+ /// Run one handler inside one shared hold of the commit gate, and return
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact fuse_callbacks::tests::a_request_ends_at_its_deadline_on_the_mount_clock
+exit: 101
+
+```
+
+
+
+
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 30.05s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+test fuse_callbacks::tests::a_request_ends_at_its_deadline_on_the_mount_clock ... FAILED
+
+failures:
+
+---- fuse_callbacks::tests::a_request_ends_at_its_deadline_on_the_mount_clock stdout ----
+
+thread 'fuse_callbacks::tests::a_request_ends_at_its_deadline_on_the_mount_clock' (81713238) panicked at crates/slicefs/src/fuse_callbacks.rs:1387:9:
+assertion `left == right` failed: the scope of stall_limit ends with the stall: one request_deadline, no step_wait
+  left: BusySnapshot { slot_wait: 0, step_wait: 1, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 1, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    fuse_callbacks::tests::a_request_ends_at_its_deadline_on_the_mount_clock
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 776 filtered out; finished in 0.32s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+RESULT M13: red
+
+## M14: the gate turn sleeps with request::pause instead of pause_watch -> patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 5648acf7..5c4f1908 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -2506,7 +2506,8 @@ impl SliceFsFilesystem {
+                     return false;
+                 }
+                 let p = &*p;
+-                pause_watch(nap, &**p.clock(), pause.min(p.left()), &|| p.stopped() || p.changed(NO_PART));
++                let _ = (nap, pause_watch);
++                crate::request::pause(&**p.clock(), pause.min(p.left()));
+                 true
+             };
+             hold_shared_until(&self.commit_gate, Some(&mut turn))
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once
+exit: 101
+
+```
+
+
+
+
+
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 32.02s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+test patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once ... FAILED
+
+failures:
+
+---- patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once stdout ----
+
+thread 'patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once' (81714625) panicked at crates/slicefs/src/patient_wait_tests.rs:808:26:
+the wait did not end at the stop: Timeout
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 776 filtered out; finished in 10.27s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+RESULT M14: red
+
+## M15: the gate counts gate_deadline on a Stopped exit -> patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 5648acf7..ccfd8e93 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -2514,9 +2514,8 @@ impl SliceFsFilesystem {
+         match got {
+             Some(guard) => Ok(guard),
+             None => {
+-                if verdict != Verdict::Stopped {
+-                    self.flush_ctl.busy_sources.gate_deadline.fetch_add(1, Ordering::Relaxed);
+-                }
++                let _ = verdict;
++                self.flush_ctl.busy_sources.gate_deadline.fetch_add(1, Ordering::Relaxed);
+                 Err(libc::EIO)
+             }
+         }
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once
+exit: 101
+
+```
+
+
+
+
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.79s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+test patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once ... FAILED
+
+failures:
+
+---- patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once stdout ----
+
+thread 'patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once' (81716017) panicked at crates/slicefs/src/patient_wait_tests.rs:810:9:
+assertion `left == right` failed: a stop counts nothing
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 1, parked_queue_space: 0, busy_limit: 0 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 776 filtered out; finished in 0.33s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+RESULT M15: red
+
+## M16: extend stores now + limit (it can move back) -> request::tests::a_deadline_never_moves_back (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index 41ba7582..86ff73bf 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -94,7 +94,7 @@ impl Deadline {
+     /// every clone sees the new time.
+     pub fn extend(&self, now: Duration) {
+         let to = now.checked_add(self.limit).and_then(nanos).unwrap_or(u64::MAX);
+-        self.at.fetch_max(to, Ordering::AcqRel);
++        self.at.store(to, Ordering::Release);
+     }
+ 
+     /// The time that is left to the deadline, zero after it.
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact request::tests::a_deadline_never_moves_back
+exit: 101
+
+```
+
+
+
+
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.84s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+test request::tests::a_deadline_never_moves_back ... FAILED
+
+failures:
+
+---- request::tests::a_deadline_never_moves_back stdout ----
+
+thread 'request::tests::a_deadline_never_moves_back' (81717518) panicked at crates/slicefs/src/request.rs:562:9:
+assertion `left == right` failed: an earlier now does not move the deadline back
+  left: 70s
+ right: 90s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    request::tests::a_deadline_never_moves_back
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 776 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+RESULT M16: red
+
+## M17: ManualClock: an inner track does not keep the outer record (its end removes the thread) -> manual_clock::tests::an_inner_track_gives_the_outer_record_back (-p storage-engine)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/manual_clock.rs b/crates/storage-engine/src/manual_clock.rs
+index fd2b4d86..95e57812 100644
+--- a/crates/storage-engine/src/manual_clock.rs
++++ b/crates/storage-engine/src/manual_clock.rs
+@@ -389,7 +389,8 @@ impl ManualClock {
+         let clock = self.me.upgrade().expect("a ManualClock is always in an Arc");
+         let id = std::thread::current().id();
+         let rec = LoopRec { name: format!("{name} (thread {})", thread_name()), phase: Phase::Running, wake: None };
+-        let outer = self.lock().loops.insert(id, rec);
++        self.lock().loops.insert(id, rec);
++        let outer = None;
+         self.changed.notify_all();
+         ManualLoop { clock, id, outer: Mutex::new(outer), ended: AtomicBool::new(false) }
+     }
+```
+
+$ cargo test -p storage-engine --lib -- --test-threads=2 --exact manual_clock::tests::an_inner_track_gives_the_outer_record_back
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 52.63s
+     Running unittests src/lib.rs (target/debug/deps/storage_engine-18336a3ecde6ace9)
+
+running 1 test
+test manual_clock::tests::an_inner_track_gives_the_outer_record_back ... FAILED
+
+failures:
+
+---- manual_clock::tests::an_inner_track_gives_the_outer_record_back stdout ----
+
+thread 'manual_clock::tests::an_inner_track_gives_the_outer_record_back' (81719638) panicked at crates/storage-engine/src/manual_clock.rs:749:9:
+assertion `left == right` failed: the outer record is back
+  left: None
+ right: Some(10s)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    manual_clock::tests::an_inner_track_gives_the_outer_record_back
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 152 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p storage-engine --lib`
+```
+RESULT M17: red
+
+## M18: SyncWait::wait_on_until gives the clock no track and no wake -> patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/chunk-store/src/sync.rs b/crates/chunk-store/src/sync.rs
+index 3fe7a1ea..d70aa448 100644
+--- a/crates/chunk-store/src/sync.rs
++++ b/crates/chunk-store/src/sync.rs
+@@ -803,7 +803,7 @@ impl SyncWait {
+         let scope = SliceScope::new(clock);
+         let until = clock.now().saturating_add(limit);
+         // Dropped after the lock below, and before the scope.
+-        let track = clock.track("a SyncWait::wait_on_until");
++        let track: Option<Box<dyn storage_engine::LoopTrack>> = None;
+         if let Some(t) = &track {
+             // Notify under the lock of the wait: the wait reads the clock
+             // and blocks under that lock, so no notify is lost.
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last
+exit: 101
+
+```
+
+
+
+
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 39.60s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+test patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last has been running for over 60 seconds
+test patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last ... FAILED
+
+failures:
+
+---- patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last stdout ----
+the gate wait took 120.008892347s of real time for 194s of the clock
+
+thread 'patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last' (81721176) panicked at crates/slicefs/src/patient_wait_tests.rs:652:5:
+assertion `left == right` failed: the gate wait got Ok(()) at 194s
+  left: Ok(())
+ right: Err(5)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 776 filtered out; finished in 120.28s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+RESULT M18: red
+
+## M19: Patience::check reads the deadline before it extends it -> request::tests::patience_extends_the_deadline_before_it_reads_it (-p slicefs)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+index 41ba7582..e08aa9d3 100644
+--- a/crates/slicefs/src/request.rs
++++ b/crates/slicefs/src/request.rs
+@@ -298,6 +298,7 @@ impl Patience {
+         }
+         let count = self.content.progress();
+         let now = self.clock.now();
++        let passed = self.deadline.as_ref().is_some_and(Deadline::passed);
+         if self.differs(part, count) {
+             self.epoch += 1;
+             crate::pool::tick();
+@@ -310,7 +311,7 @@ impl Patience {
+         }
+         (self.part, self.count) = (Some(part), count);
+         let stalled = self.stall.observe(self.epoch, now);
+-        if self.deadline.as_ref().is_some_and(Deadline::passed) {
++        if passed {
+             Verdict::Deadline
+         } else if stalled {
+             Verdict::Stalled
+```
+
+$ cargo test -p slicefs --lib -- --test-threads=2 --exact request::tests::patience_extends_the_deadline_before_it_reads_it
+exit: 101
+
+```
+
+
+
+
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 32.75s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+test request::tests::patience_extends_the_deadline_before_it_reads_it ... FAILED
+
+failures:
+
+---- request::tests::patience_extends_the_deadline_before_it_reads_it stdout ----
+
+thread 'request::tests::patience_extends_the_deadline_before_it_reads_it' (81724106) panicked at crates/slicefs/src/request.rs:610:9:
+assertion `left == right` failed: the change came before the deadline
+  left: Deadline
+ right: Wait
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    request::tests::patience_extends_the_deadline_before_it_reads_it
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 776 filtered out; finished in 0.26s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+RESULT M19: red
