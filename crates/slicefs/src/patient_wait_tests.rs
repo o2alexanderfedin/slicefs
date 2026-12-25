@@ -12,8 +12,8 @@
 //! (`Store.progress`), as the end of an upload does. Real time is used only
 //! as the bound of an event wait (module `rt`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -52,6 +52,15 @@ mod rt {
     pub(super) const EVENT: Duration = Duration::from_secs(10);
     /// The bound of a hold in a hook: longer than any test of this file.
     const HOLD: Duration = Duration::from_secs(120);
+
+    /// Yield until `cond` is true; fail the test after `EVENT`.
+    pub(super) fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < EVENT, "no event: {what}");
+            std::thread::yield_now();
+        }
+    }
 
     /// `f`, and the real time that it took (printed by a test).
     pub(super) fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
@@ -425,10 +434,20 @@ impl Filler {
     }
 }
 
-/// Close the park and run its items to their end, with the clock moved.
+/// Run the items of the park to their end (the clock moves only while one
+/// is in the park), then close it. The close waits for the retry thread in
+/// slices of the clock with a far deadline; a pump of the clock would run
+/// ahead of that real-time event, so the clock does not move in the close.
 fn drain(rig: &Rig, park: &RetryPark) {
-    let r = rig.manual.drive(STEP, 2 * LIMIT, || park.close_and_drain(2 * LIMIT));
-    assert_eq!(r, Ok(()), "the park drained");
+    rig.manual.advance_until(STEP, 2 * LIMIT, || park.is_empty());
+    assert_eq!(park.close_and_drain(LIMIT), Ok(()), "the park drained");
+}
+
+/// The end of a thread that the clock does not track and that waits on the
+/// clock (a sleep): one step wakes it, then it ends with no clock wait.
+fn end_thread(rig: &Rig, h: &JoinHandle<()>) {
+    rig.manual.advance(STEP);
+    rt::until("the thread ended", || h.is_finished());
 }
 
 // ── WAIT-02: the request deadline, the gate, the park ───────────────────────
@@ -623,4 +642,237 @@ fn w03_each_progress_step_of_a_busy_retry_ticks_the_pool_watchdog() {
     assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the retry got {r:?} at {at:?}");
     assert!(at_limit(at, last), "the retry ended at {at:?}, not {LIMIT:?} (+{STEP:?}) after the last progress at {last:?}");
     assert_eq!(ticks, 3, "one pool tick for each change of the store progress");
+}
+
+// ── Criterion 4: a stop ends each wait at once ───────────────────────────────
+
+/// What a stop test saw: the result of the wait (or the bound of `EVENT`),
+/// and the clock and the counters at the stop and after the result. Each
+/// test sets the own stop flag of the mount while the wait is blocked.
+struct AtStop<T> {
+    got: Result<T, RecvTimeoutError>,
+    at: Duration,
+    after: Duration,
+    snap: BusySnapshot,
+    snap_after: BusySnapshot,
+}
+
+/// The clock and the counters just before a stop.
+struct Mark {
+    at: Duration,
+    snap: BusySnapshot,
+}
+
+impl Mark {
+    fn now(rig: &Rig) -> Mark {
+        Mark { at: rig.manual.now(), snap: rig.counters() }
+    }
+
+    /// After the stop: move no clock, and wait (real time, `EVENT`) for the
+    /// result in `rx`.
+    fn wait<T>(self, rig: &Rig, rx: &Receiver<T>) -> AtStop<T> {
+        let got = rt::within(rx);
+        AtStop { got, at: self.at, after: rig.manual.now(), snap: self.snap, snap_after: rig.counters() }
+    }
+}
+
+impl<T> AtStop<T> {
+
+    /// The result; it fails the test when the wait did not end. It checks
+    /// that the clock did not move and that the stop counted nothing.
+    fn result(self) -> T {
+        let r = self.got.expect("the wait did not end at the stop");
+        assert_eq!(self.after, self.at, "the wait ended with a clock advance");
+        assert_eq!(self.snap_after, self.snap, "a stop counts nothing");
+        r
+    }
+}
+
+/// An attempt that counts its calls; it meets a busy store until `quit`.
+fn counting(calls: &Arc<AtomicUsize>, quit: &Arc<AtomicBool>) -> impl FnMut() -> WriteResult + Send + 'static {
+    let (calls, quit) = (Arc::clone(calls), Arc::clone(quit));
+    move || {
+        calls.fetch_add(1, Ordering::SeqCst);
+        if quit.load(Ordering::SeqCst) { WriteResult::Ok(0) } else { busy_write() }
+    }
+}
+
+/// Criterion 4: a stop ends a step wait at once with EIO. On the base the
+/// wait goes on (it reads no stop flag).
+#[test]
+#[ignore = "red until 69-02: stop"]
+fn s04_a_stop_ends_a_step_wait_at_once() {
+    let rig = rig();
+    let mut held = Held::start(&rig);
+    let (tx, rx) = channel();
+    let (fs, other) = (Arc::clone(&rig.fs), held.other);
+    std::thread::spawn(move || {
+        tx.send(fs.test_write(other, 2 * CHUNK as u64, &seeded(3, CHUNK))).ok();
+    });
+    rt::until("the waiter waits for the held step", || rig.fs.test_step_waiters() == 1);
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &rx);
+    let holder = held.join(&rig);
+    assert_eq!(s.result(), Err(libc::EIO), "the step wait ends with EIO at the stop");
+    assert_eq!(holder, Ok(CHUNK as u32), "the holder write");
+}
+
+/// [Failed start]: `Started::stop` with no `destroy` before it (the path of
+/// a mount whose start failed) sets the own stop flag of that mount, and
+/// not the flag of the process. On the base the flag stays clear.
+#[test]
+#[ignore = "red until 69-02: failed start"]
+fn s04_a_failed_start_sets_the_own_stop_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"seed").unwrap();
+    let store = dir.path().join("store");
+    let plain = crate::App::builder(crate::Config::default()).build().unwrap();
+    crate::test_flow::create_seed_clone(&plain, &store, &src, "base", None).unwrap();
+    let manual = ManualClock::new();
+    let app = crate::App::builder(crate::Config::default()).clock(manual.clone()).build().unwrap();
+    // The lines of the start go nowhere (a line on stdout would break the
+    // line of this test in the test output).
+    let quiet: crate::lease::Sink = Arc::new(|_: &str| {});
+    let started = crate::mount::start_with_lines(&app, &store, &crate::mount::StartArgs::default(), None, quiet).unwrap();
+    let flag = started.fs.stop_flag();
+    let set_before = flag.is_set();
+    started.stop();
+    assert!(!set_before, "the flag is clear while the mount runs");
+    assert!(flag.is_set(), "Started::stop with no destroy sets the own stop flag of the mount");
+    assert!(!app.stop_flag().is_set(), "only the own part: the stop flag of the process stays clear");
+}
+
+/// Criterion 4: a stop ends a wait for the commit gate at once with EIO and
+/// counts no `gate_deadline`. The wait is in a request scope (with no scope
+/// the gate wait is a plain blocking hold, on purpose, for `release`). On
+/// the base the poll sleeps on the clock until the deadline, which never
+/// comes with no advance.
+#[test]
+#[ignore = "red until 69-03: stop"]
+fn s04_a_stop_ends_a_gate_wait_at_once() {
+    let rig = rig();
+    let (held_tx, held_rx) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    let fs = Arc::clone(&rig.fs);
+    let holder = std::thread::spawn(move || {
+        let _x = fs.gate_exclusive();
+        held_tx.send(()).ok();
+        rt::hold(&go_rx);
+    });
+    rt::within(&held_rx).expect("the gate is held exclusive");
+    let (tx, rx) = channel();
+    let fs = Arc::clone(&rig.fs);
+    let waiter = std::thread::spawn(move || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        tx.send(fs.gate_shared_bounded().map(|_| ())).ok();
+    });
+    rt::until("the gate waiter pauses on the clock", || rig.manual.sleepers() >= 1);
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &rx);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    end_thread(&rig, &waiter);
+    assert_eq!(s.result(), Err(libc::EIO), "the gate wait ends with EIO at the stop");
+}
+
+/// Criterion 4: a stop ends a blocking busy-retry that pauses between two
+/// attempts at once, with EIO and no new attempt. On the base the pause
+/// sleeps on the clock (it reads no stop flag).
+#[test]
+#[ignore = "red until 69-04: stop"]
+fn s04_a_stop_ends_a_blocking_busy_retry_at_once() {
+    let rig = rig();
+    let (calls, quit) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let (tx, rx) = channel();
+    let (fs, attempt) = (Arc::clone(&rig.fs), counting(&calls, &quit));
+    let retry = std::thread::spawn(move || {
+        tx.send(handle_write_retrying(&fs, attempt)).ok();
+    });
+    rt::until("the retry pauses after a busy attempt", || calls.load(Ordering::SeqCst) >= 1 && rig.manual.sleepers() >= 1);
+    let n = calls.load(Ordering::SeqCst);
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &rx);
+    let after = calls.load(Ordering::SeqCst);
+    quit.store(true, Ordering::SeqCst);
+    end_thread(&rig, &retry);
+    let r = s.result();
+    assert!(matches!(r, WriteResult::Error(libc::EIO)), "the retry ends with EIO at the stop: {r:?}");
+    assert_eq!(after, n, "no attempt after the stop");
+}
+
+/// Criterion 4: a stop that comes before a blocking busy-retry starts
+/// allows its first attempt (research assumption A4) and no second one:
+/// EIO, one call, no clock advance, no count. On the base the retry pauses
+/// on the clock after the first attempt.
+#[test]
+#[ignore = "red until 69-04: stop"]
+fn s04_a_stop_before_a_busy_retry_allows_one_attempt() {
+    let rig = rig();
+    let (calls, quit) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let (tx, rx) = channel();
+    let (fs, attempt) = (Arc::clone(&rig.fs), counting(&calls, &quit));
+    let retry = std::thread::spawn(move || {
+        tx.send(handle_write_retrying(&fs, attempt)).ok();
+    });
+    let s = mark.wait(&rig, &rx);
+    let n = calls.load(Ordering::SeqCst);
+    quit.store(true, Ordering::SeqCst);
+    end_thread(&rig, &retry);
+    let r = s.result();
+    assert!(matches!(r, WriteResult::Error(libc::EIO)), "the retry ends with EIO: {r:?}");
+    assert_eq!(n, 1, "the first attempt runs, and no other");
+}
+
+/// Criterion 4: a stop ends a wait for park space at once: the request gives
+/// up with EIO and counts no `parked_queue_space`. On the base the wait goes
+/// on to the request deadline.
+#[test]
+#[ignore = "red until 69-05: stop"]
+fn s04_a_stop_ends_a_wait_for_park_space_at_once() {
+    let rig = rig();
+    let park = Arc::new(small_park(&rig, 1024));
+    let filler = Filler::start(&rig, &park);
+    let (done, reply) = reply::<EmptyResult>(&rig);
+    let (fs, p) = (Arc::clone(&rig.fs), Arc::clone(&park));
+    std::thread::spawn(move || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        retry_or_park(&fs, &p, "write", 2, 512, busy_empty, || Box::new(busy_empty), done);
+    });
+    rt::until("the request waits for park space", || park.space_waits() >= 1);
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &reply);
+    let filled = filler.finish(&rig);
+    drain(&rig, &park);
+    let (r, _) = s.result();
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the request gives up at the stop: {r:?}");
+    assert!(matches!(filled, EmptyResult::Ok), "the filler ends well: {filled:?}");
+}
+
+/// Criterion 4: a stop ends a parked item whose next attempt is not due (a
+/// pause of 10 s): it gives up with EIO at once and counts nothing. On the
+/// base the item waits for its due time.
+#[test]
+#[ignore = "red until 69-05: stop"]
+fn s04_a_stop_ends_a_parked_item_at_once() {
+    let rig = rig();
+    let fs = &rig.fs;
+    let pause = Duration::from_secs(10);
+    let park = RetryPark::with_limits(Arc::new(Progress::default()), fs.clock(), pause, pause, crate::pool::QUEUE_BYTES, fs.busy_counters()).unwrap();
+    let (done, reply) = reply::<EmptyResult>(&rig);
+    retry_or_park(fs, &park, "flush", 3, 0, busy_empty, || Box::new(busy_empty), done);
+    rt::until("the item is parked", || !park.is_empty());
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &reply);
+    drain(&rig, &park);
+    let (r, _) = s.result();
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the parked item gives up at the stop: {r:?}");
 }

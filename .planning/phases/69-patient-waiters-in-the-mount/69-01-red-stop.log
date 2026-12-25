@@ -1,0 +1,70 @@
+# HEAD c42bc7c378696a4e811d8583f5670c6ab2b260b8
+# changed vs 09609318:
+#   crates/slicefs/src/lib.rs
+#   crates/slicefs/src/patient_wait_tests.rs
+# (only test files of this plan; no production file changed)
+# run 1: the six stop tests, --test-threads=1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+running 6 tests
+test patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt ... FAILED
+test patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once ... FAILED
+test patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once ... FAILED
+test patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once ... FAILED
+test patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once ... FAILED
+test patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once ... FAILED
+failures:
+---- patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt stdout ----
+[08:05:15.055][FUSE] write: the chunk store is busy (a slow seal or sync); the write waits and tries again for up to 60 s
+thread 'patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt' (81046250) panicked at crates/slicefs/src/patient_wait_tests.rs:684:26:
+the wait did not end at the stop: Timeout
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once stdout ----
+[08:05:25.331][FUSE] write: the chunk store is busy (a slow seal or sync); the write waits and tries again for up to 60 s
+thread 'patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once' (81047044) panicked at crates/slicefs/src/patient_wait_tests.rs:684:26:
+the wait did not end at the stop: Timeout
+---- patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once stdout ----
+thread 'patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once' (81047430) panicked at crates/slicefs/src/patient_wait_tests.rs:684:26:
+the wait did not end at the stop: Timeout
+---- patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once stdout ----
+[08:05:45.874][FUSE] flush: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
+[08:05:55.912][FUSE] flush: the chunk store stayed busy for 60.0 s (6 new tries); it fails with EIO
+[t=1798185955.912][slow-flush] ino=3 busy_wait_ms=60000
+thread 'patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once' (81047793) panicked at crates/slicefs/src/patient_wait_tests.rs:684:26:
+the wait did not end at the stop: Timeout
+---- patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once stdout ----
+thread 'patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once' (81048357) panicked at crates/slicefs/src/patient_wait_tests.rs:684:26:
+the wait did not end at the stop: Timeout
+---- patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once stdout ----
+[08:06:06.447][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
+[08:06:06.454][FUSE] write: the chunk store is busy (a slow seal or sync); it waits and tries again for up to 60 s
+[t=1798185976.462][slow-write] ino=1 busy_wait_ms=1050
+[08:06:16.463][FUSE] write: the chunk store stayed busy for 1.0 s (0 new tries); it fails with EIO
+[t=1798185976.463][slow-write] ino=2 busy_wait_ms=1000
+thread 'patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once' (81048758) panicked at crates/slicefs/src/patient_wait_tests.rs:684:26:
+the wait did not end at the stop: Timeout
+failures:
+    patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt
+    patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once
+    patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once
+    patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once
+    patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once
+    patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once
+test result: FAILED. 0 passed; 6 failed; 0 ignored; 0 measured; 751 filtered out; finished in 61.84s
+error: test failed, to rerun pass `-p slicefs --lib`
+# run 2: the failed-start test alone, --test-threads=2: the store seed prints a commit id on stdout from a thread that libtest does not capture; with one test thread libtest prints the test name first and that id lands inside the result line
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.22s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+running 1 test
+01a2ac3c-8964-7dfa-b894-696099c90456
+test patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag ... FAILED
+failures:
+---- patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag stdout ----
+01a2ac3c-879f-716b-a057-0040fa696f0d base
+thread 'patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag' (81049884) panicked at crates/slicefs/src/patient_wait_tests.rs:744:5:
+Started::stop with no destroy sets the own stop flag of the mount
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 756 filtered out; finished in 1.79s
+error: test failed, to rerun pass `-p slicefs --lib`
