@@ -899,6 +899,157 @@ fn w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_th
     assert_eq!(free, Ok(()), "no scope, the gate is free");
 }
 
+// ── #839: the gate wait sleeps until an event ────────────────────────────────
+
+/// The most clock stops of one gate wait for each event that it waits for
+/// (`g839_the_gate_wait_costs_a_few_clock_stops_for_each_event`).
+const STOPS_PER_EVENT: u64 = 4;
+
+/// #839: one gate wait of a request costs a few clock stops for each event
+/// that it waits for, not one stop for each pause. The gate is held
+/// exclusive the whole time. The store makes progress 5 times (each 59 s),
+/// and the wait ends with EIO `LIMIT` after the last progress it saw. The
+/// clock moves in steps of `LIMIT`, so the steps of the test add only about
+/// 6 stops. The events: 5 progress events and the end of the wait. The
+/// script does not hold the clock after a progress event, so the waiter can
+/// see an event as late as the next stop of the clock: the end is between
+/// 355 s and 355 s + `LIMIT`. (`w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last`
+/// checks the exact time.) On the base the wait paused 1-10 ms on the clock
+/// between two asks for the gate, and each pause was one stop: about 35,500
+/// stops, which took more than 120 s of real time under a machine load of
+/// 50 on 32 CPUs.
+#[test]
+#[ignore = "red until the fix of #839"]
+fn g839_the_gate_wait_costs_a_few_clock_stops_for_each_event() {
+    let rig = rig();
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let script = script(&rig, rounds(&rig));
+    let fs = Arc::clone(&rig.fs);
+    let first = rig.manual.stops();
+    let (r, at) = rig.manual.drive(LIMIT, last_round() + 2 * LIMIT, || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        let r = fs.gate_shared_bounded().map(|_| ());
+        (r, fs.clock().now())
+    });
+    let stops = rig.manual.stops() - first;
+    let delta = rig.counters();
+    finish(&rig, script);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    let events = u64::from(ROUNDS) + 1;
+    assert!(
+        stops <= STOPS_PER_EVENT * events,
+        "the gate wait cost {stops} clock stops for {events} events (it ended at {at:?}): it must sleep until an event, not pause"
+    );
+    assert_eq!(r, Err(libc::EIO), "the gate wait got {r:?} at {at:?}");
+    assert!(
+        at >= last_round() + LIMIT && at <= last_round() + 2 * LIMIT,
+        "the gate wait got EIO at {at:?}, not {LIMIT:?} (to the next stop) after the last progress at {:?}",
+        last_round()
+    );
+    assert_eq!(delta, BusySnapshot { gate_deadline: before.gate_deadline + 1, ..before }, "one gate_deadline, no other count");
+}
+
+/// A request (a scope of `LIMIT`) that waits for the commit gate on its own
+/// thread, which the clock does not track. It sends the result of the wait.
+fn gate_waiter(rig: &Rig) -> (Receiver<Result<(), i32>>, JoinHandle<()>) {
+    let (tx, rx) = channel();
+    let fs = Arc::clone(&rig.fs);
+    let waiter = std::thread::spawn(move || {
+        let _scope = RequestScope::enter(fs.clock(), LIMIT);
+        tx.send(fs.gate_shared_bounded().map(|_| ())).ok();
+    });
+    // The waiter waits on the clock: its deadline is on it.
+    rt::until("the gate waiter waits on the clock", || rig.manual.next_deadline().is_some());
+    (rx, waiter)
+}
+
+/// #839: the end of an exclusive hold wakes a request that waits for the
+/// gate. It gets the gate at once, with no move of the clock, and nothing
+/// counts. On the base the wait paused on the clock between two asks, so it
+/// saw the free gate only after the clock moved.
+#[test]
+#[ignore = "red until the fix of #839"]
+fn g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move() {
+    let rig = rig();
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let (rx, waiter) = gate_waiter(&rig);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    let r = rt::within(&rx);
+    assert_eq!(r, Ok(Ok(())), "the gate wait must end when the holder lets go, with no move of the clock");
+    assert_eq!(rig.manual.now(), Duration::ZERO, "the clock did not move");
+    assert_eq!(rig.counters(), before, "a wait that gets the gate counts nothing");
+    rt::until("the waiter ended", || waiter.is_finished());
+    waiter.join().expect("the waiter ended with no panic");
+}
+
+/// #839: a commit (`commit_timer::timed_commit`) waits for the gate behind a
+/// shared hold, and a request waits for the gate behind that commit (a std
+/// `RwLock` lets no new reader in while a writer waits). When the shared
+/// hold ends, the commit takes the gate, makes its cut and lets go. The end
+/// of its hold wakes the request: it gets the gate with no move of the
+/// clock. A commit that takes the gate with no wake leaves the request
+/// asleep until store progress or its deadline. On the base the wait paused
+/// on the clock between two asks.
+#[test]
+#[ignore = "red until the fix of #839"]
+fn g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move() {
+    let rig = rig();
+    let shared = rig.fs.gate_shared();
+    let (tx, commit_rx) = channel();
+    let fs = Arc::clone(&rig.fs);
+    let commit = std::thread::spawn(move || {
+        let r = crate::commit_timer::timed_commit(&fs, &fs.commit_gate()).map(|t| t.is_some()).map_err(|e| e.to_string());
+        tx.send(r).ok();
+    });
+    let gate = rig.fs.commit_gate();
+    rt::until("the commit waits for the gate (no new reader gets in)", || {
+        rig.fs.test_gate_exclusive_waiters() == 1 && gate.try_read().is_err()
+    });
+    let (rx, waiter) = gate_waiter(&rig);
+    drop(shared);
+    let r = rt::within(&rx);
+    let committed = rt::within(&commit_rx);
+    assert_eq!(r, Ok(Ok(())), "the gate wait must end when the commit lets go of the gate, with no move of the clock");
+    assert_eq!(rig.manual.now(), Duration::ZERO, "the clock did not move");
+    assert_eq!(committed, Ok(Ok(true)), "the commit ran");
+    rt::until("the commit and the waiter ended", || commit.is_finished() && waiter.is_finished());
+    commit.join().expect("the commit thread ended with no panic");
+    waiter.join().expect("the waiter ended with no panic");
+}
+
+/// The time at which the store makes progress in
+/// `g839_store_progress_wakes_the_gate_wait_with_no_clock_move`.
+const MID_WAIT: Duration = Duration::from_secs(30);
+
+/// #839: store progress wakes a request that waits for the gate. At 30 s
+/// (the wait ends at 60 s) the store makes progress, and the clock does not
+/// move: the wait sees the progress at once and waits again until 90 s
+/// (`LIMIT` after the progress). Then the holder lets go, and the wait gets
+/// the gate. On the base the wait paused on the clock and saw the progress
+/// only after the clock moved.
+#[test]
+#[ignore = "red until the fix of #839"]
+fn g839_store_progress_wakes_the_gate_wait_with_no_clock_move() {
+    let rig = rig();
+    let (go, holder) = hold_gate(&rig);
+    let (rx, waiter) = gate_waiter(&rig);
+    rig.manual.advance(MID_WAIT);
+    rig.bumper()();
+    rt::until("the gate wait sees the progress at 30 s with no move of the clock and waits until 90 s", || {
+        rig.manual.next_deadline() == Some(MID_WAIT + LIMIT)
+    });
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    let r = rt::within(&rx);
+    assert_eq!(r, Ok(Ok(())), "the gate wait gets the gate when the holder lets go");
+    rt::until("the waiter ended", || waiter.is_finished());
+    waiter.join().expect("the waiter ended with no panic");
+}
+
 /// WAIT-02, criterion 2: the park is full (a filler of 1024 bytes in a park
 /// of 1024 bytes), so a parked request of 512 bytes waits for space, in a
 /// request scope. While the store makes progress the wait goes on; it gives
