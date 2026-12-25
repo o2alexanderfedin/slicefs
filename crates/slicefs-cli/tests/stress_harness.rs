@@ -331,12 +331,17 @@ impl Progress {
 /// commit thread commits for as long as the workers run, so its commits
 /// would hide a worker that does not come back. Dropping the sender (the
 /// end of the run) stops the thread.
+///
+/// The line goes to the standard error of the process with a write, not
+/// with `eprintln!`: this thread inherits the output capture of the test
+/// thread, `eprintln!` would write to the capture, and the abort loses it.
 fn stall_watchdog(limit: Duration, seed: u64, progress: Arc<Progress>) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || loop {
         let idle = progress.idle();
         if idle >= limit {
-            eprintln!("STRESS watchdog: no progress for {} s, seed={seed}: {}", limit.as_secs(), progress.describe());
+            let line = format!("STRESS watchdog: no progress for {} s, seed={seed}: {}\n", limit.as_secs(), progress.describe());
+            let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
             std::process::abort();
         }
         if let Err(mpsc::RecvTimeoutError::Disconnected) | Ok(()) = rx.recv_timeout(limit - idle) {
