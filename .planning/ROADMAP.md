@@ -389,6 +389,8 @@ Plans:
   2. Replay at mount waits on a busy store and does not stop. A record whose inode could not be finished is not marked as replayed; after the store is free, or after a crash and a new mount, the content is complete. If the EVID-03 test showed a loss, it now passes (REL-02).
   3. `root commit`, the commit after replay and the final commit at unmount try again on a busy store, outside the exclusive gate: readers and writers of the mount are not blocked while the retry waits. A store that is busy for several stall-limit periods but makes progress gives success; with no progress the caller gets the typed busy error and not `Corrupted` (REL-03).
   4. A test in the in-process crash suite (`crash_inproc/fault.rs`) shows that a whole-commit retry after a made cut loses no acknowledged data and leaves no damaged commit (REL-03).
+  5. The gate wait of `release` and `releasedir` has the stall limit and ends at the stop flag, like the other gate waits of Phase 69 (carried from the Phase 69 review).
+  6. A busy-retry pause on the manual clock cannot wait for a clock that nobody moves: the final commit of the stress harness on a busy store ends or moves the clock, and a test shows it (carried from the Phase 69 stress-harness debug session).
 **Plans**: TBD
 
 ### Phase 72: Pessimistic step fallback (#655)

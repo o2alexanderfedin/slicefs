@@ -1,5 +1,5 @@
 ---
-status: awaiting_human_verify
+status: resolved
 trigger: "Root-cause and fix a once-seen abort in the SliceFS stress harness: in the full Linux suite (run.sh test, log scratchpad/linux69.log ~1495-1505) slicefs-cli --test stress_harness died with SIGABRT after 5 ignored + 5 passed tests, no panic text (--quiet). Alone it passed 2 times and 60 times in a loop. Leading hypothesis (verify, do not assume): 9d1846ad (69-04) put the harness commit on retry_busy; a busy commit pauses on the ManualClock, nobody advances it, stall_watchdog aborts and its eprintln is lost under libtest capture."
 created: 2026-12-25
 updated: 2026-12-25
@@ -10,7 +10,7 @@ updated: 2026-12-25
 hypothesis: CONFIRMED as a mechanism, INFERRED for the original abort (its line was lost, so the window that fired in the original run was never seen; the mechanism reproduced under a heavier load than the original). AND of two causes. (1) `common::new_fs_on` opened the journal of every default-suite run with `DirHome::new` (FileSync::Full) although the App of the run (`manual_app`) says FileSync::Skip, so the store setup, each commit pass and each per-op log append made real disk syncs; on the manual clock the setup and a pass hold every worker, so under host disk load such a window ran 30 s and more with no step, and `stall_watchdog` (30 s in the timed runs) aborted a run that made progress. (2) The watchdog printed with `eprintln!` on a thread that inherits the libtest output capture, so the abort lost the line: SIGABRT with no text.
 test: done: load A/B (A 20/20 binary runs abort, B 0/21; windows 20-40 s -> <= 0.55 s), red/green no-sync assert, red/green child-process watchdog-line test, mutations M1-M3 kill
 expecting: done: the full Linux suite (run.sh test) is green on 951454d3 (EXIT 0; stress_harness 7 passed, 6 ignored)
-next_action: owner confirms; then archive
+next_action: none. Accepted by the orchestrator 2026-12-25: full Linux suite green on 951454d3; coverage trade and the per-thread sync count accepted (reversible); the latent manual-clock pause went to the Phase 71 criteria
 bug_class: Mandelbug (load-dependent latency of disk syncs; the code path is deterministic)
 
 reasoning_checkpoint:
