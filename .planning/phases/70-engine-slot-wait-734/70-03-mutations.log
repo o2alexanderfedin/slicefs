@@ -1,0 +1,527 @@
+# Plan 70-03 mutation check (owner rule 2026-12-25)
+
+Each row: the tree under crates/ is clean; one break is applied; the named
+test runs alone (--exact); the output lines of the test are below (the
+harness keeps the test, panic, assert and result lines); the file is
+restored with git checkout. "RESULT Mn: red" is written only when the
+build worked, exactly one test ran, that test is FAILED with a panic, and
+the exit is not 0.
+Harness: a script in the session scratchpad (not in the repo).
+Base: 4b79b900
+
+A panic at upload_slots.rs:55 is the event poll `until` of `wait_turn`
+with the text "the put does not wait on the clock": the put left its wait
+at the first turn (M11: the stop flag ended it) or waits off the clock with
+no limit (M13, M14).
+
+M18 history: in the first full run (base 81d1d652) M18 was red. In later
+runs it was not red 2 times: the guard moved the clock before the flush
+thread reached its slot wait. Commit 4b79b900 counts a flush slot wait in
+`Writer::slot_waits`, and the guard waits for that count before the clock
+moves. After it, 5 of 5 extra M18 runs were red (Busy at 60 s each), and
+the full run below.
+
+## M8: the turn gives Stall the limit plus 1 ns (the stall ends one step past the limit, as a > in place of >=) -> sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..b72adab6 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2151,7 +2151,7 @@ impl Writer {
+         let progress = self.store.progress.load(Ordering::Acquire);
+         let now = self.store.clock.now();
+         let limit = self.store.t.slot_stall;
+-        let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
++        let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit + Duration::from_nanos(1)));
+         let from = *w.yield_from.get_or_insert(now);
+         if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
+             drop(fl);
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress (exit 101)
+
+```
+test sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress ... FAILED
+thread 'sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress' (90353934) panicked at crates/storage-engine/tests/upload_slots.rs:541:5:
+assertion `left == right` failed: case 1: the put did not read the clock at the stall limit
+  left: Some(60.000000001s)
+ right: Some(60s)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M8: red
+
+## M9: the stall never restarts: the turn passes one fixed count to observe (the count of the first turn is the start) -> sc1_case1_a_put_waits_through_ten_rounds_of_store_progress (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..223df253 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2158,7 +2158,7 @@ impl Writer {
+             drop(scope.take());
+             return self.upload(job);
+         }
+-        if stall.observe(progress, now) {
++        if stall.observe(0, now) {
+             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+             return Err(Error::Busy(limit));
+         }
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact sc1_case1_a_put_waits_through_ten_rounds_of_store_progress (exit 101)
+
+```
+test sc1_case1_a_put_waits_through_ten_rounds_of_store_progress ... FAILED
+thread 'sc1_case1_a_put_waits_through_ten_rounds_of_store_progress' (90359409) panicked at crates/storage-engine/tests/upload_slots.rs:510:13:
+case 1: the put gave Err(Busy(60s)) at 60s (round 2) while writer B ended an upload every 59s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M9: red
+
+## M10: the hand-back is checked before the stall -> eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..8700200f 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2158,6 +2158,11 @@ impl Writer {
+             drop(scope.take());
+             return self.upload(job);
+         }
++        if let Some(y) = HandBack::current() && now >= from.saturating_add(y) {
++            self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
++            self.slot_yields.fetch_add(1, Ordering::Relaxed);
++            return Err(Error::Busy(y));
++        }
+         if stall.observe(progress, now) {
+             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+             return Err(Error::Busy(limit));
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall (exit 101)
+
+```
+test eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall ... FAILED
+thread 'eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall' (90364445) panicked at crates/storage-engine/tests/upload_slots.rs:792:5:
+assertion `left == right` failed: the tie went to the hand-back
+  left: 1
+ right: 0
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M10: red
+
+## M11: the turn uses Stall::check with the stop flag of the store -> eng01_the_slot_wait_does_not_end_at_the_stop_flag (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..72638235 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2158,7 +2158,7 @@ impl Writer {
+             drop(scope.take());
+             return self.upload(job);
+         }
+-        if stall.observe(progress, now) {
++        if stall.check(progress, now, &self.store.stop) != crate::StallVerdict::Wait {
+             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+             return Err(Error::Busy(limit));
+         }
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact eng01_the_slot_wait_does_not_end_at_the_stop_flag (exit 101)
+
+```
+test eng01_the_slot_wait_does_not_end_at_the_stop_flag ... FAILED
+thread 'eng01_the_slot_wait_does_not_end_at_the_stop_flag' (90367780) panicked at crates/storage-engine/tests/upload_slots.rs:55:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M11: red
+
+## M12: the slice ignores the wake cap of the writer -> eng01_a_slot_wait_looks_again_at_the_wake_cap_of_the_writer (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..3fd71923 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2174,7 +2174,7 @@ impl Writer {
+             }
+             left = left.min(end - now);
+         }
+-        drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
++        drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left)).unwrap_or_else(|e| e.into_inner()));
+         Ok(())
+     }
+ 
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact eng01_a_slot_wait_looks_again_at_the_wake_cap_of_the_writer (exit 101)
+
+```
+test eng01_a_slot_wait_looks_again_at_the_wake_cap_of_the_writer ... FAILED
+thread 'eng01_a_slot_wait_looks_again_at_the_wake_cap_of_the_writer' (90371018) panicked at crates/storage-engine/tests/upload_slots.rs:55:9:
+the put did not look again at the wake cap: 1 turns from 1
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M12: red
+
+## M13: case 2 keeps the wait with no limit -> sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..60cd6466 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -1982,6 +1982,10 @@ impl Writer {
+                     // #709), and a writer that waits for slots (a seed). Each
+                     // waits while uploads of the store end, and gives `Busy`
+                     // only at the stall or at the hand-back of its caller.
++                    if large && t.background_uploads {
++                        drop(self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner()));
++                        continue;
++                    }
+                     self.slot_turn(&mut wait, &mut waiting, fl, large)?;
+                     continue;
+                 }
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress (exit 101)
+
+```
+test sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress ... FAILED
+thread 'sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress' (90373375) panicked at crates/storage-engine/tests/upload_slots.rs:55:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M13: red
+
+## M14: case 3 keeps the wait with no limit -> sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..2e336bda 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -1982,6 +1982,10 @@ impl Writer {
+                     // #709), and a writer that waits for slots (a seed). Each
+                     // waits while uploads of the store end, and gives `Busy`
+                     // only at the stall or at the hand-back of its caller.
++                    if self.slot_backpressure.load(Ordering::Relaxed) {
++                        drop(self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner()));
++                        continue;
++                    }
+                     self.slot_turn(&mut wait, &mut waiting, fl, large)?;
+                     continue;
+                 }
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress (exit 101)
+
+```
+test sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress ... FAILED
+thread 'sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress' (90376939) panicked at crates/storage-engine/tests/upload_slots.rs:55:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M14: red
+
+## M15: no claim step in the turn -> sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..ef4e205e 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2153,11 +2153,6 @@ impl Writer {
+         let limit = self.store.t.slot_stall;
+         let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
+         let from = *w.yield_from.get_or_insert(now);
+-        if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
+-            drop(fl);
+-            drop(scope.take());
+-            return self.upload(job);
+-        }
+         if stall.observe(progress, now) {
+             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+             return Err(Error::Busy(limit));
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again (exit 101)
+
+```
+test sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again ... FAILED
+thread 'sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again' (90381443) panicked at crates/storage-engine/tests/upload_slots.rs:672:9:
+the waiting put did not end at the upload failure
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 20.02s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M15: red
+
+## M18: flush waits on the turn (one SlotWait for the flush) -> eng01_a_flush_waits_past_the_stall_limit_for_its_uploads (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..e639c4bf 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2318,6 +2318,8 @@ impl Writer {
+     pub fn flush(&self) -> Result<()> {
+         let limit = self.store.t.seals_in_flight.max(1);
+         let mut upto = 0;
++        let mut fw = SlotWait::default();
++        let mut fs: Option<SliceScope<'_>> = None;
+         for class in [Class::Small, Class::Ordinary] {
+             upto = loop {
+                 let mut opens = lock(&self.open);
+@@ -2331,7 +2333,7 @@ impl Writer {
+                 if fl.packs.iter().filter(|s| !s.large).count() >= limit {
+                     drop(opens);
+                     self.slot_waits.fetch_add(1, Ordering::Relaxed);
+-                    self.flush_wait_slot(fl)?;
++                    self.slot_turn(&mut fw, &mut fs, fl, false)?;
+                     continue;
+                 }
+                 let job = self.detach(open, &mut fl);
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact eng01_a_flush_waits_past_the_stall_limit_for_its_uploads (exit 101)
+
+```
+test eng01_a_flush_waits_past_the_stall_limit_for_its_uploads ... FAILED
+thread 'eng01_a_flush_waits_past_the_stall_limit_for_its_uploads' (90383682) panicked at crates/storage-engine/tests/upload_slots.rs:927:9:
+the flush gave Err(Busy(60s)) at 60s: it must wait for its uploads with no limit
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M18: red
+
+## M19: the turn reads the hand-back only in case 1 -> eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..6df4c16f 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2165,7 +2165,7 @@ impl Writer {
+         let mut left = stall.left(now);
+         // A caller with a park gets the busy result at the end of its
+         // hand-back (D-10). Its park then tries again.
+-        if let Some(y) = HandBack::current() {
++        if let Some(y) = HandBack::current().filter(|_| !large && !self.slot_backpressure.load(Ordering::Relaxed)) {
+             let end = from.saturating_add(y);
+             if now >= end {
+                 self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope (exit 101)
+
+```
+test eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope ... FAILED
+thread 'eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope' (90387478) panicked at crates/storage-engine/tests/upload_slots.rs:873:9:
+case 2: the put did not hand back at 10s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 20.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M19: red
+
+## M20: in case 2 the stall never restarts (one fixed count) -> sc1_case2_a_large_put_waits_through_ten_rounds_of_store_progress (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..d4730a4b 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2158,7 +2158,7 @@ impl Writer {
+             drop(scope.take());
+             return self.upload(job);
+         }
+-        if stall.observe(progress, now) {
++        if stall.observe(if large { 0 } else { progress }, now) {
+             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+             return Err(Error::Busy(limit));
+         }
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact sc1_case2_a_large_put_waits_through_ten_rounds_of_store_progress (exit 101)
+
+```
+test sc1_case2_a_large_put_waits_through_ten_rounds_of_store_progress ... FAILED
+thread 'sc1_case2_a_large_put_waits_through_ten_rounds_of_store_progress' (90394682) panicked at crates/storage-engine/tests/upload_slots.rs:510:13:
+case 2: the put gave Err(Busy(60s)) at 60s (round 2) while writer B ended an upload every 59s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M20: red
+
+## M21: in case 3 the stall never restarts (one fixed count) -> sc1_case3_a_backpressure_put_waits_through_ten_rounds_of_store_progress (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..ff2c43f3 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2158,7 +2158,7 @@ impl Writer {
+             drop(scope.take());
+             return self.upload(job);
+         }
+-        if stall.observe(progress, now) {
++        if stall.observe(if self.slot_backpressure.load(Ordering::Relaxed) { 0 } else { progress }, now) {
+             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+             return Err(Error::Busy(limit));
+         }
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact sc1_case3_a_backpressure_put_waits_through_ten_rounds_of_store_progress (exit 101)
+
+```
+test sc1_case3_a_backpressure_put_waits_through_ten_rounds_of_store_progress ... FAILED
+thread 'sc1_case3_a_backpressure_put_waits_through_ten_rounds_of_store_progress' (90397702) panicked at crates/storage-engine/tests/upload_slots.rs:510:13:
+case 3: the put gave Err(Busy(60s)) at 60s (round 2) while writer B ended an upload every 59s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M21: red
+
+## M22: the turn counts only the packs of its own writer (the in-flight packs of this writer, not Store::progress) -> sc1_case1_a_put_waits_through_ten_rounds_of_store_progress (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..b185e50a 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2148,7 +2148,7 @@ impl Writer {
+         // One read of the clock and of the progress for each turn: the
+         // stall, the hand-back and the slice count from them. The first turn
+         // starts the stall and the hand-back, also when it uploads.
+-        let progress = self.store.progress.load(Ordering::Acquire);
++        let progress = fl.packs.len() as u64;
+         let now = self.store.clock.now();
+         let limit = self.store.t.slot_stall;
+         let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact sc1_case1_a_put_waits_through_ten_rounds_of_store_progress (exit 101)
+
+```
+test sc1_case1_a_put_waits_through_ten_rounds_of_store_progress ... FAILED
+thread 'sc1_case1_a_put_waits_through_ten_rounds_of_store_progress' (90400110) panicked at crates/storage-engine/tests/upload_slots.rs:510:13:
+case 1: the put gave Err(Busy(60s)) at 60s (round 2) while writer B ended an upload every 59s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M22: red
+
+## M16: open_store does not set the value of the config -> opener::tests::the_stall_limit_of_the_config_reaches_each_store_of_an_app (-p slicefs --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/opener.rs b/crates/slicefs/src/opener.rs
+index 172614fb..f601c0a8 100644
+--- a/crates/slicefs/src/opener.rs
++++ b/crates/slicefs/src/opener.rs
+@@ -68,7 +68,7 @@ impl StoreOpener for App {
+         // The rule of `ChunkStore::prepare`: a value that the program changed
+         // in its `Tuning` stays; else the store takes `mount.stall_limit`.
+         if store.t.slot_stall == Tuning::default().slot_stall {
+-            store.t.slot_stall = self.stall_limit();
++            let _ = self.stall_limit();
+         }
+         store.codecs = self.codecs();
+         store.buffers = self.buffers();
+```
+
+Run: cargo test -p slicefs --lib -- --exact opener::tests::the_stall_limit_of_the_config_reaches_each_store_of_an_app (exit 101)
+
+```
+test opener::tests::the_stall_limit_of_the_config_reaches_each_store_of_an_app ... FAILED
+thread 'opener::tests::the_stall_limit_of_the_config_reaches_each_store_of_an_app' (90408148) panicked at crates/slicefs/src/opener.rs:306:9:
+assertion `left == right` failed
+  left: 60s
+ right: 30s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 817 filtered out; finished in 0.39s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M16: red
+
+## M17: open_store sets the config value also when the program set one -> opener::tests::a_stall_limit_that_the_program_set_in_its_tuning_stays (-p slicefs --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/opener.rs b/crates/slicefs/src/opener.rs
+index 172614fb..af671247 100644
+--- a/crates/slicefs/src/opener.rs
++++ b/crates/slicefs/src/opener.rs
+@@ -67,7 +67,7 @@ impl StoreOpener for App {
+         store.t = self.tuning().clone();
+         // The rule of `ChunkStore::prepare`: a value that the program changed
+         // in its `Tuning` stays; else the store takes `mount.stall_limit`.
+-        if store.t.slot_stall == Tuning::default().slot_stall {
++        if store.t.slot_stall == Tuning::default().slot_stall || store.t.slot_stall != Tuning::default().slot_stall {
+             store.t.slot_stall = self.stall_limit();
+         }
+         store.codecs = self.codecs();
+```
+
+Run: cargo test -p slicefs --lib -- --exact opener::tests::a_stall_limit_that_the_program_set_in_its_tuning_stays (exit 101)
+
+```
+test opener::tests::a_stall_limit_that_the_program_set_in_its_tuning_stays ... FAILED
+thread 'opener::tests::a_stall_limit_that_the_program_set_in_its_tuning_stays' (90417036) panicked at crates/slicefs/src/opener.rs:322:9:
+assertion `left == right` failed
+  left: 30s
+ right: 7s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 817 filtered out; finished in 0.19s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M17: red
+
