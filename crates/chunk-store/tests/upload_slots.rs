@@ -516,8 +516,12 @@ fn sc2_close_wakes_a_waiting_put_and_returns() {
 
 /// ENG-01 on file writers: 8 `FileWriter`s of 8 MiB each on 8 threads, on a
 /// big-chunk profile (1/2/4 MiB chunks: each window above 1 MiB goes through
-/// `WINDOW`) with two large slots. Every pack write is held; one held upload
-/// ends every 59 s until all writers are done. Every file reads back.
+/// `WINDOW`) with two large slots. Every pack write is held. The clock moves
+/// 59 s only when a writer waits for a large slot on the clock, and at each
+/// such step one held upload ends. So each step is a step of a real slot
+/// wait. Every writer stores its file with no busy error, and every file
+/// reads back. With the old fixed wait (a busy error 10 s after the first
+/// turn), the first step fails.
 #[test]
 fn eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s() {
     let _dog = watchdog("eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s", DOG);
@@ -525,29 +529,27 @@ fn eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s() {
     let r = Fronts::new(Tuning { large_seals_in_flight: Some(2), ..Tuning::default() }, profile);
     let (writers, total, piece) = (8u64, 8 * MIB, MIB);
     r.gate.hold_next(usize::MAX / 2);
-    let done = Arc::new(AtomicUsize::new(0));
-    let jobs: Vec<JoinHandle<ObjectId>> = (0..writers)
+    // The writers that ended, with Ok or with an error.
+    let ended = Arc::new(AtomicUsize::new(0));
+    let jobs: Vec<JoinHandle<Result<ObjectId, Error>>> = (0..writers)
         .map(|w| {
-            let (a, done) = (r.a.clone(), done.clone());
+            let (a, ended) = (r.a.clone(), ended.clone());
             std::thread::Builder::new()
                 .name(format!("file-writer-{w}"))
                 .spawn(move || {
                     let data = noise(500 + w, total);
                     let mut fw = FileWriter::new();
-                    for part in data.chunks(piece) {
-                        fw.write(&a, part).unwrap();
-                    }
-                    let key = fw.finish(&a).unwrap();
-                    done.fetch_add(1, Ordering::SeqCst);
+                    let key = data.chunks(piece).try_for_each(|part| fw.write(&a, part)).and_then(|()| fw.finish(&a));
+                    ended.fetch_add(1, Ordering::SeqCst);
                     key
                 })
                 .unwrap()
         })
         .collect();
     let start = r.manual.now();
-    // One held upload ends every 59 s while a writer is not done. The script
-    // waits for a held write (the writers cut and hash between two of them).
-    let (gate, left) = (r.gate.clone(), done.clone());
+    // One held upload ends at each step of the clock while a writer is not
+    // done. When a writer waits for a slot, both large uploads are held.
+    let (gate, left) = (r.gate.clone(), ended.clone());
     let all = writers as usize;
     let rounds = 10_000;
     let ends = r.script("the upload ends", start, ROUND, rounds, move |_| {
@@ -560,18 +562,45 @@ fn eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s() {
         }
         more
     });
-    r.manual.advance_until(ROUND, ROUND * rounds, || done.load(Ordering::SeqCst) == all);
+    // The clock moves only while a writer waits for a slot on the clock (a
+    // writer that cuts and hashes does not use the clock).
+    // One look decides: a writer can be out of its slice for a moment
+    // between two slices of the same wait.
+    let waits = || r.manual.describe().contains("file-writer-");
+    let mut steps = 0u32;
+    loop {
+        let mut waiting = false;
+        until_within(EVENT, &|| format!("no writer waits on the clock and not all are done: {}", r.manual.describe()), || {
+            waiting = waits();
+            waiting || ended.load(Ordering::SeqCst) == all
+        });
+        if !waiting {
+            break;
+        }
+        assert!(steps < rounds, "the writers did not end in {rounds} steps");
+        r.manual.advance(ROUND);
+        steps += 1;
+    }
     let used = r.manual.now() - start;
     // The script sees that all writers are done at its next round.
     r.manual.advance(ROUND);
     ends.join().expect("the upload ends");
     r.gate.open();
-    let keys: Vec<ObjectId> = jobs.into_iter().map(|j| j.join().unwrap()).collect();
+    let keys: Vec<ObjectId> = jobs
+        .into_iter()
+        .enumerate()
+        .map(|(w, j)| {
+            j.join().unwrap().unwrap_or_else(|e| {
+                panic!("writer {w} gave {e:?} after {used:?}: a file writer must wait for a slot while uploads end")
+            })
+        })
+        .collect();
     r.a.sync().unwrap();
     for (w, key) in keys.iter().enumerate() {
         let mut fr = FileReader::open(&r.a, *key).unwrap();
         assert_eq!(fr.len(), total as u64);
         assert!(fr.read(&r.a, 0, total).unwrap() == noise(500 + w as u64, total), "writer {w}");
     }
+    assert!(steps > 0, "no writer waited for a slot on the clock: the test did not run the case");
     assert!(used >= ROUND, "the writers did not wait for an upload end: {used:?}");
 }
