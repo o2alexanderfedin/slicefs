@@ -905,14 +905,18 @@ fn eng01_a_flush_waits_past_the_stall_limit_for_its_uploads() {
     let mut r = Two::case1();
     r.fill_a();
     let (tx, rx) = mpsc::channel();
+    let (started_tx, started) = mpsc::channel();
     let (a, manual) = (r.a.clone(), r.manual.clone());
     let flusher = std::thread::Builder::new()
         .name("flush".to_string())
         .spawn(move || {
+            started_tx.send(()).ok();
             let got = a.flush();
             tx.send((got, manual.now())).ok();
         })
         .unwrap();
+    // real time: watchdog: the flush thread starts before the clock moves
+    started.recv_timeout(EVENT).expect("the flush thread did not start");
     until(&|| "the flush does not wait for a slot".to_string(), || r.gate.held() == 2 && !flusher.is_finished());
     for _ in 0..(3 * LIMIT).as_secs() {
         r.manual.advance(STEP);
