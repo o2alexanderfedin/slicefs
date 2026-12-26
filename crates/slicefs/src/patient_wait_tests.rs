@@ -1511,6 +1511,20 @@ struct SlowBackend {
 const COMMIT_THREAD: &str = "the commit of the test";
 
 impl SlowBackend {
+    /// No hold, on the clock `clock`.
+    fn on(clock: &Arc<ManualClock>) -> SlowBackend {
+        SlowBackend {
+            clock: Arc::clone(clock),
+            hold: AtomicBool::new(false),
+            event: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            changed: std::sync::Condvar::new(),
+            held: AtomicUsize::new(0),
+            held_by: Mutex::new(Vec::new()),
+            commit_hold: AtomicBool::new(false),
+        }
+    }
+
     fn hold(&self, on: bool) {
         let _g = self.lock.lock().unwrap();
         self.hold.store(on, Ordering::SeqCst);
@@ -1528,7 +1542,26 @@ impl SlowBackend {
         format!("hold {}; held writes: {} {names:?}; {}", self.hold.load(Ordering::SeqCst), self.held(), self.clock.describe())
     }
 
-    fn before_write(&self) {
+    /// The hold of a pack write, then the track of the write on the clock.
+    /// The caller keeps the track until the write of the inner backend has
+    /// returned.
+    ///
+    /// D70-04-1: the write after the hold runs on the real disk (a temporary
+    /// file, a rename). An upload thread of the store has no track of its
+    /// own, so with no track here the clock moved on while the write ran. On
+    /// a loaded machine the write on the disk took seconds of real time (one
+    /// sample showed `rename`), the test moved the clock 66 s in that time,
+    /// and a parked write saw no upload end for its stall limit. With the
+    /// track, a write outside the hold takes no time of the clock, as the rig
+    /// means. The track starts after the hold: the clock must move while a
+    /// write is held.
+    fn before_write(&self) -> Option<Box<dyn LoopTrack>> {
+        self.wait_in_hold();
+        self.clock.track(PACK_WRITE)
+    }
+
+    /// The hold of a pack write (and the commit hold).
+    fn wait_in_hold(&self) {
         if self.commit_hold.load(Ordering::SeqCst) && std::thread::current().name() == Some(COMMIT_THREAD) {
             self.held.fetch_add(1, Ordering::SeqCst);
             while self.commit_hold.load(Ordering::SeqCst) {
@@ -1583,11 +1616,11 @@ impl storage::SharedPacks for SlowPacks {
         self.inner.max_pack()
     }
     fn write(&self, name: storage::PackName, data: &[u8]) -> storage::Result<()> {
-        self.slow.before_write();
+        let _write = self.slow.before_write();
         self.inner.write(name, data)
     }
     fn write_shared(&self, name: storage::PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
-        self.slow.before_write();
+        let _write = self.slow.before_write();
         self.inner.write_shared(name, data)
     }
     fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
@@ -1643,16 +1676,7 @@ fn slow_mount_with(tuning: storage_engine::Tuning) -> SlowMount {
 fn slow_mount_on(config: crate::Config, tuning: storage_engine::Tuning) -> SlowMount {
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
-    let slow = Arc::new(SlowBackend {
-        clock: manual.clone(),
-        hold: AtomicBool::new(false),
-        event: AtomicBool::new(false),
-        lock: Mutex::new(()),
-        changed: std::sync::Condvar::new(),
-        held: AtomicUsize::new(0),
-        held_by: Mutex::new(Vec::new()),
-        commit_hold: AtomicBool::new(false),
-    });
+    let slow = Arc::new(SlowBackend::on(&manual));
     let app = crate::App::builder(config).clock(manual.clone()).tuning(tuning).backend(Arc::new(Arc::clone(&slow))).build().unwrap();
     let (src, store) = (dir.path().join("src"), dir.path().join("store"));
     std::fs::create_dir_all(&src).unwrap();
@@ -1687,6 +1711,52 @@ impl SlowMount {
         let data = started.fs.test_read(ino, 0, 1 << 20).unwrap();
         assert!(self.unmount(started), "the second unmount commits");
         data
+    }
+}
+
+/// The name of the track of a pack write of the slow backend on the clock.
+const PACK_WRITE: &str = "a pack write of the slow backend";
+
+/// The rig (D70-04-1): a pack write of the slow backend takes no time of the
+/// clock after its hold, through `write` and through `write_shared` (the call
+/// of the upload threads). Here the write of the inner backend (the disk)
+/// waits for an event, as a write on the disk did for seconds on a loaded
+/// machine. The write runs on a thread with no track of its own, as an
+/// upload thread of the store. While the write runs, `advance` must not move
+/// the clock: else a waiter of the store sees no upload end for its stall
+/// limit while the upload still runs.
+#[test]
+fn rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends() {
+    for shared in [false, true] {
+        let manual = ManualClock::new();
+        let disk = Arc::new(storage::mem_shared::MemShared::new());
+        disk.hold_writes(true);
+        let inner: Arc<dyn storage::SharedPacks> = disk.clone();
+        let packs = SlowPacks { inner, slow: Arc::new(SlowBackend::on(&manual)) };
+        let data = seeded(11, 64);
+        let name = storage::PackName { key: storage::PackKey([7; storage::PACK_KEY]), len: data.len() as u64 };
+        let writer = std::thread::spawn(move || match shared {
+            false => storage::SharedPacks::write(&packs, name, &data),
+            true => storage::SharedPacks::write_shared(&packs, name, Arc::new(data)),
+        });
+        rt::until("the write waits on the disk", || disk.held_writes() == 1);
+        let advancer = {
+            let manual = Arc::clone(&manual);
+            std::thread::spawn(move || manual.advance(STEP))
+        };
+        // A clock that waits for the write lists it as not settled (the
+        // part of `describe` before the loops); a clock that does not wait
+        // for it ends the advance.
+        let unsettled = || manual.describe().split("; loops: ").next().is_some_and(|s| s.contains(PACK_WRITE));
+        rt::until_with("the clock moved, or it waits for the write", || manual.describe(), || advancer.is_finished() || unsettled());
+        let moved = manual.now();
+        disk.hold_writes(false);
+        let wrote = writer.join().expect("the writer thread");
+        rt::until("the advance ended", || advancer.is_finished());
+        advancer.join().expect("the advance");
+        assert!(wrote.is_ok(), "the write (write_shared: {shared}): {wrote:?}");
+        assert_eq!(moved, Duration::ZERO, "the clock moved to {moved:?} while a pack write (write_shared: {shared}) ran on the disk");
+        assert_eq!(manual.now(), STEP, "the advance ended after the write (write_shared: {shared})");
     }
 }
 

@@ -1,0 +1,108 @@
+# D70-04-1 rig fix: red/green and mutation check (owner rule 2026-12-25)
+
+Fix: crates/slicefs/src/patient_wait_tests.rs, the slow backend of the e2e
+rig. `SlowBackend::before_write` gives a track of the clock
+(`PACK_WRITE`, "a pack write of the slow backend") after the hold, and
+`SlowPacks::write` / `write_shared` keep it until the write of the inner
+backend has returned. So the ManualClock does not move while a pack write
+runs on the real disk.
+
+Guard test: `patient_wait_tests::rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends`.
+The inner backend is a MemShared with `hold_writes(true)`: the write waits
+in the inner backend (the layer of SharedDir::write, where the write on
+the disk took seconds), on a thread with no track of its own. A second thread calls
+`advance(1 s)`. The test reads the clock when the clock lists the write as
+not settled (the part of `describe` before the loops), or when the advance
+ended; then it ends the hold. It checks `write` and `write_shared` (the
+call of the upload threads).
+
+Rows M25a-M25c ran with a first form of the guard that read the clock as
+soon as `describe` named the track anywhere. The final form (not settled
+only) also kills M25d, which the first form could let pass; M25c ran again
+on the final form.
+
+Harness: /private/tmp/claude-501/s/779093798806/scratchpad/mutate.sh (session
+scratchpad, not in the repo). Each row: one perl substitution on the fix,
+build of the slicefs lib tests, three runs of the guard test, then the exact
+reverse substitution and a byte compare with the saved fix (no git
+checkout: the fix was not committed yet).
+
+## Red first (base behaviour: no track)
+
+`before_write` gives `None` after the hold (the pack write has no track, as
+on HEAD 4c2cb57a). 3 of 3 runs:
+
+  test patient_wait_tests::rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends ... FAILED
+  assertion `left == right` failed: the clock moved to 1s while a pack write ran on the disk
+
+## Green (the fix)
+
+3 of 3 runs ok; the whole patient_wait_tests module: 38 passed, 0 failed.
+
+## M25a: `SlowPacks::write` drops the track before the inner write
+
+```diff
+1618c1618
+<         let _write = self.slow.before_write();
+---
+>         let _ = self.slow.before_write();
+```
+
+  run 1..3: FAILED: the clock moved to 1s while a pack write (write_shared: false) ran on the disk
+RESULT M25a: red (3 of 3); undone, file equal to the fix
+
+## M25b: `SlowPacks::write_shared` drops the track before the inner write
+
+```diff
+1622c1622
+<         let _write = self.slow.before_write();
+---
+>         let _ = self.slow.before_write();
+```
+
+  run 1..3: FAILED: the clock moved to 1s while a pack write (write_shared: true) ran on the disk
+RESULT M25b: red (3 of 3); undone, file equal to the fix
+
+## M25c: `before_write` gives no track
+
+```diff
+1559c1559
+<         self.clock.track(PACK_WRITE)
+---
+>         None
+```
+
+  run 1..3: FAILED: the clock moved to 1s while a pack write (write_shared: false) ran on the disk
+RESULT M25c: red (3 of 3); undone, file equal to the fix
+
+## M25d: the track shows a wait (the loop is settled while the write runs)
+
+```diff
+1560c1560
+<         self.clock.track(PACK_WRITE)
+---
+>         self.clock.track(PACK_WRITE).inspect(|t| t.waits(None))
+```
+
+  run 1..3: FAILED: the clock moved to 1s while a pack write (write_shared: false) ran on the disk
+RESULT M25d: red (3 of 3, final form of the guard); undone, file equal to the fix
+
+## M25c again on the final form of the guard
+
+  run 1..3: FAILED: the clock moved to 1s while a pack write (write_shared: false) ran on the disk
+RESULT M25c: red (3 of 3); undone, file equal to the fix
+
+## E2E experiment (not committed): the big-chunk e2e with a slow disk from 150 s
+
+A copy of `e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back`
+in which every pack write that starts after the free event (150 s) waits in
+real time until the clock shows it as not settled (or the parked write
+replied). It is not committed: on the red rig its result depends on the
+order of the last puts (the parked write can finish with the two free
+slots, and a helper can block behind a write on the slow disk).
+
+- Red rig (no track), 10 runs: 7 x "the parked write got Error(5) at
+  215.55s / 216s / 223s" (the D70-04-1 failure text: progress 6, slot_wait
+  20, busy_limit 1, hold false, held writes 0), 2 x ok, 1 x hang (60 s
+  bound).
+- The final fix (the track only), 20 runs: 20 x ok.
