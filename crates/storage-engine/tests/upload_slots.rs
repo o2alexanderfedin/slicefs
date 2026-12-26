@@ -15,7 +15,7 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, PackName, SharedPacks, StoreError};
-use storage_engine::{BusySnapshot, Clock, Error, HandBack, InScope, ManualClock, ObjectId, Store, Tuning, Writer};
+use storage_engine::{BusySnapshot, Clock, Error, HandBack, InScope, ManualClock, ObjectId, Put, SlotWait, Store, Tuning, Writer};
 
 /// The default stall limit of the slot wait (`mount.stall_limit`, 60 s).
 const LIMIT: Duration = Duration::from_secs(60);
@@ -1161,5 +1161,131 @@ fn eng01_a_flush_waits_past_the_stall_limit_for_its_uploads() {
     let (got, at) = rx.recv_timeout(EVENT).expect("the flush did not return after the held uploads ended");
     got.unwrap_or_else(|e| panic!("the flush gave {e:?} at {at:?}"));
     flusher.join().unwrap();
+    r.reads_back(&[], 0);
+}
+
+// ── ENG-02: the put with no wait and the wait for an event (Plan 70-06) ──────
+
+/// The count of compressor takes of the codecs of the store, so of the
+/// compressions of objects up to 1 MiB.
+fn compressions(r: &Two) -> u64 {
+    let c = r.s.codecs.stats().compress;
+    c.hits + c.misses
+}
+
+/// D-08, RESEARCH Pitfall 4: `try_put` of a large object with the large
+/// slots full gives `NoSlot { large: true }` and changes nothing: the object
+/// is not in the store (also after the holds end and a flush), the event
+/// count and the slot waits did not move, and a later put stores it in one
+/// new large pack.
+#[test]
+fn eng02_try_put_gives_no_slot_and_changes_nothing() {
+    let _dog = watchdog("eng02_try_put_gives_no_slot_and_changes_nothing", DOG);
+    let mut r = Two::case2();
+    r.fill_large();
+    let data = noise(70, LARGE);
+    let id = storage_engine::object_id(&data);
+    let (events, waits) = (r.a.slot_events(), r.a.slot_waits());
+    assert_eq!(r.a.try_put(&data).unwrap(), Put::NoSlot { large: true });
+    assert!(matches!(r.a.get(&id), Err(Error::Missing(_))), "the object of the try is in the store");
+    assert_eq!(r.a.slot_events(), events, "the try moved the event count");
+    assert_eq!(r.a.slot_waits(), waits, "the try waited for a slot");
+    r.gate.open();
+    r.a.flush().unwrap();
+    assert!(matches!(r.a.get(&id), Err(Error::Missing(_))), "the object of the try is in the store after a flush");
+    let packs = r.gate.m.pack_count();
+    assert_eq!(r.a.put(&data).unwrap(), id);
+    r.a.flush().unwrap();
+    assert_eq!(r.gate.m.pack_count(), packs + 1, "the later put did not store the object in one new large pack");
+    r.reads_back(&[data], 0);
+}
+
+/// D-08, RESEARCH Pitfall 4: the try of a large object finds the large slots
+/// full before it compresses. The object compresses; a put of it after the
+/// holds end takes a compressor, so the count is a true test.
+#[test]
+fn eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression() {
+    let _dog = watchdog("eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression", DOG);
+    let mut r = Two::case2();
+    r.fill_large();
+    let data: Vec<u8> = (0..LARGE).map(|i| (i % 7) as u8).collect();
+    let before = compressions(&r);
+    assert_eq!(r.a.try_put(&data).unwrap(), Put::NoSlot { large: true });
+    assert_eq!(compressions(&r), before, "the try compressed the object before it found the large slots full");
+    r.gate.open();
+    r.a.flush().unwrap();
+    let before = compressions(&r);
+    let id = r.a.put(&data).unwrap();
+    assert!(compressions(&r) > before, "a put of the object does not compress it: the count does not test the rule");
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.reads_back(&[data], 0);
+}
+
+/// D-08: `try_put` of an object that is not large gives `NoSlot { large:
+/// false }` where a put waits: the open pack is full and both slots of the
+/// packs of many objects hold uploads (case 1). Nothing is stored.
+#[test]
+fn eng02_try_put_of_a_small_object_gives_no_slot_where_a_put_waits() {
+    let _dog = watchdog("eng02_try_put_of_a_small_object_gives_no_slot_where_a_put_waits", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(71, OBJECT);
+    let id = storage_engine::object_id(&data);
+    let waits = r.a.slot_waits();
+    assert_eq!(r.a.try_put(&data).unwrap(), Put::NoSlot { large: false });
+    assert_eq!(r.a.slot_waits(), waits, "the try waited for a slot");
+    assert!(matches!(r.a.get(&id), Err(Error::Missing(_))), "the object of the try is in the store");
+    r.gate.open();
+    r.fillers_done();
+    r.a.flush().unwrap();
+    assert!(matches!(r.a.get(&id), Err(Error::Missing(_))), "the object of the try is in the store after a flush");
+    r.reads_back(&[], 0);
+}
+
+/// D-05, D-08: `wait_slot_event` returns at once when the event count moved
+/// since `seen`, also when the slots of its kind stay full. Here the large
+/// slots hold uploads; an upload of a pack of many objects of the same writer
+/// ends (an event that frees no large slot). The rig is the one of the
+/// notify tests (a slice lasts until a wake, up to an hour), so a wait that
+/// does not see the event does not return in time. The clock does not move.
+#[test]
+fn eng02_wait_slot_event_returns_at_once_after_an_event_since_seen() {
+    let _dog = watchdog("eng02_wait_slot_event_returns_at_once_after_an_event_since_seen", DOG);
+    let mut r = Two::with_spy(
+        Tuning {
+            pack_objects: 1,
+            seals_in_flight: 2,
+            large_object_min: 8 << 10,
+            large_seals_in_flight: Some(2),
+            background_uploads: true,
+            slot_stall: Duration::from_secs(3600),
+            ..Tuning::default()
+        },
+        true,
+    );
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    r.fill_large();
+    let seen = r.a.slot_events();
+    // The second put seals the first object in a pack of its own kind and
+    // uploads it on this thread (no hold is armed then).
+    for n in 0..2 {
+        r.a.put(&noise(72 + n, OBJECT)).unwrap();
+    }
+    assert!(r.a.slot_events() > seen, "the upload of the pack of many objects did not move the event count");
+    let t = r.manual.now();
+    let (tx, rx) = mpsc::channel();
+    let a = r.a.clone();
+    let waiter = std::thread::Builder::new()
+        .name("wait".to_string())
+        .spawn(move || {
+            let mut w = SlotWait::default();
+            tx.send(a.wait_slot_event(seen, true, &mut w)).ok();
+        })
+        .unwrap();
+    // real time: watchdog: the bound of the result of the wait on its own thread; a wait that does not see the event fails the test
+    let got = rx.recv_timeout(EVENT).expect("wait_slot_event did not return after an event since seen (the large slots stay full)");
+    assert!(got.is_ok(), "the wait gave {got:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    waiter.join().unwrap();
     r.reads_back(&[], 0);
 }

@@ -2146,4 +2146,528 @@ mod tests {
         let mut r = FileReader::open(&s, key).unwrap();
         assert!(r.read(&s, 0, data.len()).unwrap() == data, "the file reads back");
     }
+
+    // ── ENG-02: the rules of the WINDOW loop (Plan 70-06) ─────────────────────
+
+    use storage_engine::Clock as _;
+
+    /// 1 MiB.
+    const MIB: usize = 1 << 20;
+    /// The data of one big-chunk cut: 1 MiB and 64 KiB. Its first chunk is
+    /// at least 1 MiB (the least chunk of the profile), so it is cut through
+    /// `WINDOW` and is a large object; the rest is less than 1 MiB and is no
+    /// large object.
+    const BIG_FILE: usize = MIB + (64 << 10);
+    /// One step of the clock.
+    const STEP: std::time::Duration = std::time::Duration::from_secs(1);
+    /// The real-time bound of an event of another thread.
+    const EVENT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// Waits (real time, at most `EVENT`) until `cond` is true; else the
+    /// test fails with `what()`.
+    fn wait_for(what: &dyn Fn() -> String, mut cond: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + EVENT;
+        while !cond() {
+            assert!(std::time::Instant::now() < end, "{}", what());
+            // real time: event poll: a held write, a slot wait on the clock, or the result of another thread
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// The state of a [`Turnstile`].
+    #[derive(Default)]
+    struct Gate {
+        /// The pack writes still to hold: each write that arrives takes one.
+        arm: usize,
+        /// The writes that are held now.
+        held: usize,
+        /// Held writes that may go on.
+        go: usize,
+        /// Held writes that may fail.
+        fail: usize,
+        /// The held writes that have ended.
+        ended: u64,
+        /// When set, no write is held.
+        open: bool,
+    }
+
+    /// A backend that holds the next `n` pack writes after `hold_next(n)`,
+    /// on any thread, and passes every other write at once. Its waits are
+    /// std condvar events, never the clock.
+    struct Turnstile {
+        m: Arc<MemShared>,
+        st: Mutex<Gate>,
+        cv: std::sync::Condvar,
+    }
+
+    impl Turnstile {
+        fn lock(&self) -> std::sync::MutexGuard<'_, Gate> {
+            self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        fn hold_next(&self, n: usize) {
+            self.lock().arm += n;
+        }
+
+        fn held(&self) -> usize {
+            self.lock().held
+        }
+
+        fn wait_held(&self, n: usize) {
+            wait_for(&|| format!("held writes: {}, wanted {n}", self.held()), || self.held() == n);
+        }
+
+        /// One held write goes on (or fails with `NoSpace`, an error that
+        /// is not unclear, so the engine does not try it again on the
+        /// clock); this returns when that write has ended.
+        fn let_one(&self, fail: bool) {
+            let mut g = self.lock();
+            assert!(g.held > 0, "no write is held");
+            let target = g.ended + 1;
+            match fail {
+                true => g.fail += 1,
+                false => g.go += 1,
+            }
+            self.cv.notify_all();
+            while g.ended < target {
+                g = self.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+
+        /// Ends the hold: each held write goes on, and no later write is
+        /// held.
+        fn open(&self) {
+            let mut g = self.lock();
+            g.open = true;
+            g.arm = 0;
+            drop(g);
+            self.cv.notify_all();
+        }
+    }
+
+    impl storage::SharedPacks for Turnstile {
+        fn max_pack(&self) -> u64 {
+            self.m.max_pack()
+        }
+        fn write(&self, name: storage::PackName, data: &[u8]) -> storage::Result<()> {
+            let mut g = self.lock();
+            if g.open || g.arm == 0 {
+                drop(g);
+                return self.m.write(name, data);
+            }
+            g.arm -= 1;
+            g.held += 1;
+            self.cv.notify_all();
+            let fail = loop {
+                if g.open {
+                    break false;
+                }
+                if g.fail > 0 {
+                    g.fail -= 1;
+                    break true;
+                }
+                if g.go > 0 {
+                    g.go -= 1;
+                    break false;
+                }
+                g = self.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+            };
+            g.held -= 1;
+            drop(g);
+            let r = match fail {
+                true => Err(storage::StoreError::with(storage::ErrorKind::NoSpace, "write", "the turnstile fails this write")),
+                false => self.m.write(name, data),
+            };
+            self.lock().ended += 1;
+            self.cv.notify_all();
+            r
+        }
+        fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.m.read(name, off, buf)
+        }
+        fn remove(&self, names: &[storage::PackName]) -> storage::Result<()> {
+            self.m.remove(names)
+        }
+        fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+            self.m.each(f)
+        }
+        fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+            self.m.snap_write(name, from)
+        }
+        fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.m.snap_read(name, off, buf)
+        }
+        fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+            self.m.snap_each(f)
+        }
+        fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+            self.m.snap_remove(names)
+        }
+    }
+
+    /// A hasher (BLAKE3) with a seam for the race test: when armed, the
+    /// first digest of an object above 1 MiB (the window of a big-chunk
+    /// cut, hashed in its try of the put with `WINDOW` held) waits until
+    /// the test lets it go, and keeps the name of its thread.
+    #[derive(Default)]
+    struct Seam {
+        st: Mutex<SeamState>,
+        cv: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct SeamState {
+        armed: bool,
+        /// The thread that waits in the seam now.
+        held: Option<String>,
+        go: bool,
+    }
+
+    impl Seam {
+        fn lock(&self) -> std::sync::MutexGuard<'_, SeamState> {
+            self.st.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        fn arm(&self) {
+            *self.lock() = SeamState { armed: true, ..SeamState::default() };
+        }
+
+        fn held(&self) -> Option<String> {
+            self.lock().held.clone()
+        }
+
+        fn release(&self) {
+            self.lock().go = true;
+            self.cv.notify_all();
+        }
+    }
+
+    impl ObjectHasher for Seam {
+        fn name(&self) -> &'static str {
+            Blake3_256.name()
+        }
+        fn tag(&self) -> u8 {
+            Blake3_256.tag()
+        }
+        fn digest(&self, data: &[u8]) -> [u8; DIGEST_LEN] {
+            if data.len() > SHARED_WINDOW_ABOVE {
+                let mut g = self.lock();
+                if g.armed {
+                    g.armed = false;
+                    g.held = std::thread::current().name().map(str::to_string);
+                    while !g.go {
+                        g = self.cv.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+            }
+            Blake3_256.digest(data)
+        }
+        fn stream(&self) -> Box<dyn object_core::hash::StreamDigest> {
+            Blake3_256.stream()
+        }
+    }
+
+    /// A store clock that passes each call to a `ManualClock`, and keeps the
+    /// names of the threads whose wait in slices ended (the drop of a
+    /// `SliceScope`: a cut whose wait for a free slot ended).
+    struct EndClock {
+        clock: Arc<storage_engine::ManualClock>,
+        ends: Mutex<Vec<String>>,
+    }
+
+    impl storage_engine::Clock for EndClock {
+        fn now(&self) -> std::time::Duration {
+            self.clock.now()
+        }
+        fn sleep(&self, d: std::time::Duration) {
+            self.clock.sleep(d);
+        }
+        fn slice(&self, left: std::time::Duration, s: storage_engine::InScope) -> std::time::Duration {
+            self.clock.slice(left, s)
+        }
+        fn wait_ends(&self, s: storage_engine::InScope) {
+            self.clock.wait_ends(s);
+            let name = std::thread::current().name().unwrap_or("unnamed").to_string();
+            self.ends.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(name);
+        }
+        fn track(&self, name: &str) -> Option<Box<dyn storage_engine::LoopTrack>> {
+            self.clock.track(name)
+        }
+    }
+
+    /// A front with the profile 1/2/4 MiB on a [`Turnstile`] and an
+    /// [`EndClock`]. Its drop ends every hold, so no thread of a failed test
+    /// keeps `WINDOW` for the other tests.
+    struct Big {
+        gate: Arc<Turnstile>,
+        seam: &'static Seam,
+        clock: Arc<EndClock>,
+        s: Arc<ChunkStore>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Big {
+        fn new(t: storage_engine::Tuning) -> Big {
+            let dir = tempfile::tempdir().unwrap();
+            let m = Arc::new(MemShared::new());
+            let gate = Arc::new(Turnstile { m: m.clone(), st: Mutex::new(Gate::default()), cv: std::sync::Condvar::new() });
+            let mut st = storage_engine::Store::new(gate.clone(), m, dir.path().join("scratch"));
+            st.t = t;
+            let clock = Arc::new(EndClock { clock: storage_engine::ManualClock::new(), ends: Mutex::new(Vec::new()) });
+            st.clock = clock.clone();
+            let seam: &'static Seam = Box::leak(Box::default());
+            let profile = ChunkProfile::new(MIB as u32, 2 * MIB as u32, 4 * MIB as u32).unwrap();
+            let s = Arc::new(ChunkStore::new(st, Options { profile, hasher: seam, ..Options::default() }).unwrap());
+            Big { gate, seam, clock, s, _dir: dir }
+        }
+
+        fn manual(&self) -> &storage_engine::ManualClock {
+            &self.clock.clock
+        }
+
+        /// True while the thread `name` waits in slices of the clock.
+        fn waits(&self, name: &str) -> bool {
+            self.manual().describe().contains(&format!("{name} until"))
+        }
+
+        fn wait_on_clock(&self, name: &str) {
+            wait_for(&|| format!("{name} does not wait on the clock: {}", self.manual().describe()), || self.waits(name));
+        }
+
+        /// Fills `n` large slots with held uploads. With background uploads
+        /// the puts return at once, and the upload threads wait in the
+        /// turnstile.
+        fn fill_large(&self, n: usize, seed: u64) -> Vec<Vec<u8>> {
+            self.gate.hold_next(n);
+            let data: Vec<Vec<u8>> = (0..n as u64).map(|k| noise(3 * MIB / 2, seed + k)).collect();
+            for d in &data {
+                self.s.put(d).unwrap();
+            }
+            self.gate.wait_held(n);
+            data
+        }
+
+        /// A file of `data` through a `FileWriter` on a new thread named
+        /// `name`, in the hand-back scope `hand_back`. The thread gives the
+        /// result and the time of the clock when it returned. The second
+        /// value counts the copies of the window of the writer.
+        fn cut(&self, name: &str, data: Vec<u8>, hand_back: Option<std::time::Duration>) -> (Cut, Arc<std::sync::atomic::AtomicU64>) {
+            let w = FileWriter::new();
+            let copies = w.window_copies.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (s, clock) = (self.s.clone(), self.clock.clone());
+            let h = std::thread::Builder::new()
+                .name(name.to_string())
+                .spawn(move || {
+                    let _scope = storage_engine::HandBack::enter(hand_back);
+                    let mut w = w;
+                    let got = (|| {
+                        for part in data.chunks(MIB) {
+                            w.write(&s, part)?;
+                        }
+                        w.finish(&s)
+                    })();
+                    tx.send((got, storage_engine::Clock::now(&*clock))).ok();
+                })
+                .unwrap();
+            (Cut { rx, h: Some(h) }, copies)
+        }
+    }
+
+    impl Drop for Big {
+        fn drop(&mut self) {
+            self.gate.open();
+            self.seam.release();
+        }
+    }
+
+    /// A cut on its own thread.
+    struct Cut {
+        rx: std::sync::mpsc::Receiver<(Result<ObjectId>, std::time::Duration)>,
+        h: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Cut {
+        /// The result, when the cut returns within `EVENT` of real time.
+        fn wait(&mut self) -> Option<(Result<ObjectId>, std::time::Duration)> {
+            // real time: watchdog: the bound of the result of a cut on its own thread
+            let got = self.rx.recv_timeout(EVENT).ok();
+            if got.is_some() {
+                self.h.take().map(std::thread::JoinHandle::join);
+            }
+            got
+        }
+    }
+
+    /// ENG-02, D-08 (the claim step): the large slots are full, and a
+    /// big-chunk cut waits before its copy. One held large upload fails. The
+    /// cut takes that pack, uploads it again on its own thread (no hold is
+    /// armed then), and then stores its chunk, with no move of the clock.
+    /// The uploads of the large packs run on the threads of the puts here
+    /// (no background uploads), so the error of the failed upload goes to its
+    /// put and no error is kept for a later put. Each object and the file
+    /// read back.
+    #[test]
+    fn a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends() {
+        let r = Big::new(storage_engine::Tuning { large_seals_in_flight: Some(2), background_uploads: false, ..storage_engine::Tuning::default() });
+        r.gate.hold_next(2);
+        let filled: Vec<Vec<u8>> = (0..2).map(|k| noise(3 * MIB / 2, 200 + k)).collect();
+        let helpers: Vec<_> = filled
+            .iter()
+            .map(|d| {
+                let (s, d) = (r.s.clone(), d.clone());
+                std::thread::spawn(move || s.put(&d))
+            })
+            .collect();
+        r.gate.wait_held(2);
+        let data = noise(BIG_FILE, 210);
+        let (mut cut, _) = r.cut("cut", data.clone(), None);
+        r.wait_on_clock("cut");
+        let t = r.manual().now();
+        r.gate.let_one(true);
+        let Some((got, at)) = cut.wait() else {
+            panic!("the cut did not end after the large upload failed: it did not upload the failed pack again ({})", r.manual().describe());
+        };
+        let key = got.unwrap_or_else(|e| panic!("the cut gave {e:?} at {at:?}"));
+        assert_eq!(at, t, "the clock moved");
+        r.gate.open();
+        let results: Vec<_> = helpers.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|g| g.is_err()).count(), 1, "the put whose upload failed gives its error: {results:?}");
+        r.s.sync().unwrap();
+        let mut rd = FileReader::open(&r.s, key).unwrap();
+        assert!(rd.read(&r.s, 0, data.len()).unwrap() == data, "the file reads back");
+        for d in &filled {
+            assert!(r.s.read(&Blake3_256.id(d)).unwrap() == *d, "an object of a held upload reads back");
+        }
+    }
+
+    /// ENG-02, D-08 (the pre-wait): while the large slots stay full, the cut
+    /// copies its window only once. Here an ordinary upload of the writer
+    /// ends first (an event that frees no large slot), and then one large
+    /// upload ends. A loop with no pre-wait copies the window at its first
+    /// try, and again after each event.
+    #[test]
+    fn a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full() {
+        let r = Big::new(storage_engine::Tuning { pack_objects: 1, large_seals_in_flight: Some(2), ..storage_engine::Tuning::default() });
+        let filled = r.fill_large(2, 300);
+        let data = noise(BIG_FILE, 310);
+        let (mut cut, copies) = r.cut("cut", data.clone(), None);
+        r.wait_on_clock("cut");
+        let events = r.s.slot_events().unwrap();
+        // The second small put seals the first in a pack of its own kind and
+        // uploads it on this thread: an event of the slot wait.
+        for k in 0..2 {
+            r.s.put(&noise(1500, 320 + k)).unwrap();
+        }
+        assert!(r.s.slot_events().unwrap() > events, "the upload of the ordinary pack did not end");
+        r.gate.let_one(false);
+        let Some((got, at)) = cut.wait() else {
+            panic!("the cut did not end after a large upload ended ({})", r.manual().describe());
+        };
+        let key = got.unwrap_or_else(|e| panic!("the cut gave {e:?} at {at:?}"));
+        assert_eq!(copies.load(std::sync::atomic::Ordering::Relaxed), 1, "the cut copied its window more than once while the large slots stayed full");
+        r.gate.open();
+        r.s.sync().unwrap();
+        let mut rd = FileReader::open(&r.s, key).unwrap();
+        assert!(rd.read(&r.s, 0, data.len()).unwrap() == data, "the file reads back");
+        for d in &filled {
+            assert!(r.s.read(&Blake3_256.id(d)).unwrap() == *d, "an object of a held upload reads back");
+        }
+    }
+
+    /// ENG-02, D-08 (one `SlotWait` for the cut step) and RESEARCH Pitfall 7:
+    /// one large slot, held. Two big-chunk cuts of one front wait for it in a
+    /// hand-back scope of 10 s from 0 s. At 6 s the held upload ends. One cut
+    /// takes the slot (its upload is held); the other cut had left its wait
+    /// for the free slot (the seam keeps the first try until then), so its
+    /// try finds no slot and it waits again. It gives the busy result not
+    /// before 10 s and at most one step after, counted from its first wait,
+    /// not at 16 s.
+    #[test]
+    fn two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait() {
+        const HAND_BACK: std::time::Duration = std::time::Duration::from_secs(10);
+        const FREE_AT: std::time::Duration = std::time::Duration::from_secs(6);
+        let r = Big::new(storage_engine::Tuning { large_seals_in_flight: Some(1), ..storage_engine::Tuning::default() });
+        r.fill_large(1, 400);
+        let names = ["cut-1", "cut-2"];
+        let data: Vec<Vec<u8>> = (0..2).map(|k| noise(BIG_FILE, 410 + k)).collect();
+        let mut cuts: Vec<Cut> = names.iter().zip(&data).map(|(n, d)| r.cut(n, d.clone(), Some(HAND_BACK)).0).collect();
+        for n in names {
+            r.wait_on_clock(n);
+        }
+        let t0 = r.manual().now();
+        for _ in 0..FREE_AT.as_secs() {
+            r.manual().advance(STEP);
+        }
+        let yields = r.s.slot_yields();
+        r.seam.arm();
+        r.clock.ends.lock().unwrap().clear();
+        // The upload of the cut that takes the slot is held.
+        r.gate.hold_next(1);
+        r.gate.let_one(false);
+        wait_for(&|| "no cut tried its put".to_string(), || r.seam.held().is_some());
+        let first = r.seam.held().unwrap();
+        let (w, l) = if first == names[0] { (0, 1) } else { (1, 0) };
+        // The other cut left its wait for the free slot: it waits for WINDOW.
+        wait_for(&|| format!("{} did not leave its wait for the free slot", names[l]), || r.clock.ends.lock().unwrap().iter().any(|e| e == names[l]));
+        r.seam.release();
+        let Some((won, won_at)) = cuts[w].wait() else {
+            panic!("{} did not store its chunk", names[w]);
+        };
+        r.gate.wait_held(1);
+        let mut back = None;
+        for _ in 0..(2 * HAND_BACK + 2 * STEP).as_secs() {
+            if !r.waits(names[l]) {
+                back = cuts[l].wait();
+                if back.is_some() {
+                    break;
+                }
+            }
+            r.manual().advance(STEP);
+        }
+        let (lost, lost_at) = back.unwrap_or_else(|| panic!("{} did not hand back: {}", names[l], r.manual().describe()));
+        let yielded = r.s.slot_yields() - yields;
+        let key = won.unwrap_or_else(|e| panic!("{} gave {e:?} at {won_at:?}", names[w]));
+        assert_eq!(won_at, t0 + FREE_AT, "{} stored its chunk at {won_at:?}", names[w]);
+        let e = lost.expect_err("the cut that lost the race stored its chunk");
+        assert!(crate::is_store_busy(&e), "{} gave {e:?}: it must give the busy result", names[l]);
+        let at = lost_at - t0;
+        assert!(at >= HAND_BACK && at <= HAND_BACK + STEP, "{} handed back at {at:?}: the hand-back counts from its first wait at 0 s, so it is at {HAND_BACK:?}", names[l]);
+        assert_eq!(yielded, 1, "one cut handed back");
+        r.gate.open();
+        r.s.sync().unwrap();
+        let mut rd = FileReader::open(&r.s, key).unwrap();
+        assert!(rd.read(&r.s, 0, data[w].len()).unwrap() == data[w], "the file of the cut that won reads back");
+    }
+
+    /// ENG-01 on the `WINDOW` path, RESEARCH Pitfall 7: the large slots stay
+    /// full and no upload ends. A big-chunk cut gives the busy result not
+    /// before the stall limit (60 s) and at most one step after it, and the
+    /// stall counts once on `busy.slot_wait`.
+    #[test]
+    fn a_big_chunk_cut_gives_busy_not_before_the_stall_limit_with_no_progress() {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+        let r = Big::new(storage_engine::Tuning { large_seals_in_flight: Some(2), ..storage_engine::Tuning::default() });
+        r.fill_large(2, 500);
+        let busy = r.s.busy_counters().snapshot().slot_wait;
+        let (mut cut, _) = r.cut("cut", noise(BIG_FILE, 510), None);
+        r.wait_on_clock("cut");
+        let t0 = r.manual().now();
+        let mut back = None;
+        for _ in 0..(LIMIT + 2 * STEP).as_secs() {
+            if !r.waits("cut") {
+                back = cut.wait();
+                if back.is_some() {
+                    break;
+                }
+            }
+            r.manual().advance(STEP);
+        }
+        let (got, at) = back.unwrap_or_else(|| panic!("the cut did not end at the stall limit: {}", r.manual().describe()));
+        let e = got.expect_err("the cut stored its chunk with the large slots full");
+        assert!(crate::is_store_busy(&e), "the cut gave {e:?}: it must give the busy result");
+        let at = at - t0;
+        assert!(at >= LIMIT && at <= LIMIT + STEP, "the cut gave the busy result at {at:?}: the stall limit is {LIMIT:?}");
+        assert_eq!(r.s.busy_counters().snapshot().slot_wait, busy + 1, "the stall did not count once on busy.slot_wait");
+    }
 }
