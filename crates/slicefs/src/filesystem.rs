@@ -4396,10 +4396,12 @@ impl SliceFsFilesystem {
     ///
     /// The join waits for at most one flusher step: the flusher checks the
     /// stop flag before each gate hold and each step, and its sleep wakes
-    /// on the stop. One step is bounded by its own timed waits (store waits
-    /// of `STORE_WAIT` 10 s each, step-token waits that end after
-    /// `stall_limit` with no progress of the store or of the step, or at
-    /// once at a stop of the store).
+    /// on the stop. One step is bounded by its own timed waits: the engine
+    /// waits for a free upload slot end when no pack upload of the store ends
+    /// for `Tuning::slot_stall` (the flusher has no hand-back, and these waits
+    /// do not read the stop flag); the step-token waits end after
+    /// `stall_limit` with no progress of the store or of the step, or at once
+    /// at a stop of the store.
     pub fn stop_flusher(&self) {
         debug_assert!(
             sync::rank::held().is_empty(),

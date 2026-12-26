@@ -87,18 +87,48 @@ stop is the stop flag of the mount: the first `SIGTERM`, `SIGINT` or
 `SIGHUP`, or the unmount of this mount. A blocked wait reads the flag at
 least one time each second.
 
+The stop flag does not end the engine wait for a free upload slot. Thus
+STALL-04 (each wait ends at a stop) does not apply to this wait. The
+reasons:
+
+- The final commit after `destroy` runs with the stop flag set. A slot
+  wait that ended at the flag would fail that commit when the slots are
+  full.
+- The slot wait waits for uploads of its own writer, as `Writer::flush`
+  does. Each such upload ends by itself, with success or with an error.
+- On a mount, a write, a flush or an fsync in the slot wait hands back
+  within 10 s (see [The retry park](#the-retry-park)). The park and the
+  request waits then see the stop. The other callers wait until an upload
+  ends, or at most for `Tuning::slot_stall` with no store progress.
+
+A known effect: a commit cut under the exclusive gate
+(`commit_cut_begin_with`) has no hand-back. When it needs a free upload
+slot, it now waits until an upload ends, at most for `Tuning::slot_stall`
+with no store progress. Before Phase 70 it failed after 10 s. Phase 71
+(REL-03) moves the retry of a commit out of the gate.
+
 Each request gets one deadline, at its start. A second wait in the same
 request does not make a new deadline: it moves the same deadline, and
-only for progress. Thus one request job with no progress has
-a known bound: `stall_limit`, plus one store wait of 10 s
-(`Tuning::slot_wait`), plus the throttle wait of 0.2 s. With the default,
-this is 70.2 s, plus store work and write-log syncs, which count as
-progress. Each progress that a wait sees also tells the pool that the
-workers move (`pool::tick`). The 200 s limits of the pool (`SUBMIT_WAIT`,
-`DRAIN_WAIT`) stay above this sum: `check_stall_limit` allows at most
-66 s, so 200 s stays above 3 x `stall_limit`. When the store wait also
-uses `stall_limit` (Phase 70), the bound is 2 x `stall_limit` + 0.2 s,
-that is 120.2 s with the default. This is also below 200 s.
+only for progress. Thus one request job with no progress has a known
+bound. There are two bounds:
+
+- A write, a flush or an fsync job: `stall_limit`, plus one engine wait
+  for a free upload slot that ends at the hand-back of 10 s
+  (`retry::SLOT_YIELD`, see [The retry park](#the-retry-park)), plus the
+  throttle wait of 0.2 s. With the default, this is 60 + 10 + 0.2 =
+  70.2 s.
+- A job with no park that puts (a release, a `setattr` with a truncate):
+  `stall_limit`, plus one engine wait for a free upload slot that ends at
+  the stall limit (`Tuning::slot_stall`; the store of a mount takes it
+  from `stall_limit`), plus 0.2 s. With the default, this is 60 + 60 +
+  0.2 = 120.2 s. On the system clock, the bound can be up to 1 s more:
+  each slice of the slot wait lasts at most 1 s (`SLOT_WAKE`).
+
+Store work and write-log syncs come in addition to these bounds, and they
+count as progress. Each progress that a wait sees also tells the pool that
+the workers move (`pool::tick`). The 200 s limits of the pool
+(`SUBMIT_WAIT`, `DRAIN_WAIT`) stay above both bounds: `check_stall_limit`
+allows at most 66 s, so 200 s stays above 3 x `stall_limit`.
 
 The step wait and the gate wait have no upper limit while the store makes
 progress. Store progress also comes from work that is not the holder: the
@@ -171,8 +201,18 @@ The commit gate is a read-write lock of the file system.
 ## The retry park
 
 A write, a flush or an fsync can meet a busy store: a slow pack seal or a
-slow sync, where a store wait of 10 s (`Tuning::slot_wait`) ends with a busy
-error. Such a request is not an error yet, and it is tried again. The retry
+slow sync. Then the engine wait for a free upload slot ends with a busy
+error at the hand-back: after 10 s (`retry::SLOT_YIELD`) while the upload
+slots stay full. The engine reads the hand-back from a thread scope
+(`storage_engine::HandBack`). `retry_or_park` enters this scope around the
+first attempt and around each parked attempt. Only these three requests
+have a park, so only they hand back. The other callers have no hand-back:
+the flusher, a commit (of the timer, of `ctl` and the final commit), a
+release, a `setattr` with a truncate, the replay of the write log, the
+seed and the collector. Their slot wait ends when a slot is free, or with
+a busy error when no pack upload of the store ends for
+`Tuning::slot_stall` (60 s; on a mount, the value of `stall_limit`).
+A request that hands back is not an error yet, and it is tried again. The retry
 does not run on the request thread. With `--workers 1` (the default on
 macOS) the request thread is the FUSE reader, and a retry there would stop
 the whole mount.
@@ -213,7 +253,9 @@ Rules of the park:
   store ends with `EIO`. The daemon aborts only after 200 s with no
   progress (`DRAIN_WAIT`).
 - **Limit.** The first attempt still runs on the request thread, so it can
-  wait one store wait of 10 s before it is parked.
+  wait up to 10 s for a free upload slot (the hand-back,
+  `retry::SLOT_YIELD`) before it is parked. Each parked attempt has the
+  same hand-back.
 
 A write that was parked prints the time from the park to the reply as
 `busy_wait_ms` in its slow-write line, apart from the `gate_wait_ms` of its
@@ -238,4 +280,5 @@ See [write-log.md](write-log.md#overlays).
 | `QUEUE_BYTES` | 8 MiB | `crates/slicefs/src/pool.rs` |
 | `PAUSE_MIN`, `PAUSE_MAX` | 50 ms, 1 s | `crates/slicefs/src/retry.rs` |
 | `THROTTLE_WAIT` | 200 ms | `crates/slicefs/src/filesystem.rs` |
-| `Tuning::slot_wait` | 10 s | `crates/storage-engine/src/store.rs` |
+| `retry::SLOT_YIELD` (the hand-back of a write, a flush and an fsync) | 10 s | `crates/slicefs/src/retry.rs` |
+| `Tuning::slot_stall` (the stall limit of the slot wait; a mount sets it from `mount.stall_limit`) | 60 s (default) | `crates/storage-engine/src/store.rs` |

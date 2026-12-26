@@ -479,9 +479,11 @@ rules of the uploads of large chunks and the measured facts.
   more is thus one pack and one PUT request.
 - **Slots.** At most `Tuning::large_slots()` of these one-entry packs are
   sealed and not durable at one time. A put of one more large object waits
-  for a free slot. With background uploads off, the put gives `Busy` after
-  `Tuning::slot_wait`. With background uploads on, the wait has no time limit
-  (see below). One slot holds one buffer of at most `max_object + 102` bytes.
+  for a free slot. This wait has the same rule as the wait for the other
+  slots: the put gives `Busy` only when no pack upload of the store ends for
+  `Tuning::slot_stall` (default 60 s), or at the hand-back of a caller with a
+  park (10 s on a mount). This is true with background uploads on and off.
+  One slot holds one buffer of at most `max_object + 102` bytes.
   Thus, the slots hold at most `large_slots() x (max_object + 102)` bytes of
   RAM for each writer.
   The packs of many objects have their own slots, `Tuning::seals_in_flight`.
@@ -509,13 +511,13 @@ rules of the uploads of large chunks and the measured facts.
   the upload ends. `Writer::flush`, and so each commit, returns only when each
   sealed pack is durable, and gives the first error of such an upload. Each
   put gives that error too, until the flush. A put that finds the large slots
-  full waits until an upload ends. This wait has no `Tuning::slot_wait` limit.
-  The upload threads of the writer hold these slots. Each upload ends with
-  success or with an error. After an error, the put uploads the failed pack
-  again itself. Thus, no thread that puts objects gets `Busy` from these
-  uploads. This is also true when many threads put objects, for example the
-  file writers of one chunk store. Before this rule, such a put gave `Busy`
-  after 10 s when a disk or a link was slow. A sealed large pack holds its slot
+  full waits until an upload ends. The upload threads of the writer hold
+  these slots. Each upload ends with success or with an error. After an
+  error, the put uploads the failed pack again itself. The wait gives `Busy`
+  only when no pack upload of the store ends for `Tuning::slot_stall`, or at
+  the hand-back of a caller with a park. Thus, a thread that puts objects
+  does not get `Busy` while uploads end. This is also true when many threads
+  put objects, for example the file writers of one chunk store. A sealed large pack holds its slot
   until it is durable, so the RAM bound above does not change. With the switch
   off, the thread of the put uploads the pack. Packs of many objects upload on
   the thread of the put in both cases. The default is on (see the final run
@@ -533,16 +535,22 @@ can run at the same time when the thread of the put uploads.
 | a writable mount | each FUSE (Filesystem in Userspace) request worker that writes a file as a stream; plus 1 flusher thread |
 | `slicefs root commit` on a live mount | 1 thread uploads the open pack |
 
-In the chunk store, `FileWriter::cut` holds one lock of the process
+In the chunk store, `FileWriter::cut` uses one lock of the process
 (`WINDOW` in `crates/chunk-store/src/file.rs`) for each chunk of a profile
-whose max chunk is above 1 MiB, until the end of `store.put` of that chunk.
-With the switch off, that put includes the upload of a large pack. Thus the
+whose max chunk is above 1 MiB. Before the cut takes the lock, it waits for
+a free large slot. Under the lock, it copies the window, cuts the chunk and
+makes one try of the put (`try_put`, a put that never waits for a slot).
+When the try finds no free slot, the cut releases the lock and waits for the
+next upload event outside the lock. Thus a cut never holds `WINDOW` while it
+waits for a slot, and a cut that waits holds no copy. With the switch off, a
+try that stores the chunk includes the upload of a large pack. Thus the
 streams of `seed` workers, of `import` and of the FUSE writers of streams
-upload one large chunk at a time in the whole process. With the switch on, the
-put ends when the pack is sealed, and the lock is free before the upload. A
-put that waits for a free slot still holds the lock. Thus, with the switch on,
-up to `large_slots()` uploads of different streams run at the same time. The
-next stream waits for a slot, and this wait has no time limit.
+upload one large chunk at a time in the whole process. With the switch on,
+the put ends when the pack is sealed, and the lock is free before the
+upload. Thus, with the switch on, up to `large_slots()` uploads of different
+streams run at the same time. The next stream waits for a slot outside the
+lock, by the rule of the slot wait (a free slot, the stall limit or the
+hand-back).
 
 ### Method
 
