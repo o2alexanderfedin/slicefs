@@ -20,9 +20,9 @@ affects: [70-06, 70-07]
 actuals:
   tokens: 19660
   tasks: 3
-  commits: 6
+  commits: 9
 plan_head_before: f0dd361821401c17b8ab7a6cc3a927e4c7f8bed0
-plan_head_after: 7881e3335a6a2d71b279f8e136ca64e760ed3187
+plan_head_after: 35496e13a70afd04838e839ad28d1a5585704031
 
 tech-stack:
   added: []
@@ -56,7 +56,7 @@ completed: 2026-12-26
 
 # Phase 70 Plan 05: The slot-wait wakes at a lost lease and at close() Summary
 
-**A put that waits for an upload slot now ends at once at a lost lease (`LeaseLost`) and at `close()` of its front (`Stopped`). One event counter under the `flight` lock makes each wake lossless. A notify test on a 1 h clock proves each wake source. Two mount tests prove the lost-lease wake and the close wake end to end. All 13 named mutations turn a test red.**
+**A put that waits for an upload slot now ends at once at a lost lease (`LeaseLost`) and at `close()` of its front (`Stopped`). One event counter under the `flight` lock makes each wake lossless. A test on a 1 h clock proves the notify of each wake source: an upload end, an upload failure, a lost lease and the close flag. Two mount tests prove the lost-lease wake and the close wake end to end. Each of the 13 mutations M25..M37 turns a test red. For M34 the test that the plan names did not go red with a one-slice break; a new engine test did (see deviation 2).**
 
 ## Performance
 
@@ -106,6 +106,7 @@ Every guard must drop while the same thread holds no `open`, `flight`, thread li
   - `storage-engine --test upload_slots`: no build (`set_closing` does not exist).
   - `chunk-store --test upload_slots`: `sc2_close_wakes_a_waiting_put_and_returns` FAILED ("the waiting put did not end at close()"). `sc2_a_failed_close_does_not_leave_the_front_closing` passed: the Task 1 code has no flag that can stay set. It is a guard, and M32 proves it.
 - Green after each task: both e2e tests, `storage-engine --test upload_slots` 26 passed 0 ignored, `chunk-store --test upload_slots` 5 passed 0 ignored.
+- The upload-failure guard of Plan 70-01 now also runs on the 1 h clock (`991b8ad6`), as the upload-end guard does. The M35 break turns it red too.
 
 ## Loops
 
@@ -127,19 +128,20 @@ The log header says that this log keeps the numbering of the plan. The debug ses
 | M31 | `set_closing` does not wake | `eng02_a_change_of_the_close_flag_moves_the_event_count` | red |
 | M32 | `close` does not clear the flag after a failed flush | `sc2_a_failed_close_does_not_leave_the_front_closing` | red: the later put ended at once, so it did not wait for a slot ("the put does not wait for a slot on the clock") |
 | M33 | `flush` gives `Stopped` when the flag is set | `eng02_flush_does_not_read_the_close_flag` | red: "the flush gave Err(Stopped)" |
-| M34 | the turn keeps `held` across its slice | first run: `sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods` (chunk-store): **green**; second run: `sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot` (engine, new) | red in the second run: "the renewal did not return while a put waited for a slot" (deviation 2) |
-| M35 | `Core::upload` calls no `notify_all` | `sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move` (on the 1 h clock) | red: "the waiting put did not end at the upload end" |
+| M34 | the turn keeps `held` across its slice | run 1: `sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods` (chunk-store, the named test); run 2: `sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot` (engine, new) | run 1 **green**; run 2 red: "the renewal did not return while a put waited for a slot" (deviation 2) |
+| M34 (run 3) | the put keeps `held` across its whole wait (from its first turn to its end) | the named front test | red: "ManualClock::advance: after 60s of real time, at 15s: loop the renew loop of front A ... has not finished its pass" |
+| M35 | `Core::upload` calls no `notify_all` | `sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move` (on the 1 h clock); also `sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again` (on the 1 h clock) | red: "the waiting put did not end at the upload end"; red: "the waiting put did not end at the upload failure" |
 | M36 | the turn does not read `core.lost` (mount) | `patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount` | red: the release ended at 61.1 s |
 | M37 | the turn does not read `core.closing` (mount) | `patient_wait_tests::e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data_reads_back` | red: the put did not end at close() |
 
-- 13 distinct `RESULT Mnn: red` lines (M25..M37). The log also has one `RESULT M34: GREEN` line, with its cause.
+- 13 distinct `RESULT Mnn: red` lines (M25..M37). The log also has one `RESULT M34: GREEN` line (run 1), with its cause.
 - Each break was made on committed code and undone with `git checkout -- <file>`. `git status --short -- crates` was empty after each row.
 
 ## Task Commits
 
 1. **Task 1:** `a7fbf14a` (feat: the counter, the guard, the lost-lease wake, the engine tests, the lost-lease e2e test and its red log), `559f7fc7` (test: M26).
 2. **Task 2:** `0ff21d00` (feat: the close flag, the front close, the tests, the close e2e test, the red logs).
-3. **Task 3:** `dd647eb0` (test: the engine renewal test for M34), `76295b9b` (M25, M27..M35), `7881e333` (M36, M37).
+3. **Task 3:** `dd647eb0` (test: the engine renewal test for M34), `76295b9b` (M25, M27..M35), `7881e333` (M36, M37), `991b8ad6` (test: the upload-failure guard on the 1 h clock), and the log commit of M35 (second test) and M34 (run 3).
 
 ## Gates
 
@@ -159,9 +161,9 @@ The log header says that this log keeps the numbering of the plan. The debug ses
 | `slicefs --lib` (holds `patient_wait_tests`) | 0 (821 passed) | 0 |
 
 - The other ignores are older and not of this phase: long tests (`big_objects`, `front_limits`, and some `slicefs-cli` targets), benches and measurements run by hand.
-- `scripts/safety/clippy.sh` (stable; `--workspace --all-targets -D warnings`): `CLIPPY result=ok`, `UNSAFE result=ok`.
+- `scripts/safety/clippy.sh` (stable; `--workspace --all-targets -D warnings`): `CLIPPY result=ok`, `UNSAFE result=ok`. It ran again after the last test change (`991b8ad6`): ok. `storage-engine --test upload_slots` ran again then: 26 passed, 0 ignored.
 - `scripts/safety/model.sh` (stable): exit 0 (1 passed, 12 passed).
-- `scripts/time-inventory.sh --gate`: exit 0 (unclassified=0, fixed-wait=0, busy-wait=0, unmarked=0). The slice wait keeps `.slice(` on its line.
+- `scripts/time-inventory.sh --gate` (also again after `991b8ad6`): exit 0 (unclassified=0, fixed-wait=0, busy-wait=0, unmarked=0). The slice wait keeps `.slice(` on its line.
 - `bash scripts/storage-inventory.sh --gate`: exit 0 (unclassified=0).
 - `scripts/fault-ledger.sh --strict`: `LEDGER ok rows=22`.
 - `git diff --quiet 030a3894 -- Cargo.lock crates/*/Cargo.toml`: exit 0. No commit of this plan changes `crates/storage-engine/src/store.rs`.
@@ -179,7 +181,11 @@ The log header says that this log keeps the numbering of the plan. The debug ses
 - **Found during:** Task 3.
 - **Issue:** with the break (the turn keeps `held` across its slice), `sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods` passed. On the `ManualClock` of that rig a slice is short in real time. The waiter lets `held` go between two turns, and the renewal gets it there. So that test does not prove the rule.
 - **Fix:** a new engine test, `sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot`. It runs on the clock of the notify tests (a slice lasts until a wake, wake cap 1 h). A renewal on another thread must return within the event bound while the put waits. With the break, the renewal waits for the slice of an hour. The log keeps the green first run and its cause.
+- **Run 3:** a stronger break keeps `held` across the whole wait. The named front test is red with it (the renew loop does not finish its pass in 60 s of real time). So the named test catches a lock that a renewal needs for the whole wait, but not for one slice. For the plan tally of 70-07: the named test did not go red with the break of the plan; the new engine test did.
 - **Commit:** `dd647eb0`.
+
+**2b. [Rule 2 - Missing proof] The upload-failure wake had no notify proof**
+- The upload-failure guard of Plan 70-01 ran on the short-slice rig, so a lost notify of a failed upload would not fail it. It now runs on the 1 h clock (`991b8ad6`), and M35 turns it red.
 
 **3. The four-crate `cargo test` of Task 3**
 - The orders of this run do not allow one four-crate `cargo test`. Each crate ran alone (see Gates).
@@ -217,4 +223,4 @@ None. The new public calls (`Writer::set_closing`, `Writer::slot_events`) are `#
 ## Self-Check: PASSED
 
 - Files: `writer.rs`, `engine.rs`, both `upload_slots.rs`, `patient_wait_tests.rs`, `70-05-red-e2e.log`, `70-05-tdd-red.log` and `70-05-mutations.log` exist.
-- Commits `a7fbf14a`, `559f7fc7`, `0ff21d00`, `dd647eb0`, `76295b9b` and `7881e333` are ancestors of HEAD.
+- Commits `a7fbf14a`, `559f7fc7`, `0ff21d00`, `dd647eb0`, `76295b9b`, `7881e333` and `991b8ad6` are ancestors of HEAD.
