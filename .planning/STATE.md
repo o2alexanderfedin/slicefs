@@ -2,14 +2,14 @@
 gsd_state_version: "1.0"
 milestone: v2.10
 milestone_name: Writes do not fail under load
-current_phase: 70
-current_phase_name: "Engine slot wait (#734)"
+current_phase: 71
+current_phase_name: "Release, replay and commit on a busy store (#422)"
 status: planning
-stopped_at: Completed 70-07-PLAN.md
-last_updated: "2026-12-26T14:08:22.905Z"
-last_activity: 2026-12-25
-last_activity_desc: Phase 69 complete, transitioned to Phase 70
-state_head: d905cad85443ad6bce028ac5acfc420cf89fa63e
+stopped_at: Phase 70 complete, ready to plan Phase 71
+last_updated: "2026-12-26T17:07:49.067Z"
+last_activity: 2026-12-26
+last_activity_desc: Phase 70 complete, transitioned to Phase 71
+state_head: 92856d84c15bed1f8c05ca1e4a24ca4a0368a6ca
 progress:
   total_phases: 7
   completed_phases: 1
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase: 70 — Engine slot wait (#734)
+Phase: 71 — Release, replay and commit on a busy store (#422)
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-12-25 — Phase 69 complete, transitioned to Phase 70
+Last activity: 2026-12-26 — Phase 70 complete, transitioned to Phase 71
 
 
 ## Performance Metrics
@@ -450,7 +450,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-26T14:08:22.163Z
-Stopped at: Completed 70-07-PLAN.md
+Stopped at: Phase 70 complete, ready to plan Phase 71
 Resume file: None
 
 ## Operator Next Steps
