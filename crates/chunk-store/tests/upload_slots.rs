@@ -1,0 +1,579 @@
+//! The criterion tests of Phase 70 (#734) on a real `ChunkStore`: a put of a
+//! front that waits for a free upload slot. A test with an ignore text was
+//! red on the phase base (`030a3894`) for the reason of the old rule; the
+//! plan that its ignore text names makes it green. A test with no ignore
+//! text is a guard: it passes on the base, and a later plan proves it with a
+//! mutation.
+//!
+//! The rig: two fronts on clones of one `Store` (one shared
+//! `Store::progress`). The upload slots of front A are held in a test backend
+//! (`Turnstile`), and a put P of front A waits for a slot. Each test runs on
+//! a `ManualClock`; real time only bounds the events of other threads.
+
+use chunk_store::file::{FileReader, FileWriter};
+use chunk_store::{ChunkProfile, ChunkStore, Error, ObjectId, Options};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::{JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
+use storage::mem_shared::MemShared;
+use storage::{PackName, SharedPacks};
+use storage_engine::{Clock, InScope, ManualClock, Store, Tuning};
+
+/// The default stall limit of the slot wait (`mount.stall_limit`, 60 s).
+const LIMIT: Duration = Duration::from_secs(60);
+/// The time between two upload ends: just below the stall limit.
+const ROUND: Duration = Duration::from_secs(59);
+/// The upload ends of front B in a test with progress (590 s in all).
+const ROUNDS: u32 = 10;
+/// The real-time bound of a result of another thread.
+const EVENT: Duration = Duration::from_secs(20);
+/// The real time after which the watchdog of a test aborts the process.
+const DOG: Duration = Duration::from_secs(300);
+/// The size of an object of the rig (a pack of one object).
+const OBJECT: usize = 1500;
+const MIB: usize = 1 << 20;
+
+/// Bytes that do not compress.
+fn noise(n: u64, len: usize) -> Vec<u8> {
+    let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// Waits (real time, at most `bound`) until `cond` is true; else the test
+/// fails with `what`.
+fn until_within(bound: Duration, what: &dyn Fn() -> String, mut cond: impl FnMut() -> bool) {
+    let end = Instant::now() + bound;
+    while !cond() {
+        assert!(Instant::now() < end, "{}", what());
+        // real time: event poll: the held-writes count of the test backend, or a slot wait on the clock
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// [`until_within`] with a bound of 5 s.
+fn until(what: &dyn Fn() -> String, cond: impl FnMut() -> bool) {
+    until_within(Duration::from_secs(5), what, cond);
+}
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // real time: watchdog: a hang guard, not a check of how long a call takes
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
+}
+
+/// A store clock for a test: it passes each call to a `ManualClock`, and
+/// keeps each thread that waited in slices.
+struct Spy {
+    clock: Arc<ManualClock>,
+    sliced: Mutex<std::collections::HashSet<ThreadId>>,
+}
+
+impl Spy {
+    fn new(clock: Arc<ManualClock>) -> Arc<Spy> {
+        Arc::new(Spy { clock, sliced: Default::default() })
+    }
+
+    /// True when `id` has waited in slices.
+    fn has_sliced(&self, id: ThreadId) -> bool {
+        self.sliced.lock().unwrap().contains(&id)
+    }
+}
+
+impl Clock for Spy {
+    fn now(&self) -> Duration {
+        self.clock.now()
+    }
+
+    fn sleep(&self, d: Duration) {
+        self.clock.sleep(d);
+    }
+
+    fn slice(&self, left: Duration, s: InScope) -> Duration {
+        let got = self.clock.slice(left, s);
+        // Mark only after the clock has the record of the wait: a test that
+        // sees the mark moves the clock at once.
+        self.sliced.lock().unwrap().insert(std::thread::current().id());
+        got
+    }
+
+    fn wait_ends(&self, s: InScope) {
+        self.clock.wait_ends(s);
+    }
+
+    fn track(&self, name: &str) -> Option<Box<dyn storage_engine::LoopTrack>> {
+        self.clock.track(name)
+    }
+}
+
+/// The state of a [`Turnstile`].
+#[derive(Default)]
+struct Gate {
+    /// The pack writes still to hold: each write that arrives takes one.
+    arm: usize,
+    /// The writes that are held now.
+    held: usize,
+    /// Held writes that may go on (see `release_one`).
+    go: usize,
+    /// The held writes that have ended.
+    ended: u64,
+    /// When set, no write is held: each held write goes on.
+    open: bool,
+}
+
+/// A backend that holds the next `n` pack writes after `hold_next(n)`, on any
+/// thread, and passes every other write at once. Its waits are std condvar
+/// events, never the clock.
+struct Turnstile {
+    m: Arc<MemShared>,
+    st: Mutex<Gate>,
+    cv: Condvar,
+}
+
+impl Turnstile {
+    fn new(m: &Arc<MemShared>) -> Arc<Turnstile> {
+        Arc::new(Turnstile { m: m.clone(), st: Mutex::new(Gate::default()), cv: Condvar::new() })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Gate> {
+        self.st.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds the next `n` pack writes that arrive.
+    fn hold_next(&self, n: usize) {
+        self.lock().arm += n;
+    }
+
+    /// The writes that are held now.
+    fn held(&self) -> usize {
+        self.lock().held
+    }
+
+    /// Waits until `n` writes are held.
+    fn wait_held(&self, n: usize) {
+        until(&|| format!("held writes: {}, wanted {n}", self.held()), || self.held() == n);
+    }
+
+    /// Exactly one held write goes on; this returns when that write has
+    /// ended.
+    fn release_one(&self) {
+        let mut g = self.lock();
+        assert!(g.held > 0, "no write is held");
+        let target = g.ended + 1;
+        g.go += 1;
+        self.cv.notify_all();
+        while g.ended < target {
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Ends the hold: each held write goes on, and no later write is held.
+    fn open(&self) {
+        let mut g = self.lock();
+        g.open = true;
+        g.arm = 0;
+        drop(g);
+        self.cv.notify_all();
+    }
+}
+
+impl SharedPacks for Turnstile {
+    fn max_pack(&self) -> u64 {
+        self.m.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        let mut g = self.lock();
+        if g.open || g.arm == 0 {
+            drop(g);
+            return self.m.write(name, data);
+        }
+        g.arm -= 1;
+        g.held += 1;
+        self.cv.notify_all();
+        while !g.open && g.go == 0 {
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+        if !g.open {
+            g.go -= 1;
+        }
+        g.held -= 1;
+        drop(g);
+        let r = self.m.write(name, data);
+        self.lock().ended += 1;
+        self.cv.notify_all();
+        r
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.m.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.each(f)
+    }
+    fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.m.snap_write(name, from)
+    }
+    fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.snap_read(name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+        self.m.snap_remove(names)
+    }
+}
+
+/// The result of a put on its own thread, and the time of the clock when it
+/// returned.
+type Got = (Result<ObjectId, Error>, Duration);
+
+/// A put P that runs on its own thread.
+struct Pending {
+    rx: mpsc::Receiver<Got>,
+    id: ThreadId,
+}
+
+impl Pending {
+    /// The result, if P has returned.
+    fn now(&self) -> Option<Got> {
+        self.rx.try_recv().ok()
+    }
+
+    /// The result, when P returns within `EVENT` of real time.
+    fn wait(&self) -> Option<Got> {
+        // real time: watchdog: the bound of the result of the put on its own thread; a put that does not return fails the test
+        self.rx.recv_timeout(EVENT).ok()
+    }
+}
+
+/// Two fronts on clones of one `Store` (one shared `Store::progress`), on a
+/// [`Turnstile`] and a [`Spy`] clock.
+struct Fronts {
+    gate: Arc<Turnstile>,
+    manual: Arc<ManualClock>,
+    spy: Arc<Spy>,
+    s: Store,
+    a: Arc<ChunkStore>,
+    b: Arc<ChunkStore>,
+    /// The objects that the helper threads of front A put.
+    filled: Vec<Vec<u8>>,
+    fillers: Vec<JoinHandle<Vec<Result<ObjectId, Error>>>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Fronts {
+    /// Fronts on a store with `t` and the chunk profile `profile`.
+    fn new(t: Tuning, profile: ChunkProfile) -> Fronts {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(MemShared::new());
+        let gate = Turnstile::new(&m);
+        let mut s = Store::new(gate.clone(), m.clone(), dir.path().join("scratch"));
+        s.t = t;
+        let manual = ManualClock::new();
+        let spy = Spy::new(manual.clone());
+        s.clock = spy.clone();
+        let opts = || Options { profile, ..Options::default() };
+        let a = Arc::new(ChunkStore::new(s.clone(), opts()).unwrap());
+        let b = Arc::new(ChunkStore::new(s.clone(), opts()).unwrap());
+        Fronts { gate, manual, spy, s, a, b, filled: Vec::new(), fillers: Vec::new(), _dir: dir }
+    }
+
+    /// Case 1 of `store_in`: a full pack of many objects (here one object
+    /// each), uploaded on the thread of the put.
+    fn case1() -> Fronts {
+        Fronts::new(Tuning { pack_objects: 1, seals_in_flight: 2, ..Tuning::default() }, ChunkProfile::DEFAULT)
+    }
+
+    /// Puts `data` on front A on a new thread named `name`.
+    fn spawn_puts(&self, name: &str, data: Vec<Vec<u8>>) -> JoinHandle<Vec<Result<ObjectId, Error>>> {
+        let a = self.a.clone();
+        std::thread::Builder::new().name(name.to_string()).spawn(move || data.iter().map(|d| a.put(d)).collect()).unwrap()
+    }
+
+    /// Fills the two slots of front A with held uploads: each put after the
+    /// first seals a pack, and its upload holds the thread of the put.
+    fn fill_a(&mut self) {
+        self.gate.hold_next(2);
+        let data: Vec<Vec<u8>> = (1..=3).map(|n| noise(n, OBJECT)).collect();
+        self.fillers.push(self.spawn_puts("held-1", data[..2].to_vec()));
+        self.gate.wait_held(1);
+        self.fillers.push(self.spawn_puts("held-2", data[2..].to_vec()));
+        self.gate.wait_held(2);
+        self.filled = data;
+    }
+
+    /// Starts P: a put of `data` on front A, on its own thread; waits until P
+    /// waits for a slot on the clock (a slice).
+    fn put_a(&self, data: &[u8]) -> Pending {
+        let (tx, rx) = mpsc::channel();
+        let (a, manual, data) = (self.a.clone(), self.manual.clone(), data.to_vec());
+        let h = std::thread::Builder::new()
+            .name("p".to_string())
+            .spawn(move || {
+                let got = a.put(&data);
+                tx.send((got, manual.now())).ok();
+            })
+            .unwrap();
+        let p = Pending { rx, id: h.thread().id() };
+        until(&|| "the put does not wait for a slot on the clock".to_string(), || self.spy.has_sliced(p.id));
+        p
+    }
+
+    /// A tracked loop of the clock that runs `event(k)` at `every * k` after
+    /// `start` for k in 1..=`rounds`; it ends early when `event` gives false.
+    fn script(&self, name: &str, start: Duration, every: Duration, rounds: u32, event: impl Fn(u32) -> bool + Send + 'static) -> JoinHandle<()> {
+        let manual = self.manual.clone();
+        let (ready_tx, ready) = mpsc::channel();
+        let track = name.to_string();
+        let h = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let _track = manual.track(&track);
+                ready_tx.send(()).ok();
+                for k in 1..=rounds {
+                    let at = start + every * k;
+                    let now = manual.now();
+                    if at > now {
+                        manual.sleep(at - now);
+                    }
+                    if !event(k) {
+                        break;
+                    }
+                }
+            })
+            .unwrap();
+        // real time: watchdog: the script thread has its track before the clock moves
+        ready.recv_timeout(EVENT).expect("the script has its track on the clock");
+        h
+    }
+
+    /// Front B ends one upload every 59 s from `start`, `rounds` times: it puts
+    /// one object and syncs, so its pack passes the turnstile (no hold is
+    /// armed then) and `Store::progress` moves.
+    fn rounds_b(&self, start: Duration, rounds: u32) -> JoinHandle<()> {
+        let (b, progress) = (self.b.clone(), self.s.progress.clone());
+        self.script("the rounds of front B", start, ROUND, rounds, move |k| {
+            let before = progress.load(Ordering::Acquire);
+            b.put(&noise(100 + u64::from(k), OBJECT)).unwrap();
+            b.sync().unwrap();
+            assert!(progress.load(Ordering::Acquire) > before, "round {k} of front B ended no upload");
+            true
+        })
+    }
+
+    /// Joins the helper threads of front A.
+    fn fillers_done(&mut self) -> Vec<Result<ObjectId, Error>> {
+        self.fillers.drain(..).flat_map(|h| h.join().unwrap()).collect()
+    }
+
+    /// After the holds ended: each object of front A reads back after a sync.
+    fn reads_back(&mut self, more: &[Vec<u8>]) {
+        self.gate.open();
+        for r in self.fillers_done() {
+            r.unwrap();
+        }
+        self.a.sync().unwrap();
+        for d in self.filled.iter().chain(more) {
+            assert_eq!(&self.a.read(&storage_engine::object_id(d)).unwrap(), d);
+        }
+    }
+}
+
+impl Drop for Fronts {
+    /// The drop guard of the holds: also when a test fails, each held write
+    /// goes on, so no thread of the test stays blocked.
+    fn drop(&mut self) {
+        self.gate.open();
+    }
+}
+
+/// SC1 on fronts: front A has its two slots held; P waits while front B (on a
+/// clone of the same `Store`) ends an upload every 59 s for 10 rounds. P gets
+/// no busy error; when the holds end, P gives Ok and reads back. On the base:
+/// the error of the busy mark at 10 s.
+#[test]
+#[ignore = "red until 70-04: ENG-01 front"]
+fn sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads() {
+    let _dog = watchdog("sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads", DOG);
+    let mut r = Fronts::case1();
+    r.fill_a();
+    let data = noise(10, OBJECT);
+    let p = r.put_a(&data);
+    let start = r.manual.now();
+    let script = r.rounds_b(start, ROUNDS);
+    for k in 1..=ROUNDS {
+        r.manual.advance(ROUND);
+        if let Some((got, at)) = p.now() {
+            panic!("the front put gave {got:?} at {at:?} (round {k}) while front B ended an upload every {ROUND:?}");
+        }
+    }
+    script.join().expect("the rounds of front B");
+    r.gate.open();
+    let Some((got, at)) = p.wait() else {
+        panic!("the front put did not return after the held uploads ended");
+    };
+    let id = got.unwrap_or_else(|e| panic!("the front put gave {e:?} at {at:?} while front B ended an upload every {ROUND:?}"));
+    assert!(at >= start + ROUND * ROUNDS, "the put returned at {at:?}, before the last round");
+    assert_eq!(r.a.read(&id).unwrap(), data);
+    r.reads_back(&[data]);
+}
+
+/// SC3: the lease of front A renews at each `renew_every` (15 s) while P
+/// waits through three stall periods (180 s) in which front B ends an upload
+/// every 59 s. Each of the 12 renewals is Ok, and P gives Ok when the holds
+/// end. On the base: P fails at 10 s.
+#[test]
+#[ignore = "red until 70-04: ENG-02 renew"]
+fn sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods() {
+    let _dog = watchdog("sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods", DOG);
+    let mut r = Fronts::case1();
+    r.fill_a();
+    let data = noise(20, OBJECT);
+    let p = r.put_a(&data);
+    let start = r.manual.now();
+    let every = Tuning::default().renew_every();
+    let periods = 3 * LIMIT;
+    let renewals = (periods.as_secs() / every.as_secs()) as u32;
+    assert_eq!(renewals, 12);
+    let oks = Arc::new(AtomicUsize::new(0));
+    let (a, count) = (r.a.clone(), oks.clone());
+    let renew = r.script("the renew loop of front A", start, every, renewals, move |k| match a.renew() {
+        Ok(()) => {
+            count.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        Err(e) => panic!("renewal {k} gave {e:?}"),
+    });
+    let script = r.rounds_b(start, (periods.as_secs() / ROUND.as_secs()) as u32);
+    for k in 1..=renewals {
+        r.manual.advance(every);
+        if let Some((got, at)) = p.now() {
+            panic!("the front put gave {got:?} at {at:?} (renewal {k}) while front B ended an upload every {ROUND:?}");
+        }
+    }
+    renew.join().expect("the renew loop");
+    script.join().expect("the rounds of front B");
+    assert_eq!(oks.load(Ordering::SeqCst), 12, "each renewal is Ok");
+    r.gate.open();
+    let Some((got, at)) = p.wait() else {
+        panic!("the front put did not return after the held uploads ended");
+    };
+    let id = got.unwrap_or_else(|e| panic!("the front put gave {e:?} at {at:?}"));
+    assert!(at >= start + periods, "the put returned at {at:?}, before three stall periods");
+    assert_eq!(r.a.read(&id).unwrap(), data);
+    r.reads_back(&[data]);
+}
+
+/// SC2: `close()` on another thread wakes the waiting put P, which ends with
+/// an error and with no clock move; when the holds end, `close()` returns Ok,
+/// and every object that front A put before P reads back. On the base: P does
+/// not end.
+#[test]
+#[ignore = "red until 70-05: ENG-02 close"]
+fn sc2_close_wakes_a_waiting_put_and_returns() {
+    let _dog = watchdog("sc2_close_wakes_a_waiting_put_and_returns", DOG);
+    let mut r = Fronts::case1();
+    r.fill_a();
+    let data = noise(30, OBJECT);
+    let p = r.put_a(&data);
+    let t = r.manual.now();
+    let (tx, closed) = mpsc::channel();
+    let a = r.a.clone();
+    std::thread::Builder::new().name("close".to_string()).spawn(move || tx.send(a.close()).ok()).unwrap();
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at close()");
+    };
+    assert!(got.is_err(), "the put gave {got:?} at {at:?}: close() must end it with an error");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    r.gate.open();
+    // real time: watchdog: the bound of close() on its own thread after the holds end
+    let c = closed.recv_timeout(EVENT).expect("close() returns after the holds end");
+    assert!(c.is_ok(), "close() gave {c:?}");
+    for f in r.fillers_done() {
+        f.unwrap();
+    }
+    let reader = ChunkStore::new(r.s.clone(), Options { read_only: true, ..Options::default() }).unwrap();
+    for d in &r.filled {
+        assert_eq!(&reader.read(&storage_engine::object_id(d)).unwrap(), d);
+    }
+}
+
+/// ENG-01 on file writers: 8 `FileWriter`s of 8 MiB each on 8 threads, on a
+/// big-chunk profile (1/2/4 MiB chunks: each window above 1 MiB goes through
+/// `WINDOW`) with two large slots. Every pack write is held; one held upload
+/// ends every 59 s until all writers are done. Every file reads back.
+#[test]
+fn eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s() {
+    let _dog = watchdog("eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s", DOG);
+    let profile = ChunkProfile::new(MIB as u32, 2 * MIB as u32, 4 * MIB as u32).unwrap();
+    let r = Fronts::new(Tuning { large_seals_in_flight: Some(2), ..Tuning::default() }, profile);
+    let (writers, total, piece) = (8u64, 8 * MIB, MIB);
+    r.gate.hold_next(usize::MAX / 2);
+    let done = Arc::new(AtomicUsize::new(0));
+    let jobs: Vec<JoinHandle<ObjectId>> = (0..writers)
+        .map(|w| {
+            let (a, done) = (r.a.clone(), done.clone());
+            std::thread::Builder::new()
+                .name(format!("file-writer-{w}"))
+                .spawn(move || {
+                    let data = noise(500 + w, total);
+                    let mut fw = FileWriter::new();
+                    for part in data.chunks(piece) {
+                        fw.write(&a, part).unwrap();
+                    }
+                    let key = fw.finish(&a).unwrap();
+                    done.fetch_add(1, Ordering::SeqCst);
+                    key
+                })
+                .unwrap()
+        })
+        .collect();
+    let start = r.manual.now();
+    // One held upload ends every 59 s while a writer is not done. The script
+    // waits for a held write (the writers cut and hash between two of them).
+    let (gate, left) = (r.gate.clone(), done.clone());
+    let all = writers as usize;
+    let rounds = 10_000;
+    let ends = r.script("the upload ends", start, ROUND, rounds, move |_| {
+        until_within(EVENT, &|| "no write is held while a writer is not done".to_string(), || {
+            gate.held() > 0 || left.load(Ordering::SeqCst) == all
+        });
+        let more = left.load(Ordering::SeqCst) < all;
+        if more {
+            gate.release_one();
+        }
+        more
+    });
+    r.manual.advance_until(ROUND, ROUND * rounds, || done.load(Ordering::SeqCst) == all);
+    let used = r.manual.now() - start;
+    // The script sees that all writers are done at its next round.
+    r.manual.advance(ROUND);
+    ends.join().expect("the upload ends");
+    r.gate.open();
+    let keys: Vec<ObjectId> = jobs.into_iter().map(|j| j.join().unwrap()).collect();
+    r.a.sync().unwrap();
+    for (w, key) in keys.iter().enumerate() {
+        let mut fr = FileReader::open(&r.a, *key).unwrap();
+        assert_eq!(fr.len(), total as u64);
+        assert!(fr.read(&r.a, 0, total).unwrap() == noise(500 + w as u64, total), "writer {w}");
+    }
+    assert!(used >= ROUND, "the writers did not wait for an upload end: {used:?}");
+}

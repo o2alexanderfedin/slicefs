@@ -1967,4 +1967,155 @@ mod tests {
         assert_eq!(&entries[1..=chunks.len()], &chunks[..], "the file chunks are entries as they are");
         assert_eq!(entries.len(), chunks.len() + 2, "the tail is its own chunk");
     }
+
+    /// A hasher that marks the first digest of an object above 1 MiB on a
+    /// thread named `cut`, and then gives the digest of BLAKE3. A cut that
+    /// hashes such an object holds `WINDOW` (it hashes the window that it
+    /// cut there), and its put waits for a large slot after the hash.
+    struct CutMark {
+        seen: std::sync::atomic::AtomicBool,
+    }
+
+    impl ObjectHasher for CutMark {
+        fn name(&self) -> &'static str {
+            Blake3_256.name()
+        }
+        fn tag(&self) -> u8 {
+            Blake3_256.tag()
+        }
+        fn digest(&self, data: &[u8]) -> [u8; DIGEST_LEN] {
+            if data.len() > SHARED_WINDOW_ABOVE && std::thread::current().name() == Some("cut") {
+                self.seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Blake3_256.digest(data)
+        }
+        fn stream(&self) -> Box<dyn object_core::hash::StreamDigest> {
+            Blake3_256.stream()
+        }
+    }
+
+    /// A store clock that passes each call to a `ManualClock`, and marks a
+    /// wait in slices of the thread named `cut` (a slot wait on the clock).
+    struct CutClock {
+        clock: Arc<storage_engine::ManualClock>,
+        sliced: std::sync::atomic::AtomicBool,
+    }
+
+    impl storage_engine::Clock for CutClock {
+        fn now(&self) -> std::time::Duration {
+            self.clock.now()
+        }
+        fn sleep(&self, d: std::time::Duration) {
+            self.clock.sleep(d);
+        }
+        fn slice(&self, left: std::time::Duration, s: storage_engine::InScope) -> std::time::Duration {
+            let got = self.clock.slice(left, s);
+            if std::thread::current().name() == Some("cut") {
+                self.sliced.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            got
+        }
+        fn wait_ends(&self, s: storage_engine::InScope) {
+            self.clock.wait_ends(s);
+        }
+        fn track(&self, name: &str) -> Option<Box<dyn storage_engine::LoopTrack>> {
+            self.clock.track(name)
+        }
+    }
+
+    /// Ends the hold of the pack writes when it drops, also when the test
+    /// fails: a held cut would keep `WINDOW` for the other tests.
+    struct Unhold(Arc<MemShared>);
+
+    impl Drop for Unhold {
+        fn drop(&mut self) {
+            self.0.hold_writes(false);
+            self.0.hold_with_no_cap(false);
+        }
+    }
+
+    /// ENG-02 / SC3 (#734): a big-chunk cut whose put waits for a large slot
+    /// does not hold `WINDOW`, so another writer can take it. Two held large
+    /// uploads fill the two large slots; a `FileWriter` on another thread
+    /// writes 4 MiB and finishes, so its cut (a window of 4 MiB, through
+    /// `WINDOW`) puts a large chunk and waits. On the base the cut holds
+    /// `WINDOW` across the put.
+    #[test]
+    #[ignore = "red until 70-06: ENG-02 WINDOW"]
+    fn window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot() {
+        use std::time::{Duration, Instant};
+        const MIB: usize = 1 << 20;
+        // The real-time bound of an event of another thread.
+        const EVENT: Duration = Duration::from_secs(20);
+        let noise = |n: u64, len: usize| -> Vec<u8> {
+            let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 24) as u8
+                })
+                .collect()
+        };
+        let mark: &'static CutMark = Box::leak(Box::new(CutMark { seen: false.into() }));
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(MemShared::new());
+        let mut st = storage_engine::Store::new(m.clone(), m.clone(), dir.path().join("scratch"));
+        st.t.large_seals_in_flight = Some(2);
+        let clock = Arc::new(CutClock { clock: storage_engine::ManualClock::new(), sliced: false.into() });
+        st.clock = clock.clone();
+        let profile = ChunkProfile::new(MIB as u32, 2 * MIB as u32, 4 * MIB as u32).unwrap();
+        let s = Arc::new(ChunkStore::new(st, Options { profile, hasher: mark, ..Options::default() }).unwrap());
+        // The end of each hold is an event of this test only.
+        m.hold_with_no_cap(true);
+        m.hold_writes(true);
+        let _unhold = Unhold(m.clone());
+        // Two large objects: their uploads (on the upload threads of the
+        // writer) wait in the backend and hold the two large slots.
+        for n in 0..2 {
+            s.put(&noise(n, 3 * MIB / 2)).unwrap();
+        }
+        let end = Instant::now() + EVENT;
+        while m.held_writes() < 2 {
+            assert!(Instant::now() < end, "held writes: {}", m.held_writes());
+            // real time: event poll: the held large uploads
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let data = noise(7, 4 * MIB);
+        let (front, bytes) = (s.clone(), data.clone());
+        let cut = std::thread::Builder::new()
+            .name("cut".to_string())
+            .spawn(move || {
+                let mut w = FileWriter::new();
+                for part in bytes.chunks(MIB) {
+                    w.write(&front, part)?;
+                }
+                w.finish(&front)
+            })
+            .unwrap();
+        // The cut waits for a large slot: it has hashed its big chunk (on the
+        // base, its put then waits for a slot with no clock), or it waits on
+        // the clock (a slot wait in slices).
+        let waits = || mark.seen.load(std::sync::atomic::Ordering::SeqCst) || clock.sliced.load(std::sync::atomic::Ordering::SeqCst);
+        let end = Instant::now() + EVENT;
+        while !waits() {
+            assert!(Instant::now() < end, "the cut did not hash a big chunk and did not wait on the clock");
+            // real time: event poll: the hash of the big chunk of the cut, or its slot wait
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let end = Instant::now() + EVENT;
+        while WINDOW.try_lock().is_err() {
+            assert!(Instant::now() < end, "WINDOW is held while the cut waits for a slot");
+            // real time: event poll: WINDOW free while the cut waits
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!cut.is_finished(), "the cut did not wait for a large slot");
+        assert_eq!(m.held_writes(), 2, "the held uploads did not end");
+        m.hold_writes(false);
+        let key = cut.join().unwrap().unwrap();
+        s.sync().unwrap();
+        let mut r = FileReader::open(&s, key).unwrap();
+        assert!(r.read(&s, 0, data.len()).unwrap() == data, "the file reads back");
+    }
 }

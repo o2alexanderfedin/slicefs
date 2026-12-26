@@ -1,0 +1,64 @@
+# HEAD 10ea898025934370b0f29d1bcb2fa02925c4342c
+# changed vs 030a3894:
+#   crates/chunk-store/src/file.rs
+#   crates/chunk-store/tests/upload_slots.rs
+#   crates/storage-engine/tests/upload_slots.rs
+# crates/chunk-store/src/file.rs: only the #[cfg(test)] mod tests block changes (production part identical to 030a3894)
+   Compiling chunk-store v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/chunk-store)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.12s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-8b487e723bedf49b)
+
+running 4 tests
+test eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s ... ok
+test sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads ... FAILED
+test sc2_close_wakes_a_waiting_put_and_returns ... FAILED
+test sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods ... FAILED
+
+failures:
+
+---- sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads stdout ----
+
+thread 'sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads' (88483445) panicked at crates/chunk-store/tests/upload_slots.rs:425:13:
+the front put gave Err(Io(Custom { kind: TimedOut, error: StoreWaitTimeout("the chunk store waited 10 s for a free upload slot of a pack") })) at 59s (round 1) while front B ended an upload every 59s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- sc2_close_wakes_a_waiting_put_and_returns stdout ----
+
+thread 'sc2_close_wakes_a_waiting_put_and_returns' (88483451) panicked at crates/chunk-store/tests/upload_slots.rs:502:9:
+the waiting put did not end at close()
+
+---- sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods stdout ----
+
+thread 'sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods' (88485221) panicked at crates/chunk-store/tests/upload_slots.rs:469:13:
+the front put gave Err(Io(Custom { kind: TimedOut, error: StoreWaitTimeout("the chunk store waited 10 s for a free upload slot of a pack") })) at 15s (renewal 1) while front B ended an upload every 59s
+
+
+failures:
+    sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads
+    sc2_close_wakes_a_waiting_put_and_returns
+    sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods
+
+test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.56s
+
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+     Running unittests src/lib.rs (target/debug/deps/chunk_store-cfb08273adb6103d)
+
+running 1 test
+test file::tests::window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot ... FAILED
+
+failures:
+
+---- file::tests::window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot stdout ----
+
+thread 'file::tests::window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot' (88485266) panicked at crates/chunk-store/src/file.rs:2109:13:
+WINDOW is held while the cut waits for a slot
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    file::tests::window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 82 filtered out; finished in 20.26s
+
+error: test failed, to rerun pass `-p chunk-store --lib`
