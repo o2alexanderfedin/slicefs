@@ -594,3 +594,94 @@ exit: 101
 RESULT M37: red
 # restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
 
+## M35: (second test) Core::upload calls no notify_all -> sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again (on the 1 h clock)
+# base: 991b8ad6
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..c44deda9 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -3361,7 +3361,7 @@ impl Core {
+             fl.events = fl.events.wrapping_add(1);
+             unwound.counted.set(true);
+         }
+-        self.slot.notify_all();
++        // M35: no notify_all
+         done
+     }
+ 
+$ cargo test -p storage-engine --test upload_slots -- --exact sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.94s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 1 test
+test sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again ... FAILED
+
+failures:
+
+---- sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again stdout ----
+
+thread 'sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again' (93776296) panicked at crates/storage-engine/tests/upload_slots.rs:691:9:
+the waiting put did not end at the upload failure
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 20.02s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit: 101
+RESULT M35: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
+## M34 (third run): the put keeps held across its whole slot wait (from its first turn to its end) -> sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods (chunk-store, the test that the plan names)
+# base: 991b8ad6; a stronger form of the M34 break (made by hand: three edits in store_in), to see if the named front test catches a lock that a renewal needs
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..aca3a133 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2038,6 +2038,8 @@ impl Writer {
+         // The wait for a slot, from its first turn to its end (see
+         // `SliceScope`); `slot_turn` ends it before an upload.
+         let mut waiting: Option<SliceScope<'_>> = None;
++        // M34 (third run): the wait keeps held from its first turn to its end
++        let mut keep = None;
+         loop {
+             let mut opens = lock(&self.open);
+             // Another thread can have put it.
+@@ -2065,11 +2067,15 @@ impl Writer {
+                     // #709), and a writer that waits for slots (a seed). Each
+                     // waits while uploads of the store end, and gives `Busy`
+                     // only at the stall or at the hand-back of its caller.
++                    if keep.is_none() {
++                        keep = Some(self.held());
++                    }
+                     self.slot_turn(&mut wait, &mut waiting, fl, large)?;
+                     continue;
+                 }
+                 // A slot is free: the wait has ended.
+                 drop(waiting.take());
++                drop(keep.take());
+                 if large {
+                     // The object goes to the list of sealed packs before the
+                     // locks are let go, so a get finds it there.
+$ cargo test -p chunk-store --test upload_slots -- --exact sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 26.00s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-8b487e723bedf49b)
+running 1 test
+test sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods has been running for over 60 seconds
+test sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods ... FAILED
+failures:
+---- sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods stdout ----
+thread 'sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods' (93785704) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+ManualClock::advance: after 60s of real time, at 15s: loop the renew loop of front A (thread the renew loop of front A) has not finished its pass
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 60.01s
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+exit: 101
+RESULT M34: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
