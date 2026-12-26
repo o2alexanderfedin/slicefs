@@ -2276,8 +2276,14 @@ fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
     let met_busy = fs.store_busy_retries() > retries;
     let yielded = fs.content().slot_yields() - yields;
     let mut got = None;
+    // The held writes and the clock waits when the reply came (for the
+    // failure text).
+    let mut at_reply = String::new();
     m.manual.advance_until(STEP, 4 * LIMIT, || {
         got = got.take().or_else(|| reply.try_recv().ok());
+        if got.is_some() && at_reply.is_empty() {
+            at_reply = format!("progress {}; {}", fs.content().progress(), m.slow.state());
+        }
         got.is_some()
     });
     m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
@@ -2295,7 +2301,7 @@ fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
     assert!(parked, "the first attempt replied: it must hand back and park");
     assert!(met_busy, "the first attempt did not meet a busy store: the test did not run the case");
     assert_eq!(yielded, 1, "one put handed back when the first attempt returned");
-    assert!(matches!(r, WriteResult::Ok(n) if n as usize == CHUNK), "the parked write got {r:?} at {at:?}");
+    assert!(matches!(r, WriteResult::Ok(n) if n as usize == CHUNK), "the parked write got {r:?} at {at:?}; at the reply: {at_reply}");
     assert!(at >= t0 + ROUND, "the parked write completed at {at:?}, before the first upload end");
     assert_eq!(drained, Ok(()), "the park drained");
     assert_eq!(released, Ok(()), "the release");
