@@ -20,7 +20,9 @@
 | Wrap `handle_release` in `busy_retrying` | The second try finds no handle and gives `Ok` with a dirty cell (pitfall 3) | |
 | Blocking retry on the request thread | Holds a FUSE thread up to the stall limit (`--workers 1`) | |
 
-**Choice:** split and park. Reply when the item ends (Ok, or EIO at a give-up; the kernel does not show it to the program). A release now hands back like write, flush and fsync (it has a park now).
+**Choice:** split and park as background work. Reply `Ok` when the work is parked (the kernel does not show a release reply to the program); the item does not end at the stall (a release always frees its handle) and ends when done or at a stop. A release now hands back like write, flush and fsync (it has a park now).
+
+**Amendment (review before commit):** a reply held until the item ends would make the item a wait that must end at the stall, and a release whose gate wait ended at the stall would then never free its handle on a live mount. A busy finalize at destroy (D-28) and the replay `Truncate` / `Setattr` arms got red-test-first decisions.
 
 ## Release and releasedir gate wait (SC5)
 
