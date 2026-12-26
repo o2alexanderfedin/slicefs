@@ -918,7 +918,11 @@ fn eng01_a_flush_waits_past_the_stall_limit_for_its_uploads() {
     // real time: watchdog: the flush thread starts before the clock moves
     started.recv_timeout(EVENT).expect("the flush thread did not start");
     until(&|| "the flush does not wait for a slot".to_string(), || r.gate.held() == 2 && !flusher.is_finished());
-    for _ in 0..(3 * LIMIT).as_secs() {
+    // Three stall limits pass from the start, and from the first read of the
+    // clock by the flush if it reads it (its wait reads no clock, but a wait
+    // on the stall turn does, and maybe late).
+    let (fid, start) = (flusher.thread().id(), r.manual.now());
+    while r.manual.now() < r.spy.first_read_from(fid, start).unwrap_or(start) + 3 * LIMIT {
         r.manual.advance(STEP);
     }
     if let Ok((got, at)) = rx.try_recv() {
