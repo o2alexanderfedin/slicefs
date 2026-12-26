@@ -39,10 +39,12 @@
 //! - Panic. The thread name has the prefix `slicefs-retry-`, which
 //!   `pool::install_abort_hook` treats as a request thread.
 //!
-//! Residual limit: the first attempt still runs on the request thread. It can
-//! wait one store slot wait (`slot_wait`, 10 s in a mount) before it parks;
-//! that time counts in the `Patience` of the request, which starts before the
-//! first attempt.
+//! Hand-back: the first attempt runs on the request thread. A put of that
+//! attempt can wait for a free upload slot. After [`SLOT_YIELD`] (10 s) the
+//! put gives the busy result, and the request is parked. Each parked attempt
+//! has the same hand-back. This time counts in the `Patience` of the request.
+//! Only a caller with a park hands back. The flusher, a commit, a release and
+//! replay have no park: they wait by the rule of the engine.
 //!
 //! Two layers. [`RetryPark`] has no fuser type and no file system: its items are
 //! `Box<dyn Parked>`. It is built on `chunk_store::sync::raw`, so the loom models
@@ -221,10 +223,19 @@ impl Shared {
     }
 }
 
+/// The hand-back of a put that waits for a free upload slot in a request
+/// with a park (owner decision 2026-12-23, mount only): after it the put
+/// gives the busy result, and the request goes to the park. It is not a
+/// config key.
+pub const SLOT_YIELD: Duration = Duration::from_secs(10);
+
 /// The park of the requests that wait for a busy store, and its thread.
 pub struct RetryPark {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The hand-back of the slot wait of each attempt (see
+    /// [`RetryPark::slot_yield`]).
+    slot_yield: Option<Duration>,
 }
 
 impl RetryPark {
@@ -288,7 +299,22 @@ impl RetryPark {
         let _ = ready.recv();
         #[cfg(loom)]
         drop(ready);
-        Ok(RetryPark { shared, thread: Mutex::new(Some(h)) })
+        Ok(RetryPark { shared, thread: Mutex::new(Some(h)), slot_yield: Some(SLOT_YIELD) })
+    }
+
+    /// The hand-back that each attempt of a request of this park gives to the
+    /// slot wait of the engine (`storage_engine::HandBack`): the first
+    /// attempt in [`retry_or_park`] and each parked attempt. A park has
+    /// [`SLOT_YIELD`] unless a test changed it.
+    pub fn slot_yield(&self) -> Option<Duration> {
+        self.slot_yield
+    }
+
+    /// This park with the hand-back `y` (for tests).
+    #[doc(hidden)]
+    pub fn with_slot_yield(mut self, y: Option<Duration>) -> RetryPark {
+        self.slot_yield = y;
+        self
     }
 
     /// Wait until the park has room for `weight` bytes, with the state locked.
@@ -717,6 +743,8 @@ struct Req<R: Retry> {
     parked_at: Duration,
     /// The attempts on the retry thread that ended busy.
     busy: u32,
+    /// The hand-back of the park: each attempt runs in its scope.
+    slot_yield: Option<Duration>,
 }
 
 impl<R: Retry> Req<R> {
@@ -733,7 +761,10 @@ impl<R: Retry> Req<R> {
 impl<R: Retry> Parked for Req<R> {
     fn attempt(&mut self) -> Step {
         clear_store_busy();
-        let r = (self.attempt)();
+        let r = {
+            let _hand_back = storage_engine::HandBack::enter(self.slot_yield);
+            (self.attempt)()
+        };
         if r.is_eio() && take_store_busy() {
             self.busy += 1;
             self.fs.count_store_busy_retry();
@@ -808,6 +839,7 @@ pub fn retry_or_park<R: Retry>(
             clock: Arc::clone(&clock),
             parked_at: clock.now(),
             busy: 0,
+            slot_yield: park.slot_yield(),
         };
         Item::new(Box::new(req), Some(wait))
     };
@@ -822,7 +854,11 @@ pub fn retry_or_park<R: Retry>(
     let (make_retry, done) = parts.take().expect("not built when the park does not take it");
     let mut wait = wait.take().expect("not built when the park does not take it");
     clear_store_busy();
-    let r = first();
+    // The first attempt has the hand-back of the park, as each parked one.
+    let r = {
+        let _hand_back = storage_engine::HandBack::enter(park.slot_yield());
+        first()
+    };
     if !(r.is_eio() && take_store_busy()) {
         done(r);
         return;
@@ -1616,6 +1652,66 @@ mod tests {
         drain(&park);
         assert_eq!(tries.load(StdOrdering::SeqCst), 2, "two attempts on the retry thread");
         assert!(rx.try_recv().is_err(), "done ran once");
+    }
+
+    // ── The hand-back of the park (Plan 70-02, D-10) ────────────────────────
+
+    #[test]
+    fn a_park_has_the_hand_back_of_a_mount_by_default() {
+        let dir = TempDir::new().unwrap();
+        let fs = make_fs(&dir);
+        let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+        assert_eq!(park.slot_yield(), Some(SLOT_YIELD), "the park of a mount hands back after SLOT_YIELD");
+        let park = park.with_slot_yield(None);
+        assert_eq!(park.slot_yield(), None);
+        drain(&park);
+    }
+
+    /// The first attempt (on the request thread) and each parked attempt (on
+    /// the retry thread) run in the hand-back scope of the park; the scope
+    /// ends on the request thread when `retry_or_park` returns.
+    #[test]
+    fn the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park() {
+        const YIELD: Duration = Duration::from_secs(3);
+        let dir = TempDir::new().unwrap();
+        let fs = make_fs(&dir);
+        let park = park0(1 << 20).with_slot_yield(Some(YIELD));
+        let (tx, rx) = mpsc::channel();
+        let first = Arc::new(StdMutex::new(Vec::new()));
+        let parked = Arc::new(StdMutex::new(Vec::new()));
+        let (f2, p2) = (Arc::clone(&first), Arc::clone(&parked));
+        retry_or_park(
+            &fs,
+            &park,
+            "flush",
+            9,
+            0,
+            || {
+                f2.lock().unwrap().push(storage_engine::HandBack::current());
+                mark_store_busy_for_test();
+                EmptyResult::Error(libc::EIO)
+            },
+            move || {
+                Box::new(move || {
+                    let mut seen = p2.lock().unwrap();
+                    seen.push(storage_engine::HandBack::current());
+                    // The first parked attempt is busy, the second one is Ok.
+                    if seen.len() < 2 {
+                        mark_store_busy_for_test();
+                        EmptyResult::Error(libc::EIO)
+                    } else {
+                        EmptyResult::Ok
+                    }
+                })
+            },
+            move |r| tx.send(r).unwrap(),
+        );
+        let after = storage_engine::HandBack::current();
+        assert!(matches!(rx.recv_timeout(BOUND).unwrap(), EmptyResult::Ok));
+        drain(&park);
+        assert_eq!(*first.lock().unwrap(), vec![Some(YIELD)], "the first attempt");
+        assert_eq!(*parked.lock().unwrap(), vec![Some(YIELD), Some(YIELD)], "the parked attempts");
+        assert_eq!(after, None, "the scope ended on the request thread");
     }
 }
 

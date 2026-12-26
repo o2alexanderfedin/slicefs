@@ -376,7 +376,16 @@ Plans:
   2. A waiting put wakes when an upload ends, when an upload fails, when the lease is lost and at `close()`. Each wake-up is tested by its event, with no advance of the clock (ENG-02).
   3. While a put waits, the lease is renewed, `close()` returns, and another thread can take the global `WINDOW` lock (ENG-02).
   4. With the mount's 10 s `slot_yield`, a waiting request goes to the retry queue, its thread is free, and the call does not fail: it finishes when a slot is free. A put on the engine alone, with the engine default, has no hand-back (ENG-03).
-**Plans**: TBD
+**Plans**: 7/7 plans executed
+
+Plans:
+- [x] 70-01-PLAN.md — Wave 0: the criterion tests of SC1-SC4, red on the phase base (logs saved, committed ignored), and the guards
+- [x] 70-02-PLAN.md — the hand-back thread scope; the mount park gives 10 s (`SLOT_YIELD`) to each attempt; the rigs move from a short slot wait to a short hand-back (ENG-03 wiring)
+- [x] 70-03-PLAN.md — one wait turn for the three cases of `store_in` on the stall rule; `Tuning::slot_stall` (owner O1: variant A) set from `mount.stall_limit`; the injected wake cap; the engine tests of the old rule rewritten (ENG-01)
+- [x] 70-04-PLAN.md — the front, mount and CLI tests green (a big-chunk write parks and reads back); the last old-rule tests moved; `Tuning::slot_wait` removed (ENG-01, ENG-03)
+- [x] 70-05-PLAN.md — the event counter; the wakes at a lost lease and at `close()`, also on a mount; renewal not blocked (ENG-02)
+- [x] 70-06-PLAN.md — the `WINDOW` retry loop (`try_put`, the wait outside the lock); the Linux memory bound (ENG-02)
+- [x] 70-07-PLAN.md — user and design text (af:plain), the release note of the rename, both request bounds, the final gate (Linux suite, docs check), the tally of 44 mutations, the coverage gate of the Safety workflow
 
 ### Phase 71: Release, replay and commit on a busy store (#422)
 
@@ -391,6 +400,7 @@ Plans:
   4. A test in the in-process crash suite (`crash_inproc/fault.rs`) shows that a whole-commit retry after a made cut loses no acknowledged data and leaves no damaged commit (REL-03).
   5. The gate wait of `release` and `releasedir` has the stall limit and ends at the stop flag, like the other gate waits of Phase 69 (carried from the Phase 69 review).
   6. A busy-retry pause on the manual clock cannot wait for a clock that nobody moves: the final commit of the stress harness on a busy store ends or moves the clock, and a test shows it (carried from the Phase 69 stress-harness debug session).
+  7. The `g839` gate-wait test does not fail under load: the cause of its `Err(Timeout)` and "no event" failures with 6 module processes in parallel is found and fixed, and a loop of at least 120 module runs at 6 in parallel is green (#842).
 **Plans**: TBD
 
 ### Phase 72: Pessimistic step fallback (#655)

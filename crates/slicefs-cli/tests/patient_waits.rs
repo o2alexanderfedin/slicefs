@@ -1,8 +1,9 @@
 //! The criterion tests of Phase 69 on a real store, with real pack uploads.
 //!
 //! The file system core runs on an engine store with the in-memory pack
-//! storage (`MemShared`), small packs and a short slot wait, on a
-//! `ManualClock`. The pack writes of the disk are held (a slow disk); the
+//! storage (`MemShared`) and small packs, on a `ManualClock`. Each thread
+//! that puts in a test has a short hand-back (`STORE_WAIT`): a `HandBack`
+//! scope on the thread, or a park with that `slot_yield`. The pack writes of the disk are held (a slow disk); the
 //! progress of the store is the end of a real pack upload: the test ends the
 //! hold, an upload ends, and `Store.progress` goes up. Each test was red on
 //! the phase base (commit `09609318`): there a wait ended with EIO at a
@@ -25,12 +26,12 @@ use slicefs_cli::pool::Progress;
 use slicefs_cli::retry::{retry_or_park, RetryPark};
 use slicefs_traits::metadata::MetadataStore;
 use storage::mem_shared::{MemShared, Switch};
-use storage_engine::{Clock, LoopTrack, ManualClock};
+use storage_engine::{Clock, HandBack, LoopTrack, ManualClock};
 
 const MIB: usize = 1 << 20;
 const KIB: usize = 1 << 10;
-/// A put that needs a free upload slot waits this long for one before it
-/// gives a busy error.
+/// The short hand-back of each thread that puts in these tests: a put that
+/// waits for a free upload slot gives a busy error after it.
 const STORE_WAIT: Duration = Duration::from_millis(150);
 /// The bytes of a pack. Small, so a few MiB of writes fill the packs.
 const PACK: usize = 4 * MIB;
@@ -58,8 +59,8 @@ struct Rig {
     _scratch: tempfile::TempDir,
 }
 
-/// The file system on an in-memory engine store with small packs and a short
-/// slot wait, on a new `ManualClock` (the store gets the clock before the
+/// The file system on an in-memory engine store with small packs, on a new
+/// `ManualClock` (the store gets the clock before the
 /// front starts).
 fn rig() -> Arc<Rig> {
     let manual = ManualClock::new();
@@ -69,7 +70,6 @@ fn rig() -> Arc<Rig> {
     let scratch = tempfile::tempdir().unwrap();
     let mut store = storage_engine::Store::new(mem.clone(), mem.clone(), scratch.path().to_path_buf());
     store.t.pack_bytes = PACK;
-    store.t.slot_wait = STORE_WAIT;
     store.clock = manual.clone() as Arc<dyn Clock>;
     let progress = Arc::clone(&store.progress);
     let cs = ChunkStore::new(store, metadata::refs::options()).unwrap();
@@ -152,6 +152,7 @@ fn create(fs: &SliceFsFilesystem, name: &str, flags: i32) -> (u64, u64) {
 /// One write request as the FUSE job does it: the throttle with no lock, then
 /// the attempts, each one under the commit gate.
 fn request_write(fs: &SliceFsFilesystem, fh: u64, offset: u64, data: &[u8], flags: i32) -> WriteResult {
+    let _hand_back = HandBack::enter(Some(STORE_WAIT));
     let admit = fs.throttle_write();
     h::handle_write_retrying(fs, || {
         let _op = fs.gate_shared();
@@ -188,6 +189,8 @@ impl Disk {
             .map(|h| {
                 let (r, stop) = (Arc::clone(rig), Arc::clone(&stop));
                 thread::spawn(move || {
+                    // A put that finds no free slot gives up quickly.
+                    let _hand_back = HandBack::enter(Some(STORE_WAIT));
                     let mut n = 0;
                     while !stop.load(Ordering::SeqCst) {
                         // An error is a busy store: the loop looks at `stop` and goes on.
@@ -263,10 +266,11 @@ fn finish(rig: &Rig, (done, h): Script) {
 }
 
 /// Fill the open pack with small objects while both upload slots wait: the
-/// put that fills it finds no free slot and gives a busy error after the
-/// slot wait (on the clock). Then the next put of the writer also needs a
+/// put that fills it finds no free slot and gives a busy error after
+/// `STORE_WAIT`, its hand-back (on the clock). Then the next put of the writer also needs a
 /// slot: the store stays busy for it.
 fn fill_open_pack(r: &Rig, seed: u64) {
+    let _hand_back = HandBack::enter(Some(STORE_WAIT));
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     for i in 0u64.. {
         let obj: Vec<u8> = (0..4096)
@@ -471,7 +475,7 @@ fn write_until_parked(r: &Rig, park: &RetryPark, fh: u64, tx: &mpsc::Sender<(usi
 fn a_parked_write_waits_while_real_uploads_end() {
     let _dog = watchdog();
     let r = rig();
-    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &r.fs).unwrap();
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &r.fs).unwrap().with_slot_yield(Some(STORE_WAIT));
     let (ino, fh) = create(&r.fs, "parked", 0);
     let (tx, rx) = mpsc::channel();
     let disk = Disk::hold(&r, 2);

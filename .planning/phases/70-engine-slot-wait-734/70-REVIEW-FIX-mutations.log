@@ -1,0 +1,298 @@
+# 70-REVIEW-FIX: mutation check of the review fixes (70-REVIEW.md).
+# Each break is applied to committed code with `git apply`, the named test runs,
+# and the break is undone with `git apply -R`. The tree is clean after each one.
+# A RED-FIRST block is the test of a fix run on the code before that fix.
+
+## M-WR02: the dead guard 'if fl.events == seen' is put back in slot_turn (expected: equivalent, all wake tests green)
+# base: 63c92c4d
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 229b8b81..61d1c48a 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2378,6 +2378,7 @@ impl Writer {
+         let limit = self.store.t.slot_stall;
+         let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
+         let from = *w.yield_from.get_or_insert(now);
++        let seen = fl.events; // MUT-WR02: the guard put back
+         if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
+             drop(fl);
+             drop(scope.take());
+@@ -2407,7 +2408,9 @@ impl Writer {
+         }
+         // `fl` is held from the checks above to this wait, so no event is
+         // lost here (see the doc of this function).
+-        drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
++        if fl.events == seen {
++            drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
++        }
+         Ok(())
+     }
+ 
+$ cargo test -p storage-engine --test upload_slots
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+exit: 0
+RESULT M-WR02: green
+# undone: git apply -R; git status --short -- crates docs: ''
+# M-WR02 note: WR-02 removes a guard that was always true. The mutant that puts it back is equivalent, so no test can turn red; the run shows that all 30 tests of the binary (the wake tests too) stay green with and without it.
+
+## M-WR01a: check_tuning does not refuse slot_stall 0 -> a_stall_limit_of_zero_is_a_bad_tuning_and_a_long_one_is_not
+# base: fa450795
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 242290e6..b13ac7fe 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -1951,9 +1951,7 @@ impl Writer {
+         if t.index_keys_max == 0 {
+             return Err(Error::BadInput("index_keys_max is 0: a branch open could read no delta of the store index".into()));
+         }
+-        if t.slot_stall.is_zero() {
+-            return Err(Error::BadInput("slot_stall is 0: each put that waits for a free upload slot would give Busy at once".into()));
+-        }
++        // M-WR01a: no check of slot_stall 0
+         if t.max_object > Tuning::MAX_OBJECT_LIMIT {
+             return Err(Error::BadInput(format!(
+                 "max_object {} is above the limit {}",
+$ cargo test -p storage-engine --test seal -- --exact a_stall_limit_of_zero_is_a_bad_tuning_and_a_long_one_is_not
+test a_stall_limit_of_zero_is_a_bad_tuning_and_a_long_one_is_not ... FAILED
+thread 'a_stall_limit_of_zero_is_a_bad_tuning_and_a_long_one_is_not' (95564339) panicked at crates/storage-engine/tests/seal.rs:1090:18:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 30 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p storage-engine --test seal`
+exit: 101
+RESULT M-WR01a: red
+# undone: git apply -R; git status --short -- crates docs: ''
+
+## M-WR01b: start_in does not check slot_stall -> a_mount_refuses_a_slot_stall_of_the_program_that_breaks_the_pool_bound
+# base: fa450795
+diff --git a/crates/slicefs/src/mount.rs b/crates/slicefs/src/mount.rs
+index 8d96af85..7506a52d 100644
+--- a/crates/slicefs/src/mount.rs
++++ b/crates/slicefs/src/mount.rs
+@@ -1121,7 +1121,7 @@ pub(crate) fn start_in<A: MountServices>(
+     // stores of this mount get, before anything is read or written. A value
+     // that the program set in its `Tuning` stays in `open_store`, so the
+     // bound of the request pool is checked here, once for each root.
+-    crate::config::check_slot_stall(app.slot_stall())?;
++    // M-WR01b: no check at the start of a mount
+     // `--tar`, `--read-only` and `--follow-interval`: the flag mix is checked
+     // before the store is read. The command line refuses the same mixes
+     // (clap); these guards are for a caller of the library. `--tar` mounts
+$ cargo test -p slicefs --lib -- --exact mount::tests::a_mount_refuses_a_slot_stall_of_the_program_that_breaks_the_pool_bound
+test mount::tests::a_mount_refuses_a_slot_stall_of_the_program_that_breaks_the_pool_bound ... FAILED
+thread 'mount::tests::a_mount_refuses_a_slot_stall_of_the_program_that_breaks_the_pool_bound' (95570438) panicked at crates/slicefs/src/mount.rs:3064:17:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 824 filtered out; finished in 1.39s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit: 101
+RESULT M-WR01b: red
+# undone: git apply -R; git status --short -- crates docs: ''
+
+## M-WR01c: check_slot_stall has no upper bound -> config and mount tests
+# base: fa450795
+diff --git a/crates/slicefs/src/config.rs b/crates/slicefs/src/config.rs
+index ef72d552..9f365d43 100644
+--- a/crates/slicefs/src/config.rs
++++ b/crates/slicefs/src/config.rs
+@@ -268,7 +268,7 @@ pub fn check_stall_limit(secs: u64) -> Result<u64, String> {
+ /// [`STALL_LIMIT_MAX`], the assert below holds. A seed or another command
+ /// with no pool does not use this check: it may keep a larger value.
+ pub fn check_slot_stall(d: Duration) -> Result<Duration, String> {
+-    if !d.is_zero() && d <= Duration::from_secs(STALL_LIMIT_MAX) {
++    if !d.is_zero() { // M-WR01c: no upper bound
+         return Ok(d);
+     }
+     Err(format!(
+$ cargo test -p slicefs --lib -- slot_stall
+test config::tests::the_slot_stall_of_a_mount_is_checked_against_the_pool_bound ... FAILED
+test mount::tests::a_mount_refuses_a_slot_stall_of_the_program_that_breaks_the_pool_bound ... FAILED
+thread 'config::tests::the_slot_stall_of_a_mount_is_checked_against_the_pool_bound' (95575502) panicked at crates/slicefs/src/config.rs:368:45:
+thread 'mount::tests::a_mount_refuses_a_slot_stall_of_the_program_that_breaks_the_pool_bound' (95575503) panicked at crates/slicefs/src/mount.rs:3064:17:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 823 filtered out; finished in 2.64s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit: 101
+RESULT M-WR01c: red
+# undone: git apply -R; git status --short -- crates docs: ''
+# Note for M-WR01a..c (the log lines above name only the line of the panic):
+# - seal.rs:1090 is `panic!("a stall limit of 0 gave {other:?}")`: the put with slot_stall 0 gave Ok.
+# - mount.rs:3064 is `panic!("a mount started with a slot_stall of {bad:?}")`: the start did not refuse.
+# - config.rs:368 is `check_slot_stall(bad).unwrap_err()`: a value above 66 s was accepted.
+
+## RED-FIRST IN-03: eng02_a_commit_that_finds_another_head_wakes_the_waiter on the code before the fix
+# base: fa450795 + the new test (commit_on returns LeaseLost at the 'another head' exit and does not set held.lost)
+$ cargo test -p storage-engine --test upload_slots -- --exact eng02_a_commit_that_finds_another_head_wakes_the_waiter
+test eng02_a_commit_that_finds_another_head_wakes_the_waiter ... FAILED
+
+thread 'eng02_a_commit_that_finds_another_head_wakes_the_waiter' (95586758) panicked at crates/storage-engine/tests/upload_slots.rs:959:9:
+the waiting put did not end at the lost lease that the commit found: no notify woke it (its slice lasts an hour)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 30 filtered out; finished in 20.03s
+
+exit: 101 (test failed)
+RESULT RED-FIRST IN-03: red (the commit gave LeaseLost; the put kept waiting)
+
+## M-IN03: commit_on gives LeaseLost at another head and does not set held.lost (the fix undone) -> eng02_a_commit_that_finds_another_head_wakes_the_waiter
+# base: 8af975dd
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index b532a5a1..5bec1639 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -3275,7 +3275,7 @@ impl Writer {
+             // The lease is lost, as at each other exit with `LeaseLost`: the
+             // drop of `held` (after the lock is let go, D-06) sets
+             // `Core::lost` and wakes the puts that wait for a slot.
+-            held.lost = true;
++            // M-IN03: held.lost is not set
+             return Err(Error::LeaseLost);
+         }
+         let mark = self.store.random()?;
+$ cargo test -p storage-engine --test upload_slots -- --exact eng02_a_commit_that_finds_another_head_wakes_the_waiter
+test eng02_a_commit_that_finds_another_head_wakes_the_waiter ... FAILED
+
+thread 'eng02_a_commit_that_finds_another_head_wakes_the_waiter' (95631745) panicked at crates/storage-engine/tests/upload_slots.rs:959:9:
+the waiting put did not end at the lost lease that the commit found: no notify woke it (its slice lasts an hour)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 30 filtered out; finished in 20.02s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit: 101
+RESULT M-IN03: red
+# undone: git apply -R; git status --short -- crates docs: ''
+
+## M-IN04: the old busy text for both exits (the fix undone) -> the_busy_text_tells_the_stall_from_the_hand_back, a_front_put_with_no_upload_end_gives_the_stall_text_at_the_stall_limit
+# base: 106e83ff
+diff --git a/crates/chunk-store/src/lib.rs b/crates/chunk-store/src/lib.rs
+index 2988b3b2..fb9d9614 100644
+--- a/crates/chunk-store/src/lib.rs
++++ b/crates/chunk-store/src/lib.rs
+@@ -71,10 +71,8 @@ pub type Result<T> = std::result::Result<T, Error>;
+ fn slot_busy(limit: Duration) -> Error {
+     mark_store_busy();
+     let secs = if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) };
+-    let msg = match storage_engine::HandBack::current() == Some(limit) {
+-        true => format!("the chunk store waited {secs} for a free upload slot of a pack"),
+-        false => format!("no pack upload of the store ended for {secs} (the upload slots stay full)"),
+-    };
++    // M-IN04: the old text for both exits
++    let msg = format!("the chunk store waited {secs} for a free upload slot of a pack");
+     Error::Io(io::Error::new(io::ErrorKind::TimedOut, StoreWaitTimeout(msg)))
+ }
+ 
+$ cargo test -p chunk-store --lib --test upload_slots -- the_busy_text a_front_put_with_no_upload_end
+test engine::tests::the_busy_text_tells_the_stall_from_the_hand_back ... FAILED
+
+thread 'engine::tests::the_busy_text_tells_the_stall_from_the_hand_back' (95642022) panicked at crates/chunk-store/src/engine.rs:1112:9:
+chunk store I/O: the chunk store waited 60 s for a free upload slot of a pack
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 90 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p chunk-store --lib`
+exit: 101
+RESULT M-IN04: red
+# undone: git apply -R; git status --short -- crates docs: ''
+
+## M-IN04-front: the same break, front test alone -> a_front_put_with_no_upload_end_gives_the_stall_text_at_the_stall_limit
+# base: 106e83ff
+diff --git a/crates/chunk-store/src/lib.rs b/crates/chunk-store/src/lib.rs
+index 2988b3b2..fb9d9614 100644
+--- a/crates/chunk-store/src/lib.rs
++++ b/crates/chunk-store/src/lib.rs
+@@ -71,10 +71,8 @@ pub type Result<T> = std::result::Result<T, Error>;
+ fn slot_busy(limit: Duration) -> Error {
+     mark_store_busy();
+     let secs = if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) };
+-    let msg = match storage_engine::HandBack::current() == Some(limit) {
+-        true => format!("the chunk store waited {secs} for a free upload slot of a pack"),
+-        false => format!("no pack upload of the store ended for {secs} (the upload slots stay full)"),
+-    };
++    // M-IN04: the old text for both exits
++    let msg = format!("the chunk store waited {secs} for a free upload slot of a pack");
+     Error::Io(io::Error::new(io::ErrorKind::TimedOut, StoreWaitTimeout(msg)))
+ }
+ 
+$ cargo test -p chunk-store --test upload_slots -- a_front_put_with_no_upload_end
+test a_front_put_with_no_upload_end_gives_the_stall_text_at_the_stall_limit ... FAILED
+
+thread 'a_front_put_with_no_upload_end_gives_the_stall_text_at_the_stall_limit' (95642336) panicked at crates/chunk-store/tests/upload_slots.rs:470:5:
+chunk store I/O: the chunk store waited 60 s for a free upload slot of a pack
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+exit: 101
+RESULT M-IN04-front: red
+# undone: git apply -R; git status --short -- crates docs: ''
+
+## M-IN04b: the hand-back exit gets the stall text -> store_busy_tests (the hand-back text of fill_to_the_cap)
+# base: 106e83ff
+diff --git a/crates/chunk-store/src/lib.rs b/crates/chunk-store/src/lib.rs
+index 2988b3b2..d42d254d 100644
+--- a/crates/chunk-store/src/lib.rs
++++ b/crates/chunk-store/src/lib.rs
+@@ -71,7 +71,7 @@ pub type Result<T> = std::result::Result<T, Error>;
+ fn slot_busy(limit: Duration) -> Error {
+     mark_store_busy();
+     let secs = if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) };
+-    let msg = match storage_engine::HandBack::current() == Some(limit) {
++    let msg = match false /* M-IN04b: the hand-back exit is not told */ {
+         true => format!("the chunk store waited {secs} for a free upload slot of a pack"),
+         false => format!("no pack upload of the store ended for {secs} (the upload slots stay full)"),
+     };
+$ cargo test -p slicefs-cli --test store_busy_tests
+test a_busy_manifest_page_put_of_a_symlink_leaves_no_entry ... FAILED
+test a_busy_manifest_page_put_installs_no_zero_digest ... FAILED
+test a_commit_that_meets_a_busy_store_keeps_the_busy_mark ... FAILED
+test a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again ... FAILED
+test a_commit_on_a_busy_store_waits_in_retry_busy_while_uploads_end has been running for over 60 seconds
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+
+exit: 101
+RESULT M-IN04b: red
+# undone: git apply -R; git status --short -- crates docs: ''
+
+## M-IN05a: set_closing sets the flag but does not wake the waiters -> sc2_close_wakes_a_waiting_put_and_returns
+# base: 10094427
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index b532a5a1..3d3b9048 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -1428,7 +1428,7 @@ impl Writer {
+     #[doc(hidden)]
+     pub fn set_closing(&self, on: bool) {
+         self.core.closing.store(on, Ordering::SeqCst);
+-        self.core.wake_slot_waiters();
++        // M-IN05a: no wake
+     }
+ 
+     /// The count of the events that can end a wait for a free upload slot
+$ cargo test -p chunk-store --test upload_slots -- --exact sc2_close_wakes_a_waiting_put_and_returns
+test sc2_close_wakes_a_waiting_put_and_returns ... FAILED
+
+thread 'sc2_close_wakes_a_waiting_put_and_returns' (95660661) panicked at crates/chunk-store/tests/upload_slots.rs:554:9:
+the waiting put did not end at close(): no notify woke it (its slice lasts an hour)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 20.02s
+
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+exit: 101
+RESULT M-IN05a: red
+# undone: git apply -R; git status --short -- crates docs: ''
+
+## M-IN05b: a waiter that sees the close flag gives LeaseLost, not Stopped -> sc2_close_wakes_a_waiting_put_and_returns
+# base: 10094427
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index b532a5a1..7921bc91 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2390,7 +2390,7 @@ impl Writer {
+             return Err(Error::LeaseLost);
+         }
+         if self.core.closing.load(Ordering::SeqCst) {
+-            return Err(Error::Stopped);
++            return Err(Error::LeaseLost); // M-IN05b: another error at close
+         }
+         if stall.observe(progress, now) {
+             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+$ cargo test -p chunk-store --test upload_slots -- --exact sc2_close_wakes_a_waiting_put_and_returns
+test sc2_close_wakes_a_waiting_put_and_returns ... FAILED
+
+thread 'sc2_close_wakes_a_waiting_put_and_returns' (95663120) panicked at crates/chunk-store/tests/upload_slots.rs:558:18:
+the put gave Err(Io(Custom { kind: Other, error: "the lease of the store is lost, so it writes no more; open the store again" })) at 0ns: close() must end it with the error of a stopped call
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+exit: 101
+RESULT M-IN05b: red
+# undone: git apply -R; git status --short -- crates docs: ''

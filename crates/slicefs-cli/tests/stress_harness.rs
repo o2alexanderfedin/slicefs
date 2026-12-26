@@ -64,8 +64,9 @@ const COMMIT_EVERY: Duration = Duration::from_millis(250);
 /// The virtual time of one op of a run on the manual clock (measured in plan
 /// 56-08). At 4 ms, `short_many_files` (160 ops, 640 ms) makes 2 commits in
 /// the run, and 1 s of a timed run is 250 ops. The longest manual run is
-/// `short_one_file` (600 ops, 2.4 s), 7.6 s below `Tuning::default().slot_wait`
-/// (10 s). A larger value adds commits to the counted runs, and each commit
+/// `short_one_file` (600 ops, 2.4 s), 7.6 s below `retry::SLOT_YIELD` (10 s,
+/// the hand-back of the park of a mount: the shortest end of a slot wait in
+/// a mount). A larger value adds commits to the counted runs, and each commit
 /// stops all workers, so the binary gets slower; below 3.125 ms,
 /// `short_many_files` makes fewer than 2 commits in the run.
 const OP_TIME: Duration = Duration::from_millis(4);
@@ -1431,12 +1432,13 @@ fn run(cfg: Config) -> Outcome {
         }
     });
     // No slice wait of the run reached its limit: each ended at its event
-    // (see the clock-wait table of plan 56-05).
+    // (see the clock-wait table of plan 56-05). The shortest end of a slot
+    // wait in a mount is the hand-back of its park (`SLOT_YIELD`).
     if let Some(t) = virtual_time {
-        let limit = storage_engine::Tuning::default().slot_wait;
+        let limit = slicefs_cli::retry::SLOT_YIELD;
         assert!(
             t < limit,
-            "seed={}: the virtual time of the run ({t:?}) reached the limit of a slot wait ({limit:?}); see the clock-wait table of plan 56-05",
+            "seed={}: the virtual time of the run ({t:?}) reached the hand-back of a slot wait in a mount (SLOT_YIELD, {limit:?}); see the clock-wait table of plan 56-05",
             cfg.seed
         );
     }

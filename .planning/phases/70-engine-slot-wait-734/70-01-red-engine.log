@@ -1,0 +1,42 @@
+# HEAD f34e7c59d359472c86b5dc9f58e52c2d04dbece2
+# changed vs 030a3894:
+#   crates/storage-engine/tests/upload_slots.rs
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 7 tests
+test sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress ... FAILED
+test sc1_case2_a_large_put_waits_through_ten_rounds_of_store_progress ... ok
+test sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress ... FAILED
+test sc1_case3_a_backpressure_put_waits_through_ten_rounds_of_store_progress ... ok
+test sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move ... FAILED
+test sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move ... ok
+test sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again ... ok
+
+failures:
+
+---- sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress stdout ----
+
+thread 'sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress' (88461330) panicked at crates/storage-engine/tests/upload_slots.rs:512:9:
+no Busy at the stall limit: the wait of case 2 has no limit
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress stdout ----
+
+thread 'sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress' (88462222) panicked at crates/storage-engine/tests/upload_slots.rs:512:9:
+no Busy at the stall limit: the wait of case 3 has no limit
+
+---- sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move stdout ----
+
+thread 'sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move' (88463077) panicked at crates/storage-engine/tests/upload_slots.rs:678:9:
+the waiting put did not end at the lost lease
+
+
+failures:
+    sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress
+    sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress
+    sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move
+
+test result: FAILED. 4 passed; 3 failed; 0 ignored; 0 measured; 2 filtered out; finished in 60.07s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`

@@ -254,10 +254,9 @@ pub struct Tuning {
     /// same time. `None` (the default): the number comes from
     /// `large_seal_bytes_in_flight` (see [`Tuning::large_slots`]). `Some(n)`:
     /// `n` slots, whatever the budget is; `Some(0)` is refused at the open of
-    /// a writer. A put of one more large object waits. With
-    /// `background_uploads` off, it gives `Busy` after `slot_wait`, as for
-    /// `seals_in_flight`; with it on, it waits with no limit (see
-    /// `background_uploads`). One slot holds one buffer of
+    /// a writer. A put of one more large object waits while uploads of the
+    /// store end, and gives `Busy` only at [`Tuning::slot_stall`] with no
+    /// upload end, as for `seals_in_flight`. One slot holds one buffer of
     /// at most `max_object + ENTRY + TAIL` bytes (`max_object + 102`), so the
     /// slots hold at most `large_slots() x (max_object + 102)` bytes of RAM.
     /// With `background_uploads` off, an upload runs on the thread of the put,
@@ -282,13 +281,11 @@ pub struct Tuning {
     /// `flush`, and so each commit, returns only when each sealed pack is
     /// durable, and gives the first error of such an upload; each put gives
     /// that error too until the flush. A put that finds the large slots full
-    /// waits until an upload ends, with no `slot_wait` limit: the upload
-    /// threads of the writer hold these slots, and each upload ends, well or
-    /// with an error (the put then uploads the failed pack again itself). So
-    /// no putting thread gets `Busy` from these uploads, also when many
-    /// threads put (the file writers of one chunk store). With the switch
-    /// off, a put also waits with no limit, for the upload that it runs
-    /// itself. The RAM bound does not change: a sealed
+    /// waits by the same rule as each other put: while uploads of the store
+    /// end, and `Busy` only at [`Tuning::slot_stall`] with no upload end.
+    /// The upload threads of the writer hold these slots, and each upload
+    /// ends, well or with an error (the put then uploads the failed pack
+    /// again itself). The RAM bound does not change: a sealed
     /// large pack holds its slot until it is durable, so these packs hold at
     /// most `large_slots() x (max_object + 102)` bytes. Off: the put
     /// uploads the pack itself, as a put that fills a pack of many objects
@@ -317,12 +314,15 @@ pub struct Tuning {
     /// backend: a test that makes `pack_bytes` small makes the small packs
     /// small too. It must hold an object of `small_object_max` with its table.
     pub small_pack_bytes: usize,
-    /// The most time that a put waits for a free upload slot (all
-    /// `seals_in_flight` slots are taken, or all large slots with
-    /// `background_uploads` off). After it the put gives
-    /// [`crate::Error::Busy`]; nothing is lost, and the caller can call again.
+    /// The stall limit of a put that waits for a free upload slot. The put
+    /// gives [`crate::Error::Busy`] only when no pack upload of the store
+    /// ends for this time. An upload of any writer of the store counts. So a
+    /// put on a slow disk or link waits while uploads end. Default 60 s, the
+    /// same as `mount.stall_limit` of slicefs. In a slicefs `App`, a store
+    /// takes `mount.stall_limit`, unless the program set another value here.
+    /// This value replaces the fixed wait of `slot_wait` of earlier releases.
     /// `flush` does not use it: it waits until its packs are durable.
-    pub slot_wait: Duration,
+    pub slot_stall: Duration,
     /// The zstd level of the stored objects. A level that zstd does not know
     /// makes each put fail with `BadInput`.
     pub zstd_level: i32,
@@ -429,7 +429,7 @@ impl Default for Tuning {
             small_object_max: 4 << 10,
             large_object_min: 1 << 20,
             small_pack_bytes: 8 << 20,
-            slot_wait: Duration::from_secs(10),
+            slot_stall: Duration::from_secs(60),
             zstd_level: 1,
             snapshot: crate::snapshot::SnapshotCfg::default(),
             pack_list: crate::pack_list::PackListCfg::default(),

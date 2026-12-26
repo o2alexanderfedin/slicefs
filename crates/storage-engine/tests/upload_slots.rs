@@ -1,0 +1,1441 @@
+//! The criterion tests of Phase 70 (#734): a put that waits for a free upload
+//! slot. A test with an ignore text was red on the phase base (`030a3894`)
+//! for the reason of the old rule; the plan that its ignore text names makes
+//! it green. A test with no ignore text is a guard: it passes on the base,
+//! and a later plan proves it with a mutation.
+//!
+//! The rig: two writers on one `Store` (one shared `Store::progress`). The
+//! upload slots of writer A are held in a test backend (`Turnstile`), and a
+//! put P of writer A waits for a slot. Writer B ends an upload when the test
+//! says so. Each test runs on a `ManualClock`; real time only bounds the
+//! events of other threads.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::{JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
+use storage::mem_shared::MemShared;
+use storage::{ErrorKind, PackName, SharedPacks, Space, StoreError, Values};
+use storage_engine::{BusySnapshot, Clock, Error, HandBack, InScope, ManualClock, ObjectId, Put, SlotWait, Store, Tuning, Writer};
+
+/// The default stall limit of the slot wait (`mount.stall_limit`, 60 s).
+const LIMIT: Duration = Duration::from_secs(60);
+/// The time between two upload ends of writer B: just below the stall limit.
+const ROUND: Duration = Duration::from_secs(59);
+/// The upload ends of writer B in a test with progress (590 s in all).
+const ROUNDS: u32 = 10;
+/// One step of the clock in a test of the exact stall limit.
+const STEP: Duration = Duration::from_secs(1);
+/// The real-time bound of a result of another thread.
+const EVENT: Duration = Duration::from_secs(20);
+/// The real time after which the watchdog of a test aborts the process.
+const DOG: Duration = Duration::from_secs(180);
+/// The size of an object of the case-1 rig (a pack of one object).
+const OBJECT: usize = 1500;
+/// The size of a large object of the case-2 rig (a large pack of its own).
+const LARGE: usize = 9000;
+
+/// Bytes that do not compress.
+fn noise(n: u64, len: usize) -> Vec<u8> {
+    let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// Waits (real time, at most 5 s) until `cond` is true; else the test fails
+/// with `what`.
+fn until(what: &dyn Fn() -> String, mut cond: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !cond() {
+        assert!(Instant::now() < end, "{}", what());
+        // real time: event poll: the held-writes count of the test backend, or a slot wait on the clock
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// A real-time watchdog: the process aborts when the test has not dropped the
+/// returned sender after `limit`. A call that waits for a held upload does
+/// not return until the test lets the upload go, so the watchdog turns a hang
+/// into a failure.
+fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
+    let (tx, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // real time: watchdog: a hang guard, not a check of how long a call takes
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
+            std::process::abort();
+        }
+    });
+    tx
+}
+
+/// A store clock for a test: it passes each call to a `ManualClock`, and keeps
+/// each time that each thread read.
+struct Spy {
+    clock: Arc<ManualClock>,
+    reads: Mutex<std::collections::HashMap<ThreadId, Vec<Duration>>>,
+    sliced: Mutex<std::collections::HashSet<ThreadId>>,
+    /// When on, `slice` records the wait on the `ManualClock` and then gives
+    /// `left` itself, as `SystemClock` does: one condvar wait blocks for the
+    /// whole time that is left, unless a notify wakes it.
+    whole: bool,
+}
+
+impl Spy {
+    fn new(clock: Arc<ManualClock>, whole: bool) -> Arc<Spy> {
+        Arc::new(Spy { clock, reads: Default::default(), sliced: Default::default(), whole })
+    }
+
+    /// The first time at or after `t` that `id` read, if there is one.
+    fn first_read_from(&self, id: ThreadId, t: Duration) -> Option<Duration> {
+        self.reads.lock().unwrap().get(&id)?.iter().copied().find(|r| *r >= t)
+    }
+
+    /// True when `id` has waited in slices.
+    fn has_sliced(&self, id: ThreadId) -> bool {
+        self.sliced.lock().unwrap().contains(&id)
+    }
+}
+
+impl Clock for Spy {
+    fn now(&self) -> Duration {
+        let t = self.clock.now();
+        self.reads.lock().unwrap().entry(std::thread::current().id()).or_default().push(t);
+        t
+    }
+
+    fn sleep(&self, d: Duration) {
+        self.clock.sleep(d);
+    }
+
+    fn slice(&self, left: Duration, s: InScope) -> Duration {
+        let got = self.clock.slice(left, s);
+        // Mark only after the clock has the record of the wait: a test that
+        // sees the mark moves the clock at once.
+        self.sliced.lock().unwrap().insert(std::thread::current().id());
+        if self.whole { left } else { got }
+    }
+
+    fn wait_ends(&self, s: InScope) {
+        self.clock.wait_ends(s);
+    }
+
+    fn track(&self, name: &str) -> Option<Box<dyn storage_engine::LoopTrack>> {
+        self.clock.track(name)
+    }
+}
+
+/// The state of a [`Turnstile`].
+#[derive(Default)]
+struct Gate {
+    /// The pack writes still to hold: each write that arrives takes one.
+    arm: usize,
+    /// The writes that are held now.
+    held: usize,
+    /// Held writes that may go on (see `release_one`).
+    go: usize,
+    /// Held writes that may fail (see `fail_one`).
+    fail: usize,
+    /// The held writes that have ended (ok or with an error).
+    ended: u64,
+    /// When set, no write is held: each held write goes on.
+    open: bool,
+    /// When set, the next write on an upload thread of a writer
+    /// (`slicefs-upload`) panics (see `panic_next_upload`).
+    panic_upload: bool,
+    /// The next snapshot write (`snap_write`, for example the pack list of
+    /// a commit) is held (see `hold_next_snap`).
+    snap_arm: bool,
+    /// A snapshot write is held now.
+    snap_held: bool,
+    /// The held snapshot write may go on (see `release_snap`).
+    snap_go: bool,
+}
+
+/// A backend that holds the next `n` pack writes after `hold_next(n)`, on any
+/// thread (an upload thread or the thread of a put), and passes every other
+/// write at once. Its waits are std condvar events, never the clock.
+struct Turnstile {
+    m: Arc<MemShared>,
+    st: Mutex<Gate>,
+    cv: Condvar,
+}
+
+impl Turnstile {
+    fn new(m: &Arc<MemShared>) -> Arc<Turnstile> {
+        Arc::new(Turnstile { m: m.clone(), st: Mutex::new(Gate::default()), cv: Condvar::new() })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Gate> {
+        self.st.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds the next `n` pack writes that arrive.
+    fn hold_next(&self, n: usize) {
+        self.lock().arm += n;
+    }
+
+    /// The writes that are held now.
+    fn held(&self) -> usize {
+        self.lock().held
+    }
+
+    /// Waits until `n` writes are held.
+    fn wait_held(&self, n: usize) {
+        until(&|| format!("held writes: {}, wanted {n}", self.held()), || self.held() == n);
+    }
+
+    /// Exactly one held write goes on; this returns when that write has
+    /// ended.
+    fn release_one(&self) {
+        self.let_one(false);
+    }
+
+    /// Exactly one held write fails with an error that is not unclear
+    /// (`NoSpace`), so the engine does not try it again on the clock; it
+    /// stores nothing. This returns when that write has ended.
+    fn fail_one(&self) {
+        self.let_one(true);
+    }
+
+    fn let_one(&self, fail: bool) {
+        let mut g = self.lock();
+        assert!(g.held > 0, "no write is held");
+        let target = g.ended + 1;
+        match fail {
+            true => g.fail += 1,
+            false => g.go += 1,
+        }
+        self.cv.notify_all();
+        while g.ended < target {
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Ends the hold: each held write goes on, and no later write is held.
+    fn open(&self) {
+        let mut g = self.lock();
+        g.open = true;
+        g.arm = 0;
+        drop(g);
+        self.cv.notify_all();
+    }
+
+    /// The next pack write on an upload thread of a writer panics, as a
+    /// backend client that panics.
+    fn panic_next_upload(&self) {
+        self.lock().panic_upload = true;
+    }
+
+    /// Holds the next snapshot write that arrives.
+    fn hold_next_snap(&self) {
+        self.lock().snap_arm = true;
+    }
+
+    /// Waits until a snapshot write is held.
+    fn wait_snap_held(&self) {
+        until(&|| "no snapshot write is held".to_string(), || self.lock().snap_held);
+    }
+
+    /// The held snapshot write goes on.
+    fn release_snap(&self) {
+        self.lock().snap_go = true;
+        self.cv.notify_all();
+    }
+}
+
+impl SharedPacks for Turnstile {
+    fn max_pack(&self) -> u64 {
+        self.m.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        let mut g = self.lock();
+        if g.panic_upload && std::thread::current().name() == Some("slicefs-upload") {
+            g.panic_upload = false;
+            drop(g);
+            panic!("the turnstile panics this upload");
+        }
+        if g.open || g.arm == 0 {
+            drop(g);
+            return self.m.write(name, data);
+        }
+        g.arm -= 1;
+        g.held += 1;
+        self.cv.notify_all();
+        let fail = loop {
+            if g.open {
+                break false;
+            }
+            if g.fail > 0 {
+                g.fail -= 1;
+                break true;
+            }
+            if g.go > 0 {
+                g.go -= 1;
+                break false;
+            }
+            g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+        };
+        g.held -= 1;
+        drop(g);
+        let r = match fail {
+            true => Err(StoreError::with(ErrorKind::NoSpace, "write", "the turnstile fails this write")),
+            false => self.m.write(name, data),
+        };
+        self.lock().ended += 1;
+        self.cv.notify_all();
+        r
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        SharedPacks::remove(&*self.m, names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.each(f)
+    }
+    fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+        let mut g = self.lock();
+        if g.snap_arm && !g.open {
+            g.snap_arm = false;
+            g.snap_held = true;
+            self.cv.notify_all();
+            while !g.snap_go && !g.open {
+                g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+            }
+            g.snap_held = false;
+            g.snap_go = false;
+        }
+        drop(g);
+        self.m.snap_write(name, from)
+    }
+    fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.m.snap_read(name, off, buf)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.m.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+        self.m.snap_remove(names)
+    }
+}
+
+/// The values of the store (`MemShared`), with a seam to forge the record of
+/// a branch. It keeps the last record that a swap wrote in `Space::Branch`.
+/// When armed with a record, the next swap in `Space::Branch` writes that
+/// record (not the new one) and gives an `Io` error: the writer does not
+/// know the result of its swap, and it reads the record again at its next
+/// call (`Held::unsure`).
+struct Forge {
+    m: Arc<MemShared>,
+    last: Mutex<Option<Vec<u8>>>,
+    armed: Mutex<Option<Vec<u8>>>,
+}
+
+impl Forge {
+    fn new(m: &Arc<MemShared>) -> Arc<Forge> {
+        Arc::new(Forge { m: m.clone(), last: Mutex::default(), armed: Mutex::default() })
+    }
+
+    /// The last record that a swap wrote in `Space::Branch`.
+    fn last_branch_record(&self) -> Vec<u8> {
+        self.last.lock().unwrap().clone().expect("no branch record was written")
+    }
+
+    /// The next swap in `Space::Branch` writes `record` and gives an error.
+    fn arm(&self, record: Vec<u8>) {
+        *self.armed.lock().unwrap() = Some(record);
+    }
+}
+
+impl Values for Forge {
+    fn get(&self, space: Space, key: &str) -> storage::Result<Option<(Vec<u8>, storage::Version)>> {
+        self.m.get(space, key)
+    }
+    fn swap(&self, space: Space, key: &str, expected: Option<&storage::Version>, new: &[u8]) -> storage::Result<storage::Version> {
+        if space == Space::Branch
+            && let Some(record) = self.armed.lock().unwrap().take()
+        {
+            self.m.swap(space, key, expected, &record)?;
+            return Err(StoreError::with(ErrorKind::Io, "swap", "the forge rig wrote another record"));
+        }
+        let v = self.m.swap(space, key, expected, new)?;
+        if space == Space::Branch {
+            *self.last.lock().unwrap() = Some(new.to_vec());
+        }
+        Ok(v)
+    }
+    fn remove(&self, space: Space, key: &str) -> storage::Result<()> {
+        Values::remove(&*self.m, space, key)
+    }
+    fn remove_if(&self, space: Space, key: &str, version: &storage::Version) -> storage::Result<()> {
+        self.m.remove_if(space, key, version)
+    }
+    fn list(&self, space: Space, prefix: &str, after: Option<&str>, limit: usize) -> storage::Result<Vec<(String, u64)>> {
+        self.m.list(space, prefix, after, limit)
+    }
+}
+
+/// The result of a put on its own thread, and the time of the clock when it
+/// returned.
+type Got = (Result<ObjectId, Error>, Duration);
+
+/// A put P that runs on its own thread.
+struct Pending {
+    rx: mpsc::Receiver<Got>,
+    id: ThreadId,
+}
+
+impl Pending {
+    /// The result, if P has returned.
+    fn now(&self) -> Option<Got> {
+        self.rx.try_recv().ok()
+    }
+
+    /// The result, when P returns within `EVENT` of real time.
+    fn wait(&self) -> Option<Got> {
+        // real time: watchdog: the bound of the result of the put on its own thread; a put that does not return fails the test
+        self.rx.recv_timeout(EVENT).ok()
+    }
+}
+
+/// Two writers on one `Store` (one shared `Store::progress`), on a
+/// [`Turnstile`] and a [`Spy`] clock.
+struct Two {
+    gate: Arc<Turnstile>,
+    manual: Arc<ManualClock>,
+    spy: Arc<Spy>,
+    s: Store,
+    a: Arc<Writer>,
+    b: Arc<Writer>,
+    /// The objects that the helper threads of writer A put.
+    filled: Vec<Vec<u8>>,
+    fillers: Vec<JoinHandle<Vec<Result<ObjectId, Error>>>>,
+}
+
+impl Two {
+    fn new(t: Tuning) -> Two {
+        Two::with_spy(t, false)
+    }
+
+    /// [`Two::new`] with the `whole` switch of the [`Spy`] (see `Spy::whole`).
+    fn with_spy(t: Tuning, whole: bool) -> Two {
+        let m = Arc::new(MemShared::new());
+        Two::with_parts(t, whole, &m, m.clone())
+    }
+
+    /// [`Two::with_spy`] with the values of the store in a [`Forge`].
+    fn with_forge(t: Tuning, whole: bool) -> (Two, Arc<Forge>) {
+        let m = Arc::new(MemShared::new());
+        let forge = Forge::new(&m);
+        (Two::with_parts(t, whole, &m, forge.clone()), forge)
+    }
+
+    fn with_parts(t: Tuning, whole: bool, m: &Arc<MemShared>, values: Arc<dyn Values>) -> Two {
+        let gate = Turnstile::new(m);
+        let mut s = Store::new(gate.clone(), values, std::env::temp_dir());
+        s.t = t;
+        let manual = ManualClock::new();
+        let spy = Spy::new(manual.clone(), whole);
+        s.clock = spy.clone();
+        let a = Arc::new(Writer::open_branch(&s, "a", &mut |_, _| Ok(())).unwrap());
+        let b = Arc::new(Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap());
+        Two { gate, manual, spy, s, a, b, filled: Vec::new(), fillers: Vec::new() }
+    }
+
+    /// Case 1 of `store_in`: a full pack of many objects (here one object
+    /// each), uploaded on the thread of the put.
+    fn case1() -> Two {
+        Two::new(Tuning { pack_objects: 1, seals_in_flight: 2, ..Tuning::default() })
+    }
+
+    /// Case 2 of `store_in`: a large object (a pack of its own) with
+    /// background uploads: the upload threads of writer A hold its two large
+    /// slots. The large class starts at 8 KiB, above the default
+    /// `small_object_max` (4 KiB), so the objects of writer B (1500 bytes)
+    /// stay small.
+    fn case2() -> Two {
+        Two::new(Tuning {
+            pack_objects: 1,
+            seals_in_flight: 2,
+            large_object_min: 8 << 10,
+            large_seals_in_flight: Some(2),
+            background_uploads: true,
+            ..Tuning::default()
+        })
+    }
+
+    /// Case 3 of `store_in`: the rig of case 1, and writer A waits for slots
+    /// (`Writer::wait_for_slots`, a seed).
+    fn case3() -> Two {
+        let r = Two::case1();
+        r.a.wait_for_slots();
+        r
+    }
+
+    /// Puts `data` on writer A on a new thread named `name`, one after the
+    /// other; the thread gives the results.
+    fn spawn_puts(&self, name: &str, data: Vec<Vec<u8>>) -> JoinHandle<Vec<Result<ObjectId, Error>>> {
+        let a = self.a.clone();
+        std::thread::Builder::new().name(name.to_string()).spawn(move || data.iter().map(|d| a.put(d)).collect()).unwrap()
+    }
+
+    /// Fills the two slots of writer A with held uploads (case 1: each put
+    /// after the first seals a pack, and its upload holds the thread of the
+    /// put).
+    fn fill_a(&mut self) {
+        self.gate.hold_next(2);
+        let data: Vec<Vec<u8>> = (1..=3).map(|n| noise(n, OBJECT)).collect();
+        self.fillers.push(self.spawn_puts("held-1", data[..2].to_vec()));
+        self.gate.wait_held(1);
+        self.fillers.push(self.spawn_puts("held-2", data[2..].to_vec()));
+        self.gate.wait_held(2);
+        self.filled = data;
+    }
+
+    /// Fills the two large slots of writer A with held uploads (case 2: each
+    /// large put returns, and an upload thread of the writer holds the
+    /// upload).
+    fn fill_large(&mut self) {
+        self.gate.hold_next(2);
+        let data: Vec<Vec<u8>> = (1..=2).map(|n| noise(n, LARGE)).collect();
+        for d in &data {
+            self.a.put(d).unwrap();
+        }
+        self.gate.wait_held(2);
+        self.filled = data;
+    }
+
+    /// Starts P: a put of `data` on writer A, on its own thread.
+    fn put_a(&self, data: &[u8]) -> Pending {
+        self.put_a_in(data, &[])
+    }
+
+    /// [`Two::put_a`] inside the hand-back scopes `hands` on the thread of P
+    /// (the first one is the outer scope).
+    fn put_a_in(&self, data: &[u8], hands: &[Option<Duration>]) -> Pending {
+        let (tx, rx) = mpsc::channel();
+        let (a, manual, data, hands) = (self.a.clone(), self.manual.clone(), data.to_vec(), hands.to_vec());
+        let h = std::thread::Builder::new()
+            .name("p".to_string())
+            .spawn(move || {
+                let got = in_scopes(&hands, || a.put(&data));
+                tx.send((got, manual.now())).ok();
+            })
+            .unwrap();
+        Pending { rx, id: h.thread().id() }
+    }
+
+    /// Waits until P waits for a slot. With `on_clock`, also until P has
+    /// started its wait on the clock (a slice), so the clock does not move
+    /// before P reads its start.
+    fn wait_turn(&self, p: &Pending, on_clock: bool) {
+        until(&|| "the put does not wait for a slot".to_string(), || self.a.slot_waits() >= 1);
+        if on_clock {
+            until(&|| "the put does not wait on the clock".to_string(), || self.spy.has_sliced(p.id));
+        }
+    }
+
+    /// A tracked loop of the clock that ends one upload of writer B at
+    /// `start + ROUND * k` for k in 1..=ROUNDS: B puts one object and flushes,
+    /// so its pack passes the turnstile (no hold is armed then) and
+    /// `Store::progress` moves.
+    fn rounds_b(&self, start: Duration) -> JoinHandle<()> {
+        let (manual, b, progress) = (self.manual.clone(), self.b.clone(), self.s.progress.clone());
+        let (ready_tx, ready) = mpsc::channel();
+        let h = std::thread::Builder::new()
+            .name("the rounds of writer B".to_string())
+            .spawn(move || {
+                let _track = manual.track("the rounds of writer B");
+                ready_tx.send(()).ok();
+                for k in 1..=ROUNDS {
+                    let at = start + ROUND * k;
+                    let now = manual.now();
+                    if at > now {
+                        manual.sleep(at - now);
+                    }
+                    let before = progress.load(std::sync::atomic::Ordering::Acquire);
+                    b.put(&noise(100 + u64::from(k), OBJECT)).unwrap();
+                    b.flush().unwrap();
+                    let after = progress.load(std::sync::atomic::Ordering::Acquire);
+                    assert!(after > before, "round {k} of writer B ended no upload");
+                }
+            })
+            .unwrap();
+        // real time: watchdog: the script thread has its track before the clock moves
+        ready.recv_timeout(EVENT).expect("the rounds of writer B have their track on the clock");
+        h
+    }
+
+    /// Joins the helper threads of writer A, and gives their results.
+    fn fillers_done(&mut self) -> Vec<Result<ObjectId, Error>> {
+        self.fillers.drain(..).flat_map(|h| h.join().unwrap()).collect()
+    }
+
+    /// After the holds ended: each object of writer A reads back after a
+    /// flush. Exactly `failed` puts of the helper threads gave the error of a
+    /// failed upload.
+    fn reads_back(&mut self, more: &[Vec<u8>], failed: usize) {
+        self.gate.open();
+        let errors: Vec<Error> = self.fillers_done().into_iter().filter_map(Result::err).collect();
+        assert_eq!(errors.len(), failed, "the errors of the helper puts: {errors:?}");
+        for e in &errors {
+            assert!(matches!(e, Error::Store(se) if se.kind == ErrorKind::NoSpace), "{e:?}");
+        }
+        self.a.flush().unwrap();
+        for d in self.filled.iter().chain(more) {
+            assert_eq!(&self.a.get(&storage_engine::object_id(d)).unwrap(), d);
+        }
+    }
+}
+
+impl Drop for Two {
+    /// The drop guard of the holds: also when a test fails, each held write
+    /// goes on, so no thread of the test stays blocked.
+    fn drop(&mut self) {
+        self.gate.open();
+    }
+}
+
+/// Runs `f` inside the hand-back scopes `hands` (the first one is the outer
+/// scope).
+fn in_scopes<T>(hands: &[Option<Duration>], f: impl FnOnce() -> T) -> T {
+    match hands.split_first() {
+        None => f(),
+        Some((d, inner)) => {
+            let _scope = HandBack::enter(*d);
+            in_scopes(inner, f)
+        }
+    }
+}
+
+/// SC1 with progress: P waits while writer B ends an upload every 59 s for 10
+/// rounds (590 s). P gets no `Busy`; when the holds end, P gives Ok.
+fn ten_rounds(r: &mut Two, p: &Pending, data: &[u8], case: u32) {
+    let start = r.manual.now();
+    let script = r.rounds_b(start);
+    for k in 1..=ROUNDS {
+        r.manual.advance(ROUND);
+        if let Some((got, at)) = p.now() {
+            panic!("case {case}: the put gave {got:?} at {at:?} (round {k}) while writer B ended an upload every {ROUND:?}");
+        }
+    }
+    script.join().expect("the rounds of writer B");
+    r.gate.open();
+    let Some((got, at)) = p.wait() else {
+        panic!("case {case}: the put did not return after the held uploads ended");
+    };
+    let id = got.unwrap_or_else(|e| panic!("case {case}: the put gave {e:?} at {at:?} while writer B ended an upload every {ROUND:?}"));
+    assert!(at >= start + ROUND * ROUNDS, "case {case}: the put returned at {at:?}, before the last round");
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot::default(), "case {case}: a busy source counted");
+    r.reads_back(&[data.to_vec()], 0);
+}
+
+/// SC1 with no progress: no upload ends from the first wait turn of P. The
+/// clock moves in steps of 1 s to `start + LIMIT + 1 s`. P gives `Busy` with
+/// the stall limit, it read the clock at the limit, and one `Busy` counts
+/// once. Then the holds end and a new put of the same object works.
+fn stall(r: &mut Two, p: &Pending, data: &[u8], case: u32) {
+    let start = r.manual.now();
+    for _ in 0..(LIMIT + STEP).as_secs() {
+        r.manual.advance(STEP);
+    }
+    let Some((got, at)) = p.wait() else {
+        panic!("no Busy at the stall limit: the wait of case {case} has no limit");
+    };
+    assert!(
+        matches!(got, Err(Error::Busy(d)) if d == LIMIT),
+        "case {case}: the put gave {got:?} at {at:?}; it must give Busy({LIMIT:?}) at the stall limit"
+    );
+    assert_eq!(
+        r.spy.first_read_from(p.id, start + LIMIT),
+        Some(start + LIMIT),
+        "case {case}: the put did not read the clock at the stall limit"
+    );
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
+    r.gate.open();
+    let id = r.a.put(data).unwrap();
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.reads_back(&[data.to_vec()], 0);
+}
+
+// ── SC1, case 1: a full pack of many objects ─────────────────────────────────
+
+#[test]
+fn sc1_case1_a_put_waits_through_ten_rounds_of_store_progress() {
+    let _dog = watchdog("sc1_case1_a_put_waits_through_ten_rounds_of_store_progress", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(10, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    ten_rounds(&mut r, &p, &data, 1);
+    // SC4: the engine default (no scope) has no hand-back.
+    assert_eq!(r.a.slot_yields(), 0, "a put with no hand-back scope handed back");
+}
+
+#[test]
+fn sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress() {
+    let _dog = watchdog("sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(11, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    stall(&mut r, &p, &data, 1);
+}
+
+// ── SC1, case 2: a large object with background uploads ──────────────────────
+
+/// A guard: on the base the wait of case 2 has no limit, so P waits through
+/// the ten rounds.
+#[test]
+fn sc1_case2_a_large_put_waits_through_ten_rounds_of_store_progress() {
+    let _dog = watchdog("sc1_case2_a_large_put_waits_through_ten_rounds_of_store_progress", DOG);
+    let mut r = Two::case2();
+    r.fill_large();
+    let data = noise(20, LARGE);
+    let p = r.put_a(&data);
+    // The base waits off the clock in case 2: there is no slice to wait for.
+    r.wait_turn(&p, false);
+    ten_rounds(&mut r, &p, &data, 2);
+    assert_eq!(r.a.slot_yields(), 0, "a put with no hand-back scope handed back");
+}
+
+#[test]
+fn sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress() {
+    let _dog = watchdog("sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress", DOG);
+    let mut r = Two::case2();
+    r.fill_large();
+    let data = noise(21, LARGE);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    stall(&mut r, &p, &data, 2);
+}
+
+// ── SC1, case 3: a writer that waits for slots (backpressure) ────────────────
+
+/// A guard: on the base the wait of case 3 has no limit, so P waits through
+/// the ten rounds.
+#[test]
+fn sc1_case3_a_backpressure_put_waits_through_ten_rounds_of_store_progress() {
+    let _dog = watchdog("sc1_case3_a_backpressure_put_waits_through_ten_rounds_of_store_progress", DOG);
+    let mut r = Two::case3();
+    r.fill_a();
+    let data = noise(30, OBJECT);
+    let p = r.put_a(&data);
+    // The base waits off the clock in case 3: there is no slice to wait for.
+    r.wait_turn(&p, false);
+    ten_rounds(&mut r, &p, &data, 3);
+    assert_eq!(r.a.slot_yields(), 0, "a put with no hand-back scope handed back");
+}
+
+#[test]
+fn sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress() {
+    let _dog = watchdog("sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress", DOG);
+    let mut r = Two::case3();
+    r.fill_a();
+    let data = noise(31, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    stall(&mut r, &p, &data, 3);
+}
+
+// ── SC2: the wakes of a waiting put (case-1 rig, the clock does not move) ────
+
+/// A guard: an upload end wakes the waiting put, which takes the free slot.
+/// The rig is the one of the notify tests (D-05): a clock whose slices last
+/// until a wake, a stall limit of 1 h and a wake cap of 1 h. So only the
+/// notify of the upload end can end the wait in time.
+#[test]
+fn sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move() {
+    let _dog = watchdog("sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move", DOG);
+    let mut r = Two::with_spy(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: Duration::from_secs(3600), ..Tuning::default() }, true);
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    r.fill_a();
+    let data = noise(40, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    r.gate.release_one();
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the upload end");
+    };
+    let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?}"));
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.reads_back(std::slice::from_ref(&data), 0);
+}
+
+/// A guard: an upload failure wakes the waiting put; it takes the failed
+/// pack and uploads it again on its own thread (no hold is armed then), and
+/// then puts its object. The rig is the one of the notify tests (D-05), so
+/// only the notify of the failed upload can end the wait in time.
+#[test]
+fn sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again() {
+    let _dog = watchdog("sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again", DOG);
+    let mut r = notify_rig();
+    r.fill_a();
+    let data = noise(41, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    let before = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
+    r.gate.fail_one();
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the upload failure");
+    };
+    let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?}"));
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    let after = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
+    // The failed upload, the upload again of its pack and the upload of the
+    // pack that the put of P sealed.
+    assert!(after >= before + 3, "progress went from {before} to {after}");
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    // The helper put whose upload failed gives the error.
+    r.reads_back(std::slice::from_ref(&data), 1);
+}
+
+/// Another writer takes branch "a" of writer A by force (as the
+/// `--force-takeover` open of another process). Writer A sees it at its
+/// next call that reads the lease (`renew`, `hold`, a commit).
+fn take_a(r: &Two) -> Writer {
+    let take = storage_engine::Take { force: true, ..storage_engine::Take::plain() };
+    Writer::open_branch_with(&r.s, "a", &mut |_, _| Ok(()), &take).unwrap()
+}
+
+/// The rig of the notify tests of ENG-02 (D-05): the case-1 rig on a clock
+/// whose slices last until a wake (the `Spy` with `whole` on), with a stall
+/// limit of 1 h and a wake cap of 1 h. A waiter that gets no notify sleeps
+/// for an hour, so the event bound of the test fails at once.
+fn notify_rig() -> Two {
+    let r = Two::with_spy(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: Duration::from_secs(3600), ..Tuning::default() }, true);
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    r
+}
+
+#[test]
+fn sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move() {
+    let _dog = watchdog("sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(42, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    let events = r.a.slot_events();
+    // Another writer takes branch "a" by force; the renewal of writer A then
+    // finds that its lease is lost.
+    let other = take_a(&r);
+    assert!(matches!(r.a.renew(), Err(Error::LeaseLost)));
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the lost lease");
+    };
+    assert!(matches!(got, Err(Error::LeaseLost)), "the put gave {got:?} at {at:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    assert_eq!(r.a.slot_events(), events + 1, "the lost lease did not move the event count once");
+    r.gate.open();
+    r.fillers_done();
+    drop(other);
+}
+
+/// D-05: a lost lease adds 1 to the event count of the slot wait once, also
+/// with no waiter. A second call that meets the lost lease adds nothing.
+#[test]
+fn eng02_a_lost_lease_moves_the_event_count() {
+    let _dog = watchdog("eng02_a_lost_lease_moves_the_event_count", DOG);
+    let r = Two::case1();
+    let events = r.a.slot_events();
+    let other = take_a(&r);
+    assert_eq!(r.a.slot_events(), events, "the take-over alone moved the event count of writer A");
+    assert!(matches!(r.a.renew(), Err(Error::LeaseLost)));
+    assert_eq!(r.a.slot_events(), events + 1, "the lost lease did not move the event count once");
+    assert!(matches!(r.a.renew(), Err(Error::LeaseLost)));
+    assert_eq!(r.a.slot_events(), events + 1, "a second call that met the lost lease moved the event count");
+    drop(other);
+}
+
+/// D-05, D-06: the lost lease wakes the waiting put by its notify. The rig
+/// sleeps for an hour with no notify (see `notify_rig`); here the put ends
+/// with `LeaseLost` within the event bound, with no move of the clock.
+#[test]
+fn eng02_a_lost_lease_wakes_the_waiter_by_its_notify() {
+    let _dog = watchdog("eng02_a_lost_lease_wakes_the_waiter_by_its_notify", DOG);
+    let mut r = notify_rig();
+    r.fill_a();
+    let p = r.put_a(&noise(43, OBJECT));
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    let other = take_a(&r);
+    assert!(matches!(r.a.renew(), Err(Error::LeaseLost)));
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the lost lease: no notify woke it (its slice lasts an hour)");
+    };
+    assert!(matches!(got, Err(Error::LeaseLost)), "the put gave {got:?} at {at:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    r.gate.open();
+    r.fillers_done();
+    drop(other);
+}
+
+/// D-06: a call other than `renew` that meets the lost lease under `held`
+/// wakes the waiting put too. Here `Writer::hold` of a tag: its swap of the
+/// lease finds the record of the other writer. It does not wait for the
+/// held uploads. The rig is the one of the notify test, so only the notify
+/// can end the wait in time.
+#[test]
+fn eng02_a_lost_lease_seen_by_another_call_wakes_the_waiter() {
+    let _dog = watchdog("eng02_a_lost_lease_seen_by_another_call_wakes_the_waiter", DOG);
+    let mut r = notify_rig();
+    // A tag of writer B, made before any hold is armed.
+    let root = r.b.put(&noise(44, OBJECT)).unwrap();
+    r.b.publish("t", root, 0, b"").unwrap();
+    r.fill_a();
+    let p = r.put_a(&noise(45, OBJECT));
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    let events = r.a.slot_events();
+    let other = take_a(&r);
+    assert!(matches!(r.a.hold("t"), Err(Error::LeaseLost)), "the hold did not meet the lost lease");
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the lost lease that a hold met");
+    };
+    assert!(matches!(got, Err(Error::LeaseLost)), "the put gave {got:?} at {at:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    assert_eq!(r.a.slot_events(), events + 1, "the lost lease did not move the event count once");
+    r.gate.open();
+    r.fillers_done();
+    drop(other);
+}
+
+// ── ENG-02: the close flag and the event count (Plan 70-05) ──────────────────
+
+/// IN-03 of the Phase 70 review: a commit that finds another head under
+/// the lease of its writer gives `LeaseLost`, and it wakes a put that waits
+/// for a slot, as each other exit at a lost lease does (D-06). The rig is
+/// the one of the notify tests, so only the notify can end the wait in time.
+///
+/// The commit C of writer A reads the head (commit two) and is held in the
+/// write of its pack list. Then the slots of A fill, and P waits. A renewal
+/// of A writes the record of commit one (its lease, an older head) and
+/// gets an error, so A does not know the result. C then reads the record
+/// again, finds the older head, and gives `LeaseLost`.
+#[test]
+fn eng02_a_commit_that_finds_another_head_wakes_the_waiter() {
+    let _dog = watchdog("eng02_a_commit_that_finds_another_head_wakes_the_waiter", DOG);
+    let (mut r, forge) = Two::with_forge(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: Duration::from_secs(3600), ..Tuning::default() }, true);
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    let one = r.a.put(&noise(70, OBJECT)).unwrap();
+    r.a.commit(one, 0, b"one").unwrap();
+    let first = forge.last_branch_record();
+    let two = r.a.put(&noise(71, OBJECT)).unwrap();
+    r.a.commit(two, 0, b"two").unwrap();
+    let three = r.a.put(&noise(72, OBJECT)).unwrap();
+    r.gate.hold_next_snap();
+    let (tx, committed) = mpsc::channel();
+    let a = r.a.clone();
+    let c = std::thread::Builder::new().name("commit".to_string()).spawn(move || tx.send(a.commit(three, 0, b"three")).ok()).unwrap();
+    r.gate.wait_snap_held();
+    r.fill_a();
+    let p = r.put_a(&noise(73, OBJECT));
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    forge.arm(first);
+    let renewed = r.a.renew();
+    assert!(matches!(renewed, Err(Error::Store(ref e)) if e.kind == ErrorKind::Io), "the renewal gave {renewed:?}");
+    assert!(p.now().is_none(), "the put ended before the commit");
+    r.gate.release_snap();
+    // real time: watchdog: the bound of the result of the commit on its own thread
+    let got = committed.recv_timeout(EVENT).expect("the commit did not return");
+    assert!(matches!(got, Err(Error::LeaseLost)), "the commit gave {got:?}");
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the lost lease that the commit found: no notify woke it (its slice lasts an hour)");
+    };
+    assert!(matches!(got, Err(Error::LeaseLost)), "the put gave {got:?} at {at:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    r.gate.open();
+    r.fillers_done();
+    c.join().unwrap();
+}
+
+/// D-07: the close flag wakes the waiting put by its notify (the rig of
+/// `notify_rig`: with no notify it sleeps for an hour). The put ends with
+/// `Stopped` within the event bound, with no move of the clock. When the
+/// flag is cleared, the writer works again.
+#[test]
+fn eng02_a_close_flag_wakes_the_waiter_by_its_notify() {
+    let _dog = watchdog("eng02_a_close_flag_wakes_the_waiter_by_its_notify", DOG);
+    let mut r = Two::with_spy(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: Duration::from_secs(3600), ..Tuning::default() }, true);
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    r.fill_a();
+    let p = r.put_a(&noise(60, OBJECT));
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    r.a.set_closing(true);
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the close flag: no notify woke it (its slice lasts an hour)");
+    };
+    assert!(matches!(got, Err(Error::Stopped)), "the put gave {got:?} at {at:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    r.a.set_closing(false);
+    r.reads_back(&[], 0);
+}
+
+/// D-07 and the Deferred rule: `flush` does not read the close flag. With the
+/// flag set and two held uploads, a flush on another thread waits; when the
+/// hold ends, it gives Ok and each object reads back.
+#[test]
+fn eng02_flush_does_not_read_the_close_flag() {
+    let _dog = watchdog("eng02_flush_does_not_read_the_close_flag", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    r.a.set_closing(true);
+    let (tx, rx) = mpsc::channel();
+    let a = r.a.clone();
+    let flusher = std::thread::Builder::new().name("flush".to_string()).spawn(move || tx.send(a.flush()).ok()).unwrap();
+    until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() >= 1 || flusher.is_finished());
+    r.gate.open();
+    // real time: watchdog: the bound of the result of the flush on its own thread; a flush that does not return fails the test
+    let got = rx.recv_timeout(EVENT).expect("the flush did not return after the held uploads ended");
+    assert!(got.is_ok(), "the flush gave {got:?} with the close flag set: flush must not read it");
+    flusher.join().unwrap();
+    r.reads_back(&[], 0);
+}
+
+/// D-05: an upload end with Ok and an upload end with an error each add 1 to
+/// the event count.
+#[test]
+fn eng02_an_upload_end_moves_the_event_count() {
+    let _dog = watchdog("eng02_an_upload_end_moves_the_event_count", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let events = r.a.slot_events();
+    r.gate.release_one();
+    until(&|| format!("the upload end with Ok did not move the event count: {} from {events}", r.a.slot_events()), || r.a.slot_events() == events + 1);
+    r.gate.fail_one();
+    until(&|| format!("the upload end with an error did not move the event count: {} from {events}", r.a.slot_events()), || r.a.slot_events() == events + 2);
+    // The helper put whose upload failed gives the error.
+    r.reads_back(&[], 1);
+}
+
+/// D-05: a panicked upload (a background upload of a large pack whose write
+/// panics) adds 1 to the event count. The next flush gives the error of the
+/// upload, and the flush after it uploads the pack again.
+#[test]
+fn eng02_a_panicked_upload_moves_the_event_count() {
+    let _dog = watchdog("eng02_a_panicked_upload_moves_the_event_count", DOG);
+    let r = Two::case2();
+    let events = r.a.slot_events();
+    r.gate.panic_next_upload();
+    let data = noise(61, LARGE);
+    r.a.put(&data).unwrap();
+    until(&|| format!("the panicked upload did not move the event count: {} from {events}", r.a.slot_events()), || r.a.slot_events() == events + 1);
+    assert!(r.a.flush().is_err(), "the flush did not give the error of the panicked upload");
+    r.a.flush().unwrap();
+    assert_eq!(r.a.get(&storage_engine::object_id(&data)).unwrap(), data);
+}
+
+/// D-05: each change of the close flag adds 1 to the event count.
+#[test]
+fn eng02_a_change_of_the_close_flag_moves_the_event_count() {
+    let r = Two::case1();
+    let events = r.a.slot_events();
+    r.a.set_closing(true);
+    assert_eq!(r.a.slot_events(), events + 1, "setting the close flag did not move the event count");
+    r.a.set_closing(false);
+    assert_eq!(r.a.slot_events(), events + 2, "clearing the close flag did not move the event count");
+}
+
+/// SC3, D-09: a put that waits for a slot holds no lock that a renewal
+/// needs. The rig is the one of the notify tests: the slice of the waiter
+/// lasts until a wake, up to an hour. So a lock that the waiter keeps across
+/// its slice blocks the renewal for an hour, and the event bound fails. Here
+/// the renewal on another thread gives Ok at once, the put still waits, and
+/// it gives Ok when the hold ends.
+#[test]
+fn sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot() {
+    let _dog = watchdog("sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot", DOG);
+    let mut r = Two::with_spy(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: Duration::from_secs(3600), ..Tuning::default() }, true);
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    r.fill_a();
+    let data = noise(62, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    let (tx, rx) = mpsc::channel();
+    let a = r.a.clone();
+    let renewal = std::thread::Builder::new().name("renew".to_string()).spawn(move || tx.send(a.renew()).ok()).unwrap();
+    // real time: watchdog: the bound of the renewal on its own thread; a renewal that waits behind the put fails the test
+    let got = rx.recv_timeout(EVENT).expect("the renewal did not return while a put waited for a slot: the put holds a lock that the renewal needs");
+    assert!(got.is_ok(), "the renewal gave {got:?}");
+    renewal.join().unwrap();
+    if let Some((got, at)) = p.now() {
+        panic!("the put gave {got:?} at {at:?} with no event");
+    }
+    r.gate.open();
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end after the held uploads ended");
+    };
+    let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?}"));
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.reads_back(&[data], 0);
+}
+
+// ── ENG-03: the hand-back of a caller with a park ────────────────────────────
+
+/// The hand-back of the scope of P in the ENG-03 tests.
+const HAND_BACK: Duration = Duration::from_secs(5);
+
+/// A put in a hand-back scope of 5 s (case 1, no progress) gives
+/// `Busy(5 s)` at exactly 5 s after its first wait turn: it read the clock
+/// at that time, and the hand-back counts once on `busy.slot_wait` and once
+/// on `slot_yields`. After the holds end, a new put of the object works.
+#[test]
+fn eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back() {
+    let _dog = watchdog("eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(20, OBJECT);
+    let p = r.put_a_in(&data, &[Some(HAND_BACK)]);
+    r.wait_turn(&p, true);
+    let start = r.manual.now();
+    for _ in 0..(HAND_BACK + STEP).as_secs() {
+        r.manual.advance(STEP);
+    }
+    let Some((got, at)) = p.wait() else {
+        panic!("the put did not hand back at {HAND_BACK:?}");
+    };
+    assert!(
+        matches!(got, Err(Error::Busy(d)) if d == HAND_BACK),
+        "the put gave {got:?} at {at:?}; it must give Busy({HAND_BACK:?}) at the hand-back"
+    );
+    assert_eq!(r.spy.first_read_from(p.id, start + HAND_BACK), Some(start + HAND_BACK), "the put did not read the clock at the hand-back");
+    assert_eq!(r.a.slot_yields(), 1, "the hand-back did not count on slot_yields");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
+    r.gate.open();
+    let id = r.a.put(&data).unwrap();
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.reads_back(&[data], 0);
+}
+
+/// A scope of `None` inside a scope of 5 s has no hand-back: the put waits
+/// past 5 s (it reads the clock at 6 s and has not returned), and gives Ok
+/// when the holds end. No hand-back counts.
+#[test]
+fn eng03_a_scope_of_none_inside_a_scope_has_no_hand_back() {
+    let _dog = watchdog("eng03_a_scope_of_none_inside_a_scope_has_no_hand_back", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(21, OBJECT);
+    let p = r.put_a_in(&data, &[Some(HAND_BACK), None]);
+    r.wait_turn(&p, true);
+    let start = r.manual.now();
+    let past = start + HAND_BACK + STEP;
+    for _ in 0..(HAND_BACK + STEP).as_secs() {
+        r.manual.advance(STEP);
+    }
+    until(&|| format!("the put did not read the clock at {past:?}"), || r.spy.first_read_from(p.id, past).is_some());
+    if let Some((got, at)) = p.now() {
+        panic!("the put gave {got:?} at {at:?}: a scope of None has no hand-back");
+    }
+    r.gate.open();
+    let Some((got, at)) = p.wait() else {
+        panic!("the put did not return after the held uploads ended");
+    };
+    let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?} with no hand-back"));
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    assert_eq!(r.a.slot_yields(), 0, "a put with no hand-back counted on slot_yields");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot::default(), "a busy source counted");
+    r.reads_back(&[data], 0);
+}
+
+// ── The rules of the one wait turn (Plan 70-03) ──────────────────────────────
+
+/// D-01: the stall and a hand-back of the same length end at the same turn;
+/// the stall is checked first, so the tie goes to the stall. The put gives
+/// `Busy(LIMIT)` at exactly the limit, and no hand-back counts.
+#[test]
+fn eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall() {
+    let _dog = watchdog("eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(50, OBJECT);
+    let p = r.put_a_in(&data, &[Some(LIMIT)]);
+    r.wait_turn(&p, true);
+    stall(&mut r, &p, &data, 1);
+    assert_eq!(r.a.slot_yields(), 0, "the tie went to the hand-back");
+}
+
+/// D-04: the slot wait does not read the stop flag. A stop of the store
+/// (the own part, as at the end of a mount) does not end it; an upload end
+/// does, with no move of the clock, and the put gives Ok (not `Stopped`).
+#[test]
+fn eng01_the_slot_wait_does_not_end_at_the_stop_flag() {
+    let _dog = watchdog("eng01_the_slot_wait_does_not_end_at_the_stop_flag", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    r.s.stop.stop_own();
+    let data = noise(51, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    if let Some((got, at)) = p.now() {
+        panic!("the put gave {got:?} at {at:?}: the stop flag must not end the slot wait");
+    }
+    r.gate.release_one();
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the upload end");
+    };
+    let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?}: the stop flag must not end the slot wait"));
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.reads_back(std::slice::from_ref(&data), 0);
+}
+
+/// D-03: each slice of the wait blocks at most the wake cap of the writer.
+/// The store clock gives the whole time that is left (as the system clock
+/// does), the stall limit is 1 h and the cap is 1 ms: the put looks again
+/// many times with no event and no move of the clock. No real slice of 1 s
+/// runs. Then an upload ends and the put gives Ok.
+#[test]
+fn eng01_a_slot_wait_looks_again_at_the_wake_cap_of_the_writer() {
+    let _dog = watchdog("eng01_a_slot_wait_looks_again_at_the_wake_cap_of_the_writer", DOG);
+    let mut r = Two::with_spy(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: Duration::from_secs(3600), ..Tuning::default() }, true);
+    r.a.set_slot_wake(Duration::from_millis(1));
+    r.fill_a();
+    let data = noise(52, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    let turns = r.a.slot_waits();
+    until(&|| format!("the put did not look again at the wake cap: {} turns from {turns}", r.a.slot_waits()), || r.a.slot_waits() >= turns + 2);
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    if let Some((got, at)) = p.now() {
+        panic!("the put gave {got:?} at {at:?} with no event");
+    }
+    r.gate.release_one();
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the upload end");
+    };
+    let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?}"));
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.reads_back(std::slice::from_ref(&data), 0);
+}
+
+/// D-03: the default wake cap of a writer is 1 s (`chunk_store::sync::WAKE`).
+#[test]
+fn eng01_the_default_wake_cap_is_one_second() {
+    let r = Two::case1();
+    assert_eq!(r.a.slot_wake(), Duration::from_secs(1));
+}
+
+/// The hand-back of the ENG-03 tests of cases 2 and 3 (the `SLOT_YIELD` of a
+/// mount).
+const YIELD: Duration = Duration::from_secs(10);
+
+/// ENG-03 in one case: P waits in a hand-back scope of 10 s with no progress.
+/// It gives `Busy(10 s)` at exactly 10 s after its first wait turn, and the
+/// hand-back counts once on `slot_yields` and once on `busy.slot_wait`.
+fn hands_back(mut r: Two, data: &[u8], case: u32) {
+    let p = r.put_a_in(data, &[Some(YIELD)]);
+    r.wait_turn(&p, true);
+    let start = r.manual.now();
+    for _ in 0..(YIELD + STEP).as_secs() {
+        r.manual.advance(STEP);
+    }
+    let Some((got, at)) = p.wait() else {
+        panic!("case {case}: the put did not hand back at {YIELD:?}");
+    };
+    assert!(matches!(got, Err(Error::Busy(d)) if d == YIELD), "case {case}: the put gave {got:?} at {at:?}; it must give Busy({YIELD:?})");
+    assert_eq!(r.spy.first_read_from(p.id, start + YIELD), Some(start + YIELD), "case {case}: the put did not read the clock at the hand-back");
+    assert_eq!(r.a.slot_yields(), 1, "case {case}: the hand-back did not count on slot_yields");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() }, "case {case}");
+    r.gate.open();
+    let id = r.a.put(data).unwrap();
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.reads_back(&[data.to_vec()], 0);
+}
+
+/// ENG-03 / SC4: a large put (case 2) and a backpressure put (case 3) hand
+/// back in a scope, as a put of case 1 does.
+#[test]
+fn eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope() {
+    let _dog = watchdog("eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope", DOG);
+    let mut r = Two::case2();
+    r.fill_large();
+    hands_back(r, &noise(53, LARGE), 2);
+    let mut r = Two::case3();
+    r.fill_a();
+    hands_back(r, &noise(54, OBJECT), 3);
+}
+
+/// Deferred (Phase 71/73): `flush` keeps its wait with no limit. Writer A
+/// has two held uploads and an open pack; its flush waits for a slot while
+/// the clock goes to three stall limits with no progress. When the holds
+/// end, the flush gives Ok and each object reads back.
+#[test]
+fn eng01_a_flush_waits_past_the_stall_limit_for_its_uploads() {
+    let _dog = watchdog("eng01_a_flush_waits_past_the_stall_limit_for_its_uploads", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let (tx, rx) = mpsc::channel();
+    let (a, manual) = (r.a.clone(), r.manual.clone());
+    assert_eq!(r.a.slot_waits(), 0);
+    let flusher = std::thread::Builder::new()
+        .name("flush".to_string())
+        .spawn(move || {
+            let got = a.flush();
+            tx.send((got, manual.now())).ok();
+        })
+        .unwrap();
+    // The flush is at its wait for a slot before the clock moves.
+    until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() >= 1);
+    // Three stall limits pass from the start, and from the first read of the
+    // clock by the flush if it reads it (its wait reads no clock, but a wait
+    // on the stall turn does, and maybe late).
+    let (fid, start) = (flusher.thread().id(), r.manual.now());
+    while r.manual.now() < r.spy.first_read_from(fid, start).unwrap_or(start) + 3 * LIMIT {
+        r.manual.advance(STEP);
+    }
+    if let Ok((got, at)) = rx.try_recv() {
+        panic!("the flush gave {got:?} at {at:?}: it must wait for its uploads with no limit");
+    }
+    r.gate.open();
+    // real time: watchdog: the bound of the result of the flush on its own thread; a flush that does not return fails the test
+    let (got, at) = rx.recv_timeout(EVENT).expect("the flush did not return after the held uploads ended");
+    got.unwrap_or_else(|e| panic!("the flush gave {e:?} at {at:?}"));
+    flusher.join().unwrap();
+    r.reads_back(&[], 0);
+}
+
+// ── ENG-02: the put with no wait and the wait for an event (Plan 70-06) ──────
+
+/// The count of compressor takes of the codecs of the store, so of the
+/// compressions of objects up to 1 MiB.
+fn compressions(r: &Two) -> u64 {
+    let c = r.s.codecs.stats().compress;
+    c.hits + c.misses
+}
+
+/// D-08, RESEARCH Pitfall 4: `try_put` of a large object with the large
+/// slots full gives `NoSlot { large: true }` and changes nothing: the object
+/// is not in the store (also after the holds end and a flush), the event
+/// count and the slot waits did not move, and a later put stores it in one
+/// new large pack.
+#[test]
+fn eng02_try_put_gives_no_slot_and_changes_nothing() {
+    let _dog = watchdog("eng02_try_put_gives_no_slot_and_changes_nothing", DOG);
+    let mut r = Two::case2();
+    r.fill_large();
+    let data = noise(70, LARGE);
+    let id = storage_engine::object_id(&data);
+    let (events, waits) = (r.a.slot_events(), r.a.slot_waits());
+    assert_eq!(r.a.try_put(&data).unwrap(), Put::NoSlot { large: true });
+    assert!(matches!(r.a.get(&id), Err(Error::Missing(_))), "the object of the try is in the store");
+    assert_eq!(r.a.slot_events(), events, "the try moved the event count");
+    assert_eq!(r.a.slot_waits(), waits, "the try waited for a slot");
+    r.gate.open();
+    r.a.flush().unwrap();
+    assert!(matches!(r.a.get(&id), Err(Error::Missing(_))), "the object of the try is in the store after a flush");
+    let packs = r.gate.m.pack_count();
+    assert_eq!(r.a.put(&data).unwrap(), id);
+    r.a.flush().unwrap();
+    assert_eq!(r.gate.m.pack_count(), packs + 1, "the later put did not store the object in one new large pack");
+    r.reads_back(&[data], 0);
+}
+
+/// D-08, RESEARCH Pitfall 4: the try of a large object finds the large slots
+/// full before it compresses. The object compresses; a put of it after the
+/// holds end takes a compressor, so the count is a true test.
+#[test]
+fn eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression() {
+    let _dog = watchdog("eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression", DOG);
+    let mut r = Two::case2();
+    r.fill_large();
+    let data: Vec<u8> = (0..LARGE).map(|i| (i % 7) as u8).collect();
+    let before = compressions(&r);
+    assert_eq!(r.a.try_put(&data).unwrap(), Put::NoSlot { large: true });
+    assert_eq!(compressions(&r), before, "the try compressed the object before it found the large slots full");
+    r.gate.open();
+    r.a.flush().unwrap();
+    let before = compressions(&r);
+    let id = r.a.put(&data).unwrap();
+    assert!(compressions(&r) > before, "a put of the object does not compress it: the count does not test the rule");
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.reads_back(&[data], 0);
+}
+
+/// D-08: `try_put` of an object that is not large gives `NoSlot { large:
+/// false }` where a put waits: the open pack is full and both slots of the
+/// packs of many objects hold uploads (case 1). Nothing is stored.
+#[test]
+fn eng02_try_put_of_a_small_object_gives_no_slot_where_a_put_waits() {
+    let _dog = watchdog("eng02_try_put_of_a_small_object_gives_no_slot_where_a_put_waits", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(71, OBJECT);
+    let id = storage_engine::object_id(&data);
+    let waits = r.a.slot_waits();
+    assert_eq!(r.a.try_put(&data).unwrap(), Put::NoSlot { large: false });
+    assert_eq!(r.a.slot_waits(), waits, "the try waited for a slot");
+    assert!(matches!(r.a.get(&id), Err(Error::Missing(_))), "the object of the try is in the store");
+    r.gate.open();
+    r.fillers_done();
+    r.a.flush().unwrap();
+    assert!(matches!(r.a.get(&id), Err(Error::Missing(_))), "the object of the try is in the store after a flush");
+    r.reads_back(&[], 0);
+}
+
+/// D-05, D-08: `wait_slot_event` returns at once when the event count moved
+/// since `seen`, also when the slots of its kind stay full. Here the large
+/// slots hold uploads; an upload of a pack of many objects of the same writer
+/// ends (an event that frees no large slot). The rig is the one of the
+/// notify tests (a slice lasts until a wake, up to an hour), so a wait that
+/// does not see the event does not return in time. The clock does not move.
+#[test]
+fn eng02_wait_slot_event_returns_at_once_after_an_event_since_seen() {
+    let _dog = watchdog("eng02_wait_slot_event_returns_at_once_after_an_event_since_seen", DOG);
+    let mut r = Two::with_spy(
+        Tuning {
+            pack_objects: 1,
+            seals_in_flight: 2,
+            large_object_min: 8 << 10,
+            large_seals_in_flight: Some(2),
+            background_uploads: true,
+            slot_stall: Duration::from_secs(3600),
+            ..Tuning::default()
+        },
+        true,
+    );
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    r.fill_large();
+    let seen = r.a.slot_events();
+    // The second put seals the first object in a pack of its own kind and
+    // uploads it on this thread (no hold is armed then).
+    for n in 0..2 {
+        r.a.put(&noise(72 + n, OBJECT)).unwrap();
+    }
+    assert!(r.a.slot_events() > seen, "the upload of the pack of many objects did not move the event count");
+    let t = r.manual.now();
+    let (tx, rx) = mpsc::channel();
+    let a = r.a.clone();
+    let waiter = std::thread::Builder::new()
+        .name("wait".to_string())
+        .spawn(move || {
+            let mut w = SlotWait::default();
+            tx.send(a.wait_slot_event(seen, true, &mut w)).ok();
+        })
+        .unwrap();
+    // real time: watchdog: the bound of the result of the wait on its own thread; a wait that does not see the event fails the test
+    let got = rx.recv_timeout(EVENT).expect("wait_slot_event did not return after an event since seen (the large slots stay full)");
+    assert!(got.is_ok(), "the wait gave {got:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    waiter.join().unwrap();
+    r.reads_back(&[], 0);
+}

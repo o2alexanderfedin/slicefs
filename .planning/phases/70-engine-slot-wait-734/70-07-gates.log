@@ -1,0 +1,659 @@
+# 70-07 final gate, HEAD 594fc5f0315a07808de89a8a1ca645a0c3be3178, 2026-12-26T13:06:10Z
+$ scripts/time-inventory.sh --gate
+hit	bench	benchmarks/index-bench/src/layouts.rs:511	bench	pass	let t = Instant::now();
+hit	bench	benchmarks/index-bench/src/layouts.rs:518	bench	pass	let ns = t.elapsed().as_nanos() as f64;
+hit	bench	benchmarks/index-bench/src/main.rs:189	bench	time	let t = Instant::now();
+hit	bench	benchmarks/index-bench/src/main.rs:200	bench	time	(t.elapsed().as_nanos() as f64 / n, (s.reads.load(Relaxed) - reads) as f64 / n)
+hit	bench	benchmarks/index-bench/src/main.rs:213	bench	run	let t = Instant::now();
+hit	bench	benchmarks/index-bench/src/main.rs:221	bench	run	let build_ms = t.elapsed().as_millis() as u64;
+hit	bench	benchmarks/index-bench/src/sharded.rs:104	bench	build	let t = Instant::now();
+hit	bench	benchmarks/index-bench/src/sharded.rs:117	bench	build	let ms = t.elapsed().as_millis() as u64;
+hit	bench	benchmarks/index-bench/src/sharded.rs:152	bench	ns_pass	let t = Instant::now();
+hit	bench	benchmarks/index-bench/src/sharded.rs:159	bench	ns_pass	t.elapsed().as_nanos() as f64 / ids.len() as f64
+hit	bench	benchmarks/index-bench/src/sharded.rs:207	bench	full_merge	let t = Instant::now();
+hit	bench	benchmarks/index-bench/src/sharded.rs:209	bench	full_merge	let ms_f64 = t.elapsed().as_secs_f64() * 1000.0;
+hit	bench	benchmarks/index-bench/src/store.rs:345	bench	read	let t = Instant::now();
+hit	bench	benchmarks/index-bench/src/store.rs:376	bench	read	let ms = t.elapsed().as_secs_f64() * 1000.0;
+hit	bench	benchmarks/index-bench/src/store.rs:457	bench	merge_begin	let t = Instant::now();
+hit	bench	benchmarks/index-bench/src/store.rs:461	bench	merge_begin	self.merge_start = Some((before, t.elapsed().as_secs_f64() * 1000.0));
+hit	bench	benchmarks/index-bench/src/store.rs:471	bench	merge_end	let t = Instant::now();
+hit	bench	benchmarks/index-bench/src/store.rs:478	bench	merge_end	let after_ms = t.elapsed().as_secs_f64() * 1000.0;
+hit	bench	benchmarks/prolly-bench/src/main.rs:309	bench	seed	let t = Instant::now();
+hit	bench	benchmarks/prolly-bench/src/main.rs:311	bench	seed	let secs = t.elapsed().as_secs_f64();
+hit	bench	benchmarks/prolly-bench/src/main.rs:485	bench	ms	t.elapsed().as_secs_f64() * 1e3
+hit	bench	benchmarks/prolly-bench/src/replay.rs:33	bench	measure	let t = Instant::now();
+hit	bench	benchmarks/prolly-bench/src/replay.rs:59	bench	time	let t = Instant::now();
+hit	bench	benchmarks/prolly-bench/src/whole.rs:375	bench	commit	let t = Instant::now();
+hit	bench	benchmarks/prolly-bench/src/whole.rs:378	bench	commit	let t2 = Instant::now();
+hit	out-of-scope	crates/chunk-store/src/engine.rs:836	out-of-scope	sync	let start = std::time::Instant::now();
+hit	out-of-scope	crates/chunk-store/src/engine.rs:842	out-of-scope	sync	crate::log(&format!("sync of {bytes} bytes took {} ms{how}", start.elapsed().as_millis()));
+hit	out-of-scope	crates/chunk-store/src/file.rs:2111	out-of-scope	window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot	std::thread::sleep(Duration::from_millis(2));
+hit	out-of-scope	crates/chunk-store/src/file.rs:2133	out-of-scope	window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot	std::thread::sleep(Duration::from_millis(2));
+hit	out-of-scope	crates/chunk-store/src/file.rs:2139	out-of-scope	window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot	std::thread::sleep(Duration::from_millis(2));
+hit	out-of-scope	crates/chunk-store/src/file.rs:2173	out-of-scope	wait_for	std::thread::sleep(std::time::Duration::from_millis(2));
+hit	out-of-scope	crates/chunk-store/src/file.rs:2494	out-of-scope	wait	let got = self.rx.recv_timeout(EVENT).ok();
+hit	out-of-scope	crates/chunk-store/src/lib.rs:197	out-of-scope	log	let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+hit	prod	crates/chunk-store/src/sync.rs:703	primitive	wait_for	let r = self.0.wait_for(&mut guard.g, timeout);
+hit	prod	crates/chunk-store/src/sync.rs:782	clock	wait_on	self.0 .1.wait_for(&mut d, scope.slice(left));
+hit	prod	crates/chunk-store/src/sync.rs:829	clock	wait_on_until	self.0 .1.wait_for(&mut d, scope.slice(left).min(WAKE));
+hit	out-of-scope	crates/chunk-store/src/sync.rs:879	out-of-scope	wait_on_ends_at_the_limit_of_the_clock	let r = rx.recv_timeout(Duration::from_secs(5)).expect("the wait ends when the clock passes its limit");
+hit	out-of-scope	crates/chunk-store/src/sync.rs:884	out-of-scope	wait_on_ends_at_the_limit_of_the_clock	assert!(w.wait_timeout(Duration::from_secs(1)), "wait_timeout sees done");
+hit	out-of-scope	crates/chunk-store/src/sync.rs:885	out-of-scope	wait_on_ends_at_the_limit_of_the_clock	assert!(!SyncWait::default().wait_timeout(Duration::ZERO), "a zero limit with no done is false");
+hit	out-of-scope	crates/chunk-store/src/sync.rs:922	out-of-scope	wait_on_until_ends_when_done	let r = rx.recv_timeout(Duration::from_secs(5)).expect("the wait ends when the sync ends");
+hit	out-of-scope	crates/chunk-store/src/sync.rs:942	out-of-scope	wait_on_until_times_out_at_its_limit_on_the_clock	let r = rx.recv_timeout(Duration::from_secs(5)).expect("the wait ends when the clock passes its limit");
+hit	out-of-scope	crates/chunk-store/src/sync.rs:959	out-of-scope	wait_on_until_ends_on_cancel_with_no_clock_advance	let r = rx.recv_timeout(Duration::from_secs(5));
+hit	out-of-scope	crates/chunk-store/src/sync.rs:1130	out-of-scope	condvar_notify_wakes_waiter	std::thread::sleep(Duration::from_millis(10));
+hit	out-of-scope	crates/chunk-store/tests/front_faults.rs:43	out-of-scope	wait_held	std::thread::sleep(Duration::from_millis(2));
+hit	out-of-scope	crates/chunk-store/tests/front_faults.rs:58	out-of-scope	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+hit	out-of-scope	crates/chunk-store/tests/front_parity.rs:435	out-of-scope	a_writer_works_after_its_lease_time_passed_with_no_renew	std::thread::sleep(std::time::Duration::from_millis(250));
+hit	out-of-scope	crates/chunk-store/tests/front_parity.rs:438	out-of-scope	a_writer_works_after_its_lease_time_passed_with_no_renew	std::thread::sleep(std::time::Duration::from_millis(250));
+hit	out-of-scope	crates/chunk-store/tests/read_slot.rs:619	out-of-scope	wait_for	std::thread::sleep(std::time::Duration::from_millis(2));
+hit	out-of-scope	crates/chunk-store/tests/read_slot.rs:644	out-of-scope	two_reads_that_miss_one_chunk_fetch_it_once	if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(std::time::Duration::from_secs(60)) {
+hit	out-of-scope	crates/chunk-store/tests/read_slot.rs:728	out-of-scope	waiters_use_the_chunk_of_the_fetch_also_when_the_slots_reject_it	if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(std::time::Duration::from_secs(60)) {
+hit	out-of-scope	crates/chunk-store/tests/upload_slots.rs:57	out-of-scope	until_within	std::thread::sleep(Duration::from_millis(2));
+hit	out-of-scope	crates/chunk-store/tests/upload_slots.rs:72	out-of-scope	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+hit	out-of-scope	crates/chunk-store/tests/upload_slots.rs:275	out-of-scope	wait	self.rx.recv_timeout(EVENT).ok()
+hit	out-of-scope	crates/chunk-store/tests/upload_slots.rs:376	out-of-scope	script	ready.recv_timeout(EVENT).expect("the script has its track on the clock");
+hit	out-of-scope	crates/chunk-store/tests/upload_slots.rs:517	out-of-scope	sc2_close_wakes_a_waiting_put_and_returns	let c = closed.recv_timeout(EVENT).expect("close() returns after the holds end");
+hit	out-of-scope	crates/metadata/src/rehash/mod.rs:178	out-of-scope	tick	&& (force || self.last.elapsed() >= self.every)
+hit	out-of-scope	crates/metadata/src/rehash/mod.rs:181	out-of-scope	tick	self.last = Instant::now();
+hit	out-of-scope	crates/metadata/src/rehash/mod.rs:623	out-of-scope	rehash_roots	last: Instant::now(),
+hit	out-of-scope	crates/metadata/src/scrub_walk.rs:145	out-of-scope	scrub_with	renewed: Instant::now(),
+hit	out-of-scope	crates/metadata/src/scrub_walk.rs:309	out-of-scope	renew	if self.renewed.elapsed() < self.limits.renew_every {
+hit	out-of-scope	crates/metadata/src/scrub_walk.rs:312	out-of-scope	renew	self.renewed = Instant::now();
+hit	out-of-scope	crates/metadata/src/store.rs:439	out-of-scope	new	let now = std::time::SystemTime::now()
+hit	out-of-scope	crates/metadata/src/store.rs:1186	out-of-scope	begin_commit_with	let started = std::time::Instant::now();
+hit	out-of-scope	crates/metadata/src/store.rs:1240	out-of-scope	begin_commit_with	begin_ms: started.elapsed().as_secs_f64() * 1000.0,
+hit	out-of-scope	crates/metadata/src/store.rs:1263	out-of-scope	finish_inner	let finish_started = std::time::Instant::now();
+hit	out-of-scope	crates/metadata/src/store.rs:1353	out-of-scope	finish_inner	let presync_ms = p.begin_ms + finish_started.elapsed().as_secs_f64() * 1000.0;
+hit	out-of-scope	crates/metadata/src/store.rs:1354	out-of-scope	finish_inner	let object_sync_started = std::time::Instant::now();
+hit	out-of-scope	crates/metadata/src/store.rs:1365	out-of-scope	finish_inner	let object_sync_ms = object_sync_started.elapsed().as_millis();
+hit	out-of-scope	crates/metadata/src/store.rs:1368	out-of-scope	finish_inner	let content_sync_started = std::time::Instant::now();
+hit	out-of-scope	crates/metadata/src/store.rs:1373	out-of-scope	finish_inner	let content_sync_ms = content_sync_started.elapsed().as_millis();
+hit	out-of-scope	crates/metadata/src/store.rs:1378	out-of-scope	finish_inner	let head_started = std::time::Instant::now();
+hit	out-of-scope	crates/metadata/src/store.rs:1403	out-of-scope	finish_inner	let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+hit	out-of-scope	crates/metadata/src/store.rs:1408	out-of-scope	finish_inner	head_started.elapsed().as_millis()
+hit	out-of-scope	crates/metadata/src/store.rs:1497	out-of-scope	now_secs	0 => std::time::SystemTime::now()
+hit	out-of-scope	crates/metadata/src/store.rs:3508	out-of-scope	wait_held	std::thread::sleep(std::time::Duration::from_millis(1));
+hit	out-of-scope	crates/metadata/src/store.rs:3556	out-of-scope	cold_dir_read_does_not_block_other_inodes	let b = rb.recv_timeout(LIMIT);
+hit	out-of-scope	crates/metadata/src/store.rs:3563	out-of-scope	cold_dir_read_does_not_block_other_inodes	assert_eq!(ra.recv_timeout(LIMIT).expect("A ends after the release").unwrap(), f);
+hit	out-of-scope	crates/metadata/src/store.rs:3795	out-of-scope	manifest_read_does_not_block_inode_changes	let b = rb.recv_timeout(LIMIT);
+hit	out-of-scope	crates/metadata/src/store.rs:3802	out-of-scope	manifest_read_does_not_block_inode_changes	let got = ra.recv_timeout(LIMIT).expect("A ends after the release").unwrap();
+hit	out-of-scope	crates/metadata/src/store.rs:4346	out-of-scope	writes_during_the_finish_are_not_in_the_committed_root	cut_rx.recv_timeout(LIMIT).unwrap();
+hit	out-of-scope	crates/metadata/src/wal/journal.rs:207	out-of-scope	commit_head	let started = std::time::Instant::now();
+hit	out-of-scope	crates/metadata/src/wal/journal.rs:209	out-of-scope	commit_head	let drain_ms = started.elapsed().as_millis();
+hit	out-of-scope	crates/metadata/src/wal/journal.rs:211	out-of-scope	commit_head	let t = std::time::Instant::now();
+hit	out-of-scope	crates/metadata/src/wal/journal.rs:213	out-of-scope	commit_head	t.elapsed().as_millis().to_string()
+hit	out-of-scope	crates/metadata/src/wal/journal.rs:218	out-of-scope	commit_head	let t = std::time::Instant::now();
+hit	out-of-scope	crates/metadata/src/wal/journal.rs:225	out-of-scope	commit_head	let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+hit	out-of-scope	crates/metadata/src/wal/journal.rs:230	out-of-scope	commit_head	t.elapsed().as_millis()
+hit	out-of-scope	crates/metadata/src/wal/mod.rs:244	out-of-scope	wait_for	if wait.wait_timeout(left) {
+hit	out-of-scope	crates/metadata/src/wal/periodic.rs:53	out-of-scope	with_interval	while let Err(RecvTimeoutError::Timeout) = wake.recv_timeout(interval) {
+hit	out-of-scope	crates/metadata/tests/branch_wal_tests.rs:464	out-of-scope	no_deadlock_between_append_cut_and_sync	std::thread::sleep(Duration::from_millis(300));
+hit	out-of-scope	crates/metadata/tests/branch_wal_tests.rs:467	out-of-scope	no_deadlock_between_append_cut_and_sync	finished.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("{config:?}: a WAL thread did not finish within 5 s (deadlock)"));
+hit	out-of-scope	crates/metadata/tests/branch_wal_tests.rs:487	out-of-scope	timer_syncs_and_drop_stops_it	std::thread::sleep(Duration::from_millis(20));
+hit	out-of-scope	crates/metadata/tests/names_tests.rs:323	out-of-scope	remove	self.go.lock().unwrap().recv_timeout(LIMIT).expect("the test lets the remove go");
+hit	out-of-scope	crates/metadata/tests/names_tests.rs:373	out-of-scope	a_pin_of_an_older_commit_never_names_what_a_round_deletes	removing.recv_timeout(LIMIT).expect("the round dooms the packs of the old commit");
+hit	test	crates/slicefs-cli/tests/common/mod.rs:94	test-watchdog	watchdog	if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+hit	test	crates/slicefs-cli/tests/crash_inproc/hosts.rs:250	test-watchdog	run_helper	ended = ended || !matches!(rx.recv_timeout(TEARDOWN_PACE), Err(mpsc::RecvTimeoutError::Timeout));
+hit	test	crates/slicefs-cli/tests/crash_inproc/main.rs:274	test-event-poll	wait_load	match rx.recv_timeout(TEARDOWN_PACE) {
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:117	test-event-poll	wait	std::thread::sleep(Duration::from_millis(20));
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:189	test-event-poll	take_server_lock	std::thread::sleep(Duration::from_millis(10));
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:216	test-event-poll	run_while_the_server_goes	std::thread::sleep(Duration::from_millis(20));
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:347	test-event-poll	wait_for	std::thread::sleep(Duration::from_millis(10));
+hit	test	crates/slicefs-cli/tests/flusher_tests.rs:67	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+hit	test	crates/slicefs-cli/tests/flusher_tests.rs:85	test-event-poll	wait_until	std::thread::sleep(Duration::from_millis(5));
+hit	test	crates/slicefs-cli/tests/flusher_tests.rs:121	test-event-poll	wait_for	std::thread::sleep(Duration::from_millis(5));
+hit	test	crates/slicefs-cli/tests/flusher_tests.rs:309	test-event-wait	a_writer_over_the_budget_waits_for_the_flusher	let (r, rebase) = rx.recv_timeout(Duration::from_secs(10)).expect("the writer returns after the flusher step");
+hit	test	crates/slicefs-cli/tests/flusher_tests.rs:473	test-event-wait	a_throttled_writer_does_not_wait_when_the_flusher_cannot_free	let (r, rebase) = rx.recv_timeout(Duration::from_secs(20)).expect("the writer returns");
+hit	test	crates/slicefs-cli/tests/flusher_tests.rs:833	test-event-wait	shutdown_with_a_parked_flusher_step_and_a_queued_commit_ends	parked_rx.recv_timeout(Duration::from_secs(10)).expect("the flusher step is parked");
+hit	test	crates/slicefs-cli/tests/flusher_tests.rs:922	test-event-wait	a_commit_that_gets_the_gate_after_shutdown_does_no_commit	let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit ends");
+hit	test	crates/slicefs-cli/tests/flusher_tests.rs:997	test-event-wait	a_commit_that_finishes_during_the_destroy_work_ends_before_the_close	destroy_rx.recv_timeout(Duration::from_secs(10)).expect("the destroy work writes the open files");
+hit	test	crates/slicefs-cli/tests/flusher_tests.rs:1251	test-event-wait	the_flusher_skips_a_cell_with_a_step_in_flight	parked.recv_timeout(WAIT).expect("the writer's own step on X is parked");
+hit	test	crates/slicefs-cli/tests/flusher_tests.rs:1265	test-event-wait	the_flusher_skips_a_cell_with_a_step_in_flight	let st = p_rx.recv_timeout(WAIT).expect("the pass returns within 5 s");
+hit	test	crates/slicefs-cli/tests/flusher_tests.rs:1272	test-event-wait	the_flusher_skips_a_cell_with_a_step_in_flight	let r = w_rx.recv_timeout(Duration::from_secs(10)).expect("the writer returns after the park");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:96	test-event-poll	wait_container_age	thread::sleep(AGE_POLL);
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:152	test-event-poll	mount_with	thread::sleep(Duration::from_millis(20));
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:189	test-event-poll	unmount_with	thread::sleep(Duration::from_millis(50));
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:193	test-event-wait	unmount_with	.recv_timeout(WAIT)
+hit	test	crates/slicefs-cli/tests/gc_cli_tests.rs:418	test-event-poll	gc_hold_child	std::thread::sleep(std::time::Duration::from_millis(100));
+hit	test	crates/slicefs-cli/tests/gc_cli_tests.rs:483	test-event-poll	gc_after_a_killed_hold	std::thread::sleep(std::time::Duration::from_millis(50));
+hit	test	crates/slicefs-cli/tests/gc_clock_tests.rs:58	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+hit	test	crates/slicefs-cli/tests/lease_tests.rs:189	test-event-poll	slicefs_client	std::thread::sleep(Duration::from_millis(20));
+hit	test	crates/slicefs-cli/tests/lease_tests.rs:476	test-event-poll	lease_child	std::thread::sleep(Duration::from_millis(100));
+hit	test	crates/slicefs-cli/tests/lease_tests.rs:528	test-event-poll	spawn_writer_with	std::thread::sleep(Duration::from_millis(50));
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:101	test-watchdog	parker_at	let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:135	test-event-wait	reader_does_not_wait_for_rebase_io	parked.recv_timeout(WAIT).expect("the rebase reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:139	test-event-wait	reader_does_not_wait_for_rebase_io	let got = match rx.recv_timeout(WAIT) {
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:168	test-event-wait	writer_does_not_wait_for_rebase_io	parked.recv_timeout(WAIT).expect("the rebase reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:172	test-event-wait	writer_does_not_wait_for_rebase_io	let got = match rx.recv_timeout(WAIT) {
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:204	test-event-wait	a_second_writer_skips_its_step_while_one_is_in_flight	parked.recv_timeout(WAIT).expect("the rebase reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:209	test-event-wait	a_second_writer_skips_its_step_while_one_is_in_flight	let got = match rx.recv_timeout(WAIT) {
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:246	test-event-wait	a_dropped_step_is_retried_unlocked	parked.recv_timeout(WAIT).expect("the rebase reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:250	test-event-wait	a_dropped_step_is_retried_unlocked	let retry = parked.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:254	test-event-wait	a_dropped_step_is_retried_unlocked	let read = rx.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:286	test-event-wait	wait	let _ = self.opened.wait_timeout_while(g, Duration::from_secs(10), |open| !*open).unwrap();
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:341	test-event-wait	a_writer_at_the_hard_cap_waits_without_the_cell	parked.recv_timeout(WAIT).expect("the rebase reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:367	test-event-wait	a_writer_at_the_hard_cap_waits_without_the_cell	let read = rrx.recv_timeout(WAIT).expect("the read waited for the writer at the cap");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:739	test-event-wait	reader_does_not_wait_for_streaming_push	parked.recv_timeout(WAIT).expect("the push reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:743	test-event-wait	reader_does_not_wait_for_streaming_push	let got = match rx.recv_timeout(WAIT) {
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:779	test-event-wait	a_second_stream_write_waits_for_the_push_without_the_cell	parked.recv_timeout(WAIT).expect("the push reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:789	test-event-wait	a_second_stream_write_waits_for_the_push_without_the_cell	let read = rrx.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:794	test-event-wait	a_second_stream_write_waits_for_the_push_without_the_cell	assert_eq!(rx.recv_timeout(WAIT).expect("B went on after the push"), Ok(b.len() as u32));
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:820	test-event-wait	a_forced_drop_of_a_push_retries_unlocked	let reached = parked.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:824	test-event-wait	a_forced_drop_of_a_push_retries_unlocked	let read = rx.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:927	test-event-wait	a_writer_waits_for_a_step_while_it_makes_progress	parked.recv_timeout(WAIT).expect("the step reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1017	test-event-wait	fsyncs_publish_in_order	parked.recv_timeout(WAIT).expect("fsync 1 reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1058	test-event-wait	a_parked_fsync_does_not_install_over_a_truncate	parked.recv_timeout(WAIT).expect("the fsync reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1171	test-event-wait	the_last_release_retries_dropped_steps_unlocked	let reached = parked.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1175	test-event-wait	the_last_release_retries_dropped_steps_unlocked	let read = rx.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1255	test-event-wait	the_last_release_of_a_stream_flushes_unlocked	let reached = parked.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1259	test-event-wait	the_last_release_of_a_stream_flushes_unlocked	let read = rx.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1299	test-event-wait	a_writer_that_opens_during_the_finalize_keeps_the_cell	parked.recv_timeout(WAIT).expect("the finalize reached a step's I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1306	test-event-wait	a_writer_that_opens_during_the_finalize_keeps_the_cell	let got = match rx.recv_timeout(WAIT) {
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1341	test-event-wait	a_closed_file_truncate_runs_in_a_transient_cell	parked.recv_timeout(WAIT).expect("the truncate reached its splice");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1352	test-event-wait	a_closed_file_truncate_runs_in_a_transient_cell	let opened = rx.recv_timeout(WAIT).expect("the open went on after the truncate");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1386	test-event-wait	a_size_change_of_an_open_stream_runs_its_steps_unlocked	let reached = parked.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1390	test-event-wait	a_size_change_of_an_open_stream_runs_its_steps_unlocked	let read = rx.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1419	test-event-wait	a_read_does_not_wait_for_a_closed_file_truncate	let reached = parked.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1423	test-event-wait	a_read_does_not_wait_for_a_closed_file_truncate	let read = rx.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1448	test-event-wait	a_size_change_waits_for_a_finalize_step_without_the_cell	let reached = parked.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1458	test-event-wait	a_size_change_waits_for_a_finalize_step_without_the_cell	let read = rrx.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1465	test-event-wait	a_size_change_waits_for_a_finalize_step_without_the_cell	assert_eq!(srx.recv_timeout(WAIT).expect("the size change went on after the release"), Ok(()));
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1486	test-event-wait	an_o_trunc_open_waits_for_a_finalize_step	let reached = parked.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1496	test-event-wait	an_o_trunc_open_waits_for_a_finalize_step	let chmod = crx.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1502	test-event-wait	an_o_trunc_open_waits_for_a_finalize_step	let opened = rx.recv_timeout(WAIT).expect("the open went on after the step");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1527	test-event-wait	many_files_no_cross_file_wait	parked.recv_timeout(WAIT).expect("the rebase of X reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_free_io.rs:1536	test-event-wait	many_files_no_cross_file_wait	let got = match rx.recv_timeout(WAIT) {
+hit	test	crates/slicefs-cli/tests/lock_wait_rows.rs:185	test-event-wait	readers_do_not_wait_for_writer_io_rows	parked.recv_timeout(WAIT).expect("the rebase reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_wait_rows.rs:235	test-event-wait	other_files_do_not_wait_rows	parked.recv_timeout(WAIT).expect("the rebase of X reached its I/O phase");
+hit	test	crates/slicefs-cli/tests/lock_wait_rows.rs:289	test-watchdog	held_hook_at	let _ = go_rx.lock().unwrap().recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_wait_rows.rs:348	test-event-wait	readers_do_not_wait_when_steps_drop_rows	let reached = parked.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/lock_wait_rows.rs:379	test-event-wait	release_with_drops_does_not_block_readers_rows	let reached = parked.recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/mount_clock_tests.rs:29	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(LIMIT) {
+hit	test	crates/slicefs-cli/tests/mount_clock_tests.rs:169	test-event-wait	a_throttled_writer_pays_at_the_limit_of_the_manual_clock	let got = rx.recv_timeout(Duration::from_secs(5));
+hit	test	crates/slicefs-cli/tests/mount_roots_tests.rs:312	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+hit	test	crates/slicefs-cli/tests/multi_handle_posix.rs:222	test-watchdog	two_readers_of_one_file_do_not_share_a_reader_wait	let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+hit	test	crates/slicefs-cli/tests/multi_handle_posix.rs:228	test-event-wait	two_readers_of_one_file_do_not_share_a_reader_wait	inside_rx.recv_timeout(Duration::from_secs(5)).expect("A parked inside the read");
+hit	test	crates/slicefs-cli/tests/multi_handle_posix.rs:233	test-event-wait	two_readers_of_one_file_do_not_share_a_reader_wait	let b_done = done_rx.recv_timeout(Duration::from_secs(5));
+hit	test	crates/slicefs-cli/tests/multi_handle_posix.rs:278	test-watchdog	a_busy_reader_never_forks_a_seed_of_old_content	let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+hit	test	crates/slicefs-cli/tests/multi_handle_posix.rs:284	test-event-wait	a_busy_reader_never_forks_a_seed_of_old_content	inside_rx.recv_timeout(Duration::from_secs(5)).expect("A parked inside the read");
+hit	test	crates/slicefs-cli/tests/patient_waits.rs:93	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(WAIT) {
+hit	test	crates/slicefs-cli/tests/patient_waits.rs:107	test-event-poll	until	thread::sleep(Duration::from_millis(1));
+hit	test	crates/slicefs-cli/tests/patient_waits.rs:113	test-event-wait	recv	rx.recv_timeout(EVENT).unwrap_or_else(|e| panic!("no event: {what}: {e}"))
+hit	test	crates/slicefs-cli/tests/pool_panic_tests.rs:92	test-event-poll	run_child	std::thread::sleep(Duration::from_millis(20));
+hit	test	crates/slicefs-cli/tests/pool_panic_tests.rs:220	test-watchdog	child_create_b	let _ = rx.recv_timeout(Duration::from_secs(3));
+hit	test	crates/slicefs-cli/tests/pool_panic_tests.rs:237	test-watchdog	child_full_queue	let _ = park_rx.recv_timeout(Duration::from_secs(10));
+hit	test	crates/slicefs-cli/tests/pool_panic_tests.rs:239	test-event-wait	child_full_queue	started_rx.recv_timeout(Duration::from_secs(5)).expect("the worker took the first job");
+hit	test	crates/slicefs-cli/tests/pool_tests.rs:27	test-event-wait	wait	let _ = self.0 .1.wait_timeout_while(g, Duration::from_secs(10), |open| !*open).unwrap();
+hit	test	crates/slicefs-cli/tests/pool_tests.rs:48	test-event-wait	started	rx.recv_timeout(Duration::from_secs(5)).expect("the parked job started");
+hit	test	crates/slicefs-cli/tests/pool_tests.rs:76	test-event-wait	wait_count	*ran.more.wait_timeout_while(g, Duration::from_secs(2), |got| *got < n).unwrap().0
+hit	test	crates/slicefs-cli/tests/pool_tests.rs:106	test-event-wait	jobs_run_in_parallel	let (n, _) = cv.wait_timeout_while(n, Duration::from_secs(5), |n| *n < 4).unwrap();
+hit	test	crates/slicefs-cli/tests/pool_tests.rs:112	test-event-wait	jobs_run_in_parallel	let seen = rx.recv_timeout(Duration::from_secs(6)).expect("a job ended");
+hit	test	crates/slicefs-cli/tests/pool_tests.rs:128	test-event-wait	jobs_run_on_named_workers	let name = rx.recv_timeout(Duration::from_secs(2)).expect("the job ran");
+hit	test	crates/slicefs-cli/tests/pool_tests.rs:154	test-event-wait	submit_blocks_at_the_slot_bound	rx.recv_timeout(Duration::from_secs(2)).expect("the submit returns after the release");
+hit	test	crates/slicefs-cli/tests/pool_tests.rs:181	test-event-wait	submit_blocks_at_the_byte_bound	rx.recv_timeout(Duration::from_secs(2)).expect("the submit returns after the release");
+hit	test	crates/slicefs-cli/tests/race_closed_size_tests.rs:71	test-watchdog	parker	let _ = go_rx.lock().unwrap().recv_timeout(WAIT);
+hit	test	crates/slicefs-cli/tests/race_closed_size_tests.rs:106	test-event-wait	an_unlink_inside_the_splice_keeps_the_shared_content	parked.recv_timeout(WAIT).expect("the size change reaches its install");
+hit	test	crates/slicefs-cli/tests/race_closed_size_tests.rs:146	test-event-wait	an_unlink_inside_the_splice_replays_to_the_live_state	parked.recv_timeout(WAIT).expect("the size change reaches its install");
+hit	test	crates/slicefs-cli/tests/read_slot_tests.rs:151	test-watchdog	take	let _ = rx.recv_timeout(LIMIT);
+hit	test	crates/slicefs-cli/tests/read_slot_tests.rs:195	test-event-wait	two_reads_in_flight	parked_rx.recv_timeout(LIMIT).expect("A parked inside its fetch");
+hit	test	crates/slicefs-cli/tests/read_slot_tests.rs:206	test-event-poll	two_reads_in_flight	std::thread::sleep(Duration::from_millis(2));
+hit	test	crates/slicefs-cli/tests/root_commit_tests.rs:582	test-event-poll	client	std::thread::sleep(Duration::from_millis(20));
+hit	test	crates/slicefs-cli/tests/s3_front_tests.rs:577	test-event-poll	slicefs	std::thread::sleep(std::time::Duration::from_millis(50));
+hit	test	crates/slicefs-cli/tests/signal_tests.rs:17	test-event-wait	a_signal_calls_the_stop_callback_and_ignored_signals_stay_ignored	let got = rx.recv_timeout(Duration::from_secs(5)).expect("the stop callback did not run");
+hit	test	crates/slicefs-cli/tests/sigterm_mount_tests.rs:79	test-event-poll	wait_for	std::thread::sleep(POLL);
+hit	test	crates/slicefs-cli/tests/sigterm_mount_tests.rs:104	test-event-poll	wait_exit	std::thread::sleep(POLL);
+hit	test	crates/slicefs-cli/tests/store_busy_tests.rs:105	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(WAIT) {
+hit	test	crates/slicefs-cli/tests/store_busy_tests.rs:203	test-event-poll	slow_disk	thread::sleep(Duration::from_millis(2));
+hit	test	crates/slicefs-cli/tests/store_busy_tests.rs:617	test-event-poll	upload_round	thread::sleep(Duration::from_millis(1));
+hit	test	crates/slicefs-cli/tests/store_busy_tests.rs:624	test-event-poll	upload_round	thread::sleep(Duration::from_millis(2));
+hit	test	crates/slicefs-cli/tests/store_busy_tests.rs:687	test-event-poll	a_commit_on_a_busy_store_waits_in_retry_busy_while_uploads_end	thread::sleep(Duration::from_millis(1));
+hit	test	crates/slicefs-cli/tests/store_spec_tests.rs:46	test-event-poll	slicefs	std::thread::sleep(Duration::from_millis(20));
+hit	test	crates/slicefs-cli/tests/stress_harness.rs:366	test-event-poll	start_deadlock_watchdog	std::thread::sleep(Duration::from_secs(1));
+hit	test	crates/slicefs-cli/tests/stress_harness.rs:1765	test-event-poll	a_watchdog_abort_prints_its_line_on_stderr	std::thread::sleep(Duration::from_millis(20));
+hit	test	crates/slicefs-cli/tests/stress_harness.rs:2305	test-spike	s5_gate_fairness	std::thread::sleep(hold);
+hit	test	crates/slicefs-cli/tests/stress_harness.rs:2309	test-spike	s5_gate_fairness	std::thread::sleep(Duration::from_millis(2));
+hit	test	crates/slicefs-cli/tests/stress_harness.rs:2339	test-spike	s5_gate_fairness	std::thread::sleep(Duration::from_millis(5));
+hit	test	crates/slicefs-cli/tests/stress_harness.rs:2354	test-spike	s5_gate_fairness	std::thread::sleep(Duration::from_millis(10));
+hit	test	crates/slicefs-cli/tests/stress_harness.rs:2383	test-spike	s5_gate_fairness	std::thread::sleep(Duration::from_millis(10));
+hit	test	crates/slicefs-cli/tests/stress_harness.rs:2390	test-spike	s5_gate_fairness	std::thread::sleep(Duration::from_millis(50));
+hit	test	crates/slicefs-cli/tests/stress_harness.rs:2553	test-event-poll	s7_budget_baseline	std::thread::sleep(Duration::from_millis(5));
+hit	test	crates/slicefs-cli/tests/temp_branch_tests.rs:521	test-event-poll	temp_child	std::thread::sleep(Duration::from_millis(100));
+hit	test	crates/slicefs-cli/tests/temp_branch_tests.rs:554	test-event-poll	spawn_temp_mount	std::thread::sleep(Duration::from_millis(50));
+hit	test	crates/slicefs-cli/tests/upload_slot_waits.rs:83	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(WAIT) {
+hit	test	crates/slicefs-cli/tests/upload_slot_waits.rs:174	test-event-poll	slow_disk	thread::sleep(Duration::from_millis(2));
+hit	test	crates/slicefs-cli/tests/upload_slot_waits.rs:230	test-watchdog	upload_ends	is_tracked.recv_timeout(HELD_WAIT).expect("the script ended before it was tracked");
+hit	test	crates/slicefs-cli/tests/upload_slot_waits.rs:242	test-event-poll	end_script	thread::sleep(Duration::from_millis(1));
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1433	test-event-wait	a_utimens_during_the_close_io_is_kept	parked.recv_timeout(std::time::Duration::from_secs(10)).expect("the release parks in its I/O");
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1482	test-watchdog	a_create_in_a_new_directory_waits_for_its_mkdir_record	let _ = release.recv_timeout(LIMIT);
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1491	test-event-wait	a_create_in_a_new_directory_waits_for_its_mkdir_record	parked.recv_timeout(LIMIT).expect("the mkdir must park after the link");
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1510	test-event-wait	a_create_in_a_new_directory_waits_for_its_mkdir_record	let first = event.recv_timeout(LIMIT);
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1554	test-watchdog	a_size_change_of_a_new_file_comes_after_its_create_record	let _ = release.recv_timeout(LIMIT);
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1560	test-event-wait	a_size_change_of_a_new_file_comes_after_its_create_record	parked.recv_timeout(LIMIT).expect("the create must park after the link");
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1578	test-event-wait	a_size_change_of_a_new_file_comes_after_its_create_record	let first = event.recv_timeout(LIMIT);
+hit	test	crates/slicefs/src/commit_timer.rs:408	test-watchdog	a_timed_commit_writes_its_nodes_with_the_gate_released	let wrote = rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false);
+hit	prod	crates/slicefs/src/ctl.rs:365	wall	young	let now = SystemTime::now();
+hit	prod	crates/slicefs/src/ctl.rs:480	other-process	retry_lock	let t = Instant::now();
+hit	prod	crates/slicefs/src/ctl.rs:484	other-process	retry_lock	Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_STEP),
+hit	prod	crates/slicefs/src/ctl.rs:1737	other-process	join	std::thread::sleep(POLL);
+hit	prod	crates/slicefs/src/ctl.rs:1880	wall	send_within	let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+hit	prod	crates/slicefs/src/ctl.rs:1935	other-process	send_within	std::thread::sleep(POLL);
+hit	test	crates/slicefs/src/ctl.rs:2207	test-event-poll	send_stops_when_its_request_is_gone	std::thread::sleep(Duration::from_millis(5));
+hit	test	crates/slicefs/src/ctl.rs:2211	test-event-wait	send_stops_when_its_request_is_gone	let err = rx.recv_timeout(Duration::from_secs(5)).expect("send stopped").unwrap_err();
+hit	test	crates/slicefs/src/ctl.rs:2279	test-event-poll	wait_for_request	std::thread::sleep(Duration::from_millis(5));
+hit	test	crates/slicefs/src/ctl.rs:2343	test-event-wait	a_deferred_answer_keeps_the_request_running_until_it_comes	assert_eq!(rx.recv_timeout(Duration::from_secs(10)).expect("send ended"), Ok(reply));
+hit	test	crates/slicefs/src/ctl.rs:2361	test-event-wait	a_dropped_responder_writes_an_error_reply	let err = rx.recv_timeout(Duration::from_secs(10)).expect("send ended").unwrap_err();
+hit	test	crates/slicefs/src/ctl.rs:2501	test-event-wait	join_returns_the_end_of_its_mount	assert_eq!(started_rx.recv_timeout(Duration::from_secs(10)).expect("the mount started"), (mid('c'), start));
+hit	test	crates/slicefs/src/ctl.rs:2505	test-event-wait	join_returns_the_end_of_its_mount	let joined = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap();
+hit	test	crates/slicefs/src/ctl.rs:2532	test-event-wait	join_reads_the_end_when_the_store_process_ends_after_it	seen_rx.recv_timeout(Duration::from_secs(10)).expect("the mount started");
+hit	test	crates/slicefs/src/ctl.rs:2535	test-event-wait	join_reads_the_end_when_the_store_process_ends_after_it	let joined = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap();
+hit	test	crates/slicefs/src/ctl.rs:2558	test-event-wait	join_ends_when_the_store_process_ends_first	let err = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap_err();
+hit	test	crates/slicefs/src/ctl.rs:2733	test-event-wait	an_older_store_process_gives_the_older_release_text	let err = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap_err();
+hit	prod	crates/slicefs/src/filesystem.rs:2625	clock	throttle_wait	ctl.freed.wait_for(&mut flags, scope.slice(left).min(THROTTLE_SLICE));
+hit	prod	crates/slicefs/src/filesystem.rs:2810	clock	wait	ends = self.pair.1.wait_timeout(ends, scope.slice(left).min(chunk_store::sync::WAKE)).unwrap_or_else(raw::PoisonError::into_inner).0;
+hit	prod	crates/slicefs/src/filesystem.rs:2881	wall	now_pair	crate::oplog::frozen_now().unwrap_or_else(|| system_time_to_pair(SystemTime::now()))
+hit	prod	crates/slicefs/src/filesystem.rs:2886	wall	system_now	system_time_to_pair(SystemTime::now())
+hit	test	crates/slicefs/src/filesystem.rs:6728	test-event-wait	wait_step_ends_at_the_deadline_of_the_manual_clock	ready_rx.recv_timeout(Duration::from_secs(10)).expect("the waiter is in its request");
+hit	test	crates/slicefs/src/filesystem.rs:6737	test-event-wait	wait_step_ends_at_the_deadline_of_the_manual_clock	let r = rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at the deadline of the manual clock");
+hit	test	crates/slicefs/src/filesystem.rs:6789	test-event-wait	wait_step_ends_at_the_stall_limit_and_counts_step_wait	rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at the stall limit")
+hit	test	crates/slicefs/src/filesystem.rs:8600	test-watchdog	a_fields_setattr_in_the_claim_window_keeps_the_record_order	let _ = go.lock().unwrap().recv_timeout(WAIT);
+hit	test	crates/slicefs/src/filesystem.rs:8603	test-event-wait	a_fields_setattr_in_the_claim_window_keeps_the_record_order	let next = |want: &str| assert_eq!(rx.recv_timeout(WAIT), Ok(want), "waiting for {want}");
+hit	test	crates/slicefs/src/filesystem.rs:8613	test-watchdog	a_fields_setattr_in_the_claim_window_keeps_the_record_order	let _ = go_2_rx.recv_timeout(WAIT);
+hit	prod	crates/slicefs/src/flusher.rs:158	clock	tracked_loop	let _ = ctl.wake.wait_for(&mut f, scope.slice(left));
+hit	test	crates/slicefs/src/flusher.rs:360	test-event-poll	wait_until	std::thread::sleep(Duration::from_millis(10));
+hit	test	crates/slicefs/src/flusher.rs:377	test-event-wait	a_spawned_flusher_stops_and_joins	rx.recv_timeout(WAIT).expect("stop_flusher returns within 5 s (the join ended)");
+hit	test	crates/slicefs/src/flusher.rs:463	test-event-wait	a_spawned_flusher_ends_when_the_fs_is_dropped	let ok = rx.recv_timeout(WAIT).expect("the flusher thread ends within 5 s after the drop");
+hit	prod	crates/slicefs/src/fuse_callbacks.rs:1217	wall	setattr	TimeOrNow::Now => SystemTime::now(),
+hit	test	crates/slicefs/src/fuse_callbacks.rs:1431	test-event-poll	destroy_drains_before_shutdown	std::thread::sleep(Duration::from_millis(5));
+hit	test	crates/slicefs/src/fuse_callbacks.rs:1447	test-watchdog	destroy_drains_before_shutdown	let got = release_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+hit	test	crates/slicefs/src/fuse_callbacks.rs:1488	test-watchdog	destroy_sets_the_stop_flag_before_the_drain	let _ = release_rx.recv_timeout(Duration::from_secs(5));
+hit	test	crates/slicefs/src/fuse_callbacks.rs:1647	test-watchdog	a_release_after_a_passed_deadline_still_frees_its_handle	let _ = done_rx.recv_timeout(Duration::from_millis(200));
+hit	test	crates/slicefs/src/fuset_watch.rs:494	test-watchdog	a_volume_that_never_appears_ends_the_watch_at_the_bound	let seen = rx.recv_timeout(Duration::from_secs(10)).expect("the watcher ends at its bound");
+hit	test	crates/slicefs/src/fuset_watch.rs:521	test-watchdog	the_watcher_ends_at_once_on_stop	let seen = rx.recv_timeout(Duration::from_secs(5)).expect("the watcher ends with no move of the clock");
+hit	prod	crates/slicefs/src/header.rs:1049	other-process	try_store_lock	let start = std::time::Instant::now();
+hit	prod	crates/slicefs/src/header.rs:1053	other-process	try_store_lock	Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_POLL),
+hit	test	crates/slicefs/src/mount.rs:2987	test-watchdog	the_stall_limit_of_the_config_reaches_the_file_system	done_rx.recv_timeout(Duration::from_secs(60)).expect("the stop ends after the threads of the mount");
+hit	test	crates/slicefs/src/mount.rs:4024	test-watchdog	a_mount_with_a_gc_interval_writes_no_gc_file	done_rx.recv_timeout(Duration::from_secs(60)).expect("the stop ends after the threads of the mount");
+hit	test	crates/slicefs/src/mount.rs:4058	test-watchdog	a_stop_does_not_wait_for_a_thread_tick	done_rx.recv_timeout(Duration::from_secs(10)).expect("the stop ends with no move of the clock");
+hit	test	crates/slicefs/src/mount.rs:4327	test-event-wait	wait_parked	let (h, _) = self.hold_changed.wait_timeout_while(h, HOLD_CAP, |h| h.parked < n).unwrap();
+hit	test	crates/slicefs/src/mount.rs:4345	test-event-wait	wait_if_held	let (mut h, _) = self.hold_changed.wait_timeout_while(h, HOLD_CAP, |h| h.on).unwrap();
+hit	test	crates/slicefs/src/mount.rs:4566	test-watchdog	r4_end	!matches!(rx.recv_timeout(Duration::from_millis(20)), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+hit	test	crates/slicefs/src/mount.rs:4751	test-watchdog	a_busy_store_at_the_last_release_of_a_replay_loses_no_data	if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = dog_rx.recv_timeout(Duration::from_secs(120)) {
+hit	test	crates/slicefs/src/mount.rs:5004	test-event-wait	join_with	rx.recv_timeout(Duration::from_secs(60)).expect("the join ended")
+hit	test	crates/slicefs/src/mount.rs:5193	test-event-wait	a_join_whose_client_is_gone_leaves_no_root	let err = rx.recv_timeout(Duration::from_secs(60)).expect("the request got an answer").unwrap_err();
+hit	test	crates/slicefs/src/patient_wait_tests.rs:85	test-watchdog	within	rx.recv_timeout(EVENT)
+hit	test	crates/slicefs/src/patient_wait_tests.rs:93	test-watchdog	wait_while	let _ = cv.wait_timeout_while(g, HOLD, |_| held());
+hit	test	crates/slicefs/src/patient_wait_tests.rs:100	test-watchdog	hold	let _ = go.recv_timeout(HOLD);
+hit	prod	crates/slicefs/src/pool.rs:502	clock	submit	q = s.not_full.wait_timeout(q, scope.slice(watch.left(now, self.submit_wait)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+hit	prod	crates/slicefs/src/pool.rs:551	clock	close_and_wait	q = s.done.wait_timeout(q, scope.slice(watch.left(now, limit)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+hit	test	crates/slicefs/src/pool.rs:711	test-event-wait	a_job_end_is_progress_of_the_pool	rx.recv_timeout(Duration::from_secs(30)).unwrap();
+hit	test	crates/slicefs/src/request.rs:564	test-event-wait	a_deadline_entered_on_another_thread_has_the_same_clock_and_time	go_rx.recv_timeout(BOUND).expect("the test moves the clock");
+hit	test	crates/slicefs/src/request.rs:567	test-event-wait	a_deadline_entered_on_another_thread_has_the_same_clock_and_time	ready_rx.recv_timeout(BOUND).expect("the other thread entered the deadline");
+hit	test	crates/slicefs/src/request.rs:927	test-event-wait	pause_watch_ends_on_cancel_with_no_clock_advance	let got = rx.recv_timeout(BOUND);
+hit	prod	crates/slicefs/src/retry.rs:368	clock	admit	st = s.space.wait_timeout(st, scope.slice(left).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+hit	prod	crates/slicefs/src/retry.rs:486	clock	close_and_drain	st = s.ended.wait_timeout(st, scope.slice(watch.left(at, limit)).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0;
+hit	prod	crates/slicefs/src/retry.rs:697	clock	retry_loop	s.wake.wait_timeout(st, scope.slice(left).min(WAIT_SLICE)).unwrap_or_else(PoisonError::into_inner).0
+hit	test	crates/slicefs/src/retry.rs:1166	test-event-wait	the_retry_thread_is_a_request_thread	let name = rx.recv_timeout(BOUND).unwrap();
+hit	test	crates/slicefs/src/retry.rs:1196	test-event-wait	a_parked_item_runs_at_its_due_time_on_a_manual_clock	assert_eq!(rx.recv_timeout(BOUND).unwrap(), PAUSE_MIN, "the first attempt runs at its due time");
+hit	test	crates/slicefs/src/retry.rs:1255	test-event-wait	a_busy_first_attempt_parks_with_the_deadline_of_the_request	assert!(matches!(rx.recv_timeout(BOUND).unwrap(), EmptyResult::Ok));
+hit	test	crates/slicefs/src/retry.rs:1651	test-event-wait	a_parked_flush_completes_once	assert!(matches!(rx.recv_timeout(BOUND).unwrap(), EmptyResult::Ok));
+hit	test	crates/slicefs/src/retry.rs:1710	test-event-wait	the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park	assert!(matches!(rx.recv_timeout(BOUND).unwrap(), EmptyResult::Ok));
+hit	prod	crates/slicefs/src/roots.rs:278	wall	read	let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+hit	test	crates/slicefs/src/signals.rs:276	test-event-wait	a_second_signal_exits_while_the_first_stop_still_runs	assert_eq!(entered.recv_timeout(WAIT).expect("the stop of the first signal ran"), libc::SIGTERM);
+hit	test	crates/slicefs/src/signals.rs:278	test-event-wait	a_second_signal_exits_while_the_first_stop_still_runs	let code = exited.recv_timeout(WAIT);
+hit	prod	crates/slicefs/src/stop.rs:169	clock	wait_on	self.wake.wait_timeout(g, scope.slice(left)).unwrap_or_else(PoisonError::into_inner).0
+hit	test	crates/slicefs/src/stop.rs:222	test-event-wait	a_loop_on_a_manual_clock_passes_once_per_period	assert_eq!(rx.recv_timeout(LIMIT), Ok(i), "the loop did not pass once after advance {i}");
+hit	test	crates/slicefs/src/stop.rs:227	test-watchdog	a_loop_on_a_manual_clock_passes_once_per_period	assert_eq!(rx.recv_timeout(LIMIT), Err(mpsc::RecvTimeoutError::Disconnected));
+hit	test	crates/slicefs/src/stop.rs:246	test-event-wait	a_tracked_loop_has_run_its_pass_when_advance_returns	ready_rx.recv_timeout(LIMIT).unwrap();
+hit	test	crates/slicefs/src/stop.rs:274	test-event-wait	a_loop_that_returns_early_ends_its_track	ready_rx.recv_timeout(LIMIT).unwrap();
+hit	test	crates/slicefs/src/stop.rs:303	test-watchdog	a_wait_ends_at_the_stop_or_at_its_time	let woke = rx.recv_timeout(LIMIT).expect("the stop ends the wait with no move of the clock");
+hit	test	crates/slicefs/src/store_host.rs:1090	test-event-wait	send	rx.recv_timeout(Duration::from_secs(30)).expect("the request got an answer")
+hit	test	crates/slicefs/src/store_host.rs:1256	test-event-wait	join	self.release.lock().unwrap().recv_timeout(Duration::from_secs(30)).expect("the test lets the join go");
+hit	test	crates/slicefs/src/store_host.rs:1280	test-event-wait	a_join_that_runs_keeps_the_host_after_its_first_root	entered_rx.recv_timeout(Duration::from_secs(30)).expect("the join started");
+hit	test	crates/slicefs/src/store_host.rs:1287	test-event-wait	a_join_that_runs_keeps_the_host_after_its_first_root	assert_eq!(rx.recv_timeout(Duration::from_secs(30)).expect("the client got the answer"), Err("parked".to_owned()));
+hit	test	crates/slicefs/src/store_host.rs:1294	test-event-wait	a_join_that_runs_keeps_the_host_after_its_first_root	done_rx.recv_timeout(Duration::from_secs(30)).expect("the host ends after the join");
+hit	test	crates/slicefs/src/store_host.rs:1951	test-event-wait	b_works	rx.recv_timeout(Duration::from_secs(30)).expect("the work of b ended while a was held");
+hit	test	crates/slicefs/src/store_host.rs:1975	test-event-wait	commit_of_a_does_not_stop_b	release_rx.lock().unwrap().recv_timeout(Duration::from_secs(50)).expect("the test lets the commit of a go");
+hit	test	crates/slicefs/src/store_host.rs:1980	test-event-wait	commit_of_a_does_not_stop_b	parked_rx.recv_timeout(Duration::from_secs(30)).expect("the timed commit of a is held after its cut");
+hit	test	crates/slicefs/src/store_host.rs:2017	test-event-wait	the_gate_of_a_is_not_the_gate_of_b	at_gate_rx.recv_timeout(Duration::from_secs(30)).expect("the timed commit of a is at its gate");
+hit	test	crates/slicefs/src/store_host.rs:2211	test-event-wait	end_on	rx.recv_timeout(Duration::from_secs(60)).expect("the stop ended");
+hit	test	crates/slicefs/src/store_host.rs:2470	test-event-wait	collect	self.release.lock().unwrap().recv_timeout(Duration::from_secs(50)).expect("the test lets the round go");
+hit	test	crates/slicefs/src/store_host.rs:2493	test-event-wait	writes_go_on_while_a_round_runs	parked_rx.recv_timeout(Duration::from_secs(30)).expect("a round is parked in the collector");
+hit	test	crates/slicefs/src/store_host.rs:2499	test-event-wait	writes_go_on_while_a_round_runs	let files = done_rx.recv_timeout(Duration::from_secs(30)).expect("the writes and commits of a and b ended while the round was parked");
+hit	test	crates/slicefs/src/store_host.rs:2544	test-event-wait	a_join_of_a_private_host_gives_no_more_mounts	let err = rx.recv_timeout(Duration::from_secs(30)).expect("the join ended").unwrap_err();
+hit	prod	crates/slicefs/src/unmount.rs:67	other-process	run_unmount	thread::sleep(Duration::from_secs(1));
+hit	prod	crates/slicefs/src/unmount.rs:415	other-process	force_call_within	started.is_ok() && rx.recv_timeout(cap).unwrap_or(false)
+hit	prod	crates/slicefs/src/unmount.rs:610	other-process	stdout_within	let deadline = Instant::now().checked_add(limit);
+hit	prod	crates/slicefs/src/unmount.rs:631	other-process	stdout_within	let Ok(out) = rx.recv_timeout(limit) else {
+hit	prod	crates/slicefs/src/unmount.rs:639	other-process	stdout_within	Ok(None) if deadline.is_none_or(|d| Instant::now() < d) => thread::sleep(REAP_POLL),
+hit	prod	crates/slicefs/src/unmount.rs:768	other-process	wait_exit	let t = Instant::now();
+hit	prod	crates/slicefs/src/unmount.rs:771	other-process	wait_exit	if left.is_empty() || t.elapsed() >= limit {
+hit	prod	crates/slicefs/src/unmount.rs:774	other-process	wait_exit	thread::sleep(EXIT_POLL);
+hit	prod	crates/slicefs/src/unmount.rs:781	other-process	wait_lock_free	let t = Instant::now();
+hit	prod	crates/slicefs/src/unmount.rs:786	other-process	wait_lock_free	if t.elapsed() >= limit {
+hit	prod	crates/slicefs/src/unmount.rs:789	other-process	wait_lock_free	thread::sleep(EXIT_POLL);
+hit	prod	crates/slicefs/src/unmount.rs:799	other-process	wait_store_free	let t = Instant::now();
+hit	prod	crates/slicefs/src/unmount.rs:804	other-process	wait_store_free	if t.elapsed() >= limit {
+hit	prod	crates/slicefs/src/unmount.rs:807	other-process	wait_store_free	thread::sleep(EXIT_POLL);
+hit	prod	crates/slicefs/src/unmount.rs:830	other-process	wait_daemon	let t = Instant::now();
+hit	prod	crates/slicefs/src/unmount.rs:857	other-process	wait_daemon	let left = if lock_held { waits.host.into_iter().collect() } else { wait_exit(&daemons, EXIT_WAIT.saturating_sub(t.elapsed())) };
+hit	test	crates/slicefs/src/unmount.rs:1229	test-event-wait	next_poll	match seen.recv_timeout(Duration::from_secs(10)) {
+hit	test	crates/slicefs/src/unmount.rs:1274	test-event-wait	the_wait_ends_when_the_store_and_server_locks_are_free	match seen.recv_timeout(Duration::from_secs(10)) {
+hit	prod	crates/slicefs/src/util.rs:8	wall	epoch	let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+hit	prod	crates/slicefs/src/util.rs:14	wall	ts	let now = SystemTime::now()
+hit	test	crates/slicefs/tests/clock_contract.rs:80	test-event-wait	the_manual_clock_wakes_a_sleeper_on_advance	let slept = rx.recv_timeout(Duration::from_secs(5)).expect("the sleeper did not wake");
+hit	out-of-scope	crates/storage-cli/tests/processes.rs:70	out-of-scope	maybe_killed	std::thread::sleep(Duration::from_millis(2));
+hit	out-of-scope	crates/storage-cli/tests/processes.rs:137	out-of-scope	wait_for_work	std::thread::sleep(Duration::from_millis(10));
+hit	out-of-scope	crates/storage-cli/tests/processes.rs:219	out-of-scope	run	std::thread::sleep(Duration::from_millis(50));
+hit	out-of-scope	crates/storage-cli/tests/processes.rs:244	out-of-scope	run	std::thread::sleep(time);
+hit	prod	crates/storage-engine/src/build.rs:603	clock	run	g = self.wake.wait_timeout(g, scope.slice(left)).unwrap_or_else(PoisonError::into_inner).0;
+hit	prod	crates/storage-engine/src/manual_clock.rs:325	clock-impl	settle	let start = Instant::now();
+hit	prod	crates/storage-engine/src/manual_clock.rs:331	clock-impl	settle	let left = self.settle_cap.saturating_sub(start.elapsed());
+hit	prod	crates/storage-engine/src/manual_clock.rs:343	clock-impl	settle	st = self.changed.wait_timeout(st, left.min(TICK)).unwrap_or_else(PoisonError::into_inner).0;
+hit	prod	crates/storage-engine/src/manual_clock.rs:578	clock-impl	sleep	let start = Instant::now();
+hit	prod	crates/storage-engine/src/manual_clock.rs:583	clock-impl	sleep	let left = self.sleep_cap.saturating_sub(start.elapsed());
+hit	prod	crates/storage-engine/src/manual_clock.rs:594	clock-impl	sleep	st = self.due.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+hit	test	crates/storage-engine/src/manual_clock.rs:677	test-event-wait	a_sleeper_wakes_at_its_deadline_and_not_before	let at = rx.recv_timeout(LIMIT).expect("the sleeper did not wake");
+hit	test	crates/storage-engine/src/manual_clock.rs:695	test-event-wait	stops_counts_each_deadline_on_the_way_and_the_target	rx.recv_timeout(LIMIT).expect("the first sleeper did not wake");
+hit	test	crates/storage-engine/src/manual_clock.rs:696	test-event-wait	stops_counts_each_deadline_on_the_way_and_the_target	rx.recv_timeout(LIMIT).expect("the second sleeper did not wake");
+hit	test	crates/storage-engine/src/manual_clock.rs:708	test-event-wait	sleepers_wake_in_the_order_of_their_deadlines	assert_eq!(rx.recv_timeout(LIMIT).unwrap(), Duration::from_secs(1));
+hit	test	crates/storage-engine/src/manual_clock.rs:711	test-event-wait	sleepers_wake_in_the_order_of_their_deadlines	assert_eq!(rx.recv_timeout(LIMIT).unwrap(), Duration::from_secs(2));
+hit	test	crates/storage-engine/src/manual_clock.rs:721	test-event-wait	one_big_advance_wakes_all_sleepers_each_at_its_own_time	rx.recv_timeout(LIMIT).expect("the first sleeper did not wake");
+hit	test	crates/storage-engine/src/manual_clock.rs:722	test-event-wait	one_big_advance_wakes_all_sleepers_each_at_its_own_time	rx.recv_timeout(LIMIT).expect("the second sleeper did not wake");
+hit	test	crates/storage-engine/src/manual_clock.rs:819	test-event-wait	an_advance_wakes_a_loop_whose_deadline_passed	rx.recv_timeout(LIMIT).expect("the loop did not start its wait");
+hit	test	crates/storage-engine/src/manual_clock.rs:904	test-event-wait	describe_names_what_holds_the_clock	rx.recv_timeout(LIMIT).expect("the sleeper did not wake");
+hit	test	crates/storage-engine/src/slots.rs:866	test-event-poll	wait_for_waits	std::thread::sleep(std::time::Duration::from_millis(1));
+hit	prod	crates/storage-engine/src/store.rs:174	clock-impl	default	SystemClock(Instant::now())
+hit	prod	crates/storage-engine/src/store.rs:180	clock-impl	now	self.0.elapsed()
+hit	prod	crates/storage-engine/src/store.rs:184	clock-impl	sleep	std::thread::sleep(d);
+hit	prod	crates/storage-engine/src/tasks.rs:200	clock	serve	let (guard, timeout) = self.ready.wait_timeout(q, scope.slice(Duration::from_secs(60))).unwrap();
+hit	prod	crates/storage-engine/src/writer.rs:2403	clock	slot_turn	drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
+hit	test	crates/storage-engine/tests/big_objects.rs:58	test-event-poll	wait_held	std::thread::sleep(Duration::from_millis(2));
+hit	test	crates/storage-engine/tests/manual_clock.rs:61	test-clock	wait	g = self.wake.wait_timeout(g, scope.slice(left)).unwrap().0;
+hit	test	crates/storage-engine/tests/manual_clock.rs:88	test-event-wait	spawn_loop	ready_rx.recv_timeout(LIMIT).expect("the loop did not start");
+hit	test	crates/storage-engine/tests/manual_clock.rs:201	test-clock	drive_does_not_run_ahead_of_a_timed_wait_on_a_condvar	let _ = cv.wait_timeout(g, scope.slice(left)).unwrap();
+hit	test	crates/storage-engine/tests/manual_clock.rs:241	test-event-wait	advance_until_returns_when_another_thread_makes_the_condition_true	ready_rx.recv_timeout(LIMIT).unwrap();
+hit	test	crates/storage-engine/tests/manual_clock.rs:298	test-clock	a_thread_that_waits_in_slices_sees_its_deadline_before_the_clock_goes_on	let _ = cv.wait_timeout(g, scope.slice(left)).unwrap();
+hit	test	crates/storage-engine/tests/manual_clock.rs:307	test-event-wait	a_thread_that_waits_in_slices_sees_its_deadline_before_the_clock_goes_on	let seen = rx.recv_timeout(LIMIT).unwrap();
+hit	test	crates/storage-engine/tests/manual_clock.rs:332	test-clock	a_scoped_wait_that_ends_by_its_condition_does_not_hold_the_clock	g = cv.wait_timeout(g, scope.slice(left)).unwrap().0;
+hit	test	crates/storage-engine/tests/progress.rs:76	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+hit	test	crates/storage-engine/tests/seal.rs:59	test-event-poll	until	std::thread::sleep(Duration::from_millis(2));
+hit	test	crates/storage-engine/tests/seal.rs:87	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+hit	test	crates/storage-engine/tests/snapshot.rs:515	test-event-wait	snap_read	open.recv_timeout(WAIT).unwrap();
+hit	test	crates/storage-engine/tests/snapshot.rs:606	test-event-wait	a_slow_page_read_does_not_block_other_reads	entered.recv_timeout(WAIT).expect("the page read of b reached the backend");
+hit	test	crates/storage-engine/tests/snapshot.rs:609	test-event-wait	a_slow_page_read_does_not_block_other_reads	let other = done.recv_timeout(WAIT);
+hit	test	crates/storage-engine/tests/stop.rs:52	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+hit	test	crates/storage-engine/tests/takeover.rs:560	test-event-wait	swap	let (open, _) = self.opened.wait_timeout_while(open, LIMIT, |o| !*o).unwrap();
+hit	test	crates/storage-engine/tests/takeover.rs:593	test-event-wait	a_renewal_does_not_wait_behind_a_tag_call	entered_rx.recv_timeout(LIMIT).expect("the publish makes its tag");
+hit	test	crates/storage-engine/tests/takeover.rs:606	test-watchdog	a_renewal_does_not_wait_behind_a_tag_call	let renewed = done_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+hit	test	crates/storage-engine/tests/takeover.rs:653	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+hit	test	crates/storage-engine/tests/upload_slots.rs:57	test-event-poll	until	std::thread::sleep(Duration::from_millis(2));
+hit	test	crates/storage-engine/tests/upload_slots.rs:69	test-watchdog	watchdog	if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
+hit	test	crates/storage-engine/tests/upload_slots.rs:313	test-watchdog	wait	self.rx.recv_timeout(EVENT).ok()
+hit	test	crates/storage-engine/tests/upload_slots.rs:470	test-watchdog	rounds_b	ready.recv_timeout(EVENT).expect("the rounds of writer B have their track on the clock");
+hit	test	crates/storage-engine/tests/upload_slots.rs:856	test-watchdog	eng02_flush_does_not_read_the_close_flag	let got = rx.recv_timeout(EVENT).expect("the flush did not return after the held uploads ended");
+hit	test	crates/storage-engine/tests/upload_slots.rs:925	test-watchdog	sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot	let got = rx.recv_timeout(EVENT).expect("the renewal did not return while a put waited for a slot: the put holds a lock that the renewal needs");
+hit	test	crates/storage-engine/tests/upload_slots.rs:1161	test-watchdog	eng01_a_flush_waits_past_the_stall_limit_for_its_uploads	let (got, at) = rx.recv_timeout(EVENT).expect("the flush did not return after the held uploads ended");
+hit	test	crates/storage-engine/tests/upload_slots.rs:1286	test-watchdog	eng02_wait_slot_event_returns_at_once_after_an_event_since_seen	let got = rx.recv_timeout(EVENT).expect("wait_slot_event did not return after an event since seen (the large slots stay full)");
+hit	test	crates/storage-engine/tests/writer_get.rs:208	test-event-poll	put_passes_a_held_read	std::thread::sleep(Duration::from_millis(5));
+hit	test	crates/storage-engine/tests/writer_get.rs:224	test-event-wait	put_passes_a_held_read	let answer = got.recv_timeout(Duration::from_secs(3));
+hit	test	crates/storage-s3/tests/clock_adapter.rs:35	test-event-wait	paused_tokio_time_drives_the_adapter	let t0 = ready_rx.recv_timeout(REAL_LIMIT).unwrap();
+hit	test	crates/storage-s3/tests/clock_adapter.rs:53	test-event-poll	paused_tokio_time_drives_the_adapter	match done_rx.recv_timeout(Duration::from_millis(10)) {
+hit	test	crates/storage-s3/tests/emulator.rs:259	test-event-poll	a_parked_writer_loses_nothing	match go_rx.recv_timeout(s.t.renew) {
+hit	out-of-scope	crates/storage/src/journal.rs:128	out-of-scope	default	SystemJournalClock(Instant::now())
+hit	out-of-scope	crates/storage/src/journal.rs:134	out-of-scope	now	self.0.elapsed()
+hit	out-of-scope	crates/storage/src/journal.rs:291	out-of-scope	try_lock_brief	std::thread::sleep(std::time::Duration::from_millis(5));
+hit	out-of-scope	crates/storage/src/journal.rs:448	out-of-scope	gather	s = self.gathered.wait_timeout(s, slice).unwrap().0;
+hit	out-of-scope	crates/storage/src/journal.rs:967	out-of-scope	new	go_rx.lock().unwrap().recv_timeout(BOUND).expect("no result")
+hit	out-of-scope	crates/storage/src/journal.rs:974	out-of-scope	running	self.started.recv_timeout(BOUND).expect("no disk sync started")
+hit	out-of-scope	crates/storage/src/journal.rs:1142	out-of-scope	a_disk_sync_that_panics_fails_each_waiter	go_rx.lock().unwrap().recv_timeout(BOUND).expect("no go");
+hit	out-of-scope	crates/storage/src/journal.rs:1150	out-of-scope	a_disk_sync_that_panics_fails_each_waiter	started.recv_timeout(BOUND).expect("no disk sync started");
+hit	out-of-scope	crates/storage/src/mem_shared.rs:307	out-of-scope	park	let end = Instant::now() + HOLD_MAX;
+hit	out-of-scope	crates/storage/src/mem_shared.rs:314	out-of-scope	park	let left = end.saturating_duration_since(Instant::now());
+hit	out-of-scope	crates/storage/src/mem_shared.rs:320	out-of-scope	park	.wait_timeout(s, left)
+hit	out-of-scope	crates/storage/src/shared_dir.rs:895	out-of-scope	two_stages_overlap_and_a_failed_peer_blocks_publication	arrived.recv_timeout(std::time::Duration::from_secs(30)).expect("both stages must enter");
+hit	out-of-scope	crates/storage/tests/mem_shared.rs:49	out-of-scope	wait_for	std::thread::sleep(Duration::from_millis(1));
+scope	crates/metadata/src	deferred	[Crate scope]: not converted in Phase 45 (the WAL timer and the waits of metadata)
+scope	crates/storage/src	deferred	[Crate scope]: not converted in Phase 45 (scrub_walk, journal.rs)
+scope	crates/chunk-store/src	deferred	[Crate scope]: not converted in Phase 45 (only the SyncWait of sync.rs is in scope)
+scope	crates/storage/tests	deferred	[Crate scope]: not converted in Phase 45
+scope	crates/metadata/tests	deferred	[Crate scope]: not converted in Phase 45
+scope	crates/chunk-store/tests	deferred	[Crate scope]: not converted in Phase 45
+scope	crates/storage-cli/tests	deferred	[Crate scope]: not converted in Phase 45
+rule	clock	14	the clock gives the time of the wait on its line, so a test that moves the clock wakes it
+rule	clock-impl	1	SystemClock: the start of the system clock
+rule	clock-impl	1	SystemClock: the time of the system clock
+rule	clock-impl	1	SystemClock: the sleep of the system clock
+rule	clock-impl	6	ManualClock: the real-time cap of advance and sleep (a hang guard) and its internal condvar waits
+rule	primitive	1	the lock-ranked condvar wrapper: a pass-through wait; its callers are scanned
+rule	wall	2	the wall time of a log or probe line
+rule	wall	1	the wall time of a root, a pin or a gc age
+rule	wall	1	the time part of the id of a ctl request (UUIDv7)
+rule	wall	1	the age of a ctl/mount-<id>.end file from its modification time, not a wait (WR-07 of the Phase 60 review)
+rule	wall	2	the wall time of a file time (mtime, ctime)
+rule	wall	1	a timestamp, not a wait: the wall time that a touch sets as a file time
+rule	other-process	2	the flock retry of a ctl lock that another process holds
+rule	other-process	1	the ctl client poll of the reply file that the server process writes
+rule	other-process	1	the poll of a joined mount client for the lock of its mount, which the store process holds
+rule	other-process	2	the flock retry of store.lock that another process holds
+rule	other-process	1	the pause after the kill of the processes that hold a mount
+rule	other-process	11	the wait for daemon processes to end and to free their locks
+rule	other-process	3	the time limit of an external command (lsof, ps, an unmount program) that can stall on a mount that does not answer, from its start to its exit
+rule	other-process	1	the time limit of the forced unmount call of a signal stop on macOS (#786), which can stall on a mount whose server does not answer; the cap comes from the clock of the stop
+spike	crates/slicefs-cli/tests/stress_harness.rs	s5_gate_fairness	6	spike S5 (Phase 18), run by hand with --ignored: it measures the real hold and wait times of the commit gate; cargo test and CI do not run it
+unbounded	crates/slicefs-cli/tests/stress_harness.rs	start_deadlock_watchdog	1	the lock-cycle check of the stress builds with deadlock-detect: a detached thread that asks parking_lot for a cycle once each second for the life of the process; no test waits for it, and the stall watchdog of each run bounds the run
+total	prod=54	test=252	out-of-scope=83	bench=25	clock=14	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=45	event-wait=147	watchdog=50	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+exit=0
+$ bash scripts/storage-inventory.sh --gate | tail -5
+check	FORMAT	found	crates/slicefs/src/backend/dir.rs:181
+check	TryLockError	found	crates/chunk-store/src/lock_stats.rs:168
+check	struct Flock	found	crates/slicefs/src/header.rs:1030
+check	extsort	found	crates/chunk-store/src/engine.rs:41
+total	prod=409	test=2240	bench=68	local-backend=109	host-local=196	not-storage=104	store-path=0	unclassified=0	switches=18	sites=217
+exit=0
+$ scripts/fault-ledger.sh --strict
+LEDGER ok rows=22 kept=20 retired=2 pending=0
+exit=0
+$ python3 -I scripts/docs-check.py selftest | tail -3
+docs/a.md: 1 fact rows
+docs/a.md: 3 fact rows
+SELFTEST ok
+exit=0
+$ python3 -I scripts/docs-check.py pages docs/user/commands.md docs/user/config.md docs/user/install.md docs/user/limits.md docs/user/machine-id.md docs/user/quick-start.md docs/user/README.md docs/user/refs-overview.md docs/user/reporting-bugs.md docs/user/roots.md docs/user/scrub.md docs/user/troubleshooting.md docs/user/upgrade.md README.md
+pages: ok
+exit=0
+$ python3 -I scripts/docs-check.py index
+index: ok
+exit=0
+$ python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md | tail -2
+docs/user/troubleshooting.md: 52 fact rows
+facts: ok
+exit=0
+$ python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md | tail -2
+docs/user/reporting-bugs.md: 18 fact rows
+facts: ok
+exit=0
+$ python3 -I scripts/docs-check.py pages docs/design/request-handling.md docs/design/clocks.md docs/design/chunk-store.md
+pages: ok
+exit=0
+$ bash scripts/release/make-notes.sh --self-test 2>&1 | tail -2
+  ok: the repo: heading what is new
+SELFTEST make-notes.sh ok cases=108
+exit=0
+$ bash scripts/storage-inventory.sh --gate > /dev/null (exit code alone)
+exit=0
+
+$ cat 70-0[2-6]-mutations.log | grep -o "^RESULT M[0-9]*: red" | sort -u | wc -l
+44
+
+# mutations
+
+| M | plan | break | test | red |
+|---|---|---|---|---|
+| M1 | 70-02 | the Drop of HandBack does not restore the value before | `stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them` | red |
+| M2 | 70-02 | retry_or_park runs first() outside the scope | `retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park` | red |
+| M3 | 70-02 | Req::attempt runs the attempt outside the scope | `retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park` | red |
+| M4 | 70-02 | with_limits sets None | `retry::tests::a_park_has_the_hand_back_of_a_mount_by_default` | red |
+| M5 | 70-02 | the hand-back exit does not add 1 to busy.slot_wait | `eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back` | red |
+| M6 | 70-02 | the hand-back exit does not add 1 to slot_yields | `eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back` | red |
+| M7 | 70-02 | the wait reads HandBack::current().or(Some(Duration::from_secs(5))) (a thread with no hand-back hands back) | `eng03_a_scope_of_none_inside_a_scope_has_no_hand_back` | red |
+| M8 | 70-03 | the turn gives Stall the limit plus 1 ns (the stall ends one step past the limit, as a > in place of >=) | `sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress` | red |
+| M9 | 70-03 | the stall never restarts: the turn passes one fixed count to observe (the count of the first turn is the start) | `sc1_case1_a_put_waits_through_ten_rounds_of_store_progress` | red |
+| M10 | 70-03 | the hand-back is checked before the stall | `eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall` | red |
+| M11 | 70-03 | the turn uses Stall::check with the stop flag of the store | `eng01_the_slot_wait_does_not_end_at_the_stop_flag` | red |
+| M12 | 70-03 | the slice ignores the wake cap of the writer | `eng01_a_slot_wait_looks_again_at_the_wake_cap_of_the_writer` | red |
+| M13 | 70-03 | case 2 keeps the wait with no limit | `sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress` | red |
+| M14 | 70-03 | case 3 keeps the wait with no limit | `sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress` | red |
+| M15 | 70-03 | no claim step in the turn | `sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again` | red |
+| M16 | 70-03 | open_store does not set the value of the config | `opener::tests::the_stall_limit_of_the_config_reaches_each_store_of_an_app` | red |
+| M17 | 70-03 | open_store sets the config value also when the program set one | `opener::tests::a_stall_limit_that_the_program_set_in_its_tuning_stays` | red |
+| M18 | 70-03 | flush waits on the turn (one SlotWait for the flush) | `eng01_a_flush_waits_past_the_stall_limit_for_its_uploads` | red |
+| M19 | 70-03 | the turn reads the hand-back only in case 1 | `eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope` | red |
+| M20 | 70-03 | in case 2 the stall never restarts (one fixed count) | `sc1_case2_a_large_put_waits_through_ten_rounds_of_store_progress` | red |
+| M21 | 70-03 | in case 3 the stall never restarts (one fixed count) | `sc1_case3_a_backpressure_put_waits_through_ten_rounds_of_store_progress` | red |
+| M22 | 70-03 | the turn counts only the packs of its own writer (the in-flight packs of this writer, not Store::progress) | `sc1_case1_a_put_waits_through_ten_rounds_of_store_progress` | red |
+| M23 | 70-04 | a hand-back of 10 s for every caller of the front (ChunkStore::with_writer enters HandBack::enter(Some(10 s)), against D-10) | `e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end`, `a_flusher_step_waits_for_a_slot_while_uploads_end` | red |
+| M24 | 70-04 | the old fixed wait: every case of the turn gives Busy 10 s after its first turn (and its slice ends there) | `eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s` | red |
+| M25 | 70-05 | the turn does not read core.lost | `sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move` | red |
+| M26 | 70-05 | the held guard does not wake | `eng02_a_lost_lease_wakes_the_waiter_by_its_notify` | red |
+| M27 | 70-05 | wake_slot_waiters calls no notify_all | `eng02_a_close_flag_wakes_the_waiter_by_its_notify` | red |
+| M28 | 70-05 | Core::upload does not move events | `eng02_an_upload_end_moves_the_event_count` | red |
+| M29 | 70-05 | Unwound::drop does not move events | `eng02_a_panicked_upload_moves_the_event_count` | red |
+| M30 | 70-05 | the turn does not read core.closing | `sc2_close_wakes_a_waiting_put_and_returns` | red |
+| M31 | 70-05 | set_closing does not wake | `eng02_a_change_of_the_close_flag_moves_the_event_count` | red |
+| M32 | 70-05 | ChunkStore::close does not clear the flag after a failed flush | `sc2_a_failed_close_does_not_leave_the_front_closing` | red |
+| M33 | 70-05 | flush gives Stopped when the flag is set | `eng02_flush_does_not_read_the_close_flag` | red |
+| M34 | 70-05 | the turn locks held and keeps it across its slice | `sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot` | red |
+| M35 | 70-05 | Core::upload calls no notify_all | `sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move` | red |
+| M36 | 70-05 | the turn does not read core.lost (run against the mount) | `patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount` | red |
+| M37 | 70-05 | the turn does not read core.closing (run against the mount) | `patient_wait_tests::e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data_reads_back` | red |
+| M38 | 70-06 | the cut keeps the WINDOW guard across wait_slot_event | `file::tests::window_is_free_while_a_cut_waits_after_a_try_that_found_no_slot` | red |
+| M39 | 70-06 | no claim step in the turns of wait_slot_free and wait_slot_event (the claim of slot_turn takes no pack) | `file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends` | red |
+| M40 | 70-06 | no pre-wait (the loop starts with the copy) | `file::tests::a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full` | red |
+| M41 | 70-06 | try_put adds the id to fresh before it gives NoSlot | `eng02_try_put_gives_no_slot_and_changes_nothing` | red |
+| M42 | 70-06 | a new SlotWait for each pass of the loop | `file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait` | red |
+| M43 | 70-06 | wait_slot_event ignores seen | `eng02_wait_slot_event_returns_at_once_after_an_event_since_seen` | red |
+| M44 | 70-06 | try_put compresses a large object before it tests the large slots | `eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression` | red |
+
+Notes on the tally (44 rows, M1-M44, each with one red record):
+- M18 (70-03): the first runs of the flush guard were not always red (a race:
+  the clock moved before the flush was at its wait). After the fix (commits
+  81d1d652, 8c046b3a, 4b79b900) the row above is red; 70-03-mutations.log
+  keeps the history.
+- M34 (70-05): the named test sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods
+  stayed GREEN in its first run. The row counts the new engine test
+  sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot (red). A
+  third run with a stronger break (held kept across the whole slot wait) is
+  red on the named test too.
+- M38 (70-06): the named test window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot
+  stayed GREEN (its cut waits in the pre-wait, before WINDOW). The row counts
+  the new test window_is_free_while_a_cut_waits_after_a_try_that_found_no_slot (red).
+- M23 (70-04) and M35 (70-05) each have two red records; the table lists one row each.
+
+# mutations of the D70-04-1 rig fix (a separate set, not in the 44)
+
+| M | break | test | red |
+|---|---|---|---|
+| M25a | SlowPacks::write drops the track before the inner write | rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends | red (3 of 3) |
+| M25b | SlowPacks::write_shared drops the track before the inner write | rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends | red (3 of 3) |
+| M25c | before_write gives no track | rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends | red (3 of 3, also on the final form) |
+| M25d | the track shows a wait (the loop is settled while the write runs) | rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends | red (3 of 3) |
+
+# static checks
+$ git grep -q "red until 70-" -- crates
+exit=1 (1 = no ignored red test)
+$ grep -c "pub slot_stall: Duration" crates/storage-engine/src/store.rs
+1
+$ grep -c "pub slot_wait: Duration" crates/storage-engine/src/store.rs
+0
+$ git grep -nE field use of slot_wait
+exit=1 (1 = none)
+$ git diff --quiet 030a3894 -- Cargo.lock crates/*/Cargo.toml crates/slicefs/src/config.rs
+exit=0
+$ git diff --quiet 030a3894 -- scripts/safety/coverage-floor.txt
+exit=0
+# limits (now | base 030a3894)
+pub const SUBMIT_WAIT: Duration = Duration::from_secs(200); | pub const SUBMIT_WAIT: Duration = Duration::from_secs(200);
+pub const DRAIN_WAIT: Duration = Duration::from_secs(200); | pub const DRAIN_WAIT: Duration = Duration::from_secs(200);
+pub const QUEUE_BYTES: usize = 8 << 20; | pub const QUEUE_BYTES: usize = 8 << 20;
+const THROTTLE_WAIT: Duration = Duration::from_millis(200); | const THROTTLE_WAIT: Duration = Duration::from_millis(200);
+pub const PAUSE_MIN: Duration = Duration::from_millis(50); | pub const PAUSE_MIN: Duration = Duration::from_millis(50);
+pub const PAUSE_MAX: Duration = Duration::from_secs(1); | pub const PAUSE_MAX: Duration = Duration::from_secs(1);
+pub const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(60); | pub const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(60);
+pub const SLOT_YIELD: Duration = Duration::from_secs(10);
+pub(crate) const SLOT_WAKE: Duration = Duration::from_secs(1);
+            slot_stall: Duration::from_secs(60),
+
+$ cargo build -q -p slicefs-cli && python3 -I scripts/docs-check.py commands target/debug/slicefs
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+commands: ok
+exit=0
+
+# build, safety and tests (macOS, HEAD 594fc5f0; one crate at a time, each with a bound)
+check rc=0 secs=61
+clippy rc=0 secs=24
+model rc=0 secs=76
+storage-engine rc=0 secs=419
+chunk-store rc=0 secs=73
+slicefs rc=0 secs=305
+slicefs-cli rc=0 secs=1199
+DONE
+$ cargo check --workspace --all-targets
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 00s
+$ RUST_STABLE=stable scripts/safety/clippy.sh
+CLIPPY os=Darwin toolchain=stable result=ok
+UNSAFE files=38 tokens=184 result=ok
+$ RUST_STABLE=stable scripts/safety/model.sh
+MODEL bound=3
+MODEL crate=chunk-store passed=1
+MODEL crate=slicefs passed=12
+MODEL ok
+$ cargo test -p storage-engine --no-fail-fast
+storage-engine: targets=47 passed=569 failed=0 ignored=2
+$ cargo test -p chunk-store --no-fail-fast
+chunk-store: targets=15 passed=216 failed=0 ignored=3
+$ cargo test -p slicefs --no-fail-fast
+slicefs: targets=14 passed=890 failed=0 ignored=0
+$ cargo test -p slicefs-cli --no-fail-fast
+slicefs-cli: targets=90 passed=1291 failed=0 ignored=15
+$ ENG-03 and g839 tests in the slicefs run
+test patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move ... ok
+test patient_wait_tests::e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back ... ok
+test patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back ... ok
+test patient_wait_tests::e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end ... ok
+
+# Linux suite (70-07-linux.log)
+test result lines: 221; FAILED lines: 0; last line: exit=0
+passed=3648 ignored=33

@@ -8,7 +8,13 @@
 //!
 //! [`StopFlag`] is the second part: a stop ends a wait at once, with no
 //! advance of the clock (STALL-04).
+//!
+//! [`HandBack`] is the third part: the time after which a put that waits for
+//! a free upload slot gives the busy result to a caller that has a park. It
+//! is a scope of the calling thread: it holds no lock and reads no clock.
 
+use std::cell::Cell;
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -99,6 +105,51 @@ impl StopFlag {
     /// A handle with the same process part and a new own part.
     pub fn for_store(&self) -> StopFlag {
         StopFlag { process: Arc::clone(&self.process), own: Arc::new(AtomicBool::new(false)) }
+    }
+}
+
+thread_local! {
+    /// The hand-back of the calling thread (see [`HandBack`]).
+    static HAND_BACK: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// The hand-back of a put that waits for a free upload slot: after this
+/// time, counted from the first wait turn of the put, the put gives the busy
+/// result, and the caller parks the request.
+///
+/// - Only a caller that has a park sets it: a write, a flush or an fsync of
+///   a mount, through `retry_or_park` of `slicefs`.
+/// - A thread with no scope has no hand-back. It waits by the rule of the
+///   engine.
+/// - The value comes from the caller (DI). It is not a setting of the store.
+///
+/// The scope is RAII: its drop gives back the value before it, also at a
+/// panic. Scopes nest. A scope stays on its thread.
+#[doc(hidden)]
+#[must_use = "the drop of the scope ends the hand-back"]
+pub struct HandBack {
+    /// The value of the thread before this scope.
+    before: Option<Duration>,
+    /// The value is a value of the thread: the scope stays on its thread.
+    _thread: PhantomData<*const ()>,
+}
+
+impl HandBack {
+    /// Start a scope with the hand-back `d` on the calling thread (`None`:
+    /// no hand-back in the scope).
+    pub fn enter(d: Option<Duration>) -> HandBack {
+        HandBack { before: HAND_BACK.with(|c| c.replace(d)), _thread: PhantomData }
+    }
+
+    /// The hand-back of the calling thread now.
+    pub fn current() -> Option<Duration> {
+        HAND_BACK.with(Cell::get)
+    }
+}
+
+impl Drop for HandBack {
+    fn drop(&mut self) {
+        HAND_BACK.with(|c| c.set(self.before));
     }
 }
 
@@ -197,5 +248,53 @@ mod tests {
         p.stop_process();
         assert!(b.is_set());
         assert!(!StopFlag::default().is_set());
+    }
+
+    const FIVE: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn hand_back_is_none_with_no_scope() {
+        // A new thread: no scope of another test can reach it.
+        let got = std::thread::spawn(HandBack::current).join().unwrap();
+        assert_eq!(got, None);
+        assert_eq!(HandBack::current(), None);
+    }
+
+    #[test]
+    fn hand_back_scopes_nest_and_restore_the_value_before_them() {
+        {
+            let _outer = HandBack::enter(Some(FIVE));
+            assert_eq!(HandBack::current(), Some(FIVE));
+            {
+                let _none = HandBack::enter(None);
+                assert_eq!(HandBack::current(), None);
+                {
+                    let _inner = HandBack::enter(Some(Duration::from_secs(1)));
+                    assert_eq!(HandBack::current(), Some(Duration::from_secs(1)));
+                }
+                assert_eq!(HandBack::current(), None);
+            }
+            assert_eq!(HandBack::current(), Some(FIVE));
+        }
+        assert_eq!(HandBack::current(), None);
+    }
+
+    #[test]
+    fn hand_back_restores_its_value_at_a_panic() {
+        let _outer = HandBack::enter(Some(FIVE));
+        let r = std::panic::catch_unwind(|| {
+            let _inner = HandBack::enter(Some(Duration::from_secs(1)));
+            panic!("a panic inside the scope");
+        });
+        assert!(r.is_err());
+        assert_eq!(HandBack::current(), Some(FIVE));
+    }
+
+    #[test]
+    fn hand_back_is_per_thread() {
+        let _scope = HandBack::enter(Some(FIVE));
+        let other = std::thread::spawn(HandBack::current).join().unwrap();
+        assert_eq!(other, None, "a scope of one thread is seen on another");
+        assert_eq!(HandBack::current(), Some(FIVE));
     }
 }

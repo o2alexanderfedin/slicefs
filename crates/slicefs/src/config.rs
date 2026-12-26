@@ -253,6 +253,34 @@ pub fn check_stall_limit(secs: u64) -> Result<u64, String> {
     ))
 }
 
+/// The check of the stall limit of the slot wait (`Tuning::slot_stall`) of
+/// the stores of a mount, at the start of the mount (WR-01 of the Phase 70
+/// review). A program that embeds SliceFS can set this value in its
+/// `Tuning`, and the value then stays (see `App::open_store`). The rule is
+/// the rule of `mount.stall_limit`: more than 0 and at most
+/// [`STALL_LIMIT_MAX`] s.
+///
+/// The reason: a request job with no park (a release, a truncate) and no
+/// progress ends at most `stall_limit` + `slot_stall` + the throttle wait
+/// (0.2 s) + one slice of the slot wait (1 s) after its last progress. The
+/// pool watchdog aborts the daemon at [`crate::pool::SUBMIT_WAIT`] with no
+/// progress, so this sum must stay below it. With both limits at most
+/// [`STALL_LIMIT_MAX`], the assert below holds. A seed or another command
+/// with no pool does not use this check: it may keep a larger value.
+pub fn check_slot_stall(d: Duration) -> Result<Duration, String> {
+    if !d.is_zero() && d <= Duration::from_secs(STALL_LIMIT_MAX) {
+        return Ok(d);
+    }
+    Err(format!(
+        "Tuning::slot_stall of this program is {d:?}; a mount needs more than 0 s and at most {STALL_LIMIT_MAX} s: a request with no progress must end before the pool watchdog (SUBMIT_WAIT, {} s) stops the daemon",
+        crate::pool::SUBMIT_WAIT.as_secs()
+    ))
+}
+
+// The bound of `check_slot_stall`: `stall_limit` + `slot_stall` + 0.2 s + 1 s
+// stays below `SUBMIT_WAIT` when both limits are at most `STALL_LIMIT_MAX`.
+const _: () = assert!(2 * STALL_LIMIT_MAX + 2 < crate::pool::SUBMIT_WAIT.as_secs());
+
 /// Refuses a relative run folder (WR-04 of the Phase 61 review): it would
 /// put the `ctl/` folder of a store at a URL in another place for each
 /// current folder, so two mounts of one store would start two store
@@ -326,6 +354,20 @@ mod tests {
         assert_eq!(Config::builder().mount_stall_limit(67u64).build().unwrap_err().key, "mount.stall_limit");
         assert_eq!(Config::builder().mount_stall_limit(30u64).build().unwrap().mount.stall_limit, Some(30));
         assert_eq!(Config::default().mount.stall_limit, None);
+    }
+
+    /// WR-01 of the Phase 70 review: a mount refuses a `slot_stall` of 0 and
+    /// one above 66 s, and accepts each value up to 66 s (also below 1 s).
+    #[test]
+    fn the_slot_stall_of_a_mount_is_checked_against_the_pool_bound() {
+        let max = Duration::from_secs(STALL_LIMIT_MAX);
+        assert_eq!(check_slot_stall(max), Ok(max), "the maximum is accepted");
+        assert_eq!(check_slot_stall(STALL_LIMIT_DEFAULT), Ok(STALL_LIMIT_DEFAULT));
+        assert_eq!(check_slot_stall(Duration::from_millis(100)), Ok(Duration::from_millis(100)), "a value below 1 s is accepted");
+        for bad in [Duration::ZERO, max + Duration::from_nanos(1), Duration::from_secs(67), Duration::from_secs(7 * 3600)] {
+            let why = check_slot_stall(bad).unwrap_err();
+            assert!(why.contains("Tuning::slot_stall") && why.contains("at most 66 s") && why.contains("SUBMIT_WAIT, 200 s"), "{why}");
+        }
     }
 
     #[test]

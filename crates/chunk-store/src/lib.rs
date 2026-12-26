@@ -50,18 +50,35 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The error of a wait that reached `limit` (the `slot_wait` of the engine:
-/// a put waited for a free upload slot of a pack). The call can be tried
-/// again later. It also sets the busy mark of the calling thread (see
-/// [`take_store_busy`]).
-fn timed_out(what: &str, limit: Duration) -> Error {
+/// The error of a put whose wait for a free upload slot of a pack ended
+/// after `limit` (`storage_engine::Error::Busy`). The wait of the engine
+/// ends in one of two ways, and the text tells which:
+///
+/// - No pack upload of the store ended for the stall limit
+///   (`Tuning::slot_stall`): "no pack upload of the store ended for 60 s
+///   (the upload slots stay full)". The put may have waited longer: each
+///   upload end starts the stall limit again.
+/// - The caller has a park, and its hand-back (`storage_engine::HandBack`)
+///   ended the wait: "the chunk store waited 10 s for a free upload slot of
+///   a pack". The caller then parks the request. The error is mapped on the
+///   thread of the put, so the hand-back scope of that thread tells this
+///   exit. When the two limits are equal, the text is the one of the
+///   hand-back: both start at the first wait turn, so the put waited that
+///   long with no upload end.
+///
+/// The call can be tried again later. It also sets the busy mark of the
+/// calling thread (see [`take_store_busy`]).
+fn slot_busy(limit: Duration) -> Error {
     mark_store_busy();
     let secs = if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) };
-    let msg = format!("the chunk store waited {secs} for {what}");
+    let msg = match storage_engine::HandBack::current() == Some(limit) {
+        true => format!("the chunk store waited {secs} for a free upload slot of a pack"),
+        false => format!("no pack upload of the store ended for {secs} (the upload slots stay full)"),
+    };
     Error::Io(io::Error::new(io::ErrorKind::TimedOut, StoreWaitTimeout(msg)))
 }
 
-/// The inner error of `timed_out`: a caller tells it from a disk error,
+/// The inner error of `slot_busy`: a caller tells it from a disk error,
 /// which fails the store.
 #[derive(Debug)]
 struct StoreWaitTimeout(String);
@@ -74,7 +91,7 @@ impl std::fmt::Display for StoreWaitTimeout {
 
 impl std::error::Error for StoreWaitTimeout {}
 
-/// True for an error of `timed_out`.
+/// True for an error of `slot_busy`.
 fn is_store_wait(e: &Error) -> bool {
     matches!(e, Error::Io(e) if e.get_ref().is_some_and(|r| r.is::<StoreWaitTimeout>()))
 }
@@ -106,7 +123,7 @@ thread_local! {
     static STORE_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Set the busy mark of this thread. `timed_out` does it, at the place where
+/// Set the busy mark of this thread. `slot_busy` does it, at the place where
 /// a store wait ends; tests of the retry loops also call it. The mark is for
 /// this thread only: an error that another thread kept does not carry it.
 pub fn mark_store_busy() {
@@ -124,7 +141,7 @@ pub fn clear_store_busy() {
 ///
 /// The mark lets a caller on the same thread tell "busy, try again" from a
 /// real failure for an error of any type, also after the error became a
-/// `String` (as in a commit). Each `timed_out` on the thread sets the mark,
+/// `String` (as in a commit). Each `slot_busy` on the thread sets the mark,
 /// also when the code that got the error handled it and went on. An error of
 /// this kind that was not marked before is now seen as busy by the retry
 /// loops that exist. This is accepted: each retry loop keeps its own limits.
@@ -135,7 +152,10 @@ pub fn take_store_busy() -> bool {
 /// Run `f` with `count` as a progress count of this thread: each put and
 /// each read of a [`ChunkStore`] on this thread adds 1 to it. Another thread
 /// that waits for `f` can so tell a slow `f` (the count moves) from a stuck
-/// one. Every store wait ends within the `slot_wait` of the engine.
+/// one. A store wait does not always end within a fixed time. The wait of a
+/// put for a free upload slot ends when a slot is free, when no upload of
+/// the store ends for the stall limit (`Tuning::slot_stall`), or at the
+/// hand-back of a caller with a park.
 ///
 /// Calls nest, and an outer count stays: a put or read in the inner call adds
 /// 1 to each count of the thread. So the count of one write step and the

@@ -28,6 +28,15 @@ pub trait StoreOpener {
     fn knows_flag(&self, _name: &str) -> bool {
         false
     }
+
+    /// The stall limit of the slot wait (`Tuning::slot_stall`) that
+    /// [`StoreOpener::open_store`] gives each store. A mount checks it at
+    /// its start ([`crate::config::check_slot_stall`]). Default: the default
+    /// of `mount.stall_limit`.
+    #[doc(hidden)]
+    fn slot_stall(&self) -> Duration {
+        crate::config::STALL_LIMIT_DEFAULT
+    }
 }
 
 /// The places of this machine for a store.

@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, FileSync, Lsn, SharedDir};
-use storage_engine::{BranchLog, Clock, Commit, Reader, Store, Tuning, Writer};
+use storage_engine::{BranchLog, Clock, Commit, Put, Reader, SlotWait, Store, Tuning, Writer};
 
 /// The text of each write after the lease was lost.
 const LOST: &str = "the lease of the store is lost, so it writes no more; open the store again";
@@ -226,7 +226,7 @@ pub fn map_err(e: storage_engine::Error) -> Error {
         E::Corrupt(what) => Error::Corrupt(what),
         E::Missing(id) => Error::Missing(id),
         E::LeaseLost => Error::Io(io::Error::other(LOST)),
-        E::Busy(wait) => crate::timed_out("a free upload slot of a pack", wait),
+        E::Busy(wait) => crate::slot_busy(wait),
         E::BranchBusy => Error::Io(io::Error::other("another live writer has this branch")),
         E::NameTaken => Error::Io(io::Error::other("the name is taken, or was used before")),
         E::CollectorBusy => Error::Io(io::Error::other("another collector runs")),
@@ -586,6 +586,62 @@ impl ChunkStore {
         Ok(id)
     }
 
+    /// A put that never waits for a free upload slot
+    /// (`storage_engine::Writer::try_put`), with the checks and the counts of
+    /// [`ChunkStore::put`]. The counts move only when the object is stored. A
+    /// hash-only front keeps the object as `put` does and gives `Stored`.
+    pub(crate) fn try_put(&self, data: &[u8]) -> Result<Put> {
+        assert_none_at_least(Rank::Store);
+        crate::note_progress();
+        self.check_write()?;
+        if data.len() > self.store.t.max_object {
+            return Err(Error::TooLarge(data.len()));
+        }
+        let got = match &self.engine {
+            Engine::HashOnly(h) => {
+                let id = self.store.object_id(data);
+                h.put(&id, 0, data)?;
+                Put::Stored(id)
+            }
+            _ => self.with_writer(|w| w.try_put(data))?,
+        };
+        if matches!(got, Put::Stored(_)) {
+            self.puts.fetch_add(1, Ordering::Relaxed);
+            self.put_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+        Ok(got)
+    }
+
+    /// The event count of the slot wait of the writer
+    /// (`storage_engine::Writer::slot_events`). 0 on a front with no
+    /// writer that uploads (read-only, hash-only).
+    pub(crate) fn slot_events(&self) -> Result<u64> {
+        if !matches!(self.engine, Engine::Write(_)) {
+            return Ok(0);
+        }
+        self.with_writer(|w| Ok(w.slot_events()))
+    }
+
+    /// Waits until an upload slot of the kind `large` is free
+    /// (`storage_engine::Writer::wait_slot_free`). No wait on a front with
+    /// no writer that uploads: its put gives the answer.
+    pub(crate) fn wait_slot_free(&self, large: bool, wait: &mut SlotWait) -> Result<()> {
+        if !matches!(self.engine, Engine::Write(_)) {
+            return Ok(());
+        }
+        self.with_writer(|w| w.wait_slot_free(large, wait))
+    }
+
+    /// Waits until an upload slot of the kind `large` is free, or the event
+    /// count is no longer `seen` (`storage_engine::Writer::wait_slot_event`).
+    /// No wait on a front with no writer that uploads.
+    pub(crate) fn wait_slot_event(&self, seen: u64, large: bool, wait: &mut SlotWait) -> Result<()> {
+        if !matches!(self.engine, Engine::Write(_)) {
+            return Ok(());
+        }
+        self.with_writer(|w| w.wait_slot_event(seen, large, wait))
+    }
+
     /// Publishes a tag for `root` of `kind`, with an empty note. A tag is made
     /// one time. The commit covers each object that this front put before, so
     /// a tag and a collector keep them. A name that is taken is an error.
@@ -788,11 +844,12 @@ impl ChunkStore {
         done
     }
 
-    /// From now on, a put waits for a free upload slot of a pack with no
-    /// time limit, and never gives the busy error of `slot_wait`
-    /// (`storage_engine::Writer::wait_for_slots`): for a batch writer, such
-    /// as a seed with many workers, full slots are backpressure. An error on
-    /// a front that cannot write.
+    /// From now on, this front is a batch writer, such as a seed with many
+    /// workers (`storage_engine::Writer::wait_for_slots`): a full set of
+    /// upload slots is backpressure. A put waits while uploads of the store
+    /// end. It gives the busy error only when no upload of the store ends for
+    /// the stall limit (`Tuning::slot_stall`). An error on a front that
+    /// cannot write.
     pub fn wait_for_upload_slots(&self) -> Result<()> {
         if self.is_hash_only() {
             return Ok(());
@@ -809,6 +866,27 @@ impl ChunkStore {
     /// `None` for a front that is not a lean writer, or that is closed.
     pub fn base_counts(&self) -> Option<storage_engine::dedup::BaseCounts> {
         self.with_writer(|w| Ok(w.base_lookup().map(storage_engine::dedup::BaseLookup::counts))).ok().flatten()
+    }
+
+    /// The puts of the writer that handed back in the wait for a free upload
+    /// slot (see `storage_engine::HandBack`), for tests. 0 for a front with
+    /// no writer (read-only, hash-only, closed).
+    #[doc(hidden)]
+    pub fn slot_yields(&self) -> u64 {
+        self.with_writer(|w| Ok(w.slot_yields())).unwrap_or(0)
+    }
+
+    /// Sets the most real time that one slice of the slot wait of the
+    /// writer blocks (`storage_engine::Writer::set_slot_wake`), for tests
+    /// that prove a wake by its notify: with a long cap, a waiter that gets
+    /// no notify does not look again in time. An error on a front with no
+    /// writer.
+    #[doc(hidden)]
+    pub fn set_slot_wake(&self, cap: std::time::Duration) -> Result<()> {
+        self.with_writer(|w| {
+            w.set_slot_wake(cap);
+            Ok(())
+        })
     }
 
     /// Renews the lease of the writer, or the hold of a reader. Call it at a
@@ -840,7 +918,10 @@ impl ChunkStore {
 
     /// Makes the objects durable and gives the lease back. Calls again are
     /// Ok. After this the front gives an error for each call that needs the
-    /// writer.
+    /// writer. Before the flush, it wakes each put that waits for a free
+    /// upload slot: such a put ends with an error, so `close` does not wait
+    /// behind it. When the flush fails, the front stays usable: puts wait
+    /// for slots again.
     pub fn close(&self) -> Result<()> {
         assert_none_at_least(Rank::Store);
         let slot = match &self.engine {
@@ -854,10 +935,15 @@ impl ChunkStore {
         // buffered objects stay, and a later call can make them durable.
         {
             let held = unlock(slot.read());
-            match held.as_ref() {
-                None => return Ok(()),
-                Some(w) if !self.is_failed() => w.flush().map_err(|e| self.fail(e))?,
-                Some(_) => {}
+            let Some(w) = held.as_ref() else {
+                return Ok(());
+            };
+            w.set_closing(true);
+            if !self.is_failed() {
+                if let Err(e) = w.flush() {
+                    w.set_closing(false);
+                    return Err(self.fail(e));
+                }
             }
         }
         let Some(w) = unlock(slot.write()).take() else {
@@ -1021,6 +1107,33 @@ mod tests {
 
     const KIB: usize = 1 << 10;
     const MIB: usize = 1 << 20;
+
+    /// IN-04 of the Phase 70 review: the text of a busy put tells the two
+    /// exits of the slot wait. The stall exit says that no upload ended for
+    /// the stall limit (the put may have waited longer); the hand-back exit
+    /// (the thread is in a hand-back scope of that time) says how long the
+    /// put waited. A stall exit inside a scope with another hand-back keeps
+    /// the stall text. Each one is a busy error.
+    #[test]
+    fn the_busy_text_tells_the_stall_from_the_hand_back() {
+        use storage_engine::{Error as E, HandBack};
+        let text = |e: &Error| {
+            assert!(crate::is_store_busy(e), "not a busy error: {e}");
+            e.to_string()
+        };
+        let stall = text(&map_err(E::Busy(Duration::from_secs(60))));
+        assert!(stall.contains("no pack upload of the store ended for 60 s"), "{stall}");
+        assert!(!stall.contains("waited"), "{stall}");
+        let (hand, stall_in_scope) = {
+            let _scope = HandBack::enter(Some(Duration::from_secs(10)));
+            (text(&map_err(E::Busy(Duration::from_secs(10)))), text(&map_err(E::Busy(Duration::from_secs(60)))))
+        };
+        assert!(hand.contains("the chunk store waited 10 s for a free upload slot of a pack"), "{hand}");
+        assert!(stall_in_scope.contains("no pack upload of the store ended for 60 s"), "{stall_in_scope}");
+        let short = text(&map_err(E::Busy(Duration::from_millis(150))));
+        assert!(short.contains("ended for 150 ms"), "{short}");
+        crate::take_store_busy();
+    }
 
     /// A real-time watchdog: the process aborts when the test has not dropped
     /// the returned sender after `limit`, so a hang fails CI and does not

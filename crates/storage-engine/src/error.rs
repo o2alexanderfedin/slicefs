@@ -31,8 +31,11 @@ pub enum Error {
     Missing(ObjectId),
     /// The call is wrong.
     BadInput(String),
-    /// A put waited this long for a free upload slot (`Tuning::slot_wait`).
-    /// Nothing is lost and the writer works: the same call can be tried again.
+    /// A put waited for a free upload slot, and the wait ended. `d` is the
+    /// limit that ended it: the stall limit (`Tuning::slot_stall`, no upload
+    /// of the store ended for this time) or the hand-back of the caller (see
+    /// [`crate::HandBack`]). Nothing is lost and the writer works: the same
+    /// call can be tried again.
     Busy(std::time::Duration),
     /// The store does not say if the publish worked. Make the same call again.
     /// When this process ends, the collector finishes a tag, and the branch

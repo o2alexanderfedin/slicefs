@@ -1117,6 +1117,13 @@ pub(crate) fn start_in<A: MountServices>(
     host: HostRole<'_>,
     out: &LineSink,
 ) -> Result<Started, Box<dyn std::error::Error>> {
+    // WR-01 of the Phase 70 review: the stall limit of the slot wait that the
+    // stores of this mount get, before anything is read or written. A value
+    // that the program set in its `Tuning` stays in `open_store`, so the
+    // bound of the request pool is checked here, once for each root (also
+    // each root of `run_mount`, through `start_first`, and each joined root
+    // in the store process that opens its stores).
+    crate::config::check_slot_stall(app.slot_stall())?;
     // `--tar`, `--read-only` and `--follow-interval`: the flag mix is checked
     // before the store is read. The command line refuses the same mixes
     // (clap); these guards are for a caller of the library. `--tar` mounts
@@ -3014,6 +3021,53 @@ mod tests {
         assert_eq!(default, Duration::from_secs(60));
     }
 
+    /// WR-01 of the Phase 70 review: a program that embeds SliceFS and sets
+    /// a `Tuning::slot_stall` of 0 or above 66 s gets a plain error from the
+    /// start of a mount, and the start changes nothing in the store. A seed
+    /// with the same `App` works (no request pool, no bound).
+    #[test]
+    fn a_mount_refuses_a_slot_stall_of_the_program_that_breaks_the_pool_bound() {
+        fn listing(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
+            let mut out = Vec::new();
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let e = e.unwrap();
+                    let meta = e.metadata().unwrap();
+                    if meta.is_dir() {
+                        stack.push(e.path());
+                    } else {
+                        out.push((e.path(), meta.len()));
+                    }
+                }
+            }
+            out.sort();
+            out
+        }
+        for bad in [Duration::ZERO, Duration::from_secs(300)] {
+            let t = storage_engine::Tuning { slot_stall: bad, ..storage_engine::Tuning::default() };
+            let app = crate::App::builder(crate::Config::default()).tuning(t).build().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+            if bad.is_zero() {
+                // A seed with 0 puts nothing that waits; seed with the default.
+                let ok = crate::App::new(crate::Config::default()).unwrap();
+                crate::test_flow::create_seed_clone(&ok, &store, &src, "base", None).unwrap();
+            } else {
+                crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).expect("a seed keeps a large slot_stall");
+            }
+            let before = listing(&store);
+            let Err(e) = start(&app, &store, &StartArgs::default(), None) else {
+                panic!("a mount started with a slot_stall of {bad:?}");
+            };
+            let e = e.to_string();
+            assert!(e.contains("Tuning::slot_stall") && e.contains("at most 66 s") && e.contains("pool watchdog"), "{e}");
+            assert_eq!(listing(&store), before, "the refused start changed the store");
+        }
+    }
+
     /// WR-03 of the Phase 68 review: the end of a `--tar` mount sets the own
     /// stop flag and shuts the file system down, and leaves the process part
     /// clear. The order (flag first) holds by the two lines of the hook.
@@ -4727,18 +4781,20 @@ mod tests {
 
     /// #792: the replay of a write log ends with the release of each file
     /// that the log left open. Here that release meets a busy store: two
-    /// helpers keep both upload slots full for more than `slot_wait`. The
-    /// release fails, so the replay fails and the log stays (before #792 the
+    /// helpers keep both upload slots full for more than `HAND_BACK`. The
+    /// replay thread of the test hands back after `HAND_BACK`, as a request
+    /// with a park does (the production replay has no park and no
+    /// hand-back). The release fails, so the replay fails and the log stays (before #792 the
     /// replay ignored the error, and the commit of the replay lost the
     /// bytes). The next start replays the log and reads the file back.
     #[test]
     fn a_busy_store_at_the_last_release_of_a_replay_loses_no_data() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use storage_engine::Clock as _;
-        const SLOT_WAIT: Duration = Duration::from_millis(100);
+        const HAND_BACK: Duration = Duration::from_millis(100);
         const STEP: Duration = Duration::from_millis(10);
         // The disk ends its hold at this time after the start of the
-        // recovery: after the put of the release gave up (one slot wait),
+        // recovery: after the put of the release gave up (one hand-back),
         // before a put that waits after it gives up.
         const FREE_AT: Duration = Duration::from_millis(150);
 
@@ -4754,10 +4810,10 @@ mod tests {
 
         let clock = storage_engine::ManualClock::new();
         let hook = ReplayHook::new(&clock, Duration::ZERO, false);
-        // Packs of four objects and a short slot wait: two parked uploads
-        // take both upload slots, and a put that fills a pack then gives the
-        // busy error after `SLOT_WAIT`.
-        let tuning = storage_engine::Tuning { pack_objects: 4, slot_wait: SLOT_WAIT, ..r4_tuning() };
+        // Packs of four objects: two parked uploads take both upload slots,
+        // and a put of the replay thread that fills a pack then gives the
+        // busy error after its hand-back (`HAND_BACK`).
+        let tuning = storage_engine::Tuning { pack_objects: 4, ..r4_tuning() };
         let app = crate::App::builder(crate::Config::default())
             .clock(clock.clone())
             .tuning(tuning)
@@ -4818,6 +4874,8 @@ mod tests {
                 return (Err("the two uploads of the helpers did not park".to_owned()), Duration::ZERO);
             }
             clock.drive(STEP, Duration::from_secs(60), || {
+                // The fill and the replay run on this thread, with the short hand-back.
+                let _hand_back = storage_engine::HandBack::enter(Some(HAND_BACK));
                 if let Err(e) = fill_to_the_cap(&cs) {
                     return (Err(e), Duration::ZERO);
                 }
@@ -4862,7 +4920,7 @@ mod tests {
 
         eprintln!("recovery under a busy store: {recovered:?}; it ran {waited:?} of the clock; held pack writes {}", hook.held());
         assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
-        assert!(waited >= SLOT_WAIT, "no put of the recovery waited a slot wait: the store was not busy for it ({waited:?})");
+        assert!(waited >= HAND_BACK, "no put of the recovery waited its hand-back: the store was not busy for it ({waited:?})");
         // The busy error came at the release at the end of the replay, and
         // the replay gave it: else this test does not run the case.
         assert!(

@@ -3,10 +3,11 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chunk_store::ChunkStore;
 use storage_engine::liveness::LeaseHome;
-use storage_engine::Store;
+use storage_engine::{Store, Tuning};
 
 use crate::app::{App, HostPlaces, StoreOpener};
 use crate::location::Location;
@@ -44,8 +45,11 @@ impl StoreOpener for App {
     /// 3. Sets the clock, the `Tuning`, the codecs (the zstd contexts), the
     ///    read buffers, the busy-source counters, the stop flag (the process
     ///    part of the `App` and an own part) and the sibling set of the location (one for each
-    ///    location, see [`crate::AppBuilder::share_dedup`]) of this `App`;
-    ///    with `front`, calls
+    ///    location, see [`crate::AppBuilder::share_dedup`]) of this `App`.
+    ///    The stall limit of the slot wait (`Tuning::slot_stall`) is
+    ///    `mount.stall_limit` ([`HostPlaces::stall_limit`]), unless the
+    ///    `Tuning` of the program has a value other than the engine default:
+    ///    that value stays. With `front`, calls
     ///    `ChunkStore::prepare` (hash, sizes of the profile, zstd level).
     /// 4. With `lease_proof`, sets the lease home in
     ///    [`HostPlaces::journal_dir`]. When the host ids do not read, the
@@ -62,6 +66,7 @@ impl StoreOpener for App {
         let mut store = Store::new(parts.packs, parts.values, mode.scratch.clone().unwrap_or(parts.scratch));
         store.clock = self.clock();
         store.t = self.tuning().clone();
+        store.t.slot_stall = StoreOpener::slot_stall(self);
         store.codecs = self.codecs();
         store.buffers = self.buffers();
         store.busy = self.busy_counters();
@@ -80,6 +85,17 @@ impl StoreOpener for App {
 
     fn knows_flag(&self, name: &str) -> bool {
         self.known_flags().iter().any(|f| f == name)
+    }
+
+    /// The rule of `ChunkStore::prepare`: a value that the program changed
+    /// in its `Tuning` stays; else the store takes `mount.stall_limit`. A
+    /// mount checks the result at its start; a seed and the other commands
+    /// do not (they have no request pool).
+    fn slot_stall(&self) -> Duration {
+        match self.tuning().slot_stall {
+            t if t == Tuning::default().slot_stall => self.stall_limit(),
+            t => t,
+        }
     }
 }
 
@@ -284,5 +300,54 @@ mod tests {
             let e = with_s3.open_store(&s3, &OpenMode::bare()).map(drop).unwrap_err().to_string();
             assert!(e.contains("needs --local-dir"), "{e}");
         }
+    }
+
+    /// D-02: `mount.stall_limit` of the config is the stall limit of the
+    /// slot wait of each store that the `App` opens.
+    #[test]
+    fn the_stall_limit_of_the_config_reaches_each_store_of_an_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::builder().mount_stall_limit(30u64).build().unwrap();
+        let a = App::builder(config).build().unwrap();
+        let one = a.open_store(&Location::Dir(dir.path().join("one")), &OpenMode::bare()).unwrap();
+        let two = a.open_store(&Location::Dir(dir.path().join("two")), &OpenMode::bare()).unwrap();
+        assert_eq!(one.t.slot_stall, std::time::Duration::from_secs(30));
+        assert_eq!(two.t.slot_stall, std::time::Duration::from_secs(30));
+        let default = App::builder(Config::default()).build().unwrap();
+        let three = default.open_store(&Location::Dir(dir.path().join("three")), &OpenMode::bare()).unwrap();
+        assert_eq!(three.t.slot_stall, std::time::Duration::from_secs(60));
+    }
+
+    /// D-02: the rule of `ChunkStore::prepare`: a stall limit that the program
+    /// set in its `Tuning` stays, whatever the config says.
+    #[test]
+    fn a_stall_limit_that_the_program_set_in_its_tuning_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::builder().mount_stall_limit(30u64).build().unwrap();
+        let t = Tuning { slot_stall: std::time::Duration::from_secs(7), ..Tuning::default() };
+        let a = App::builder(config).tuning(t).build().unwrap();
+        let store = a.open_store(&Location::Dir(dir.path().join("store")), &OpenMode::bare()).unwrap();
+        assert_eq!(store.t.slot_stall, std::time::Duration::from_secs(7));
+    }
+
+    /// WR-01 of the Phase 70 review: `open_store` does not check the bound
+    /// of a mount. A seed and the other commands have no request pool, so a
+    /// program value above 66 s stays (`seed_existing_tests` uses 7 h).
+    #[test]
+    fn a_large_stall_limit_of_the_program_stays_outside_a_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = std::time::Duration::from_secs(7 * 3600);
+        let a = App::builder(Config::default()).tuning(Tuning { slot_stall: long, ..Tuning::default() }).build().unwrap();
+        assert_eq!(StoreOpener::slot_stall(&a), long);
+        let store = a.open_store(&Location::Dir(dir.path().join("store")), &OpenMode::bare()).unwrap();
+        assert_eq!(store.t.slot_stall, long, "the open of a store keeps the large value");
+        assert!(crate::config::check_slot_stall(long).is_err(), "a mount refuses it");
+    }
+
+    /// The engine default of the stall limit of the slot wait is the default
+    /// of `mount.stall_limit`.
+    #[test]
+    fn the_engine_default_of_the_stall_limit_is_the_config_default() {
+        assert_eq!(Tuning::default().slot_stall, crate::config::STALL_LIMIT_DEFAULT);
     }
 }
