@@ -1,0 +1,297 @@
+# Plan 70-06 mutation check (owner rule 2026-12-25)
+
+Each row: the tree under crates/ is clean; one break is applied; the named
+test runs alone (--exact); the output is below; the file is restored with
+git checkout. "RESULT Mn: red" is written only when the build worked, exactly
+one test ran, that test is FAILED with a panic, and the exit is not 0.
+A row whose named test stays green has "RESULT Mn: GREEN", and a later row
+with the same number names the test that goes red for that break.
+Harness: a script in the session scratchpad (not in the repo).
+Base: 87818fce
+
+## M38: the cut keeps the WINDOW guard across wait_slot_event -> file::tests::window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot (-p chunk-store --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/chunk-store/src/file.rs b/crates/chunk-store/src/file.rs
+index 918464f0..35c91ed4 100644
+--- a/crates/chunk-store/src/file.rs
++++ b/crates/chunk-store/src/file.rs
+@@ -360,10 +360,9 @@ impl FileWriter {
+                     match store.try_put(&win[..n])? {
+                         Put::Stored(id) => break (id, n),
+                         Put::NoSlot { large: kind } => {
+-                            // Never wait for a slot with the window held.
+-                            drop(win);
+                             large = kind;
+                             store.wait_slot_event(seen, kind, &mut wait)?;
++                            drop(win);
+                         }
+                     }
+                 }
+```
+
+Run: cargo test -p chunk-store --lib -- --exact file::tests::window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot (exit 0)
+
+```
+     Running unittests src/lib.rs (target/debug/deps/chunk_store-cfb08273adb6103d)
+test file::tests::window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 88 filtered out; finished in 0.19s
+```
+
+RESULT M38: GREEN
+
+## M38: the cut keeps the WINDOW guard across wait_slot_event (second test) -> file::tests::window_is_free_while_a_cut_waits_after_a_try_that_found_no_slot (-p chunk-store --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/chunk-store/src/file.rs b/crates/chunk-store/src/file.rs
+index 918464f0..35c91ed4 100644
+--- a/crates/chunk-store/src/file.rs
++++ b/crates/chunk-store/src/file.rs
+@@ -360,10 +360,9 @@ impl FileWriter {
+                     match store.try_put(&win[..n])? {
+                         Put::Stored(id) => break (id, n),
+                         Put::NoSlot { large: kind } => {
+-                            // Never wait for a slot with the window held.
+-                            drop(win);
+                             large = kind;
+                             store.wait_slot_event(seen, kind, &mut wait)?;
++                            drop(win);
+                         }
+                     }
+                 }
+```
+
+Run: cargo test -p chunk-store --lib -- --exact file::tests::window_is_free_while_a_cut_waits_after_a_try_that_found_no_slot (exit 101)
+
+```
+     Running unittests src/lib.rs (target/debug/deps/chunk_store-cfb08273adb6103d)
+test file::tests::window_is_free_while_a_cut_waits_after_a_try_that_found_no_slot ... FAILED
+thread 'file::tests::window_is_free_while_a_cut_waits_after_a_try_that_found_no_slot' (94517266) panicked at crates/chunk-store/src/file.rs:2170:13:
+WINDOW is held while the cut waits for an event after a try that found no slot
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 88 filtered out; finished in 20.12s
+error: test failed, to rerun pass `-p chunk-store --lib`
+```
+
+RESULT M38: red
+
+## M39: no claim step in the turns of wait_slot_free and wait_slot_event (the claim of slot_turn takes no pack) -> file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends (-p chunk-store --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index c861b770..f50c7a93 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2372,7 +2372,7 @@ impl Writer {
+         // The events that this turn has seen: read before the checks, in the
+         // same hold of `flight`.
+         let seen = fl.events;
+-        if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
++        if let Some(job) = Self::claim(&mut fl, |_| false) {
+             drop(fl);
+             drop(scope.take());
+             return self.upload(job);
+```
+
+Run: cargo test -p chunk-store --lib -- --exact file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends (exit 101)
+
+```
+     Running unittests src/lib.rs (target/debug/deps/chunk_store-cfb08273adb6103d)
+test file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends ... FAILED
+---- file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends stdout ----
+thread 'file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends' (94519840) panicked at crates/chunk-store/src/file.rs:2529:13:
+the cut did not end after the large upload failed: it did not upload the failed pack again (clock at 0ns; not settled: []; loops: []; sleeps: []; slice waits: [cut until 60s])
+    file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 88 filtered out; finished in 20.11s
+error: test failed, to rerun pass `-p chunk-store --lib`
+```
+
+RESULT M39: red
+
+## M40: no pre-wait (the loop starts with the copy) -> file::tests::a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full (-p chunk-store --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/chunk-store/src/file.rs b/crates/chunk-store/src/file.rs
+index 918464f0..e49274d2 100644
+--- a/crates/chunk-store/src/file.rs
++++ b/crates/chunk-store/src/file.rs
+@@ -349,7 +349,7 @@ impl FileWriter {
+                 let mut large = true;
+                 loop {
+                     // No copy, hash or compression while the slots are full.
+-                    store.wait_slot_free(large, &mut wait)?;
++                    let _ = large;
+                     // Read before the try: an event after it ends the wait below.
+                     let seen = store.slot_events()?;
+                     let mut win = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+```
+
+Run: cargo test -p chunk-store --lib -- --exact file::tests::a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full (exit 101)
+
+```
+     Running unittests src/lib.rs (target/debug/deps/chunk_store-cfb08273adb6103d)
+test file::tests::a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full ... FAILED
+thread 'file::tests::a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full' (94521993) panicked at crates/chunk-store/src/file.rs:2568:9:
+assertion `left == right` failed: the cut copied its window more than once while the large slots stayed full
+  left: 3
+ right: 1
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 88 filtered out; finished in 0.11s
+error: test failed, to rerun pass `-p chunk-store --lib`
+```
+
+RESULT M40: red
+
+## M41: try_put adds the id to fresh before it gives NoSlot -> eng02_try_put_gives_no_slot_and_changes_nothing (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index c861b770..1eca8582 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -1612,6 +1612,7 @@ impl Writer {
+         }
+         let large = data.len() >= t.large_object_min;
+         if large && !self.slot_free(&lock(&self.core.flight), true) {
++            self.state().fresh.insert(id);
+             return Ok(Put::NoSlot { large: true });
+         }
+         let z = pack::compress(&self.store.codecs, data, level);
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact eng02_try_put_gives_no_slot_and_changes_nothing (exit 101)
+
+```
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+test eng02_try_put_gives_no_slot_and_changes_nothing ... FAILED
+thread 'eng02_try_put_gives_no_slot_and_changes_nothing' (94522863) panicked at crates/storage-engine/tests/upload_slots.rs:1199:5:
+assertion `left == right` failed: the later put did not store the object in one new large pack
+  left: 2
+ right: 3
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M41: red
+
+## M42: a new SlotWait for each pass of the loop -> file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait (-p chunk-store --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/chunk-store/src/file.rs b/crates/chunk-store/src/file.rs
+index 918464f0..a8458a67 100644
+--- a/crates/chunk-store/src/file.rs
++++ b/crates/chunk-store/src/file.rs
+@@ -344,10 +344,10 @@ impl FileWriter {
+             } else {
+                 // One wait for the whole cut step: the stall and the
+                 // hand-back count from its first turn.
+-                let mut wait = SlotWait::default();
+                 // A big chunk is a large object on each big-chunk profile.
+                 let mut large = true;
+                 loop {
++                    let mut wait = SlotWait::default();
+                     // No copy, hash or compression while the slots are full.
+                     store.wait_slot_free(large, &mut wait)?;
+                     // Read before the try: an event after it ends the wait below.
+```
+
+Run: cargo test -p chunk-store --lib -- --exact file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait (exit 101)
+
+```
+     Running unittests src/lib.rs (target/debug/deps/chunk_store-cfb08273adb6103d)
+test file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait ... FAILED
+thread 'file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait' (94523764) panicked at crates/chunk-store/src/file.rs:2647:9:
+cut-2 handed back at 16s: the hand-back counts from its first wait at 0 s, so it is at 10s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 88 filtered out; finished in 0.11s
+error: test failed, to rerun pass `-p chunk-store --lib`
+```
+
+RESULT M42: red
+
+## M43: wait_slot_event ignores seen -> eng02_wait_slot_event_returns_at_once_after_an_event_since_seen (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index c861b770..9b182558 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -1649,7 +1649,7 @@ impl Writer {
+         let mut scope = None;
+         loop {
+             let fl = lock(&self.core.flight);
+-            if fl.events != seen || self.slot_free(&fl, large) {
++            if self.slot_free(&fl, large) {
+                 return Ok(());
+             }
+             self.slot_waits.fetch_add(1, Ordering::Relaxed);
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact eng02_wait_slot_event_returns_at_once_after_an_event_since_seen (exit 101)
+
+```
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+test eng02_wait_slot_event_returns_at_once_after_an_event_since_seen ... FAILED
+thread 'eng02_wait_slot_event_returns_at_once_after_an_event_since_seen' (94523999) panicked at crates/storage-engine/tests/upload_slots.rs:1286:38:
+wait_slot_event did not return after an event since seen (the large slots stay full): Timeout
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 20.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M43: red
+
+## M44: try_put compresses a large object before it tests the large slots -> eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index c861b770..888ed1da 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -1611,10 +1611,10 @@ impl Writer {
+             return Err(bad("the zstd level is out of range"));
+         }
+         let large = data.len() >= t.large_object_min;
++        let z = pack::compress(&self.store.codecs, data, level);
+         if large && !self.slot_free(&lock(&self.core.flight), true) {
+             return Ok(Put::NoSlot { large: true });
+         }
+-        let z = pack::compress(&self.store.codecs, data, level);
+         match self.place(id, data, false, z.as_deref(), false)? {
+             true => Ok(Put::Stored(id)),
+             false => Ok(Put::NoSlot { large }),
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression (exit 101)
+
+```
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+test eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression ... FAILED
+thread 'eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression' (94526295) panicked at crates/storage-engine/tests/upload_slots.rs:1214:5:
+assertion `left == right` failed: the try compressed the object before it found the large slots full
+  left: 3
+ right: 2
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M44: red
+
+## Tally note for 70-07
+
+- 7 distinct "RESULT Mn: red" lines: M38..M44.
+- M38: the named test (`window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot`, Plan 70-01) stays GREEN with the break. With the pre-wait of D-08, its cut waits in `wait_slot_free`, before it takes `WINDOW`, and never reaches `wait_slot_event`. So the break is not on its path. The new test `window_is_free_while_a_cut_waits_after_a_try_that_found_no_slot` (commit 87818fce) sends the cut through a try that finds no slot (a hasher seam keeps the try until a put of the test takes the slot), and it is red with the break.
+- M39: the claim step lives in `slot_turn`, the one turn of every slot wait (the put of `store_in`, `wait_slot_free`, `wait_slot_event`). The break makes the claim take no pack.
+- The tree under crates/ was clean after each row (`git status --short -- crates` empty).

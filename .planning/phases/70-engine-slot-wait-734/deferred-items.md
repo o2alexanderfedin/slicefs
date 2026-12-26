@@ -47,3 +47,20 @@ These tests failed once each at a real-time bound when the machine ran two or fo
 - `patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move`: "no event: the commit waits for the gate (no new reader gets in)" (`rt::EVENT`, 10 s), with 4 module processes in parallel.
   - 2026-12-26 (the D70-04-1 loops, see the table there): this test failed 2 times in 120 module runs with 4 in parallel on the old rig, 3 in 160 with 4 in parallel on the fixed rig, and 17 in 114 and 16 in 120 with 6 in parallel. The texts: "no event: ..." at the 10 s bound (`patient_wait_tests.rs:60`), and "the commit ran: Err(Timeout)" (`rt::within`, 10 s, `patient_wait_tests.rs:1071`). The D70-04-1 fix does not touch this test.
 - `patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back` (69-01): "no event: the helpers fill both upload slots again" (10 s), then "the parked write completed at 60.8s, before the disk was free at 150s". This was in a full `slicefs --lib` run alone. 32 runs of the test alone (8 in parallel) passed. Commit `8f8019ad` adds the held writes and the clock waits to the failure text of that event wait.
+
+## From Plan 70-06 (2026-12-26)
+
+### D70-06-1: the pre-wait of the big-chunk cut is for the large kind first (report only)
+
+- The `WINDOW` loop (D-08) waits for a free large slot before its first copy ("at first: large"). The cut does not know the size of its chunk before the copy.
+- The supported profiles allow a chunk below `large_object_min` (1 MiB by default) in this path. `ChunkProfile::new` accepts each power-of-two profile with `min < avg < max <= 16 MiB`, for example 256 KiB/1 MiB/4 MiB. A window above 1 MiB goes through `WINDOW`, and its first chunk can be from 256 KiB. Such a chunk is not a large object, but the first pre-wait waits for a large slot.
+- The profiles of the owner (1/4/16 MiB, and 1/2/4 MiB in the tests) do not have this case: each chunk of the `WINDOW` path is at least 1 MiB, so each one is a large object.
+- In the same way, a chunk that is already in the store (a dedup hit) waits for a free large slot before its try finds the hit.
+- In both cases the wait ends by the rule of the slot wait (a free large slot, the stall, the hand-back). No data is lost. The rule "at first: large" is not changed (plan rule).
+
+### D70-06-2: an error of a background upload goes to the next try of the cut (report only)
+
+- With background uploads (the default), the error of a failed upload stays in `Flight::failed`, and the next put or flush of the writer gives it once (#801). `try_put` checks it as `put` does.
+- A waiting cut takes the failed pack and uploads it again (the claim step of D-08). Its next try then gives the kept error, so this write fails, and the pack is durable.
+- The plain `put` of `store_in` does the claim in its wait, after its own check, so there the next put gets the error. The rule "the next put or flush gives the error" is the same.
+- The test of the claim step (`a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends`) thus uploads on the threads of the puts (`background_uploads: false`), where the error goes to the put whose upload failed.
