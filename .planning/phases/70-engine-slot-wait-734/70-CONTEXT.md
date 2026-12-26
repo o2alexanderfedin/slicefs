@@ -1,7 +1,7 @@
 # Phase 70: Engine slot wait (#734) - Context
 
 **Gathered:** 2026-12-25
-**Status:** Ready for planning (one owner decision open: O1, the public `Tuning` field)
+**Status:** Ready for planning (owner decision O1 answered 2026-12-25: variant A)
 
 <domain>
 ## Phase Boundary
@@ -31,7 +31,7 @@ The owner delegates reversible technical choices. Each item below is **decided (
   5. the calling thread is in a hand-back scope (D-10) and the hand-back time since the first wait turn has passed: `Err(Busy(yield))`, +1 on `busy.slot_wait` (D-13), and +1 on the writer count `slot_yields`.
   
   Otherwise the loop waits one slice. The stall check comes before the hand-back check, so a tie goes to the stall. The `Stall` and the hand-back start at the first wait turn of the put. They stay across turns and across a re-upload of a failed pack that the waiter runs itself (it keeps today's `claim` path at writer.rs:2102-2108).
-- **D-02 Stall limit (decided, reversible; the field change is O1).** `Tuning::slot_stall: Duration` replaces `Tuning::slot_wait`. The engine default is 60 s. A unit test checks that this default equals `slicefs::config::STALL_LIMIT_DEFAULT`. `App::open_store` (opener.rs:54-79) sets `store.t.slot_stall` from `HostPlaces::stall_limit()` (that is, `mount.stall_limit`) for each store that the `App` opens, as the approved milestone research says ("It feeds `slot_stall`, the park, ..."). Precedence: the rule of `ChunkStore::prepare` (engine.rs:320-345, "a size that the caller changed from the default stays"). When the `Tuning` that the program gave to `AppBuilder::tuning` has a `slot_stall` other than the engine default, that value stays. Else the config value is used. A test rig that sets `slot_stall` in its `Tuning` thus keeps it. The `config.md` text of the key gets one sentence about this.
+- **D-02 Stall limit (decided, reversible; the field change is O1, answered: A).** `Tuning::slot_stall: Duration` replaces `Tuning::slot_wait`. The engine default is 60 s. A unit test checks that this default equals `slicefs::config::STALL_LIMIT_DEFAULT`. `App::open_store` (opener.rs:54-79) sets `store.t.slot_stall` from `HostPlaces::stall_limit()` (that is, `mount.stall_limit`) for each store that the `App` opens, as the approved milestone research says ("It feeds `slot_stall`, the park, ..."). Precedence: the rule of `ChunkStore::prepare` (engine.rs:320-345, "a size that the caller changed from the default stays"). When the `Tuning` that the program gave to `AppBuilder::tuning` has a `slot_stall` other than the engine default, that value stays. Else the config value is used. A test rig that sets `slot_stall` in its `Tuning` thus keeps it. The `config.md` text of the key gets one sentence about this.
 - **D-03 Progress source (decided, reversible).** The wait reads the store-wide `Store::progress` (STALL-01 makes it the only progress count). It does not read a per-writer count. An upload of another writer of the same `Store` also resets the stall. Each slice blocks at most 1 s of real time (an engine constant, for example `SLOT_WAKE`, equal to `chunk_store::sync::WAKE`). Thus progress of another writer is seen at most 1 s late on the system clock. On a `ManualClock` a slice is already at most `TICK`.
 - **D-04 The stop flag is not read by the slot wait (decided, reversible).** The engine slot wait does not read `StopFlag`. This resolves the deferred item of Phases 68 and 69 (68-REVIEW.md:100). The reasons:
   - The final commit after `destroy` runs with the own flag set. A slot wait that ended at the flag would fail it on a full slot list.
@@ -108,8 +108,9 @@ The owner delegates reversible technical choices. Each item below is **decided (
 - Whether `store_in` and `wait_slot_event` share one function or one `SlotWait` type.
 - The shape of the test backend (a new `Turnstile` beside `LargeGate` in `seal.rs`, or new release/fail calls on `MemShared`).
 
-### Owner decisions needed (one-way doors, NOT decided)
-- **O1: The public field `Tuning::slot_wait` goes, and `Tuning::slot_stall` comes.** `Tuning` is public in `storage-engine`. A program that embeds SliceFS reaches it through `slicefs::AppBuilder::tuning` (app.rs:357). If such a program sets `slot_wait`, it does not compile after this change.
+### Owner decisions (one-way doors)
+- **O1 answered 2026-12-25: variant A approved.** Remove the public field `Tuning::slot_wait` and add the public field `Tuning::slot_stall`. No deprecated `slot_wait` field stays (variant B, "keep `slot_wait` as a deprecated field whose value is used as `slot_stall`", is not chosen). The release notes must say that a program that embeds SliceFS and sets `Tuning::slot_wait` must rename it to `Tuning::slot_stall`, and that the value now means a no-progress limit, not a fixed time. The plans use the name `slot_stall` directly. The text below is the question as it was asked.
+- **O1 (the question): The public field `Tuning::slot_wait` goes, and `Tuning::slot_stall` comes.** `Tuning` is public in `storage-engine`. A program that embeds SliceFS reaches it through `slicefs::AppBuilder::tuning` (app.rs:357). If such a program sets `slot_wait`, it does not compile after this change.
   - Recommendation: approve. ENG-01 already says that `slot_wait` is replaced, so this only confirms the API break.
   - Alternative: keep `slot_wait` as a deprecated field that nothing reads, for one release. This is a silent change of behavior for a program that sets it. The compile error is more honest.
   - Until the owner answers, the planner can do all the other work. The rename is one small task at the end of wave 1.
