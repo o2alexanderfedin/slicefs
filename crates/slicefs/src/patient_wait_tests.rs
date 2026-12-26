@@ -1603,6 +1603,13 @@ struct SlowMount {
 }
 
 fn slow_mount() -> SlowMount {
+    // A short slot wait: a put that needs an upload slot while both wait in
+    // the held backend gives the busy error after it.
+    slow_mount_with(storage_engine::Tuning { pack_objects: 4, slot_wait: Duration::from_millis(150), ..storage_engine::Tuning::default() })
+}
+
+/// [`slow_mount`] with the tuning `tuning` of the engine store.
+fn slow_mount_with(tuning: storage_engine::Tuning) -> SlowMount {
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
     let slow = Arc::new(SlowBackend {
@@ -1614,9 +1621,6 @@ fn slow_mount() -> SlowMount {
         held: AtomicUsize::new(0),
         commit_hold: AtomicBool::new(false),
     });
-    // A short slot wait: a put that needs an upload slot while both wait in
-    // the held backend gives the busy error after it.
-    let tuning = storage_engine::Tuning { pack_objects: 4, slot_wait: Duration::from_millis(150), ..storage_engine::Tuning::default() };
     let app = crate::App::builder(crate::Config::default()).clock(manual.clone()).tuning(tuning).backend(Arc::new(Arc::clone(&slow))).build().unwrap();
     let (src, store) = (dir.path().join("src"), dir.path().join("store"));
     std::fs::create_dir_all(&src).unwrap();
@@ -1719,6 +1723,12 @@ struct Helpers {
 
 impl Helpers {
     fn start(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> Helpers {
+        Helpers::start_with(m, fs, 4 << 10)
+    }
+
+    /// [`Helpers::start`] with objects of `len` bytes (a large object fills
+    /// the large slots).
+    fn start_with(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, len: usize) -> Helpers {
         m.slow.event.store(true, Ordering::SeqCst);
         m.slow.hold(true);
         let stop = Arc::new(AtomicBool::new(false));
@@ -1729,7 +1739,7 @@ impl Helpers {
                     let mut n = 0u64;
                     while !stop.load(Ordering::SeqCst) {
                         // An error is a busy store: the loop looks at `stop` and goes on.
-                        let _ = fs.content().put(&seeded(1000 * (h + 1) + n, 4 << 10));
+                        let _ = fs.content().put(&seeded(1000 * (h + 1) + n, len));
                         n += 1;
                     }
                 })
@@ -2107,4 +2117,161 @@ fn e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_re
     let mut model = first;
     model.extend_from_slice(&data);
     assert!(content == model, "a new mount reads back both writes");
+}
+
+// ── Phase 70 (#734): the engine slot wait on a mount ─────────────────────────
+
+/// The hand-back of the park of a mount (ENG-03, owner decision 2026-12-23):
+/// a request whose put waits this long for a slot goes to the park.
+const HAND_BACK: Duration = Duration::from_secs(10);
+
+/// The name of the thread of the first attempt of a parked write.
+const FIRST: &str = "the first attempt of the test";
+
+/// One held upload ends (progress of the store), the hold comes back, and
+/// the helpers fill both slots again. An event of a script: the clock does
+/// not move in it.
+fn end_one_upload(slow: &SlowBackend, fs: &SliceFsFilesystem) {
+    let before = fs.content().progress();
+    slow.hold(false);
+    rt::until("a held upload ended", || fs.content().progress() != before);
+    slow.hold(true);
+    rt::until("the helpers fill both upload slots again", || slow.held() >= 2);
+}
+
+/// The script of the Phase 70 end-to-end tests, from `t0`: one held upload
+/// ends at 59 s and one at 118 s, and the disk is free at 150 s.
+fn eng_script(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, t0: Duration, mut helpers: Helpers) -> Script {
+    let end = |n: u32| -> (Duration, Box<dyn FnOnce() + Send>) {
+        let (slow, fs) = (Arc::clone(&m.slow), Arc::clone(fs));
+        (t0 + ROUND * n, Box::new(move || end_one_upload(&slow, &fs)))
+    };
+    script_on(&m.manual, vec![end(1), end(2), (t0 + FREE_AT, Box::new(move || helpers.free()))])
+}
+
+/// ENG-03 end to end, case 2 of `store_in` (a large object with background
+/// uploads): on a mount, both large slots wait in the slow backend. A write
+/// of 64 KiB (chunks of 8 KiB and more are large objects) runs through
+/// `retry_or_park` with the park of the mount. Its first attempt hands back
+/// at 10 s: `retry_or_park` returns with no reply, and the request thread is
+/// free. Held uploads end at 59 s and 118 s; the disk is free at 150 s. The
+/// parked write completes, and a new mount reads the file back. On the base
+/// the first attempt waits with no limit, off the clock, on the request
+/// thread, and is not parked.
+#[test]
+#[ignore = "red until 70-04: ENG-03 case 2"]
+fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
+    // The default pack size: no ordinary pack fills in this test, so no
+    // request or park thread uploads into the held backend (a wait off the
+    // clock); only the large slots are full.
+    let m = slow_mount_with(storage_engine::Tuning {
+        large_object_min: 8 << 10,
+        large_seals_in_flight: Some(2),
+        ..storage_engine::Tuning::default()
+    });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let park = Arc::new(RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap());
+    let (ino, fh) = fs.test_create(1, "big", 0o644, 0, 0, 0).unwrap();
+    // Large objects of the helpers fill both large slots.
+    let helpers = Helpers::start_with(&m, &fs, 16 << 10);
+    let data = seeded(7, CHUNK);
+    let attempt = move |fs: &SliceFsFilesystem, data: &[u8]| {
+        let admit = fs.throttle_write();
+        let _op = fs.gate_shared();
+        crate::handlers::handle_write_admitted(fs, fh, 0, data, 0, admit)
+    };
+    let (done, reply) = {
+        let (tx, rx) = channel();
+        let clock = fs.clock();
+        (move |r: WriteResult| tx.send((r, clock.now())).unwrap_or(()), rx)
+    };
+    let retries = fs.store_busy_retries();
+    let t0 = m.manual.now();
+    let (back_tx, back) = channel();
+    let (fs1, park1, d1, clock) = (Arc::clone(&fs), Arc::clone(&park), data.clone(), fs.clock());
+    let first = std::thread::Builder::new()
+        .name(FIRST.to_string())
+        .spawn(move || {
+            let (fs2, d2) = (Arc::clone(&fs1), d1.clone());
+            retry_or_park(&fs1, &park1, "write", ino, d1.len(), || attempt(&fs1, &d1), move || Box::new(move || attempt(&fs2, &d2)), done);
+            back_tx.send(clock.now()).ok();
+        })
+        .unwrap();
+    let waits = || m.manual.describe().contains(&format!("{FIRST} until"));
+    rt::until("the first attempt did not hand back at 10 s: it does not wait for a slot on the clock (a wait with no limit)", || {
+        waits() || first.is_finished()
+    });
+    assert!(waits(), "the first attempt returned with no wait for a slot: the test did not run the case");
+    let script = eng_script(&m, &fs, t0, helpers);
+    // The clock moves one step at a time while the first attempt waits on
+    // it; when it has left its wait, the test waits for its return.
+    let mut back_at = None;
+    for _ in 0..(HAND_BACK + 2 * STEP).as_secs() {
+        if !waits() {
+            back_at = rt::within(&back).ok();
+            break;
+        }
+        m.manual.advance(STEP);
+    }
+    let back_at = back_at.unwrap_or_else(|| panic!("the first attempt did not hand back at 10 s: it still waits at {:?}", m.manual.now() - t0));
+    let parked = reply.try_recv().is_err();
+    let met_busy = fs.store_busy_retries() > retries;
+    let mut got = None;
+    m.manual.advance_until(STEP, 4 * LIMIT, || {
+        got = got.take().or_else(|| reply.try_recv().ok());
+        got.is_some()
+    });
+    m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
+    m.manual.advance_until(STEP, LIMIT, || park.is_empty());
+    let drained = park.close_and_drain(LIMIT);
+    first.join().expect("the thread of the first attempt");
+    drop(park);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("big");
+    let (r, at) = got.unwrap();
+    let handed = back_at - t0;
+    assert!(handed >= HAND_BACK && handed <= HAND_BACK + STEP, "the first attempt returned at {handed:?}: the hand-back is at {HAND_BACK:?}");
+    assert!(parked, "the first attempt replied: it must hand back and park");
+    assert!(met_busy, "the first attempt did not meet a busy store: the test did not run the case");
+    assert!(matches!(r, WriteResult::Ok(n) if n as usize == CHUNK), "the parked write got {r:?} at {at:?}");
+    assert!(at >= t0 + ROUND, "the parked write completed at {at:?}, before the first upload end");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// ENG-01 / D-10 end to end: a release on a mount has no park, so it gets no
+/// hand-back. Both upload slots wait in the slow backend and the open pack is
+/// full; the release of a dirty file must put. Held uploads end at 59 s and
+/// 118 s; the disk is free at 150 s. The release gives Ok at or after the
+/// first upload end (no error at 10 s), and a new mount reads the file back.
+/// On the base: an error at 10 s.
+#[test]
+#[ignore = "red until 70-04: ENG-01 release"]
+fn e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "released", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(8, CHUNK);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(CHUNK as u32));
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, 2 * LIMIT, || fill_open_pack(&fs, 1));
+    let t0 = m.manual.now();
+    let script = eng_script(&m, &fs, t0, helpers);
+    let r = m.manual.drive(STEP, 4 * LIMIT, || fs.test_release(ino, fh));
+    let at = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
+    script.join();
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("released");
+    assert_eq!(r, Ok(()), "the release gave {r:?} after {at:?}: with no park it gets no hand-back and waits while uploads end");
+    assert!(at >= ROUND, "the release ended after {at:?}, before the first upload end");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
 }
