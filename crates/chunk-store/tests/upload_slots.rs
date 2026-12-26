@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 use storage::mem_shared::MemShared;
-use storage::{PackName, SharedPacks};
+use storage::{ErrorKind, PackName, SharedPacks, StoreError};
 use storage_engine::{Clock, InScope, ManualClock, Store, Tuning};
 
 /// The default stall limit of the slot wait (`mount.stall_limit`, 60 s).
@@ -134,6 +134,8 @@ struct Gate {
     ended: u64,
     /// When set, no write is held: each held write goes on.
     open: bool,
+    /// When set, each write fails at once (see `fail_writes`).
+    fail: bool,
 }
 
 /// A backend that holds the next `n` pack writes after `hold_next(n)`, on any
@@ -182,6 +184,13 @@ impl Turnstile {
         }
     }
 
+    /// While `on`, each pack write fails at once with an error that is not
+    /// unclear (`NoSpace`), so the engine does not try it again on the
+    /// clock; it stores nothing.
+    fn fail_writes(&self, on: bool) {
+        self.lock().fail = on;
+    }
+
     /// Ends the hold: each held write goes on, and no later write is held.
     fn open(&self) {
         let mut g = self.lock();
@@ -198,6 +207,9 @@ impl SharedPacks for Turnstile {
     }
     fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
         let mut g = self.lock();
+        if g.fail {
+            return Err(StoreError::with(ErrorKind::NoSpace, "write", "the turnstile fails this write"));
+        }
         if g.open || g.arm == 0 {
             drop(g);
             return self.m.write(name, data);
@@ -485,7 +497,6 @@ fn sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods() {
 /// and every object that front A put before P reads back. On the base: P does
 /// not end.
 #[test]
-#[ignore = "red until 70-05: ENG-02 close"]
 fn sc2_close_wakes_a_waiting_put_and_returns() {
     let _dog = watchdog("sc2_close_wakes_a_waiting_put_and_returns", DOG);
     let mut r = Fronts::case1();
@@ -512,6 +523,39 @@ fn sc2_close_wakes_a_waiting_put_and_returns() {
     for d in &r.filled {
         assert_eq!(&reader.read(&storage_engine::object_id(d)).unwrap(), d);
     }
+}
+
+/// D-07: a close whose flush fails clears the close flag, so the front stays
+/// usable. Every write fails while `close()` flushes, and `close()` gives an
+/// error. Then the writes work again. A later put that has to wait (both
+/// slots held) gets its slot when one upload ends, and gives Ok, not the
+/// error of a closing front.
+#[test]
+fn sc2_a_failed_close_does_not_leave_the_front_closing() {
+    let _dog = watchdog("sc2_a_failed_close_does_not_leave_the_front_closing", DOG);
+    let mut r = Fronts::case1();
+    let first = noise(40, OBJECT);
+    r.a.put(&first).unwrap();
+    r.gate.fail_writes(true);
+    let c = r.a.close();
+    assert!(c.is_err(), "close() gave {c:?} while every write failed");
+    r.gate.fail_writes(false);
+    // The writes work again: the sync uploads the pack that the close did
+    // not write.
+    r.a.sync().unwrap();
+    assert_eq!(r.a.read(&storage_engine::object_id(&first)).unwrap(), first);
+    r.fill_a();
+    let data = noise(41, OBJECT);
+    let p = r.put_a(&data);
+    let t = r.manual.now();
+    r.gate.release_one();
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the upload end");
+    };
+    let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?}: a failed close left the front closing"));
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    assert_eq!(r.a.read(&id).unwrap(), data);
+    r.reads_back(&[data, first]);
 }
 
 /// ENG-01 on file writers: 8 `FileWriter`s of 8 MiB each on 8 threads, on a

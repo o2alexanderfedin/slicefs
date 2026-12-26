@@ -214,7 +214,8 @@ struct Flight {
     /// or a put that waits for a slot, uploads it again.
     failed: Option<Error>,
     /// The count of the events that can end a wait for a free upload slot:
-    /// an upload end (Ok or an error), a panicked upload and a lost lease.
+    /// an upload end (Ok or an error), a panicked upload, a lost lease and a
+    /// change of the close flag (`Core::closing`).
     /// It only goes up. It is read and changed under the `flight` lock; after
     /// a change the condvar `Core::slot` wakes all waiters, with the lock
     /// let go. A waiter reads it in the same hold of the lock as its checks,
@@ -387,6 +388,9 @@ pub(crate) struct Core {
     /// sets it when the `held` lock is let go (see [`Writer::held`]); a put
     /// that waits for a slot then ends with `LeaseLost`.
     lost: AtomicBool,
+    /// The front of this writer closes (see [`Writer::set_closing`]): a put
+    /// that waits for a slot ends with `Stopped`.
+    closing: AtomicBool,
     /// Wakes an idle upload thread: a job is queued, or the threads stop. It
     /// is not on the store clock: an idle thread waits for work, not for time.
     work: Condvar,
@@ -1163,6 +1167,7 @@ impl Writer {
             flight: Mutex::default(),
             slot: Condvar::new(),
             lost: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
             work: Condvar::new(),
             state: Mutex::new(State {
                 bad: store.bad.clone(),
@@ -1397,9 +1402,22 @@ impl Writer {
         self.slot_wake_ns.store(u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
+    /// Sets or clears the close flag of the front of this writer, and wakes
+    /// each put that waits for a free upload slot. While the flag is set, such
+    /// a put ends with `Stopped`, so it lets its lock of the front go and the
+    /// close does not wait behind it. A put that does not wait is not
+    /// changed, and `flush` does not read the flag. The front sets it before
+    /// the flush of its close, and clears it when that flush fails: the
+    /// writer stays usable after a failed close.
+    #[doc(hidden)]
+    pub fn set_closing(&self, on: bool) {
+        self.core.closing.store(on, Ordering::SeqCst);
+        self.core.wake_slot_waiters();
+    }
+
     /// The count of the events that can end a wait for a free upload slot
-    /// (`Flight::events`): an upload end (Ok or an error), a panicked upload
-    /// and a lost lease. It only goes up. For tests, and for a caller that
+    /// (`Flight::events`): an upload end (Ok or an error), a panicked upload,
+    /// a lost lease and a change of the close flag. It only goes up. For tests, and for a caller that
     /// waits for the next event.
     #[doc(hidden)]
     pub fn slot_events(&self) -> u64 {
@@ -2198,12 +2216,14 @@ impl Writer {
     ///    on its own thread, after the end of the scope (an upload is work,
     ///    and a clock that a test moves must not wait for it).
     /// 2. The lease is lost (`Core::lost`): the put gives `LeaseLost`.
-    /// 3. The stall: `Store::progress` did not change for
+    /// 3. The front closes (`Core::closing`, see [`Writer::set_closing`]):
+    ///    the put gives `Stopped`.
+    /// 4. The stall: `Store::progress` did not change for
     ///    [`Tuning::slot_stall`]. The put gives `Busy(slot_stall)`. An upload
     ///    of any writer of the store is progress. The stop flag is not read
     ///    (D-04): this wait waits for uploads that end by themselves, as
     ///    `flush` does.
-    /// 4. The hand-back of the calling thread (see [`crate::HandBack`]) has
+    /// 5. The hand-back of the calling thread (see [`crate::HandBack`]) has
     ///    passed: the put gives `Busy(hand-back)`. The stall comes first, so
     ///    a tie goes to the stall.
     ///
@@ -2232,6 +2252,9 @@ impl Writer {
         }
         if self.core.lost.load(Ordering::SeqCst) {
             return Err(Error::LeaseLost);
+        }
+        if self.core.closing.load(Ordering::SeqCst) {
+            return Err(Error::Stopped);
         }
         if stall.observe(progress, now) {
             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);

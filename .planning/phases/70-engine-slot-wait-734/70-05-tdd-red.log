@@ -1,0 +1,29 @@
+# Plan 70-05 Task 2: the red runs of the new tests on the Task 1 code (559f7fc7) with only the tests changed.
+
+$ cargo test -p storage-engine --test upload_slots -- eng02_ sc2_   (the plan writes the two filters with no '--'; cargo needs it)
+error[E0599]: no method named `set_closing` found for struct `Arc<Writer>` in the current scope
+error[E0599]: no method named `set_closing` found for struct `Arc<Writer>` in the current scope
+error[E0599]: no method named `set_closing` found for struct `Arc<Writer>` in the current scope
+error[E0599]: no method named `set_closing` found for struct `Arc<Writer>` in the current scope
+error[E0599]: no method named `set_closing` found for struct `Arc<Writer>` in the current scope
+For more information about this error, try `rustc --explain E0599`.
+error: could not compile `storage-engine` (test "upload_slots") due to 5 previous errors
+exit: 101
+
+$ cargo test -p chunk-store --test upload_slots sc2_
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 22.61s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-8b487e723bedf49b)
+running 2 tests
+test sc2_a_failed_close_does_not_leave_the_front_closing ... ok
+test sc2_close_wakes_a_waiting_put_and_returns ... FAILED
+failures:
+---- sc2_close_wakes_a_waiting_put_and_returns stdout ----
+thread 'sc2_close_wakes_a_waiting_put_and_returns' (93231226) panicked at crates/chunk-store/tests/upload_slots.rs:511:9:
+the waiting put did not end at close()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    sc2_close_wakes_a_waiting_put_and_returns
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 20.02s
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+exit: 101
+# Note: sc2_a_failed_close_does_not_leave_the_front_closing passes here: the Task 1 code has no close flag, so no flag can stay set. It is a guard of the rule; M32 proves it.

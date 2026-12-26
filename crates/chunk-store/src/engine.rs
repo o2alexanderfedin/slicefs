@@ -849,7 +849,10 @@ impl ChunkStore {
 
     /// Makes the objects durable and gives the lease back. Calls again are
     /// Ok. After this the front gives an error for each call that needs the
-    /// writer.
+    /// writer. Before the flush, it wakes each put that waits for a free
+    /// upload slot: such a put ends with an error, so `close` does not wait
+    /// behind it. When the flush fails, the front stays usable: puts wait
+    /// for slots again.
     pub fn close(&self) -> Result<()> {
         assert_none_at_least(Rank::Store);
         let slot = match &self.engine {
@@ -863,10 +866,15 @@ impl ChunkStore {
         // buffered objects stay, and a later call can make them durable.
         {
             let held = unlock(slot.read());
-            match held.as_ref() {
-                None => return Ok(()),
-                Some(w) if !self.is_failed() => w.flush().map_err(|e| self.fail(e))?,
-                Some(_) => {}
+            let Some(w) = held.as_ref() else {
+                return Ok(());
+            };
+            w.set_closing(true);
+            if !self.is_failed() {
+                if let Err(e) = w.flush() {
+                    w.set_closing(false);
+                    return Err(self.fail(e));
+                }
             }
         }
         let Some(w) = unlock(slot.write()).take() else {

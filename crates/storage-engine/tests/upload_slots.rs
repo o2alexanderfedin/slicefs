@@ -145,6 +145,9 @@ struct Gate {
     ended: u64,
     /// When set, no write is held: each held write goes on.
     open: bool,
+    /// When set, the next write on an upload thread of a writer
+    /// (`slicefs-upload`) panics (see `panic_next_upload`).
+    panic_upload: bool,
 }
 
 /// A backend that holds the next `n` pack writes after `hold_next(n)`, on any
@@ -215,6 +218,12 @@ impl Turnstile {
         drop(g);
         self.cv.notify_all();
     }
+
+    /// The next pack write on an upload thread of a writer panics, as a
+    /// backend client that panics.
+    fn panic_next_upload(&self) {
+        self.lock().panic_upload = true;
+    }
 }
 
 impl SharedPacks for Turnstile {
@@ -223,6 +232,11 @@ impl SharedPacks for Turnstile {
     }
     fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
         let mut g = self.lock();
+        if g.panic_upload && std::thread::current().name() == Some("slicefs-upload") {
+            g.panic_upload = false;
+            drop(g);
+            panic!("the turnstile panics this upload");
+        }
         if g.open || g.arm == 0 {
             drop(g);
             return self.m.write(name, data);
@@ -635,10 +649,14 @@ fn sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_pr
 // ── SC2: the wakes of a waiting put (case-1 rig, the clock does not move) ────
 
 /// A guard: an upload end wakes the waiting put, which takes the free slot.
+/// The rig is the one of the notify tests (D-05): a clock whose slices last
+/// until a wake, a stall limit of 1 h and a wake cap of 1 h. So only the
+/// notify of the upload end can end the wait in time.
 #[test]
 fn sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move() {
     let _dog = watchdog("sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move", DOG);
-    let mut r = Two::case1();
+    let mut r = Two::with_spy(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: Duration::from_secs(3600), ..Tuning::default() }, true);
+    r.a.set_slot_wake(Duration::from_secs(3600));
     r.fill_a();
     let data = noise(40, OBJECT);
     let p = r.put_a(&data);
@@ -792,6 +810,96 @@ fn eng02_a_lost_lease_seen_by_another_call_wakes_the_waiter() {
     r.gate.open();
     r.fillers_done();
     drop(other);
+}
+
+// ── ENG-02: the close flag and the event count (Plan 70-05) ──────────────────
+
+/// D-07: the close flag wakes the waiting put by its notify (the rig of
+/// `notify_rig`: with no notify it sleeps for an hour). The put ends with
+/// `Stopped` within the event bound, with no move of the clock. When the
+/// flag is cleared, the writer works again.
+#[test]
+fn eng02_a_close_flag_wakes_the_waiter_by_its_notify() {
+    let _dog = watchdog("eng02_a_close_flag_wakes_the_waiter_by_its_notify", DOG);
+    let mut r = Two::with_spy(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: Duration::from_secs(3600), ..Tuning::default() }, true);
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    r.fill_a();
+    let p = r.put_a(&noise(60, OBJECT));
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    r.a.set_closing(true);
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the close flag: no notify woke it (its slice lasts an hour)");
+    };
+    assert!(matches!(got, Err(Error::Stopped)), "the put gave {got:?} at {at:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    r.a.set_closing(false);
+    r.reads_back(&[], 0);
+}
+
+/// D-07 and the Deferred rule: `flush` does not read the close flag. With the
+/// flag set and two held uploads, a flush on another thread waits; when the
+/// hold ends, it gives Ok and each object reads back.
+#[test]
+fn eng02_flush_does_not_read_the_close_flag() {
+    let _dog = watchdog("eng02_flush_does_not_read_the_close_flag", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    r.a.set_closing(true);
+    let (tx, rx) = mpsc::channel();
+    let a = r.a.clone();
+    let flusher = std::thread::Builder::new().name("flush".to_string()).spawn(move || tx.send(a.flush()).ok()).unwrap();
+    until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() >= 1 || flusher.is_finished());
+    r.gate.open();
+    // real time: watchdog: the bound of the result of the flush on its own thread; a flush that does not return fails the test
+    let got = rx.recv_timeout(EVENT).expect("the flush did not return after the held uploads ended");
+    assert!(got.is_ok(), "the flush gave {got:?} with the close flag set: flush must not read it");
+    flusher.join().unwrap();
+    r.reads_back(&[], 0);
+}
+
+/// D-05: an upload end with Ok and an upload end with an error each add 1 to
+/// the event count.
+#[test]
+fn eng02_an_upload_end_moves_the_event_count() {
+    let _dog = watchdog("eng02_an_upload_end_moves_the_event_count", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let events = r.a.slot_events();
+    r.gate.release_one();
+    until(&|| format!("the upload end with Ok did not move the event count: {} from {events}", r.a.slot_events()), || r.a.slot_events() == events + 1);
+    r.gate.fail_one();
+    until(&|| format!("the upload end with an error did not move the event count: {} from {events}", r.a.slot_events()), || r.a.slot_events() == events + 2);
+    // The helper put whose upload failed gives the error.
+    r.reads_back(&[], 1);
+}
+
+/// D-05: a panicked upload (a background upload of a large pack whose write
+/// panics) adds 1 to the event count. The next flush gives the error of the
+/// upload, and the flush after it uploads the pack again.
+#[test]
+fn eng02_a_panicked_upload_moves_the_event_count() {
+    let _dog = watchdog("eng02_a_panicked_upload_moves_the_event_count", DOG);
+    let r = Two::case2();
+    let events = r.a.slot_events();
+    r.gate.panic_next_upload();
+    let data = noise(61, LARGE);
+    r.a.put(&data).unwrap();
+    until(&|| format!("the panicked upload did not move the event count: {} from {events}", r.a.slot_events()), || r.a.slot_events() == events + 1);
+    assert!(r.a.flush().is_err(), "the flush did not give the error of the panicked upload");
+    r.a.flush().unwrap();
+    assert_eq!(r.a.get(&storage_engine::object_id(&data)).unwrap(), data);
+}
+
+/// D-05: each change of the close flag adds 1 to the event count.
+#[test]
+fn eng02_a_change_of_the_close_flag_moves_the_event_count() {
+    let r = Two::case1();
+    let events = r.a.slot_events();
+    r.a.set_closing(true);
+    assert_eq!(r.a.slot_events(), events + 1, "setting the close flag did not move the event count");
+    r.a.set_closing(false);
+    assert_eq!(r.a.slot_events(), events + 2, "clearing the close flag did not move the event count");
 }
 
 // ── ENG-03: the hand-back of a caller with a park ────────────────────────────

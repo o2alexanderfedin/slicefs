@@ -2656,3 +2656,62 @@ fn e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount
     assert_eq!(at, seen_at, "the release ended at {at:?}, not when the mount saw the lost lease at {seen_at:?}");
     assert!(content == kept, "a new mount reads file A back");
 }
+
+/// The name of the thread of the put of the ENG-02 close test.
+const PUT: &str = "the put of the test";
+
+/// ENG-02 end to end: `close()` of the front of a mount wakes a put that
+/// waits for a slot. On a mount, file A is written, released and committed.
+/// Both upload slots wait in the slow backend and the open pack is full. A
+/// test thread puts an object through the front of the mount; it waits for
+/// a slot. Another thread calls `close()` of that front. The put ends with
+/// an error at once, with no move of the clock. When the hold ends,
+/// `close()` returns Ok. A new mount reads file A back. A real unmount stops
+/// each request and the flusher before `close()`, so only a thread that
+/// uses the front itself (a program, a test) can wait in `close()`. On the
+/// code before the wake, the put does not end.
+#[test]
+fn e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data_reads_back() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino_a, fh_a) = fs.test_create(1, "kept", 0o644, 0, 0, 0).unwrap();
+    let kept = seeded(31, CHUNK);
+    assert_eq!(fs.test_write(fh_a, 0, &kept), Ok(CHUNK as u32));
+    assert_eq!(fs.test_release(ino_a, fh_a), Ok(()));
+    slicefs_traits::MetadataStore::commit(&**fs.meta()).unwrap();
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, 2 * LIMIT, || fill_open_pack(&fs, 1));
+    let (tx, put_done) = channel();
+    let (fs1, clock) = (Arc::clone(&fs), fs.clock());
+    let put = std::thread::Builder::new()
+        .name(PUT.to_string())
+        .spawn(move || {
+            let r = fs1.content().put(&seeded(32, 4 << 10)).map(|_| ()).map_err(|e| e.to_string());
+            tx.send((r, clock.now())).ok();
+        })
+        .unwrap();
+    let waits = || m.manual.describe().contains(&format!("{PUT} until"));
+    rt::until_with("the put waits for a slot on the clock", || m.manual.describe(), || waits() || put.is_finished());
+    assert!(waits(), "the put returned with no wait for a slot: the test did not run the case");
+    let t = m.manual.now();
+    let (ctx, closed) = channel();
+    let fs2 = Arc::clone(&fs);
+    let closer = std::thread::Builder::new().name("the close of the test".to_string()).spawn(move || ctx.send(fs2.content().close().map_err(|e| e.to_string())).ok()).unwrap();
+    let (r, at) = match rt::within(&put_done) {
+        Ok(got) => got,
+        Err(_) => panic!("the put did not end at close() of the front: {}", m.manual.describe()),
+    };
+    helpers.free();
+    let c = rt::within(&closed);
+    put.join().expect("the put thread");
+    closer.join().expect("the close thread");
+    drop(fs);
+    // The final commit of the stop meets a closed front: not asserted.
+    let _ = m.unmount(started);
+    let content = m.read_back("kept");
+    assert!(r.is_err(), "the put gave {r:?} at {at:?}: close() must end it with an error");
+    assert_eq!(at, t, "the put ended at {at:?}: the clock moved from {t:?}");
+    assert_eq!(c, Ok(Ok(())), "close() did not return Ok after the hold ended");
+    assert!(content == kept, "a new mount reads file A back");
+}
