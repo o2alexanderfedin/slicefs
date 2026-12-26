@@ -277,12 +277,13 @@ and lists affected files; it does not scan every physical pack or copy. See [Che
 ## Known issues
 
 - [#170](https://github.com/o2alexanderfedin/slicefs/issues/170): a store
-  is busy when all its upload slots stay busy for 10 s. For example, a pack
-  upload does not end on a disk that stops. When the store is busy, a write,
-  a `flush` (`close`) and an `fsync` wait and try again while the store makes
-  progress. They fail with `EIO` when no pack upload ends for
-  `mount.stall_limit` (default 60 s). The first try can wait up to 10 s on its
-  own thread.
+  is busy when its upload slots stay full and no pack upload ends for
+  `mount.stall_limit` (default 60 s). For example, a pack upload does not end
+  on a disk that stops. When the store is busy, a write, a `flush` (`close`)
+  and an `fsync` wait and try again while the store makes progress. They fail
+  with `EIO` when no pack upload ends for
+  `mount.stall_limit`. The first try can wait up to 10 s for a free upload
+  slot on its own thread. This wait does not make the request fail.
   After that, the request is parked (put aside; this came with
   [#174](https://github.com/o2alexanderfedin/slicefs/issues/174), which is closed). Its thread continues with
   other requests. This is also true with 1 worker. One
@@ -299,6 +300,17 @@ and lists affected files; it does not scan every physical pack or copy. See [Che
   meets a busy store loses no data. The file stays in memory and in the write
   log, and a later commit stores it. On a disk that stops, the daemon can stop.
   The mount then gives `ENOTCONN`.
+- [#734](https://github.com/o2alexanderfedin/slicefs/issues/734): a slow
+  link has a floor. One whole pack upload must end within
+  `mount.stall_limit`. A pack of many objects holds at most 32 MiB with the
+  default chunk profile (`Tuning::pack_bytes`). With a profile of larger
+  chunks, the most is 4 times the largest chunk, but not more than 64 MiB. A
+  pack of one large chunk has the size of that chunk. With the default limit
+  of 60 s, a full pack of 32 MiB needs a link of about 550 KiB/s. On a slower
+  link, no pack upload ends within the limit. Then a request of a mount fails
+  with `EIO`, and `slicefs seed` stops with the busy error of the store.
+  Other waits for a free upload slot (the flusher, a commit, a release, the
+  replay of the write log and the collector) also end at this limit.
 - [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
   container or a systemd unit with a low memory limit, the daemon can be
   stopped by the OOM killer. The defaults do not read that limit.

@@ -8,3 +8,7 @@ This is a patch release (a release with small changes and fixes). The store form
   - A flush, an `fsync` and the flush of a `close` wait and try again. A write waits and tries again. The flusher tries again on its next pass. The file stays dirty until its manifest page is stored.
   - The last release of a file gives an I/O error (errno 5). The file stays dirty in memory, and a later flush, commit or release stores it.
   - A truncate or a size change of a file, and the create of a symbolic link, give an I/O error (errno 5). A busy data chunk on these paths gave the same error before. A symbolic link that fails in this way leaves no entry, so you can create it again.
+
+### Changes for programs that embed SliceFS
+
+- The field `Tuning::slot_wait` is removed. A program that embeds SliceFS and sets this field must rename it to `Tuning::slot_stall`. The value has a new meaning. Before, it was a fixed wait for a free upload slot (default 10 s). Now it is a time with no store progress: no pack upload of the store ends in that time. The default is 60 s. A put that needs a free upload slot waits while pack uploads end. The put gives `Busy` only when no pack upload ends for this time. When the program keeps the default value of `Tuning::slot_stall`, the store of a slicefs `App` takes the value of the key `mount.stall_limit`.
