@@ -905,19 +905,17 @@ fn eng01_a_flush_waits_past_the_stall_limit_for_its_uploads() {
     let mut r = Two::case1();
     r.fill_a();
     let (tx, rx) = mpsc::channel();
-    let (started_tx, started) = mpsc::channel();
     let (a, manual) = (r.a.clone(), r.manual.clone());
+    assert_eq!(r.a.slot_waits(), 0);
     let flusher = std::thread::Builder::new()
         .name("flush".to_string())
         .spawn(move || {
-            started_tx.send(()).ok();
             let got = a.flush();
             tx.send((got, manual.now())).ok();
         })
         .unwrap();
-    // real time: watchdog: the flush thread starts before the clock moves
-    started.recv_timeout(EVENT).expect("the flush thread did not start");
-    until(&|| "the flush does not wait for a slot".to_string(), || r.gate.held() == 2 && !flusher.is_finished());
+    // The flush is at its wait for a slot before the clock moves.
+    until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() >= 1);
     // Three stall limits pass from the start, and from the first read of the
     // clock by the flush if it reads it (its wait reads no clock, but a wait
     // on the stall turn does, and maybe late).

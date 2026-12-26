@@ -308,7 +308,7 @@ pub struct Writer {
     uploads: Uploads,
     /// This is a batch writer (see [`Writer::wait_for_slots`]).
     slot_backpressure: AtomicBool,
-    /// The turns in which a put waited for a free upload slot.
+    /// The turns in which a put or a flush waited for a free upload slot.
     slot_waits: AtomicU64,
     /// The puts that handed back in the slot wait (see [`crate::HandBack`]).
     slot_yields: AtomicU64,
@@ -1319,8 +1319,8 @@ impl Writer {
         self.slot_backpressure.store(true, Ordering::Relaxed);
     }
 
-    /// The turns in which a put of this writer waited for a free upload slot
-    /// (for tests and counts).
+    /// The turns in which a put or a flush of this writer waited for a free
+    /// upload slot (for tests and counts).
     pub fn slot_waits(&self) -> u64 {
         self.slot_waits.load(Ordering::Relaxed)
     }
@@ -2330,6 +2330,7 @@ impl Writer {
                 // packs only: a large pack in flight does not hold them.
                 if fl.packs.iter().filter(|s| !s.large).count() >= limit {
                     drop(opens);
+                    self.slot_waits.fetch_add(1, Ordering::Relaxed);
                     self.flush_wait_slot(fl)?;
                     continue;
                 }
