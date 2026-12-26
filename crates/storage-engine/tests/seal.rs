@@ -1076,6 +1076,28 @@ fn zero_large_slots_is_a_bad_tuning() {
     assert!(matches!(w.put(b"x"), Err(Error::BadInput(_))));
 }
 
+/// WR-01 of the Phase 70 review: a stall limit of 0 is a bad tuning. With
+/// it, each put that waits for a slot would give `Busy` at its first turn.
+/// The engine sets no upper limit: a seed may wait for hours (the bound of a
+/// mount is checked at the start of the mount, in `slicefs`).
+#[test]
+fn a_stall_limit_of_zero_is_a_bad_tuning_and_a_long_one_is_not() {
+    let m = Arc::new(MemShared::new());
+    let s = store(&m, Tuning { slot_stall: Duration::ZERO, ..Tuning::default() });
+    let w = branch(&s);
+    match w.put(b"x") {
+        Err(Error::BadInput(why)) => assert!(why.contains("slot_stall is 0"), "{why}"),
+        other => panic!("a stall limit of 0 gave {other:?}"),
+    }
+    let long = Duration::from_secs(7 * 3600);
+    let m = Arc::new(MemShared::new());
+    let s = store(&m, Tuning { slot_stall: long, ..Tuning::default() });
+    let w = branch(&s);
+    let id = w.put(b"x").expect("a long stall limit is a good tuning");
+    w.flush().unwrap();
+    assert_eq!(w.get(&id).unwrap(), b"x");
+}
+
 // ── Background uploads of large packs (#709, plan 57-07) ─────────────────────
 
 /// The classes of [`class_tuning`], with the upload threads of large packs on.

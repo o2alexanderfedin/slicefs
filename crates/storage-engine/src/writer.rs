@@ -1951,6 +1951,9 @@ impl Writer {
         if t.index_keys_max == 0 {
             return Err(Error::BadInput("index_keys_max is 0: a branch open could read no delta of the store index".into()));
         }
+        if t.slot_stall.is_zero() {
+            return Err(Error::BadInput("slot_stall is 0: each put that waits for a free upload slot would give Busy at once".into()));
+        }
         if t.max_object > Tuning::MAX_OBJECT_LIMIT {
             return Err(Error::BadInput(format!(
                 "max_object {} is above the limit {}",

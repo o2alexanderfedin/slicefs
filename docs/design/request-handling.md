@@ -128,7 +128,14 @@ Store work and write-log syncs come in addition to these bounds, and they
 count as progress. Each progress that a wait sees also tells the pool that
 the workers move (`pool::tick`). The 200 s limits of the pool
 (`SUBMIT_WAIT`, `DRAIN_WAIT`) stay above both bounds: `check_stall_limit`
-allows at most 66 s, so 200 s stays above 3 x `stall_limit`.
+allows at most 66 s, so 200 s stays above 3 x `stall_limit`. A program
+that embeds SliceFS can set `Tuning::slot_stall` itself. Then the store
+keeps that value, also when it is not `stall_limit`. Thus the start of a
+mount checks `slot_stall` too (`check_slot_stall`): a value of 0 or a
+value above 66 s stops the mount with an error that names
+`Tuning::slot_stall`. With both limits at most 66 s, the second bound is
+at most 66 + 66 + 0.2 + 1 = 133.2 s. A seed and the other commands have no
+request pool, so they keep a larger value.
 
 The step wait and the gate wait have no upper limit while the store makes
 progress. Store progress also comes from work that is not the holder: the

@@ -54,6 +54,9 @@ pub const DEFAULT_WORKERS_MAX_MACOS: usize = 4;
 ///
 /// Its store work and its `flush_wal` come in addition, and they count as
 /// progress. `check_stall_limit` keeps this value above 3 x `stall_limit`.
+/// A program can set `Tuning::slot_stall` itself; `check_slot_stall` refuses
+/// a mount whose value is 0 or above `STALL_LIMIT_MAX` (66 s), so the second
+/// bound stays below this value.
 pub const SUBMIT_WAIT: Duration = Duration::from_secs(200);
 
 /// The longest time that the drain at unmount waits for the workers with no

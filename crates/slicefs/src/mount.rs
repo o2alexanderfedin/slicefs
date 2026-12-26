@@ -1117,6 +1117,11 @@ pub(crate) fn start_in<A: MountServices>(
     host: HostRole<'_>,
     out: &LineSink,
 ) -> Result<Started, Box<dyn std::error::Error>> {
+    // WR-01 of the Phase 70 review: the stall limit of the slot wait that the
+    // stores of this mount get, before anything is read or written. A value
+    // that the program set in its `Tuning` stays in `open_store`, so the
+    // bound of the request pool is checked here, once for each root.
+    crate::config::check_slot_stall(app.slot_stall())?;
     // `--tar`, `--read-only` and `--follow-interval`: the flag mix is checked
     // before the store is read. The command line refuses the same mixes
     // (clap); these guards are for a caller of the library. `--tar` mounts
@@ -1795,6 +1800,9 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     }
     // Pre-flight: refuse bad dirty-data values before anything changes.
     args.dirty.check()?;
+    // And a stall limit of the slot wait above the bound of the request pool
+    // (`start_in` checks it again for each root).
+    crate::config::check_slot_stall(app.slot_stall())?;
 
     // The request worker count, read once (Phase 21).
     let (n_workers, how) = match workers {
@@ -3012,6 +3020,53 @@ mod tests {
         end(&manual, started);
         assert_eq!(default, crate::config::STALL_LIMIT_DEFAULT, "no key: the default");
         assert_eq!(default, Duration::from_secs(60));
+    }
+
+    /// WR-01 of the Phase 70 review: a program that embeds SliceFS and sets
+    /// a `Tuning::slot_stall` of 0 or above 66 s gets a plain error from the
+    /// start of a mount, and the start changes nothing in the store. A seed
+    /// with the same `App` works (no request pool, no bound).
+    #[test]
+    fn a_mount_refuses_a_slot_stall_of_the_program_that_breaks_the_pool_bound() {
+        fn listing(dir: &Path) -> Vec<(std::path::PathBuf, u64)> {
+            let mut out = Vec::new();
+            let mut stack = vec![dir.to_path_buf()];
+            while let Some(d) = stack.pop() {
+                for e in std::fs::read_dir(&d).unwrap() {
+                    let e = e.unwrap();
+                    let meta = e.metadata().unwrap();
+                    if meta.is_dir() {
+                        stack.push(e.path());
+                    } else {
+                        out.push((e.path(), meta.len()));
+                    }
+                }
+            }
+            out.sort();
+            out
+        }
+        for bad in [Duration::ZERO, Duration::from_secs(300)] {
+            let t = storage_engine::Tuning { slot_stall: bad, ..storage_engine::Tuning::default() };
+            let app = crate::App::builder(crate::Config::default()).tuning(t).build().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (src, store) = (dir.path().join("src"), dir.path().join("store"));
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+            if bad.is_zero() {
+                // A seed with 0 puts nothing that waits; seed with the default.
+                let ok = crate::App::new(crate::Config::default()).unwrap();
+                crate::test_flow::create_seed_clone(&ok, &store, &src, "base", None).unwrap();
+            } else {
+                crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).expect("a seed keeps a large slot_stall");
+            }
+            let before = listing(&store);
+            let Err(e) = start(&app, &store, &StartArgs::default(), None) else {
+                panic!("a mount started with a slot_stall of {bad:?}");
+            };
+            let e = e.to_string();
+            assert!(e.contains("Tuning::slot_stall") && e.contains("at most 66 s") && e.contains("pool watchdog"), "{e}");
+            assert_eq!(listing(&store), before, "the refused start changed the store");
+        }
     }
 
     /// WR-03 of the Phase 68 review: the end of a `--tar` mount sets the own
