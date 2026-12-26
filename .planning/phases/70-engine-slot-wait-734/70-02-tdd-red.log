@@ -1,0 +1,283 @@
+# 70-02 Task 2: red runs of the hand-back tests. Each run has one break of the Task 1 code; the break was undone after the run.
+
+# break: the Drop of HandBack does not restore the value before it
+# run: cargo test -p storage-engine --lib stall::tests
+# exit: 101
+test stall::tests::a_stop_of_one_store_leaves_the_others_and_the_process_stop_reaches_all ... ok
+test stall::tests::no_progress_is_seen_at_exactly_the_limit_and_not_before ... ok
+test stall::tests::left_is_the_time_to_the_limit ... ok
+test stall::tests::a_change_of_the_count_starts_the_time_again ... ok
+test stall::tests::hand_back_is_none_with_no_scope ... ok
+test stall::tests::hand_back_is_per_thread ... ok
+test stall::tests::hand_back_restores_its_value_at_a_panic ... FAILED
+test stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them ... FAILED
+test stall::tests::the_stop_flag_ends_a_wait_at_once_with_no_clock_advance ... ok
+failures:
+thread 'stall::tests::hand_back_restores_its_value_at_a_panic' (88764365) panicked at crates/storage-engine/src/stall.rs:287:13:
+thread 'stall::tests::hand_back_restores_its_value_at_a_panic' (88764365) panicked at crates/storage-engine/src/stall.rs:290:9:
+assertion `left == right` failed
+  left: Some(1s)
+ right: Some(5s)
+thread 'stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them' (88764366) panicked at crates/storage-engine/src/stall.rs:275:17:
+assertion `left == right` failed
+  left: Some(1s)
+ right: None
+failures:
+    stall::tests::hand_back_restores_its_value_at_a_panic
+    stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them
+test result: FAILED. 7 passed; 2 failed; 0 ignored; 0 measured; 152 filtered out; finished in 0.00s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 02s
+     Running unittests src/lib.rs (target/debug/deps/storage_engine-18336a3ecde6ace9)
+error: test failed, to rerun pass `-p storage-engine --lib`
+
+# break: a thread with no scope has a hand-back (the cell starts at Some(1 s))
+# run: cargo test -p storage-engine --lib stall::tests
+# exit: 101
+test stall::tests::a_stop_of_one_store_leaves_the_others_and_the_process_stop_reaches_all ... ok
+test stall::tests::left_is_the_time_to_the_limit ... ok
+test stall::tests::a_change_of_the_count_starts_the_time_again ... ok
+test stall::tests::no_progress_is_seen_at_exactly_the_limit_and_not_before ... ok
+test stall::tests::hand_back_restores_its_value_at_a_panic ... ok
+test stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them ... FAILED
+test stall::tests::hand_back_is_none_with_no_scope ... FAILED
+test stall::tests::hand_back_is_per_thread ... FAILED
+test stall::tests::the_stop_flag_ends_a_wait_at_once_with_no_clock_advance ... ok
+failures:
+thread 'stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them' (88781732) panicked at crates/storage-engine/src/stall.rs:279:9:
+assertion `left == right` failed
+  left: Some(1s)
+ right: None
+thread 'stall::tests::hand_back_is_none_with_no_scope' (88781729) panicked at crates/storage-engine/src/stall.rs:259:9:
+assertion `left == right` failed
+  left: Some(1s)
+ right: None
+thread 'stall::tests::hand_back_is_per_thread' (88781730) panicked at crates/storage-engine/src/stall.rs:297:9:
+assertion `left == right` failed: a scope of one thread is seen on another
+  left: Some(1s)
+ right: None
+failures:
+    stall::tests::hand_back_is_none_with_no_scope
+    stall::tests::hand_back_is_per_thread
+    stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them
+test result: FAILED. 6 passed; 3 failed; 0 ignored; 0 measured; 152 filtered out; finished in 0.00s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 00s
+     Running unittests src/lib.rs (target/debug/deps/storage_engine-18336a3ecde6ace9)
+error: test failed, to rerun pass `-p storage-engine --lib`
+
+# break: the hand-back is one value of the process, not of the thread
+# run: cargo test -p storage-engine --lib stall::tests
+# exit: 101
+test stall::tests::a_stop_of_one_store_leaves_the_others_and_the_process_stop_reaches_all ... ok
+test stall::tests::a_change_of_the_count_starts_the_time_again ... ok
+test stall::tests::left_is_the_time_to_the_limit ... ok
+test stall::tests::no_progress_is_seen_at_exactly_the_limit_and_not_before ... ok
+test stall::tests::hand_back_restores_its_value_at_a_panic ... ok
+test stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them ... FAILED
+test stall::tests::hand_back_is_none_with_no_scope ... FAILED
+test stall::tests::hand_back_is_per_thread ... FAILED
+test stall::tests::the_stop_flag_ends_a_wait_at_once_with_no_clock_advance ... ok
+failures:
+thread 'stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them' (88786411) panicked at crates/storage-engine/src/stall.rs:281:9:
+assertion `left == right` failed
+  left: Some(1s)
+ right: None
+thread 'stall::tests::hand_back_is_none_with_no_scope' (88786406) panicked at crates/storage-engine/src/stall.rs:261:9:
+assertion `left == right` failed
+  left: Some(1s)
+ right: None
+thread 'stall::tests::hand_back_is_per_thread' (88786407) panicked at crates/storage-engine/src/stall.rs:299:9:
+assertion `left == right` failed: a scope of one thread is seen on another
+  left: Some(1s)
+ right: None
+failures:
+    stall::tests::hand_back_is_none_with_no_scope
+    stall::tests::hand_back_is_per_thread
+    stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them
+test result: FAILED. 6 passed; 3 failed; 0 ignored; 0 measured; 152 filtered out; finished in 0.00s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 57.00s
+     Running unittests src/lib.rs (target/debug/deps/storage_engine-18336a3ecde6ace9)
+error: test failed, to rerun pass `-p storage-engine --lib`
+
+# break: the slot wait of store_in does not read the hand-back (y = None)
+# run: cargo test -p storage-engine --test upload_slots eng03_
+# exit: 101
+test eng03_a_scope_of_none_inside_a_scope_has_no_hand_back ... ok
+test eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back ... FAILED
+failures:
+thread 'eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back' (88789413) panicked at crates/storage-engine/tests/upload_slots.rs:727:9:
+failures:
+    eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 20.02s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 30.30s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+
+# break: the slot wait reads HandBack::current().or(Some(5 s)) (a thread with no hand-back hands back)
+# run: cargo test -p storage-engine --test upload_slots eng03_
+# exit: 101
+test eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back ... ok
+test eng03_a_scope_of_none_inside_a_scope_has_no_hand_back ... FAILED
+failures:
+thread 'eng03_a_scope_of_none_inside_a_scope_has_no_hand_back' (88793351) panicked at crates/storage-engine/tests/upload_slots.rs:55:9:
+failures:
+    eng03_a_scope_of_none_inside_a_scope_has_no_hand_back
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 5.01s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 29.78s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+
+# break: retry_or_park runs first() outside the scope
+# run: cargo test -p slicefs --lib retry::tests
+# exit: 101
+test retry::tests::a_busy_then_ok_item_completes_once_on_the_retry_thread ... ok
+test retry::tests::close_and_drain_finishes_every_item ... ok
+test retry::tests::a_park_over_the_byte_bound_waits_until_bytes_are_freed ... ok
+test retry::tests::two_items_of_one_inode_complete_in_park_order ... ok
+test retry::tests::a_park_behind_over_the_byte_bound_waits_until_bytes_are_freed ... ok
+test retry::tests::an_item_behind_a_head_makes_no_attempt_before_the_head_is_done ... ok
+test retry::tests::the_retry_thread_is_a_request_thread ... ok
+test retry::tests::a_parked_item_runs_at_its_due_time_on_a_manual_clock ... ok
+test retry::tests::freed_bytes_mark_the_space_waiter_running_under_the_state_lock ... ok
+test retry::tests::a_busy_first_attempt_that_took_the_stall_limit_gives_up_at_once ... ok
+test retry::tests::the_close_marks_the_space_waiter_running_under_the_state_lock ... ok
+test retry::tests::a_busy_first_attempt_past_the_request_deadline_counts_request_deadline ... ok
+test retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit ... ok
+test retry::tests::a_park_has_the_hand_back_of_a_mount_by_default ... ok
+test retry::tests::a_park_over_the_bound_ends_at_its_deadline_with_give_up ... ok
+test retry::tests::a_busy_first_attempt_parks_with_the_deadline_of_the_request ... ok
+test retry::tests::a_parked_flush_completes_once ... ok
+test retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park ... FAILED
+test retry::tests::an_item_gives_up_when_its_limit_has_passed ... ok
+test retry::tests::a_busy_first_attempt_past_its_limit_counts_busy_limit ... ok
+test retry::tests::the_park_of_a_mount_has_the_counter_set_of_its_file_system ... ok
+test retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress ... ok
+test retry::tests::a_request_with_no_busy_store_replies_on_its_own_thread ... ok
+failures:
+thread 'retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park' (88805838) panicked at crates/slicefs/src/retry.rs:1709:9:
+assertion `left == right` failed: the first attempt
+  left: [None]
+ right: [Some(3s)]
+failures:
+    retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park
+test result: FAILED. 22 passed; 1 failed; 0 ignored; 0 measured; 791 filtered out; finished in 2.18s
+    |
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    |
+    |                   ^^^^^^^^^^^^^
+    |
+    |                   ^^^^^^^^^^^^^^^^
+    |
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 38.32s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+
+# break: Req::attempt runs the attempt outside the scope
+# run: cargo test -p slicefs --lib retry::tests
+# exit: 101
+test retry::tests::an_item_behind_a_head_makes_no_attempt_before_the_head_is_done ... ok
+test retry::tests::close_and_drain_finishes_every_item ... ok
+test retry::tests::a_park_behind_over_the_byte_bound_waits_until_bytes_are_freed ... ok
+test retry::tests::a_park_over_the_byte_bound_waits_until_bytes_are_freed ... ok
+test retry::tests::a_busy_then_ok_item_completes_once_on_the_retry_thread ... ok
+test retry::tests::two_items_of_one_inode_complete_in_park_order ... ok
+test retry::tests::the_retry_thread_is_a_request_thread ... ok
+test retry::tests::a_parked_item_runs_at_its_due_time_on_a_manual_clock ... ok
+test retry::tests::a_busy_first_attempt_past_the_request_deadline_counts_request_deadline ... ok
+test retry::tests::freed_bytes_mark_the_space_waiter_running_under_the_state_lock ... ok
+test retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit ... ok
+test retry::tests::the_close_marks_the_space_waiter_running_under_the_state_lock ... ok
+test retry::tests::a_busy_first_attempt_that_took_the_stall_limit_gives_up_at_once ... ok
+test retry::tests::a_park_over_the_bound_ends_at_its_deadline_with_give_up ... ok
+test retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress ... ok
+test retry::tests::a_park_has_the_hand_back_of_a_mount_by_default ... ok
+test retry::tests::the_park_of_a_mount_has_the_counter_set_of_its_file_system ... ok
+test retry::tests::a_busy_first_attempt_past_its_limit_counts_busy_limit ... ok
+test retry::tests::a_busy_first_attempt_parks_with_the_deadline_of_the_request ... ok
+test retry::tests::a_request_with_no_busy_store_replies_on_its_own_thread ... ok
+test retry::tests::an_item_gives_up_when_its_limit_has_passed ... ok
+test retry::tests::a_parked_flush_completes_once ... ok
+test retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park ... FAILED
+failures:
+thread 'retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park' (88810132) panicked at crates/slicefs/src/retry.rs:1710:9:
+assertion `left == right` failed: the parked attempts
+  left: [None, None]
+ right: [Some(3s), Some(3s)]
+failures:
+    retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park
+test result: FAILED. 22 passed; 1 failed; 0 ignored; 0 measured; 791 filtered out; finished in 2.31s
+    |
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    |
+    |                   ^^^^^^^^^^^^^
+    |
+    |                   ^^^^^^^^^^^^^^^^
+    |
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    |        --- field in this struct
+    |     ^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 37.66s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+
+# break: with_limits sets no hand-back (None)
+# run: cargo test -p slicefs --lib retry::tests
+# exit: 101
+test retry::tests::a_busy_then_ok_item_completes_once_on_the_retry_thread ... ok
+test retry::tests::two_items_of_one_inode_complete_in_park_order ... ok
+test retry::tests::close_and_drain_finishes_every_item ... ok
+test retry::tests::the_retry_thread_is_a_request_thread ... ok
+test retry::tests::a_park_behind_over_the_byte_bound_waits_until_bytes_are_freed ... ok
+test retry::tests::an_item_behind_a_head_makes_no_attempt_before_the_head_is_done ... ok
+test retry::tests::a_park_over_the_byte_bound_waits_until_bytes_are_freed ... ok
+test retry::tests::a_parked_item_runs_at_its_due_time_on_a_manual_clock ... ok
+test retry::tests::a_busy_first_attempt_past_the_request_deadline_counts_request_deadline ... ok
+test retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit ... ok
+test retry::tests::a_busy_first_attempt_that_took_the_stall_limit_gives_up_at_once ... ok
+test retry::tests::freed_bytes_mark_the_space_waiter_running_under_the_state_lock ... ok
+test retry::tests::the_close_marks_the_space_waiter_running_under_the_state_lock ... ok
+test retry::tests::an_item_gives_up_when_its_limit_has_passed ... ok
+test retry::tests::a_busy_first_attempt_past_its_limit_counts_busy_limit ... ok
+test retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress ... ok
+test retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park ... ok
+test retry::tests::a_parked_flush_completes_once ... ok
+test retry::tests::a_park_has_the_hand_back_of_a_mount_by_default ... FAILED
+test retry::tests::a_busy_first_attempt_parks_with_the_deadline_of_the_request ... ok
+test retry::tests::a_request_with_no_busy_store_replies_on_its_own_thread ... ok
+test retry::tests::the_park_of_a_mount_has_the_counter_set_of_its_file_system ... ok
+test retry::tests::a_park_over_the_bound_ends_at_its_deadline_with_give_up ... ok
+failures:
+thread 'retry::tests::a_park_has_the_hand_back_of_a_mount_by_default' (88815644) panicked at crates/slicefs/src/retry.rs:1662:9:
+assertion `left == right` failed: the park of a mount hands back after SLOT_YIELD
+  left: None
+ right: Some(10s)
+failures:
+    retry::tests::a_park_has_the_hand_back_of_a_mount_by_default
+test result: FAILED. 22 passed; 1 failed; 0 ignored; 0 measured; 791 filtered out; finished in 2.48s
+    |
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    |
+    |                   ^^^^^^^^^^^^^
+    |
+    |                   ^^^^^^^^^^^^^^^^
+    |
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 37.37s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+

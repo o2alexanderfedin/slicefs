@@ -15,7 +15,7 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, PackName, SharedPacks, StoreError};
-use storage_engine::{BusySnapshot, Clock, Error, InScope, ManualClock, ObjectId, Store, Tuning, Writer};
+use storage_engine::{BusySnapshot, Clock, Error, HandBack, InScope, ManualClock, ObjectId, Store, Tuning, Writer};
 
 /// The default stall limit of the slot wait (`mount.stall_limit`, 60 s).
 const LIMIT: Duration = Duration::from_secs(60);
@@ -393,12 +393,18 @@ impl Two {
 
     /// Starts P: a put of `data` on writer A, on its own thread.
     fn put_a(&self, data: &[u8]) -> Pending {
+        self.put_a_in(data, &[])
+    }
+
+    /// [`Two::put_a`] inside the hand-back scopes `hands` on the thread of P
+    /// (the first one is the outer scope).
+    fn put_a_in(&self, data: &[u8], hands: &[Option<Duration>]) -> Pending {
         let (tx, rx) = mpsc::channel();
-        let (a, manual, data) = (self.a.clone(), self.manual.clone(), data.to_vec());
+        let (a, manual, data, hands) = (self.a.clone(), self.manual.clone(), data.to_vec(), hands.to_vec());
         let h = std::thread::Builder::new()
             .name("p".to_string())
             .spawn(move || {
-                let got = a.put(&data);
+                let got = in_scopes(&hands, || a.put(&data));
                 tx.send((got, manual.now())).ok();
             })
             .unwrap();
@@ -473,6 +479,18 @@ impl Drop for Two {
     /// goes on, so no thread of the test stays blocked.
     fn drop(&mut self) {
         self.gate.open();
+    }
+}
+
+/// Runs `f` inside the hand-back scopes `hands` (the first one is the outer
+/// scope).
+fn in_scopes<T>(hands: &[Option<Duration>], f: impl FnOnce() -> T) -> T {
+    match hands.split_first() {
+        None => f(),
+        Some((d, inner)) => {
+            let _scope = HandBack::enter(*d);
+            in_scopes(inner, f)
+        }
     }
 }
 
@@ -682,4 +700,72 @@ fn sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move() {
     r.gate.open();
     r.fillers_done();
     drop(other);
+}
+
+// ── ENG-03: the hand-back of a caller with a park ────────────────────────────
+
+/// The hand-back of the scope of P in the ENG-03 tests.
+const HAND_BACK: Duration = Duration::from_secs(5);
+
+/// A put in a hand-back scope of 5 s (case 1, no progress) gives
+/// `Busy(5 s)` at exactly 5 s after its first wait turn: it read the clock
+/// at that time, and the hand-back counts once on `busy.slot_wait` and once
+/// on `slot_yields`. After the holds end, a new put of the object works.
+#[test]
+fn eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back() {
+    let _dog = watchdog("eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(20, OBJECT);
+    let p = r.put_a_in(&data, &[Some(HAND_BACK)]);
+    r.wait_turn(&p, true);
+    let start = r.manual.now();
+    for _ in 0..(HAND_BACK + STEP).as_secs() {
+        r.manual.advance(STEP);
+    }
+    let Some((got, at)) = p.wait() else {
+        panic!("the put did not hand back at {HAND_BACK:?}");
+    };
+    assert!(
+        matches!(got, Err(Error::Busy(d)) if d == HAND_BACK),
+        "the put gave {got:?} at {at:?}; it must give Busy({HAND_BACK:?}) at the hand-back"
+    );
+    assert_eq!(r.spy.first_read_from(p.id, start + HAND_BACK), Some(start + HAND_BACK), "the put did not read the clock at the hand-back");
+    assert_eq!(r.a.slot_yields(), 1, "the hand-back did not count on slot_yields");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
+    r.gate.open();
+    let id = r.a.put(&data).unwrap();
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.reads_back(&[data], 0);
+}
+
+/// A scope of `None` inside a scope of 5 s has no hand-back: the put waits
+/// past 5 s (it reads the clock at 6 s and has not returned), and gives Ok
+/// when the holds end. No hand-back counts.
+#[test]
+fn eng03_a_scope_of_none_inside_a_scope_has_no_hand_back() {
+    let _dog = watchdog("eng03_a_scope_of_none_inside_a_scope_has_no_hand_back", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(21, OBJECT);
+    let p = r.put_a_in(&data, &[Some(HAND_BACK), None]);
+    r.wait_turn(&p, true);
+    let start = r.manual.now();
+    let past = start + HAND_BACK + STEP;
+    for _ in 0..(HAND_BACK + STEP).as_secs() {
+        r.manual.advance(STEP);
+    }
+    until(&|| format!("the put did not read the clock at {past:?}"), || r.spy.first_read_from(p.id, past).is_some());
+    if let Some((got, at)) = p.now() {
+        panic!("the put gave {got:?} at {at:?}: a scope of None has no hand-back");
+    }
+    r.gate.open();
+    let Some((got, at)) = p.wait() else {
+        panic!("the put did not return after the held uploads ended");
+    };
+    let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?} with no hand-back"));
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    assert_eq!(r.a.slot_yields(), 0, "a put with no hand-back counted on slot_yields");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot::default(), "a busy source counted");
+    r.reads_back(&[data], 0);
 }

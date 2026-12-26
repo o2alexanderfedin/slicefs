@@ -249,4 +249,52 @@ mod tests {
         assert!(b.is_set());
         assert!(!StopFlag::default().is_set());
     }
+
+    const FIVE: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn hand_back_is_none_with_no_scope() {
+        // A new thread: no scope of another test can reach it.
+        let got = std::thread::spawn(HandBack::current).join().unwrap();
+        assert_eq!(got, None);
+        assert_eq!(HandBack::current(), None);
+    }
+
+    #[test]
+    fn hand_back_scopes_nest_and_restore_the_value_before_them() {
+        {
+            let _outer = HandBack::enter(Some(FIVE));
+            assert_eq!(HandBack::current(), Some(FIVE));
+            {
+                let _none = HandBack::enter(None);
+                assert_eq!(HandBack::current(), None);
+                {
+                    let _inner = HandBack::enter(Some(Duration::from_secs(1)));
+                    assert_eq!(HandBack::current(), Some(Duration::from_secs(1)));
+                }
+                assert_eq!(HandBack::current(), None);
+            }
+            assert_eq!(HandBack::current(), Some(FIVE));
+        }
+        assert_eq!(HandBack::current(), None);
+    }
+
+    #[test]
+    fn hand_back_restores_its_value_at_a_panic() {
+        let _outer = HandBack::enter(Some(FIVE));
+        let r = std::panic::catch_unwind(|| {
+            let _inner = HandBack::enter(Some(Duration::from_secs(1)));
+            panic!("a panic inside the scope");
+        });
+        assert!(r.is_err());
+        assert_eq!(HandBack::current(), Some(FIVE));
+    }
+
+    #[test]
+    fn hand_back_is_per_thread() {
+        let _scope = HandBack::enter(Some(FIVE));
+        let other = std::thread::spawn(HandBack::current).join().unwrap();
+        assert_eq!(other, None, "a scope of one thread is seen on another");
+        assert_eq!(HandBack::current(), Some(FIVE));
+    }
 }

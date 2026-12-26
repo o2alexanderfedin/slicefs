@@ -1651,6 +1651,66 @@ mod tests {
         assert_eq!(tries.load(StdOrdering::SeqCst), 2, "two attempts on the retry thread");
         assert!(rx.try_recv().is_err(), "done ran once");
     }
+
+    // ── The hand-back of the park (Plan 70-02, D-10) ────────────────────────
+
+    #[test]
+    fn a_park_has_the_hand_back_of_a_mount_by_default() {
+        let dir = TempDir::new().unwrap();
+        let fs = make_fs(&dir);
+        let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+        assert_eq!(park.slot_yield(), Some(SLOT_YIELD), "the park of a mount hands back after SLOT_YIELD");
+        let park = park.with_slot_yield(None);
+        assert_eq!(park.slot_yield(), None);
+        drain(&park);
+    }
+
+    /// The first attempt (on the request thread) and each parked attempt (on
+    /// the retry thread) run in the hand-back scope of the park; the scope
+    /// ends on the request thread when `retry_or_park` returns.
+    #[test]
+    fn the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park() {
+        const YIELD: Duration = Duration::from_secs(3);
+        let dir = TempDir::new().unwrap();
+        let fs = make_fs(&dir);
+        let park = park0(1 << 20).with_slot_yield(Some(YIELD));
+        let (tx, rx) = mpsc::channel();
+        let first = Arc::new(StdMutex::new(Vec::new()));
+        let parked = Arc::new(StdMutex::new(Vec::new()));
+        let (f2, p2) = (Arc::clone(&first), Arc::clone(&parked));
+        retry_or_park(
+            &fs,
+            &park,
+            "flush",
+            9,
+            0,
+            || {
+                f2.lock().unwrap().push(storage_engine::HandBack::current());
+                mark_store_busy_for_test();
+                EmptyResult::Error(libc::EIO)
+            },
+            move || {
+                Box::new(move || {
+                    let mut seen = p2.lock().unwrap();
+                    seen.push(storage_engine::HandBack::current());
+                    // The first parked attempt is busy, the second one is Ok.
+                    if seen.len() < 2 {
+                        mark_store_busy_for_test();
+                        EmptyResult::Error(libc::EIO)
+                    } else {
+                        EmptyResult::Ok
+                    }
+                })
+            },
+            move |r| tx.send(r).unwrap(),
+        );
+        let after = storage_engine::HandBack::current();
+        assert!(matches!(rx.recv_timeout(BOUND).unwrap(), EmptyResult::Ok));
+        drain(&park);
+        assert_eq!(*first.lock().unwrap(), vec![Some(YIELD)], "the first attempt");
+        assert_eq!(*parked.lock().unwrap(), vec![Some(YIELD), Some(YIELD)], "the parked attempts");
+        assert_eq!(after, None, "the scope ended on the request thread");
+    }
 }
 
 /// loom models of the park (Phase 44.04). Run only with `--cfg loom`
