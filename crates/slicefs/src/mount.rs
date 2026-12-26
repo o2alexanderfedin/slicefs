@@ -4727,18 +4727,20 @@ mod tests {
 
     /// #792: the replay of a write log ends with the release of each file
     /// that the log left open. Here that release meets a busy store: two
-    /// helpers keep both upload slots full for more than `slot_wait`. The
-    /// release fails, so the replay fails and the log stays (before #792 the
+    /// helpers keep both upload slots full for more than `HAND_BACK`. The
+    /// replay thread of the test hands back after `HAND_BACK`, as a request
+    /// with a park does (the production replay has no park and no
+    /// hand-back). The release fails, so the replay fails and the log stays (before #792 the
     /// replay ignored the error, and the commit of the replay lost the
     /// bytes). The next start replays the log and reads the file back.
     #[test]
     fn a_busy_store_at_the_last_release_of_a_replay_loses_no_data() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use storage_engine::Clock as _;
-        const SLOT_WAIT: Duration = Duration::from_millis(100);
+        const HAND_BACK: Duration = Duration::from_millis(100);
         const STEP: Duration = Duration::from_millis(10);
         // The disk ends its hold at this time after the start of the
-        // recovery: after the put of the release gave up (one slot wait),
+        // recovery: after the put of the release gave up (one hand-back),
         // before a put that waits after it gives up.
         const FREE_AT: Duration = Duration::from_millis(150);
 
@@ -4754,10 +4756,10 @@ mod tests {
 
         let clock = storage_engine::ManualClock::new();
         let hook = ReplayHook::new(&clock, Duration::ZERO, false);
-        // Packs of four objects and a short slot wait: two parked uploads
-        // take both upload slots, and a put that fills a pack then gives the
-        // busy error after `SLOT_WAIT`.
-        let tuning = storage_engine::Tuning { pack_objects: 4, slot_wait: SLOT_WAIT, ..r4_tuning() };
+        // Packs of four objects: two parked uploads take both upload slots,
+        // and a put of the replay thread that fills a pack then gives the
+        // busy error after its hand-back (`HAND_BACK`).
+        let tuning = storage_engine::Tuning { pack_objects: 4, ..r4_tuning() };
         let app = crate::App::builder(crate::Config::default())
             .clock(clock.clone())
             .tuning(tuning)
@@ -4818,6 +4820,8 @@ mod tests {
                 return (Err("the two uploads of the helpers did not park".to_owned()), Duration::ZERO);
             }
             clock.drive(STEP, Duration::from_secs(60), || {
+                // The fill and the replay run on this thread, with the short hand-back.
+                let _hand_back = storage_engine::HandBack::enter(Some(HAND_BACK));
                 if let Err(e) = fill_to_the_cap(&cs) {
                     return (Err(e), Duration::ZERO);
                 }
@@ -4862,7 +4866,7 @@ mod tests {
 
         eprintln!("recovery under a busy store: {recovered:?}; it ran {waited:?} of the clock; held pack writes {}", hook.held());
         assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
-        assert!(waited >= SLOT_WAIT, "no put of the recovery waited a slot wait: the store was not busy for it ({waited:?})");
+        assert!(waited >= HAND_BACK, "no put of the recovery waited its hand-back: the store was not busy for it ({waited:?})");
         // The busy error came at the release at the end of the replay, and
         // the replay gave it: else this test does not run the case.
         assert!(

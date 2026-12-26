@@ -1603,9 +1603,11 @@ struct SlowMount {
 }
 
 fn slow_mount() -> SlowMount {
-    // A short slot wait: a put that needs an upload slot while both wait in
-    // the held backend gives the busy error after it.
-    slow_mount_with(storage_engine::Tuning { pack_objects: 4, slot_wait: Duration::from_millis(150), ..storage_engine::Tuning::default() })
+    // No slot wait in the tuning: each thread of a test that must get the
+    // busy error while both upload slots wait in the held backend has a
+    // short hand-back (`RIG_HAND_BACK`: a park with that `slot_yield`, or a
+    // `HandBack` scope on the thread).
+    slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() })
 }
 
 /// [`slow_mount`] with the tuning `tuning` of the engine store.
@@ -1736,6 +1738,8 @@ impl Helpers {
             .map(|h| {
                 let (fs, stop) = (Arc::clone(fs), Arc::clone(&stop));
                 std::thread::spawn(move || {
+                    // A put that finds no free slot gives up quickly.
+                    let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
                     let mut n = 0u64;
                     while !stop.load(Ordering::SeqCst) {
                         // An error is a busy store: the loop looks at `stop` and goes on.
@@ -1846,7 +1850,11 @@ fn e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back() {
     m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
     let script = slow_script(&m, &fs, helpers);
     let retries = fs.store_busy_retries();
-    let r = m.manual.drive(STEP, 4 * LIMIT, || crate::handlers::handle_flush(&fs, ino, fh));
+    // The flush has no park here: its thread gets the short hand-back.
+    let r = m.manual.drive(STEP, 4 * LIMIT, || {
+        let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+        crate::handlers::handle_flush(&fs, ino, fh)
+    });
     let at = m.manual.now();
     m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
     let met_busy = fs.store_busy_retries() > retries;
@@ -1872,7 +1880,7 @@ fn e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back() {
     let m = slow_mount();
     let started = m.start();
     let fs = Arc::clone(&started.fs);
-    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
     let (ino, fh) = fs.test_create(1, "parked", 0o644, 0, 0, 0).unwrap();
     let first = seeded(1, CHUNK);
     assert_eq!(fs.test_write(fh, 0, &first), Ok(CHUNK as u32));
@@ -2073,7 +2081,7 @@ fn e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_re
     let m = slow_mount();
     let started = m.start();
     let fs = Arc::clone(&started.fs);
-    let park = small_park_on(&fs, 1024);
+    let park = small_park_on(&fs, 1024).with_slot_yield(Some(RIG_HAND_BACK));
     let filler = Filler::start_on(&fs, &m.manual, &park);
     let (ino, fh) = fs.test_create(1, "spaced", 0o644, 0, 0, 0).unwrap();
     let first = seeded(1, CHUNK);
