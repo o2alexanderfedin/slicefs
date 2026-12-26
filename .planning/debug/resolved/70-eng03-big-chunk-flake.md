@@ -1,5 +1,5 @@
 ---
-status: awaiting_human_verify
+status: resolved
 trigger: "intermittent failure of e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back (D70-04-1): 2 of 88 module runs (4 module processes in parallel); EIO at 216 s or no reply in 240 s; after the disk is free (150 s) no upload ends for 60 s and both large slots stay full"
 created: 2026-12-26T00:00:00Z
 updated: 2026-12-26T02:10:00Z
