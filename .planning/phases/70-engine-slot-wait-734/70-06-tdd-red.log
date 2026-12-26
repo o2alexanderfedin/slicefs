@@ -334,3 +334,29 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 87 filtered out;
 
 error: test failed, to rerun pass `-p chunk-store --lib`
 # exit=101
+
+# guard (D70-06-2, commit cfbead09): green on the code; break: the wait turn claims no failed pack
+# diff:
+@@ -2375 +2375 @@ impl Writer {
+-        if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
++        if let Some(job) = Self::claim(&mut fl, |_| false) {
+$ cargo test -p chunk-store --lib file::tests::with_background_uploads_a_cut_that_uploads_a_failed_pack_again_gets_the_kept_error_once
+running 1 test
+test file::tests::with_background_uploads_a_cut_that_uploads_a_failed_pack_again_gets_the_kept_error_once ... FAILED
+
+failures:
+
+---- file::tests::with_background_uploads_a_cut_that_uploads_a_failed_pack_again_gets_the_kept_error_once stdout ----
+
+thread 'file::tests::with_background_uploads_a_cut_that_uploads_a_failed_pack_again_gets_the_kept_error_once' (94591823) panicked at crates/chunk-store/src/file.rs:2562:13:
+the cut did not end after the large upload failed (clock at 0ns; not settled: []; loops: []; sleeps: []; slice waits: [cut until 60s])
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    file::tests::with_background_uploads_a_cut_that_uploads_a_failed_pack_again_gets_the_kept_error_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 89 filtered out; finished in 20.14s
+
+error: test failed, to rerun pass `-p chunk-store --lib`
+# exit=101

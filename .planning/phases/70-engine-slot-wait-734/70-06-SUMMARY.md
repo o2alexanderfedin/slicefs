@@ -109,6 +109,7 @@ completed: 2026-12-26
 | `chunk-store --test upload_slots` | 4 | 40 | 40 | 0 |
 | `chunk-store --lib file::tests::` (before the M38 test) | 4 | 40 | 40 | 0 |
 | `chunk-store --lib file::tests::` (with the M38 test, `87818fce`) | 4 | 40 | 40 | 0 |
+| `chunk-store --lib file::tests::` (with the D70-06-2 guard, `cfbead09`) | 4 | 40 | 40 | 0 |
 
 - The g839 failures had the known texts: "no event: the commit waits for the gate (no new reader gets in)" and "the commit ran". In each of these two module runs, the other 40 tests passed. The new e2e test failed 0 times in the 80 runs.
 - The loops ran copies of the test binaries of `7f083b9b` (the second `file::tests` loop: `87818fce`).
@@ -140,6 +141,7 @@ completed: 2026-12-26
 3. **Task 3:**
    - `87818fce` (test: the M38 test);
    - `08f38e35` (the mutation log, the Linux log, the reports).
+4. **After the summary:** `cfbead09` (test: the D70-06-2 guard on the default tuning), and the docs commit that cites it.
 
 ## Gates
 
@@ -193,8 +195,9 @@ A supported profile can make the first pre-wait wait for a large slot that the c
 - **Fix:** a new test, `window_is_free_while_a_cut_waits_after_a_try_that_found_no_slot`. A hasher seam keeps the try under `WINDOW` until a put of the test takes the slot. The try then finds no slot, and `WINDOW` must be free while the cut waits. Red with M38.
 - **Commit:** `87818fce`.
 
-**4. The rig of the claim test**
-- With background uploads, the error of the failed upload stays in `Flight::failed`. The next try of the cut gives it (`try_put` checks it as `put` does). So that test uploads on the threads of the puts (`background_uploads: false`). The rule "the next put or flush gives the kept error once" (#801) is not changed. See D70-06-2.
+**4. The rig of the claim test, and a guard on the default tuning**
+- With background uploads, the error of the failed upload stays in `Flight::failed`. The next try of the cut gives it (`try_put` checks it as `put` does). So the claim test uploads on the threads of the puts (`background_uploads: false`). The rule "the next put or flush gives the kept error once" (#801) is not changed. See D70-06-2.
+- A guard test on the default tuning proves this (commit `cfbead09`): `with_background_uploads_a_cut_that_uploads_a_failed_pack_again_gets_the_kept_error_once`. The cut takes the failed pack and uploads it again with no move of the clock. It then gets the kept error (not the busy result), the pack reads back, and a new cut of the same data stores the file. With no claim step it is red (`70-06-tdd-red.log`, last block). `chunk-store --lib`: 90 passed. `file::tests` ran 40 of 40 in a loop (4 in parallel). Clippy and both inventories passed again.
 
 **5. TDD order**
 - The plan makes Task 1 a tracer that builds the loop. So the Task 2 tests were green at once. Each rule has a `# break:` red run in `70-06-tdd-red.log`, as the plan allows.
@@ -215,8 +218,10 @@ A supported profile can make the first pre-wait wait for a large slot that the c
 
 ## Owner decisions needed
 
-- None new.
-- D70-06-1 and D70-06-2 in `deferred-items.md` are reports only. They give no data loss, and the owner can read them at Phase 73 (where `WINDOW` as a process global is also for the owner).
+- None new that blocks. Two changes of behaviour for the owner to read (D70-06-1 and D70-06-2 in `deferred-items.md`; no data loss):
+  - A big chunk that is a dedup hit now waits for a free large slot before its try finds the hit. The same is true for a chunk below `large_object_min` on a profile such as 256 KiB/1 MiB/4 MiB.
+  - With background uploads, the kept error of a failed upload goes to the waiting cut itself (after it uploaded the failed pack again), so that write fails once.
+- Not measured: the cost of a lost race. Each cut that loses a race copies and hashes its window under `WINDOW` again (RESEARCH A2 asked for a measure; this plan took none).
 
 ## Known Stubs
 
