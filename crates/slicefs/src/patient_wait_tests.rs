@@ -2280,13 +2280,17 @@ fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
 
 /// ENG-01 / D-10 end to end: a release on a mount has no park, so it gets no
 /// hand-back. Both upload slots wait in the slow backend and the open pack is
-/// full; the release of a dirty file must put. At 59 s the held uploads end;
-/// the put of the release takes a slot that this end frees and uploads its
-/// pack on the release thread, so the disk stays free until the release
-/// returned (a hold of that upload is a wait off the clock). One more held
-/// upload ends at 118 s, and the disk is free at 150 s. The release gives Ok
-/// at or after the first upload end (no error at 10 s), no put hands back,
-/// and a new mount reads the file back. On the base: an error at 10 s.
+/// full; the release of a dirty file must put. At 59 s the held uploads end,
+/// the helpers stop, and the disk is free. The release gives Ok at or after
+/// that upload end (no error at 10 s), no put hands back, and a new mount
+/// reads the file back. On the base: an error at 10 s.
+///
+/// The event at 59 s does not wait for the release. While an event runs, the
+/// clock does not move. In one run of the full suite, an event that waited
+/// for the release reached its bound (10 s of real time), and the release
+/// returned only after the clock moved again. After this event no upload is
+/// held and no helper puts, so the release uploads its own pack on its
+/// thread with no wait off the clock.
 #[test]
 fn e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end() {
     let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
@@ -2298,31 +2302,12 @@ fn e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end(
     let mut helpers = Helpers::start(&m, &fs);
     m.manual.drive(STEP, 2 * LIMIT, || fill_open_pack(&fs, 1));
     let t0 = m.manual.now();
-    let released = Arc::new(AtomicBool::new(false));
-    let first_end: Box<dyn FnOnce() + Send> = {
-        let (slow, released) = (Arc::clone(&m.slow), Arc::clone(&released));
-        Box::new(move || {
-            slow.hold(false);
-            rt::until("the release returned after the held uploads ended", || released.load(Ordering::SeqCst));
-            slow.hold(true);
-            rt::until("the helpers fill both upload slots again", || slow.held() >= 2);
-        })
-    };
-    let second_end: Box<dyn FnOnce() + Send> = {
-        let (slow, fs) = (Arc::clone(&m.slow), Arc::clone(&fs));
-        Box::new(move || end_one_upload(&slow, &fs))
-    };
-    let script = script_on(
-        &m.manual,
-        vec![(t0 + ROUND, first_end), (t0 + 2 * ROUND, second_end), (t0 + FREE_AT, Box::new(move || helpers.free()))],
-    );
-    // The helpers wait in their held uploads: only the release can hand back.
+    // The helpers end in the event, so no put of a helper hands back after it.
+    let script = script_on(&m.manual, vec![(t0 + ROUND, Box::new(move || helpers.free()))]);
+    // Up to the event the helpers wait in their held uploads: only the
+    // release can hand back.
     let yields = fs.content().slot_yields();
-    let r = m.manual.drive(STEP, 4 * LIMIT, || {
-        let r = fs.test_release(ino, fh);
-        released.store(true, Ordering::SeqCst);
-        r
-    });
+    let r = m.manual.drive(STEP, 4 * LIMIT, || fs.test_release(ino, fh));
     let at = m.manual.now() - t0;
     let yielded = fs.content().slot_yields() - yields;
     m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
