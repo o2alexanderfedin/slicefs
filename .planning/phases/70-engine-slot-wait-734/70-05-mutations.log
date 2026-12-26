@@ -1,0 +1,40 @@
+# Plan 70-05: mutation check. Each break is made on committed code, the named test runs, and the break is undone with git checkout -- <file>.
+# Names: this log uses the numbering of the plan (M25..M37). The debug session D70-04-1 used the names M25a..M25d in D70-04-1-mutations.log for other breaks (the rig of the slow backend); they are not the M25 of this log.
+
+## M26: the held guard does not wake -> eng02_a_lost_lease_wakes_the_waiter_by_its_notify
+# base: a7fbf14a; break: HeldGuard::drop sets Core::lost but does not call wake_slot_waiters
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 85c71f6a..0800e462 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -616,7 +616,7 @@ impl Drop for HeldGuard<'_> {
+         let lost = self.guard.as_ref().is_some_and(|h| h.lost);
+         drop(self.guard.take());
+         if lost && !self.core.lost.swap(true, Ordering::SeqCst) {
+-            self.core.wake_slot_waiters();
++            // M26: no wake
+         }
+     }
+ }
+$ cargo test -p storage-engine --test upload_slots -- --exact eng02_a_lost_lease_wakes_the_waiter_by_its_notify
+3243 | impl Core {
+...
+3248 |     fn wake_slot_waiters(&self) {
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 39.25s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+running 1 test
+test eng02_a_lost_lease_wakes_the_waiter_by_its_notify ... FAILED
+failures:
+---- eng02_a_lost_lease_wakes_the_waiter_by_its_notify stdout ----
+thread 'eng02_a_lost_lease_wakes_the_waiter_by_its_notify' (93223492) panicked at crates/storage-engine/tests/upload_slots.rs:758:9:
+the waiting put did not end at the lost lease: no notify woke it (its slice lasts an hour)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    eng02_a_lost_lease_wakes_the_waiter_by_its_notify
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 19 filtered out; finished in 20.02s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit: 101
+RESULT M26: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
