@@ -23,3 +23,314 @@ failures:
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 821 filtered out; finished in 10.78s
 
 error: test failed, to rerun pass `-p slicefs --lib`
+
+# Task 2: the new tests on the Task 1 code (commit 4df845e8)
+# Task 1 built try_put, the waits and the loop first (the tracer), so each new test is green here.
+# Each rule is then shown red with one break of the code, below (a '# break:' block each).
+$ cargo test -p storage-engine --test upload_slots -- eng02_try_put eng02_wait_slot_event
+running 4 tests
+test eng02_wait_slot_event_returns_at_once_after_an_event_since_seen ... ok
+test eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression ... ok
+test eng02_try_put_gives_no_slot_and_changes_nothing ... ok
+test eng02_try_put_of_a_small_object_gives_no_slot_where_a_put_waits ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.01s
+
+$ cargo test -p chunk-store --lib file::tests
+running 22 tests
+test file::tests::a_read_of_a_level_255_child_is_an_error_not_a_panic ... ok
+test file::tests::a_malformed_tree_is_an_error_not_a_panic ... ok
+test file::tests::a_splice_of_a_malformed_tree_is_an_error_not_a_panic ... ok
+test file::tests::for_each_entry_gives_the_chunks_in_order_through_levels ... ok
+test file::tests::push_chunk_appends_an_existing_chunk_as_one_entry ... ok
+test file::tests::zero_runs_cut_at_max_for_each_profile ... ok
+test file::tests::nodes_stay_within_the_size_limits ... ok
+test file::tests::a_big_chunk_cut_gives_busy_not_before_the_stall_limit_with_no_progress ... ok
+test file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait ... ok
+test file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends ... ok
+test file::tests::a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full ... ok
+test file::tests::window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot ... ok
+test file::tests::a_splice_over_zeros_gives_the_key_of_a_full_write_for_each_profile ... ok
+test file::tests::a_long_rechunk_run_reads_big_pieces ... ok
+test file::tests::a_clone_shares_the_full_blocks_and_a_writer_holds_at_most_max_and_a_block ... ok
+test file::tests::scattered_small_edits_read_little_more_than_they_rechunk ... ok
+test file::tests::a_shift_at_the_start_changes_few_nodes ... ok
+test file::tests::a_splice_gives_the_same_key_as_a_full_write ... ok
+test file::tests::a_small_splice_reuses_old_nodes ... ok
+test file::tests::a_splice_across_many_leaves_gives_the_same_key ... ok
+test file::tests::a_splice_over_zeros_and_repeating_data_gives_the_same_key ... ok
+test file::tests::the_key_is_the_key_of_the_whole_data_for_any_write_sizes_and_steps ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 66 filtered out; finished in 10.52s
+
+
+# break: try_put adds the id to fresh before it gives NoSlot (rule: NoSlot changes nothing)
+# diff:
+@@ -1614,0 +1615 @@ impl Writer {
++            self.state().fresh.insert(id);
+$ cargo test -p storage-engine --test upload_slots -- eng02_try_put_gives_no_slot_and_changes_nothing
+running 1 test
+test eng02_try_put_gives_no_slot_and_changes_nothing ... FAILED
+
+failures:
+
+---- eng02_try_put_gives_no_slot_and_changes_nothing stdout ----
+
+thread 'eng02_try_put_gives_no_slot_and_changes_nothing' (94092551) panicked at crates/storage-engine/tests/upload_slots.rs:1199:5:
+assertion `left == right` failed: the later put did not store the object in one new large pack
+  left: 2
+ right: 3
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    eng02_try_put_gives_no_slot_and_changes_nothing
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+# exit=101
+
+# break: try_put compresses a large object before it tests the large slots (rule: decide before the compression)
+# diff:
+@@ -1613,0 +1614 @@ impl Writer {
++        let z = pack::compress(&self.store.codecs, data, level);
+@@ -1617 +1617,0 @@ impl Writer {
+-        let z = pack::compress(&self.store.codecs, data, level);
+$ cargo test -p storage-engine --test upload_slots -- eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression
+running 1 test
+test eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression ... FAILED
+
+failures:
+
+---- eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression stdout ----
+
+thread 'eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression' (94095310) panicked at crates/storage-engine/tests/upload_slots.rs:1214:5:
+assertion `left == right` failed: the try compressed the object before it found the large slots full
+  left: 3
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    eng02_try_put_of_a_large_object_gives_no_slot_before_the_compression
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+# exit=101
+
+# break: a try with no wait counts a slot wait before it gives NoSlot (rule: NoSlot where a put waits, with no wait and no change)
+# diff:
+@@ -2183,0 +2184,2 @@ impl Writer {
++                    drop(opens);
++                    self.slot_waits.fetch_add(1, Ordering::Relaxed);
+@@ -2187,2 +2188,0 @@ impl Writer {
+-                    drop(opens);
+-                    self.slot_waits.fetch_add(1, Ordering::Relaxed);
+$ cargo test -p storage-engine --test upload_slots -- eng02_try_put_of_a_small_object_gives_no_slot_where_a_put_waits
+running 1 test
+test eng02_try_put_of_a_small_object_gives_no_slot_where_a_put_waits ... FAILED
+
+failures:
+
+---- eng02_try_put_of_a_small_object_gives_no_slot_where_a_put_waits stdout ----
+
+thread 'eng02_try_put_of_a_small_object_gives_no_slot_where_a_put_waits' (94097332) panicked at crates/storage-engine/tests/upload_slots.rs:1236:5:
+assertion `left == right` failed: the try waited for a slot
+  left: 1
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    eng02_try_put_of_a_small_object_gives_no_slot_where_a_put_waits
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+# exit=101
+
+# break: wait_slot_event ignores seen (rule: an event since seen ends the wait)
+# diff:
+@@ -1652 +1652 @@ impl Writer {
+-            if fl.events != seen || self.slot_free(&fl, large) {
++            if self.slot_free(&fl, large) {
+$ cargo test -p storage-engine --test upload_slots -- eng02_wait_slot_event_returns_at_once_after_an_event_since_seen
+running 1 test
+test eng02_wait_slot_event_returns_at_once_after_an_event_since_seen ... FAILED
+
+failures:
+
+---- eng02_wait_slot_event_returns_at_once_after_an_event_since_seen stdout ----
+
+thread 'eng02_wait_slot_event_returns_at_once_after_an_event_since_seen' (94101182) panicked at crates/storage-engine/tests/upload_slots.rs:1286:38:
+wait_slot_event did not return after an event since seen (the large slots stay full): Timeout
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    eng02_wait_slot_event_returns_at_once_after_an_event_since_seen
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 20.01s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+# exit=101
+
+# break: the wait turn claims no failed pack (rule: the waiting cut uploads a failed pack of its kind again)
+# diff:
+@@ -2375 +2375 @@ impl Writer {
+-        if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
++        if let Some(job) = Self::claim(&mut fl, |_| false) {
+$ cargo test -p chunk-store --lib file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends
+running 1 test
+test file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends ... FAILED
+
+failures:
+
+---- file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends stdout ----
+
+thread 'file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends' (94102749) panicked at crates/chunk-store/src/file.rs:2529:13:
+the cut did not end after the large upload failed: it did not upload the failed pack again (clock at 0ns; not settled: []; loops: []; sleeps: []; slice waits: [cut until 60s])
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    file::tests::a_big_chunk_cut_uploads_a_failed_large_pack_again_and_ends
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 87 filtered out; finished in 20.12s
+
+error: test failed, to rerun pass `-p chunk-store --lib`
+# exit=101
+
+# break: no pre-wait, the loop starts with the copy (rule: no copy while the slots of the kind are full)
+# diff:
+@@ -352 +352 @@ impl FileWriter {
+-                    store.wait_slot_free(large, &mut wait)?;
++                    let _ = large;
+$ cargo test -p chunk-store --lib file::tests::a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full
+running 1 test
+test file::tests::a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full ... FAILED
+
+failures:
+
+---- file::tests::a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full stdout ----
+
+thread 'file::tests::a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full' (94103331) panicked at crates/chunk-store/src/file.rs:2568:9:
+assertion `left == right` failed: the cut copied its window more than once while the large slots stayed full
+  left: 3
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    file::tests::a_big_chunk_cut_copies_the_window_once_while_the_large_slots_stay_full
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 87 filtered out; finished in 0.11s
+
+error: test failed, to rerun pass `-p chunk-store --lib`
+# exit=101
+
+# break: a new SlotWait for each pass of the loop (rule: one SlotWait for the cut step)
+# diff:
+@@ -347 +346,0 @@ impl FileWriter {
+-                let mut wait = SlotWait::default();
+@@ -350,0 +350 @@ impl FileWriter {
++                    let mut wait = SlotWait::default();
+$ cargo test -p chunk-store --lib file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait
+running 1 test
+test file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 87 filtered out; finished in 20.12s
+
+# exit=0
+
+# break: the cut tries again after the busy result of its pre-wait (rule: the loop ends at the stall, no retry)
+# diff:
+@@ -352 +352,7 @@ impl FileWriter {
+-                    store.wait_slot_free(large, &mut wait)?;
++                    if let Err(e) = store.wait_slot_free(large, &mut wait) {
++                        if crate::is_store_busy(&e) {
++                            wait = SlotWait::default();
++                            continue;
++                        }
++                        return Err(e);
++                    }
+$ cargo test -p chunk-store --lib file::tests::a_big_chunk_cut_gives_busy_not_before_the_stall_limit_with_no_progress
+running 1 test
+test file::tests::a_big_chunk_cut_gives_busy_not_before_the_stall_limit_with_no_progress ... FAILED
+
+failures:
+
+---- file::tests::a_big_chunk_cut_gives_busy_not_before_the_stall_limit_with_no_progress stdout ----
+
+thread 'file::tests::a_big_chunk_cut_gives_busy_not_before_the_stall_limit_with_no_progress' (94104153) panicked at crates/chunk-store/src/file.rs:2672:48:
+the cut did not end at the stall limit: clock at 62s; not settled: []; loops: []; sleeps: []; slice waits: [cut until 120s]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    file::tests::a_big_chunk_cut_gives_busy_not_before_the_stall_limit_with_no_progress
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 87 filtered out; finished in 20.12s
+
+error: test failed, to rerun pass `-p chunk-store --lib`
+# exit=101
+
+# The break above (a new SlotWait for each pass) left the race test green: the cut that lost
+# gave the busy result from wait_slot_event, still with the SlotWait of its first pass.
+# Fix (commit b822ae9a): an ordinary upload end sends that cut into a second pass. Run again:
+
+# break: a new SlotWait for each pass of the loop (rule: one SlotWait for the cut step), run 2
+# diff:
+@@ -347 +346,0 @@ impl FileWriter {
+-                let mut wait = SlotWait::default();
+@@ -350,0 +350 @@ impl FileWriter {
++                    let mut wait = SlotWait::default();
+$ cargo test -p chunk-store --lib file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait
+running 1 test
+test file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait ... FAILED
+
+failures:
+
+---- file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait stdout ----
+
+thread 'file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait' (94108038) panicked at crates/chunk-store/src/file.rs:2647:9:
+cut-2 handed back at 16s: the hand-back counts from its first wait at 0 s, so it is at 10s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    file::tests::two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 87 filtered out; finished in 0.12s
+
+error: test failed, to rerun pass `-p chunk-store --lib`
+# exit=101
+
+# break: the front waits for a slot on a hash-only front too (rule: no wait on a front with no writer that uploads; deviation, Rule 2)
+# diff:
+@@ -629,3 +628,0 @@ impl ChunkStore {
+-        if !matches!(self.engine, Engine::Write(_)) {
+-            return Ok(());
+-        }
+$ cargo test -p chunk-store --lib hash_only::tests::a_big_chunk_file_on_a_hash_only_front_gives_the_key_of_a_writer_front
+running 1 test
+test hash_only::tests::a_big_chunk_file_on_a_hash_only_front_gives_the_key_of_a_writer_front ... FAILED
+
+failures:
+
+---- hash_only::tests::a_big_chunk_file_on_a_hash_only_front_gives_the_key_of_a_writer_front stdout ----
+
+thread 'hash_only::tests::a_big_chunk_file_on_a_hash_only_front_gives_the_key_of_a_writer_front' (94109833) panicked at crates/chunk-store/src/hash_only.rs:281:26:
+called `Result::unwrap()` on an `Err` value: Io(Custom { kind: Other, error: "a hash-only chunk store has no writer: it does not publish, commit or write to the store" })
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    hash_only::tests::a_big_chunk_file_on_a_hash_only_front_gives_the_key_of_a_writer_front
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 87 filtered out; finished in 0.19s
+
+error: test failed, to rerun pass `-p chunk-store --lib`
+# exit=101
