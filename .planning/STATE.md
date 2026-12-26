@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 70
 current_phase_name: "Engine slot wait (#734)"
 status: planning
-stopped_at: Completed 70-06-PLAN.md
-last_updated: "2026-12-26T12:47:41.947Z"
+stopped_at: Completed 70-07-PLAN.md
+last_updated: "2026-12-26T14:08:22.905Z"
 last_activity: 2026-12-25
 last_activity_desc: Phase 69 complete, transitioned to Phase 70
-state_head: 08f38e350d812d233605450e1338349b39ec7b4b
+state_head: d905cad85443ad6bce028ac5acfc420cf89fa63e
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 22
-  completed_plans: 21
+  completed_plans: 22
   percent: 14
 ---
 
@@ -156,6 +156,7 @@ Last activity: 2026-12-25 — Phase 69 complete, transitioned to Phase 70
 | Phase 70 P04 | 300min | 3 tasks | 10 files |
 | Phase 70 P05 | 80min | 3 tasks | 8 files |
 | Phase 70 P06 | 75min | 3 tasks | 11 files |
+| Phase 70 P07 | 85min | 4 tasks | 12 files |
 
 ## Accumulated Context
 
@@ -352,6 +353,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 70]: 70-06: the waits of the WINDOW loop reuse slot_turn (claim, lost lease, close, stall, hand-back in one place)
 - [Phase 70]: 70-06: the front waits do nothing on a hash-only or read-only front
 - [Phase 70]: 70-06: M38 needs a new test (WINDOW free in wait_slot_event after a try that found no slot); the 70-01 test sees the pre-wait only
+- [Phase 70]: 70-07: the slow-link floor in limits.md uses the pack size of the code (32 MiB default, up to 64 MiB), not the 8-16 MiB of the plan context
+- [Phase 70]: 70-07: config.md says apart that the stop signal does not end the slot wait (D-04)
 
 ### Pending Todos
 
@@ -446,8 +449,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-26T12:47:41.364Z
-Stopped at: Completed 70-06-PLAN.md
+Last session: 2026-12-26T14:08:22.163Z
+Stopped at: Completed 70-07-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
