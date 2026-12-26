@@ -595,7 +595,7 @@ The verified excerpts are in "How the slot window works today". The skeletons ar
 | A5 | The std `RwLock` on macOS and Linux prefers a waiting writer (blocks new readers) | Lease renewal | If not, renewal was never blocked; D-07 is still needed for `close()` to return `[ASSUMED]`; the std docs leave it open `[CITED]` |
 | A6 | Under the exclusive gate, a commit cut that now waits for a slot until an upload ends (not `Busy` at 10 s) does not hold the gate much longer in practice | D-10 | Requests wait longer behind a commit on a slow disk. Phase 67 S7 saw no such wait (`busy_slot_wait=0`, `commit_hold_max_ms=181.8`). Phase 71 moves the commit retry outside the gate `[ASSUMED]` |
 
-## Open Questions (each resolved or moved to the owner)
+## Open Questions (RESOLVED)
 
 1. **Should the slot wait read the stop flag?** Resolved: no (D-04). The final commit after `destroy` needs the wait, and the mount hand-back bounds a request at 10 s.
 2. **Per-writer or store-wide progress?** Resolved: store-wide (STALL-01, D-03). The residual risk is in Deferred.
@@ -603,7 +603,7 @@ The verified excerpts are in "How the slot window works today". The skeletons ar
 4. **Where does the stall limit come from for non-mount stores?** Resolved: `App::open_store` from `mount.stall_limit` (D-02), as the approved milestone research says.
 5. **`WINDOW`: reservation or retry?** Resolved: an event-counter retry (D-08). A reservation needs the class before the cut, and the class is known only after `first_len` on the copied bytes.
 6. **Should `Writer::flush` get the stall rule too?** Resolved: not in this phase (Deferred). It needs the commit retry of Phase 71.
-7. **The API break of `Tuning::slot_wait`.** Moved to the owner (O1).
+7. **The API break of `Tuning::slot_wait`.** RESOLVED: the owner answered O1 on 2026-12-25 (variant A): remove `Tuning::slot_wait`, add `Tuning::slot_stall`; the release notes say that a program that sets `slot_wait` must rename it.
 8. **A public `slot_yields` stats key?** Moved to Deferred (owner, Phase 73).
 
 ## Environment Availability
