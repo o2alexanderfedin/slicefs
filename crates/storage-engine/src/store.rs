@@ -314,9 +314,6 @@ pub struct Tuning {
     /// backend: a test that makes `pack_bytes` small makes the small packs
     /// small too. It must hold an object of `small_object_max` with its table.
     pub small_pack_bytes: usize,
-    /// Not read. The slot wait uses [`Tuning::slot_stall`]. This field goes
-    /// in a later change.
-    pub slot_wait: Duration,
     /// The stall limit of a put that waits for a free upload slot. The put
     /// gives [`crate::Error::Busy`] only when no pack upload of the store
     /// ends for this time. An upload of any writer of the store counts. So a
@@ -432,7 +429,6 @@ impl Default for Tuning {
             small_object_max: 4 << 10,
             large_object_min: 1 << 20,
             small_pack_bytes: 8 << 20,
-            slot_wait: Duration::from_secs(10),
             slot_stall: Duration::from_secs(60),
             zstd_level: 1,
             snapshot: crate::snapshot::SnapshotCfg::default(),

@@ -50,10 +50,17 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The error of a wait that reached `limit` (the `slot_wait` of the engine:
-/// a put waited for a free upload slot of a pack). The call can be tried
-/// again later. It also sets the busy mark of the calling thread (see
-/// [`take_store_busy`]).
+/// The error of a put whose wait for a free upload slot of a pack ended
+/// after `limit` (`storage_engine::Error::Busy`). The wait of the engine
+/// ends in one of two ways:
+///
+/// - No pack upload of the store ended for the stall limit
+///   (`Tuning::slot_stall`).
+/// - The caller has a park, and its hand-back (`storage_engine::HandBack`)
+///   ended the wait. The caller then parks the request.
+///
+/// The call can be tried again later. It also sets the busy mark of the
+/// calling thread (see [`take_store_busy`]).
 fn timed_out(what: &str, limit: Duration) -> Error {
     mark_store_busy();
     let secs = if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) };
@@ -135,7 +142,10 @@ pub fn take_store_busy() -> bool {
 /// Run `f` with `count` as a progress count of this thread: each put and
 /// each read of a [`ChunkStore`] on this thread adds 1 to it. Another thread
 /// that waits for `f` can so tell a slow `f` (the count moves) from a stuck
-/// one. Every store wait ends within the `slot_wait` of the engine.
+/// one. A store wait does not always end within a fixed time. The wait of a
+/// put for a free upload slot ends when a slot is free, when no upload of
+/// the store ends for the stall limit (`Tuning::slot_stall`), or at the
+/// hand-back of a caller with a park.
 ///
 /// Calls nest, and an outer count stays: a put or read in the inner call adds
 /// 1 to each count of the thread. So the count of one write step and the

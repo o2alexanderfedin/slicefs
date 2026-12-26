@@ -788,11 +788,12 @@ impl ChunkStore {
         done
     }
 
-    /// From now on, a put waits for a free upload slot of a pack with no
-    /// time limit, and never gives the busy error of `slot_wait`
-    /// (`storage_engine::Writer::wait_for_slots`): for a batch writer, such
-    /// as a seed with many workers, full slots are backpressure. An error on
-    /// a front that cannot write.
+    /// From now on, this front is a batch writer, such as a seed with many
+    /// workers (`storage_engine::Writer::wait_for_slots`): a full set of
+    /// upload slots is backpressure. A put waits while uploads of the store
+    /// end. It gives the busy error only when no upload of the store ends for
+    /// the stall limit (`Tuning::slot_stall`). An error on a front that
+    /// cannot write.
     pub fn wait_for_upload_slots(&self) -> Result<()> {
         if self.is_hash_only() {
             return Ok(());
