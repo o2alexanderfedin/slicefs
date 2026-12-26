@@ -2580,14 +2580,16 @@ mod tests {
     /// hand-back scope of 10 s from 0 s. At 6 s the held upload ends. One cut
     /// takes the slot (its upload is held); the other cut had left its wait
     /// for the free slot (the seam keeps the first try until then), so its
-    /// try finds no slot and it waits again. It gives the busy result not
-    /// before 10 s and at most one step after, counted from its first wait,
-    /// not at 16 s.
+    /// try finds no slot and it waits for an event. Then an upload of a pack
+    /// of many objects ends (an event that frees no large slot), so the cut
+    /// that lost makes one more pass of its loop. It gives the busy result
+    /// not before 10 s and at most one step after, counted from its first
+    /// wait, not at 16 s.
     #[test]
     fn two_big_chunk_cuts_that_race_for_one_large_slot_count_the_hand_back_from_their_first_wait() {
         const HAND_BACK: std::time::Duration = std::time::Duration::from_secs(10);
         const FREE_AT: std::time::Duration = std::time::Duration::from_secs(6);
-        let r = Big::new(storage_engine::Tuning { large_seals_in_flight: Some(1), ..storage_engine::Tuning::default() });
+        let r = Big::new(storage_engine::Tuning { pack_objects: 1, large_seals_in_flight: Some(1), ..storage_engine::Tuning::default() });
         r.fill_large(1, 400);
         let names = ["cut-1", "cut-2"];
         let data: Vec<Vec<u8>> = (0..2).map(|k| noise(BIG_FILE, 410 + k)).collect();
@@ -2615,6 +2617,16 @@ mod tests {
             panic!("{} did not store its chunk", names[w]);
         };
         r.gate.wait_held(1);
+        // The cut that lost waits for an event.
+        r.wait_on_clock(names[l]);
+        r.clock.ends.lock().unwrap().clear();
+        // The second small put seals the first in a pack of its own kind and
+        // uploads it on this thread: an event, and no large slot is free.
+        for k in 0..2 {
+            r.s.put(&noise(1500, 420 + k)).unwrap();
+        }
+        wait_for(&|| format!("{} did not see the event", names[l]), || r.clock.ends.lock().unwrap().iter().any(|e| e == names[l]));
+        r.wait_on_clock(names[l]);
         let mut back = None;
         for _ in 0..(2 * HAND_BACK + 2 * STEP).as_secs() {
             if !r.waits(names[l]) {
