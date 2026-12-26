@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 70
 current_phase_name: "Engine slot wait (#734)"
 status: planning
-stopped_at: Completed 70-05-PLAN.md
-last_updated: "2026-12-26T11:12:52.258Z"
+stopped_at: Completed 70-06-PLAN.md
+last_updated: "2026-12-26T12:47:41.947Z"
 last_activity: 2026-12-25
 last_activity_desc: Phase 69 complete, transitioned to Phase 70
-state_head: 7881e3335a6a2d71b279f8e136ca64e760ed3187
+state_head: 08f38e350d812d233605450e1338349b39ec7b4b
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 22
-  completed_plans: 20
+  completed_plans: 21
   percent: 14
 ---
 
@@ -155,6 +155,7 @@ Last activity: 2026-12-25 — Phase 69 complete, transitioned to Phase 70
 | Phase 70 P03 | 97min | 4 tasks | 12 files |
 | Phase 70 P04 | 300min | 3 tasks | 10 files |
 | Phase 70 P05 | 80min | 3 tasks | 8 files |
+| Phase 70 P06 | 75min | 3 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -347,6 +348,10 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 70]: 70-05: the lost-lease wake is a guard around every lock of held (HeldGuard); its drop wakes the slot waiters after held is let go
 - [Phase 70]: 70-05: M34 is proven by a new engine test on a clock whose slice lasts until a wake; the front renewal test stays green with the break
 - [Phase 70]: 70-05: ENG-02 is not marked complete: its WINDOW part is Plan 70-06
+- [Phase 70]: 70-06: try_put decides NoSlot through a may_wait switch of store_in (store_at); the large-slot test before the compression is an early exit
+- [Phase 70]: 70-06: the waits of the WINDOW loop reuse slot_turn (claim, lost lease, close, stall, hand-back in one place)
+- [Phase 70]: 70-06: the front waits do nothing on a hash-only or read-only front
+- [Phase 70]: 70-06: M38 needs a new test (WINDOW free in wait_slot_event after a try that found no slot); the 70-01 test sees the pre-wait only
 
 ### Pending Todos
 
@@ -441,8 +446,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-26T11:12:51.411Z
-Stopped at: Completed 70-05-PLAN.md
+Last session: 2026-12-26T12:47:41.364Z
+Stopped at: Completed 70-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

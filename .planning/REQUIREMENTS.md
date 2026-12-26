@@ -32,7 +32,7 @@
 ### Engine slot wait (ENG, #734)
 
 - [x] **ENG-01**: A put of a pack of many objects does not fail with `Busy` while uploads finish, also on a slow disk or link. `slot_wait` (10 s) is replaced by the stall limit for all three cases of `store_in`.
-- [ ] **ENG-02**: A slot waiter wakes when an upload ends, when an upload fails, when the lease is lost and at `close()`. Lease renewal is not blocked by a waiting put. The global `WINDOW` lock is not held during the wait.
+- [x] **ENG-02**: A slot waiter wakes when an upload ends, when an upload fails, when the lease is lost and at `close()`. Lease renewal is not blocked by a waiting put. The global `WINDOW` lock is not held during the wait.
 - [ ] **ENG-03**: The mount can set a 10 s hand-back (`slot_yield`): the request goes to the retry queue and its thread is freed. The call does not fail. The engine default has no hand-back.
 
 ### Release, replay, commit (REL, #422)
@@ -103,7 +103,7 @@
 | WAIT-02 | Phase 69 | Complete |
 | WAIT-03 | Phase 69, 71 | Partial (rest in Phase 71) |
 | ENG-01 | Phase 70 | Complete |
-| ENG-02 | Phase 70 | Pending |
+| ENG-02 | Phase 70 | Complete |
 | ENG-03 | Phase 70 | Pending |
 | REL-01 | Phase 71 | Pending |
 | REL-02 | Phase 71 | Partial (#793) |
