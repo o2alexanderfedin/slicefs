@@ -348,16 +348,17 @@ fn a_zstd_level_that_zstd_does_not_know_is_refused() {
     assert!(matches!(w.put(b"abc"), Err(Error::BadInput(_))));
 }
 
-/// A put that needs a slot, when every slot waits in the backend, gives
-/// `Busy` after `slot_wait`. Nothing is lost: the writer works, and the same
-/// put works after the uploads end. The store runs on a `ManualClock`: the
-/// wait is virtual time, and the limit of the drive is the upper check.
+/// A put that needs a slot, when every slot waits in the backend and no
+/// upload of the store ends, gives `Busy` at the stall limit
+/// (`slot_stall`). Nothing is lost: the writer works, and the same put works
+/// after the uploads end. The store runs on a `ManualClock`: the wait is
+/// virtual time, and the limit of the drive is the upper check.
 #[test]
-fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
-    let _dog = watchdog("a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy", LIMIT);
+fn a_put_waits_for_a_slot_until_the_stall_limit_and_then_gives_busy() {
+    let _dog = watchdog("a_put_waits_for_a_slot_until_the_stall_limit_and_then_gives_busy", LIMIT);
     let m = Arc::new(MemShared::new());
     let wait = Duration::from_millis(100);
-    let mut s = store(&m, Tuning { pack_objects: 2, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
+    let mut s = store(&m, Tuning { pack_objects: 2, seals_in_flight: 2, slot_stall: wait, ..Tuning::default() });
     let manual = ManualClock::new();
     s.clock = manual.clone();
     let w = branch(&s);
@@ -380,10 +381,10 @@ fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
         let start = manual.now();
         let step = Duration::from_millis(10);
         // A drive can pass a deadline by up to one step: the limit is
-        // `slot_wait` and a few steps.
+        // `slot_stall` and a few steps.
         let err = manual.drive(step, wait + 5 * step, || w.put(&data[6])).unwrap_err();
         assert!(matches!(err, Error::Busy(d) if d == wait), "{err:?}");
-        // One `Busy` from a full set of slots counts once, in `slot_wait` only.
+        // One `Busy` from a full set of slots counts once, in `busy.slot_wait` only.
         assert_eq!(s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
         let waited = manual.now() - start;
         assert!(waited >= wait, "the clock moved {waited:?}");
@@ -401,60 +402,87 @@ fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
     }
 }
 
+/// Another writer of the store (`b`) puts a small object and flushes it: its
+/// small pack passes a [`LargeGate`] (it is not above 1000 bytes), so one
+/// upload of the store ends and `Store::progress` moves.
+fn store_progress(s: &Store, b: &Writer, n: u64) {
+    let before = s.progress.load(Ordering::Acquire);
+    b.put(&noise(n, 50)).unwrap();
+    b.flush().unwrap();
+    assert!(s.progress.load(Ordering::Acquire) > before, "the upload of the other writer did not end");
+}
+
 /// A writer that waits for slots ([`storage_engine::Writer::wait_for_slots`],
-/// a seed) never gives `Busy`: its put waits for a free upload slot with no
-/// clock wait (the clock moves far past `slot_wait`), and it works when an
-/// upload ends.
+/// a seed) waits while uploads of the store end: an upload of another writer
+/// ends between the steps of the clock, the clock moves far past the stall
+/// limit, and the put gets no `Busy`. The wait is on the store clock. When
+/// no upload ends, the put gives `Busy` at the stall limit, and after the
+/// uploads end the same put works.
 #[test]
-fn a_writer_that_waits_for_slots_gives_no_busy() {
-    let _dog = watchdog("a_writer_that_waits_for_slots_gives_no_busy", LIMIT);
+fn a_writer_that_waits_for_slots_waits_while_uploads_end_and_gives_busy_at_the_stall() {
+    let _dog = watchdog("a_writer_that_waits_for_slots_waits_while_uploads_end_and_gives_busy_at_the_stall", LIMIT);
     let m = Arc::new(MemShared::new());
+    let gate = LargeGate::new(&m);
     let wait = Duration::from_secs(10);
-    let mut s = store(&m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
-    let manual = ManualClock::new();
+    // The packs of `w` (one object of 1500 bytes) are above 1000 bytes: the
+    // gate holds them. The small packs of `b` pass.
+    let (mut s, manual) = gated_store(&gate, &m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: wait, ..Tuning::default() });
     let spy = Spy::new(manual.clone());
     s.clock = spy.clone();
     let w = branch(&s);
+    let b = Writer::open_branch(&s, "other", &mut |_, _| Ok(())).unwrap();
     w.wait_for_slots();
     let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 70, OBJECT)).collect();
-    m.hold_writes(true);
+    gate.hold(true);
     std::thread::scope(|sc| {
+        let _release = gate.releasing();
         // Each put after the first fills a pack, and its upload waits.
         let a = sc.spawn(|| {
             w.put(&data[0]).unwrap();
             w.put(&data[1]).unwrap();
         });
-        wait_held(&m, 1);
-        let b = sc.spawn(|| {
+        gate.wait_parked(1);
+        let h = sc.spawn(|| {
             w.put(&data[2]).unwrap();
         });
-        wait_held(&m, 2);
+        gate.wait_parked(2);
         // Both slots are taken: this put waits for one.
         let c = sc.spawn(|| w.put(&data[3]));
         let id = c.thread().id();
-        until(&|| "the put does not wait for a slot".to_string(), || w.slot_waits() >= 1);
-        for _ in 0..10 {
-            manual.advance(wait);
+        until(&|| "the put does not wait on the clock".to_string(), || spy.has_sliced(id));
+        // An upload of the store ends before each step of 9 s: 90 s in all.
+        for n in 0..10 {
+            store_progress(&s, &b, 700 + n);
+            manual.advance(wait - Duration::from_secs(1));
         }
-        assert_eq!(m.held_writes(), 2, "the held uploads did not end");
-        m.hold_writes(false);
+        assert!(!c.is_finished(), "the put gave up while uploads of the store ended");
+        // No upload ends now: the put gives `Busy` at the stall limit.
+        let last = manual.now();
+        for _ in 0..(wait.as_secs() + 1) {
+            manual.advance(Duration::from_secs(1));
+        }
+        let got = c.join().unwrap();
+        assert!(matches!(got, Err(Error::Busy(d)) if d == wait), "{got:?}");
+        assert!(manual.now() - last >= wait, "the clock moved {:?}", manual.now() - last);
+        assert_eq!(s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
+        assert_eq!(gate.parked(), 2, "the held uploads did not end");
+        gate.hold(false);
         a.join().unwrap();
-        b.join().unwrap();
-        let got = c.join().unwrap().expect("the put waited for a slot: no Busy");
-        assert!(!spy.has_sliced(id), "the put waited on the clock");
-        assert_eq!(w.get(&got).unwrap(), data[3]);
+        h.join().unwrap();
     });
+    let got = w.put(&data[3]).unwrap();
+    assert_eq!(w.get(&got).unwrap(), data[3]);
     w.flush().unwrap();
 }
 
 /// The slot wait reads the store clock: on a `ManualClock` store, a put that
 /// waits for a slot gives `Busy` when the test moves the clock past
-/// `slot_wait`, with no real wait. The held uploads never end.
+/// `slot_stall`, with no real wait. The held uploads never end.
 #[test]
 fn a_slot_wait_ends_on_the_store_clock() {
     let m = Arc::new(MemShared::new());
     let wait = Duration::from_secs(600);
-    let mut s = store(&m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
+    let mut s = store(&m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: wait, ..Tuning::default() });
     let manual = ManualClock::new();
     s.clock = manual.clone();
     let w = branch(&s);
@@ -543,7 +571,7 @@ impl Clock for Spy {
 fn a_put_that_waits_for_a_slot_reads_its_deadline_before_the_clock_goes_on() {
     let m = Arc::new(MemShared::new());
     let wait = Duration::from_secs(600);
-    let mut s = store(&m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
+    let mut s = store(&m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: wait, ..Tuning::default() });
     let manual = ManualClock::new();
     let spy = Spy::new(manual.clone());
     s.clock = spy.clone();
@@ -1009,16 +1037,17 @@ fn flush_waits_for_large_and_ordinary_packs() {
 }
 
 /// With background uploads off, a large put that finds the large slots full
-/// gives `Busy` after `slot_wait`, as a put of an ordinary pack does
-/// (T-57-06). With them on, the wait has no limit (see
+/// and sees no upload of the store end gives `Busy` at the stall limit
+/// (`slot_stall`), as a put of an ordinary pack does (T-57-06). With them
+/// on, the rule is the same (see
 /// `a_put_does_not_get_busy_from_the_background_uploads_of_other_threads`).
 #[test]
-fn a_large_put_gives_busy_after_slot_wait() {
-    let _dog = watchdog("a_large_put_gives_busy_after_slot_wait", LIMIT);
+fn a_large_put_gives_busy_at_the_stall_limit() {
+    let _dog = watchdog("a_large_put_gives_busy_at_the_stall_limit", LIMIT);
     let m = Arc::new(MemShared::new());
     let gate = LargeGate::new(&m);
     let wait = Duration::from_millis(100);
-    let (s, manual) = gated_store(&gate, &m, Tuning { slot_wait: wait, ..class_tuning(1) });
+    let (s, manual) = gated_store(&gate, &m, Tuning { slot_stall: wait, ..class_tuning(1) });
     let w = branch(&s);
     let large: Vec<Vec<u8>> = (0..2).map(|n| noise(n + 240, LARGE)).collect();
     gate.hold(true);
@@ -1196,9 +1225,10 @@ fn a_panic_in_an_upload_thread_gives_an_error_and_no_hang() {
 }
 
 /// With `large_seals_in_flight` = 2, five large puts of one thread: at most
-/// two uploads are in the gate at once, the third put waits for a slot (with
-/// no time limit: background uploads hold the slots), at most two upload
-/// threads live, and all five packs are durable after the flush.
+/// two uploads are in the gate at once, the third put waits for a slot (on
+/// the store clock, by the stall rule: the clock does not move here), at
+/// most two upload threads live, and all five packs are durable after the
+/// flush.
 #[test]
 fn background_uploads_keep_the_large_slot_bound() {
     let _dog = watchdog("background_uploads_keep_the_large_slot_bound", LIMIT);
@@ -1219,7 +1249,7 @@ fn background_uploads_keep_the_large_slot_bound() {
         });
         gate.wait_parked(2);
         until(&|| "the third large put does not wait".to_string(), || w.slot_waits() >= 1);
-        assert!(manual.next_deadline().is_none(), "a wait for background uploads is not on the clock");
+        until(&|| "a wait for background uploads is not on the clock".to_string(), || manual.next_deadline().is_some());
         assert!(!done.load(Ordering::SeqCst), "no large slot was free");
         assert_eq!(gate.parked(), 2, "only two large uploads run");
         assert_eq!(w.upload_threads()(), 2, "two upload threads");
@@ -1252,8 +1282,8 @@ fn budget_tuning(max_object: usize, budget: usize) -> Tuning {
 /// each large write. Gives the large writes parked when the putting thread
 /// waits for a slot, and the upload threads at that time. All packs are
 /// durable after the flush, and the putting thread waited (no slot was
-/// free). The wait is not on the store clock (background uploads hold the
-/// slots).
+/// free). The wait is on the store clock (the stall rule), which does not
+/// move here.
 fn held_puts(t: Tuning, count: u64, len: usize, slots: usize) -> (Arc<LargeGate>, usize, usize) {
     let m = Arc::new(MemShared::new());
     let gate = LargeGate::new(&m);
@@ -1273,7 +1303,7 @@ fn held_puts(t: Tuning, count: u64, len: usize, slots: usize) -> (Arc<LargeGate>
         });
         gate.wait_parked(slots);
         until(&|| "the next large put does not wait".to_string(), || w.slot_waits() >= 1);
-        assert!(manual.next_deadline().is_none(), "a wait for background uploads is not on the clock");
+        until(&|| "a wait for background uploads is not on the clock".to_string(), || manual.next_deadline().is_some());
         assert!(!done.load(Ordering::SeqCst), "no large slot was free");
         (parked, threads) = (gate.parked(), w.upload_threads()());
         gate.hold(false);
@@ -1389,32 +1419,41 @@ fn a_lost_lease_gives_lease_lost_with_background_uploads() {
     w2.close().unwrap();
 }
 
-/// One putting thread whose own packs fill the large slots waits until an
-/// upload ends, also past `slot_wait`, and does not give `Busy`: with the
-/// upload on its own thread it would wait for that upload too (#709).
+/// One putting thread whose own packs fill the large slots waits while
+/// uploads of the store end, also when the clock moves far past the stall
+/// limit, and does not give `Busy`: with the upload on its own thread it
+/// would wait for that upload too (#709). The wait is on the store clock.
 #[test]
 fn one_putting_thread_does_not_get_busy_from_its_own_uploads() {
     let _dog = watchdog("one_putting_thread_does_not_get_busy_from_its_own_uploads", LIMIT);
     let m = Arc::new(MemShared::new());
     let gate = LargeGate::new(&m);
     let wait = Duration::from_millis(100);
-    let (s, manual) = gated_store(&gate, &m, Tuning { slot_wait: wait, ..background_tuning(1) });
+    let (mut s, manual) = gated_store(&gate, &m, Tuning { slot_stall: wait, ..background_tuning(1) });
+    let spy = Spy::new(manual.clone());
+    s.clock = spy.clone();
     let w = branch(&s);
+    let b = Writer::open_branch(&s, "other", &mut |_, _| Ok(())).unwrap();
     let large: Vec<Vec<u8>> = (0..2).map(|n| noise(n + 350, LARGE)).collect();
     let done = AtomicBool::new(false);
     gate.hold(true);
     std::thread::scope(|sc| {
         let _release = gate.releasing();
-        sc.spawn(|| {
+        let p = sc.spawn(|| {
             for d in &large {
                 w.put(d).unwrap();
             }
             done.store(true, Ordering::SeqCst);
         });
+        let id = p.thread().id();
         gate.wait_parked(1);
-        until(&|| "the second large put does not wait".to_string(), || w.slot_waits() >= 1);
-        // The store clock goes far past `slot_wait`: the put still waits.
-        manual.advance(wait * 10);
+        until(&|| "the second large put does not wait on the clock".to_string(), || spy.has_sliced(id));
+        // An upload of the store ends before each step of 90 ms: the store
+        // clock goes far past the stall limit, and the put still waits.
+        for n in 0..10 {
+            store_progress(&s, &b, 750 + n);
+            manual.advance(wait * 9 / 10);
+        }
         assert!(!done.load(Ordering::SeqCst), "the put gave up while its own upload runs");
         gate.hold(false);
     });
@@ -1425,20 +1464,22 @@ fn one_putting_thread_does_not_get_busy_from_its_own_uploads() {
 
 /// Many threads that put large objects on one writer (the file writers of one
 /// chunk store) share its large slots. A put that finds the slots full of the
-/// background uploads of other threads waits until an upload ends, also past
-/// `slot_wait`, and does not give `Busy`: the upload threads of the writer run
-/// these uploads, and each one ends, well or with an error. The wait is not
-/// on the store clock. The slot bound stays: only two uploads run.
+/// background uploads of other threads waits while uploads of the store end,
+/// also when the clock moves far past the stall limit, and does not give
+/// `Busy`: the upload threads of the writer run these uploads, and each one
+/// ends, well or with an error. The wait is on the store clock. The slot
+/// bound stays: only two uploads run.
 #[test]
 fn a_put_does_not_get_busy_from_the_background_uploads_of_other_threads() {
     let _dog = watchdog("a_put_does_not_get_busy_from_the_background_uploads_of_other_threads", LIMIT);
     let m = Arc::new(MemShared::new());
     let gate = LargeGate::new(&m);
     let wait = Duration::from_millis(100);
-    let (mut s, manual) = gated_store(&gate, &m, Tuning { slot_wait: wait, ..background_tuning(2) });
+    let (mut s, manual) = gated_store(&gate, &m, Tuning { slot_stall: wait, ..background_tuning(2) });
     let spy = Spy::new(manual.clone());
     s.clock = spy.clone();
     let w = branch(&s);
+    let b = Writer::open_branch(&s, "other", &mut |_, _| Ok(())).unwrap();
     let large: Vec<Vec<u8>> = (0..3).map(|n| noise(n + 380, LARGE)).collect();
     gate.hold(true);
     std::thread::scope(|sc| {
@@ -1453,15 +1494,17 @@ fn a_put_does_not_get_busy_from_the_background_uploads_of_other_threads() {
         // A third thread finds the slots full of packs of other threads.
         let c = sc.spawn(|| w.put(&large[2]));
         let id = c.thread().id();
-        until(&|| "the third large put does not wait".to_string(), || w.slot_waits() >= 1);
-        // The store clock goes far past `slot_wait`: the put still waits.
-        for _ in 0..10 {
-            manual.advance(wait);
+        until(&|| "the third large put does not wait on the clock".to_string(), || spy.has_sliced(id));
+        // An upload of the store ends before each step of 90 ms: the store
+        // clock goes far past the stall limit, and the put still waits.
+        for n in 0..10 {
+            store_progress(&s, &b, 780 + n);
+            manual.advance(wait * 9 / 10);
         }
         assert_eq!(gate.parked(), 2, "only two large uploads run");
         gate.hold(false);
-        let got = c.join().unwrap().expect("a wait for background uploads gives no Busy");
-        assert!(!spy.has_sliced(id), "the put waited on the store clock");
+        let got = c.join().unwrap().expect("a wait while uploads of the store end gives no Busy");
+        assert!(spy.has_sliced(id), "the put did not wait on the store clock");
         assert_eq!(w.get(&got).unwrap(), large[2]);
     });
     w.flush().unwrap();
