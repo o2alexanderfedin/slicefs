@@ -400,6 +400,7 @@ Plans:
   4. A test in the in-process crash suite (`crash_inproc/fault.rs`) shows that a whole-commit retry after a made cut loses no acknowledged data and leaves no damaged commit (REL-03).
   5. The gate wait of `release` and `releasedir` has the stall limit and ends at the stop flag, like the other gate waits of Phase 69 (carried from the Phase 69 review).
   6. A busy-retry pause on the manual clock cannot wait for a clock that nobody moves: the final commit of the stress harness on a busy store ends or moves the clock, and a test shows it (carried from the Phase 69 stress-harness debug session).
+  7. The `g839` gate-wait test does not fail under load: the cause of its `Err(Timeout)` and "no event" failures with 6 module processes in parallel is found and fixed, and a loop of at least 120 module runs at 6 in parallel is green (#842).
 **Plans**: TBD
 
 ### Phase 72: Pessimistic step fallback (#655)
