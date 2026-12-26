@@ -218,8 +218,12 @@ struct Flight {
     /// change of the close flag (`Core::closing`).
     /// It only goes up. It is read and changed under the `flight` lock; after
     /// a change the condvar `Core::slot` wakes all waiters, with the lock
-    /// let go. A waiter reads it in the same hold of the lock as its checks,
-    /// and sleeps only while it has not changed, so no event is lost.
+    /// let go. A turn of the slot wait does not need it: the turn holds
+    /// `flight` from its checks to its wait, so an event after a check wakes
+    /// it. The count is for a caller that lets `flight` go between its look
+    /// and its wait ([`Writer::wait_slot_event`], after a
+    /// [`Writer::try_put`]): that caller reads the count before its try and
+    /// sees each event since then.
     events: u64,
 }
 
@@ -2355,11 +2359,16 @@ impl Writer {
     ///    a tie goes to the stall.
     ///
     /// Each exit with `Busy` adds 1 to `busy.slot_wait`. Else the turn waits
-    /// one slice of the time to the earlier end, unless `Flight::events`
-    /// changed since the turn read it (in the same hold of the lock as the
-    /// checks, so an event between a check and the wait is not lost). The
-    /// real time of the slice is at most the wake cap of the writer
-    /// ([`Writer::slot_wake`]).
+    /// one slice of the time to the earlier end. The real time of the slice
+    /// is at most the wake cap of the writer ([`Writer::slot_wake`]).
+    ///
+    /// No wake is lost: the turn holds the `flight` lock from its checks to
+    /// the wait, and the condvar wait lets the lock go only when the wait
+    /// starts. Each event changes its state, then takes `flight`, and only
+    /// then wakes the waiters. Thus an event that comes after a check wakes
+    /// this wait. Do not let `flight` go between the checks and the wait.
+    /// `Flight::events` is not read here: it is for a caller that lets
+    /// `flight` go between its look and its wait ([`Writer::wait_slot_event`]).
     fn slot_turn<'s>(&'s self, w: &mut SlotWait, scope: &mut Option<SliceScope<'s>>, mut fl: MutexGuard<'_, Flight>, large: bool) -> Result<()> {
         // One read of the clock and of the progress for each turn: the
         // stall, the hand-back and the slice count from them. The first turn
@@ -2369,9 +2378,6 @@ impl Writer {
         let limit = self.store.t.slot_stall;
         let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
         let from = *w.yield_from.get_or_insert(now);
-        // The events that this turn has seen: read before the checks, in the
-        // same hold of `flight`.
-        let seen = fl.events;
         if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
             drop(fl);
             drop(scope.take());
@@ -2399,9 +2405,9 @@ impl Writer {
             }
             left = left.min(end - now);
         }
-        if fl.events == seen {
-            drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
-        }
+        // `fl` is held from the checks above to this wait, so no event is
+        // lost here (see the doc of this function).
+        drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
         Ok(())
     }
 
