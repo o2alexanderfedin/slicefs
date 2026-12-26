@@ -2652,6 +2652,41 @@ mod tests {
         assert!(rd.read(&r.s, 0, data[w].len()).unwrap() == data[w], "the file of the cut that won reads back");
     }
 
+    /// ENG-02 / SC3, D-08 step 5: a cut whose try finds no slot lets `WINDOW`
+    /// go before it waits for the next event. One large slot, held; the cut
+    /// waits for it. The held upload ends, and the cut leaves its wait; the
+    /// seam keeps its try (with `WINDOW` held) until a put of the test has
+    /// taken the slot again. The try then finds no slot, and the cut waits
+    /// on the clock: `WINDOW` must be free then. When the hold ends, the cut
+    /// ends and the file reads back.
+    #[test]
+    fn window_is_free_while_a_cut_waits_after_a_try_that_found_no_slot() {
+        let r = Big::new(storage_engine::Tuning { large_seals_in_flight: Some(1), ..storage_engine::Tuning::default() });
+        let mut filled = r.fill_large(1, 600);
+        let data = noise(BIG_FILE, 610);
+        let (mut cut, copies) = r.cut("cut", data.clone(), None);
+        r.wait_on_clock("cut");
+        r.seam.arm();
+        r.gate.let_one(false);
+        wait_for(&|| "the cut did not try its put".to_string(), || r.seam.held().is_some());
+        // A put of the test takes the free slot; its upload is held.
+        filled.extend(r.fill_large(1, 620));
+        r.seam.release();
+        wait_for(&|| format!("the cut does not wait for an event after its try: {}", r.manual().describe()), || r.waits("cut") && copies.load(std::sync::atomic::Ordering::Relaxed) == 1);
+        wait_for(&|| "WINDOW is held while the cut waits for an event after a try that found no slot".to_string(), || WINDOW.try_lock().is_ok());
+        r.gate.open();
+        let Some((got, at)) = cut.wait() else {
+            panic!("the cut did not end after the hold ended ({})", r.manual().describe());
+        };
+        let key = got.unwrap_or_else(|e| panic!("the cut gave {e:?} at {at:?}"));
+        r.s.sync().unwrap();
+        let mut rd = FileReader::open(&r.s, key).unwrap();
+        assert!(rd.read(&r.s, 0, data.len()).unwrap() == data, "the file reads back");
+        for d in &filled {
+            assert!(r.s.read(&Blake3_256.id(d)).unwrap() == *d, "an object of a held upload reads back");
+        }
+    }
+
     /// ENG-01 on the `WINDOW` path, RESEARCH Pitfall 7: the large slots stay
     /// full and no upload ends. A big-chunk cut gives the busy result not
     /// before the stall limit (60 s) and at most one step after it, and the
