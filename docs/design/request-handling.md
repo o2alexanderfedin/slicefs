@@ -88,8 +88,8 @@ stop is the stop flag of the mount: the first `SIGTERM`, `SIGINT` or
 least one time each second.
 
 The stop flag does not end the engine wait for a free upload slot. Thus
-STALL-04 (each wait ends at a stop) does not apply to this wait. The
-reasons:
+the rule STALL-04 (each wait ends at a stop) does not apply to this wait.
+The reasons:
 
 - The final commit after `destroy` runs with the stop flag set. A slot
   wait that ended at the flag would fail that commit when the slots are
@@ -97,14 +97,14 @@ reasons:
 - The slot wait waits for uploads of its own writer, as `Writer::flush`
   does. Each such upload ends by itself, with success or with an error.
 - On a mount, a write, a flush or an fsync in the slot wait hands back
-  within 10 s (see [The retry park](#the-retry-park)). The park and the
-  request waits then see the stop. The other callers wait until an upload
-  ends, or at most for `Tuning::slot_stall` with no store progress.
+  within 10 s (see [The retry park](#the-retry-park)). Then the park and
+  the request waits see the stop. The other callers wait until an upload
+  ends. With no store progress, they wait at most for `Tuning::slot_stall`.
 
 A known effect: a commit cut under the exclusive gate
 (`commit_cut_begin_with`) has no hand-back. When it needs a free upload
-slot, it now waits until an upload ends, at most for `Tuning::slot_stall`
-with no store progress. Before Phase 70 it failed after 10 s. Phase 71
+slot, it now waits until an upload ends. With no store progress, it waits
+at most for `Tuning::slot_stall`. Before Phase 70, it failed after 10 s. Phase 71
 (REL-03) moves the retry of a commit out of the gate.
 
 Each request gets one deadline, at its start. A second wait in the same
@@ -132,8 +132,7 @@ allows at most 66 s, so 200 s stays above 3 x `stall_limit`. A program
 that embeds SliceFS can set `Tuning::slot_stall` itself. Then the store
 keeps that value, also when it is not `stall_limit`. Thus the start of a
 mount also checks `slot_stall` (`check_slot_stall`). A value of 0 or a
-value above 66 s stops the mount, with an error that names
-`Tuning::slot_stall`. When both limits are at most 66 s, the second bound
+value above 66 s stops the mount. The error names `Tuning::slot_stall`. When both limits are at most 66 s, the second bound
 is at most 66 + 66 + 0.2 + 1 = 133.2 s. A seed and the other commands
 have no request pool (the threads that serve the requests of a mount).
 Thus they keep a larger value.
@@ -211,18 +210,18 @@ The commit gate is a read-write lock of the file system.
 
 A write, a flush or an fsync can meet a busy store: a slow pack seal or a
 slow sync. Then the engine wait for a free upload slot ends with a busy
-error at the hand-back: after 10 s (`retry::SLOT_YIELD`) while the upload
-slots stay full. The engine reads the hand-back from a thread scope
+error at the hand-back. The hand-back comes after 10 s
+(`retry::SLOT_YIELD`) when the upload slots stay full for that time. The engine reads the hand-back from a thread scope
 (`storage_engine::HandBack`). `retry_or_park` enters this scope around the
 first attempt and around each parked attempt. Only these three requests
-have a park, so only they hand back. The other callers have no hand-back:
-the flusher, a commit (of the timer, of `ctl` and the final commit), a
-release, a `setattr` with a truncate, the replay of the write log, the
-seed and the collector. Their slot wait ends when a slot is free, or with
-a busy error when no pack upload of the store ends for
+have a park, so only they hand back. These other callers have no
+hand-back: the flusher, a commit (of the timer, of `ctl` and the final
+commit), a release, a `setattr` with a truncate, the replay of the write
+log, the seed and the collector. Their slot wait ends when a slot is free.
+It ends with a busy error when no pack upload of the store ends for
 `Tuning::slot_stall` (60 s; on a mount, the value of `stall_limit`).
-A request that hands back is not an error yet, and it is tried again. The retry
-does not run on the request thread. With `--workers 1` (the default on
+A request that hands back is not an error yet, and it is tried again. The
+retry does not run on the request thread. With `--workers 1` (the default on
 macOS) the request thread is the FUSE reader, and a retry there would stop
 the whole mount.
 

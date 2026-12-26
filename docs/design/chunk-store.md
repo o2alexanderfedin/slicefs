@@ -480,10 +480,12 @@ rules of the uploads of large chunks and the measured facts.
 - **Slots.** At most `Tuning::large_slots()` of these one-entry packs are
   sealed and not durable at one time. A put of one more large object waits
   for a free slot. This wait has the same rule as the wait for the other
-  slots: the put gives `Busy` only when no pack upload of the store ends for
-  `Tuning::slot_stall` (default 60 s), or at the hand-back of a caller with a
-  park (10 s on a mount). This is true with background uploads on and off.
-  One slot holds one buffer of at most `max_object + 102` bytes.
+  slots. The put gives `Busy` only in two cases:
+  - no pack upload of the store ends for `Tuning::slot_stall` (default 60 s);
+  - a caller with a park gets to its hand-back (10 s on a mount).
+
+  This is true with background uploads on and off. One slot holds one
+  buffer of at most `max_object + 102` bytes.
   Thus, the slots hold at most `large_slots() x (max_object + 102)` bytes of
   RAM for each writer.
   The packs of many objects have their own slots, `Tuning::seals_in_flight`.
@@ -517,8 +519,8 @@ rules of the uploads of large chunks and the measured facts.
   only when no pack upload of the store ends for `Tuning::slot_stall`, or at
   the hand-back of a caller with a park. Thus, a thread that puts objects
   does not get `Busy` while uploads end. This is also true when many threads
-  put objects, for example the file writers of one chunk store. A sealed large pack holds its slot
-  until it is durable, so the RAM bound above does not change. With the switch
+  put objects, for example the file writers of one chunk store. A sealed
+  large pack holds its slot until it is durable, so the RAM bound above does not change. With the switch
   off, the thread of the put uploads the pack. Packs of many objects upload on
   the thread of the put in both cases. The default is on (see the final run
   below).

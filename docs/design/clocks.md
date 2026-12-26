@@ -90,10 +90,10 @@ and until when.
   `poll`, `expire`); the steps 1, 2 and 7 of the collector, its grace and
   its tombstone grace; the holds that one collector process saw
   (`HoldWatch`); the wait for a free upload slot (the stall limit
-  `Tuning::slot_stall`, with each slice capped at 1 s of real time by
-  `SLOT_WAKE`, and the hand-back `retry::SLOT_YIELD` of a request with a
-  park); the
-  retries of a call that changed nothing; the renewals of `keep_alive`.
+  `Tuning::slot_stall` and the hand-back `retry::SLOT_YIELD` of a request
+  with a park; `SLOT_WAKE` makes each slice of this wait 1 s of real time
+  at most); the retries of a call that changed nothing; the renewals of
+  `keep_alive`.
 - A mount: the deadline of a request, the retry park, the no-progress watch
   of the pool and of the drain, the commit timer, and the unmount watcher of
   FUSE-T. See [request-handling.md](request-handling.md).
