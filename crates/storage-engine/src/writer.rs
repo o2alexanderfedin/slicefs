@@ -306,8 +306,7 @@ pub struct Writer {
     core: Arc<Core>,
     /// The upload threads of large packs ([`Tuning::background_uploads`]).
     uploads: Uploads,
-    /// A put waits for a free upload slot with no time limit (see
-    /// [`Writer::wait_for_slots`]).
+    /// This is a batch writer (see [`Writer::wait_for_slots`]).
     slot_backpressure: AtomicBool,
     /// The turns in which a put waited for a free upload slot.
     slot_waits: AtomicU64,
@@ -1310,11 +1309,11 @@ impl Writer {
         self.store.hasher
     }
 
-    /// From now on, a put that needs a free upload slot waits until an
-    /// upload ends, with no time limit (as [`Writer::flush`] does), and never
-    /// gives [`crate::Error::Busy`]. For a batch writer (a seed) a full set
-    /// of slots is backpressure, not an error. The wait ends when an upload
-    /// ends, well or with an error; a put then uploads a failed pack again
+    /// From now on, this is a batch writer (a seed): a full set of slots is
+    /// backpressure, not an error. A put that needs a free upload slot waits
+    /// while uploads of the store end, and gives [`crate::Error::Busy`] only
+    /// when no upload of the store ends for [`Tuning::slot_stall`]. When an
+    /// upload of this writer fails, the put uploads the failed pack again
     /// itself.
     pub fn wait_for_slots(&self) {
         self.slot_backpressure.store(true, Ordering::Relaxed);
@@ -1977,22 +1976,12 @@ impl Writer {
                 if fl.packs.iter().filter(|s| s.large == large).count() >= slots.max(1) {
                     drop(opens);
                     self.slot_waits.fetch_add(1, Ordering::Relaxed);
-                    // With background uploads, the large slots are held by
-                    // uploads that the threads of this writer run. Each one
-                    // ends, well or with an error, with no call of a putting
-                    // thread (as the uploads that `flush` waits for), and a
-                    // failed pack is uploaded again by this wait. So the wait
-                    // has no limit, for the packs of each putting thread: no
-                    // put gets `Busy` from them, also with many putting
-                    // threads (#709). The slot bound stays. With the upload
-                    // on the thread of the put, the file writers of a chunk
-                    // store did not get here: one put at a time held
-                    // `WINDOW` of `chunk-store` across its own upload.
-                    let background = large && t.background_uploads;
-                    if background || self.slot_backpressure.load(Ordering::Relaxed) {
-                        self.wait_slot(fl, large, None)?;
-                        continue;
-                    }
+                    // One wait for the three cases: a full pack of many
+                    // objects, a large object with background uploads (the
+                    // upload threads of this writer hold the large slots,
+                    // #709), and a writer that waits for slots (a seed). Each
+                    // waits while uploads of the store end, and gives `Busy`
+                    // only at the stall or at the hand-back of its caller.
                     self.slot_turn(&mut wait, &mut waiting, fl, large)?;
                     continue;
                 }
@@ -2122,38 +2111,17 @@ impl Writer {
         })
     }
 
-    /// All slots of one kind (`large`: those of the large packs) are taken.
-    /// Uploads again a pack of that kind that failed, or waits until an upload
-    /// ends. The caller tests the slots again after it.
-    ///
-    /// `limit` has the scope of the wait of the caller and the time on the
-    /// store clock that the caller still waits (`None`: until an upload
-    /// ends). With a limit, this waits one slice of the clock (see
-    /// [`SliceScope::slice`]) and returns: the caller reads the clock again
-    /// and gives `Busy` when its time has passed. The end of a slice is not
-    /// the end of the wait, so the scope stays with the caller. It starts the
-    /// scope at the first slice, and ends it before an upload: an upload is
-    /// work, and a clock that a test moves must not wait for it.
-    fn wait_slot<'s>(
-        &'s self,
-        mut fl: MutexGuard<'_, Flight>,
-        large: bool,
-        limit: Option<(&mut Option<SliceScope<'s>>, Duration)>,
-    ) -> Result<()> {
-        if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
+    /// The wait of `flush` for a slot of a pack of many objects: all those
+    /// slots are taken. Uploads again such a pack that failed, or waits
+    /// until an upload ends, with no time limit: it reads no stall, no
+    /// hand-back and no clock (the unbounded waits of `flush` are for a
+    /// later phase). The caller tests the slots again after it.
+    fn flush_wait_slot(&self, mut fl: MutexGuard<'_, Flight>) -> Result<()> {
+        if let Some(job) = Self::claim(&mut fl, |s| !s.large) {
             drop(fl);
-            if let Some((scope, _)) = limit {
-                drop(scope.take());
-            }
             return self.upload(job);
         }
-        match limit {
-            None => drop(self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner())),
-            Some((scope, d)) => {
-                let scope = scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock));
-                drop(self.core.slot.wait_timeout(fl, scope.slice(d)).unwrap_or_else(|e| e.into_inner()));
-            }
-        }
+        drop(self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner()));
         Ok(())
     }
 
@@ -2362,7 +2330,7 @@ impl Writer {
                 // packs only: a large pack in flight does not hold them.
                 if fl.packs.iter().filter(|s| !s.large).count() >= limit {
                     drop(opens);
-                    self.wait_slot(fl, false, None)?;
+                    self.flush_wait_slot(fl)?;
                     continue;
                 }
                 let job = self.detach(open, &mut fl);

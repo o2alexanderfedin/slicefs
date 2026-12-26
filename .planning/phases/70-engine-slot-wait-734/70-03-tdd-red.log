@@ -1,0 +1,110 @@
+# 70-03 Task 2 TDD red run: the new tests of Task 2 on the Task 1 code (commit 18046b8c, the tests not committed yet).
+# Expected red: the case 2 and case 3 stall tests (their wait has no limit and is off the clock), and the ENG-03 hand-back of cases 2 and 3.
+# Red reason of all three: "the put does not wait on the clock": on the Task 1 code cases 2 and 3 still call wait_slot(fl, large, None), a condvar wait off the clock with no limit, so no stall and no hand-back can end it.
+# The opener tests are green on the Task 1 code: Task 1 made the config wiring (the tracer).
+
+$ cargo test -p storage-engine --test upload_slots
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.88s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 17 tests
+test sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move ... ignored, red until 70-05: ENG-02 lost lease
+test eng01_the_default_wake_cap_is_one_second ... ok
+test eng01_a_flush_waits_past_the_stall_limit_for_its_uploads ... ok
+test sc1_case2_a_large_put_waits_through_ten_rounds_of_store_progress ... ok
+test sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move ... ok
+test eng01_the_slot_wait_does_not_end_at_the_stop_flag ... ok
+test sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again ... ok
+test sc1_case3_a_backpressure_put_waits_through_ten_rounds_of_store_progress ... ok
+test eng01_a_slot_wait_looks_again_at_the_wake_cap_of_the_writer ... ok
+test eng01_a_tie_of_the_stall_and_the_hand_back_goes_to_the_stall ... ok
+test eng03_a_scope_of_none_inside_a_scope_has_no_hand_back ... ok
+test eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back ... ok
+test sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress ... ok
+test sc1_case1_a_put_waits_through_ten_rounds_of_store_progress ... ok
+test sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress ... FAILED
+test eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope ... FAILED
+test sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress ... FAILED
+
+failures:
+
+---- sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress stdout ----
+
+thread 'sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress' (89417038) panicked at crates/storage-engine/tests/upload_slots.rs:55:9:
+the put does not wait on the clock
+
+---- eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope stdout ----
+
+thread 'eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope' (89417030) panicked at crates/storage-engine/tests/upload_slots.rs:55:9:
+the put does not wait on the clock
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress stdout ----
+
+thread 'sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress' (89417044) panicked at crates/storage-engine/tests/upload_slots.rs:55:9:
+the put does not wait on the clock
+
+
+failures:
+    eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope
+    sc1_case2_a_large_put_gives_busy_at_exactly_the_stall_limit_with_no_progress
+    sc1_case3_a_backpressure_put_gives_busy_at_exactly_the_stall_limit_with_no_progress
+
+test result: FAILED. 13 passed; 3 failed; 1 ignored; 0 measured; 0 filtered out; finished in 5.01s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+
+$ cargo test -p slicefs --lib opener::tests
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.38s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 13 tests
+test opener::tests::the_engine_default_of_the_stall_limit_is_the_config_default ... ok
+test opener::tests::the_key_pools_off_gives_buffers_with_no_pool ... ok
+test opener::tests::the_key_pools_off_gives_codecs_with_no_pool ... ok
+test opener::tests::an_unknown_scheme_and_a_url_with_no_local_folder_are_refused ... ok
+test opener::tests::a_stall_limit_that_the_program_set_in_its_tuning_stays ... ok
+test opener::tests::the_store_takes_the_tuning_the_scratch_and_the_front ... ok
+test opener::tests::the_lease_home_is_set_only_with_a_lease_proof ... ok
+test opener::tests::the_store_uses_the_buffers_of_the_builder ... ok
+test opener::tests::the_store_uses_the_codecs_of_the_builder ... ok
+test opener::tests::every_store_of_an_app_shares_its_busy_counters ... ok
+test opener::tests::one_sibling_set_for_each_location ... ok
+test opener::tests::the_stall_limit_of_the_config_reaches_each_store_of_an_app ... ok
+test opener::tests::a_finished_upload_and_a_stop_reach_each_store_of_an_app ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 805 filtered out; finished in 1.79s
+

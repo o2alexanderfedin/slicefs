@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// are process-wide for one `App`: all stores that the `App` opens, also the
 /// collector store.
 ///
-/// - `slot_wait`: an engine put found no free upload slot for `slot_wait` and
-///   gave `Busy`.
+/// - `slot_wait`: an engine put waited for a free upload slot and gave
+///   `Busy`, at one of two exits: the stall (no upload of the store ended
+///   for `Tuning::slot_stall`) or the hand-back of a caller with a park
+///   (see `HandBack`).
 /// - `step_wait`: a wait for the step of another request saw no progress
 ///   of the store or of the step for `stall_limit`.
 /// - `step_tries`: `STEP_TRIES` steps in a row were dropped (the hard-cap
