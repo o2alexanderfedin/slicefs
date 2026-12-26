@@ -1120,7 +1120,9 @@ pub(crate) fn start_in<A: MountServices>(
     // WR-01 of the Phase 70 review: the stall limit of the slot wait that the
     // stores of this mount get, before anything is read or written. A value
     // that the program set in its `Tuning` stays in `open_store`, so the
-    // bound of the request pool is checked here, once for each root.
+    // bound of the request pool is checked here, once for each root (also
+    // each root of `run_mount`, through `start_first`, and each joined root
+    // in the store process that opens its stores).
     crate::config::check_slot_stall(app.slot_stall())?;
     // `--tar`, `--read-only` and `--follow-interval`: the flag mix is checked
     // before the store is read. The command line refuses the same mixes
@@ -1800,9 +1802,6 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     }
     // Pre-flight: refuse bad dirty-data values before anything changes.
     args.dirty.check()?;
-    // And a stall limit of the slot wait above the bound of the request pool
-    // (`start_in` checks it again for each root).
-    crate::config::check_slot_stall(app.slot_stall())?;
 
     // The request worker count, read once (Phase 21).
     let (n_workers, how) = match workers {
