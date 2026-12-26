@@ -38,3 +38,457 @@ exit: 101
 RESULT M26: red
 # restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
 
+## M25: the turn does not read core.lost -> sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move
+# base: 0ff21d00
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..c5b7f171 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2250,9 +2250,7 @@ impl Writer {
+             drop(scope.take());
+             return self.upload(job);
+         }
+-        if self.core.lost.load(Ordering::SeqCst) {
+-            return Err(Error::LeaseLost);
+-        }
++        // M25: no check of core.lost
+         if self.core.closing.load(Ordering::SeqCst) {
+             return Err(Error::Stopped);
+         }
+$ cargo test -p storage-engine --test upload_slots -- --exact sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.88s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 1 test
+test sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move ... FAILED
+
+failures:
+
+---- sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move stdout ----
+
+thread 'sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move' (93247241) panicked at crates/storage-engine/tests/upload_slots.rs:736:9:
+the waiting put did not end at the lost lease
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 20.02s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit: 101
+RESULT M25: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
+## M27: wake_slot_waiters calls no notify_all -> eng02_a_close_flag_wakes_the_waiter_by_its_notify
+# base: 0ff21d00
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..b59d6269 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -3272,7 +3272,7 @@ impl Core {
+         let mut fl = lock(&self.flight);
+         fl.events = fl.events.wrapping_add(1);
+         drop(fl);
+-        self.slot.notify_all();
++        // M27: no notify_all
+     }
+ 
+     /// The pack whose write ended that the index of places of this writer
+$ cargo test -p storage-engine --test upload_slots -- --exact eng02_a_close_flag_wakes_the_waiter_by_its_notify
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.61s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 1 test
+test eng02_a_close_flag_wakes_the_waiter_by_its_notify ... FAILED
+
+failures:
+
+---- eng02_a_close_flag_wakes_the_waiter_by_its_notify stdout ----
+
+thread 'eng02_a_close_flag_wakes_the_waiter_by_its_notify' (93251820) panicked at crates/storage-engine/tests/upload_slots.rs:832:9:
+the waiting put did not end at the close flag: no notify woke it (its slice lasts an hour)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    eng02_a_close_flag_wakes_the_waiter_by_its_notify
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 20.01s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit: 101
+RESULT M27: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
+## M28: Core::upload does not move events -> eng02_an_upload_end_moves_the_event_count
+# base: 0ff21d00
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..31bc9bd0 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -3358,7 +3358,7 @@ impl Core {
+             // waiter that sees the new count under the lock also sees the
+             // pack list as this end left it.
+             self.store.progress.fetch_add(1, Ordering::Release);
+-            fl.events = fl.events.wrapping_add(1);
++            // M28: no move of events
+             unwound.counted.set(true);
+         }
+         self.slot.notify_all();
+$ cargo test -p storage-engine --test upload_slots -- --exact eng02_an_upload_end_moves_the_event_count
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 30.94s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 1 test
+test eng02_an_upload_end_moves_the_event_count ... FAILED
+
+failures:
+
+---- eng02_an_upload_end_moves_the_event_count stdout ----
+
+thread 'eng02_an_upload_end_moves_the_event_count' (93253453) panicked at crates/storage-engine/tests/upload_slots.rs:55:9:
+the upload end with Ok did not move the event count: 0 from 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    eng02_an_upload_end_moves_the_event_count
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 5.01s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit: 101
+RESULT M28: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
+## M29: Unwound::drop does not move events -> eng02_a_panicked_upload_moves_the_event_count
+# base: 0ff21d00
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..fa2f02d6 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -501,7 +501,7 @@ impl Drop for Unwound<'_> {
+         // A panicked upload is an error end. `Core::upload` did not reach its
+         // block, so this end counts once.
+         self.core.store.progress.fetch_add(1, Ordering::Release);
+-        fl.events = fl.events.wrapping_add(1);
++        // M29: no move of events
+         drop(fl);
+         self.core.slot.notify_all();
+     }
+$ cargo test -p storage-engine --test upload_slots -- --exact eng02_a_panicked_upload_moves_the_event_count
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 30.84s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 1 test
+test eng02_a_panicked_upload_moves_the_event_count ... FAILED
+
+failures:
+
+---- eng02_a_panicked_upload_moves_the_event_count stdout ----
+
+thread 'slicefs-upload' (93254995) panicked at crates/storage-engine/tests/upload_slots.rs:238:13:
+the turnstile panics this upload
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'eng02_a_panicked_upload_moves_the_event_count' (93254993) panicked at crates/storage-engine/tests/upload_slots.rs:55:9:
+the panicked upload did not move the event count: 0 from 0
+
+
+failures:
+    eng02_a_panicked_upload_moves_the_event_count
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 5.00s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit: 101
+RESULT M29: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
+## M30: the turn does not read core.closing -> sc2_close_wakes_a_waiting_put_and_returns (chunk-store)
+# base: 0ff21d00
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..91116fda 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2253,9 +2253,7 @@ impl Writer {
+         if self.core.lost.load(Ordering::SeqCst) {
+             return Err(Error::LeaseLost);
+         }
+-        if self.core.closing.load(Ordering::SeqCst) {
+-            return Err(Error::Stopped);
+-        }
++        // M30: no check of core.closing
+         if stall.observe(progress, now) {
+             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+             return Err(Error::Busy(limit));
+$ cargo test -p chunk-store --test upload_slots -- --exact sc2_close_wakes_a_waiting_put_and_returns
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 23.90s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-8b487e723bedf49b)
+
+running 1 test
+test sc2_close_wakes_a_waiting_put_and_returns ... FAILED
+
+failures:
+
+---- sc2_close_wakes_a_waiting_put_and_returns stdout ----
+
+thread 'sc2_close_wakes_a_waiting_put_and_returns' (93256245) panicked at crates/chunk-store/tests/upload_slots.rs:511:9:
+the waiting put did not end at close()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sc2_close_wakes_a_waiting_put_and_returns
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 20.02s
+
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+exit: 101
+RESULT M30: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
+## M31: set_closing does not wake -> eng02_a_change_of_the_close_flag_moves_the_event_count
+# base: 0ff21d00
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..d8ca0269 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -1412,7 +1412,7 @@ impl Writer {
+     #[doc(hidden)]
+     pub fn set_closing(&self, on: bool) {
+         self.core.closing.store(on, Ordering::SeqCst);
+-        self.core.wake_slot_waiters();
++        // M31: no wake
+     }
+ 
+     /// The count of the events that can end a wait for a free upload slot
+$ cargo test -p storage-engine --test upload_slots -- --exact eng02_a_change_of_the_close_flag_moves_the_event_count
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 30.29s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 1 test
+test eng02_a_change_of_the_close_flag_moves_the_event_count ... FAILED
+
+failures:
+
+---- eng02_a_change_of_the_close_flag_moves_the_event_count stdout ----
+
+thread 'eng02_a_change_of_the_close_flag_moves_the_event_count' (93257595) panicked at crates/storage-engine/tests/upload_slots.rs:900:5:
+assertion `left == right` failed: setting the close flag did not move the event count
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    eng02_a_change_of_the_close_flag_moves_the_event_count
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit: 101
+RESULT M31: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
+## M32: ChunkStore::close does not clear the flag after a failed flush -> sc2_a_failed_close_does_not_leave_the_front_closing
+# base: 0ff21d00
+diff --git a/crates/chunk-store/src/engine.rs b/crates/chunk-store/src/engine.rs
+index 82ee63ff..cc7be8b3 100644
+--- a/crates/chunk-store/src/engine.rs
++++ b/crates/chunk-store/src/engine.rs
+@@ -872,7 +872,7 @@ impl ChunkStore {
+             w.set_closing(true);
+             if !self.is_failed() {
+                 if let Err(e) = w.flush() {
+-                    w.set_closing(false);
++                    // M32: the flag stays set
+                     return Err(self.fail(e));
+                 }
+             }
+$ cargo test -p chunk-store --test upload_slots -- --exact sc2_a_failed_close_does_not_leave_the_front_closing
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.80s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-8b487e723bedf49b)
+
+running 1 test
+test sc2_a_failed_close_does_not_leave_the_front_closing ... FAILED
+
+failures:
+
+---- sc2_a_failed_close_does_not_leave_the_front_closing stdout ----
+
+thread 'sc2_a_failed_close_does_not_leave_the_front_closing' (93257970) panicked at crates/chunk-store/tests/upload_slots.rs:55:9:
+the put does not wait for a slot on the clock
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sc2_a_failed_close_does_not_leave_the_front_closing
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 5.01s
+
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+exit: 101
+RESULT M32: red
+# restored: git checkout -- crates/chunk-store/src/engine.rs; git status --short -- crates: ''
+
+## M33: flush gives Stopped when the flag is set -> eng02_flush_does_not_read_the_close_flag
+# base: 0ff21d00
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..10213558 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2416,6 +2416,10 @@ impl Writer {
+     /// failed, it gives that first error (once), when the other uploads of its
+     /// packs have ended; the failed pack stays sealed for the next flush.
+     pub fn flush(&self) -> Result<()> {
++        // M33: flush reads the close flag
++        if self.core.closing.load(Ordering::SeqCst) {
++            return Err(Error::Stopped);
++        }
+         let limit = self.store.t.seals_in_flight.max(1);
+         let mut upto = 0;
+         for class in [Class::Small, Class::Ordinary] {
+$ cargo test -p storage-engine --test upload_slots -- --exact eng02_flush_does_not_read_the_close_flag
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 30.95s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 1 test
+test eng02_flush_does_not_read_the_close_flag ... FAILED
+
+failures:
+
+---- eng02_flush_does_not_read_the_close_flag stdout ----
+
+thread 'eng02_flush_does_not_read_the_close_flag' (93259399) panicked at crates/storage-engine/tests/upload_slots.rs:856:5:
+the flush gave Err(Stopped) with the close flag set: flush must not read it
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    eng02_flush_does_not_read_the_close_flag
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit: 101
+RESULT M33: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
+## M35: Core::upload calls no notify_all -> sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move (the guard of Plan 70-01 on the 1 h clock)
+# base: 0ff21d00
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..c44deda9 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -3361,7 +3361,7 @@ impl Core {
+             fl.events = fl.events.wrapping_add(1);
+             unwound.counted.set(true);
+         }
+-        self.slot.notify_all();
++        // M35: no notify_all
+         done
+     }
+ 
+$ cargo test -p storage-engine --test upload_slots -- --exact sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.89s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 1 test
+test sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move ... FAILED
+
+failures:
+
+---- sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move stdout ----
+
+thread 'sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move' (93261818) panicked at crates/storage-engine/tests/upload_slots.rs:667:9:
+the waiting put did not end at the upload end
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 20.02s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit: 101
+RESULT M35: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
+## M34: the turn locks held and keeps it across its slice -> sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods (chunk-store)
+# base: 0ff21d00
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..4a3b6784 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2272,6 +2272,8 @@ impl Writer {
+             }
+             left = left.min(end - now);
+         }
++        // M34: the turn keeps held across its slice
++        let _held = self.held();
+         if fl.events == seen {
+             drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
+         }
+$ cargo test -p chunk-store --test upload_slots -- --exact sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 24.46s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-8b487e723bedf49b)
+
+running 1 test
+test sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.12s
+
+exit: 0
+RESULT M34: GREEN (the break did not turn the test red)
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+# Cause (M34, first run): on the ManualClock of this rig a slice of the slot wait is short in real time, so the
+# waiter lets held go between two turns and the renewal of the renew loop gets it there. The test passes with the
+# break, so it does not prove the rule. The fix is a test whose waiter slice lasts until a wake (the Spy with whole
+# on, a wake cap of 1 h): sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot (engine, commit below).
+# The second M34 run uses it.
+
+## M34: (second run) the turn locks held and keeps it across its slice -> sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot (engine, new test; see the first M34 run above)
+# base: dd647eb0
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..4a3b6784 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2272,6 +2272,8 @@ impl Writer {
+             }
+             left = left.min(end - now);
+         }
++        // M34: the turn keeps held across its slice
++        let _held = self.held();
+         if fl.events == seen {
+             drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
+         }
+$ cargo test -p storage-engine --test upload_slots -- --exact sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 31.55s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 1 test
+test sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot ... FAILED
+
+failures:
+
+---- sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot stdout ----
+
+thread 'sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot' (93272966) panicked at crates/storage-engine/tests/upload_slots.rs:924:38:
+the renewal did not return while a put waited for a slot: the put holds a lock that the renewal needs: Timeout
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 20.02s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit: 101
+RESULT M34: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
