@@ -82,11 +82,21 @@ fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
 struct Spy {
     clock: Arc<ManualClock>,
     sliced: Mutex<std::collections::HashSet<ThreadId>>,
+    /// When on, `slice` records the wait on the `ManualClock` and then gives
+    /// `left` itself, as `SystemClock` does: one condvar wait blocks for the
+    /// whole time that is left (up to the wake cap of the writer), unless a
+    /// notify wakes it.
+    whole: std::sync::atomic::AtomicBool,
 }
 
 impl Spy {
     fn new(clock: Arc<ManualClock>) -> Arc<Spy> {
-        Arc::new(Spy { clock, sliced: Default::default() })
+        Arc::new(Spy { clock, sliced: Default::default(), whole: Default::default() })
+    }
+
+    /// Turns the `whole` mode on.
+    fn whole(&self) {
+        self.whole.store(true, Ordering::SeqCst);
     }
 
     /// True when `id` has waited in slices.
@@ -109,7 +119,7 @@ impl Clock for Spy {
         // Mark only after the clock has the record of the wait: a test that
         // sees the mark moves the clock at once.
         self.sliced.lock().unwrap().insert(std::thread::current().id());
-        got
+        if self.whole.load(Ordering::SeqCst) { left } else { got }
     }
 
     fn wait_ends(&self, s: InScope) {
@@ -517,14 +527,22 @@ fn sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods() {
     r.reads_back(&[data]);
 }
 
-/// SC2: `close()` on another thread wakes the waiting put P, which ends with
-/// an error and with no clock move; when the holds end, `close()` returns Ok,
-/// and every object that front A put before P reads back. On the base: P does
-/// not end.
+/// SC2: `close()` on another thread wakes the waiting put P by its notify.
+/// P ends with the error of a stopped call ("the call was stopped", not a
+/// busy error), with no clock move, long before the stall. When the holds
+/// end, `close()` returns Ok, and every object that front A put before P
+/// reads back. On the base: P does not end.
+///
+/// The stall limit and the wake cap of front A are 1 h, and the clock gives
+/// each slice whole (IN-05 of the Phase 70 review): a waiter that gets no
+/// notify sleeps for an hour, so the event bound of the test fails.
 #[test]
 fn sc2_close_wakes_a_waiting_put_and_returns() {
     let _dog = watchdog("sc2_close_wakes_a_waiting_put_and_returns", DOG);
-    let mut r = Fronts::case1();
+    let hour = Duration::from_secs(3600);
+    let mut r = Fronts::new(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: hour, ..Tuning::default() }, ChunkProfile::DEFAULT);
+    r.spy.whole();
+    r.a.set_slot_wake(hour).unwrap();
     r.fill_a();
     let data = noise(30, OBJECT);
     let p = r.put_a(&data);
@@ -533,9 +551,14 @@ fn sc2_close_wakes_a_waiting_put_and_returns() {
     let a = r.a.clone();
     std::thread::Builder::new().name("close".to_string()).spawn(move || tx.send(a.close()).ok()).unwrap();
     let Some((got, at)) = p.wait() else {
-        panic!("the waiting put did not end at close()");
+        panic!("the waiting put did not end at close(): no notify woke it (its slice lasts an hour)");
     };
-    assert!(got.is_err(), "the put gave {got:?} at {at:?}: close() must end it with an error");
+    match &got {
+        Err(Error::Io(e)) if e.to_string() == "the call was stopped" => {}
+        other => panic!("the put gave {other:?} at {at:?}: close() must end it with the error of a stopped call"),
+    }
+    assert!(!chunk_store::is_store_busy(got.as_ref().unwrap_err()), "close() ended the put with a busy error");
+    assert_eq!(at, t, "the put returned at {at:?}, not at once ({t:?}): the stall is at {:?}", t + hour);
     assert_eq!(r.manual.now(), t, "the clock moved");
     r.gate.open();
     // real time: watchdog: the bound of close() on its own thread after the holds end

@@ -876,6 +876,19 @@ impl ChunkStore {
         self.with_writer(|w| Ok(w.slot_yields())).unwrap_or(0)
     }
 
+    /// Sets the most real time that one slice of the slot wait of the
+    /// writer blocks (`storage_engine::Writer::set_slot_wake`), for tests
+    /// that prove a wake by its notify: with a long cap, a waiter that gets
+    /// no notify does not look again in time. An error on a front with no
+    /// writer.
+    #[doc(hidden)]
+    pub fn set_slot_wake(&self, cap: std::time::Duration) -> Result<()> {
+        self.with_writer(|w| {
+            w.set_slot_wake(cap);
+            Ok(())
+        })
+    }
+
     /// Renews the lease of the writer, or the hold of a reader. Call it at a
     /// fixed time. A lost lease is an error, and stops all later writes.
     pub fn renew(&self) -> Result<()> {
