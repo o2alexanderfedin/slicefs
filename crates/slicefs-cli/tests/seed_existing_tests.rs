@@ -392,12 +392,22 @@ const LONG_FILES: u64 = 20;
 /// The `Tuning` of a long seed: the default `expire` (15 minutes), a `renew`
 /// of 3 minutes and a `poll` of 1 minute (fewer durable lease writes than the
 /// default), and small packs, so the seed seals packs before its end.
+///
+/// The hook after each file moves the clock by `STEP` and then drives a
+/// collector round (at most `expire + 4 x poll`), while the seed jobs upload
+/// packs in real time, off the clock. A put of a job that waits for a free
+/// upload slot (the backpressure of a seed) then sees the clock jump with no
+/// upload end, and it gives `Busy` at `slot_stall`. Here the virtual time is
+/// not the time of the uploads, so the stall limit is above all the virtual
+/// time that the hooks of the seed can move.
 fn long_tuning() -> storage_engine::Tuning {
+    let (renew, poll, expire) = (Duration::from_secs(3 * 60), Duration::from_secs(60), storage_engine::Tuning::default().expire);
     storage_engine::Tuning {
-        renew: Duration::from_secs(3 * 60),
-        poll: Duration::from_secs(60),
+        renew,
+        poll,
         pack_bytes: 128 << 10,
         max_object: 64 << 10,
+        slot_stall: (STEP + expire + 4 * poll) * LONG_FILES as u32,
         ..storage_engine::Tuning::default()
     }
 }
