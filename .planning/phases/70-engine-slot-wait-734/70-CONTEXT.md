@@ -28,15 +28,15 @@ The owner delegates reversible technical choices. Each item below is **decided (
   2. the lease is lost: `Err(LeaseLost)`;
   3. the front closes: `Err(Stopped)`;
   4. `Stall` over `Store::progress` saw no change for `Tuning::slot_stall`: `Err(Busy(slot_stall))`, and +1 on `busy.slot_wait`;
-  5. a hand-back is set and its time since the first wait turn has passed: `Err(Busy(yield))`, and +1 on the writer count `slot_yields`. No busy-source counter moves.
+  5. the calling thread is in a hand-back scope (D-10) and the hand-back time since the first wait turn has passed: `Err(Busy(yield))`, +1 on `busy.slot_wait` (D-13), and +1 on the writer count `slot_yields`.
   
   Otherwise the loop waits one slice. The stall check comes before the hand-back check, so a tie goes to the stall. The `Stall` and the hand-back start at the first wait turn of the put. They stay across turns and across a re-upload of a failed pack that the waiter runs itself (it keeps today's `claim` path at writer.rs:2102-2108).
-- **D-02 Stall limit (decided, reversible; the field change is O1).** `Tuning::slot_stall: Duration` replaces `Tuning::slot_wait`. The engine default is 60 s. A unit test checks that this default equals `slicefs::config::STALL_LIMIT_DEFAULT`. `App::open_store` (opener.rs:54-79) sets `store.t.slot_stall` from `HostPlaces::stall_limit()` (that is, `mount.stall_limit`) for each store that the `App` opens. There is one source, as the approved milestone research says ("It feeds `slot_stall`, the park, ..."). The `config.md` text of the key gets one sentence about this.
+- **D-02 Stall limit (decided, reversible; the field change is O1).** `Tuning::slot_stall: Duration` replaces `Tuning::slot_wait`. The engine default is 60 s. A unit test checks that this default equals `slicefs::config::STALL_LIMIT_DEFAULT`. `App::open_store` (opener.rs:54-79) sets `store.t.slot_stall` from `HostPlaces::stall_limit()` (that is, `mount.stall_limit`) for each store that the `App` opens, as the approved milestone research says ("It feeds `slot_stall`, the park, ..."). Precedence: the rule of `ChunkStore::prepare` (engine.rs:320-345, "a size that the caller changed from the default stays"). When the `Tuning` that the program gave to `AppBuilder::tuning` has a `slot_stall` other than the engine default, that value stays. Else the config value is used. A test rig that sets `slot_stall` in its `Tuning` thus keeps it. The `config.md` text of the key gets one sentence about this.
 - **D-03 Progress source (decided, reversible).** The wait reads the store-wide `Store::progress` (STALL-01 makes it the only progress count). It does not read a per-writer count. An upload of another writer of the same `Store` also resets the stall. Each slice blocks at most 1 s of real time (an engine constant, for example `SLOT_WAKE`, equal to `chunk_store::sync::WAKE`). Thus progress of another writer is seen at most 1 s late on the system clock. On a `ManualClock` a slice is already at most `TICK`.
 - **D-04 The stop flag is not read by the slot wait (decided, reversible).** The engine slot wait does not read `StopFlag`. This resolves the deferred item of Phases 68 and 69 (68-REVIEW.md:100). The reasons:
   - The final commit after `destroy` runs with the own flag set. A slot wait that ended at the flag would fail it on a full slot list.
   - The slot wait waits for in-flight uploads of this writer, as `flush` does. Those uploads end by themselves, with Ok or an error.
-  - On a mount, a request in the slot wait hands back within 10 s (D-10). The park and the request waits then see the stop (Phase 69).
+  - On a mount, a write, flush or fsync in the slot wait hands back within 10 s (D-10). The park and the request waits then see the stop (Phase 69). Other callers wait at most until an in-flight upload ends or the stall limit passes.
   
   The design docs must say that STALL-04 ("each wait") does not cover the engine slot wait, and why.
 
@@ -51,34 +51,39 @@ The owner delegates reversible technical choices. Each item below is **decided (
 - **D-06 Lost lease (decided, reversible).** `Core` gets `lost: AtomicBool`. It is set at each `held.lost = true` site (writer.rs:2380 and :2403). The lock order is `open`, then `flight`, then `held`. So the wake (lock `flight`, +1 on `events`, unlock, `notify_all`) runs after the `held` guard is dropped, never under it. A small guard around `held`, or one call after each `held` scope that can set `lost`, does this. The planner chooses. The waiter returns `LeaseLost`. Today nothing wakes the waiter at a lost lease: `write_pack` (writer.rs:3201-3254) does not read the lease.
 - **D-07 Close (decided, reversible).** `Writer::set_closing(bool)` (`#[doc(hidden)] pub`) sets `Core.closing` and bumps `events`.
   - `ChunkStore::close` (engine.rs:844) sets the flag under its read guard before the flush. If the flush fails, it clears the flag before it returns the error. The writer stays usable after a failed close, so the flag must not stay set.
-  - `Drop for ChunkStore` sets the flag before `slot.write()`.
+  - `Drop for ChunkStore` needs no flag. `drop` has `&mut self`, so no put of that front can wait at that time.
   - A waiter that sees the flag returns `Stopped`. Its read guard then goes, and `slot.write()` does not wait behind it.
   - A put that does not wait is not changed. Its race with `close` is as today.
 - **D-08 `WINDOW` is not held during a wait (decided, reversible).** The big-chunk branch of `FileWriter::cut` (file.rs:336-341) runs this retry loop:
-  1. read `slot_events()`;
-  2. take `WINDOW`, copy the window, cut it;
-  3. call `try_put`. This is an engine put that never waits for a slot: `Ok(None)` means "no free slot, nothing was stored";
-  4. on `None`, drop `WINDOW`, then call `wait_slot_event(seen, &mut wait)` outside the lock, then go to step 1.
+  1. while the slots of the last-seen kind (at first: large) are full, wait outside `WINDOW` with `wait_slot_event`. This pre-wait is required, not optional. Without it, each lost race repeats the copy and the hash of up to 16 MiB under `WINDOW`, and also the compression for an object below `large_object_min`;
+  2. read `slot_events()`;
+  3. take `WINDOW`, copy the window, cut it;
+  4. call `try_put`. This is an engine put that never waits for a slot. `Ok(Put::NoSlot { large })` means "no free slot of this kind, nothing was stored". For the large class, `try_put` decides this after the hash and the hit check and **before the compression**. For the other classes it decides it where `store_in` decides it (the pack-full test needs the stored size);
+  5. on `NoSlot`, drop `WINDOW`, then call `wait_slot_event(seen, large, &mut wait)` outside the lock, then go to step 1.
   
-  `wait` is one `SlotWait` value for the whole cut step: the stall and the hand-back count from the first wait, as in D-01. The one-copy memory bound of `WINDOW` stays. Two optional changes are for the planner: a pre-wait while the large slots are full (before step 2), and a skip of the second hash (keep the id of the first try). Both cut wasted CPU.
-- **D-09 Lease renewal (decided, reversible).** Renewal takes the read side of the std `RwLock` of the front and the `held` lock. A waiting put holds neither, except the read side. The only path by which a waiting put blocks renewal is a writer that waits on `slot.write()` (close, drop, `set_zstd_level`). The std lock may then refuse new readers (the std docs leave the policy to the OS). D-07 removes this for close and drop. For a branch front (each mount) `set_zstd_level` returns before `slot.write()`. Its non-branch case stays a known residual (Deferred).
+  `wait_slot_event` runs the same turn as D-01, **with the `claim` step**: when a pack of that kind failed its upload, the waiter takes it and uploads it on its own thread (today's `wait_slot`, writer.rs:2102-2108). Without this step a failed pack keeps its slot and the cut ends in `Busy` at the stall. `wait` is one `SlotWait` value for the whole cut step: the stall and the hand-back count from the first wait, as in D-01. The one-copy memory bound of `WINDOW` stays. A skip of the second hash (keep the id of the first try) is optional.
+- **D-09 Lease renewal (decided, reversible).** Renewal takes the read side of the std `RwLock` of the front and the `held` lock. A waiting put holds neither, except the read side. The only path by which a waiting put blocks renewal is a writer that waits on `slot.write()` (close, drop, `set_zstd_level`). The std lock may then refuse new readers (the std docs leave the policy to the OS). D-07 removes this for close (drop has no waiter). For a branch front (each mount) `set_zstd_level` returns before `slot.write()`. Its non-branch case stays a known residual (Deferred).
 
 ### Hand-back (ENG-03)
-- **D-10 How the mount sets `slot_yield` (decided, reversible).**
-  - The engine default is no hand-back.
-  - `ChunkStore::set_slot_yield(Option<Duration>)` passes it to `Writer::set_slot_yield` for each writer. This is the shape of `wait_for_upload_slots` / `wait_for_slots`.
-  - `mount::start_in` calls it with `Some(SLOT_YIELD)` (10 s, a `slicefs` constant), next to `fs.content().set_zstd_level(..)` (mount.rs:1452), for a writable mount only.
-  - It is not a config key and not a flag (owner decision 2026-12-23: "The 10 s `slot_yield` hand-back is kept, mount only").
-  - It applies to every put of the mount front: the request, the flusher, release, commit and replay. The callers without a park get the busy result at 10 s, as today with `slot_wait`. Phase 71 makes them try again.
-  - A `set_zstd_level` writer swap carries the setting over to the new writer.
-  - `wait_for_slots` writers (seed) never set it.
-- **D-11 The mount request path does not change (decided, reversible).** A busy result of a put already sets the busy mark (`chunk_store::timed_out`, lib.rs:57). `retry_or_park` (retry.rs:784-849) then parks a write, a flush and an fsync. The phase changes only what `Busy` means: a hand-back, not a failure. The text of retry.rs:41-45 ("Residual limit ... `slot_wait`, 10 s") is rewritten to name the hand-back.
-- **D-12 Request bound (decided, reversible).** With the hand-back, one request job with no progress still ends within `stall_limit` + one engine wait of at most 10 s (`SLOT_YIELD`) + 0.2 s (`THROTTLE_WAIT`) = **70.2 s**, not 120.2 s. 120.2 s applies only to a front with no hand-back, and no mount front is like that. Correct `docs/design/request-handling.md:99-101` and the doc of `SUBMIT_WAIT` (pool.rs:43-49, which names a constant `STORE_WAIT` that does not exist).
+- **D-10 The hand-back belongs to a caller that has a park (decided, reversible).** A hand-back on the whole front is wrong. Today a large put with `background_uploads` (the default) waits with no limit. A front-wide 10 s hand-back would fail such a put of the flusher, a release, replay or a commit at 10 s, where it waits today. That is a new failure. So:
+  - The engine gets a thread scope, `storage_engine::HandBack::enter(Option<Duration>) -> HandBack` (`#[doc(hidden)] pub`; RAII; the drop restores the value before it; nested scopes work). The slot wait reads it. This is the same kind of thread scope as the request deadline (`request::deadline`), the busy mark and `with_progress`. The caller gives the value, so it is DI, not a global setting.
+  - `retry_or_park` (retry.rs:784) enters the scope around `first()`, and the park enters it around each parked attempt. The value comes from the park, `RetryPark::slot_yield()`. The park of a mount (`RetryPark::start_for_fs`) has `Some(SLOT_YIELD)`, with `SLOT_YIELD` = 10 s, a `slicefs` constant.
+  - Thus only a write, a flush and an fsync (the three production callers of `retry_or_park`: fuse_callbacks.rs:178, :235, :315) hand back. They hand back in all three cases of `store_in`, and the park takes them (ENG-03).
+  - The other callers have no hand-back: the flusher, the commit (timer, ctl, final), release, `setattr` with a truncate, replay, the write-log recovery (`recovery_fs`, mount.rs:291-297, has no park), the seed and the collector. They wait by the stall rule in all three cases. In case 1 that turns today's `Busy` at 10 s into a wait while uploads end. In cases 2 and 3 it turns today's wait with no limit into a wait with the stall limit. No caller gets a new failure.
+  - It is not a config key and not a flag (owner decision 2026-12-23: "The 10 s `slot_yield` hand-back is kept, mount only"). The engine default (no scope) is no hand-back.
+  - Known effect: the commit cut under the exclusive gate (`commit_cut_begin_with`) now waits for a slot until an upload ends (at most the stall). Before, it failed at 10 s. The S7 run of Phase 67 saw no slot wait in a commit (`busy_slot_wait=0`, `commit_hold_max_ms=181.8`, `.planning/debug/170-eio-under-load.md:151`). Phase 71 (REL-03) owns the commit retry outside the gate.
+- **D-11 The mount request path changes only in meaning (decided, reversible).** A busy result of a put already sets the busy mark (`chunk_store::timed_out`, lib.rs:57). `retry_or_park` (retry.rs:784-849) then parks a write, a flush and an fsync. The phase makes the 10 s `Busy` a hand-back, not a failure, and adds it for the large and backpressure cases. The text of retry.rs:41-45 ("Residual limit ... `slot_wait`, 10 s") is rewritten to name the hand-back.
+- **D-12 Request bound (decided, reversible).**
+  - A write, flush or fsync job with no progress ends within `stall_limit` + one engine wait of at most 10 s (`SLOT_YIELD`) + 0.2 s (`THROTTLE_WAIT`) = **70.2 s**.
+  - A request job without a park that puts (release, a truncate) has no hand-back. Its engine wait with no progress ends at the stall, so its bound is 60 + 60 + 0.2 = **120.2 s**, as the Phase 69 docs say.
+  - Both are below `SUBMIT_WAIT` (200 s), and `check_stall_limit` keeps `SUBMIT_WAIT > 3 x stall_limit`.
+  - Correct `docs/design/request-handling.md:95-101` (it gives 120.2 s for every job) and the doc of `SUBMIT_WAIT` (pool.rs:43-49). That doc names a constant `STORE_WAIT` that does not exist.
+  - Each engine slot wait of a pool worker ends when an upload of the writer ends (a slot frees) or at the stall, so a worker that waits sees an end. Other workers tick the pool watchdog when their jobs end.
 
 ### Counters, errors, API
-- **D-13 Counters (decided, reversible).** `busy.slot_wait` counts only the stall exit of D-01 step 4. The JSON key `live.busy_sources.slot_wait` and the label "Slot wait" stay (Phase 69 rule: keys do not change). The hand-back counts in `Writer::slot_yields()` for tests. No new stats key (Deferred).
+- **D-13 Counters (decided, reversible).** `busy.slot_wait` counts each `Busy` of the slot wait: the stall exit (D-01 step 4) and the hand-back exit (step 5). This is the Phase 69 rule: "each counter keeps counting at the exit that replaces its old exit". Today each 10 s `Busy` counts here. A request that ends in EIO after a hand-back is thus counted (EVID-01). The JSON key `live.busy_sources.slot_wait` and the label "Slot wait" stay. `Writer::slot_yields()` counts the hand-backs alone, for tests. No new stats key (Deferred). The doc of the counter (busy.rs:13-14) names both exits.
 - **D-14 Errors (decided, reversible).** No new `storage_engine::Error` variant: the enum is exhaustive and public. `Busy(d)` carries the limit that ended the wait (`slot_stall` or the hand-back). A close gives `Stopped`. A lost lease gives `LeaseLost`. The doc of `Error::Busy` (error.rs:34-36) and of `chunk_store::timed_out` / `with_progress` (lib.rs:53-56, :138) are rewritten.
-- **D-15 Visibility (decided, reversible).** The new engine and front calls that only the workspace crates use are `#[doc(hidden)] pub`: `try_put`, `slot_events`, `wait_slot_event`, `SlotWait`, `set_closing`, `set_slot_yield`, `slot_yields`. They are not part of the contract of a program that embeds SliceFS.
+- **D-15 Visibility (decided, reversible).** The new engine and front calls that only the workspace crates use are `#[doc(hidden)] pub`: `try_put` (and its `Put` result), `slot_events`, `wait_slot_event`, `SlotWait`, `HandBack`, `set_closing`, `slot_yields`. They are not part of the contract of a program that embeds SliceFS.
 
 ### Tests and gates (owner rules)
 - **D-16 Tests at every level (owner rule 2026-12-25).** Each change needs these tests:
@@ -89,7 +94,7 @@ The owner delegates reversible technical choices. Each item below is **decided (
   - a mutation check for each new rule.
   
   Use virtual time only. Use no real sleeps.
-- **D-17 Rewrite the tests that encode the old rule; do not delete them.** See RESEARCH "Tests to migrate". In the mount rigs, a short `slot_wait` means "busy while the uploads go on". Its successor there is a short `slot_yield`, not `slot_stall`.
+- **D-17 Rewrite the tests that encode the old rule; do not delete them.** See RESEARCH "Tests to migrate". In the mount rigs, a short `slot_wait` means "busy while the uploads go on". Its successor there is a short hand-back (a park with a short `slot_yield`, or `HandBack::enter` in the test), not `slot_stall`.
 - **D-18 Gates before each push.** Run these locally, because Phase 69 lost a CI round on the storage inventory:
   - `scripts/storage-inventory.sh --gate`
   - `scripts/time-inventory.sh --gate` (a condvar wait is class `clock` only with `.slice(` on the same line)
@@ -121,7 +126,7 @@ The owner delegates reversible technical choices. Each item below is **decided (
 
 ### Requirements and roadmap
 - `.planning/ROADMAP.md` lines 369-379: Phase 70 goal and the 4 success criteria
-- `.planning/REQUIREMENTS.md` lines 34-36 (ENG-01..03), 81-87 (owner decisions 2026-12-23), 74-79 (out of scope)
+- `.planning/REQUIREMENTS.md` lines 34-36 (ENG-01..03), 82-88 (owner decisions 2026-12-23), 72-80 (out of scope)
 - `gh issue view 734`: the question "design rule or accidental timeout"; the answer is "accidental" (see the research)
 
 ### Prior phases
@@ -143,7 +148,7 @@ The owner delegates reversible technical choices. Each item below is **decided (
 - `crates/chunk-store/src/file.rs:152-163` (`WINDOW`), 300-345 (`cut`)
 - `crates/chunk-store/src/lib.rs:53-62` (`timed_out`, the busy mark)
 - `crates/slicefs/src/retry.rs:1-50` (module rules), 784-849 (`retry_or_park`); `fuse_callbacks.rs:178, 235, 315` (write, flush, fsync park)
-- `crates/slicefs/src/mount.rs:1452` (where the mount sets its front up); `opener.rs:54-79` (`open_store`)
+- `crates/slicefs/src/mount.rs:1452` (the start of a writable mount), :291-297 (`recovery_fs`, no park); `opener.rs:54-79` (`open_store`); `crates/chunk-store/src/engine.rs:320-345` (`prepare`, the precedence rule)
 - `crates/slicefs/src/patient_wait_tests.rs:1478-1660` (`SlowBackend`, `slow_mount`, the e2e rig)
 - `crates/storage-engine/tests/seal.rs`: the slot tests and `LargeGate` (765-920)
 
@@ -158,7 +163,7 @@ The owner delegates reversible technical choices. Each item below is **decided (
 ### Reusable Assets
 - `storage_engine::Stall` (`check` / `observe` / `left`) and `Store::progress` (Phase 68).
 - `SliceScope` and the `ManualClock` slice protocol (#431): the slot wait already waits in slices on the store clock.
-- `Writer::wait_for_slots` is the precedent for a per-writer switch that a front sets (D-10).
+- `Writer::wait_for_slots` is a per-writer switch. The hand-back is not (D-10): it is a thread scope, like `request::deadline` and the busy mark.
 - The `GateWake` pattern (filesystem.rs:2727-2830, #839) is the model for D-05.
 - Test rigs:
   - `seal.rs` (`MemShared::hold_writes`, `LargeGate`, `Spy` clock, `wait_held`, `until`, `watchdog`);
@@ -179,7 +184,7 @@ The owner delegates reversible technical choices. Each item below is **decided (
 - Lock order of the writer: `tag`, `listing`, `open`, `flight`, `uploads` thread list, `held`, `state` (writer.rs:269-277).
 
 ### Integration Points
-- The mount front (hand-back), every `App` open (stall limit), `FileWriter::cut` (`WINDOW`), `ChunkStore::close` / `Drop` (closing), the renew thread (`lease.rs` `RenewThread`, through `ChunkStore::renew`).
+- The retry park and `retry_or_park` (hand-back), every `App` open (stall limit), `FileWriter::cut` (`WINDOW`), `ChunkStore::close` / `Drop` (closing), the renew thread (`lease.rs` `RenewThread`, through `ChunkStore::renew`).
 
 </code_context>
 
@@ -192,7 +197,7 @@ The owner delegates reversible technical choices. Each item below is **decided (
   - a renew loop on the manual clock renews at each `renew_every` while P waits through several stall periods with progress;
   - `close()` returns, with P back first (`Stopped`);
   - a unit test in `file.rs` sees `WINDOW.try_lock()` succeed while a big-chunk cut waits for a large slot.
-- SC4 test shape: the e2e rig with `SLOT_YIELD`. The first attempt of a write hands back at 10 s and parks. The uploads end at 59 s and 118 s. The write completes after the disk is free. A new mount reads it back. An engine-only twin with the default (no hand-back): no `Busy` through 10 rounds, and `slot_yields() == 0`.
+- SC4 test shape: the e2e rig with the park of the mount (`SLOT_YIELD`). The first attempt of a write hands back at 10 s and parks, also for a big chunk (case 2). The uploads end at 59 s and 118 s. The write completes after the disk is free. A new mount reads it back. An engine-only twin with the default (no hand-back): no `Busy` through 10 rounds, and `slot_yields() == 0`. A flusher put and a release on the same mount get no hand-back.
 
 </specifics>
 
