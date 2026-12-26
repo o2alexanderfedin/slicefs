@@ -33,7 +33,7 @@ use crate::reader::{Decode, Gaps, Places, Reader, read_located_into};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
 use crate::store_index::{DeltaLog, IndexCfg, Opened, Probe, StoreIndex};
-use crate::stall::HandBack;
+use crate::stall::{HandBack, Stall};
 use crate::store::{Refs, Siblings, SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
@@ -261,22 +261,23 @@ impl Take<'static> {
     }
 }
 
-/// The hand-back of one put that waits for a free upload slot (see
-/// [`crate::HandBack`]): it counts from the first wait turn of the put, and
-/// stays across the turns and across a re-upload of a failed pack that the
-/// wait runs.
-#[derive(Default)]
-struct HandBackEnd {
-    from: Option<Duration>,
-}
+/// The default of the most real time that one slice of the slot wait
+/// blocks. So a waiter on the system clock reads the progress of the other
+/// writers of the store at least once a second. It is equal to `WAKE` of
+/// `chunk_store::sync`. A caller can inject another value for each writer
+/// (see [`Writer::set_slot_wake`]).
+pub(crate) const SLOT_WAKE: Duration = Duration::from_secs(1);
 
-impl HandBackEnd {
-    /// The end of the hand-back `y` of the calling thread (`None`: no
-    /// hand-back), from the first call (the first wait turn) of this put.
-    fn end(&mut self, now: Duration, y: Option<Duration>) -> Option<Duration> {
-        let from = *self.from.get_or_insert(now);
-        y.map(|y| from.saturating_add(y))
-    }
+/// The state of one wait for a free upload slot: the stall over
+/// `Store::progress` and the start of the hand-back (see [`crate::HandBack`]).
+/// Both start at the first wait turn. They stay across the turns and across
+/// a re-upload of a failed pack that the waiter runs. The value holds no
+/// lock and no scope, so it can live across calls.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct SlotWait {
+    stall: Option<Stall>,
+    yield_from: Option<Duration>,
 }
 
 /// A writer.
@@ -312,6 +313,9 @@ pub struct Writer {
     slot_waits: AtomicU64,
     /// The puts that handed back in the slot wait (see [`crate::HandBack`]).
     slot_yields: AtomicU64,
+    /// The most real time that one slice of the slot wait blocks, in
+    /// nanoseconds (see [`Writer::set_slot_wake`]).
+    slot_wake_ns: AtomicU64,
     held: Mutex<Held>,
     /// The journal lock of a branch writer (see [`crate::BranchLog`]). Row 1 of
     /// the liveness proof holds only while a live lease keeps its flock, so the
@@ -1159,6 +1163,7 @@ impl Writer {
             slot_backpressure: AtomicBool::new(false),
             slot_waits: AtomicU64::new(0),
             slot_yields: AtomicU64::new(0),
+            slot_wake_ns: AtomicU64::new(SLOT_WAKE.as_nanos() as u64),
             held: Mutex::new(Held {
                 lease,
                 place,
@@ -1326,6 +1331,22 @@ impl Writer {
     #[doc(hidden)]
     pub fn slot_yields(&self) -> u64 {
         self.slot_yields.load(Ordering::Relaxed)
+    }
+
+    /// Sets the most real time that one slice of the slot wait of this
+    /// writer blocks (default 1 s). A caller injects it, for tests: a tiny
+    /// cap or a cap of hours, so a test needs no real slice of 1 s.
+    /// Production keeps the default.
+    #[doc(hidden)]
+    pub fn set_slot_wake(&self, cap: Duration) {
+        self.slot_wake_ns.store(u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// The most real time that one slice of the slot wait of this writer
+    /// blocks (see [`Writer::set_slot_wake`]).
+    #[doc(hidden)]
+    pub fn slot_wake(&self) -> Duration {
+        Duration::from_nanos(self.slot_wake_ns.load(Ordering::Relaxed))
     }
 
     /// Reads the number of upload threads of this writer that live now
@@ -1929,13 +1950,11 @@ impl Writer {
         };
         let most = (limit as u64).min(self.store.packs.max_pack()) as usize;
         let large = class == Class::Large;
-        // The end of the wait for a slot, on the store clock: a put does not
-        // wait for more than `slot_wait` in all.
-        let mut deadline: Option<Duration> = None;
-        // The hand-back of the calling thread counts from the same first turn.
-        let mut back = HandBackEnd::default();
+        // The stall and the hand-back of the wait for a slot, from its first
+        // turn (see `slot_turn`).
+        let mut wait = SlotWait::default();
         // The wait for a slot, from its first turn to its end (see
-        // `SliceScope`); `wait_slot` ends it before an upload.
+        // `SliceScope`); `slot_turn` ends it before an upload.
         let mut waiting: Option<SliceScope<'_>> = None;
         loop {
             let mut opens = lock(&self.open);
@@ -1974,28 +1993,7 @@ impl Writer {
                         self.wait_slot(fl, large, None)?;
                         continue;
                     }
-                    // One read of the clock for each turn: the slice counts
-                    // from it.
-                    let now = self.store.clock.now();
-                    let end = *deadline.get_or_insert_with(|| now.saturating_add(t.slot_wait));
-                    let mut left = end.saturating_sub(now);
-                    // A caller with a park gets the busy result at the end
-                    // of its hand-back, when that end is not after the end of
-                    // the wait (D-10). Its park then tries again.
-                    let y = HandBack::current();
-                    if let (Some(y), Some(yield_end)) = (y, back.end(now, y)) {
-                        if yield_end <= end && now >= yield_end {
-                            self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
-                            self.slot_yields.fetch_add(1, Ordering::Relaxed);
-                            return Err(Error::Busy(y));
-                        }
-                        left = left.min(yield_end.saturating_sub(now));
-                    }
-                    if left.is_zero() {
-                        self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
-                        return Err(Error::Busy(t.slot_wait));
-                    }
-                    self.wait_slot(fl, large, Some((&mut waiting, left)))?;
+                    self.slot_turn(&mut wait, &mut waiting, fl, large)?;
                     continue;
                 }
                 // A slot is free: the wait has ended.
@@ -2156,6 +2154,59 @@ impl Writer {
                 drop(self.core.slot.wait_timeout(fl, scope.slice(d)).unwrap_or_else(|e| e.into_inner()));
             }
         }
+        Ok(())
+    }
+
+    /// One turn of the wait of a put for a free slot of one kind (`large`:
+    /// the large slots). The caller holds `fl`, has found all slots of that
+    /// kind taken, and tests the slots again after `Ok`. In this order:
+    ///
+    /// 1. A pack of that kind failed its upload: the waiter uploads it again
+    ///    on its own thread, after the end of the scope (an upload is work,
+    ///    and a clock that a test moves must not wait for it).
+    /// 2. The stall: `Store::progress` did not change for
+    ///    [`Tuning::slot_stall`]. The put gives `Busy(slot_stall)`. An upload
+    ///    of any writer of the store is progress. The stop flag is not read
+    ///    (D-04): this wait waits for uploads that end by themselves, as
+    ///    `flush` does.
+    /// 3. The hand-back of the calling thread (see [`crate::HandBack`]) has
+    ///    passed: the put gives `Busy(hand-back)`. The stall comes first, so
+    ///    a tie goes to the stall.
+    ///
+    /// Each exit with `Busy` adds 1 to `busy.slot_wait`. Else the turn waits
+    /// one slice of the time to the earlier end. The real time of the slice
+    /// is at most the wake cap of the writer ([`Writer::slot_wake`]).
+    fn slot_turn<'s>(&'s self, w: &mut SlotWait, scope: &mut Option<SliceScope<'s>>, mut fl: MutexGuard<'_, Flight>, large: bool) -> Result<()> {
+        // One read of the clock and of the progress for each turn: the
+        // stall, the hand-back and the slice count from them. The first turn
+        // starts the stall and the hand-back, also when it uploads.
+        let progress = self.store.progress.load(Ordering::Acquire);
+        let now = self.store.clock.now();
+        let limit = self.store.t.slot_stall;
+        let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
+        let from = *w.yield_from.get_or_insert(now);
+        if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
+            drop(fl);
+            drop(scope.take());
+            return self.upload(job);
+        }
+        if stall.observe(progress, now) {
+            self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::Busy(limit));
+        }
+        let mut left = stall.left(now);
+        // A caller with a park gets the busy result at the end of its
+        // hand-back (D-10). Its park then tries again.
+        if let Some(y) = HandBack::current() {
+            let end = from.saturating_add(y);
+            if now >= end {
+                self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+                self.slot_yields.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::Busy(y));
+            }
+            left = left.min(end - now);
+        }
+        drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
         Ok(())
     }
 

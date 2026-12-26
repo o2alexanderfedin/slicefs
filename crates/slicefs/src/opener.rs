@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use chunk_store::ChunkStore;
 use storage_engine::liveness::LeaseHome;
-use storage_engine::Store;
+use storage_engine::{Store, Tuning};
 
 use crate::app::{App, HostPlaces, StoreOpener};
 use crate::location::Location;
@@ -44,8 +44,11 @@ impl StoreOpener for App {
     /// 3. Sets the clock, the `Tuning`, the codecs (the zstd contexts), the
     ///    read buffers, the busy-source counters, the stop flag (the process
     ///    part of the `App` and an own part) and the sibling set of the location (one for each
-    ///    location, see [`crate::AppBuilder::share_dedup`]) of this `App`;
-    ///    with `front`, calls
+    ///    location, see [`crate::AppBuilder::share_dedup`]) of this `App`.
+    ///    The stall limit of the slot wait (`Tuning::slot_stall`) is
+    ///    `mount.stall_limit` ([`HostPlaces::stall_limit`]), unless the
+    ///    `Tuning` of the program has a value other than the engine default:
+    ///    that value stays. With `front`, calls
     ///    `ChunkStore::prepare` (hash, sizes of the profile, zstd level).
     /// 4. With `lease_proof`, sets the lease home in
     ///    [`HostPlaces::journal_dir`]. When the host ids do not read, the
@@ -62,6 +65,11 @@ impl StoreOpener for App {
         let mut store = Store::new(parts.packs, parts.values, mode.scratch.clone().unwrap_or(parts.scratch));
         store.clock = self.clock();
         store.t = self.tuning().clone();
+        // The rule of `ChunkStore::prepare`: a value that the program changed
+        // in its `Tuning` stays; else the store takes `mount.stall_limit`.
+        if store.t.slot_stall == Tuning::default().slot_stall {
+            store.t.slot_stall = self.stall_limit();
+        }
         store.codecs = self.codecs();
         store.buffers = self.buffers();
         store.busy = self.busy_counters();

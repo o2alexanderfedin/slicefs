@@ -317,12 +317,18 @@ pub struct Tuning {
     /// backend: a test that makes `pack_bytes` small makes the small packs
     /// small too. It must hold an object of `small_object_max` with its table.
     pub small_pack_bytes: usize,
-    /// The most time that a put waits for a free upload slot (all
-    /// `seals_in_flight` slots are taken, or all large slots with
-    /// `background_uploads` off). After it the put gives
-    /// [`crate::Error::Busy`]; nothing is lost, and the caller can call again.
-    /// `flush` does not use it: it waits until its packs are durable.
+    /// Not read. The slot wait uses [`Tuning::slot_stall`]. This field goes
+    /// in a later change.
     pub slot_wait: Duration,
+    /// The stall limit of a put that waits for a free upload slot. The put
+    /// gives [`crate::Error::Busy`] only when no pack upload of the store
+    /// ends for this time. An upload of any writer of the store counts. So a
+    /// put on a slow disk or link waits while uploads end. Default 60 s, the
+    /// same as `mount.stall_limit` of slicefs. In a slicefs `App`, a store
+    /// takes `mount.stall_limit`, unless the program set another value here.
+    /// This value replaces the fixed wait of `slot_wait` of earlier releases.
+    /// `flush` does not use it: it waits until its packs are durable.
+    pub slot_stall: Duration,
     /// The zstd level of the stored objects. A level that zstd does not know
     /// makes each put fail with `BadInput`.
     pub zstd_level: i32,
@@ -430,6 +436,7 @@ impl Default for Tuning {
             large_object_min: 1 << 20,
             small_pack_bytes: 8 << 20,
             slot_wait: Duration::from_secs(10),
+            slot_stall: Duration::from_secs(60),
             zstd_level: 1,
             snapshot: crate::snapshot::SnapshotCfg::default(),
             pack_list: crate::pack_list::PackListCfg::default(),

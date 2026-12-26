@@ -1612,6 +1612,11 @@ fn slow_mount() -> SlowMount {
 
 /// [`slow_mount`] with the tuning `tuning` of the engine store.
 fn slow_mount_with(tuning: storage_engine::Tuning) -> SlowMount {
+    slow_mount_on(crate::Config::default(), tuning)
+}
+
+/// [`slow_mount_with`] with the config `config` of the `App`.
+fn slow_mount_on(config: crate::Config, tuning: storage_engine::Tuning) -> SlowMount {
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
     let slow = Arc::new(SlowBackend {
@@ -1623,7 +1628,7 @@ fn slow_mount_with(tuning: storage_engine::Tuning) -> SlowMount {
         held: AtomicUsize::new(0),
         commit_hold: AtomicBool::new(false),
     });
-    let app = crate::App::builder(crate::Config::default()).clock(manual.clone()).tuning(tuning).backend(Arc::new(Arc::clone(&slow))).build().unwrap();
+    let app = crate::App::builder(config).clock(manual.clone()).tuning(tuning).backend(Arc::new(Arc::clone(&slow))).build().unwrap();
     let (src, store) = (dir.path().join("src"), dir.path().join("store"));
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
@@ -2381,4 +2386,41 @@ fn e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back(
     assert_eq!(released, Ok(()), "the release");
     assert!(committed, "the unmount commits");
     assert!(content == data, "a new mount reads the file back");
+}
+
+/// ENG-01 / D-02 end to end (the tracer of Plan 70-03): `mount.stall_limit`
+/// of the config ends the slot wait of a put. The config sets 7 s. Both
+/// upload slots wait in the slow backend, the open pack is full, and no
+/// upload ends. The release of a dirty file must put; a release has no
+/// park, so it has no hand-back. It gives an error at exactly 7 s after its
+/// start (one step of the clock), and the stall counts once on
+/// `busy.slot_wait`, with no hand-back. The content of the failed release is
+/// not checked here (Phase 71, REL-01).
+#[test]
+fn e2e_eng01_the_stall_limit_of_the_config_ends_the_slot_wait_of_a_release_on_a_mount() {
+    const STALL: Duration = Duration::from_secs(7);
+    let config = crate::Config::builder().mount_stall_limit(STALL.as_secs()).build().unwrap();
+    let m = slow_mount_on(config, storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "stalled", 0o644, 0, 0, 0).unwrap();
+    assert_eq!(fs.test_write(fh, 0, &seeded(10, CHUNK)), Ok(CHUNK as u32));
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    // After the fill: its hand-back counts on both counts too.
+    let yields = fs.content().slot_yields();
+    let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let t0 = m.manual.now();
+    let r = m.manual.drive(STEP, 4 * STALL, || fs.test_release(ino, fh));
+    let at = m.manual.now() - t0;
+    let yielded = fs.content().slot_yields() - yields;
+    let counted = fs.busy_counters().snapshot().slot_wait - slot_waits;
+    helpers.free();
+    drop(fs);
+    let committed = m.unmount(started);
+    assert!(r.is_err(), "the release gave {r:?} after {at:?}: with no upload end it must end at the stall limit of the config");
+    assert!(at >= STALL && at <= STALL + STEP, "the release ended after {at:?}: the stall limit of the config is {STALL:?}");
+    assert_eq!(counted, 1, "the stall did not count once on busy.slot_wait");
+    assert_eq!(yielded, 0, "a release has no park: it must not hand back");
+    assert!(committed, "the unmount commits");
 }

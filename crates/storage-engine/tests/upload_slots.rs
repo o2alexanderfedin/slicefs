@@ -548,7 +548,6 @@ fn stall(r: &mut Two, p: &Pending, data: &[u8], case: u32) {
 // ── SC1, case 1: a full pack of many objects ─────────────────────────────────
 
 #[test]
-#[ignore = "red until 70-03: ENG-01 case 1"]
 fn sc1_case1_a_put_waits_through_ten_rounds_of_store_progress() {
     let _dog = watchdog("sc1_case1_a_put_waits_through_ten_rounds_of_store_progress", DOG);
     let mut r = Two::case1();
@@ -557,10 +556,11 @@ fn sc1_case1_a_put_waits_through_ten_rounds_of_store_progress() {
     let p = r.put_a(&data);
     r.wait_turn(&p, true);
     ten_rounds(&mut r, &p, &data, 1);
+    // SC4: the engine default (no scope) has no hand-back.
+    assert_eq!(r.a.slot_yields(), 0, "a put with no hand-back scope handed back");
 }
 
 #[test]
-#[ignore = "red until 70-03: ENG-01 case 1"]
 fn sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress() {
     let _dog = watchdog("sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress", DOG);
     let mut r = Two::case1();
