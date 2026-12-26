@@ -288,6 +288,18 @@ pub struct SlotWait {
     yield_from: Option<Duration>,
 }
 
+/// The result of [`Writer::try_put`], a put that never waits for a free
+/// upload slot.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Put {
+    /// The object is in the store (stored now, or it was there before).
+    Stored(ObjectId),
+    /// No upload slot of this kind is free (`large`: the large slots).
+    /// Nothing was stored and nothing changed.
+    NoSlot { large: bool },
+}
+
 /// A writer.
 pub struct Writer {
     store: Store,
@@ -1545,6 +1557,12 @@ impl Writer {
     }
 
     fn accept_chunk(&self, id: ObjectId, data: &[u8], node: bool, z: Option<&[u8]>) -> Result<()> {
+        self.place(id, data, node, z, true).map(drop)
+    }
+
+    /// [`Writer::accept_chunk`]. With no `wait`, a full set of slots gives
+    /// `Ok(false)` and changes nothing (see [`Writer::try_put`]).
+    fn place(&self, id: ObjectId, data: &[u8], node: bool, z: Option<&[u8]>, wait: bool) -> Result<bool> {
         let (stored, kind) = match z {
             Some(z) => (z, 1),
             None => (data, 0),
@@ -1556,7 +1574,96 @@ impl Writer {
             n if n < t.small_object_max => Class::Small,
             _ => Class::Ordinary,
         };
-        self.store_in(class, id, stored, data.len() as u32, kind, true, crate::tasks::enabled())
+        self.store_at(class, id, stored, data.len() as u32, kind, true, crate::tasks::enabled(), wait)
+    }
+
+    /// A put that never waits for a free upload slot: the path of
+    /// [`Writer::put`] up to the point where that put would wait.
+    ///
+    /// - A hit gives `Stored`.
+    /// - A large object (raw size at or above [`Tuning::large_object_min`])
+    ///   gives `NoSlot { large: true }` when the large slots are full. The
+    ///   test comes after the hash and the hit check and before the
+    ///   compression, so a try that finds no slot does not compress.
+    /// - Any object gives `NoSlot` at the point where `put` waits for a slot
+    ///   (for an object that is not large, after the compression: the test
+    ///   of a full pack needs the stored size).
+    ///
+    /// `NoSlot` changes nothing: no seal, no pack number, no entry in an
+    /// open pack, no change of `fresh`. A failed pack is not uploaded again
+    /// here: [`Writer::wait_slot_event`] and [`Writer::wait_slot_free`] do
+    /// that. For a caller that must not wait while it holds a lock (the
+    /// shared window of the big-chunk cut of the front).
+    #[doc(hidden)]
+    pub fn try_put(&self, data: &[u8]) -> Result<Put> {
+        self.check_tuning()?;
+        self.check_upload_error()?;
+        let t = &self.store.t;
+        if data.len() > t.max_object {
+            return Err(bad("the object is too long"));
+        }
+        let id = self.store.object_id(data);
+        if self.state().hit(&id, false)? || self.map_hit(&id, false)? {
+            return Ok(Put::Stored(id));
+        }
+        let level = t.zstd_level;
+        if !zstd::compression_level_range().contains(&level) {
+            return Err(bad("the zstd level is out of range"));
+        }
+        let large = data.len() >= t.large_object_min;
+        if large && !self.slot_free(&lock(&self.core.flight), true) {
+            return Ok(Put::NoSlot { large: true });
+        }
+        let z = pack::compress(&self.store.codecs, data, level);
+        match self.place(id, data, false, z.as_deref(), false)? {
+            true => Ok(Put::Stored(id)),
+            false => Ok(Put::NoSlot { large }),
+        }
+    }
+
+    /// Waits until an upload slot of the kind `large` is free, by the turns
+    /// of the slot wait of a put (see `slot_turn`): it uploads again a
+    /// failed pack of that kind, and ends with `LeaseLost`, `Stopped`, or
+    /// `Busy` at the stall or at the hand-back. `w` keeps the stall and the
+    /// hand-back across calls; the scope of the slices ends when this
+    /// returns. `Ok` does not keep the slot: the caller then tries its put.
+    #[doc(hidden)]
+    pub fn wait_slot_free(&self, large: bool, w: &mut SlotWait) -> Result<()> {
+        let mut scope = None;
+        loop {
+            let fl = lock(&self.core.flight);
+            if self.slot_free(&fl, large) {
+                return Ok(());
+            }
+            self.slot_waits.fetch_add(1, Ordering::Relaxed);
+            self.slot_turn(w, &mut scope, fl, large)?;
+        }
+    }
+
+    /// [`Writer::wait_slot_free`], but it also returns when the event count
+    /// ([`Writer::slot_events`]) is no longer `seen`. `Ok` means "look
+    /// again". A caller reads `seen` before its try ([`Writer::try_put`]),
+    /// so an event between the try and this wait is not lost.
+    #[doc(hidden)]
+    pub fn wait_slot_event(&self, seen: u64, large: bool, w: &mut SlotWait) -> Result<()> {
+        let mut scope = None;
+        loop {
+            let fl = lock(&self.core.flight);
+            if fl.events != seen || self.slot_free(&fl, large) {
+                return Ok(());
+            }
+            self.slot_waits.fetch_add(1, Ordering::Relaxed);
+            self.slot_turn(w, &mut scope, fl, large)?;
+        }
+    }
+
+    /// True when an upload slot of the kind `large` is free: a large pack
+    /// counts against the large slots, any other sealed pack against the
+    /// slots of the packs of many objects.
+    fn slot_free(&self, fl: &Flight, large: bool) -> bool {
+        let t = &self.store.t;
+        let slots = if large { t.large_slots() } else { t.seals_in_flight };
+        fl.packs.iter().filter(|s| s.large == large).count() < slots.max(1)
     }
 
     /// The object is in a pack of the dedup map, of a base snapshot or of the
@@ -2025,6 +2132,25 @@ impl Writer {
         dedup: bool,
         handoff: bool,
     ) -> Result<()> {
+        self.store_at(class, id, stored, raw, kind, dedup, handoff, true).map(drop)
+    }
+
+    /// [`Writer::store_in`]. With no `may_wait`, a full set of slots of the kind
+    /// gives `Ok(false)` at the point where the put would wait, before any
+    /// change (no seal, no pack number, no entry, no `fresh`). `Ok(true)`:
+    /// the object is in the store.
+    #[allow(clippy::too_many_arguments, reason = "object location and upload policy")]
+    fn store_at(
+        &self,
+        class: Class,
+        id: ObjectId,
+        stored: &[u8],
+        raw: u32,
+        kind: u8,
+        dedup: bool,
+        handoff: bool,
+        may_wait: bool,
+    ) -> Result<bool> {
         let t = &self.store.t;
         let limit = match class {
             Class::Small => t.small_pack_bytes.min(t.pack_bytes),
@@ -2042,7 +2168,7 @@ impl Writer {
             let mut opens = lock(&self.open);
             // Another thread can have put it.
             if dedup && self.state().hit(&id, false)? {
-                return Ok(());
+                return Ok(true);
             }
             let open = opens.of(class);
             let with =
@@ -2053,10 +2179,11 @@ impl Writer {
             // A large object is a full pack of its own: it needs a slot too.
             if full || large {
                 let mut fl = lock(&self.core.flight);
-                // A large pack counts against the large slots, any other
-                // full pack against the slots of the packs of many objects.
-                let slots = if large { t.large_slots() } else { t.seals_in_flight };
-                if fl.packs.iter().filter(|s| s.large == large).count() >= slots.max(1) {
+                if !self.slot_free(&fl, large) {
+                    // A try with no wait: nothing has changed yet.
+                    if !may_wait {
+                        return Ok(false);
+                    }
                     drop(opens);
                     self.slot_waits.fetch_add(1, Ordering::Relaxed);
                     // One wait for the three cases: a full pack of many
@@ -2093,7 +2220,7 @@ impl Writer {
                     };
                     drop(fl);
                     drop(opens);
-                    return job.map_or(Ok(()), |j| self.upload(j));
+                    return job.map_or(Ok(()), |j| self.upload(j)).map(|()| true);
                 }
                 let mut sealed = self.detach(open, &mut fl);
                 // Reuse the existing flight sequence, error latch, panic
@@ -2124,7 +2251,7 @@ impl Writer {
             open.at.insert(id, place);
             self.state().fresh.insert(id);
             drop(opens);
-            return job.map_or(Ok(()), |j| self.upload(j));
+            return job.map_or(Ok(()), |j| self.upload(j)).map(|()| true);
         }
     }
 

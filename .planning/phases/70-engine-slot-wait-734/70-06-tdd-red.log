@@ -1,0 +1,25 @@
+# Plan 70-06 red runs (TDD). The host name is masked as <host>.
+
+# e2e before Task 1
+# base: HEAD 96c23f3b plus the new test only (no WINDOW loop)
+$ cargo test -p slicefs --lib patient_wait_tests::e2e_eng02_two_big_chunk_writes_on_a_mount_both_hand_back_at_10_s_and_read_back
+running 1 test
+01a2b220-760d-7664-a392-0d3f0a4d070c
+test patient_wait_tests::e2e_eng02_two_big_chunk_writes_on_a_mount_both_hand_back_at_10_s_and_read_back ... FAILED
+
+failures:
+
+---- patient_wait_tests::e2e_eng02_two_big_chunk_writes_on_a_mount_both_hand_back_at_10_s_and_read_back stdout ----
+01a2b220-75b3-7d8d-9edc-198bef042647 base
+
+thread 'patient_wait_tests::e2e_eng02_two_big_chunk_writes_on_a_mount_both_hand_back_at_10_s_and_read_back' (93969505) panicked at crates/slicefs/src/patient_wait_tests.rs:69:13:
+no event: both big-chunk writes wait for a large slot on the clock (a write that waits for WINDOW behind the other does not): clock at 0ns; not settled: []; loops: [lease-renew (thread lease-renew) waits for 2s; slicefs-flusher (thread slicefs-flusher) waits for 100ms; slicefs-retry-0 (thread slicefs-retry-0) waits for an event]; sleeps: []; slice waits: [ThreadId(25) until 60s; ThreadId(26) until 60s; lease-renew until 2s; slicefs-flusher until 100ms; the first big-chunk write of the test until 10s]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::e2e_eng02_two_big_chunk_writes_on_a_mount_both_hand_back_at_10_s_and_read_back
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 821 filtered out; finished in 10.78s
+
+error: test failed, to rerun pass `-p slicefs --lib`

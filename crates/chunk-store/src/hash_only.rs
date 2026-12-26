@@ -315,6 +315,22 @@ mod tests {
         ids_equal("sha256", ChunkProfile::new(16 << 10, 32 << 10, 128 << 10).unwrap());
     }
 
+    /// The big-chunk cut (the shared window, with its wait for a free large
+    /// slot) works on a hash-only front: that front has no upload slots, so
+    /// the cut does not wait. The key of a file of big chunks equals the key
+    /// of a writer front.
+    #[test]
+    fn a_big_chunk_file_on_a_hash_only_front_gives_the_key_of_a_writer_front() {
+        const MIB: u32 = 1 << 20;
+        let profile = ChunkProfile::new(MIB, 2 * MIB, 4 * MIB).unwrap();
+        let hasher = blake3();
+        let base = tempfile::tempdir().unwrap();
+        let w = writer(opts(hasher, profile, &base.path().join("w")));
+        let h = ChunkStore::hash_only(opts(hasher, profile, &base.path().join("h")), Keep::Nothing).unwrap();
+        let data = xorshift(9 * MIB as usize, 0x0b16_c4a7);
+        assert_eq!(file_key(&h, &data), file_key(&w, &data), "the key of a file of big chunks");
+    }
+
     /// A chunk (kind 0) and a manifest node (kind `K_SFM`) of one file on a
     /// hash-only front with `keep`.
     fn front_with(keep: Keep, base: &Path) -> (ChunkStore, ObjectId, ObjectId) {

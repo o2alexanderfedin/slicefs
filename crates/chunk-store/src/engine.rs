@@ -45,7 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, FileSync, Lsn, SharedDir};
-use storage_engine::{BranchLog, Clock, Commit, Reader, Store, Tuning, Writer};
+use storage_engine::{BranchLog, Clock, Commit, Put, Reader, SlotWait, Store, Tuning, Writer};
 
 /// The text of each write after the lease was lost.
 const LOST: &str = "the lease of the store is lost, so it writes no more; open the store again";
@@ -584,6 +584,62 @@ impl ChunkStore {
         self.puts.fetch_add(1, Ordering::Relaxed);
         self.put_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(id)
+    }
+
+    /// A put that never waits for a free upload slot
+    /// (`storage_engine::Writer::try_put`), with the checks and the counts of
+    /// [`ChunkStore::put`]. The counts move only when the object is stored. A
+    /// hash-only front keeps the object as `put` does and gives `Stored`.
+    pub(crate) fn try_put(&self, data: &[u8]) -> Result<Put> {
+        assert_none_at_least(Rank::Store);
+        crate::note_progress();
+        self.check_write()?;
+        if data.len() > self.store.t.max_object {
+            return Err(Error::TooLarge(data.len()));
+        }
+        let got = match &self.engine {
+            Engine::HashOnly(h) => {
+                let id = self.store.object_id(data);
+                h.put(&id, 0, data)?;
+                Put::Stored(id)
+            }
+            _ => self.with_writer(|w| w.try_put(data))?,
+        };
+        if matches!(got, Put::Stored(_)) {
+            self.puts.fetch_add(1, Ordering::Relaxed);
+            self.put_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
+        Ok(got)
+    }
+
+    /// The event count of the slot wait of the writer
+    /// (`storage_engine::Writer::slot_events`). 0 on a front with no
+    /// writer that uploads (read-only, hash-only).
+    pub(crate) fn slot_events(&self) -> Result<u64> {
+        if !matches!(self.engine, Engine::Write(_)) {
+            return Ok(0);
+        }
+        self.with_writer(|w| Ok(w.slot_events()))
+    }
+
+    /// Waits until an upload slot of the kind `large` is free
+    /// (`storage_engine::Writer::wait_slot_free`). No wait on a front with
+    /// no writer that uploads: its put gives the answer.
+    pub(crate) fn wait_slot_free(&self, large: bool, wait: &mut SlotWait) -> Result<()> {
+        if !matches!(self.engine, Engine::Write(_)) {
+            return Ok(());
+        }
+        self.with_writer(|w| w.wait_slot_free(large, wait))
+    }
+
+    /// Waits until an upload slot of the kind `large` is free, or the event
+    /// count is no longer `seen` (`storage_engine::Writer::wait_slot_event`).
+    /// No wait on a front with no writer that uploads.
+    pub(crate) fn wait_slot_event(&self, seen: u64, large: bool, wait: &mut SlotWait) -> Result<()> {
+        if !matches!(self.engine, Engine::Write(_)) {
+            return Ok(());
+        }
+        self.with_writer(|w| w.wait_slot_event(seen, large, wait))
     }
 
     /// Publishes a tag for `root` of `kind`, with an empty note. A tag is made

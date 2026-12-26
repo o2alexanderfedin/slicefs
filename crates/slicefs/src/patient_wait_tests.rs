@@ -1674,6 +1674,12 @@ fn slow_mount_with(tuning: storage_engine::Tuning) -> SlowMount {
 
 /// [`slow_mount_with`] with the config `config` of the `App`.
 fn slow_mount_on(config: crate::Config, tuning: storage_engine::Tuning) -> SlowMount {
+    slow_mount_full(config, tuning, None)
+}
+
+/// [`slow_mount_on`] with the chunk profile `profile` of the store (`None`:
+/// the default profile).
+fn slow_mount_full(config: crate::Config, tuning: storage_engine::Tuning, profile: Option<chunk_store::ChunkProfile>) -> SlowMount {
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
     let slow = Arc::new(SlowBackend::on(&manual));
@@ -1681,7 +1687,7 @@ fn slow_mount_on(config: crate::Config, tuning: storage_engine::Tuning) -> SlowM
     let (src, store) = (dir.path().join("src"), dir.path().join("store"));
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
-    crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+    crate::test_flow::create_seed_clone_with(&app, &store, &src, "base", None, profile).unwrap();
     SlowMount { manual, slow, app, store, _dir: dir }
 }
 
@@ -1711,6 +1717,34 @@ impl SlowMount {
         let data = started.fs.test_read(ino, 0, 1 << 20).unwrap();
         assert!(self.unmount(started), "the second unmount commits");
         data
+    }
+
+    /// Mount again and read the first `len` bytes of each file of `names`
+    /// of the root, in parts of 1 MiB.
+    fn read_back_all(&self, names: &[&str], len: usize) -> Vec<Vec<u8>> {
+        const PART: usize = 1 << 20;
+        let started = self.start();
+        let files = names
+            .iter()
+            .map(|name| {
+                let ino = match crate::handlers::handle_lookup(&started.fs, 1, name) {
+                    crate::handlers::EntryResult::Ok(ino, _) => ino,
+                    crate::handlers::EntryResult::Error(e) => panic!("lookup {name}: errno {e}"),
+                };
+                let mut data = Vec::with_capacity(len);
+                while data.len() < len {
+                    let want = (len - data.len()).min(PART) as u32;
+                    let part = started.fs.test_read(ino, data.len() as u64, want).unwrap();
+                    if part.is_empty() {
+                        break;
+                    }
+                    data.extend_from_slice(&part);
+                }
+                data
+            })
+            .collect();
+        assert!(self.unmount(started), "the second unmount commits");
+        files
     }
 }
 
@@ -2714,4 +2748,147 @@ fn e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data
     assert_eq!(at, t, "the put ended at {at:?}: the clock moved from {t:?}");
     assert_eq!(c, Ok(Ok(())), "close() did not return Ok after the hold ended");
     assert!(content == kept, "a new mount reads file A back");
+}
+
+/// 1 MiB.
+const MIB: usize = 1 << 20;
+
+/// The names of the threads of the two writes of the `WINDOW` test.
+const WRITES: [&str; 2] = ["the first big-chunk write of the test", "the second big-chunk write of the test"];
+
+/// ENG-02 / SC3 end to end (`WINDOW`): two big-chunk writes on a mount do
+/// not wait one behind the other. The store has the chunk profile
+/// 1/2/4 MiB, so each chunk is a large object and each cut copies its window
+/// through `WINDOW`. While the slots are free, each of two files gets 4 MiB
+/// less 64 KiB: no cut yet. Then helpers fill both large slots with held
+/// uploads. A write of 128 KiB to each file (each on its own thread, through
+/// `retry_or_park` with the park of the mount) brings the held bytes past
+/// the largest chunk, so its cut needs a large slot. Both writes wait for a
+/// slot on the clock at the same time, and both hand back at 10 s: no thread
+/// waits behind `WINDOW`. Held uploads end at 59 s and 118 s, and the disk
+/// is free at 150 s. Both parked writes complete, and a new mount reads both
+/// files back. Before the `WINDOW` loop, the cut of the first write held
+/// `WINDOW` while its put waited, so the second write waited off the clock,
+/// on the `WINDOW` lock.
+#[test]
+fn e2e_eng02_two_big_chunk_writes_on_a_mount_both_hand_back_at_10_s_and_read_back() {
+    const HEAD: usize = 4 * MIB - CHUNK;
+    const TAIL: usize = 2 * CHUNK;
+    let profile = chunk_store::ChunkProfile::new(MIB as u32, 2 * MIB as u32, 4 * MIB as u32).unwrap();
+    let m = slow_mount_full(
+        crate::Config::default(),
+        storage_engine::Tuning { large_seals_in_flight: Some(2), ..storage_engine::Tuning::default() },
+        Some(profile),
+    );
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let park = Arc::new(RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap());
+    let names = ["first", "second"];
+    let files: Vec<(u64, u64)> = names.iter().map(|n| fs.test_create(1, n, 0o644, 0, 0, 0).unwrap()).collect();
+    let heads: Vec<Vec<u8>> = (0..2).map(|i| seeded(40 + i, HEAD)).collect();
+    for ((_, fh), head) in files.iter().zip(&heads) {
+        assert_eq!(fs.test_write(*fh, 0, head), Ok(HEAD as u32), "the first write (no cut yet)");
+    }
+    // Large objects of the helpers fill both large slots. The helpers have
+    // no hand-back, so only the two writes can hand back.
+    let helpers = Helpers::start_waiting(&m, &fs, MIB + (4 << 10));
+    let tails: Vec<Vec<u8>> = (0..2).map(|i| seeded(50 + i, TAIL)).collect();
+    let yields = fs.content().slot_yields();
+    let t0 = m.manual.now();
+    let mut backs = Vec::new();
+    let mut replies = Vec::new();
+    let mut threads = Vec::new();
+    for (i, &(ino, fh)) in files.iter().enumerate() {
+        let attempt = move |fs: &SliceFsFilesystem, data: &[u8]| {
+            let admit = fs.throttle_write();
+            let _op = fs.gate_shared();
+            crate::handlers::handle_write_admitted(fs, fh, HEAD as u64, data, 0, admit)
+        };
+        let (tx, reply) = channel();
+        let clock = fs.clock();
+        let done = move |r: WriteResult| tx.send((r, clock.now())).unwrap_or(());
+        let (back_tx, back) = channel();
+        let (fs1, park1, d1, clock) = (Arc::clone(&fs), Arc::clone(&park), tails[i].clone(), fs.clock());
+        threads.push(
+            std::thread::Builder::new()
+                .name(WRITES[i].to_string())
+                .spawn(move || {
+                    let (fs2, d2) = (Arc::clone(&fs1), d1.clone());
+                    retry_or_park(&fs1, &park1, "write", ino, d1.len(), || attempt(&fs1, &d1), move || Box::new(move || attempt(&fs2, &d2)), done);
+                    back_tx.send(clock.now()).ok();
+                })
+                .unwrap(),
+        );
+        backs.push(back);
+        replies.push(reply);
+    }
+    let waits = |i: usize| m.manual.describe().contains(&format!("{} until", WRITES[i]));
+    // Both writes wait for a large slot on the clock before the clock moves.
+    // A write that waits for `WINDOW` waits off the clock.
+    rt::until_with(
+        "both big-chunk writes wait for a large slot on the clock (a write that waits for WINDOW behind the other does not)",
+        || m.manual.describe(),
+        || (waits(0) || threads[0].is_finished()) && (waits(1) || threads[1].is_finished()),
+    );
+    assert!(waits(0) && waits(1), "a write returned with no wait for a slot: the test did not run the case");
+    let script = eng_script(&m, &fs, t0, helpers);
+    // The clock moves one step at a time while a write waits on it; when a
+    // write has left its wait, the test waits for its return.
+    let mut back_at: [Option<Duration>; 2] = [None, None];
+    let mut parked = [false; 2];
+    for _ in 0..(2 * HAND_BACK + 2 * STEP).as_secs() {
+        for i in 0..2 {
+            if back_at[i].is_none() && !waits(i) {
+                back_at[i] = rt::within(&backs[i]).ok();
+                parked[i] = replies[i].try_recv().is_err();
+            }
+        }
+        if back_at.iter().all(Option::is_some) {
+            break;
+        }
+        m.manual.advance(STEP);
+    }
+    let handed: Vec<Duration> = back_at
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b.unwrap_or_else(|| panic!("write {i} did not hand back: it still waits at {:?}", m.manual.now() - t0)) - t0)
+        .collect();
+    let yielded = fs.content().slot_yields() - yields;
+    let mut got: [Option<(WriteResult, Duration)>; 2] = [None, None];
+    let state = || format!("progress {}; busy {:?}; failed {}; {}", fs.content().progress(), fs.busy_counters().snapshot(), fs.content().is_failed(), m.slow.state());
+    m.manual.advance_until(STEP, 4 * LIMIT, || {
+        for i in 0..2 {
+            got[i] = got[i].take().or_else(|| replies[i].try_recv().ok());
+        }
+        got.iter().all(Option::is_some)
+    });
+    let at_reply = state();
+    m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
+    m.manual.advance_until(STEP, LIMIT, || park.is_empty());
+    let drained = park.close_and_drain(LIMIT);
+    for t in threads {
+        t.join().expect("the thread of a write");
+    }
+    drop(park);
+    let released: Vec<_> = files.iter().map(|&(ino, fh)| fs.test_release(ino, fh)).collect();
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back_all(&names, HEAD + TAIL);
+    for (i, h) in handed.iter().enumerate() {
+        assert!(*h >= HAND_BACK && *h <= HAND_BACK + STEP, "write {i} returned at {h:?}: the hand-back is at {HAND_BACK:?} for both writes");
+    }
+    assert_eq!(parked, [true, true], "a write replied: each must hand back and park");
+    assert_eq!(yielded, 2, "each write handed back once");
+    for (i, g) in got.iter().enumerate() {
+        let (r, at) = g.as_ref().unwrap();
+        assert!(matches!(r, WriteResult::Ok(n) if *n as usize == TAIL), "parked write {i} got {r:?} at {at:?}; at the reply: {at_reply}");
+    }
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(released.iter().all(Result::is_ok), "the releases: {released:?}");
+    assert!(committed, "the unmount commits");
+    for i in 0..2 {
+        let mut want = heads[i].clone();
+        want.extend_from_slice(&tails[i]);
+        assert!(content[i] == want, "a new mount reads file {} back", names[i]);
+    }
 }

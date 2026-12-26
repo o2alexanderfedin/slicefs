@@ -30,7 +30,7 @@ use crate::{ChunkStore, Error, ObjectId, Result, DIGEST_LEN, ID_LEN};
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
-use storage_engine::{FetchClaim, Lookup, SharedChunk, SlotOwner};
+use storage_engine::{FetchClaim, Lookup, Put, SharedChunk, SlotOwner, SlotWait};
 
 /// Most entries in a manifest node (a forced cut).
 pub const LEAF_ENTRIES: usize = 4096;
@@ -158,8 +158,13 @@ const SHARED_WINDOW_ABOVE: usize = storage_engine::BIG_OBJECT;
 /// profile lies in more than one block, so its bytes are copied to one place
 /// for the hash and the store. Eight writers that cut at the same time would
 /// hold eight such copies (up to 16 MiB each); this lock lets one of them
-/// hold it. The lock is held during the `put`: the compression of a big
-/// object is one at a time anyway (`storage_engine::pack::compress`).
+/// hold it, so the process has one copy.
+///
+/// A cut holds the lock for the copy, the cut and one try of the put. It
+/// never holds the lock while a put waits for a free upload slot. A cut
+/// waits for a free slot before it takes the lock. When its try finds no
+/// slot, it lets the lock go, waits outside it, and tries again. A cut that
+/// waits holds no copy of its window.
 static WINDOW: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// Streams file bytes into the store. `clone()` + `finish()` gives the key of
@@ -185,6 +190,9 @@ pub struct FileWriter {
     /// `levels[k]`: entries of the level-k node being filled.
     levels: Vec<Vec<Entry>>,
     len: u64,
+    /// The copies of a window into [`WINDOW`] (tests only).
+    #[cfg(test)]
+    window_copies: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl FileWriter {
@@ -334,10 +342,31 @@ impl FileWriter {
                 let n = profile.first_len(&win);
                 (store.put(&win[..n])?, n)
             } else {
-                let mut win = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-                self.copy_front(&mut win, want);
-                let n = profile.first_len(&win);
-                (store.put(&win[..n])?, n)
+                // One wait for the whole cut step: the stall and the
+                // hand-back count from its first turn.
+                let mut wait = SlotWait::default();
+                // A big chunk is a large object on each big-chunk profile.
+                let mut large = true;
+                loop {
+                    // No copy, hash or compression while the slots are full.
+                    store.wait_slot_free(large, &mut wait)?;
+                    // Read before the try: an event after it ends the wait below.
+                    let seen = store.slot_events()?;
+                    let mut win = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                    #[cfg(test)]
+                    self.window_copies.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.copy_front(&mut win, want);
+                    let n = profile.first_len(&win);
+                    match store.try_put(&win[..n])? {
+                        Put::Stored(id) => break (id, n),
+                        Put::NoSlot { large: kind } => {
+                            // Never wait for a slot with the window held.
+                            drop(win);
+                            large = kind;
+                            store.wait_slot_event(seen, kind, &mut wait)?;
+                        }
+                    }
+                }
             };
             self.consume(n);
             self.push(store, 0, Entry { id, len: n as u64 })?;
@@ -2041,7 +2070,6 @@ mod tests {
     /// `WINDOW`) puts a large chunk and waits. On the base the cut holds
     /// `WINDOW` across the put.
     #[test]
-    #[ignore = "red until 70-06: ENG-02 WINDOW"]
     fn window_is_free_while_a_big_chunk_cut_waits_for_a_large_slot() {
         use std::time::{Duration, Instant};
         const MIB: usize = 1 << 20;
