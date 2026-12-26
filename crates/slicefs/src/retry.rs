@@ -39,10 +39,12 @@
 //! - Panic. The thread name has the prefix `slicefs-retry-`, which
 //!   `pool::install_abort_hook` treats as a request thread.
 //!
-//! Residual limit: the first attempt still runs on the request thread. It can
-//! wait one store slot wait (`slot_wait`, 10 s in a mount) before it parks;
-//! that time counts in the `Patience` of the request, which starts before the
-//! first attempt.
+//! Hand-back: the first attempt runs on the request thread. A put of that
+//! attempt can wait for a free upload slot. After [`SLOT_YIELD`] (10 s) the
+//! put gives the busy result, and the request is parked. Each parked attempt
+//! has the same hand-back. This time counts in the `Patience` of the request.
+//! Only a caller with a park hands back. The flusher, a commit, a release and
+//! replay have no park: they wait by the rule of the engine.
 //!
 //! Two layers. [`RetryPark`] has no fuser type and no file system: its items are
 //! `Box<dyn Parked>`. It is built on `chunk_store::sync::raw`, so the loom models
