@@ -902,6 +902,40 @@ fn eng02_a_change_of_the_close_flag_moves_the_event_count() {
     assert_eq!(r.a.slot_events(), events + 2, "clearing the close flag did not move the event count");
 }
 
+/// SC3, D-09: a put that waits for a slot holds no lock that a renewal
+/// needs. The rig is the one of the notify tests: the slice of the waiter
+/// lasts until a wake, up to an hour. So a lock that the waiter keeps across
+/// its slice blocks the renewal for an hour, and the event bound fails. Here
+/// the renewal on another thread gives Ok at once, the put still waits, and
+/// it gives Ok when the hold ends.
+#[test]
+fn sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot() {
+    let _dog = watchdog("sc3_a_renewal_does_not_wait_behind_a_put_that_waits_for_a_slot", DOG);
+    let mut r = Two::with_spy(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: Duration::from_secs(3600), ..Tuning::default() }, true);
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    r.fill_a();
+    let data = noise(62, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    let (tx, rx) = mpsc::channel();
+    let a = r.a.clone();
+    let renewal = std::thread::Builder::new().name("renew".to_string()).spawn(move || tx.send(a.renew()).ok()).unwrap();
+    // real time: watchdog: the bound of the renewal on its own thread; a renewal that waits behind the put fails the test
+    let got = rx.recv_timeout(EVENT).expect("the renewal did not return while a put waited for a slot: the put holds a lock that the renewal needs");
+    assert!(got.is_ok(), "the renewal gave {got:?}");
+    renewal.join().unwrap();
+    if let Some((got, at)) = p.now() {
+        panic!("the put gave {got:?} at {at:?} with no event");
+    }
+    r.gate.open();
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end after the held uploads ended");
+    };
+    let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?}"));
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.reads_back(&[data], 0);
+}
+
 // ── ENG-03: the hand-back of a caller with a park ────────────────────────────
 
 /// The hand-back of the scope of P in the ENG-03 tests.
