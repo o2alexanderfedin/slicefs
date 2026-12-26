@@ -376,11 +376,11 @@ Plans:
   2. A waiting put wakes when an upload ends, when an upload fails, when the lease is lost and at `close()`. Each wake-up is tested by its event, with no advance of the clock (ENG-02).
   3. While a put waits, the lease is renewed, `close()` returns, and another thread can take the global `WINDOW` lock (ENG-02).
   4. With the mount's 10 s `slot_yield`, a waiting request goes to the retry queue, its thread is free, and the call does not fail: it finishes when a slot is free. A put on the engine alone, with the engine default, has no hand-back (ENG-03).
-**Plans**: 1/7 plans executed
+**Plans**: 2/7 plans executed
 
 Plans:
 - [x] 70-01-PLAN.md — Wave 0: the criterion tests of SC1-SC4, red on the phase base (logs saved, committed ignored), and the guards
-- [ ] 70-02-PLAN.md — the hand-back thread scope; the mount park gives 10 s (`SLOT_YIELD`) to each attempt; the rigs move from a short slot wait to a short hand-back (ENG-03 wiring)
+- [x] 70-02-PLAN.md — the hand-back thread scope; the mount park gives 10 s (`SLOT_YIELD`) to each attempt; the rigs move from a short slot wait to a short hand-back (ENG-03 wiring)
 - [ ] 70-03-PLAN.md — one wait turn for the three cases of `store_in` on the stall rule; `Tuning::slot_stall` (owner O1: variant A) set from `mount.stall_limit`; the injected wake cap; the engine tests of the old rule rewritten (ENG-01)
 - [ ] 70-04-PLAN.md — the front, mount and CLI tests green (a big-chunk write parks and reads back); the last old-rule tests moved; `Tuning::slot_wait` removed (ENG-01, ENG-03)
 - [ ] 70-05-PLAN.md — the event counter; the wakes at a lost lease and at `close()`, also on a mount; renewal not blocked (ENG-02)

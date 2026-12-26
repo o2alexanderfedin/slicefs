@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 70
 current_phase_name: "Engine slot wait (#734)"
 status: planning
-stopped_at: Completed 70-01-PLAN.md
-last_updated: "2026-12-26T02:44:26.054Z"
+stopped_at: Completed 70-02-PLAN.md
+last_updated: "2026-12-26T03:58:49.305Z"
 last_activity: 2026-12-25
 last_activity_desc: Phase 69 complete, transitioned to Phase 70
-state_head: 6dfd5d14bc4bd8c4f37340c2b6faad3934f288c6
+state_head: f2f8d07e7b34beedb2be5e6b313f3a8593b0451a
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 22
-  completed_plans: 16
+  completed_plans: 17
   percent: 14
 ---
 
@@ -151,6 +151,7 @@ Last activity: 2026-12-25 — Phase 69 complete, transitioned to Phase 70
 | Phase 69 P05 | 51min | 3 tasks | 8 files |
 | Phase 69 P06 | 105min | 3 tasks | 9 files |
 | Phase 70 P01 | 40min | 4 tasks | 9 files |
+| Phase 70 P02 | 61min | 4 tasks | 12 files |
 
 ## Accumulated Context
 
@@ -332,6 +333,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 70]: 70-01: case-2 rig uses large_object_min 8 KiB (large_object_min below the default small_object_max 4 KiB is BadInput)
 - [Phase 70]: 70-01: the eight big-chunk file-writer test passes on the base, so it is an active guard (Plan 70-04, M24)
 - [Phase 70]: 70-01: the big-chunk e2e test uses the default pack size, so no ordinary pack upload blocks a request or park thread off the clock
+- [Phase 70]: 70-02: the hand-back is a thread scope (storage_engine::HandBack) that only retry_or_park and the park enter; a mount park has SLOT_YIELD = 10 s
+- [Phase 70]: 70-02: in the bounded slot wait the hand-back end wins a tie with the fixed 10 s end; the stall tie rule is for 70-03
+- [Phase 70]: 70-02: rig threads that fill the store enter a short hand-back inside the shared helper (fill_open_pack, fill_to_the_cap, helper threads, request_write)
 
 ### Pending Todos
 
@@ -426,8 +430,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-26T02:44:25.283Z
-Stopped at: Completed 70-01-PLAN.md
+Last session: 2026-12-26T03:58:48.666Z
+Stopped at: Completed 70-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
