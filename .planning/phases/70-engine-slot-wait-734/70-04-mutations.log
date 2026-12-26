@@ -1,0 +1,144 @@
+# Plan 70-04 mutation check (owner rule 2026-12-25)
+
+Each row: the tree under crates/ is clean; one break is applied; each named
+test runs alone (--exact); the output lines of the test are below (the
+harness keeps the test, panic, assert and result lines); the file is
+restored with git checkout. "RESULT Mn: red" is written only when the
+build worked, and for each named test exactly one test ran, it FAILED, and
+the exit is not 0.
+Harness: a script in the session scratchpad (not in the repo).
+Base: 8dd54b65 (each row below). The history note ran on a9fba9a4.
+
+M23 is applied in ChunkStore::with_writer, not only in ChunkStore::put:
+every write of the front (put, put_chunks, put_kind) goes through it, so
+the break is a hand-back for every caller of the front (against D-10).
+
+## History (not a result row): the first M24 run, base a9fba9a4, the old fixed wait: every case of the turn gives Busy 10 s after its first turn (and its slice ends there) -> the eight-writer test
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..e4930ccb 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2158,11 +2158,12 @@ impl Writer {
+             drop(scope.take());
+             return self.upload(job);
+         }
+-        if stall.observe(progress, now) {
++        let fixed = from.saturating_add(Duration::from_secs(10));
++        if stall.observe(progress, now) || now >= fixed {
+             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+-            return Err(Error::Busy(limit));
++            return Err(Error::Busy(Duration::from_secs(10)));
+         }
+-        let mut left = stall.left(now);
++        let mut left = stall.left(now).min(fixed - now);
+         // A caller with a park gets the busy result at the end of its
+         // hand-back (D-10). Its park then tries again.
+         if let Some(y) = HandBack::current() {
+```
+
+Run: cargo test -p chunk-store --test upload_slots -- --exact eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s (exit 0)
+
+```
+test eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.30s
+```
+
+History: not red. The eight-writer guard of 70-01 did not run its case:
+with a print in slot_turn, no writer reached the slot wait (one held
+upload at a time, freed at once; the clock moved while the writers cut
+and hashed off the clock). Commit 8dd54b65 changes the guard: the clock
+moves only while a writer waits for a slot on the clock. The rows below
+run on that base.
+
+## M23: a hand-back of 10 s for every caller of the front (ChunkStore::with_writer enters HandBack::enter(Some(10 s)), against D-10) -> the release e2e and the flusher step
+
+Break (git diff):
+
+```diff
+diff --git a/crates/chunk-store/src/engine.rs b/crates/chunk-store/src/engine.rs
+index c5758d15..3af2ca3d 100644
+--- a/crates/chunk-store/src/engine.rs
++++ b/crates/chunk-store/src/engine.rs
+@@ -498,6 +498,7 @@ impl ChunkStore {
+             Engine::Read(_) => return Err(Error::Io(io::Error::other("the chunk store is open read-only"))),
+             Engine::HashOnly(_) => return Err(Error::Io(io::Error::other(HASH_ONLY))),
+         };
++        let _every_caller = storage_engine::HandBack::enter(Some(std::time::Duration::from_secs(10)));
+         let held = unlock(slot.read());
+         let w = held.as_ref().ok_or_else(|| Error::Io(io::Error::other("the chunk store is closed")))?;
+         f(w).map_err(|e| self.fail(e))
+```
+
+Run: cargo test -p slicefs --lib -- --exact patient_wait_tests::e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end (exit 101)
+
+```
+test patient_wait_tests::e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end ... FAILED
+thread 'patient_wait_tests::e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end' (90983433) panicked at crates/slicefs/src/patient_wait_tests.rs:2333:5:
+assertion `left == right` failed: the release gave Err(5) after 10s: with no park it gets no hand-back and waits while uploads end
+  left: Err(5)
+ right: Ok(())
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 817 filtered out; finished in 0.84s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+Run: cargo test -p slicefs-cli --test upload_slot_waits -- --exact a_flusher_step_waits_for_a_slot_while_uploads_end (exit 101)
+
+```
+test a_flusher_step_waits_for_a_slot_while_uploads_end ... FAILED
+thread 'a_flusher_step_waits_for_a_slot_while_uploads_end' (90986771) panicked at crates/slicefs-cli/tests/upload_slot_waits.rs:296:5:
+assertion `left == right` failed: the step was busy after 10s: with no park it gets no hand-back and waits while uploads end: PassStats { steps: 1, published: 0, drops: 0, skips: 0, errors: 0, busy: 1 }
+  left: (1, 1)
+ right: (0, 0)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.25s
+error: test failed, to rerun pass `-p slicefs-cli --test upload_slot_waits`
+```
+
+RESULT M23: red
+
+## M24: the old fixed wait: every case of the turn gives Busy 10 s after its first turn (and its slice ends there) -> the eight-writer test
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 24082922..e4930ccb 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2158,11 +2158,12 @@ impl Writer {
+             drop(scope.take());
+             return self.upload(job);
+         }
+-        if stall.observe(progress, now) {
++        let fixed = from.saturating_add(Duration::from_secs(10));
++        if stall.observe(progress, now) || now >= fixed {
+             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+-            return Err(Error::Busy(limit));
++            return Err(Error::Busy(Duration::from_secs(10)));
+         }
+-        let mut left = stall.left(now);
++        let mut left = stall.left(now).min(fixed - now);
+         // A caller with a park gets the busy result at the end of its
+         // hand-back (D-10). Its park then tries again.
+         if let Some(y) = HandBack::current() {
+```
+
+Run: cargo test -p chunk-store --test upload_slots -- --exact eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s (exit 101)
+
+```
+test eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s ... FAILED
+thread 'eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s' (90988083) panicked at crates/chunk-store/tests/upload_slots.rs:594:17:
+writer 1 gave Io(Custom { kind: TimedOut, error: StoreWaitTimeout("the chunk store waited 10 s for a free upload slot of a pack") }) after 413s: a file writer must wait for a slot while uploads end
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.47s
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+```
+
+RESULT M24: red
+
+M24 extra runs: with the same break, the test binary ran 8 more times. All
+8 were red with the error "the chunk store waited 10 s for a free upload
+slot of a pack" in the assert text of the test. The break was undone with
+git checkout after the runs; the tree under crates/ was clean.
