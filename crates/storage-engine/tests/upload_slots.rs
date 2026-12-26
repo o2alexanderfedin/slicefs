@@ -628,7 +628,7 @@ fn sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move() {
     let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?}"));
     assert_eq!(r.manual.now(), t, "the clock moved");
     assert_eq!(r.a.get(&id).unwrap(), data);
-    r.reads_back(&[data.clone()], 0);
+    r.reads_back(std::slice::from_ref(&data), 0);
 }
 
 /// A guard: an upload failure wakes the waiting put; it takes the failed
@@ -656,7 +656,7 @@ fn sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again() {
     assert!(after >= before + 3, "progress went from {before} to {after}");
     assert_eq!(r.a.get(&id).unwrap(), data);
     // The helper put whose upload failed gives the error.
-    r.reads_back(&[data.clone()], 1);
+    r.reads_back(std::slice::from_ref(&data), 1);
 }
 
 #[test]
