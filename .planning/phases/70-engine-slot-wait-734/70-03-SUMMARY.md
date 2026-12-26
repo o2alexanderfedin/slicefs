@@ -49,7 +49,7 @@ key-files:
 
 key-decisions:
   - "70-03: the turn sets the start of the stall and of the hand-back at the top of the first turn, before the claim step, so a first turn that uploads a failed pack does not move the start later"
-  - "70-03: Writer::wait_for_slots keeps its flag and its public call; the three cases now share one rule, so the flag changes no behavior (kept so the case-3 break of M14 can be written)"
+  - "70-03: Writer::wait_for_slots keeps its flag and its public call (ChunkStore::wait_for_upload_slots uses it, so its removal is an API decision for the owner); the three cases now share one rule, so no production code reads the flag"
   - "70-03: a flush that waits for a slot counts one turn in Writer::slot_waits, so a test can see that the flush is at its wait (the flush wait reads no clock)"
   - "70-03: the long-seed rig of seed_existing_tests sets slot_stall above all virtual time of its hooks; its clock jumps are not the time of its real uploads"
 
@@ -135,10 +135,10 @@ There are 15 distinct `RESULT Mn: red` lines. The tree under `crates/` was clean
   - `chunk-store`: lib 82 passed and 1 ignored. `upload_slots` 1 passed and 3 ignored (70-04, 70-05, 70-06). All other binaries passed.
   - `slicefs`: lib 816 passed and 2 ignored (the two e2e tests of 70-04). All other binaries passed.
   - `slicefs-cli`: all binaries passed except `seed_existing_tests` (2 of 9 failed; see Deviation 2). After the fix it passed 10 of 10 runs. `upload_slot_waits` has 2 ignored (70-04).
-- After `4b79b900`: `storage-engine --lib` 161, `--test seal` 30, `--test upload_slots` 16 + 1 ignored, `chunk-store --test upload_slots --test front_bounded_memory` green.
-- I ran the binaries of the same class as `seed_existing_tests` 5 times each, with no failure in 65 runs. These are the `slicefs-cli` tests on a `ManualClock` that run a seed or move the clock far: `seed_parallel`, `seed_repeat`, `collector`, `gc_cli`, `lease`, `follow`, `mount_roots`, `tar_view`, `fixed_commit_mount`, `lock_free_io`, `stress_harness`, `store_busy_tests` and `patient_waits`.
+- Commit `4b79b900` adds one line to production `flush` (a count in `slot_waits`). The full four-crate run was before it, so this summary does not say that the four crates pass at HEAD. After it: `storage-engine --lib` 161, `--test seal` 30, `--test upload_slots` 16 + 1 ignored, `chunk-store --test upload_slots --test front_bounded_memory` green. Only `seal.rs` and `upload_slots.rs` read that count.
+- I ran the binaries of the same class as `seed_existing_tests` 5 times each, with no failure in 65 runs: `seed_parallel`, `seed_repeat`, `collector`, `gc_cli`, `lease`, `follow`, `mount_roots`, `tar_view`, `fixed_commit_mount`, `lock_free_io`, `stress_harness`, `store_busy_tests` and `patient_waits`. The only other rig with an `after_file` hook (a clock jump while a seed uploads) is `seed_repeat_tests`, which is in this list. Not looped (one green run each): `rehash_tests` (about 240 s; its two `drive` calls move the clock around a collector round and a mount start, not around a seed) and the lib tests of `seed.rs` and `import.rs` (they do not move the clock).
 - `scripts/safety/clippy.sh` (stable): `CLIPPY result=ok`, `UNSAFE result=ok`. I ran it two times, the second time after the last code commit.
-- `scripts/safety/model.sh` (stable): `MODEL crate=chunk-store passed=1`, `MODEL crate=slicefs passed=12`, `MODEL ok`. This proves the `cfg(loom)` build with the new engine. The engine wait itself has no loom model.
+- `scripts/safety/model.sh` (stable, at `81d1d652`): `MODEL crate=chunk-store passed=1`, `MODEL crate=slicefs passed=12`, `MODEL ok`. This proves the `cfg(loom)` build with the new engine. The engine wait itself has no loom model.
 - `cargo check --workspace --all-targets`: ok.
 - `scripts/time-inventory.sh --gate`: exit 0 (unclassified=0, fixed-wait=0, busy-wait=0, unmarked=0). `bash scripts/storage-inventory.sh --gate`: exit 0. `scripts/fault-ledger.sh --strict`: `LEDGER ok rows=22`.
 - `git diff --quiet 030a3894 -- Cargo.lock crates/*/Cargo.toml`: exit 0.
@@ -184,7 +184,7 @@ There are 15 distinct `RESULT Mn: red` lines. The tree under `crates/` was clean
 
 ### Other notes
 
-- `Writer::wait_for_slots` keeps its flag and its public call. All three cases now follow one rule, so the flag changes no behavior. Its doc now says what a batch writer gets: `Busy` only after `slot_stall` with no store progress.
+- `Writer::wait_for_slots` keeps its flag and its public call, because `ChunkStore::wait_for_upload_slots` uses it and its removal is an API decision. **For the owner:** all three cases now follow one rule, so no production code reads the flag. Its doc now says what a batch writer gets: `Busy` only after `slot_stall` with no store progress.
 - Rig rule for Plans 70-04 and later: on a `ManualClock`, a put of case 2 or 3 (and of case 1) gives `Busy` when a test moves the clock by `slot_stall` while an upload runs off the clock. A rig that jumps the clock while real uploads run must either let the uploads end first or set its own `slot_stall`.
 - `state.advance-plan` was skipped (orchestrator instruction). `requirements.mark-complete` was not run. ENG-01 and ENG-03 are not complete while the tests that Plan 70-04 owns stay ignored.
 
@@ -195,6 +195,8 @@ None.
 ## Next Phase Readiness
 
 - Plan 70-04 removes `Tuning::slot_wait`. No code reads it now. Only `front_bounded_memory.rs` and `stress_harness.rs` name it.
+- The doc of `ChunkStore::wait_for_upload_slots` (`engine.rs:792`) still says that there is no time limit. Plan 70-04 lists it (D-14).
+- The later plans name no count or line of `wait_slot`, `slot_waits` or `seal.rs` that this plan changed (checked with `git grep` over `70-04`..`70-07`).
 - Plan 70-06 can use `SlotWait` and the claim step of `slot_turn` for `wait_slot_event`.
 - Plan 70-05 adds steps 2 and 3 of D-01 (lost lease, close) to `slot_turn`, between the claim step and the stall.
 
