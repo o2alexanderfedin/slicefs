@@ -141,7 +141,8 @@ limit of 200 s does not find the stuck holder. This is a known cost
 this cost, and it can abort a correct wait. A holder that waits for the
 uploads of other work does not move its step. For example, with
 `background_uploads` on (the default), a put of a large object that finds
-the large upload slots full waits for an upload to end, with no limit.
+the large upload slots full waits while uploads end. It ends with a busy
+error only when no pack upload of the store ends for `Tuning::slot_stall`.
 While other writers take the free slots, the step of the holder does not
 move, but each upload that ends is store progress. Thus its waiter can
 wait longer than 200 s. The gate wait has the same
