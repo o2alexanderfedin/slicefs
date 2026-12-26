@@ -682,8 +682,25 @@ fn sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again() {
     r.reads_back(std::slice::from_ref(&data), 1);
 }
 
+/// Another writer takes branch "a" of writer A by force (as the
+/// `--force-takeover` open of another process). Writer A sees it at its
+/// next call that reads the lease (`renew`, `hold`, a commit).
+fn take_a(r: &Two) -> Writer {
+    let take = storage_engine::Take { force: true, ..storage_engine::Take::plain() };
+    Writer::open_branch_with(&r.s, "a", &mut |_, _| Ok(()), &take).unwrap()
+}
+
+/// The rig of the notify tests of ENG-02 (D-05): the case-1 rig on a clock
+/// whose slices last until a wake (the `Spy` with `whole` on), with a stall
+/// limit of 1 h and a wake cap of 1 h. A waiter that gets no notify sleeps
+/// for an hour, so the event bound of the test fails at once.
+fn notify_rig() -> Two {
+    let r = Two::with_spy(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: Duration::from_secs(3600), ..Tuning::default() }, true);
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    r
+}
+
 #[test]
-#[ignore = "red until 70-05: ENG-02 lost lease"]
 fn sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move() {
     let _dog = watchdog("sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move", DOG);
     let mut r = Two::case1();
@@ -692,16 +709,86 @@ fn sc2_a_waiting_put_wakes_at_a_lost_lease_with_no_clock_move() {
     let p = r.put_a(&data);
     r.wait_turn(&p, true);
     let t = r.manual.now();
+    let events = r.a.slot_events();
     // Another writer takes branch "a" by force; the renewal of writer A then
     // finds that its lease is lost.
-    let take = storage_engine::Take { force: true, ..storage_engine::Take::plain() };
-    let other = Writer::open_branch_with(&r.s, "a", &mut |_, _| Ok(()), &take).unwrap();
+    let other = take_a(&r);
     assert!(matches!(r.a.renew(), Err(Error::LeaseLost)));
     let Some((got, at)) = p.wait() else {
         panic!("the waiting put did not end at the lost lease");
     };
     assert!(matches!(got, Err(Error::LeaseLost)), "the put gave {got:?} at {at:?}");
     assert_eq!(r.manual.now(), t, "the clock moved");
+    assert_eq!(r.a.slot_events(), events + 1, "the lost lease did not move the event count once");
+    r.gate.open();
+    r.fillers_done();
+    drop(other);
+}
+
+/// D-05: a lost lease adds 1 to the event count of the slot wait once, also
+/// with no waiter. A second call that meets the lost lease adds nothing.
+#[test]
+fn eng02_a_lost_lease_moves_the_event_count() {
+    let _dog = watchdog("eng02_a_lost_lease_moves_the_event_count", DOG);
+    let r = Two::case1();
+    let events = r.a.slot_events();
+    let other = take_a(&r);
+    assert_eq!(r.a.slot_events(), events, "the take-over alone moved the event count of writer A");
+    assert!(matches!(r.a.renew(), Err(Error::LeaseLost)));
+    assert_eq!(r.a.slot_events(), events + 1, "the lost lease did not move the event count once");
+    assert!(matches!(r.a.renew(), Err(Error::LeaseLost)));
+    assert_eq!(r.a.slot_events(), events + 1, "a second call that met the lost lease moved the event count");
+    drop(other);
+}
+
+/// D-05, D-06: the lost lease wakes the waiting put by its notify. The rig
+/// sleeps for an hour with no notify (see `notify_rig`); here the put ends
+/// with `LeaseLost` within the event bound, with no move of the clock.
+#[test]
+fn eng02_a_lost_lease_wakes_the_waiter_by_its_notify() {
+    let _dog = watchdog("eng02_a_lost_lease_wakes_the_waiter_by_its_notify", DOG);
+    let mut r = notify_rig();
+    r.fill_a();
+    let p = r.put_a(&noise(43, OBJECT));
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    let other = take_a(&r);
+    assert!(matches!(r.a.renew(), Err(Error::LeaseLost)));
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the lost lease: no notify woke it (its slice lasts an hour)");
+    };
+    assert!(matches!(got, Err(Error::LeaseLost)), "the put gave {got:?} at {at:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    r.gate.open();
+    r.fillers_done();
+    drop(other);
+}
+
+/// D-06: a call other than `renew` that meets the lost lease under `held`
+/// wakes the waiting put too. Here `Writer::hold` of a tag: its swap of the
+/// lease finds the record of the other writer. It does not wait for the
+/// held uploads. The rig is the one of the notify test, so only the notify
+/// can end the wait in time.
+#[test]
+fn eng02_a_lost_lease_seen_by_another_call_wakes_the_waiter() {
+    let _dog = watchdog("eng02_a_lost_lease_seen_by_another_call_wakes_the_waiter", DOG);
+    let mut r = notify_rig();
+    // A tag of writer B, made before any hold is armed.
+    let root = r.b.put(&noise(44, OBJECT)).unwrap();
+    r.b.publish("t", root, 0, b"").unwrap();
+    r.fill_a();
+    let p = r.put_a(&noise(45, OBJECT));
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    let events = r.a.slot_events();
+    let other = take_a(&r);
+    assert!(matches!(r.a.hold("t"), Err(Error::LeaseLost)), "the hold did not meet the lost lease");
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the lost lease that a hold met");
+    };
+    assert!(matches!(got, Err(Error::LeaseLost)), "the put gave {got:?} at {at:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    assert_eq!(r.a.slot_events(), events + 1, "the lost lease did not move the event count once");
     r.gate.open();
     r.fillers_done();
     drop(other);

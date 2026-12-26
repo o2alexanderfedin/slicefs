@@ -2556,3 +2556,103 @@ fn e2e_eng01_the_stall_limit_of_the_config_ends_the_slot_wait_of_a_release_on_a_
     assert_eq!(yielded, 0, "a release has no park: it must not hand back");
     assert!(committed, "the unmount commits");
 }
+
+/// A forced take-over of the branch of the mount of `m`, as the
+/// `--force-takeover` open of another process: a second engine store of the
+/// same location from the `App` of the rig, and an engine writer that takes
+/// the branch of the mount at once. The mount sees it at its next renewal.
+/// The caller closes the writer, so the branch is free again.
+fn take_over_branch(m: &SlowMount) -> storage_engine::Writer {
+    use crate::{HostPlaces, StoreOpener};
+    let at = crate::store_spec::StoreSpec::parse(&m.store).unwrap().location();
+    let store = m.app.open_store(&at, &crate::OpenMode::bare()).unwrap();
+    let branch = m.app.branch().unwrap();
+    let take = storage_engine::Take { force: true, ..storage_engine::Take::plain() };
+    storage_engine::Writer::open_branch_with(&store, &branch, &mut |_, _| Ok(()), &take).unwrap()
+}
+
+/// The name of the thread of the release of the ENG-02 lost-lease test.
+const RELEASE: &str = "the release of the test";
+
+/// ENG-02 end to end: a lost lease ends a release that waits for a slot. On
+/// a mount, file A is written, released and committed, and file B is dirty.
+/// Both upload slots wait in the slow backend and the open pack is full, so
+/// the release of B must wait for a slot. It has no park, so no hand-back.
+/// At 5 s another writer takes the branch by force. The renew thread of the
+/// mount sees the lost lease at its next renewal, and the release ends with
+/// an error then: at most `renew_every` and one step after the take-over,
+/// not at the stall limit (60 s). The clock stops when the front is failed,
+/// so the release must end with no more move of the clock. After the mount
+/// stops and the other writer lets the branch go, a new mount reads file A
+/// back. On the code before the wake, the release does not end until the
+/// stall limit.
+#[test]
+fn e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino_a, fh_a) = fs.test_create(1, "kept", 0o644, 0, 0, 0).unwrap();
+    let kept = seeded(21, CHUNK);
+    assert_eq!(fs.test_write(fh_a, 0, &kept), Ok(CHUNK as u32));
+    assert_eq!(fs.test_release(ino_a, fh_a), Ok(()));
+    slicefs_traits::MetadataStore::commit(&**fs.meta()).unwrap();
+    let (ino_b, fh_b) = fs.test_create(1, "dirty", 0o644, 0, 0, 0).unwrap();
+    assert_eq!(fs.test_write(fh_b, 0, &seeded(22, CHUNK)), Ok(CHUNK as u32));
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, 2 * LIMIT, || fill_open_pack(&fs, 1));
+    let t0 = m.manual.now();
+    let (tx, released) = channel();
+    let (fs1, clock) = (Arc::clone(&fs), fs.clock());
+    let release = std::thread::Builder::new()
+        .name(RELEASE.to_string())
+        .spawn(move || {
+            let r = fs1.test_release(ino_b, fh_b);
+            tx.send((r, clock.now())).ok();
+        })
+        .unwrap();
+    let waits = || m.manual.describe().contains(&format!("{RELEASE} until"));
+    rt::until_with("the release waits for a slot on the clock", || m.manual.describe(), || waits() || release.is_finished());
+    assert!(waits(), "the release returned with no wait for a slot: the test did not run the case");
+    let take_at = t0 + 5 * STEP;
+    while m.manual.now() < take_at {
+        m.manual.advance(STEP);
+    }
+    let taker = take_over_branch(&m);
+    // The clock moves one step at a time until the renew thread has seen the
+    // lost lease (the front is failed); then it stops.
+    let every = storage_engine::Tuning::default().renew_every();
+    let mut steps = 0u32;
+    while !fs.content().is_failed() {
+        assert!(m.manual.now() < take_at + every + STEP, "the mount did not see the lost lease within {every:?} of the take-over: {}", m.manual.describe());
+        m.manual.advance(STEP);
+        steps += 1;
+    }
+    let seen_at = m.manual.now();
+    let (r, at) = match rt::within(&released) {
+        Ok(got) => got,
+        Err(_) => {
+            // For the failure text: the clock moves on (the holds stay) until
+            // the release ends.
+            let mut late = None;
+            m.manual.advance_until(STEP, 2 * LIMIT, || {
+                late = late.take().or_else(|| released.try_recv().ok());
+                late.is_some()
+            });
+            panic!(
+                "the release did not end when the mount saw the lost lease at {seen_at:?} ({steps} steps after the take-over at {take_at:?}); it ended with {:?}",
+                late
+            );
+        }
+    };
+    helpers.free();
+    release.join().expect("the release thread");
+    drop(fs);
+    // The final commit of the stop meets the lost lease: not asserted.
+    let _ = m.unmount(started);
+    taker.close().unwrap();
+    let content = m.read_back("kept");
+    assert!(r.is_err(), "the release gave {r:?} at {at:?}: the lease of the mount is lost");
+    assert!(at >= take_at && at <= take_at + every + STEP, "the release ended at {at:?}: the take-over was at {take_at:?}, the renewal at most {every:?} later");
+    assert_eq!(at, seen_at, "the release ended at {at:?}, not when the mount saw the lost lease at {seen_at:?}");
+    assert!(content == kept, "a new mount reads file A back");
+}

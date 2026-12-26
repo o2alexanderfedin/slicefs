@@ -1,0 +1,23 @@
+# Plan 70-05: the red runs of the two end-to-end wake tests on the code before the wake (-p slicefs --lib).
+# The host name in the lease line is replaced with <host>.
+
+# lost lease, before the wake
+# base: f0dd3618 + the new test only (no engine change)
+$ cargo test -p slicefs --lib -- --exact patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.18s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+running 1 test
+01a2b1ce-a57d-7073-82b8-cd92dc56ae98
+test patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount ... FAILED
+failures:
+---- patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount stdout ----
+01a2b1ce-a56f-7bbd-aa27-f04c34deca6a base
+lease of branch <host> lost: another writer took it; new writes fail with EIO; unmount this mount
+[10:04:09.989][FUSE] content store error: chunk store I/O: the chunk store waited 60 s for a free upload slot of a pack
+thread 'patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount' (93188878) panicked at crates/slicefs/src/patient_wait_tests.rs:2641:13:
+the release did not end when the mount saw the lost lease at 15s (9 steps after the take-over at 6s); it ended with Some((Err(5), 61.1s))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 819 filtered out; finished in 10.28s
+error: test failed, to rerun pass `-p slicefs --lib`

@@ -213,6 +213,13 @@ struct Flight {
     /// put for ever). The pack of that upload stays sealed: the next flush,
     /// or a put that waits for a slot, uploads it again.
     failed: Option<Error>,
+    /// The count of the events that can end a wait for a free upload slot:
+    /// an upload end (Ok or an error), a panicked upload and a lost lease.
+    /// It only goes up. It is read and changed under the `flight` lock; after
+    /// a change the condvar `Core::slot` wakes all waiters, with the lock
+    /// let go. A waiter reads it in the same hold of the lock as its checks,
+    /// and sleeps only while it has not changed, so no event is lost.
+    events: u64,
 }
 
 /// A sealed pack that one thread uploads.
@@ -373,8 +380,13 @@ pub(crate) struct Core {
     store: Store,
     id: WriterId,
     flight: Mutex<Flight>,
-    /// Tells that a sealed pack ended its upload, or failed.
+    /// Tells that a sealed pack ended its upload, or failed, or that another
+    /// event of `Flight::events` came.
     slot: Condvar,
+    /// The lease of this writer is lost (`Held::lost`). The guard of `held`
+    /// sets it when the `held` lock is let go (see [`Writer::held`]); a put
+    /// that waits for a slot then ends with `LeaseLost`.
+    lost: AtomicBool,
     /// Wakes an idle upload thread: a job is queued, or the threads stop. It
     /// is not on the store clock: an idle thread waits for work, not for time.
     work: Condvar,
@@ -485,6 +497,7 @@ impl Drop for Unwound<'_> {
         // A panicked upload is an error end. `Core::upload` did not reach its
         // block, so this end counts once.
         self.core.store.progress.fetch_add(1, Ordering::Release);
+        fl.events = fl.events.wrapping_add(1);
         drop(fl);
         self.core.slot.notify_all();
     }
@@ -571,6 +584,41 @@ impl Drop for Stream<'_> {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The lock of [`Writer::held`] (see [`Writer::held`]). It derefs to
+/// `Held`. Its drop lets the `held` lock go first. Then, when `Held::lost`
+/// is set and `Core::lost` was not set yet, it sets `Core::lost` and wakes
+/// the puts that wait for a slot (`Core::wake_slot_waiters`). The wake takes
+/// `flight`, which comes before `held` in the lock order, so it runs only
+/// after `held` is free. No guard is dropped while the same thread holds
+/// `open`, `flight`, the thread list of `uploads` or `state`.
+struct HeldGuard<'a> {
+    guard: Option<MutexGuard<'a, Held>>,
+    core: &'a Core,
+}
+
+impl std::ops::Deref for HeldGuard<'_> {
+    type Target = Held;
+    fn deref(&self) -> &Held {
+        self.guard.as_ref().expect("the held lock lives until the drop of its guard")
+    }
+}
+
+impl std::ops::DerefMut for HeldGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Held {
+        self.guard.as_mut().expect("the held lock lives until the drop of its guard")
+    }
+}
+
+impl Drop for HeldGuard<'_> {
+    fn drop(&mut self) {
+        let lost = self.guard.as_ref().is_some_and(|h| h.lost);
+        drop(self.guard.take());
+        if lost && !self.core.lost.swap(true, Ordering::SeqCst) {
+            self.core.wake_slot_waiters();
+        }
+    }
 }
 
 /// The packs that a snapshot build of a held commit holds (`State::adopted`):
@@ -1114,6 +1162,7 @@ impl Writer {
             id,
             flight: Mutex::default(),
             slot: Condvar::new(),
+            lost: AtomicBool::new(false),
             work: Condvar::new(),
             state: Mutex::new(State {
                 bad: store.bad.clone(),
@@ -1194,6 +1243,13 @@ impl Writer {
         lock(&self.core.state)
     }
 
+    /// The lock of `held`. Each lock of `held` goes through this guard: `sync`
+    /// and `swap` set `Held::lost`, and their callers return early with `?`,
+    /// so only the drop of a guard sees each exit. See [`HeldGuard`].
+    fn held(&self) -> HeldGuard<'_> {
+        HeldGuard { guard: Some(lock(&self.held)), core: &self.core }
+    }
+
     /// The id of this writer.
     pub fn id(&self) -> WriterId {
         self.id
@@ -1201,7 +1257,7 @@ impl Writer {
 
     /// The head of the branch that this writer has.
     pub fn head(&self) -> Option<Commit> {
-        match &lock(&self.held).place {
+        match &self.held().place {
             Place::Branch(b) => b.head.clone(),
             Place::Lease => None,
         }
@@ -1339,6 +1395,15 @@ impl Writer {
     #[doc(hidden)]
     pub fn set_slot_wake(&self, cap: Duration) {
         self.slot_wake_ns.store(u64::try_from(cap.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// The count of the events that can end a wait for a free upload slot
+    /// (`Flight::events`): an upload end (Ok or an error), a panicked upload
+    /// and a lost lease. It only goes up. For tests, and for a caller that
+    /// waits for the next event.
+    #[doc(hidden)]
+    pub fn slot_events(&self) -> u64 {
+        lock(&self.core.flight).events
     }
 
     /// The most real time that one slice of the slot wait of this writer
@@ -1610,7 +1675,7 @@ impl Writer {
             return;
         }
         let log = std::mem::take(&mut *lock(&self.core.delta));
-        if log.is_empty() || lock(&self.held).lost {
+        if log.is_empty() || self.held().lost {
             return;
         }
         let origin = self.take_origins(1);
@@ -2132,18 +2197,22 @@ impl Writer {
     /// 1. A pack of that kind failed its upload: the waiter uploads it again
     ///    on its own thread, after the end of the scope (an upload is work,
     ///    and a clock that a test moves must not wait for it).
-    /// 2. The stall: `Store::progress` did not change for
+    /// 2. The lease is lost (`Core::lost`): the put gives `LeaseLost`.
+    /// 3. The stall: `Store::progress` did not change for
     ///    [`Tuning::slot_stall`]. The put gives `Busy(slot_stall)`. An upload
     ///    of any writer of the store is progress. The stop flag is not read
     ///    (D-04): this wait waits for uploads that end by themselves, as
     ///    `flush` does.
-    /// 3. The hand-back of the calling thread (see [`crate::HandBack`]) has
+    /// 4. The hand-back of the calling thread (see [`crate::HandBack`]) has
     ///    passed: the put gives `Busy(hand-back)`. The stall comes first, so
     ///    a tie goes to the stall.
     ///
     /// Each exit with `Busy` adds 1 to `busy.slot_wait`. Else the turn waits
-    /// one slice of the time to the earlier end. The real time of the slice
-    /// is at most the wake cap of the writer ([`Writer::slot_wake`]).
+    /// one slice of the time to the earlier end, unless `Flight::events`
+    /// changed since the turn read it (in the same hold of the lock as the
+    /// checks, so an event between a check and the wait is not lost). The
+    /// real time of the slice is at most the wake cap of the writer
+    /// ([`Writer::slot_wake`]).
     fn slot_turn<'s>(&'s self, w: &mut SlotWait, scope: &mut Option<SliceScope<'s>>, mut fl: MutexGuard<'_, Flight>, large: bool) -> Result<()> {
         // One read of the clock and of the progress for each turn: the
         // stall, the hand-back and the slice count from them. The first turn
@@ -2153,10 +2222,16 @@ impl Writer {
         let limit = self.store.t.slot_stall;
         let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
         let from = *w.yield_from.get_or_insert(now);
+        // The events that this turn has seen: read before the checks, in the
+        // same hold of `flight`.
+        let seen = fl.events;
         if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
             drop(fl);
             drop(scope.take());
             return self.upload(job);
+        }
+        if self.core.lost.load(Ordering::SeqCst) {
+            return Err(Error::LeaseLost);
         }
         if stall.observe(progress, now) {
             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
@@ -2174,7 +2249,9 @@ impl Writer {
             }
             left = left.min(end - now);
         }
-        drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
+        if fl.events == seen {
+            drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
+        }
         Ok(())
     }
 
@@ -2380,7 +2457,7 @@ impl Writer {
     /// Renews the lease, and answers the collector.
     pub fn renew(&self) -> Result<()> {
         let gc = self.store.gc_state()?.map(|(g, _)| g);
-        let mut held = lock(&self.held);
+        let mut held = self.held();
         self.sync(&mut held)?;
         {
             let mut st = self.state();
@@ -2398,7 +2475,7 @@ impl Writer {
     /// of the tag any more.
     pub fn hold(&self, tag: &str) -> Result<Commit> {
         let commit = self.store.tag(tag)?;
-        let mut held = lock(&self.held);
+        let mut held = self.held();
         self.sync(&mut held)?;
         held.lease.holds.push(commit.clone());
         self.swap(&mut held)?;
@@ -2547,7 +2624,7 @@ impl Writer {
     /// with no head). After a swap with an unknown result, the branch is
     /// read again first. The caller holds `listing`.
     fn head_list(&self) -> Result<Option<SnapName>> {
-        let mut held = lock(&self.held);
+        let mut held = self.held();
         self.sync(&mut held)?;
         Ok(match &held.place {
             Place::Branch(b) => b.head.as_ref().and_then(list_of),
@@ -2830,7 +2907,7 @@ impl Writer {
         let Some(done) = self.finish_pending()? else {
             return Ok(None);
         };
-        let mut held = lock(&self.held);
+        let mut held = self.held();
         let same = done.root == root && done.kind == kind && done.note == note;
         let this = same && held_key(&held) == key;
         let ended = self.sync(&mut held).and_then(|()| self.end_tag(&mut held));
@@ -2852,7 +2929,7 @@ impl Writer {
         // As for a commit: the delta before the swap that names the tag.
         self.write_delta();
         {
-            let mut held = lock(&self.held);
+            let mut held = self.held();
             self.sync(&mut held)?;
             held.lease.committing = Some((key.to_string(), commit.clone()));
             if let Err(e) = self.swap(&mut held) {
@@ -2862,7 +2939,7 @@ impl Writer {
             }
         }
         let made = self.store.create_tag(key, &commit);
-        let mut held = lock(&self.held);
+        let mut held = self.held();
         if let Err(e) = made {
             if matches!(e, Error::NameTaken) {
                 self.sync(&mut held)?;
@@ -2895,7 +2972,7 @@ impl Writer {
     /// the caller holds `tag` or owns the writer.
     fn finish_pending(&self) -> Result<Option<Commit>> {
         let (key, c) = {
-            let mut held = lock(&self.held);
+            let mut held = self.held();
             let Some(commit) = held.pending.clone() else {
                 return Ok(None);
             };
@@ -2912,7 +2989,7 @@ impl Writer {
             }
         };
         let made = self.store.create_tag(&key, &c);
-        let mut held = lock(&self.held);
+        let mut held = self.held();
         match made {
             Ok(()) => {
                 held.pending = None;
@@ -2993,7 +3070,7 @@ impl Writer {
         let (cut, fresh) = self.prepare(&root)?;
         let _listing = lock(&self.listing);
         {
-            let mut held = lock(&self.held);
+            let mut held = self.held();
             if let Some(h) = self.landed_before(&mut held, root, kind, note, cover)? {
                 drop(held);
                 drop(self.published(cut));
@@ -3023,7 +3100,7 @@ impl Writer {
         // D11: the packs are durable and the list object is there; the delta
         // comes before the swap that names the commit.
         self.write_delta();
-        let mut held = lock(&self.held);
+        let mut held = self.held();
         if let Some(h) = self.landed_before(&mut held, root, kind, note, cover)? {
             drop(held);
             drop(self.published(cut));
@@ -3125,9 +3202,9 @@ impl Writer {
         // first.
         self.uploads.stop();
         if self.finish_pending()?.is_some() {
-            lock(&self.held).lease.committing = None;
+            self.held().lease.committing = None;
         }
-        let mut held = lock(&self.held);
+        let mut held = self.held();
         self.sync(&mut held)?;
         let (space, new) = match &held.place {
             Place::Lease => (Space::Lease, Vec::new()),
@@ -3164,6 +3241,17 @@ impl Writer {
 }
 
 impl Core {
+    /// Adds 1 to `Flight::events` under the `flight` lock, and wakes each put
+    /// that waits for a slot, after the lock is let go. The caller holds no
+    /// lock of the writer that comes after `flight` in the lock order (the
+    /// thread list of `uploads`, `held`, `state`): this takes `flight`.
+    fn wake_slot_waiters(&self) {
+        let mut fl = lock(&self.flight);
+        fl.events = fl.events.wrapping_add(1);
+        drop(fl);
+        self.slot.notify_all();
+    }
+
     /// The pack whose write ended that the index of places of this writer
     /// names for `id`, for the sibling lookup of another writer
     /// ([`Siblings`]). The index has an entry only for a pack whose write
@@ -3247,6 +3335,7 @@ impl Core {
             // waiter that sees the new count under the lock also sees the
             // pack list as this end left it.
             self.store.progress.fetch_add(1, Ordering::Release);
+            fl.events = fl.events.wrapping_add(1);
             unwound.counted.set(true);
         }
         self.slot.notify_all();
