@@ -1,0 +1,32 @@
+# HEAD 04c365debcdd7f74306bf34ad05e97414a189c9a
+# changed vs 030a3894:
+#   crates/storage-engine/tests/upload_slots.rs
+   Compiling storage-engine v2.9.1 (/Users/alexanderfedin/projects/slicefs/crates/storage-engine)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.86s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+
+running 2 tests
+test sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress ... FAILED
+test sc1_case1_a_put_waits_through_ten_rounds_of_store_progress ... FAILED
+
+failures:
+
+---- sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress stdout ----
+
+thread 'sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress' (88453571) panicked at crates/storage-engine/tests/upload_slots.rs:421:5:
+case 1: the put gave Err(Busy(10s)) at 10s; it must give Busy(60s) at the stall limit
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- sc1_case1_a_put_waits_through_ten_rounds_of_store_progress stdout ----
+
+thread 'sc1_case1_a_put_waits_through_ten_rounds_of_store_progress' (88453576) panicked at crates/storage-engine/tests/upload_slots.rs:394:13:
+case 1: the put gave Err(Busy(10s)) at 10s (round 1) while writer B ended an upload every 59s
+
+
+failures:
+    sc1_case1_a_put_gives_busy_at_exactly_the_stall_limit_with_no_progress
+    sc1_case1_a_put_waits_through_ten_rounds_of_store_progress
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
