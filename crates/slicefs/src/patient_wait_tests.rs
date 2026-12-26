@@ -1525,7 +1525,7 @@ impl SlowBackend {
     /// the clock, for the failure text of an event wait.
     fn state(&self) -> String {
         let names = self.held_by.lock().unwrap().clone();
-        format!("held writes: {} {names:?}; {}", self.held(), self.clock.describe())
+        format!("hold {}; held writes: {} {names:?}; {}", self.hold.load(Ordering::SeqCst), self.held(), self.clock.describe())
     }
 
     fn before_write(&self) {
@@ -2279,13 +2279,16 @@ fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
     // The held writes and the clock waits when the reply came (for the
     // failure text).
     let mut at_reply = String::new();
-    m.manual.advance_until(STEP, 4 * LIMIT, || {
+    let state = || format!("progress {}; busy {:?}; failed {}; {}", fs.content().progress(), fs.busy_counters().snapshot(), fs.content().is_failed(), m.slow.state());
+    for _ in 0..(4 * LIMIT).as_secs() {
         got = got.take().or_else(|| reply.try_recv().ok());
-        if got.is_some() && at_reply.is_empty() {
-            at_reply = format!("progress {}; {}", fs.content().progress(), m.slow.state());
+        if got.is_some() {
+            at_reply = state();
+            break;
         }
-        got.is_some()
-    });
+        m.manual.advance(STEP);
+    }
+    assert!(got.is_some(), "the parked write did not reply in {:?}: {}", 4 * LIMIT, state());
     m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
     m.manual.advance_until(STEP, LIMIT, || park.is_empty());
     let drained = park.close_and_drain(LIMIT);
