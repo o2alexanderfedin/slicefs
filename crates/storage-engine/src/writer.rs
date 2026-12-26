@@ -3272,6 +3272,10 @@ impl Writer {
         if seed.is_none() && now != base {
             // Only this writer moves the head while its lease is live, and
             // `listing` orders its commits: another head is another writer.
+            // The lease is lost, as at each other exit with `LeaseLost`: the
+            // drop of `held` (after the lock is let go, D-06) sets
+            // `Core::lost` and wakes the puts that wait for a slot.
+            held.lost = true;
             return Err(Error::LeaseLost);
         }
         let mark = self.store.random()?;

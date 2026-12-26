@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 use storage::mem_shared::MemShared;
-use storage::{ErrorKind, PackName, SharedPacks, StoreError};
+use storage::{ErrorKind, PackName, SharedPacks, Space, StoreError, Values};
 use storage_engine::{BusySnapshot, Clock, Error, HandBack, InScope, ManualClock, ObjectId, Put, SlotWait, Store, Tuning, Writer};
 
 /// The default stall limit of the slot wait (`mount.stall_limit`, 60 s).
@@ -148,6 +148,13 @@ struct Gate {
     /// When set, the next write on an upload thread of a writer
     /// (`slicefs-upload`) panics (see `panic_next_upload`).
     panic_upload: bool,
+    /// The next snapshot write (`snap_write`, for example the pack list of
+    /// a commit) is held (see `hold_next_snap`).
+    snap_arm: bool,
+    /// A snapshot write is held now.
+    snap_held: bool,
+    /// The held snapshot write may go on (see `release_snap`).
+    snap_go: bool,
 }
 
 /// A backend that holds the next `n` pack writes after `hold_next(n)`, on any
@@ -224,6 +231,22 @@ impl Turnstile {
     fn panic_next_upload(&self) {
         self.lock().panic_upload = true;
     }
+
+    /// Holds the next snapshot write that arrives.
+    fn hold_next_snap(&self) {
+        self.lock().snap_arm = true;
+    }
+
+    /// Waits until a snapshot write is held.
+    fn wait_snap_held(&self) {
+        until(&|| "no snapshot write is held".to_string(), || self.lock().snap_held);
+    }
+
+    /// The held snapshot write goes on.
+    fn release_snap(&self) {
+        self.lock().snap_go = true;
+        self.cv.notify_all();
+    }
 }
 
 impl SharedPacks for Turnstile {
@@ -272,12 +295,24 @@ impl SharedPacks for Turnstile {
         self.m.read(name, off, buf)
     }
     fn remove(&self, names: &[PackName]) -> storage::Result<()> {
-        self.m.remove(names)
+        SharedPacks::remove(&*self.m, names)
     }
     fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
         self.m.each(f)
     }
     fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+        let mut g = self.lock();
+        if g.snap_arm && !g.open {
+            g.snap_arm = false;
+            g.snap_held = true;
+            self.cv.notify_all();
+            while !g.snap_go && !g.open {
+                g = self.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+            }
+            g.snap_held = false;
+            g.snap_go = false;
+        }
+        drop(g);
         self.m.snap_write(name, from)
     }
     fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
@@ -288,6 +323,62 @@ impl SharedPacks for Turnstile {
     }
     fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
         self.m.snap_remove(names)
+    }
+}
+
+/// The values of the store (`MemShared`), with a seam to forge the record of
+/// a branch. It keeps the last record that a swap wrote in `Space::Branch`.
+/// When armed with a record, the next swap in `Space::Branch` writes that
+/// record (not the new one) and gives an `Io` error: the writer does not
+/// know the result of its swap, and it reads the record again at its next
+/// call (`Held::unsure`).
+struct Forge {
+    m: Arc<MemShared>,
+    last: Mutex<Option<Vec<u8>>>,
+    armed: Mutex<Option<Vec<u8>>>,
+}
+
+impl Forge {
+    fn new(m: &Arc<MemShared>) -> Arc<Forge> {
+        Arc::new(Forge { m: m.clone(), last: Mutex::default(), armed: Mutex::default() })
+    }
+
+    /// The last record that a swap wrote in `Space::Branch`.
+    fn last_branch_record(&self) -> Vec<u8> {
+        self.last.lock().unwrap().clone().expect("no branch record was written")
+    }
+
+    /// The next swap in `Space::Branch` writes `record` and gives an error.
+    fn arm(&self, record: Vec<u8>) {
+        *self.armed.lock().unwrap() = Some(record);
+    }
+}
+
+impl Values for Forge {
+    fn get(&self, space: Space, key: &str) -> storage::Result<Option<(Vec<u8>, storage::Version)>> {
+        self.m.get(space, key)
+    }
+    fn swap(&self, space: Space, key: &str, expected: Option<&storage::Version>, new: &[u8]) -> storage::Result<storage::Version> {
+        if space == Space::Branch
+            && let Some(record) = self.armed.lock().unwrap().take()
+        {
+            self.m.swap(space, key, expected, &record)?;
+            return Err(StoreError::with(ErrorKind::Io, "swap", "the forge rig wrote another record"));
+        }
+        let v = self.m.swap(space, key, expected, new)?;
+        if space == Space::Branch {
+            *self.last.lock().unwrap() = Some(new.to_vec());
+        }
+        Ok(v)
+    }
+    fn remove(&self, space: Space, key: &str) -> storage::Result<()> {
+        Values::remove(&*self.m, space, key)
+    }
+    fn remove_if(&self, space: Space, key: &str, version: &storage::Version) -> storage::Result<()> {
+        self.m.remove_if(space, key, version)
+    }
+    fn list(&self, space: Space, prefix: &str, after: Option<&str>, limit: usize) -> storage::Result<Vec<(String, u64)>> {
+        self.m.list(space, prefix, after, limit)
     }
 }
 
@@ -336,8 +427,19 @@ impl Two {
     /// [`Two::new`] with the `whole` switch of the [`Spy`] (see `Spy::whole`).
     fn with_spy(t: Tuning, whole: bool) -> Two {
         let m = Arc::new(MemShared::new());
-        let gate = Turnstile::new(&m);
-        let mut s = Store::new(gate.clone(), m.clone(), std::env::temp_dir());
+        Two::with_parts(t, whole, &m, m.clone())
+    }
+
+    /// [`Two::with_spy`] with the values of the store in a [`Forge`].
+    fn with_forge(t: Tuning, whole: bool) -> (Two, Arc<Forge>) {
+        let m = Arc::new(MemShared::new());
+        let forge = Forge::new(&m);
+        (Two::with_parts(t, whole, &m, forge.clone()), forge)
+    }
+
+    fn with_parts(t: Tuning, whole: bool, m: &Arc<MemShared>, values: Arc<dyn Values>) -> Two {
+        let gate = Turnstile::new(m);
+        let mut s = Store::new(gate.clone(), values, std::env::temp_dir());
         s.t = t;
         let manual = ManualClock::new();
         let spy = Spy::new(manual.clone(), whole);
@@ -814,6 +916,54 @@ fn eng02_a_lost_lease_seen_by_another_call_wakes_the_waiter() {
 }
 
 // ── ENG-02: the close flag and the event count (Plan 70-05) ──────────────────
+
+/// IN-03 of the Phase 70 review: a commit that finds another head under
+/// the lease of its writer gives `LeaseLost`, and it wakes a put that waits
+/// for a slot, as each other exit at a lost lease does (D-06). The rig is
+/// the one of the notify tests, so only the notify can end the wait in time.
+///
+/// The commit C of writer A reads the head (commit two) and is held in the
+/// write of its pack list. Then the slots of A fill, and P waits. A renewal
+/// of A writes the record of commit one (its lease, an older head) and
+/// gets an error, so A does not know the result. C then reads the record
+/// again, finds the older head, and gives `LeaseLost`.
+#[test]
+fn eng02_a_commit_that_finds_another_head_wakes_the_waiter() {
+    let _dog = watchdog("eng02_a_commit_that_finds_another_head_wakes_the_waiter", DOG);
+    let (mut r, forge) = Two::with_forge(Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: Duration::from_secs(3600), ..Tuning::default() }, true);
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    let one = r.a.put(&noise(70, OBJECT)).unwrap();
+    r.a.commit(one, 0, b"one").unwrap();
+    let first = forge.last_branch_record();
+    let two = r.a.put(&noise(71, OBJECT)).unwrap();
+    r.a.commit(two, 0, b"two").unwrap();
+    let three = r.a.put(&noise(72, OBJECT)).unwrap();
+    r.gate.hold_next_snap();
+    let (tx, committed) = mpsc::channel();
+    let a = r.a.clone();
+    let c = std::thread::Builder::new().name("commit".to_string()).spawn(move || tx.send(a.commit(three, 0, b"three")).ok()).unwrap();
+    r.gate.wait_snap_held();
+    r.fill_a();
+    let p = r.put_a(&noise(73, OBJECT));
+    r.wait_turn(&p, true);
+    let t = r.manual.now();
+    forge.arm(first);
+    let renewed = r.a.renew();
+    assert!(matches!(renewed, Err(Error::Store(ref e)) if e.kind == ErrorKind::Io), "the renewal gave {renewed:?}");
+    assert!(p.now().is_none(), "the put ended before the commit");
+    r.gate.release_snap();
+    // real time: watchdog: the bound of the result of the commit on its own thread
+    let got = committed.recv_timeout(EVENT).expect("the commit did not return");
+    assert!(matches!(got, Err(Error::LeaseLost)), "the commit gave {got:?}");
+    let Some((got, at)) = p.wait() else {
+        panic!("the waiting put did not end at the lost lease that the commit found: no notify woke it (its slice lasts an hour)");
+    };
+    assert!(matches!(got, Err(Error::LeaseLost)), "the put gave {got:?} at {at:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    r.gate.open();
+    r.fillers_done();
+    c.join().unwrap();
+}
 
 /// D-07: the close flag wakes the waiting put by its notify (the rig of
 /// `notify_rig`: with no notify it sleeps for an hour). The put ends with
