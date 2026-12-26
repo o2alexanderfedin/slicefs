@@ -1,0 +1,241 @@
+# Plan 70-02 mutation check (owner rule 2026-12-25)
+
+Each row: the tree under crates/ is clean; one break is applied; the named
+test runs alone (--exact); the output is below; the file is restored with
+git checkout. "RESULT Mn: red" is written only when the build worked, exactly
+one test ran, that test is FAILED with a panic, and the exit is not 0.
+Harness: a script in the session scratchpad (not in the repo).
+Base: e8b01590
+
+## M1: the Drop of HandBack does not restore the value before -> stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them (-p storage-engine --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/stall.rs b/crates/storage-engine/src/stall.rs
+index 53f26d3a..e12294d3 100644
+--- a/crates/storage-engine/src/stall.rs
++++ b/crates/storage-engine/src/stall.rs
+@@ -149,7 +149,7 @@ impl HandBack {
+ 
+ impl Drop for HandBack {
+     fn drop(&mut self) {
+-        HAND_BACK.with(|c| c.set(self.before));
++        let _ = self.before;
+     }
+ }
+ 
+```
+
+Run: cargo test -p storage-engine --lib -- --exact stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them (exit 101)
+
+```
+test stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them ... FAILED
+thread 'stall::tests::hand_back_scopes_nest_and_restore_the_value_before_them' (89197829) panicked at crates/storage-engine/src/stall.rs:275:17:
+  left: Some(1s)
+ right: None
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 160 filtered out; finished in 0.00s
+     Running unittests src/lib.rs (target/debug/deps/storage_engine-18336a3ecde6ace9)
+error: test failed, to rerun pass `-p storage-engine --lib`
+```
+
+RESULT M1: red
+
+## M2: retry_or_park runs first() outside the scope -> retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park (-p slicefs --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 76738ec7..8d696ad8 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -856,7 +856,6 @@ pub fn retry_or_park<R: Retry>(
+     clear_store_busy();
+     // The first attempt has the hand-back of the park, as each parked one.
+     let r = {
+-        let _hand_back = storage_engine::HandBack::enter(park.slot_yield());
+         first()
+     };
+     if !(r.is_eio() && take_store_busy()) {
+```
+
+Run: cargo test -p slicefs --lib -- --exact retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park (exit 101)
+
+```
+test retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park ... FAILED
+thread 'retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park' (89201528) panicked at crates/slicefs/src/retry.rs:1711:9:
+  left: [None]
+ right: [Some(3s)]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 813 filtered out; finished in 0.40s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M2: red
+
+## M3: Req::attempt runs the attempt outside the scope -> retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park (-p slicefs --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 76738ec7..9882c0e6 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -762,7 +762,6 @@ impl<R: Retry> Parked for Req<R> {
+     fn attempt(&mut self) -> Step {
+         clear_store_busy();
+         let r = {
+-            let _hand_back = storage_engine::HandBack::enter(self.slot_yield);
+             (self.attempt)()
+         };
+         if r.is_eio() && take_store_busy() {
+```
+
+Run: cargo test -p slicefs --lib -- --exact retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park (exit 101)
+
+```
+test retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park ... FAILED
+thread 'retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park' (89204648) panicked at crates/slicefs/src/retry.rs:1712:9:
+  left: [None, None]
+ right: [Some(3s), Some(3s)]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 813 filtered out; finished in 0.41s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M3: red
+
+## M4: with_limits sets None -> retry::tests::a_park_has_the_hand_back_of_a_mount_by_default (-p slicefs --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/retry.rs b/crates/slicefs/src/retry.rs
+index 76738ec7..061d3037 100644
+--- a/crates/slicefs/src/retry.rs
++++ b/crates/slicefs/src/retry.rs
+@@ -299,7 +299,7 @@ impl RetryPark {
+         let _ = ready.recv();
+         #[cfg(loom)]
+         drop(ready);
+-        Ok(RetryPark { shared, thread: Mutex::new(Some(h)), slot_yield: Some(SLOT_YIELD) })
++        Ok(RetryPark { shared, thread: Mutex::new(Some(h)), slot_yield: None })
+     }
+ 
+     /// The hand-back that each attempt of a request of this park gives to the
+```
+
+Run: cargo test -p slicefs --lib -- --exact retry::tests::a_park_has_the_hand_back_of_a_mount_by_default (exit 101)
+
+```
+test retry::tests::a_park_has_the_hand_back_of_a_mount_by_default ... FAILED
+thread 'retry::tests::a_park_has_the_hand_back_of_a_mount_by_default' (89206994) panicked at crates/slicefs/src/retry.rs:1664:9:
+  left: None
+ right: Some(10s)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 813 filtered out; finished in 0.46s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M4: red
+
+## M5: the hand-back exit does not add 1 to busy.slot_wait -> eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 89f4c53f..a42fd136 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -1985,7 +1985,6 @@ impl Writer {
+                     let y = HandBack::current();
+                     if let (Some(y), Some(yield_end)) = (y, back.end(now, y)) {
+                         if yield_end <= end && now >= yield_end {
+-                            self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+                             self.slot_yields.fetch_add(1, Ordering::Relaxed);
+                             return Err(Error::Busy(y));
+                         }
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back (exit 101)
+
+```
+test eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back ... FAILED
+thread 'eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back' (89209774) panicked at crates/storage-engine/tests/upload_slots.rs:735:5:
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }
+ right: BusySnapshot { slot_wait: 1, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.01s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M5: red
+
+## M6: the hand-back exit does not add 1 to slot_yields -> eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 89f4c53f..d78ae9e1 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -1986,7 +1986,6 @@ impl Writer {
+                     if let (Some(y), Some(yield_end)) = (y, back.end(now, y)) {
+                         if yield_end <= end && now >= yield_end {
+                             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+-                            self.slot_yields.fetch_add(1, Ordering::Relaxed);
+                             return Err(Error::Busy(y));
+                         }
+                         left = left.min(yield_end.saturating_sub(now));
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back (exit 101)
+
+```
+test eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back ... FAILED
+thread 'eng03_a_put_in_a_hand_back_scope_gives_busy_at_exactly_the_hand_back' (89212120) panicked at crates/storage-engine/tests/upload_slots.rs:734:5:
+  left: 0
+ right: 1
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.01s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M6: red
+
+## M7: the wait reads HandBack::current().or(Some(Duration::from_secs(5))) (a thread with no hand-back hands back) -> eng03_a_scope_of_none_inside_a_scope_has_no_hand_back (-p storage-engine --test upload_slots)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index 89f4c53f..f9fbaaa2 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -1982,7 +1982,7 @@ impl Writer {
+                     // A caller with a park gets the busy result at the end
+                     // of its hand-back, when that end is not after the end of
+                     // the wait (D-10). Its park then tries again.
+-                    let y = HandBack::current();
++                    let y = HandBack::current().or(Some(Duration::from_secs(5)));
+                     if let (Some(y), Some(yield_end)) = (y, back.end(now, y)) {
+                         if yield_end <= end && now >= yield_end {
+                             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+```
+
+Run: cargo test -p storage-engine --test upload_slots -- --exact eng03_a_scope_of_none_inside_a_scope_has_no_hand_back (exit 101)
+
+```
+test eng03_a_scope_of_none_inside_a_scope_has_no_hand_back ... FAILED
+thread 'eng03_a_scope_of_none_inside_a_scope_has_no_hand_back' (89212712) panicked at crates/storage-engine/tests/upload_slots.rs:55:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out; finished in 5.01s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-67c2cc2cb4fe9f86)
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+```
+
+RESULT M7: red
+
