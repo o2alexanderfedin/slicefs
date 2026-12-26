@@ -142,3 +142,54 @@ M24 extra runs: with the same break, the test binary ran 8 more times. All
 8 were red with the error "the chunk store waited 10 s for a free upload
 slot of a pack" in the assert text of the test. The break was undone with
 git checkout after the runs; the tree under crates/ was clean.
+
+## Note before the M23 row below
+
+The release e2e changed after the first M23 row (commit 70476ed2: its
+event at 59 s no longer waits for the release). M23 ran again on the base
+71883767, with the same break; the row below is that run.
+
+## M23: (again, on the final base) a hand-back of 10 s for every caller of the front (ChunkStore::with_writer enters HandBack::enter(Some(10 s)), against D-10) -> the release e2e and the flusher step
+
+Break (git diff):
+
+```diff
+diff --git a/crates/chunk-store/src/engine.rs b/crates/chunk-store/src/engine.rs
+index c5758d15..3af2ca3d 100644
+--- a/crates/chunk-store/src/engine.rs
++++ b/crates/chunk-store/src/engine.rs
+@@ -498,6 +498,7 @@ impl ChunkStore {
+             Engine::Read(_) => return Err(Error::Io(io::Error::other("the chunk store is open read-only"))),
+             Engine::HashOnly(_) => return Err(Error::Io(io::Error::other(HASH_ONLY))),
+         };
++        let _every_caller = storage_engine::HandBack::enter(Some(std::time::Duration::from_secs(10)));
+         let held = unlock(slot.read());
+         let w = held.as_ref().ok_or_else(|| Error::Io(io::Error::other("the chunk store is closed")))?;
+         f(w).map_err(|e| self.fail(e))
+```
+
+Run: cargo test -p slicefs --lib -- --exact patient_wait_tests::e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end (exit 101)
+
+```
+test patient_wait_tests::e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end ... FAILED
+thread 'patient_wait_tests::e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end' (91962686) panicked at crates/slicefs/src/patient_wait_tests.rs:2352:5:
+assertion `left == right` failed: the release gave Err(5) after 10s: with no park it gets no hand-back and waits while uploads end
+  left: Err(5)
+ right: Ok(())
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 817 filtered out; finished in 0.63s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+Run: cargo test -p slicefs-cli --test upload_slot_waits -- --exact a_flusher_step_waits_for_a_slot_while_uploads_end (exit 101)
+
+```
+test a_flusher_step_waits_for_a_slot_while_uploads_end ... FAILED
+thread 'a_flusher_step_waits_for_a_slot_while_uploads_end' (91964726) panicked at crates/slicefs-cli/tests/upload_slot_waits.rs:296:5:
+assertion `left == right` failed: the step was busy after 10s: with no park it gets no hand-back and waits while uploads end: PassStats { steps: 1, published: 0, drops: 0, skips: 0, errors: 0, busy: 1 }
+  left: (1, 1)
+ right: (0, 0)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.27s
+error: test failed, to rerun pass `-p slicefs-cli --test upload_slot_waits`
+```
+
+RESULT M23: red
