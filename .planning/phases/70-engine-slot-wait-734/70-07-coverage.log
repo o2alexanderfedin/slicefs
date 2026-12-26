@@ -1,0 +1,27 @@
+# 70-07 coverage gate (2026-12-26T13:55:58Z)
+$ git push -u origin gsd/phase-70-slot-wait  (branch push only; no PR, no merge)
+$ git ls-remote --heads origin gsd/phase-70-slot-wait
+356b73743a60959bfe90a6475de81abcf7ce03fa	refs/heads/gsd/phase-70-slot-wait
+$ gh workflow run safety.yml --ref gsd/phase-70-slot-wait
+run id: 51957478210
+{"createdAt":"2026-12-26T13:55:46Z","databaseId":51957478210,"event":"workflow_dispatch","headSha":"356b73743a60959bfe90a6475de81abcf7ce03fa","status":"in_progress"}
+
+# bounded wait: gh run view 51957478210 --json status every 30 s, steps of at most 150 s; total about 11 min
+$ gh run view 51957478210 --json status,conclusion,headSha,jobs
+status=completed conclusion=success headSha=356b73743a60959bfe90a6475de81abcf7ce03fa updatedAt=2026-12-26T14:06:43Z
+job kani success id=160642985485
+job clippy-macos success id=160642985601
+job coverage success id=160642985695
+job tsan success id=160642985702
+job deadlock success id=160642985743
+job model success id=160642985745
+job clippy-linux success id=160642985786
+job miri success id=160642985828
+tested head = 356b73743a60959bfe90a6475de81abcf7ce03fa (local HEAD at dispatch; equal to headSha)
+$ gh run view 51957478210 --log --job 160642985695 | grep COVERAGE
+COVERAGE tests workspace=95.44 chunk-store=95.13 metadata=96.17 object-core=95.77 pools=99.21 prolly=97.69 slicefs=94.64 slicefs-cli=94.19 slicefs-traits=100.00 storage=97.88 storage-cli=90.27 storage-engine=96.21 storage-s3=91.77 fuse_callbacks=83.96
+COVERAGE floor=95.00 result=ok
+COVERAGE merged workspace=95.45 fuse_callbacks=84.04
+
+difference to develop (95.48 at the time of the plan): tests workspace 95.44 - 95.48 = -0.04 points; above the floor 95.00 by 0.44 points
+scripts/safety/coverage-floor.txt: not changed (git diff --quiet 030a3894 exit 0)
