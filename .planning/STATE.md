@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 70
 current_phase_name: "Engine slot wait (#734)"
 status: planning
-stopped_at: Phase 69 complete, ready to plan Phase 70
-last_updated: "2026-12-25T23:38:54.343Z"
+stopped_at: Completed 70-01-PLAN.md
+last_updated: "2026-12-26T02:44:26.054Z"
 last_activity: 2026-12-25
 last_activity_desc: Phase 69 complete, transitioned to Phase 70
-state_head: 39e45f1ecdb4b55f078861793d866d925a227270
+state_head: 6dfd5d14bc4bd8c4f37340c2b6faad3934f288c6
 progress:
   total_phases: 7
   completed_phases: 1
-  total_plans: 15
-  completed_plans: 15
+  total_plans: 22
+  completed_plans: 16
   percent: 14
 ---
 
@@ -150,6 +150,7 @@ Last activity: 2026-12-25 — Phase 69 complete, transitioned to Phase 70
 | Phase 69 P04 | 38min | 3 tasks | 6 files |
 | Phase 69 P05 | 51min | 3 tasks | 8 files |
 | Phase 69 P06 | 105min | 3 tasks | 9 files |
+| Phase 70 P01 | 40min | 4 tasks | 9 files |
 
 ## Accumulated Context
 
@@ -328,6 +329,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 69]: 69-06: the mutation tally counts by plan log: 36 deterministic red rows (31 planned + 5 extra in 69-03) + 1 statistical (M32); the plan's sort -u count of 31 hides the duplicated IDs M17-M20
 - [Phase 69]: 69-06: a test script now sets a done flag while still tracked; advance_until waits for it, not JoinHandle::is_finished (cure of a Linux flake in w02_a_step_waiter_in_a_request_waits_through_five_rounds)
 - [Phase 69]: 69-06: WAIT-03 stays open (partial by decision, Phase 71); WAIT-01 and WAIT-02 are complete
+- [Phase 70]: 70-01: case-2 rig uses large_object_min 8 KiB (large_object_min below the default small_object_max 4 KiB is BadInput)
+- [Phase 70]: 70-01: the eight big-chunk file-writer test passes on the base, so it is an active guard (Plan 70-04, M24)
+- [Phase 70]: 70-01: the big-chunk e2e test uses the default pack size, so no ordinary pack upload blocks a request or park thread off the clock
 
 ### Pending Todos
 
@@ -422,8 +426,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-25T14:26:49.315Z
-Stopped at: Phase 69 complete, ready to plan Phase 70
+Last session: 2026-12-26T02:44:25.283Z
+Stopped at: Completed 70-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
