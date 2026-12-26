@@ -420,6 +420,9 @@ fn fill_to_the_cap(fs: &SliceFsFilesystem) {
             .collect();
         if let Err(e) = fs.content().put(&obj) {
             assert!(chunk_store::is_store_busy(&e), "put {i}: {e}");
+            // IN-04 of the Phase 70 review: the hand-back exit says how long
+            // the put waited.
+            assert!(e.to_string().contains("the chunk store waited 150 ms for a free upload slot of a pack"), "put {i}: {e}");
             return;
         }
         assert!(i < (PACK / 4096) as u64 + 8, "the store never met the cap");

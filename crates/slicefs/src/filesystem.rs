@@ -316,7 +316,7 @@ thread_local! {
 }
 
 /// Note that the store call that gave `e` ended on a busy store. The source
-/// (`chunk_store::timed_out`) already sets the busy mark on the thread that
+/// (`chunk_store::slot_busy`) already sets the busy mark on the thread that
 /// waited; this wrapper also marks a busy error that keeps its type. The
 /// caller still maps `e` to EIO, as every other store error. A caller that
 /// can wait (the retry of a write request, the flusher) clears the mark

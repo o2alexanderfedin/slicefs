@@ -447,6 +447,31 @@ fn sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads() {
     r.reads_back(&[data]);
 }
 
+/// IN-04 of the Phase 70 review: with no upload end, P gives the busy
+/// error at exactly the stall limit, and its text says that no pack upload
+/// of the store ended for that time.
+#[test]
+fn a_front_put_with_no_upload_end_gives_the_stall_text_at_the_stall_limit() {
+    let _dog = watchdog("a_front_put_with_no_upload_end_gives_the_stall_text_at_the_stall_limit", DOG);
+    let mut r = Fronts::case1();
+    r.fill_a();
+    let p = r.put_a(&noise(15, OBJECT));
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - Duration::from_secs(1));
+    if let Some((got, at)) = p.now() {
+        panic!("the front put gave {got:?} at {at:?}, before the stall limit");
+    }
+    r.manual.advance(Duration::from_secs(1));
+    let Some((got, at)) = p.wait() else {
+        panic!("the front put did not return at the stall limit");
+    };
+    let e = got.expect_err("the front put gave Ok with no upload end");
+    assert!(chunk_store::is_store_busy(&e), "{e}");
+    assert!(e.to_string().contains("no pack upload of the store ended for 60 s"), "{e}");
+    assert_eq!(at, start + LIMIT, "the busy error came at {at:?}");
+    r.reads_back(&[]);
+}
+
 /// SC3: the lease of front A renews at each `renew_every` (15 s) while P
 /// waits through three stall periods (180 s) in which front B ends an upload
 /// every 59 s. Each of the 12 renewals is Ok, and P gives Ok when the holds

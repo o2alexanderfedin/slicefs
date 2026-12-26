@@ -226,7 +226,7 @@ pub fn map_err(e: storage_engine::Error) -> Error {
         E::Corrupt(what) => Error::Corrupt(what),
         E::Missing(id) => Error::Missing(id),
         E::LeaseLost => Error::Io(io::Error::other(LOST)),
-        E::Busy(wait) => crate::timed_out("a free upload slot of a pack", wait),
+        E::Busy(wait) => crate::slot_busy(wait),
         E::BranchBusy => Error::Io(io::Error::other("another live writer has this branch")),
         E::NameTaken => Error::Io(io::Error::other("the name is taken, or was used before")),
         E::CollectorBusy => Error::Io(io::Error::other("another collector runs")),
@@ -1094,6 +1094,33 @@ mod tests {
 
     const KIB: usize = 1 << 10;
     const MIB: usize = 1 << 20;
+
+    /// IN-04 of the Phase 70 review: the text of a busy put tells the two
+    /// exits of the slot wait. The stall exit says that no upload ended for
+    /// the stall limit (the put may have waited longer); the hand-back exit
+    /// (the thread is in a hand-back scope of that time) says how long the
+    /// put waited. A stall exit inside a scope with another hand-back keeps
+    /// the stall text. Each one is a busy error.
+    #[test]
+    fn the_busy_text_tells_the_stall_from_the_hand_back() {
+        use storage_engine::{Error as E, HandBack};
+        let text = |e: &Error| {
+            assert!(crate::is_store_busy(e), "not a busy error: {e}");
+            e.to_string()
+        };
+        let stall = text(&map_err(E::Busy(Duration::from_secs(60))));
+        assert!(stall.contains("no pack upload of the store ended for 60 s"), "{stall}");
+        assert!(!stall.contains("waited"), "{stall}");
+        let (hand, stall_in_scope) = {
+            let _scope = HandBack::enter(Some(Duration::from_secs(10)));
+            (text(&map_err(E::Busy(Duration::from_secs(10)))), text(&map_err(E::Busy(Duration::from_secs(60)))))
+        };
+        assert!(hand.contains("the chunk store waited 10 s for a free upload slot of a pack"), "{hand}");
+        assert!(stall_in_scope.contains("no pack upload of the store ended for 60 s"), "{stall_in_scope}");
+        let short = text(&map_err(E::Busy(Duration::from_millis(150))));
+        assert!(short.contains("ended for 150 ms"), "{short}");
+        crate::take_store_busy();
+    }
 
     /// A real-time watchdog: the process aborts when the test has not dropped
     /// the returned sender after `limit`, so a hang fails CI and does not
