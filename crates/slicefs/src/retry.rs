@@ -221,10 +221,19 @@ impl Shared {
     }
 }
 
+/// The hand-back of a put that waits for a free upload slot in a request
+/// with a park (owner decision 2026-12-23, mount only): after it the put
+/// gives the busy result, and the request goes to the park. It is not a
+/// config key.
+pub const SLOT_YIELD: Duration = Duration::from_secs(10);
+
 /// The park of the requests that wait for a busy store, and its thread.
 pub struct RetryPark {
     shared: Arc<Shared>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The hand-back of the slot wait of each attempt (see
+    /// [`RetryPark::slot_yield`]).
+    slot_yield: Option<Duration>,
 }
 
 impl RetryPark {
@@ -288,7 +297,22 @@ impl RetryPark {
         let _ = ready.recv();
         #[cfg(loom)]
         drop(ready);
-        Ok(RetryPark { shared, thread: Mutex::new(Some(h)) })
+        Ok(RetryPark { shared, thread: Mutex::new(Some(h)), slot_yield: Some(SLOT_YIELD) })
+    }
+
+    /// The hand-back that each attempt of a request of this park gives to the
+    /// slot wait of the engine (`storage_engine::HandBack`): the first
+    /// attempt in [`retry_or_park`] and each parked attempt. A park has
+    /// [`SLOT_YIELD`] unless a test changed it.
+    pub fn slot_yield(&self) -> Option<Duration> {
+        self.slot_yield
+    }
+
+    /// This park with the hand-back `y` (for tests).
+    #[doc(hidden)]
+    pub fn with_slot_yield(mut self, y: Option<Duration>) -> RetryPark {
+        self.slot_yield = y;
+        self
     }
 
     /// Wait until the park has room for `weight` bytes, with the state locked.
@@ -717,6 +741,8 @@ struct Req<R: Retry> {
     parked_at: Duration,
     /// The attempts on the retry thread that ended busy.
     busy: u32,
+    /// The hand-back of the park: each attempt runs in its scope.
+    slot_yield: Option<Duration>,
 }
 
 impl<R: Retry> Req<R> {
@@ -733,7 +759,10 @@ impl<R: Retry> Req<R> {
 impl<R: Retry> Parked for Req<R> {
     fn attempt(&mut self) -> Step {
         clear_store_busy();
-        let r = (self.attempt)();
+        let r = {
+            let _hand_back = storage_engine::HandBack::enter(self.slot_yield);
+            (self.attempt)()
+        };
         if r.is_eio() && take_store_busy() {
             self.busy += 1;
             self.fs.count_store_busy_retry();
@@ -808,6 +837,7 @@ pub fn retry_or_park<R: Retry>(
             clock: Arc::clone(&clock),
             parked_at: clock.now(),
             busy: 0,
+            slot_yield: park.slot_yield(),
         };
         Item::new(Box::new(req), Some(wait))
     };
@@ -822,7 +852,11 @@ pub fn retry_or_park<R: Retry>(
     let (make_retry, done) = parts.take().expect("not built when the park does not take it");
     let mut wait = wait.take().expect("not built when the park does not take it");
     clear_store_busy();
-    let r = first();
+    // The first attempt has the hand-back of the park, as each parked one.
+    let r = {
+        let _hand_back = storage_engine::HandBack::enter(park.slot_yield());
+        first()
+    };
     if !(r.is_eio() && take_store_busy()) {
         done(r);
         return;

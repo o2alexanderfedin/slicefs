@@ -27,7 +27,7 @@ use crate::filesystem::{mark_store_busy_for_test, SliceFsFilesystem};
 use crate::handlers::{busy_retrying, handle_write_retrying, EmptyResult, WriteResult};
 use crate::pool::{self, Progress};
 use crate::request::RequestScope;
-use crate::retry::{retry_or_park, RetryPark, PAUSE_MAX, PAUSE_MIN};
+use crate::retry::{retry_or_park, RetryPark, PAUSE_MAX, PAUSE_MIN, SLOT_YIELD};
 
 /// The no-progress limit of every wait: the default `mount.stall_limit`.
 const LIMIT: Duration = crate::config::STALL_LIMIT_DEFAULT;
@@ -1769,10 +1769,15 @@ impl Drop for Helpers {
     }
 }
 
+/// The short hand-back of the rig threads that put to fill the store: a put
+/// that waits for a slot gives the busy result after it.
+const RIG_HAND_BACK: Duration = Duration::from_millis(150);
+
 /// Put small objects until a put meets the busy store (the open pack is
 /// full and both upload slots wait): the next put of a request then needs a
-/// slot too. The put that meets it waits the slot wait on the clock.
+/// slot too. The put that meets it waits `RIG_HAND_BACK` on the clock.
 fn fill_open_pack(fs: &SliceFsFilesystem, seed: u64) {
+    let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
     for i in 0u64..64 {
         if let Err(e) = fs.content().put(&seeded(seed * 1_000_003 + i, 4 << 10)) {
             assert!(chunk_store::is_store_busy(&e), "put {i}: {e}");
@@ -2272,6 +2277,100 @@ fn e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end(
     let content = m.read_back("released");
     assert_eq!(r, Ok(()), "the release gave {r:?} after {at:?}: with no park it gets no hand-back and waits while uploads end");
     assert!(at >= ROUND, "the release ended after {at:?}, before the first upload end");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// ENG-03 end to end, case 1 of `store_in` (a full pack of many objects): on
+/// a mount, both upload slots wait in the slow backend and the open pack is
+/// full. A write runs through `retry_or_park` with the park of the mount,
+/// whose hand-back is `SLOT_YIELD`. Its first attempt hands back at 10 s:
+/// `retry_or_park` returns with no reply, and the request thread is free.
+/// At 59 s the held uploads end; a parked attempt waits in the engine and
+/// takes a slot that this end frees (the disk stays free until the write
+/// replied, so no upload of the parked attempt waits in the hold off the
+/// clock). One more held upload ends at 118 s, and the disk is free at
+/// 150 s. The write completes, and a new mount reads the file back.
+#[test]
+fn e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+    let (ino, fh) = fs.test_create(1, "handed", 0o644, 0, 0, 0).unwrap();
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let data = seeded(9, CHUNK);
+    let attempt = move |fs: &SliceFsFilesystem, data: &[u8]| {
+        let admit = fs.throttle_write();
+        let _op = fs.gate_shared();
+        crate::handlers::handle_write_admitted(fs, fh, 0, data, 0, admit)
+    };
+    let replied = Arc::new(AtomicBool::new(false));
+    let (done, reply) = {
+        let (tx, rx) = channel();
+        let (clock, replied) = (fs.clock(), Arc::clone(&replied));
+        (
+            move |r: WriteResult| {
+                tx.send((r, clock.now())).unwrap_or(());
+                replied.store(true, Ordering::SeqCst);
+            },
+            rx,
+        )
+    };
+    let yields = fs.content().slot_yields();
+    let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let t0 = m.manual.now();
+    let first_end: Box<dyn FnOnce() + Send> = {
+        let (slow, replied) = (Arc::clone(&m.slow), Arc::clone(&replied));
+        Box::new(move || {
+            slow.hold(false);
+            rt::until("the parked write replied after the held uploads ended", || replied.load(Ordering::SeqCst));
+            slow.hold(true);
+            rt::until("the helpers fill both upload slots again", || slow.held() >= 2);
+        })
+    };
+    let second_end: Box<dyn FnOnce() + Send> = {
+        let (slow, fs) = (Arc::clone(&m.slow), Arc::clone(&fs));
+        Box::new(move || end_one_upload(&slow, &fs))
+    };
+    let mut helpers = helpers;
+    let script = script_on(
+        &m.manual,
+        vec![(t0 + ROUND, first_end), (t0 + 2 * ROUND, second_end), (t0 + FREE_AT, Box::new(move || helpers.free()))],
+    );
+    let (fs2, d2) = (Arc::clone(&fs), data.clone());
+    m.manual.drive(STEP, LIMIT, || {
+        retry_or_park(&fs, &park, "write", ino, data.len(), || attempt(&fs, &data), move || Box::new(move || attempt(&fs2, &d2)), done);
+    });
+    let handed = m.manual.now() - t0;
+    let parked = reply.try_recv().is_err();
+    let yielded = fs.content().slot_yields() - yields;
+    let counted = fs.busy_counters().snapshot().slot_wait - slot_waits;
+    let mut got = None;
+    m.manual.advance_until(STEP, 4 * LIMIT, || {
+        got = got.take().or_else(|| reply.try_recv().ok());
+        got.is_some()
+    });
+    m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
+    m.manual.advance_until(STEP, LIMIT, || park.is_empty());
+    let drained = park.close_and_drain(LIMIT);
+    let slot_yield = park.slot_yield();
+    drop(park);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("handed");
+    let (r, at) = got.unwrap();
+    assert_eq!(slot_yield, Some(SLOT_YIELD), "the park of a mount has the hand-back SLOT_YIELD");
+    assert!(handed >= SLOT_YIELD && handed <= SLOT_YIELD + STEP, "the first attempt returned at {handed:?}: the hand-back is at {SLOT_YIELD:?}");
+    assert!(parked, "the first attempt replied: it must hand back and park");
+    assert_eq!(yielded, 1, "one put handed back when retry_or_park returned");
+    assert!(counted >= 1, "the hand-back did not count on busy.slot_wait");
+    assert!(matches!(r, WriteResult::Ok(n) if n as usize == CHUNK), "the parked write got {r:?} at {at:?}");
+    assert!(at >= t0 + ROUND, "the parked write completed at {at:?}, before the first upload end");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert_eq!(released, Ok(()), "the release");
     assert!(committed, "the unmount commits");
     assert!(content == data, "a new mount reads the file back");
 }

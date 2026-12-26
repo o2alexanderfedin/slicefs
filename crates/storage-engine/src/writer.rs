@@ -33,6 +33,7 @@ use crate::reader::{Decode, Gaps, Places, Reader, read_located_into};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::snap_make::{self, Built, GetMany};
 use crate::store_index::{DeltaLog, IndexCfg, Opened, Probe, StoreIndex};
+use crate::stall::HandBack;
 use crate::store::{Refs, Siblings, SliceScope, Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
@@ -260,6 +261,24 @@ impl Take<'static> {
     }
 }
 
+/// The hand-back of one put that waits for a free upload slot (see
+/// [`crate::HandBack`]): it counts from the first wait turn of the put, and
+/// stays across the turns and across a re-upload of a failed pack that the
+/// wait runs.
+#[derive(Default)]
+struct HandBackEnd {
+    from: Option<Duration>,
+}
+
+impl HandBackEnd {
+    /// The end of the hand-back `y` of the calling thread (`None`: no
+    /// hand-back), from the first call (the first wait turn) of this put.
+    fn end(&mut self, now: Duration, y: Option<Duration>) -> Option<Duration> {
+        let from = *self.from.get_or_insert(now);
+        y.map(|y| from.saturating_add(y))
+    }
+}
+
 /// A writer.
 pub struct Writer {
     store: Store,
@@ -291,6 +310,8 @@ pub struct Writer {
     slot_backpressure: AtomicBool,
     /// The turns in which a put waited for a free upload slot.
     slot_waits: AtomicU64,
+    /// The puts that handed back in the slot wait (see [`crate::HandBack`]).
+    slot_yields: AtomicU64,
     held: Mutex<Held>,
     /// The journal lock of a branch writer (see [`crate::BranchLog`]). Row 1 of
     /// the liveness proof holds only while a live lease keeps its flock, so the
@@ -1137,6 +1158,7 @@ impl Writer {
             uploads,
             slot_backpressure: AtomicBool::new(false),
             slot_waits: AtomicU64::new(0),
+            slot_yields: AtomicU64::new(0),
             held: Mutex::new(Held {
                 lease,
                 place,
@@ -1297,6 +1319,13 @@ impl Writer {
     /// (for tests and counts).
     pub fn slot_waits(&self) -> u64 {
         self.slot_waits.load(Ordering::Relaxed)
+    }
+
+    /// The puts of this writer that handed back in the wait for a free
+    /// upload slot (see [`crate::HandBack`]), for tests.
+    #[doc(hidden)]
+    pub fn slot_yields(&self) -> u64 {
+        self.slot_yields.load(Ordering::Relaxed)
     }
 
     /// Reads the number of upload threads of this writer that live now
@@ -1903,6 +1932,8 @@ impl Writer {
         // The end of the wait for a slot, on the store clock: a put does not
         // wait for more than `slot_wait` in all.
         let mut deadline: Option<Duration> = None;
+        // The hand-back of the calling thread counts from the same first turn.
+        let mut back = HandBackEnd::default();
         // The wait for a slot, from its first turn to its end (see
         // `SliceScope`); `wait_slot` ends it before an upload.
         let mut waiting: Option<SliceScope<'_>> = None;
@@ -1947,7 +1978,19 @@ impl Writer {
                     // from it.
                     let now = self.store.clock.now();
                     let end = *deadline.get_or_insert_with(|| now.saturating_add(t.slot_wait));
-                    let left = end.saturating_sub(now);
+                    let mut left = end.saturating_sub(now);
+                    // A caller with a park gets the busy result at the end
+                    // of its hand-back, when that end is not after the end of
+                    // the wait (D-10). Its park then tries again.
+                    let y = HandBack::current();
+                    if let (Some(y), Some(yield_end)) = (y, back.end(now, y)) {
+                        if yield_end <= end && now >= yield_end {
+                            self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+                            self.slot_yields.fetch_add(1, Ordering::Relaxed);
+                            return Err(Error::Busy(y));
+                        }
+                        left = left.min(yield_end.saturating_sub(now));
+                    }
                     if left.is_zero() {
                         self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
                         return Err(Error::Busy(t.slot_wait));

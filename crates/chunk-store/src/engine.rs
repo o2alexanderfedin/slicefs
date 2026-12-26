@@ -811,6 +811,14 @@ impl ChunkStore {
         self.with_writer(|w| Ok(w.base_lookup().map(storage_engine::dedup::BaseLookup::counts))).ok().flatten()
     }
 
+    /// The puts of the writer that handed back in the wait for a free upload
+    /// slot (see `storage_engine::HandBack`), for tests. 0 for a front with
+    /// no writer (read-only, hash-only, closed).
+    #[doc(hidden)]
+    pub fn slot_yields(&self) -> u64 {
+        self.with_writer(|w| Ok(w.slot_yields())).unwrap_or(0)
+    }
+
     /// Renews the lease of the writer, or the hold of a reader. Call it at a
     /// fixed time. A lost lease is an error, and stops all later writes.
     pub fn renew(&self) -> Result<()> {
