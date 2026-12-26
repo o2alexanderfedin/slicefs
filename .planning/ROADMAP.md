@@ -295,7 +295,7 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 - [x] **Phase 67: Evidence, counters and red tests** - every source of EIO or `Busy` on the write path counts itself; one S7 run on current code names each cause (#170) (completed 2026-12-24)
 - [x] **Phase 68: Stall primitive and progress sources** - one no-progress detector, one store-wide progress count, `stall_limit` in `Config`, a stop flag (completed 2026-12-24)
 - [x] **Phase 69: Patient waiters in the mount** - step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (#655, #422 wait cases) (completed 2026-12-25)
-- [ ] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit
+- [x] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit (completed 2026-12-26)
 - [ ] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss
 - [ ] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
 - [ ] **Phase 73: Close #170 and docs** - S7 and a slow disk give no EIO; `docs/user/limits.md` says what a wait is and how to leave a stuck store
@@ -376,7 +376,7 @@ Plans:
   2. A waiting put wakes when an upload ends, when an upload fails, when the lease is lost and at `close()`. Each wake-up is tested by its event, with no advance of the clock (ENG-02).
   3. While a put waits, the lease is renewed, `close()` returns, and another thread can take the global `WINDOW` lock (ENG-02).
   4. With the mount's 10 s `slot_yield`, a waiting request goes to the retry queue, its thread is free, and the call does not fail: it finishes when a slot is free. A put on the engine alone, with the engine default, has no hand-back (ENG-03).
-**Plans**: 7/7 plans executed
+**Plans**: 7/7 plans complete
 
 Plans:
 - [x] 70-01-PLAN.md — Wave 0: the criterion tests of SC1-SC4, red on the phase base (logs saved, committed ignored), and the guards

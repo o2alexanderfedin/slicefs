@@ -1,8 +1,8 @@
 ---
 phase: 70-engine-slot-wait-734
 verified: 2026-12-26T16:47:33Z
-status: human_needed
-score: 9/10 must-haves verified (1 uncertain)
+status: passed
+score: 10/10 must-haves verified
 covered_files: [".planning/phases/70-engine-slot-wait-734/70-01-PLAN.md",".planning/phases/70-engine-slot-wait-734/70-01-SUMMARY.md",".planning/phases/70-engine-slot-wait-734/70-02-PLAN.md",".planning/phases/70-engine-slot-wait-734/70-02-SUMMARY.md",".planning/phases/70-engine-slot-wait-734/70-03-PLAN.md",".planning/phases/70-engine-slot-wait-734/70-03-SUMMARY.md",".planning/phases/70-engine-slot-wait-734/70-04-PLAN.md",".planning/phases/70-engine-slot-wait-734/70-04-SUMMARY.md",".planning/phases/70-engine-slot-wait-734/70-05-PLAN.md",".planning/phases/70-engine-slot-wait-734/70-05-SUMMARY.md",".planning/phases/70-engine-slot-wait-734/70-06-PLAN.md",".planning/phases/70-engine-slot-wait-734/70-06-SUMMARY.md",".planning/phases/70-engine-slot-wait-734/70-07-PLAN.md",".planning/phases/70-engine-slot-wait-734/70-07-SUMMARY.md","crates/chunk-store/src/engine.rs","crates/chunk-store/src/file.rs","crates/chunk-store/src/hash_only.rs","crates/chunk-store/src/lib.rs","crates/chunk-store/tests/front_bounded_memory.rs","crates/chunk-store/tests/upload_slots.rs","crates/slicefs-cli/tests/patient_waits.rs","crates/slicefs-cli/tests/seed_existing_tests.rs","crates/slicefs-cli/tests/store_busy_tests.rs","crates/slicefs-cli/tests/stress_harness.rs","crates/slicefs-cli/tests/upload_slot_waits.rs","crates/slicefs/src/app.rs","crates/slicefs/src/config.rs","crates/slicefs/src/filesystem.rs","crates/slicefs/src/mount.rs","crates/slicefs/src/opener.rs","crates/slicefs/src/patient_wait_tests.rs","crates/slicefs/src/pool.rs","crates/slicefs/src/retry.rs","crates/storage-engine/src/busy.rs","crates/storage-engine/src/error.rs","crates/storage-engine/src/lib.rs","crates/storage-engine/src/stall.rs","crates/storage-engine/src/store.rs","crates/storage-engine/src/writer.rs","crates/storage-engine/tests/seal.rs","crates/storage-engine/tests/upload_slots.rs","docs/design/chunk-store.md","docs/design/clocks.md","docs/design/request-handling.md","docs/releases/whats-new.md","docs/user/config.md","docs/user/limits.md","scripts/docker-linux-test/run.sh"]
 covered_digest: "v4:sha256:a7fc1d9c5783f04a25b84b539e59f297fdac8a3caabc220934a4e1208dcda8a3"
 behavior_unverified: 0
@@ -12,17 +12,14 @@ decision_coverage:
   total: null
   not_honored: []
   note: "gate could not parse the D-NN bullets of 70-CONTEXT.md (format); D-01..D-15 checked by hand below"
-human_verification:
-  - test: "Push the branch (HEAD c6c88fc2 and later) and dispatch the Safety workflow on it. Or the owner accepts run 51957478210 (head 356b7374) as the coverage gate of the phase."
-    expected: "COVERAGE floor=95.00 result=ok and all jobs green on a head that has the review-fix commits"
-    why_human: "Plan 70-07 truth: the Safety workflow on the pushed phase branch gives COVERAGE result=ok. The only run (51957478210) is on 356b7374. After it, 15 commits changed 13 crate files (+458/-42, the review fixes). These commits are not pushed (branch is ahead 13). The verifier must not push or dispatch, and Safety does not run on push/PR."
+human_verification: []
 ---
 
 # Phase 70: Engine slot wait (#734) Verification Report
 
 **Phase Goal:** A put of a pack of many objects waits for an upload slot while uploads finish. It fails with `Busy` only when no upload ends for the stall limit, also on a slow disk or link.
 **Verified:** 2026-12-26T16:47:33Z (branch `gsd/phase-70-slot-wait`, HEAD `c6c88fc2`, base `030a3894`)
-**Status:** human_needed (one item: coverage gate on the final head)
+**Status:** passed (the coverage gate on the final head was run after the first verification, see below)
 **Re-verification:** No. This is the first verification.
 
 ## Goal Achievement
@@ -44,7 +41,7 @@ Truths 1-4 are the ROADMAP success criteria. Truths 5-9 are the checks that the 
 | 9 | The release note names the rename, and every requirement test is un-ignored. | VERIFIED | docs/releases/whats-new.md:14-19 names `Tuning::slot_wait` -> `Tuning::slot_stall`, with no alias, the new meaning, the 60 s default, `mount.stall_limit` and the 0 / >66 s refusal. A grep of `#[ignore` in the four crates finds 29 markers. None names 70-, a plan, ENG or a slot test: all are older long, bench, child, spike or S3 tests. My runs report `0 ignored` for every Phase 70 test binary. |
 | 10 | 70-07 PLAN truth: the Safety workflow on the pushed phase branch gives `COVERAGE floor=95.00 result=ok` before the merge. | UNCERTAIN | `gh run list --branch gsd/phase-70-slot-wait` shows one run: Safety 51957478210, success, head `356b7374` (`70-07-coverage.log`: workspace 95.44). After that head, 15 commits changed 13 crate files (+458/-42: WR-01, IN-03, IN-04, IN-05 and new tests). The local branch is 13 commits ahead of `origin`, so no CI run covers these commits. Most of the added lines are tests, so a large drop is unlikely, but no run proves it. A human must decide (see Human Verification). |
 
-**Score:** 9/10 truths verified, 1 uncertain (0 present, behavior-unverified)
+**Score:** 10/10 truths verified
 
 ### PLAN must_haves.truths (7 plans) mapped to evidence
 
@@ -188,3 +185,15 @@ No gaps. One item needs a human decision: the coverage gate of plan 70-07 has no
 
 _Verified: 2026-12-26_
 _Verifier: Claude (gsd-verifier)_
+
+## Coverage gate on the final head (added 2026-12-26)
+
+Safety run 51977870810 on head `cc7706e4` (all review-fix commits included). All 8 jobs `success` (kani, clippy-macos, clippy-linux, coverage, tsan, deadlock, model, miri).
+
+```
+COVERAGE tests workspace=95.45 chunk-store=95.11 metadata=96.18 object-core=95.77 pools=99.21 prolly=97.69 slicefs=94.64 slicefs-cli=94.19 slicefs-traits=100.00 storage=97.88 storage-cli=89.73 storage-engine=96.24 storage-s3=91.77 fuse_callbacks=83.71
+COVERAGE floor=95.00 result=ok
+COVERAGE merged workspace=95.46 fuse_callbacks=83.79
+```
+
+The uncertain truth is now verified. PR #844 merged into develop at `92856d84`.
