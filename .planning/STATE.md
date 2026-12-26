@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 70
 current_phase_name: "Engine slot wait (#734)"
 status: planning
-stopped_at: Completed 70-03-PLAN.md
-last_updated: "2026-12-26T05:50:40.184Z"
+stopped_at: Completed 70-04-PLAN.md
+last_updated: "2026-12-26T07:51:50.448Z"
 last_activity: 2026-12-25
 last_activity_desc: Phase 69 complete, transitioned to Phase 70
-state_head: 43501d832b2959bc99c84663bf6455291509f0e2
+state_head: 4183e9743d2c8dddc0199d80ad5bad226c7fa051
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 22
-  completed_plans: 18
+  completed_plans: 19
   percent: 14
 ---
 
@@ -153,6 +153,7 @@ Last activity: 2026-12-25 — Phase 69 complete, transitioned to Phase 70
 | Phase 70 P01 | 40min | 4 tasks | 9 files |
 | Phase 70 P02 | 61min | 4 tasks | 12 files |
 | Phase 70 P03 | 97min | 4 tasks | 12 files |
+| Phase 70 P04 | 300min | 3 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -340,6 +341,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 70]: 70-03: the slot turn sets the start of the stall and the hand-back at the top of the first turn, before the claim step
 - [Phase 70]: 70-03: a flush slot wait counts one turn in Writer::slot_waits (a test count), so a guard can see the flush at its wait
 - [Phase 70]: 70-03: the long-seed rig sets slot_stall above the virtual time of its hooks; its clock jumps are not the time of its real uploads
+- [Phase 70]: 70-04: Tuning::slot_wait removed (O1 variant A); M23 applied in ChunkStore::with_writer so it reaches every front write; the big-chunk e2e helpers have no hand-back
+- [Phase 70]: 70-04: ENG-01 marked complete; ENG-03 left open for the owner: its case-2 e2e test has an open flake (deferred-items D70-04-1)
 
 ### Pending Todos
 
@@ -434,8 +437,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-26T05:50:39.452Z
-Stopped at: Completed 70-03-PLAN.md
+Last session: 2026-12-26T07:51:49.753Z
+Stopped at: Completed 70-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

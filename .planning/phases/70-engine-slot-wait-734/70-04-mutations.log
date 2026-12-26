@@ -7,7 +7,7 @@ restored with git checkout. "RESULT Mn: red" is written only when the
 build worked, and for each named test exactly one test ran, it FAILED, and
 the exit is not 0.
 Harness: a script in the session scratchpad (not in the repo).
-Base: 8dd54b65 (each row below). The history note ran on a9fba9a4.
+Base: 8dd54b65 for the first M23 row and the M24 row; 71883767 for the last M23 row. The history note ran on a9fba9a4.
 
 M23 is applied in ChunkStore::with_writer, not only in ChunkStore::put:
 every write of the front (put, put_chunks, put_kind) goes through it, so
