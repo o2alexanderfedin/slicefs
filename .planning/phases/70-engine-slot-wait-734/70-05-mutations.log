@@ -492,3 +492,105 @@ exit: 101
 RESULT M34: red
 # restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
 
+## M36: the turn does not read core.lost (run against the mount) -> patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount
+# base: 76295b9b
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..7329f6ea 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2250,9 +2250,7 @@ impl Writer {
+             drop(scope.take());
+             return self.upload(job);
+         }
+-        if self.core.lost.load(Ordering::SeqCst) {
+-            return Err(Error::LeaseLost);
+-        }
++        // M36: no check of core.lost
+         if self.core.closing.load(Ordering::SeqCst) {
+             return Err(Error::Stopped);
+         }
+$ cargo test -p slicefs --lib -- --exact patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount
+
+
+
+
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 02s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+01a2b1e2-50d5-71aa-86ab-8d9b0bf32834
+test patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount ... FAILED
+
+failures:
+
+---- patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount stdout ----
+01a2b1e2-50c5-7b71-999b-94748e437624 base
+lease of branch <host> lost: another writer took it; new writes fail with EIO; unmount this mount
+[10:25:39.078][FUSE] content store error: chunk store I/O: the chunk store waited 60 s for a free upload slot of a pack
+
+thread 'patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount' (93281521) panicked at crates/slicefs/src/patient_wait_tests.rs:2641:13:
+the release did not end when the mount saw the lost lease at 15s (9 steps after the take-over at 6s); it ended with Some((Err(5), 61.1s))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 820 filtered out; finished in 10.33s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit: 101
+RESULT M36: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
+## M37: the turn does not read core.closing (run against the mount) -> patient_wait_tests::e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data_reads_back
+# base: 76295b9b
+diff --git a/crates/storage-engine/src/writer.rs b/crates/storage-engine/src/writer.rs
+index ea3e788b..767f7969 100644
+--- a/crates/storage-engine/src/writer.rs
++++ b/crates/storage-engine/src/writer.rs
+@@ -2253,9 +2253,7 @@ impl Writer {
+         if self.core.lost.load(Ordering::SeqCst) {
+             return Err(Error::LeaseLost);
+         }
+-        if self.core.closing.load(Ordering::SeqCst) {
+-            return Err(Error::Stopped);
+-        }
++        // M37: no check of core.closing
+         if stall.observe(progress, now) {
+             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+             return Err(Error::Busy(limit));
+$ cargo test -p slicefs --lib -- --exact patient_wait_tests::e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data_reads_back
+
+
+
+
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 10s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-faa52536230ffeb2)
+
+running 1 test
+01a2b1e3-949c-7e2f-86e4-18edc02cb6e6
+test patient_wait_tests::e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data_reads_back ... FAILED
+
+failures:
+
+---- patient_wait_tests::e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data_reads_back stdout ----
+01a2b1e3-948b-7461-9381-4021ca4972bc base
+
+thread 'patient_wait_tests::e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data_reads_back' (93294027) panicked at crates/slicefs/src/patient_wait_tests.rs:2703:19:
+the put did not end at close() of the front: clock at 1s; not settled: []; loops: [lease-renew (thread lease-renew) waits for 2s; slicefs-flusher (thread slicefs-flusher) waits for 1.1s]; sleeps: []; slice waits: [lease-renew until 2s; slicefs-flusher until 1.1s; the put of the test until 61s]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data_reads_back
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 820 filtered out; finished in 10.23s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit: 101
+RESULT M37: red
+# restored: git checkout -- crates/storage-engine/src/writer.rs; git status --short -- crates: ''
+
