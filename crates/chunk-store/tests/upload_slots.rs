@@ -410,7 +410,6 @@ impl Drop for Fronts {
 /// no busy error; when the holds end, P gives Ok and reads back. On the base:
 /// the error of the busy mark at 10 s.
 #[test]
-#[ignore = "red until 70-04: ENG-01 front"]
 fn sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads() {
     let _dog = watchdog("sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads", DOG);
     let mut r = Fronts::case1();
@@ -441,7 +440,6 @@ fn sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads() {
 /// every 59 s. Each of the 12 renewals is Ok, and P gives Ok when the holds
 /// end. On the base: P fails at 10 s.
 #[test]
-#[ignore = "red until 70-04: ENG-02 renew"]
 fn sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods() {
     let _dog = watchdog("sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods", DOG);
     let mut r = Fronts::case1();

@@ -251,7 +251,6 @@ fn end_script(r: &Rig, done: &AtomicBool, script: thread::ScopedJoinHandle<'_, (
 /// no busy result, at or after 150 s, and the file reads back. On the base:
 /// a busy step at 10 s.
 #[test]
-#[ignore = "red until 70-04: ENG-01 flusher"]
 fn a_flusher_step_waits_for_a_slot_while_uploads_end() {
     use slicefs_cli::flusher;
     let _dog = watchdog();
@@ -271,12 +270,14 @@ fn a_flusher_step_waits_for_a_slot_while_uploads_end() {
     }
     let stop = AtomicBool::new(false);
     let done = AtomicBool::new(false);
-    let (st, stats, at) = thread::scope(|s| {
+    let (st, stats, at, yielded) = thread::scope(|s| {
         let helpers = slow_disk(&r, s, &stop);
         // The helpers stop and the disk is freed also when an assert below fails.
         let _end = FreeDisk(&r, &stop);
         // The put that fills the pack waits for a slot on the clock.
         r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
+        // No thread of this rig has a hand-back scope.
+        let yields = r.fs.content().slot_yields();
         let start = r.manual.now();
         let script = upload_ends(&r, s, helpers, &stop, &done);
         let (st, stats) = r.manual.drive(STEP, LIMIT, || {
@@ -286,13 +287,15 @@ fn a_flusher_step_waits_for_a_slot_while_uploads_end() {
             (st, r.fs.test_flusher_stats())
         });
         let at = r.manual.now() - start;
+        let yielded = r.fs.content().slot_yields() - yields;
         end_script(&r, &done, script);
-        (st, stats, at)
+        (st, stats, at, yielded)
     });
     assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
     assert_eq!((st.errors, stats.errors), (0, 0), "the step failed after {at:?}: {st:?}");
     assert_eq!((st.busy, stats.busy), (0, 0), "the step was busy after {at:?}: with no park it gets no hand-back and waits while uploads end: {st:?}");
     assert!(st.published > 0, "the step did not store its data after {at:?}: {st:?}");
+    assert_eq!(yielded, 0, "a put handed back while the step waited: a flusher step has no park");
     assert!(at >= FREE_AT, "the step ended after {at:?}, before the disk was free at {FREE_AT:?}");
     // The file is as written, with the patch.
     let mut want = base;
@@ -312,7 +315,6 @@ fn a_flusher_step_waits_for_a_slot_while_uploads_end() {
 /// 150 s, and the busy mark of its thread is clear. On the base: `Err` at
 /// 10 s.
 #[test]
-#[ignore = "red until 70-04: ENG-01 commit"]
 fn a_commit_waits_for_a_slot_while_uploads_end() {
     let _dog = watchdog();
     // The ordinary open pack is at its object count when `fill_to_the_cap`
@@ -322,12 +324,14 @@ fn a_commit_waits_for_a_slot_while_uploads_end() {
     create(&r.fs, "dirty", 0);
     let stop = AtomicBool::new(false);
     let done = AtomicBool::new(false);
-    let (res, busy, at) = thread::scope(|s| {
+    let (res, busy, at, yielded) = thread::scope(|s| {
         let helpers = slow_disk(&r, s, &stop);
         let _end = FreeDisk(&r, &stop);
         r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
         // The last put of the fill set the mark on this thread.
         chunk_store::clear_store_busy();
+        // No thread of this rig has a hand-back scope.
+        let yields = r.fs.content().slot_yields();
         let start = r.manual.now();
         let script = upload_ends(&r, s, helpers, &stop, &done);
         let (res, busy) = r.manual.drive(STEP, LIMIT, || {
@@ -335,11 +339,13 @@ fn a_commit_waits_for_a_slot_while_uploads_end() {
             (res, chunk_store::take_store_busy())
         });
         let at = r.manual.now() - start;
+        let yielded = r.fs.content().slot_yields() - yields;
         end_script(&r, &done, script);
-        (res, busy, at)
+        (res, busy, at, yielded)
     });
     assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
     assert!(res.is_ok(), "the commit gave {res:?} after {at:?}: with no park it gets no hand-back and waits while uploads end");
     assert!(!busy, "the commit thread has the busy mark after {at:?}");
+    assert_eq!(yielded, 0, "a put handed back while the commit waited: a commit has no park");
     assert!(at >= FREE_AT, "the commit ended after {at:?}, before the disk was free at {FREE_AT:?}");
 }

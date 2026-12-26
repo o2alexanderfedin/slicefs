@@ -1736,6 +1736,19 @@ impl Helpers {
     /// [`Helpers::start`] with objects of `len` bytes (a large object fills
     /// the large slots).
     fn start_with(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, len: usize) -> Helpers {
+        Helpers::spawn(m, fs, len, Some(RIG_HAND_BACK))
+    }
+
+    /// [`Helpers::start_with`] with no hand-back: a put of a helper waits for
+    /// a slot by the rule of the engine. For large objects: their uploads
+    /// run in the background, so a helper does not wait in a held upload,
+    /// and a short hand-back would hand back at each step of the clock.
+    fn start_waiting(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, len: usize) -> Helpers {
+        Helpers::spawn(m, fs, len, None)
+    }
+
+    /// The helpers, each one in the hand-back scope `hand_back`.
+    fn spawn(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, len: usize, hand_back: Option<Duration>) -> Helpers {
         m.slow.event.store(true, Ordering::SeqCst);
         m.slow.hold(true);
         let stop = Arc::new(AtomicBool::new(false));
@@ -1743,8 +1756,8 @@ impl Helpers {
             .map(|h| {
                 let (fs, stop) = (Arc::clone(fs), Arc::clone(&stop));
                 std::thread::spawn(move || {
-                    // A put that finds no free slot gives up quickly.
-                    let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+                    // With `RIG_HAND_BACK`, a put that finds no free slot gives up quickly.
+                    let _hand_back = storage_engine::HandBack::enter(hand_back);
                     let mut n = 0u64;
                     while !stop.load(Ordering::SeqCst) {
                         // An error is a busy store: the loop looks at `stop` and goes on.
@@ -2177,7 +2190,6 @@ fn eng_script(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, t0: Duration, mut help
 /// the first attempt waits with no limit, off the clock, on the request
 /// thread, and is not parked.
 #[test]
-#[ignore = "red until 70-04: ENG-03 case 2"]
 fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
     // The default pack size: no ordinary pack fills in this test, so no
     // request or park thread uploads into the held backend (a wait off the
@@ -2191,8 +2203,9 @@ fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
     let fs = Arc::clone(&started.fs);
     let park = Arc::new(RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap());
     let (ino, fh) = fs.test_create(1, "big", 0o644, 0, 0, 0).unwrap();
-    // Large objects of the helpers fill both large slots.
-    let helpers = Helpers::start_with(&m, &fs, 16 << 10);
+    // Large objects of the helpers fill both large slots. The helpers have
+    // no hand-back, so only the first attempt can hand back.
+    let helpers = Helpers::start_waiting(&m, &fs, 16 << 10);
     let data = seeded(7, CHUNK);
     let attempt = move |fs: &SliceFsFilesystem, data: &[u8]| {
         let admit = fs.throttle_write();
@@ -2205,6 +2218,7 @@ fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
         (move |r: WriteResult| tx.send((r, clock.now())).unwrap_or(()), rx)
     };
     let retries = fs.store_busy_retries();
+    let yields = fs.content().slot_yields();
     let t0 = m.manual.now();
     let (back_tx, back) = channel();
     let (fs1, park1, d1, clock) = (Arc::clone(&fs), Arc::clone(&park), data.clone(), fs.clock());
@@ -2235,6 +2249,7 @@ fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
     let back_at = back_at.unwrap_or_else(|| panic!("the first attempt did not hand back at 10 s: it still waits at {:?}", m.manual.now() - t0));
     let parked = reply.try_recv().is_err();
     let met_busy = fs.store_busy_retries() > retries;
+    let yielded = fs.content().slot_yields() - yields;
     let mut got = None;
     m.manual.advance_until(STEP, 4 * LIMIT, || {
         got = got.take().or_else(|| reply.try_recv().ok());
@@ -2254,6 +2269,7 @@ fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
     assert!(handed >= HAND_BACK && handed <= HAND_BACK + STEP, "the first attempt returned at {handed:?}: the hand-back is at {HAND_BACK:?}");
     assert!(parked, "the first attempt replied: it must hand back and park");
     assert!(met_busy, "the first attempt did not meet a busy store: the test did not run the case");
+    assert_eq!(yielded, 1, "one put handed back when the first attempt returned");
     assert!(matches!(r, WriteResult::Ok(n) if n as usize == CHUNK), "the parked write got {r:?} at {at:?}");
     assert!(at >= t0 + ROUND, "the parked write completed at {at:?}, before the first upload end");
     assert_eq!(drained, Ok(()), "the park drained");
@@ -2264,12 +2280,14 @@ fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
 
 /// ENG-01 / D-10 end to end: a release on a mount has no park, so it gets no
 /// hand-back. Both upload slots wait in the slow backend and the open pack is
-/// full; the release of a dirty file must put. Held uploads end at 59 s and
-/// 118 s; the disk is free at 150 s. The release gives Ok at or after the
-/// first upload end (no error at 10 s), and a new mount reads the file back.
-/// On the base: an error at 10 s.
+/// full; the release of a dirty file must put. At 59 s the held uploads end;
+/// the put of the release takes a slot that this end frees and uploads its
+/// pack on the release thread, so the disk stays free until the release
+/// returned (a hold of that upload is a wait off the clock). One more held
+/// upload ends at 118 s, and the disk is free at 150 s. The release gives Ok
+/// at or after the first upload end (no error at 10 s), no put hands back,
+/// and a new mount reads the file back. On the base: an error at 10 s.
 #[test]
-#[ignore = "red until 70-04: ENG-01 release"]
 fn e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end() {
     let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
     let started = m.start();
@@ -2277,12 +2295,36 @@ fn e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end(
     let (ino, fh) = fs.test_create(1, "released", 0o644, 0, 0, 0).unwrap();
     let data = seeded(8, CHUNK);
     assert_eq!(fs.test_write(fh, 0, &data), Ok(CHUNK as u32));
-    let helpers = Helpers::start(&m, &fs);
+    let mut helpers = Helpers::start(&m, &fs);
     m.manual.drive(STEP, 2 * LIMIT, || fill_open_pack(&fs, 1));
     let t0 = m.manual.now();
-    let script = eng_script(&m, &fs, t0, helpers);
-    let r = m.manual.drive(STEP, 4 * LIMIT, || fs.test_release(ino, fh));
+    let released = Arc::new(AtomicBool::new(false));
+    let first_end: Box<dyn FnOnce() + Send> = {
+        let (slow, released) = (Arc::clone(&m.slow), Arc::clone(&released));
+        Box::new(move || {
+            slow.hold(false);
+            rt::until("the release returned after the held uploads ended", || released.load(Ordering::SeqCst));
+            slow.hold(true);
+            rt::until("the helpers fill both upload slots again", || slow.held() >= 2);
+        })
+    };
+    let second_end: Box<dyn FnOnce() + Send> = {
+        let (slow, fs) = (Arc::clone(&m.slow), Arc::clone(&fs));
+        Box::new(move || end_one_upload(&slow, &fs))
+    };
+    let script = script_on(
+        &m.manual,
+        vec![(t0 + ROUND, first_end), (t0 + 2 * ROUND, second_end), (t0 + FREE_AT, Box::new(move || helpers.free()))],
+    );
+    // The helpers wait in their held uploads: only the release can hand back.
+    let yields = fs.content().slot_yields();
+    let r = m.manual.drive(STEP, 4 * LIMIT, || {
+        let r = fs.test_release(ino, fh);
+        released.store(true, Ordering::SeqCst);
+        r
+    });
     let at = m.manual.now() - t0;
+    let yielded = fs.content().slot_yields() - yields;
     m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
     script.join();
     drop(fs);
@@ -2290,6 +2332,7 @@ fn e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end(
     let content = m.read_back("released");
     assert_eq!(r, Ok(()), "the release gave {r:?} after {at:?}: with no park it gets no hand-back and waits while uploads end");
     assert!(at >= ROUND, "the release ended after {at:?}, before the first upload end");
+    assert_eq!(yielded, 0, "a put handed back while the release waited: a release has no park");
     assert!(committed, "the unmount commits");
     assert!(content == data, "a new mount reads the file back");
 }
