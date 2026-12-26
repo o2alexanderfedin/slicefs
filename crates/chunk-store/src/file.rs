@@ -2541,6 +2541,44 @@ mod tests {
         }
     }
 
+    /// D70-06-2, the default tuning (background uploads): the large slots
+    /// are full, and a big-chunk cut waits before its copy. One held large
+    /// upload fails; its error is kept for the next put or flush of the
+    /// writer (#801). The cut takes the failed pack and uploads it again (no
+    /// hold is armed then), with no move of the clock. Its next try then
+    /// gives the kept error once, so this cut fails; it is not the busy
+    /// result. The pack is durable: each object of the held uploads reads
+    /// back, and a new cut of the same data stores the file.
+    #[test]
+    fn with_background_uploads_a_cut_that_uploads_a_failed_pack_again_gets_the_kept_error_once() {
+        let r = Big::new(storage_engine::Tuning { large_seals_in_flight: Some(2), ..storage_engine::Tuning::default() });
+        let filled = r.fill_large(2, 700);
+        let data = noise(BIG_FILE, 710);
+        let (mut cut, _) = r.cut("cut", data.clone(), None);
+        r.wait_on_clock("cut");
+        let t = r.manual().now();
+        r.gate.let_one(true);
+        let Some((got, at)) = cut.wait() else {
+            panic!("the cut did not end after the large upload failed ({})", r.manual().describe());
+        };
+        assert_eq!(at, t, "the clock moved");
+        let e = got.expect_err("the cut did not get the kept error of the failed upload");
+        assert!(!crate::is_store_busy(&e), "the cut gave the busy result {e:?}: it must give the kept error of the upload");
+        r.gate.open();
+        r.s.sync().unwrap();
+        for d in &filled {
+            assert!(r.s.read(&Blake3_256.id(d)).unwrap() == *d, "an object of a held upload reads back");
+        }
+        let (mut again, _) = r.cut("cut-again", data.clone(), None);
+        let Some((got, at)) = again.wait() else {
+            panic!("the second cut did not end ({})", r.manual().describe());
+        };
+        let key = got.unwrap_or_else(|e| panic!("the second cut gave {e:?} at {at:?}"));
+        r.s.sync().unwrap();
+        let mut rd = FileReader::open(&r.s, key).unwrap();
+        assert!(rd.read(&r.s, 0, data.len()).unwrap() == data, "the file reads back");
+    }
+
     /// ENG-02, D-08 (the pre-wait): while the large slots stay full, the cut
     /// copies its window only once. Here an ordinary upload of the writer
     /// ends first (an event that frees no large slot), and then one large
