@@ -62,6 +62,15 @@ mod rt {
         }
     }
 
+    /// [`until`] with `detail()` in the failure text (read at the failure).
+    pub(super) fn until_with(what: &str, detail: impl Fn() -> String, mut cond: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < EVENT, "no event: {what}: {}", detail());
+            std::thread::yield_now();
+        }
+    }
+
     /// `f`, and the real time that it took (printed by a test).
     pub(super) fn timed<T>(f: impl FnOnce() -> T) -> (T, Duration) {
         let start = Instant::now();
@@ -1490,6 +1499,8 @@ struct SlowBackend {
     changed: std::sync::Condvar,
     /// The pack writes that wait in the hold now.
     held: AtomicUsize,
+    /// The names of the threads of the held writes (for a failure text).
+    held_by: Mutex<Vec<String>>,
     /// While on, each pack write on the thread named [`COMMIT_THREAD`] waits
     /// on the clock (in sleeps of `STEP`) until it is off. The other threads
     /// do not see it: their uploads end while the commit stays in its upload.
@@ -1510,6 +1521,13 @@ impl SlowBackend {
         self.held.load(Ordering::SeqCst)
     }
 
+    /// The held writes (with the names of their threads) and the waits of
+    /// the clock, for the failure text of an event wait.
+    fn state(&self) -> String {
+        let names = self.held_by.lock().unwrap().clone();
+        format!("held writes: {} {names:?}; {}", self.held(), self.clock.describe())
+    }
+
     fn before_write(&self) {
         if self.commit_hold.load(Ordering::SeqCst) && std::thread::current().name() == Some(COMMIT_THREAD) {
             self.held.fetch_add(1, Ordering::SeqCst);
@@ -1522,6 +1540,8 @@ impl SlowBackend {
         if !self.hold.load(Ordering::SeqCst) {
             return;
         }
+        let name = std::thread::current().name().unwrap_or("unnamed").to_string();
+        self.held_by.lock().unwrap().push(name.clone());
         self.held.fetch_add(1, Ordering::SeqCst);
         if self.event.load(Ordering::SeqCst) {
             rt::wait_while(&self.lock, &self.changed, || self.hold.load(Ordering::SeqCst));
@@ -1531,6 +1551,10 @@ impl SlowBackend {
             }
         }
         self.held.fetch_sub(1, Ordering::SeqCst);
+        let mut by = self.held_by.lock().unwrap();
+        if let Some(i) = by.iter().position(|n| *n == name) {
+            by.remove(i);
+        }
     }
 }
 
@@ -1626,6 +1650,7 @@ fn slow_mount_on(config: crate::Config, tuning: storage_engine::Tuning) -> SlowM
         lock: Mutex::new(()),
         changed: std::sync::Condvar::new(),
         held: AtomicUsize::new(0),
+        held_by: Mutex::new(Vec::new()),
         commit_hold: AtomicBool::new(false),
     });
     let app = crate::App::builder(config).clock(manual.clone()).tuning(tuning).backend(Arc::new(Arc::clone(&slow))).build().unwrap();
@@ -1833,9 +1858,9 @@ fn slow_round(manual: &ManualClock, slow: &SlowBackend, fs: &SliceFsFilesystem, 
 fn end_held_uploads(slow: &SlowBackend, fs: &SliceFsFilesystem, seed: u64) {
     let before = fs.content().progress();
     slow.hold(false);
-    rt::until("a held upload ended", || fs.content().progress() != before);
+    rt::until_with("a held upload ended", || slow.state(), || fs.content().progress() != before);
     slow.hold(true);
-    rt::until("the helpers fill both upload slots again", || slow.held() >= 2);
+    rt::until_with("the helpers fill both upload slots again", || slow.state(), || slow.held() >= 2);
     fill_open_pack(fs, seed);
 }
 
@@ -2165,9 +2190,9 @@ const FIRST: &str = "the first attempt of the test";
 fn end_one_upload(slow: &SlowBackend, fs: &SliceFsFilesystem) {
     let before = fs.content().progress();
     slow.hold(false);
-    rt::until("a held upload ended", || fs.content().progress() != before);
+    rt::until_with("a held upload ended", || slow.state(), || fs.content().progress() != before);
     slow.hold(true);
-    rt::until("the helpers fill both upload slots again", || slow.held() >= 2);
+    rt::until_with("the helpers fill both upload slots again", || slow.state(), || slow.held() >= 2);
 }
 
 /// The script of the Phase 70 end-to-end tests, from `t0`: one held upload
