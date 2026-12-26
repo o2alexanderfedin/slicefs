@@ -674,11 +674,12 @@ fn sc2_a_waiting_put_wakes_at_an_upload_end_with_no_clock_move() {
 
 /// A guard: an upload failure wakes the waiting put; it takes the failed
 /// pack and uploads it again on its own thread (no hold is armed then), and
-/// then puts its object.
+/// then puts its object. The rig is the one of the notify tests (D-05), so
+/// only the notify of the failed upload can end the wait in time.
 #[test]
 fn sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again() {
     let _dog = watchdog("sc2_a_waiting_put_wakes_at_an_upload_failure_and_uploads_the_pack_again", DOG);
-    let mut r = Two::case1();
+    let mut r = notify_rig();
     r.fill_a();
     let data = noise(41, OBJECT);
     let p = r.put_a(&data);
