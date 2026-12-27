@@ -8681,6 +8681,41 @@ mod tests {
         }
     }
 
+    /// IN-05 of the #846 review, a second destroy (`shutdown` is public: a
+    /// program that embeds SliceFS can call it again). The first destroy
+    /// leaves the write log and keeps the lease. Then an append of the log
+    /// fails (the log has a hole), and in the second destroy the finalize
+    /// and the final commit fail too: no usable log and no commit stay, so
+    /// the drop must give the lease back. The destroy work resets the keep
+    /// of the first call at its start; without that reset the lease stays
+    /// with nothing to replay.
+    #[test]
+    fn a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back() {
+        let (fs, dir) = fs_with_write_log();
+        let base = vec![1u8; 64 << 10];
+        let (ino, fh) = fs.test_create(1, "f", 0o644, 0, 0, 0).unwrap();
+        assert_eq!(fs.test_write(fh, 0, &base), Ok(base.len() as u32));
+        fs.test_release(ino, fh).unwrap();
+        fs.meta().commit().unwrap();
+        let (fh, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+        assert_eq!(fs.test_write(fh, 0, &[9u8; 4096]), Ok(4096));
+        fs.test_fail_steps(1);
+        assert!(!fs.test_destroy(), "the first destroy leaves the write log");
+        let first = fs.final_failure().expect("the failure text of the first destroy");
+        assert!(first.contains(LEASE_STAYS), "the first destroy keeps the lease: {first}");
+        fs.meta().test_fail_next_log_append();
+        fs.meta().log_op(b"lost".to_vec());
+        fs.test_fail_steps(1);
+        fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
+        assert!(!fs.test_destroy(), "the second destroy fails too");
+        let text = fs.final_failure().expect("the failure text of the second destroy");
+        assert!(text.contains("the write log is not complete") && text.contains("the final commit failed too"), "{text}");
+        assert!(!text.contains(LEASE_STAYS), "no usable log: the text must not say that the lease stays: {text}");
+        drop(fs);
+        let leased = chunk_store::engine::dir_store(dir.path()).unwrap().branch_leased("main").unwrap();
+        assert!(!leased, "no usable log and no commit stay: the drop must give the lease back");
+    }
+
     // ── statfs with store path that has NUL byte ─────────────────────────────
 
     #[test]

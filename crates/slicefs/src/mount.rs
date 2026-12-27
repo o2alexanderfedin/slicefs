@@ -4828,6 +4828,116 @@ mod tests {
         }
     }
 
+    /// A crash of a writer of the branch `b` whose write log holds one
+    /// change of the root directory (the xattr `user.ok`): its replay puts no
+    /// content, so the first pack write of the recovery is the one of the
+    /// commit after the replay.
+    fn crash_with_a_root_xattr_in_the_log(app: &crate::App, store: &Path) {
+        use crate::oplog::{Op, Record};
+        let (meta, io, log) = load_store_on(app, store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
+        meta.log_op(Record { time: (1_700_000_000, 0), op: Op::Setxattr { ino: 1, name: "user.ok".into(), value: vec![1] } }.encode());
+        meta.flush_wal().unwrap();
+        drop(meta);
+        drop(io);
+        drop(log);
+    }
+
+    /// The xattr `user.ok` of the root directory of `fs`.
+    fn root_ok(fs: &SliceFsFilesystem) -> Option<Vec<u8>> {
+        match handlers::handle_getxattr(fs, 1, "user.ok", 64, 0) {
+            handlers::XattrResult::Data(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// IN-05 of the #846 review, `recover_pending` alone: the replay works,
+    /// and the commit after it fails (its pack write fails, before the head
+    /// moves), so the write log stays uncovered for the next mount. The error
+    /// names the lease, and the drop of the front keeps the lease of the
+    /// branch, as after a crash.
+    #[test]
+    fn a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front() {
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, true);
+        let app = r4_app(&clock, &hook, &Arc::default());
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_root_xattr_in_the_log(&app, &store);
+        let opened = check_writable(&app, &store).unwrap();
+        let (io, log) = open_branch_io(&app, &store, "b", None, None, NODE_CACHE_BYTES, None).unwrap();
+        let cs = Arc::clone(io.lock().unwrap().store());
+        let state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap();
+        let head = cs.branch_head().map(|c| c.root);
+        let opts = crate::mount_target::RecoverOpts {
+            hash: None,
+            wal_config: WalConfig::PerOp,
+            meta_cache_size: NODE_CACHE_BYTES,
+            zstd_level: 0,
+            dirty: &crate::filesystem::DirtyConfig::default(),
+            header: opened.header.as_ref(),
+            message: None,
+            stall_limit: crate::config::STALL_LIMIT_DEFAULT,
+        };
+        let got = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || {
+            hook.arm();
+            recover_pending(&store, &io, &log, &state, &opts).map(|r| r.line).map_err(|e| e.to_string())
+        });
+        let moved = cs.branch_head().map(|c| c.root) != head;
+        drop(cs);
+        drop(io);
+        drop(log);
+        let lease = lease_writer(&app, &store, "b");
+        eprintln!("a failed commit after a replay: {got:?}; the hook fired {}; head moved={moved}; lease {lease:?}", hook.fired());
+        assert_eq!(hook.fired(), 1, "the hook failed the pack write of the commit");
+        let err = got.expect_err("a commit that fails fails the recovery");
+        assert!(err.starts_with("commit after replay failed: ") && err.contains(crate::filesystem::LEASE_STAYS), "{err}");
+        assert!(!moved, "the head did not move: the write log stays uncovered");
+        assert!(lease.is_some(), "a failed commit after a replay must keep the lease of the branch at the drop");
+    }
+
+    /// IN-05 of the #846 review, end to end: the mount start replays the log
+    /// of a crash, and the commit after the replay fails (its pack write
+    /// fails). The start fails, says that the log and the lease stay, and the
+    /// lease of the branch stays. A later start on this machine takes the
+    /// branch at once, replays the log and commits: the change is there.
+    #[test]
+    fn a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays() {
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, true);
+        let app = r4_app(&clock, &hook, &Arc::default());
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_root_xattr_in_the_log(&app, &store);
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let failed = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || {
+            hook.arm();
+            start(&app, &store, &args, None)
+        });
+        let failed = match failed {
+            Ok(s) => {
+                r4_end(&clock, s);
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        let kept = lease_writer(&app, &store, "b");
+        let t0 = storage_engine::Clock::now(&*clock);
+        let (seen, ended) = match clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None)) {
+            Ok(s) => {
+                let seen = root_ok(&s.fs);
+                (Ok(seen), r4_end(&clock, s))
+            }
+            Err(e) => (Err(format!("the next start failed: {e}")), false),
+        };
+        let waited = storage_engine::Clock::now(&*clock) - t0;
+        eprintln!("a start whose commit after the replay fails: {failed:?}; hook fired {}; lease {kept:?}; next start after {waited:?}: user.ok {seen:?}", hook.fired());
+        assert_eq!(hook.fired(), 1, "the hook failed one pack write");
+        let err = failed.expect_err("a commit after the replay that fails fails the start");
+        assert!(err.contains("commit after replay failed: ") && err.contains(crate::filesystem::LEASE_STAYS), "{err}");
+        assert_eq!(seen, Ok(Some(vec![1])), "a later start replays the log that stayed");
+        assert!(ended, "the final commit of the later start works");
+        assert!(waited < r4_tuning().renew, "the later start here takes the branch at once: {waited:?}");
+        assert!(kept.is_some(), "a start whose commit after the replay failed must keep the lease of the branch");
+    }
+
     /// A crash of a writer of the branch `b` with the file `open.bin` still
     /// open: its create and its write are in the write log, its release is
     /// not.

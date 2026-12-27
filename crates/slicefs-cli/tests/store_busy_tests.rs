@@ -1517,3 +1517,55 @@ fn a_busy_destroy_syncs_the_write_log_before_the_finalize_waits() {
     assert!(!committed, "no final commit after a finalize that failed");
     assert_eq!(seen.first(), Some(&(end - counted)), "the first sync of the destroy work must come before the slot wait of the finalize: {seen:?}");
 }
+
+/// The lease records of the store of the rig (a front that is not on a
+/// branch keeps its lease in `Space::Lease`).
+fn lease_records(mem: &MemShared) -> usize {
+    storage::Values::list(mem, storage::Space::Lease, "", None, 1000).expect("list the leases").len()
+}
+
+/// IN-05 of the #846 review, a second `shutdown` (a program that embeds
+/// SliceFS can call it again). The first one cannot store the open file and
+/// leaves the write log, so it keeps the lease. Then an append of the log
+/// fails (the log has a hole), and in the second `shutdown` the finalize and
+/// the final commit fail too: no usable log and no commit stay. The drop of
+/// the file system must give the lease back. Without the reset of the keep
+/// at the start of the destroy work, the keep of the first call stays.
+#[test]
+fn a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back() {
+    let _dog = watchdog();
+    let r = rig_with_wal(|_| {}, Some(Box::new(KeepsRequests)));
+    let (ino, fh) = create(&r.fs, "f.bin", 0);
+    let base = piece(6)[..64 << 10].to_vec();
+    match request_write(&r.fs, fh, 0, &base, 0) {
+        WriteResult::Ok(n) => assert_eq!(n as usize, base.len()),
+        WriteResult::Error(e) => panic!("write f.bin: errno {e}"),
+    }
+    assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok), "release f.bin");
+    r.fs.meta().commit().expect("the commit of f.bin");
+    let h::OpenResult::Ok(fh, true) = h::handle_open(&r.fs, ino, libc::O_RDWR) else { panic!("open f.bin for write") };
+    match request_write(&r.fs, fh, 0, &[9u8; 4096], 0) {
+        WriteResult::Ok(n) => assert_eq!(n, 4096),
+        WriteResult::Error(e) => panic!("write the overlay: errno {e}"),
+    }
+    r.fs.test_fail_steps(1);
+    assert!(!r.manual.drive(STEP, LIMIT, || r.fs.shutdown()), "the first shutdown leaves the write log");
+    let first = r.fs.final_failure().expect("the failure text of the first shutdown");
+    assert!(first.contains(slicefs_cli::filesystem::LEASE_STAYS), "{first}");
+    r.fs.meta().test_fail_next_log_append();
+    r.fs.meta().log_op(b"lost".to_vec());
+    r.fs.test_fail_steps(1);
+    r.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
+    assert!(!r.manual.drive(STEP, LIMIT, || r.fs.shutdown()), "the second shutdown fails too");
+    let text = r.fs.final_failure().expect("the failure text of the second shutdown");
+    let live = lease_records(&r.mem);
+    let Rig { fs, cs, mem, manual: _manual, _scratch } = r;
+    drop(fs);
+    drop(cs);
+    let after = lease_records(&mem);
+    eprintln!("a second shutdown with no usable log: {text}; lease records while open {live}, after the drop {after}");
+    assert!(text.contains("the write log is not complete") && text.contains("the final commit failed too"), "{text}");
+    assert!(!text.contains(slicefs_cli::filesystem::LEASE_STAYS), "no usable log: the text must not say that the lease stays: {text}");
+    assert_eq!(live, 1, "the front holds its lease while it is open");
+    assert_eq!(after, 0, "no usable log and no commit stay: the drop must give the lease back");
+}

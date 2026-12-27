@@ -571,6 +571,128 @@ fn a_start_whose_replay_fails_keeps_the_lease() {
     assert!(lease_writer(&store).is_some(), "a start whose replay failed must keep the lease of the branch");
 }
 
+/// A folder store whose next pack write on the armed thread fails, once.
+#[derive(Default)]
+struct FailArmedWrite {
+    armed: Mutex<Option<std::thread::ThreadId>>,
+    fired: std::sync::atomic::AtomicUsize,
+}
+
+impl FailArmedWrite {
+    /// Arm the calling thread.
+    fn arm(&self) {
+        *self.armed.lock().unwrap() = Some(std::thread::current().id());
+    }
+
+    fn before_write(&self) -> storage::Result<()> {
+        let mut armed = self.armed.lock().unwrap();
+        if *armed != Some(std::thread::current().id()) {
+            return Ok(());
+        }
+        *armed = None;
+        self.fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(storage::StoreError::with(storage::ErrorKind::Io, "packs.write", "the hook of the test fails this write"))
+    }
+}
+
+/// The backend of a [`FailArmedWrite`] store (a folder).
+struct FailArmedBackend(Arc<FailArmedWrite>);
+
+impl slicefs::Backend for FailArmedBackend {
+    fn scheme(&self) -> &str {
+        slicefs::DirBackend.scheme()
+    }
+
+    fn home_key(&self, at: &slicefs::Location) -> Vec<u8> {
+        slicefs::DirBackend.home_key(at)
+    }
+
+    fn connect(&self, at: &slicefs::Location, home: &Path) -> std::io::Result<slicefs::Parts> {
+        let inner = slicefs::DirBackend.connect_with(at, home, storage::FileSync::Skip)?;
+        Ok(slicefs::Parts { packs: Arc::new(FailArmedPacks { inner: inner.packs, hook: Arc::clone(&self.0) }), values: inner.values, scratch: inner.scratch })
+    }
+}
+
+/// The packs of a [`FailArmedWrite`] store.
+struct FailArmedPacks {
+    inner: Arc<dyn storage::SharedPacks>,
+    hook: Arc<FailArmedWrite>,
+}
+
+impl storage::SharedPacks for FailArmedPacks {
+    fn max_pack(&self) -> u64 {
+        self.inner.max_pack()
+    }
+    fn write(&self, name: storage::PackName, data: &[u8]) -> storage::Result<()> {
+        self.hook.before_write()?;
+        self.inner.write(name, data)
+    }
+    fn write_shared(&self, name: storage::PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
+        self.hook.before_write()?;
+        self.inner.write_shared(name, data)
+    }
+    fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.inner.read(name, off, buf)
+    }
+    fn remove(&self, names: &[storage::PackName]) -> storage::Result<()> {
+        self.inner.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.each(f)
+    }
+    fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.inner.snap_write(name, from)
+    }
+    fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.inner.snap_read(name, off, buf)
+    }
+    fn snap_copy(&self, name: storage::SnapName, to: &mut dyn FnMut(u64, &[u8]) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_copy(name, to)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+        self.inner.snap_remove(names)
+    }
+}
+
+/// IN-05 of the #846 review: a mount start replays the write log of a crash
+/// (a change of the root directory: its replay puts no content), and the
+/// commit after the replay fails (its pack write fails, before the head
+/// moves). The log stays for the next start, and the lease of the branch
+/// stays in the store, as after a crash. The error says so. The next start
+/// here takes the branch at once, replays the log and sees the change.
+#[test]
+fn a_start_whose_commit_after_the_replay_fails_keeps_the_lease() {
+    use slicefs_cli::oplog::{Op, Record};
+    let hook = Arc::new(FailArmedWrite::default());
+    let app = common::builder(slicefs::Config::default()).backend(Arc::new(FailArmedBackend(Arc::clone(&hook)))).build().unwrap();
+    let (_dir, store) = seeded();
+    let (meta, io, log) = slicefs_cli::mount::load_store(&app, &store, metadata::wal::WalConfig::PerOp, None).unwrap();
+    meta.log_op(Record { time: (1_700_000_000, 0), op: Op::Setxattr { ino: 1, name: "user.ok".into(), value: vec![1] } }.encode());
+    meta.flush_wal().unwrap();
+    drop(meta);
+    drop(io);
+    drop(log);
+    hook.arm();
+    let failed = start(&app, &store, &StartArgs::default(), None).map(|s| s.stop());
+    let kept = lease_writer(&store);
+    let err = failed.expect_err("a commit after the replay that fails fails the start").to_string();
+    assert_eq!(hook.fired.load(std::sync::atomic::Ordering::SeqCst), 1, "the hook failed the pack write of the commit");
+    assert!(err.contains("commit after replay failed: ") && err.contains(slicefs_cli::filesystem::LEASE_STAYS), "{err}");
+    assert!(kept.is_some(), "a start whose commit after the replay failed must keep the lease of the branch");
+
+    let started = start(&app, &store, &StartArgs::default(), None).expect("the next start here takes the branch at once");
+    let ok = match handlers::handle_getxattr(&started.fs, 1, "user.ok", 64, 0) {
+        handlers::XattrResult::Data(v) => Some(v),
+        _ => None,
+    };
+    assert!(started.fs.shutdown(), "the final commit must work");
+    started.stop();
+    assert_eq!(ok, Some(vec![1]), "the next start replays the log that stayed");
+}
+
 // ── A temp mount that is really killed ───────────────────────────────────────
 
 /// The child: a temp mount that writes and commits, says `READY`, and waits to
