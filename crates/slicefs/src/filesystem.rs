@@ -6609,7 +6609,16 @@ impl SliceFsFilesystem {
         // unmount), so the commit below keeps it.
         let mut not_stored: Vec<(u64, i32)> = Vec::new();
         let mut log = Ok(());
-        for cell in self.cells.all() {
+        let cells = self.cells.all();
+        if !cells.is_empty() {
+            // Write out and sync the log before the first finalize, which
+            // can wait one stall limit on a busy store: a stop that kills
+            // the process in that wait keeps the records of a buffered log
+            // (#846 review IN-01). An error shows again below, at a failed
+            // finalize; a commit after a good one makes the log moot.
+            let _ = self.meta.flush_wal();
+        }
+        for cell in cells {
             let mut g = self.lock_cell(&cell);
             if g.retired {
                 continue;

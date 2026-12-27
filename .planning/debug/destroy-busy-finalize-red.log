@@ -44,3 +44,6 @@ panicked: a truncate whose inode read failed must fail the replay: ReplayStats {
 ## WR-03: oplog::tests::a_write_whose_inode_read_fails_is_an_error and a_setattr_whose_inode_read_fails_is_an_error (one failed inode read), on db5d8493
 panicked: a write whose inode read failed must fail the replay: ReplayStats { applied: 0, skipped: 1, last: None }
 panicked: setattr: ReplayStats { applied: 0, skipped: 1, last: None }
+## IN-01: e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits (flush-on-fsync), on 099104ef
+busy destroy, flush-on-fsync: records in the journal in the finalize wait: 0; slot_waits=1 took=8s
+panicked: the journal must hold the create and the write before the finalize waits: 0 records

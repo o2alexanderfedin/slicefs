@@ -2928,11 +2928,19 @@ struct BusyDestroy {
 /// stall limit (no upload ends), and a put of the final commit after it
 /// waits for the free disk and succeeds (a slow upload), well within its
 /// own stall limit.
-fn busy_destroy(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers) -> BusyDestroy {
+fn busy_destroy(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, helpers: Helpers) -> BusyDestroy {
+    busy_destroy_with(m, fs, helpers, Vec::new())
+}
+
+/// `busy_destroy` with more events of the script: each runs at its time
+/// after the start of the destroy work (before [`DESTROY_FREE`]).
+fn busy_destroy_with(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> BusyDestroy {
     m.manual.drive(STEP, LIMIT, || fill_open_pack(fs, 7));
     let before = fs.busy_counters().snapshot().slot_wait;
     let t0 = m.manual.now();
-    let script = script_on(&m.manual, vec![(t0 + DESTROY_FREE, Box::new(move || helpers.free()))]);
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> = events.into_iter().map(|(at, e)| (t0 + at, e)).collect();
+    events.push((t0 + DESTROY_FREE, Box::new(move || helpers.free())));
+    let script = script_on(&m.manual, events);
     let committed = m.manual.drive(STEP, 4 * DESTROY_STALL, || {
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(fs), None));
         fs.final_commit_ok()
@@ -3208,4 +3216,45 @@ fn e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file() {
     let text = text.expect("a file whose bytes were not stored is an error of the mount");
     assert!(text.contains(&format!("inode {open_ino} (errno")) && text.contains("the write log is not complete"), "the error must name the file and the log: {text}");
     assert!(!text.contains("replay"), "a log with a hole: the error must not promise a replay: {text}");
+}
+
+/// IN-01 of the #846 review, a buffered write log (`flush-on-fsync`): the
+/// destroy work writes out and syncs the log before the first finalize,
+/// which can wait one stall limit on a busy store. A stop that kills the
+/// process in that wait (for example, a container stop with a 10 s grace
+/// time) then keeps the records. The test reads the journal of the branch
+/// in the middle of that wait: it must hold the records of the create and
+/// of the write. Before, they were only in RAM until the finalize gave up.
+#[test]
+fn e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits() {
+    let m = destroy_mount();
+    let args = crate::mount::StartArgs { wal_strategy: Some("flush-on-fsync".into()), ..crate::mount::StartArgs::default() };
+    let started = m.start_args(&args);
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let (_ino, fh) = create_logged(&fs, "buffered.bin");
+    write_logged(&fs, fh, 0, &seeded(71, CHUNK));
+    let log = fs.meta().branch_log().expect("the write log of the branch");
+    let in_journal = Arc::new(AtomicUsize::new(usize::MAX));
+    let probe = {
+        let in_journal = Arc::clone(&in_journal);
+        Box::new(move || {
+            let mut n = 0usize;
+            log.replay(&mut |_, _| {
+                n += 1;
+                Ok(())
+            })
+            .expect("read the journal");
+            in_journal.store(n, Ordering::SeqCst);
+        }) as Box<dyn FnOnce() + Send>
+    };
+    let helpers = Helpers::start(&m, &fs);
+    let d = busy_destroy_with(&m, &fs, helpers, vec![(DESTROY_STALL / 2, probe)]);
+    drop(fs);
+    let report = started.stop();
+    let n = in_journal.load(Ordering::SeqCst);
+    eprintln!("busy destroy, flush-on-fsync: records in the journal in the finalize wait: {n}; slot_waits={} took={:?}; report={report:?}", d.slot_waits, d.took);
+    assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit ({} slot waits in {:?})", d.slot_waits, d.took);
+    assert_ne!(n, usize::MAX, "the probe did not run in the finalize wait");
+    assert!(n >= 2, "the journal must hold the create and the write before the finalize waits: {n} records");
 }
