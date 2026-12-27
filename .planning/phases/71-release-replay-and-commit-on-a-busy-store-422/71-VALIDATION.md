@@ -22,16 +22,16 @@ created: "2026-12-26"
 | **Config file** | none (per-crate `Cargo.toml`) |
 | **Virtual time** | `storage_engine::ManualClock` or tokio pause only. No real sleeps. |
 | **Quick run command** | `~/.cargo/bin/cargo test -p slicefs --lib <module>::<test>` (the named test of the task) |
-| **Full suite command** | One command per crate, each under 600 s: `~/.cargo/bin/cargo test -p storage-engine`, `-p chunk-store`, `-p metadata`, `-p slicefs`, `-p slicefs-cli`. Never one four-crate command. |
+| **Full suite command** | Whole crates and big test binaries run only in the background through the suite runner `PD/71-suites.sh LOG CAP_MIN "<cargo test args>"...` (one `cargo test` per crate, a stated cap; a whole-crate run of Phase 70 took 30 min), at most once per plan and the full set once in Plan 71-14. The log ends with `SUITES runs=<n> failed=<k>`. Never one four-crate command. |
 | **Linux** | `SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh test` (background, bounded wait) |
-| **Estimated runtime** | quick < 60 s; each crate < 600 s |
+| **Estimated runtime** | quick < 60 s; each foreground command < 600 s; a whole crate can take 30 min or more (background only) |
 
 ---
 
 ## Sampling Rate
 
 - **After every task commit:** the named quick test of the task.
-- **After every plan wave:** `cargo test -p <crate>` for each changed crate (one per command), then the gates: `scripts/time-inventory.sh --gate`, `bash scripts/storage-inventory.sh --gate`, `scripts/fault-ledger.sh --strict`, `scripts/safety/model.sh` (when `retry.rs`, the gate wake or the park change).
+- **After every plan wave:** one background suite job of the changed crates (`PD/71-suites.sh`, cap stated in the plan), then the gates: `scripts/time-inventory.sh --gate`, `bash scripts/storage-inventory.sh --gate`, `scripts/fault-ledger.sh --strict`, `scripts/safety/model.sh` (when `retry.rs`, the gate wake or the park change).
 - **Before `/gsd-verify-work`:** Linux suite `exit=0`; `COVERAGE floor=95.00 result=ok` from `safety.yml` on the final head; SC7 loop (120 or more runs at 6 in parallel) green; `docs-check` all modes.
 - **Max feedback latency:** 600 seconds.
 
@@ -46,13 +46,13 @@ Filled by the planner from the plans. Requirement-to-test map (from research):
 | REL-01 | release frees the handle once, keeps data, replies at once, finishes in the park, order per inode | unit + e2e | `cargo test -p slicefs --lib retry::tests`; `... patient_wait_tests::rel01_` | ❌ W0 | ⬜ pending |
 | REL-01 / SC5 | gate wait of release and releasedir ends at the stall and at the stop | integration | `cargo test -p slicefs --lib patient_wait_tests::sc5_` | ❌ W0 | ⬜ pending |
 | REL-02 | replay waits; no progress fails at the stall and keeps the log; next start gives full content | integration + regression | `cargo test -p slicefs --lib mount::tests::rel02_` | ❌ W0 | ⬜ pending |
-| REL-03 | three commit callers: progress gives success, no progress gives `MetaError::Busy` | integration | `cargo test -p slicefs --lib patient_wait_tests::rel03_`; `cargo test -p slicefs-cli --test store_busy_tests` | ❌ W0 | ⬜ pending |
+| REL-03 | three commit callers: progress gives success, no progress gives `MetaError::Busy` | integration | `cargo test -p slicefs --lib patient_wait_tests::rel03_`; `cargo test -p slicefs-cli --test store_busy_tests gives_meta_error_busy` | ❌ W0 | ⬜ pending |
 | REL-03 / D-15 | commit retry ends with success under sustained writes | integration | `cargo test -p slicefs --lib patient_wait_tests::commit_retry_ends_with_success_while_writers_keep_the_slots_busy` | ❌ W0 | ⬜ pending |
-| REL-03 / SC4 | whole-commit retry after a made cut loses nothing | crash suite | `cargo test -p slicefs-cli --test crash_inproc` | ❌ W0 | ⬜ pending |
-| SC6 | busy final commit of the stress harness ends | integration | `cargo test -p slicefs-cli --test stress_harness` | ❌ W0 | ⬜ pending |
+| REL-03 / SC4 | whole-commit retry after a made cut loses nothing | crash suite | `cargo test -p slicefs-cli --test crash_inproc commit_retry::` | ❌ W0 | ⬜ pending |
+| SC6 | busy final commit of the stress harness ends | integration | `cargo test -p slicefs-cli --test stress_harness sc6_` | ❌ W0 | ⬜ pending |
 | SC7 | g839 green, 120+ runs at 6 in parallel | loop + guard | loop runner + `cargo test -p slicefs --lib patient_wait_tests::rig_` | ❌ W0 | ⬜ pending |
-| Q1 | `MetaError::Busy` typed on every commit path; errno arms | unit + integration | `cargo test -p metadata`; `cargo test -p slicefs-cli --test coverage_boost_tests` | partly | ⬜ pending |
-| Q2 | exit code 75 per command | unit + e2e | `cargo test -p slicefs-cli --lib cmd::`; `--test store_busy_tests` | ❌ W0 | ⬜ pending |
+| Q1 | `MetaError::Busy` typed on every commit path; errno arms | unit + integration | `cargo test -p metadata busy`; `cargo test -p slicefs-cli --test coverage_boost_tests` | partly | ⬜ pending |
+| Q2 | exit code 75 per command | unit + e2e | `cargo test -p slicefs-cli --lib cmd::`; `--test busy_exit_codes` | ❌ W0 | ⬜ pending |
 | Q3 | engine flush and sync end with Busy at the stall; wakes kept | engine integration | `cargo test -p storage-engine --test upload_slots flush_`; `cargo test -p chunk-store --test upload_slots` | ❌ W0 | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
@@ -64,19 +64,19 @@ Filled by the planner from the plans. Requirement-to-test map (from research):
 | 71-01 | 1 | REL-02 (D-10, D-11, D-12, D-13) red tests; D-28 precondition | `71-01-red-truncate.log`, `71-01-red-replay.log` | `cargo test -p slicefs --lib mount::tests` | none (red tests only) |
 | 71-02 | 1 | SC7 (#842) | `71-02-loop-base.log`, `71-02-red-guard.log` | `PD/71-sc7-loop.sh 120 6` | M22 |
 | 71-03 | 2 | Q3 (engine upload-wait bound) | `71-03-red-flush.log` | `cargo test -p storage-engine --test upload_slots flush_` | M18, M19, M20 |
-| 71-04 | 3 | Q1 (`MetaError::Busy`) | `71-04-red-busy.log` | `cargo test -p slicefs-cli --test store_busy_tests` | M12, M24 |
+| 71-04 | 3 | Q1 (`MetaError::Busy`) | `71-04-red-busy.log` | `cargo test -p slicefs-cli --test store_busy_tests gives_meta_error_busy` | M12, M24, M32 |
 | 71-05 | 4 | REL-01 split, SC5 | `71-05-red-release.log` | `cargo test -p slicefs --lib patient_wait_tests::sc5_` | M1, M2, M6, M7 |
 | 71-06 | 5 | REL-01 / SC1 park | `71-06-red-park.log` | `cargo test -p slicefs --lib patient_wait_tests::rel01_` | M3, M4, M5, M29 |
 | 71-07 | 5 | REL-02 / SC2 | `71-07-red-replay.log` | `cargo test -p slicefs --lib mount::tests::rel02_` | M8, M9, M10, M11 |
 | 71-08 | 6 | REL-03 / SC3 (root commit, commit after replay), D-15 | `71-08-red-commit.log` | `cargo test -p slicefs --lib patient_wait_tests::rel03_` | M13, M14, M15, M30 |
-| 71-09 | 7 | REL-03 / SC3 (final commit), SC6 | `71-09-red-final.log` | `cargo test -p slicefs-cli --test stress_harness` | M16, M21, M28 |
-| 71-10 | 7 | REL-03 / SC4 | `71-10-red-sc4.log` | `cargo test -p slicefs-cli --test crash_inproc` | M25 |
+| 71-09 | 7 | REL-03 / SC3 (final commit), SC6 | `71-09-red-final.log` | `cargo test -p slicefs-cli --test stress_harness sc6_` | M16, M21, M28 |
+| 71-10 | 7 | REL-03 / SC4 | `71-10-red-sc4.log` | `cargo test -p slicefs-cli --test crash_inproc commit_retry::` | M25 |
 | 71-11 | 7 | Q2 (root commit, replay, recover) | `71-11-red-exit.log` | `cargo test -p slicefs-cli --lib cmd::` | M17, M23, M27 |
-| 71-12 | 8 | Q2 (mount start/end, other commands, help) | `71-12-red-exit.log` | `cargo test -p slicefs-cli` | M26, M31 |
+| 71-12 | 8 | Q2 (mount start/end, other commands, help) | `71-12-red-exit.log` | `cargo test -p slicefs-cli --lib` | M26, M31 |
 | 71-13 | 9 | D-25 docs | none (docs) | `python3 -I scripts/docs-check.py pages docs/user/*.md README.md` | none |
-| 71-14 | 10 | final gate, SC7 on the final head, coverage | `71-14-*.log` | `PD/71-sc7-loop.sh 120 6`; Safety workflow | tally M1-M31 |
+| 71-14 | 10 | final gate, SC7 on the final head, coverage | `71-14-*.log` | `PD/71-sc7-loop.sh 120 6`; Safety workflow | tally M1-M32 |
 
-PD is `.planning/phases/71-release-replay-and-commit-on-a-busy-store-422`. The mutation numbers M1-M24 come from the research; M25-M31 are added by the plans. Each number belongs to one plan.
+PD is `.planning/phases/71-release-replay-and-commit-on-a-busy-store-422`. The mutation numbers M1-M24 come from the research; M25-M32 are added by the plans. Each number belongs to one plan. Where a plan redefines a research mutation (M1, M9, M12), the plan text wins.
 
 Mutation list: 24 mutations with expected red tests, in `71-RESEARCH.md` (Validation Architecture). Each plan saves its mutation output in `71-NN-mutations.log`.
 
@@ -90,7 +90,7 @@ Mutation list: 24 mutations with expected red tests, in `71-RESEARCH.md` (Valida
 - [ ] `crates/slicefs-cli/tests/stress_harness.rs`: the SC6 test
 - [ ] `crates/storage-engine/tests/upload_slots.rs`: `flush_*` tests
 - [ ] CLI exit-code tests per command
-- [ ] SC7 loop runner (scratch script, not committed)
+- [ ] SC7 loop runner `71-sc7-loop.sh` (committed, Plan 71-02) and suite runner `71-suites.sh` (committed, Plan 71-01)
 
 ---
 
