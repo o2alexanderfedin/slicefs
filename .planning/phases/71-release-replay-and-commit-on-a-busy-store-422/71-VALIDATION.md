@@ -57,6 +57,27 @@ Filled by the planner from the plans. Requirement-to-test map (from research):
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
+### Per-plan map (filled by the planner)
+
+| Plan | Wave | Requirement / criterion | Red log | Quick command | Mutations |
+|------|------|-------------------------|---------|---------------|-----------|
+| 71-01 | 1 | REL-02 (D-10, D-11, D-12, D-13) red tests; D-28 precondition | `71-01-red-truncate.log`, `71-01-red-replay.log` | `cargo test -p slicefs --lib mount::tests` | none (red tests only) |
+| 71-02 | 1 | SC7 (#842) | `71-02-loop-base.log`, `71-02-red-guard.log` | `PD/71-sc7-loop.sh 120 6` | M22 |
+| 71-03 | 2 | Q3 (engine upload-wait bound) | `71-03-red-flush.log` | `cargo test -p storage-engine --test upload_slots flush_` | M18, M19, M20 |
+| 71-04 | 3 | Q1 (`MetaError::Busy`) | `71-04-red-busy.log` | `cargo test -p slicefs-cli --test store_busy_tests` | M12, M24 |
+| 71-05 | 4 | REL-01 split, SC5 | `71-05-red-release.log` | `cargo test -p slicefs --lib patient_wait_tests::sc5_` | M1, M2, M6, M7 |
+| 71-06 | 5 | REL-01 / SC1 park | `71-06-red-park.log` | `cargo test -p slicefs --lib patient_wait_tests::rel01_` | M3, M4, M5, M29 |
+| 71-07 | 5 | REL-02 / SC2 | `71-07-red-replay.log` | `cargo test -p slicefs --lib mount::tests::rel02_` | M8, M9, M10, M11 |
+| 71-08 | 6 | REL-03 / SC3 (root commit, commit after replay), D-15 | `71-08-red-commit.log` | `cargo test -p slicefs --lib patient_wait_tests::rel03_` | M13, M14, M15, M30 |
+| 71-09 | 7 | REL-03 / SC3 (final commit), SC6 | `71-09-red-final.log` | `cargo test -p slicefs-cli --test stress_harness` | M16, M21, M28 |
+| 71-10 | 7 | REL-03 / SC4 | `71-10-red-sc4.log` | `cargo test -p slicefs-cli --test crash_inproc` | M25 |
+| 71-11 | 7 | Q2 (root commit, replay, recover) | `71-11-red-exit.log` | `cargo test -p slicefs-cli --lib cmd::` | M17, M23, M27 |
+| 71-12 | 8 | Q2 (mount start/end, other commands, help) | `71-12-red-exit.log` | `cargo test -p slicefs-cli` | M26, M31 |
+| 71-13 | 9 | D-25 docs | none (docs) | `python3 -I scripts/docs-check.py pages docs/user/*.md README.md` | none |
+| 71-14 | 10 | final gate, SC7 on the final head, coverage | `71-14-*.log` | `PD/71-sc7-loop.sh 120 6`; Safety workflow | tally M1-M31 |
+
+PD is `.planning/phases/71-release-replay-and-commit-on-a-busy-store-422`. The mutation numbers M1-M24 come from the research; M25-M31 are added by the plans. Each number belongs to one plan.
+
 Mutation list: 24 mutations with expected red tests, in `71-RESEARCH.md` (Validation Architecture). Each plan saves its mutation output in `71-NN-mutations.log`.
 
 ---

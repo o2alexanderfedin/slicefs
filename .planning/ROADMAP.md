@@ -401,7 +401,23 @@ Plans:
   5. The gate wait of `release` and `releasedir` has the stall limit and ends at the stop flag, like the other gate waits of Phase 69 (carried from the Phase 69 review).
   6. A busy-retry pause on the manual clock cannot wait for a clock that nobody moves: the final commit of the stress harness on a busy store ends or moves the clock, and a test shows it (carried from the Phase 69 stress-harness debug session).
   7. The `g839` gate-wait test does not fail under load: the cause of its `Err(Timeout)` and "no event" failures with 6 module processes in parallel is found and fixed, and a loop of at least 120 module runs at 6 in parallel is green (#842).
-**Plans**: TBD
+**Plans**: 14 plans
+
+Plans:
+- [ ] 71-01-PLAN.md — Wave 1: precondition (the D-28 fix of `fix/destroy-busy-finalize` is in HEAD), the phase base, and the replay red tests (D-10 truncate and setattr arms, REL-02, WR-05)
+- [ ] 71-02-PLAN.md — Wave 1: SC7 debug session of `g839` under load (#842): base loop, falsification arms, the cure, a guard test, 120 runs at 6 in parallel
+- [ ] 71-03-PLAN.md — the engine bound of every upload wait (`Writer::flush`, `sync`, `close`) by `Tuning::slot_stall` (owner answer Q3)
+- [ ] 71-04-PLAN.md — `MetaError::Busy` and `#[non_exhaustive]`, one mapping function at the metadata boundary, errno `EIO` (owner answer Q1)
+- [ ] 71-05-PLAN.md — the release split (`release_detach`, `finalize_released`) and the release and releasedir gate wait on the stall rule (SC5)
+- [ ] 71-06-PLAN.md — a busy release replies at once and finishes in the retry park; a release hands back (REL-01, SC1)
+- [ ] 71-07-PLAN.md — write-log replay on the shared retry; the strict truncate arm; a give-up keeps the log (REL-02, SC2)
+- [ ] 71-08-PLAN.md — `commit_retrying` for `root commit` and the commit after replay, outside the gate; the D-15 hand-back decided by the sustained-writes test (REL-03, SC3)
+- [ ] 71-09-PLAN.md — the final commit at unmount as one retried unit on top of the D-28 fix (D-17); the stress-harness final commit moves the clock (SC6)
+- [ ] 71-10-PLAN.md — the crash-suite proof of a whole-commit retry after a made cut (SC4)
+- [ ] 71-11-PLAN.md — exit code 75: `exit_code`, the typed busy reply on the control socket, typed replay and `recover_pending` errors (owner answer Q2)
+- [ ] 71-12-PLAN.md — exit code 75 for the mount start and end, joined mounts and every other command; the help text and `commands.md`
+- [ ] 71-13-PLAN.md — the docs and the release note through af:plain (D-25)
+- [ ] 71-14-PLAN.md — the final gate, the Linux suite, the SC7 loop on the final head, push, and the Safety coverage gate
 
 ### Phase 72: Pessimistic step fallback (#655)
 
