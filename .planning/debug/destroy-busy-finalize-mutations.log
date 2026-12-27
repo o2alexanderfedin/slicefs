@@ -945,3 +945,16 @@ error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
 # slicefs integration 65, example 1, doc 2; slicefs-cli lib + bins + examples 167; store_busy_tests + temp_branch_tests 40 passed,
 # 1 ignored; clippy -p slicefs -p slicefs-cli --all-targets -D warnings: exit 0 (after `.err().expect` -> `expect_err` in the new
 # integration test); storage-inventory and time-inventory --gate: exit 0.
+
+# #850 CI flake (e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back stopped the clock at 118 s): the rig test
+# patient_wait_tests::the_slow_backend_does_not_count_a_write_that_left_the_hold. The mutation puts the old order back: the write
+# takes itself off the held count after it lets the hold lock go (and after the pause of the test hook).
+=== mutation RIG850_count_off_after_the_lock
+exit=101
+thread 'patient_wait_tests::the_slow_backend_does_not_count_a_write_that_left_the_hold' (105236985) panicked at crates/slicefs/src/patient_wait_tests.rs:1656:5:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 849 filtered out; finished in 1.69s
+error: test failed, to rerun pass `-p slicefs --lib`
+# Summary (#850 CI flake): fixed rig green (the rig test and the flush test). RIG850_count_off_after_the_lock (the old order: the write
+# takes itself off the held count after it lets the hold lock go) -> the rig test red: "a write that left the hold must not count as
+# held after the next hold" (counted 1, want 0). The other half of the old rig (the hold check before the lock) needs a write that is
+# slow between that check and its count; it is closed by the same lock and has no own test.
