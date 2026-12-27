@@ -239,6 +239,14 @@ Each commit of a mount writes the line
 commit timer commits every 30 s by default (`--commit-interval`), and the
 unmount makes a final commit.
 
+If the unmount cannot store the bytes of an open file (for example, when
+the store is busy: no pack upload ends for the stall limit), the unmount
+makes no final commit. That commit would cover the records of the file,
+but the bytes of the file are in no commit (#846). The unmount writes out
+the log, syncs it, and stops. The mount exits with code 1, and the next
+mount replays the log. The other open files also wait for that replay.
+Each more store of a file can wait one more stall limit and gives nothing.
+
 ## Overlays
 
 Some writes switch the handle from a stream to an overlay (`to_overlay`).

@@ -1831,8 +1831,9 @@ impl SliceFsFilesystem {
         self.drop_every.store(k, Ordering::Relaxed);
     }
 
-    /// Test hook: the next `n` unlocked rebase steps fail with EIO after
-    /// their I/O phase, as a store error does (nothing is published).
+    /// Test hook: the next `n` rebase steps fail with EIO after their I/O
+    /// phase, as a store error does (nothing is published): the unlocked
+    /// steps, and the locked steps of the destroy work (`rebase_step`).
     pub fn test_fail_steps(&self, n: usize) {
         self.fail_steps.store(n, Ordering::Relaxed);
     }
@@ -2430,13 +2431,15 @@ impl SliceFsFilesystem {
 
     /// `finalize` for `test_destroy` only: no request runs at destroy, so
     /// the steps keep the cell locked (the settle, rebase steps of at most
-    /// `final_step`, a locked flush, the empty-file rule), and the cell is
-    /// always retired. Never on a request path.
+    /// `final_step`, a locked flush, the empty-file rule). The cell is
+    /// retired only when the steps stored its content. After an error it
+    /// stays dirty in the map (as WR-04 of `finalize`): its bytes are then
+    /// only in RAM and in the write log (#846). Never on a request path.
     fn finalize_locked(&self, cell: &Arc<FileCell>, g: &mut CellGuard<'_>) -> Result<(), i32> {
-        let r = self.destroy_steps(g);
+        self.destroy_steps(g)?;
         g.retired = true;
         self.cells.remove(cell);
-        r
+        Ok(())
     }
 
     /// The steps of `finalize_locked`, all in the cell hold.
@@ -3393,6 +3396,9 @@ impl SliceFsFilesystem {
             (None, WriteMode::Streaming { .. }) => unreachable!("step_plan gives a plan for an overlay only"),
         }?;
         drop(part);
+        if self.forced_fail() {
+            return Err(libc::EIO);
+        }
         self.step_publish(ino, s, plan, (root, digest)).map(|_| Some(line))
     }
 
@@ -6564,8 +6570,10 @@ impl SliceFsFilesystem {
         self.test_release(ino, fh)
     }
 
-    /// Destroy: commit and shut down WAL.
-    /// Returns true if commit succeeded.
+    /// Destroy: store the open files, commit and shut down WAL.
+    /// Returns true if commit succeeded. When an open file cannot be stored,
+    /// no commit is made and the write log stays, synced, for the next
+    /// mount (#846); the file stays dirty, so a later call can try again.
     pub fn test_destroy(&self) -> bool {
         // The read-only daemon mode writes nothing. The kernel sends no
         // write with the `RO` mount option, and each handler that changes
@@ -6584,7 +6592,23 @@ impl SliceFsFilesystem {
             }
             // No request runs now: the steps keep the cell locked.
             if let Err(e) = self.finalize_locked(&cell, &mut g) {
-                eprintln!("[{}][FUSE] destroy: could not write open file ino={}: errno {}", ts(), cell.ino, e);
+                drop(g);
+                // No final commit (#846): it would cover the write log, and
+                // the bytes of this file are in no commit (a busy store, a
+                // store error). The log is now their only copy: write it out
+                // and sync it, so the next mount replays it, as after a
+                // crash. The other files wait for that replay too: one more
+                // finalize can wait one more stall limit and gives nothing.
+                eprintln!(
+                    "[{}][FUSE] destroy: could not write open file ino={}: errno {}; no final commit: the next mount replays the write log",
+                    ts(),
+                    cell.ino,
+                    e
+                );
+                if let Err(e) = self.meta.flush_wal() {
+                    eprintln!("[{}][FUSE] destroy: the sync of the write log failed: {}", ts(), e);
+                }
+                return false;
             }
         }
         // No handle survives unmount: unlinked-but-open inodes go away now.
@@ -8336,6 +8360,45 @@ mod tests {
         let (fs, _dir) = fresh_fs_with_store();
         let ok = fs.test_destroy();
         assert!(ok, "destroy should succeed on fresh fs");
+    }
+
+    /// #846: a file that the destroy work cannot store (here a rebase step
+    /// of its overlay fails, as on a busy store) stops the destroy work
+    /// before the commit. `test_destroy` gives false, the head does not
+    /// move (a commit would cover the write log of the file), and the file
+    /// stays dirty. A second destroy, on a store that works, stores the
+    /// file and commits.
+    #[test]
+    fn a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty() {
+        let (fs, dir) = fresh_fs_with_store();
+        let base = vec![1u8; 64 << 10];
+        let (ino, fh) = fs.test_create(1, "f", 0o644, 0, 0, 0).unwrap();
+        assert_eq!(fs.test_write(fh, 0, &base), Ok(base.len() as u32));
+        fs.test_release(ino, fh).unwrap();
+        fs.meta().commit().unwrap();
+        let head = fs.meta().head_commit();
+        assert!(head.is_some(), "the first version is committed");
+        // A write at the start of a file with content: an overlay.
+        let (fh, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+        let patch = vec![9u8; 4096];
+        assert_eq!(fs.test_write(fh, 0, &patch), Ok(patch.len() as u32));
+        fs.test_fail_steps(1);
+        assert!(!fs.test_destroy(), "a destroy whose finalize failed must not report a commit");
+        assert_eq!(fs.meta().head_commit(), head, "no final commit after a failed finalize");
+        assert!(fs.has_open_writes(), "the file stays dirty after a failed finalize");
+        assert!(fs.test_destroy(), "a second destroy on a store that works commits");
+        assert_ne!(fs.meta().head_commit(), head, "the second destroy made the final commit");
+        assert!(!fs.has_open_writes(), "the second destroy stored the file");
+        // The destroy closed the content store: read the final commit on a
+        // new open of the store.
+        let root = fs.meta().current_root().expect("the root of the final commit");
+        drop(fs);
+        let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+        let meta = DictMetadataStore::load_from_root(io.clone(), &root).unwrap();
+        let fs = SliceFsFilesystem::new(meta, io, None);
+        let mut want = base;
+        want[..patch.len()].copy_from_slice(&patch);
+        assert!(fs.test_read(ino, 0, want.len() as u32).unwrap() == want, "the committed file has the patch");
     }
 
     // ── statfs with store path that has NUL byte ─────────────────────────────

@@ -2,6 +2,9 @@ This is a patch release (a release with small changes and fixes). The store form
 
 ### Fixes
 
+- An unmount on a busy store can no longer lose written data (#846).
+- Before this release, the unmount stored each file that was still open or still dirty (for example, a file whose release failed on a busy store). When the store was busy, the store of the file failed, and SliceFS wrote only a line on stderr. Then SliceFS made the final commit. That commit covered the write log, so the next mount did not replay the bytes of the file. Thus the bytes were lost. This applied to bytes that a write returned. It also applied to bytes in a changed part of an existing file after an `fsync` that returned 0. After the next mount, a read of the file could fail with an I/O error (errno 5). The mount exited with code 0.
+- Now, when the unmount cannot store a file, it makes no final commit. It writes out the write log and syncs it. It writes that the next mount replays the write log, and it exits with code 1. The next mount replays the log, and the data is there.
 - A flush, an `fsync` or a close of a file can no longer lose the data of the file when the store is busy (#830).
 - Before this release, the store could be busy when SliceFS wrote the manifest page of a file (the list of the chunks of the file). Then the flush did not give an error. The file got an empty digest (`ZERO`) as its manifest. The first commit after that failed one time, and the next commit kept the empty digest. A later read of the file failed with an I/O error (errno 5), also after the next mount.
 - Now a busy store at the manifest page gives the same result as a busy store at a data chunk on the same path. SliceFS never installs the empty digest:

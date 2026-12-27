@@ -1028,3 +1028,74 @@ fn parked_write_gives_up(scoped: bool) -> storage_engine::BusySnapshot {
         ..storage_engine::BusySnapshot::default()
     }
 }
+
+/// #846 (D-28 of Phase 71): the destroy work meets a busy store and makes no
+/// final commit.
+///
+/// A file with written bytes is still open at the destroy (a forced
+/// unmount). Both upload slots wait in the held disk and the open pack is
+/// full, so the put of its finalize gives up at the stall limit of the slot
+/// wait (`slot_stall`: no upload ends). At that event the disk is free, so a
+/// commit after the finalize can finish. Before #846 that commit was made:
+/// it covered the write log, and the bytes of the file were in no commit.
+/// Now `shutdown` gives false, the head does not move, and the file stays
+/// dirty with all its bytes. A second destroy, with the disk free, commits
+/// the file.
+#[test]
+fn a_busy_finalize_at_destroy_makes_no_final_commit() {
+    const STALL: Duration = Duration::from_secs(1);
+    let _dog = watchdog();
+    let r = rig_with(|t| t.slot_stall = STALL);
+    let (ino, fh) = create(&r.fs, "open.bin", 0);
+    for i in 0..2 {
+        match request_write(&r.fs, fh, (i * MIB) as u64, &piece(i), 0) {
+            WriteResult::Ok(n) => assert_eq!(n as usize, MIB),
+            WriteResult::Error(e) => panic!("write {i}: errno {e}"),
+        }
+    }
+    let head = r.fs.meta().head_commit();
+    let stop = AtomicBool::new(false);
+    let (committed, took, counted) = thread::scope(|s| {
+        let helpers = slow_disk(&r, s, &stop);
+        // The helpers stop and the disk is freed also when an assert fails.
+        let _end = FreeDisk(&r, &stop);
+        r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
+        // After the fill: its hand-back counts on `slot_wait` too.
+        let slot_waits = r.fs.busy_counters().snapshot().slot_wait;
+        let (r, stop) = (&r, &stop);
+        // The disk is free at an event: the put of the finalize gave up (it
+        // counts one slot wait). Not at a time of the clock: a commit after
+        // the finalize can wait for the held uploads in real time (a sync),
+        // and then the clock does not move. The end of the scope joins the
+        // helpers: with the disk free, their uploads end, and a put that
+        // waits for a slot looks again within the wake cap of the writer.
+        s.spawn(move || {
+            let _helpers = helpers;
+            let t = Instant::now();
+            while r.fs.busy_counters().snapshot().slot_wait == slot_waits && t.elapsed() < HELD_WAIT {
+                // real time: event poll: the slot-wait count of the store (no event)
+                thread::sleep(Duration::from_millis(2));
+            }
+            stop.store(true, Ordering::SeqCst);
+            r.mem.hold_writes(false);
+        });
+        let t0 = r.manual.now();
+        r.manual.drive(STEP, LIMIT, || {
+            // No hand-back: the destroy thread waits by the rule of the engine.
+            let committed = r.fs.shutdown();
+            (committed, r.manual.now() - t0, r.fs.busy_counters().snapshot().slot_wait - slot_waits)
+        })
+    });
+    eprintln!("busy destroy: committed={committed} took={took:?} slot_waits={counted}");
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
+    assert!(counted == 1 && took >= STALL, "the finalize did not wait the stall limit for a slot: the store was not busy for it ({counted} slot waits in {took:?})");
+    assert!(!committed, "the final commit was made after a finalize that failed: it covers the write log of the open file");
+    assert!(!r.fs.final_commit_ok(), "the file system must keep the failed final commit");
+    assert_eq!(r.fs.meta().head_commit(), head, "the head moved: a commit covers the write log");
+    assert!(r.fs.has_open_writes(), "the open file must stay dirty after a finalize that failed");
+    check_content(&r.fs, ino, 2);
+    // The disk is free now: a second destroy stores the file and commits.
+    assert!(r.manual.drive(STEP, LIMIT, || r.fs.shutdown()), "a destroy on a free store commits");
+    assert_ne!(r.fs.meta().head_commit(), head, "the second destroy made the final commit");
+    assert!(!r.fs.has_open_writes(), "the second destroy stored the file");
+}
