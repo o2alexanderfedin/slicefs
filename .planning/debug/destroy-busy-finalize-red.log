@@ -47,3 +47,14 @@ panicked: setattr: ReplayStats { applied: 0, skipped: 1, last: None }
 ## IN-01: e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits (flush-on-fsync), on 099104ef
 busy destroy, flush-on-fsync: records in the journal in the finalize wait: 0; slot_waits=1 took=8s
 panicked: the journal must hold the create and the write before the finalize waits: 0 records
+
+# Session 3 (2026-12-27): IN-05, the lease after an unmount that left the write log. Red on 89b85759 + the new tests (no fix):
+# mount::tests::after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease
+IN-05, another writer first: lease after the failed unmount: None; the other writer waited 0ns and committed=true; next mount here: a.bin Err("lookup a.bin failed"), b.bin Ok(true), set-aside lines ["the write log of branch b was set aside at <tmp>/store/local/b.aside-1: another machine wrote the branch since; the records are not replayed"]
+panicked: an unmount that leaves a write log must keep the lease of the branch
+# mount::tests::after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays
+IN-05, this machine first: lease after the failed unmount None; the next mount waited 0ns; a.bin Ok(true); lease after a clean unmount None
+panicked: an unmount that leaves a write log must keep the lease of the branch
+# What happens: no damage (the open sets the journal aside: the last writer of the branch is not in it; the head of the other
+# writer stays, b.bin reads back). Loss: the records of this machine are not replayed (a.bin is not on the branch), and no
+# command puts a set-aside journal back. With the lease given back, the other writer takes the branch at once (0 s).

@@ -4,9 +4,9 @@ fixed_at: 2026-12-27T08:30:00Z
 review_path: .planning/debug/destroy-busy-finalize-REVIEW.md
 iteration: 1
 findings_in_scope: 11
-fixed: 8
-skipped: 3
-status: partial
+fixed: 9
+skipped: 2
+status: all_fixed
 ---
 
 # Debug #846 / #847: Code Review Fix Report
@@ -19,7 +19,7 @@ status: partial
 **Summary:**
 - Findings in scope: 11 (2 critical, 4 warning, 5 info; the owner put the info items in scope "if trivial and safe")
 - Fixed: 8 (CR-01, CR-02, WR-01, WR-02, WR-03, WR-04, IN-01, IN-02), plus the doc part of IN-03
-- Skipped: 3 (IN-03 code: no change needed; IN-04: not trivially safe; IN-05: owner decision)
+- Skipped: 2 (IN-03 code: no change needed; IN-04: not trivially safe). IN-05 was skipped as an owner decision, then fixed in session 3 (#849)
 - **Deviation for the owner to accept:** the messages name each file by its inode number and errno, not by its path (CR-01, WR-01, WR-02). SliceFS has no map from an inode to its path (`InodeMeta` has no parent, a cell has no name), and a scan of the directory tree is not bounded (the 1B-file design). The docs tell the user to run `find <mount point> -inum <inode>`; the FUSE `st_ino` is the SliceFS inode (`inode_to_file_attr` sets `ino: INodeNo(meta.ino)`; checked in code for the FUSE path, not by a test on macOS FSKit).
 - New issue: #848 "No way to mount a branch whose write log cannot be replayed" (WR-02)
 - Comment on #847: the WR-03 data loss in released code (v2.3.0 to v2.9.1)
@@ -41,12 +41,12 @@ Mutation evidence: `.planning/debug/destroy-busy-finalize-mutations.log` (sectio
 | IN-02 docs disagree with code | fixed | `835dc650` | docs-check pages, index, inbound | n/a (docs) |
 | IN-03 retry claim | doc fixed in `8ef86f7d`; code: skipped | `8ef86f7d` | n/a | n/a |
 | IN-04 abort paths lose buffered records | skipped | - | - | - |
-| IN-05 lease given back after a skipped final commit | skipped | - | - | - |
+| IN-05 lease given back after a skipped final commit | fixed in session 3 (#849): the lease stays when the write log stays for the next mount | session 3 | e2e `after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease` (red: the other writer waited 0 s, the log was set aside, `a.bin` not on the branch) | `IN05a`, `IN05b`, `IN05c`: each red |
 
-Test levels still open (the owner rule asks for unit, integration, regression and e2e for each change before the merge):
-- CR-02 and WR-03: unit tests only (they fail the replay on a short read error, then replay the kept log and check the data, `93cdf66b`). No integration or e2e test with a store read error of the inode tree.
-- WR-01 and IN-01: e2e tests only (no unit or integration test of `sync_for_replay` with a failed append, or of the early sync).
-- CR-01 has unit, integration and e2e tests; WR-04 is an e2e test; WR-02 has unit and e2e asserts.
+Test levels (the owner rule asks for unit, integration, regression and e2e for each change before the merge). Session 3 added the open levels:
+- CR-02 and WR-03: integration (`store_busy_tests`: a real pack read error of a cold inode, in the window of one replay record) and e2e (`mount::tests`: the full mount start with a backend read error in the record, then a later start reads the data). Mutations CR02, WR03a, WR03b, WR03c and the whole pre-fix code: red at each level, on the data.
+- WR-01 and IN-01: unit (`metadata` `sync_for_replay`; `slicefs` destroy with a failed append; destroy with a stub log that records the put count at each sync) and integration (`store_busy_tests`). Mutations WR01 and IN01: red at each level.
+- CR-01 has unit, integration and e2e tests; WR-04 is an e2e test; WR-02 has unit and e2e asserts. Each red-first test is also the regression test of its finding.
 
 The earlier mutations M1, M2, M3, M4, M5, M6 and M7 were ported to the final code and run again: all killed (see the mutation log). M0 (whole-fix revert) was not ported; M1 and M3 cover its two parts.
 
@@ -122,11 +122,12 @@ The earlier mutations M1, M2, M3, M4, M5, M6 and M7 were ported to the final cod
 **Reason:** not trivially safe. The abort runs because workers do not drain; a `flush_wal` there can block on the same stuck journal or disk, and then the process hangs in place of the abort. Needs its own bounded design (pre-existing, outside the diff).
 **Original issue:** with `flush-on-fsync` or `periodic`, the RAM records are lost at `std::process::abort()`.
 
-### IN-05: after a failed final commit, the writer lease is given back
+### IN-05: after a failed final commit, the writer lease is given back (fixed in session 3, #849)
 
 **File:** `crates/slicefs/src/mount.rs:1746` -> `crates/chunk-store/src/engine.rs:1076-1085`
-**Reason:** owner decision (keep the lease when the final commit was skipped with a pending log, or document the case). Not changed.
-**Original issue:** a mount from another host can take the branch at once and work from the old head without this machine's local log.
+**Session 1 and 2:** skipped (owner decision).
+**Session 3 (owner task 3):** investigated. No damage: every head move comes from a writer that took the branch and set `Branch.last`; the open replays a journal only when `Branch.last` is in its writer list, else it sets the journal aside. Loss: yes. A red e2e test showed it: after a failed final commit (log kept), a mount with another journal folder took the branch after 0 s and committed; the next mount here set the log aside (`b.aside-1`), and `a.bin` was not on the branch. No command puts a set-aside journal back. A start whose replay fails gave the lease back in the same way. Released v2.6.0 to v2.9.1. Issue #849.
+**Applied fix:** `ChunkStore::keep_lease_at_drop` (a field; the drop then does not close the writer, as for a lost lease). `test_destroy` keeps the lease on its two log-kept paths; `recover_pending` keeps it when the replay or the commit after it fails. The texts name the lease (`filesystem::LEASE_STAYS`). Docs: `write-log.md`, `config.md`, `install.md`, `machine-id.md`, `whats-new.md`. Tests at each level (unit chunk-store and slicefs, unit `recover_pending`, integration x2, e2e x4); mutations IN05a, IN05b, IN05c red.
 
 ## Gates (on the final head, in the worktree `slicefs-wt-destroy`, not in the main checkout)
 
@@ -135,7 +136,7 @@ The earlier mutations M1, M2, M3, M4, M5, M6 and M7 were ported to the final cod
 | `cargo test -p metadata` | exit 0: 323 passed, 0 failed |
 | `cargo test -p slicefs --lib` | final head `93cdf66b`, run alone: exit 0, 838 passed, 0 failed. (A first run on `835dc650`, started together with `cargo test -p metadata`, had 1 failure: `e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back`, "no event: the helpers ended" at the 10 s real-time limit, before the unmount of the test; 5 of 5 runs alone passed. Recorded on #842, same helpers as row 3 there.) |
 | `cargo test -p slicefs` integration targets (11) | exit 0: 65 passed |
-| `cargo test -p slicefs-cli` (lib + 84 targets in 12 batches of 7, each < 600 s) | all exit 0: 1160 passed, 0 failed, 14 ignored (85 `test result:` lines for 85 targets, counted with no anchor; the 1213 of the first session is not the same count and was not reproduced) |
+| `cargo test -p slicefs-cli` (lib + 84 targets in 12 batches of 7, each < 600 s) | all exit 0: 1160 passed, 0 failed, 14 ignored. Correction (session 3): this run had 85 `test result:` lines for the lib and 84 of the 85 test targets; the folder target `crash_inproc` (55 tests, 1 ignored) did not run, because the batch script listed `tests/*.rs` only. Lib + 85 targets at `89b85759` = 1214 passed, 15 ignored; the 1213 of the first session (`e929583d`, one test less) was right. Session 3 ran all 85 targets on `d5d81d67`: 1134 passed, 15 ignored (lib + targets = 1221) |
 | `cargo clippy -p metadata -p slicefs -p slicefs-cli --all-targets -- -D warnings` | exit 0 (and `-p slicefs` again on `93cdf66b`: exit 0) |
 | `scripts/storage-inventory.sh --gate` | exit 0 (unclassified=0, store-path=0) |
 | `scripts/time-inventory.sh --gate` | exit 0 (unclassified=0, fixed-wait=0, busy-wait=0, unmarked=0) |

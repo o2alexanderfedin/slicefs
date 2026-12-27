@@ -587,3 +587,321 @@ test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fin
 # IN01 killed (e2e journal probe). WR-04: under M6 the e2e test now fails on the data (next start: 65536 bytes, new=false).
 # M1, M2, M3, M4, M5, M6, M7 on the final code: all killed. M4 is now killed by the failed-log e2e test (the early sync of IN-01
 # already writes out the buffered records, so the flush-on-fsync e2e test no longer needs the late sync).
+
+# Session 3 (2026-12-27, from 89b85759): CR-02 / WR-03 at the integration and e2e levels
+# Tests: unit oplog::tests (existing), e2e mount::tests::a_store_read_error_* (3, new), integration store_busy_tests a_store_read_error_* (3, new).
+# Each mutation undoes one part of the fix; PRE_FIX_all_four is the code before the fix.
+=== fixed (no mutation)
+exit=0
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 827 filtered out; finished in 13.79s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 2.05s
+=== mutation CR02_any_read_error_is_gone
+exit=1
+read error in a replayed setattr: first=Err("write log replay failed: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 1503, mode: Some(384), uid: None, gid: None, size: None, atime: None, mtime: None }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start mode: Ok(Some(384))
+read error in a replayed truncate: first=Ok(()) reads_failed=2; next start: Ok((65536, false))
+thread 'mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content' (103634030) panicked at crates/slicefs/src/mount.rs:5308:9:
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... FAILED
+read error in a replayed setxattr: first=Err("write log replay failed: write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1503, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.n: Ok(Some([110, 101, 119]))
+read error in a replayed write: first=Err("write log replay failed: write log record 0 (write) did not replay: errno 5: Write { ino: 1503, offset: 0, len: 3000 }; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start: Ok((65536, true))
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... ok
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+thread 'oplog::tests::a_truncate_whose_inode_read_fails_is_an_error' (103635844) panicked at crates/slicefs/src/oplog.rs:644:23:
+test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+read error in a replayed removexattr: first=Err("write log replay failed: write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1503, name: \"user.k\" }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.k: Ok(None)
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test result: FAILED. 12 passed; 2 failed; 0 ignored; 0 measured; 827 filtered out; finished in 10.30s
+error: test failed, to rerun pass `-p slicefs --lib`
+read error in a setxattr: first=Err("write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1502, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.n=Some([110, 101, 119])
+read error in a removexattr: first=Err("write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1502, name: \"user.k\" }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.k=None
+read error in a truncate: first=Ok(ReplayStats { applied: 2, skipped: 1, last: None }) failed_reads=2 next: Ok(65536)
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay' (103653542) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1362:5:
+read error in a write: first=Err("write log record 0 (write) did not replay: errno 5: Write { ino: 1502, offset: 0, len: 3000 }") failed_reads=1 next: new bytes=Ok(true)
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 1.07s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation WR03a_open_maps_any_error_to_ENOENT
+exit=1
+read error in a replayed setattr: first=Err("write log replay failed: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 1503, mode: Some(384), uid: None, gid: None, size: None, atime: None, mtime: None }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start mode: Ok(Some(384))
+read error in a replayed truncate: first=Err("write log replay failed: write log record 0 (truncate) did not replay: errno 2: Truncate { ino: 1503 }; the write log stays as it was, and the next mount replays it again") reads_failed=2; next start: Ok((3000, true))
+thread 'mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content' (103669176) panicked at crates/slicefs/src/mount.rs:5286:9:
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... FAILED
+read error in a replayed setxattr: first=Err("write log replay failed: write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1503, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.n: Ok(Some([110, 101, 119]))
+read error in a replayed write: first=Ok(()) reads_failed=1; next start: Ok((65536, false))
+thread 'mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes' (103669329) panicked at crates/slicefs/src/mount.rs:5327:9:
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... FAILED
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+thread 'oplog::tests::a_truncate_whose_inode_read_fails_is_an_error' (103670057) panicked at crates/slicefs/src/oplog.rs:645:9:
+test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... FAILED
+thread 'oplog::tests::a_write_whose_inode_read_fails_is_an_error' (103670105) panicked at crates/slicefs/src/oplog.rs:666:23:
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+read error in a replayed removexattr: first=Err("write log replay failed: write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1503, name: \"user.k\" }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.k: Ok(None)
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test result: FAILED. 10 passed; 4 failed; 0 ignored; 0 measured; 827 filtered out; finished in 9.22s
+error: test failed, to rerun pass `-p slicefs --lib`
+read error in a setxattr: first=Err("write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1502, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.n=Some([110, 101, 119])
+read error in a removexattr: first=Err("write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1502, name: \"user.k\" }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.k=None
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay' (103684314) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1342:5:
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay' (103684387) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1381:5:
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 1.17s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation WR03b_write_arm_skips_any_open_error
+exit=1
+read error in a replayed setattr: first=Err("write log replay failed: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 1503, mode: Some(384), uid: None, gid: None, size: None, atime: None, mtime: None }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start mode: Ok(Some(384))
+read error in a replayed truncate: first=Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 1503 }; the write log stays as it was, and the next mount replays it again") reads_failed=2; next start: Ok((3000, true))
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... ok
+read error in a replayed write: first=Ok(()) reads_failed=1; next start: Ok((65536, false))
+thread 'mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes' (103692603) panicked at crates/slicefs/src/mount.rs:5327:9:
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... FAILED
+read error in a replayed setxattr: first=Err("write log replay failed: write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1503, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.n: Ok(Some([110, 101, 119]))
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... ok
+thread 'oplog::tests::a_write_whose_inode_read_fails_is_an_error' (103694632) panicked at crates/slicefs/src/oplog.rs:666:23:
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+read error in a replayed removexattr: first=Err("write log replay failed: write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1503, name: \"user.k\" }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.k: Ok(None)
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test result: FAILED. 12 passed; 2 failed; 0 ignored; 0 measured; 827 filtered out; finished in 10.42s
+error: test failed, to rerun pass `-p slicefs --lib`
+read error in a setxattr: first=Err("write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1502, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.n=Some([110, 101, 119])
+read error in a removexattr: first=Err("write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1502, name: \"user.k\" }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.k=None
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay' (103702735) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1381:5:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 1.07s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation WR03c_change_guard_is_err
+exit=1
+read error in a replayed setattr: first=Ok(()) reads_failed=1; next start mode: Ok(Some(420))
+thread 'mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it' (103712036) panicked at crates/slicefs/src/mount.rs:5351:9:
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... FAILED
+read error in a replayed truncate: first=Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 1503 }; the write log stays as it was, and the next mount replays it again") reads_failed=2; next start: Ok((3000, true))
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... ok
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+thread 'oplog::tests::a_setattr_whose_inode_read_fails_is_an_error' (103712672) panicked at crates/slicefs/src/oplog.rs:697:63:
+test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+read error in a replayed write: first=Err("write log replay failed: write log record 0 (write) did not replay: errno 5: Write { ino: 1503, offset: 0, len: 3000 }; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start: Ok((65536, true))
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test result: FAILED. 12 passed; 2 failed; 0 ignored; 0 measured; 827 filtered out; finished in 7.30s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay' (103716741) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1402:5:
+read error in a write: first=Err("write log record 0 (write) did not replay: errno 5: Write { ino: 1502, offset: 0, len: 3000 }") failed_reads=1 next: new bytes=Ok(true)
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.60s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation PRE_FIX_all_four
+exit=1
+read error in a replayed setattr: first=Ok(()) reads_failed=1; next start mode: Ok(Some(420))
+thread 'mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it' (103723077) panicked at crates/slicefs/src/mount.rs:5351:9:
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... FAILED
+read error in a replayed truncate: first=Ok(()) reads_failed=2; next start: Ok((65536, false))
+thread 'mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content' (103723078) panicked at crates/slicefs/src/mount.rs:5308:9:
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... FAILED
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+thread 'oplog::tests::a_setattr_whose_inode_read_fails_is_an_error' (103723709) panicked at crates/slicefs/src/oplog.rs:697:63:
+test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+thread 'oplog::tests::a_truncate_whose_inode_read_fails_is_an_error' (103723775) panicked at crates/slicefs/src/oplog.rs:641:23:
+test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... FAILED
+thread 'oplog::tests::a_write_whose_inode_read_fails_is_an_error' (103723801) panicked at crates/slicefs/src/oplog.rs:663:23:
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+read error in a replayed write: first=Ok(()) reads_failed=1; next start: Ok((65536, false))
+thread 'mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes' (103723389) panicked at crates/slicefs/src/mount.rs:5327:9:
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... FAILED
+test result: FAILED. 8 passed; 6 failed; 0 ignored; 0 measured; 827 filtered out; finished in 6.74s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay' (103727326) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1402:5:
+read error in a truncate: first=Ok(ReplayStats { applied: 2, skipped: 1, last: None }) failed_reads=2 next: Ok(65536)
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay' (103727360) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1362:5:
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay' (103727366) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1381:5:
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.60s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+# Summary (session 3, CR-02 / WR-03): fixed code green. Every mutation is killed at each level on the data, not only on a text:
+# CR02  -> e2e truncate: start Ok, next start 65536 old bytes (new=false); integration truncate: replay Ok, 65536 bytes; unit truncate.
+# WR03a -> e2e write: start Ok, next start 65536 old bytes; integration write (data); unit write. (Also kills the truncate e2e/integration on the errno text: errno 2.)
+# WR03b -> e2e write (data), integration write (data), unit write.
+# WR03c -> e2e change: setattr start Ok, next mode 0o644 (420); integration change (data); unit setattr.
+# PRE_FIX_all_four (the code before the fix) -> all 3 e2e, all 3 integration, 3 unit tests red.
+
+# Session 3: WR-01 / IN-01 at the unit and integration levels (e2e tests from the review fix session included)
+=== fixed (no mutation)
+exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 1.48s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 839 filtered out; finished in 2.11s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.71s
+=== mutation WR01_failed_log_ignored
+exit=1
+thread 'store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back' (103774111) panicked at crates/metadata/src/store.rs:2466:9:
+test store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 178 filtered out; finished in 1.12s
+error: test failed, to rerun pass `-p metadata --lib`
+test filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored ... write log append failed (fsync fails until the next commit): write log I/O error: a failed append (test hook)
+thread 'filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored' (103784393) panicked at crates/slicefs/src/filesystem.rs:8549:9:
+thread 'patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file' (103784616) panicked at crates/slicefs/src/patient_wait_tests.rs:3214:5:
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 839 filtered out; finished in 1.76s
+error: test failed, to rerun pass `-p slicefs --lib`
+test a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored ... write log append failed (fsync fails until the next commit): write log I/O error: a failed append (test hook)
+thread 'a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored' (103789445) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1446:5:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.66s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation IN01_no_early_log_sync
+exit=1
+test store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 1.46s
+test filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored ... write log append failed (fsync fails until the next commit): write log I/O error: a failed append (test hook)
+thread 'filesystem::tests::the_destroy_work_syncs_the_write_log_before_the_first_finalize' (103796979) panicked at crates/slicefs/src/filesystem.rs:8615:9:
+thread 'patient_wait_tests::e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits' (103797020) panicked at crates/slicefs/src/patient_wait_tests.rs:3259:5:
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 839 filtered out; finished in 2.08s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_busy_destroy_syncs_the_write_log_before_the_finalize_waits' (103800913) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1518:5:
+test a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored ... write log append failed (fsync fails until the next commit): write log I/O error: a failed append (test hook)
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.77s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+# Summary (session 3, WR-01 / IN-01): fixed code green (unit metadata 1, unit + e2e slicefs 4, integration 2).
+# WR01_failed_log_ignored -> red: metadata unit sync_for_replay_says_when_the_log_can_give_the_requests_back, slicefs unit
+#   after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored, e2e e2e_failed_log_..., integration
+#   a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored (all on the missing final commit / the data).
+# IN01_no_early_log_sync -> red: slicefs unit the_destroy_work_syncs_the_write_log_before_the_first_finalize (first sync after
+#   the puts of the finalize), e2e e2e_a_busy_destroy_syncs_..., integration a_busy_destroy_syncs_the_write_log_before_the_finalize_waits
+#   (first sync after the slot wait).
+
+# Session 3: IN-05 (#849): the lease stays when the write log stays for the next mount. Tests: unit chunk-store
+# a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop, unit slicefs a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch,
+# e2e mount after_an_unmount_that_left_a_write_log_* (2) + a_failed_start_renews_nothing + join text, e2e patient_wait busy finalize (lease check),
+# integration temp_branch_tests a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays.
+=== fixed (no mutation)
+exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 840 filtered out; finished in 8.53s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.76s
+=== mutation IN05a_drop_ignores_keep
+exit=1
+thread 'engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop' (103902969) panicked at crates/chunk-store/src/engine.rs:1219:9:
+test engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p chunk-store --lib`
+thread 'filesystem::tests::a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch' (103911037) panicked at crates/slicefs/src/filesystem.rs:8676:13:
+thread 'mount::tests::a_failed_start_renews_nothing' (103912020) panicked at crates/slicefs/src/mount.rs:4765:9:
+thread 'mount::tests::after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease' (103912099) panicked at crates/slicefs/src/mount.rs:5486:9:
+thread 'mount::tests::after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays' (103912251) panicked at crates/slicefs/src/mount.rs:5520:9:
+thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (103912327) panicked at crates/slicefs/src/patient_wait_tests.rs:3048:5:
+test result: FAILED. 1 passed; 5 failed; 0 ignored; 0 measured; 840 filtered out; finished in 6.45s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays' (103935822) panicked at crates/slicefs-cli/tests/temp_branch_tests.rs:541:5:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.65s
+error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+=== mutation IN05b_destroy_keeps_nothing
+exit=1
+test engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.02s
+thread 'filesystem::tests::a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch' (103945806) panicked at crates/slicefs/src/filesystem.rs:8674:13:
+thread 'mount::tests::after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease' (103947981) panicked at crates/slicefs/src/mount.rs:5486:9:
+thread 'mount::tests::after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays' (103948110) panicked at crates/slicefs/src/mount.rs:5520:9:
+thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (103948199) panicked at crates/slicefs/src/patient_wait_tests.rs:3048:5:
+test result: FAILED. 2 passed; 4 failed; 0 ignored; 0 measured; 840 filtered out; finished in 7.55s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays' (103955001) panicked at crates/slicefs-cli/tests/temp_branch_tests.rs:541:5:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 6.77s
+error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+=== mutation IN05c_failed_replay_keeps_nothing
+exit=1
+test engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.00s
+thread 'mount::tests::a_failed_start_renews_nothing' (103966147) panicked at crates/slicefs/src/mount.rs:4764:9:
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 840 filtered out; finished in 7.55s
+error: test failed, to rerun pass `-p slicefs --lib`
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 6.29s
+# IN-05, the failed replay at a start: unit mount::tests::a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front, integration
+# temp_branch_tests a_start_whose_replay_fails_keeps_the_lease, e2e a_failed_start_renews_nothing (lease check).
+=== fixed (no mutation)
+exit=0
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 845 filtered out; finished in 1.34s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 1.61s
+=== mutation IN05c_failed_replay_keeps_nothing
+exit=1
+thread 'mount::tests::a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front' (104010189) panicked at crates/slicefs/src/mount.rs:4822:17:
+thread 'mount::tests::a_failed_start_renews_nothing' (104010238) panicked at crates/slicefs/src/mount.rs:4764:9:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 845 filtered out; finished in 0.53s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_start_whose_replay_fails_keeps_the_lease' (104013730) panicked at crates/slicefs-cli/tests/temp_branch_tests.rs:571:5:
+test a_start_whose_replay_fails_keeps_the_lease ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 19 filtered out; finished in 1.68s
+error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+=== mutation IN05a_drop_ignores_keep
+exit=1
+thread 'mount::tests::a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front' (104039637) panicked at crates/slicefs/src/mount.rs:4823:17:
+thread 'mount::tests::a_failed_start_renews_nothing' (104039688) panicked at crates/slicefs/src/mount.rs:4765:9:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 845 filtered out; finished in 0.65s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_start_whose_replay_fails_keeps_the_lease' (104046121) panicked at crates/slicefs-cli/tests/temp_branch_tests.rs:571:5:
+test a_start_whose_replay_fails_keeps_the_lease ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 19 filtered out; finished in 1.77s
+error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+# Summary (session 3, IN-05 / #849): fixed code green.
+# IN05a_drop_ignores_keep (Drop always closes the writer) -> red: chunk-store unit, slicefs unit, e2e x2 (another journal waits; this machine),
+#   e2e a_failed_start_renews_nothing, e2e patient_wait busy finalize, integration x2 (temp_branch_tests), unit recover_pending.
+# IN05b_destroy_keeps_nothing (test_destroy never keeps the lease) -> red: slicefs unit, e2e x2, e2e patient_wait, integration (failed final commit).
+#   Not red (not its target): a_failed_start_renews_nothing, the join text test, the chunk-store unit.
+# IN05c_failed_replay_keeps_nothing (recover_pending does not keep it) -> red: unit recover_pending, e2e a_failed_start_renews_nothing,
+#   integration a_start_whose_replay_fails_keeps_the_lease.
+
+# Session 3: WR03c with the setattr case (and then the setxattr case) taken out of the change tests (a text change of the tests,
+# mutation only), so the red result of setxattr and of removexattr shows too (the change tests stop at their first failed case).
+=== mutation WR03c_setxattr_first
+exit=1
+read error in a replayed setxattr: first=Ok(()) reads_failed=1; next start user.n: Ok(None)
+thread 'mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it' (104602662) panicked at crates/slicefs/src/mount.rs:5414:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 846 filtered out; finished in 0.77s
+error: test failed, to rerun pass `-p slicefs --lib`
+read error in a setxattr: first=Ok(ReplayStats { applied: 0, skipped: 1, last: None }) failed_reads=1 next user.n=None
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay' (104603649) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1403:5:
+test a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.20s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation WR03c_removexattr_first
+exit=1
+read error in a replayed removexattr: first=Ok(()) reads_failed=1; next start user.k: Ok(Some([111, 108, 100]))
+thread 'mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it' (104606285) panicked at crates/slicefs/src/mount.rs:5414:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 846 filtered out; finished in 0.80s
+error: test failed, to rerun pass `-p slicefs --lib`
+read error in a removexattr: first=Ok(ReplayStats { applied: 0, skipped: 1, last: None }) failed_reads=1 next user.k=Some([111, 108, 100])
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay' (104607841) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1403:5:
+test a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.19s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+# Summary: setxattr and removexattr are red too, at both levels, on the data: e2e setxattr start Ok, next start user.n None;
+# e2e removexattr start Ok, next start user.k still "old"; integration the same (replay Ok, 1 skipped).
