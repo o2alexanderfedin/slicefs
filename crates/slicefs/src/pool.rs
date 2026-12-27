@@ -142,6 +142,15 @@ impl Watch {
         Watch { seen: (ticks, store_ticks), since: now }
     }
 
+    /// A watch that starts now with the counts of `p`. The counts and the
+    /// time are one snapshot (`storage_engine::progress_at`, #853): a change
+    /// between the read of the counts and the read of the clock is a change
+    /// before the start, not a change after it. It returns the start time.
+    pub(crate) fn start(clock: &dyn Clock, p: &Progress) -> (Watch, Duration) {
+        let ((t, st, _), now) = storage_engine::progress_at(|| p.read(), clock);
+        (Watch::new(t, st, now), now)
+    }
+
     /// A change of a count, or work in flight (`uninterruptible > 0`), is
     /// progress: it moves `since` to `now`. `Abort` only when `limit` has
     /// passed since `since`.
@@ -159,10 +168,12 @@ impl Watch {
     }
 
     /// `check` with the counts of `p` and the time of `clock` (the clock that
-    /// the watch started on). It returns the time that it read.
+    /// the watch started on). It returns the time that it read. The counts
+    /// and the time are one snapshot (`storage_engine::progress_at`, #853):
+    /// a tick between the read of the counts and the read of the clock is in
+    /// the counts, so a check at the limit does not abort on old counts.
     pub(crate) fn check_now(&mut self, clock: &dyn Clock, p: &Progress, limit: Duration) -> (Verdict, Duration) {
-        let (t, st, u) = p.read();
-        let now = clock.now();
+        let ((t, st, u), now) = storage_engine::progress_at(|| p.read(), clock);
         (self.check(t, st, u, now, limit), now)
     }
 }
@@ -480,9 +491,7 @@ impl Pool {
             chunk_store::sync::rank::held()
         );
         let s = &*self.shared;
-        let start = s.clock.now();
-        let (t, st, _) = s.progress.read();
-        let mut watch = Watch::new(t, st, start);
+        let (mut watch, start) = Watch::start(&*s.clock, &s.progress);
         let mut last_warn = start;
         let mut q = s.lock();
         let scope = SliceScope::new(&*s.clock);
@@ -540,8 +549,7 @@ impl Pool {
     fn close_and_wait(&self, limit: Duration) -> Result<(), usize> {
         let s = &*self.shared;
         let n = self.workers.len();
-        let (t, st, _) = s.progress.read();
-        let mut watch = Watch::new(t, st, s.clock.now());
+        let (mut watch, _) = Watch::start(&*s.clock, &s.progress);
         let mut q = s.lock();
         q.closed = true;
         s.not_empty.notify_all();
@@ -681,6 +689,49 @@ mod tests {
         assert_eq!(w.check(1, 0, 0, base + Duration::from_secs(250), limit), Verdict::Wait);
         assert_eq!(w.check(1, 0, 0, base + Duration::from_secs(349), limit), Verdict::Wait);
         assert_eq!(w.check(1, 0, 0, base + Duration::from_secs(350), limit), Verdict::Abort);
+    }
+
+    /// A clock at a time that the test sets. When armed, it adds one tick to
+    /// the progress of the pool inside its next `now()`, before it gives the
+    /// time: a job that ends between the read of the counts and the read of
+    /// the clock.
+    struct TickInNow {
+        at: std::sync::Mutex<Duration>,
+        p: Arc<Progress>,
+        armed: std::sync::atomic::AtomicBool,
+    }
+
+    impl Clock for TickInNow {
+        fn now(&self) -> Duration {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.p.ticks.fetch_add(1, Ordering::SeqCst);
+            }
+            *self.at.lock().unwrap()
+        }
+        fn sleep(&self, _: Duration) {}
+    }
+
+    /// #853: the watch of `submit`, of the drain and of the retry park reads
+    /// the counts and the clock as one snapshot. A tick between the two reads
+    /// came before the time that the watch reads: the check at the limit
+    /// gives `Wait`, not a false `Abort` (the daemon aborts on it). And a tick
+    /// in the start is not a tick after the start: with no later tick the
+    /// watch aborts at exactly the limit, not one check later.
+    #[test]
+    fn watch_sees_a_tick_between_its_reads_of_the_counts_and_the_clock() {
+        let limit = Duration::from_secs(100);
+        let p = Arc::new(Progress::default());
+        let clock = TickInNow { at: std::sync::Mutex::new(Duration::from_secs(1000)), p: Arc::clone(&p), armed: false.into() };
+        let (mut w, start) = Watch::start(&clock, &p);
+        *clock.at.lock().unwrap() = start + limit;
+        clock.armed.store(true, Ordering::SeqCst);
+        assert_eq!(w.check_now(&clock, &p, limit).0, Verdict::Wait, "a tick before the time of the check is progress");
+
+        clock.armed.store(true, Ordering::SeqCst);
+        let (mut w, start) = Watch::start(&clock, &p);
+        assert!(!clock.armed.load(Ordering::SeqCst), "the start read the clock");
+        *clock.at.lock().unwrap() = start + limit;
+        assert_eq!(w.check_now(&clock, &p, limit).0, Verdict::Abort, "a tick in the start is not a tick after the start");
     }
 
     #[test]

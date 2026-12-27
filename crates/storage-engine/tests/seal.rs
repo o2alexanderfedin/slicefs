@@ -1535,13 +1535,15 @@ fn a_put_does_not_get_busy_from_the_background_uploads_of_other_threads() {
 
 /// A store clock for the test of the snapshot of a slot wait: it passes each
 /// call to a `ManualClock`, counts the slices of each thread, and, when armed
-/// for a thread, adds 1 to the progress count of the store inside the next
-/// `now()` of that thread, before it reads the time (an upload of the store
-/// that ends between the read of the count and the read of the clock).
+/// for a thread and a time, adds 1 to the progress count of the store inside
+/// the first `now()` of that thread at or after that time, before it gives
+/// the time (an upload of the store that ends between the read of the count
+/// and the read of the clock of that turn). A turn of the waiter before that
+/// time (it looks about once a `TICK` of real time) does not use it up.
 struct BumpClock {
     clock: Arc<ManualClock>,
     progress: Arc<std::sync::atomic::AtomicU64>,
-    armed: std::sync::Mutex<Option<std::thread::ThreadId>>,
+    armed: std::sync::Mutex<Option<(std::thread::ThreadId, Duration)>>,
     slices: std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, usize>>,
 }
 
@@ -1555,7 +1557,10 @@ impl BumpClock {
 impl Clock for BumpClock {
     fn now(&self) -> Duration {
         let mut armed = self.armed.lock().unwrap();
-        if *armed == Some(std::thread::current().id()) {
+        if let Some((id, at)) = *armed
+            && id == std::thread::current().id()
+            && self.clock.now() >= at
+        {
             *armed = None;
             self.progress.fetch_add(1, Ordering::AcqRel);
         }
@@ -1621,21 +1626,19 @@ fn a_slot_wait_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock()
         let id = c.thread().id();
         until(&|| "the put does not wait on the clock".to_string(), || clock.slices_of(id) > 0);
         let start = manual.now();
-        let before = clock.slices_of(id);
         // The turn of the put at its deadline reads the clock with the count
         // one more than the count that a read before the clock gives.
-        *clock.armed.lock().unwrap() = Some(id);
+        *clock.armed.lock().unwrap() = Some((id, start + wait));
         manual.advance(wait);
-        // The turn at the deadline ended: the put gave a result, or it waits
-        // again (a new slice).
-        until(&|| "the put did not end its turn at the deadline".to_string(), || c.is_finished() || clock.slices_of(id) > before);
-        let waiting = !c.is_finished();
-        let at = manual.now() - start;
+        let fired = clock.armed.lock().unwrap().is_none();
+        // The holds end: a put that still waits gets a slot and gives Ok; a
+        // put that gave `Busy` at its deadline keeps that result.
         m.hold_writes(false);
         a.join().unwrap();
         b.join().unwrap();
-        (c.join().unwrap().map(|_| at), waiting)
+        (c.join().unwrap(), fired)
     });
-    assert!(waiting, "the put gave {verdict:?} at its stall deadline: it missed the upload end that came before the time it read");
+    assert!(waiting, "the upload end in the turn at the deadline did not come: the test did not run the case");
+    assert!(verdict.is_ok(), "the put gave {verdict:?}: at its stall deadline it missed the upload end that came before the time it read");
     w.flush().unwrap();
 }

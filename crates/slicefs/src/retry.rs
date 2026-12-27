@@ -471,8 +471,7 @@ impl RetryPark {
     /// thread has already ended.
     pub fn close_and_drain(&self, limit: Duration) -> Result<(), usize> {
         let s = &*self.shared;
-        let (t, store, _) = s.progress.read();
-        let mut watch = Watch::new(t, store, s.clock.now());
+        let (mut watch, _) = Watch::start(&*s.clock, &s.progress);
         let mut st = s.lock();
         close(s, &mut st);
         s.wake.notify_all();
