@@ -118,14 +118,22 @@ continues:
 4. Print the `Replayed` line on stdout, then read the branch again.
 
 A record that does not apply stops the mount with an error that names its
-place: `write log record <n>`. Thus no record is lost without an error.
+place, its kind, the errno and the record: `write log record <n> (<kind>)
+did not replay: errno <e>: <record>`. The record names the inode. A write
+shows the length of its bytes, not the bytes. Thus no record is lost
+without an error.
 A write, a truncate, a setattr or an xattr change of an inode that is gone
-(the replay reclaimed it) is a skipped record, not an error. A truncate of
-an inode that is there, whose open with `O_TRUNC` fails (for example, on a
-busy store at the put of the empty manifest page), does not apply, and it
-stops the mount (#847).
+(the replay reclaimed it) is a skipped record, not an error. Only an inode
+that is not there (`MetaError::NotFound`, errno `ENOENT`) is "gone". A store read error
+of the inode (errno `EIO`) is not: it stops the mount (#846 review, CR-02
+and WR-03). Before this fix, any read error counted as a gone inode, and
+the record was dropped. A truncate of an inode that is there, whose open
+with `O_TRUNC` fails (for example, on a busy store at the put of the empty
+manifest page), does not apply, and it stops the mount (#847).
 After a replay or commit error, the journal stays as it was, for the next
-start.
+start. The error of the mount start says this. If the error does not clear
+up, each later mount stops at the same record. No command can mount such
+a branch for writes now ([#848](https://github.com/o2alexanderfedin/slicefs/issues/848)).
 
 A store that this release can only read (the store header has a
 ro_compat flag, a read-only compatibility flag, that this release does not
@@ -244,13 +252,23 @@ Each commit of a mount writes the line
 commit timer commits every 30 s by default (`--commit-interval`), and the
 unmount makes a final commit.
 
-If the unmount cannot store the bytes of an open file (for example, when
-the store is busy: no pack upload ends for the stall limit), the unmount
-makes no final commit. That commit would cover the records of the file,
-but the bytes of the file are in no commit (#846). The unmount writes out
-the log, syncs it, and stops. The mount exits with code 1, and the next
-mount replays the log. The other open files also wait for that replay.
-Each more store of a file can wait one more stall limit and gives nothing.
+Before the unmount stores the first open file, it writes out the log and
+syncs it. A store on a busy store can wait one stall limit, and a stop
+that kills the process in that wait keeps the records of a buffered log
+(`flush-on-fsync`, `periodic`).
+
+The unmount may not store the bytes of an open file (for example, when
+the store is busy: no pack upload ends for the stall limit). The result
+depends on the log (#846):
+
+| Log | What the unmount does | What stays |
+|---|---|---|
+| `per-op`, `flush-on-fsync`, `periodic`, and no append of the log failed | It makes no final commit. That commit would cover the records of the file, but the bytes of the file are in no commit. It writes out the log, syncs it, and stops at the first file that fails. | All changes since the last commit. The next mount replays the log. The other open files also wait for that replay: each more store of a file can wait one more stall limit and gives nothing. |
+| `no-wal` (the log keeps no request records), or an earlier append of the log failed (the log has a hole until the next commit) | It stores the other open files, then makes the final commit of all that is stored. A commit is the only way to keep the changes. | All changes, except the bytes of the files that were not stored. Those bytes are lost. A read of such a file can fail with an I/O error (errno 5). |
+
+In both cases the mount exits with code 1. The error names the inode and
+the errno of each file that was not stored, and it says what stays. It
+says that the next mount replays the log only when that is true.
 
 ## Overlays
 
