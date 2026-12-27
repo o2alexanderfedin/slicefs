@@ -905,3 +905,43 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out;
 error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
 # Summary: setxattr and removexattr are red too, at both levels, on the data: e2e setxattr start Ok, next start user.n None;
 # e2e removexattr start Ok, next start user.k still "old"; integration the same (replay Ok, 1 skipped).
+
+# Session 3b (coordinator): the two changes with no killing test. (1) the reset keep_lease_at_drop(false) at the start of
+# test_destroy: unit filesystem::tests::a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back, integration store_busy_tests
+# a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back (a mount calls shutdown once, so no e2e level). (2) the keep at
+# "commit after replay failed" in recover_pending: unit mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front,
+# integration temp_branch_tests a_start_whose_commit_after_the_replay_fails_keeps_the_lease, e2e mount::tests::a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays.
+=== fixed (no mutation)
+exit=0
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 845 filtered out; finished in 4.91s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.03s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 3.12s
+=== mutation RESET_keep_not_reset
+exit=1
+thread 'filesystem::tests::a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back' (104683114) panicked at crates/slicefs/src/filesystem.rs:8715:9:
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 845 filtered out; finished in 5.21s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back' (104685419) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1570:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.04s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation COMMIT_KEEP_removed
+exit=1
+thread 'mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front' (104688048) panicked at crates/slicefs/src/mount.rs:4894:9:
+thread 'mount::tests::a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays' (104688136) panicked at crates/slicefs/src/mount.rs:4938:9:
+test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 845 filtered out; finished in 5.18s
+error: test failed, to rerun pass `-p slicefs --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.03s
+thread 'a_start_whose_commit_after_the_replay_fails_keeps_the_lease' (104690345) panicked at crates/slicefs-cli/tests/temp_branch_tests.rs:684:5:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 19 filtered out; finished in 2.93s
+error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+# Summary (session 3b): fixed code green (slicefs 5, store_busy_tests 1, temp_branch_tests 2).
+# RESET_keep_not_reset -> red on the lease assert: unit a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back
+#   (the branch stays leased after the drop), integration a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back
+#   (1 lease record after the drop, want 0). The other IN-05 tests stay green (not their change).
+# COMMIT_KEEP_removed -> red on the lease assert: unit a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front,
+#   e2e a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays, integration
+#   a_start_whose_commit_after_the_replay_fails_keeps_the_lease. The failed-replay tests stay green (their site keeps).
+# Gates of session 3b (tests only, slicefs and slicefs-cli; one cargo process at a time, each < 600 s): slicefs lib alone 850 passed,
+# slicefs integration 65, example 1, doc 2; slicefs-cli lib + bins + examples 167; store_busy_tests + temp_branch_tests 40 passed,
+# 1 ignored; clippy -p slicefs -p slicefs-cli --all-targets -D warnings: exit 0 (after `.err().expect` -> `expect_err` in the new
+# integration test); storage-inventory and time-inventory --gate: exit 0.
