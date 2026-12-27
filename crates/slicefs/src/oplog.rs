@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use crate::filesystem::SliceFsFilesystem;
 use crate::handlers;
+use slicefs_traits::metadata::MetaError;
 
 /// One logged request.
 #[derive(Debug, Clone, PartialEq)]
@@ -436,7 +437,9 @@ impl<'a> Replayer<'a> {
                 match handlers::handle_open(fs, *ino, libc::O_RDWR | libc::O_TRUNC) {
                     handlers::OpenResult::Ok(fh, _) => { self.handles.insert(*ino, fh); }
                     // An inode that replay has already reclaimed is skipped.
-                    _ if fs.test_getattr(*ino).is_err() => { self.stats.skipped += 1; return Ok(()); }
+                    // Only `NotFound` says that: another read error (the
+                    // store) does not, and it stops the replay below.
+                    _ if matches!(fs.test_getattr(*ino), Err(MetaError::NotFound(_))) => { self.stats.skipped += 1; return Ok(()); }
                     // The truncate did not replay (it puts the empty manifest
                     // page: a busy store, a store error). Later writes would go
                     // on the old bytes, and the commit after the replay covers
@@ -561,6 +564,33 @@ mod tests {
         assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
         fs.set_read_only(true);
         let err = replay(&fs, &[Record { time: (1_700_000_000, 0), op: Op::Truncate { ino } }.encode()]).unwrap_err();
+        assert!(err.starts_with("write log record 0 (truncate) did not replay"), "{err}");
+    }
+
+    /// A file `t` with content, released, and its inode.
+    fn file_with_content(fs: &SliceFsFilesystem) -> u64 {
+        let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(fs, 1, "t", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+            panic!("create t")
+        };
+        assert!(matches!(handlers::handle_write(fs, fh, 0, &[5; 100]), handlers::WriteResult::Ok(100)));
+        assert!(matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok));
+        ino
+    }
+
+    /// CR-02 of the #846 review: a truncate of an inode that is there, whose
+    /// inode reads fail for a short time (a store read error: the open and
+    /// the check of a gone inode both fail, then the reads work again), is
+    /// not a gone inode. It stops the replay, so the log stays. Before the
+    /// fix any read error counted as a gone inode: the truncate was skipped,
+    /// and the later writes went on the old bytes (#847).
+    #[test]
+    fn a_truncate_whose_inode_read_fails_is_an_error() {
+        let (fs, _dir) = empty_fs();
+        let ino = file_with_content(&fs);
+        fs.meta().test_fail_inode_reads(ino, 2);
+        let got = replay(&fs, &[Record { time: (1_700_000_000, 0), op: Op::Truncate { ino } }.encode()]);
+        assert!(fs.test_getattr(ino).is_ok(), "the reads work again: the inode is there");
+        let err = got.expect_err("a truncate whose inode read failed must fail the replay");
         assert!(err.starts_with("write log record 0 (truncate) did not replay"), "{err}");
     }
 

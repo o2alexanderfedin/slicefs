@@ -39,3 +39,5 @@ panicked: no-wal: the final commit must keep the stored file: lookup kept.bin: e
 [FUSE] destroy: could not store open file inode 4: errno 5; no final commit: the next mount replays the write log
 busy destroy, failed log: committed=false slot_waits=1 took=8s; report=StopReport { ..., failure: Some("the store of open file inode 4 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: hole.bin: lookup hole.bin: errno 2
 panicked: a log with a hole: the final commit must keep the stored file: lookup hole.bin: errno 2
+## CR-02: oplog::tests::a_truncate_whose_inode_read_fails_is_an_error (two failed inode reads, then they work), on 04a7d09a
+panicked: a truncate whose inode read failed must fail the replay: ReplayStats { applied: 0, skipped: 1, last: None }
