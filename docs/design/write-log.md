@@ -264,8 +264,8 @@ in that wait keeps the records of a buffered log (`flush-on-fsync`,
 `periodic`).
 
 The unmount can fail to store the bytes of an open file. For example, the
-store is busy: no pack upload ends for the slot wait. The result depends on
-the log ([#846](https://github.com/o2alexanderfedin/slicefs/issues/846)):
+store is busy: all upload slots stay busy for the slot wait. The result
+depends on the log ([#846](https://github.com/o2alexanderfedin/slicefs/issues/846)):
 
 | Log | What the unmount does | What stays |
 |---|---|---|
