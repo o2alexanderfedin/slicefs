@@ -1,15 +1,15 @@
 ---
-status: verifying
+status: awaiting_human_verify
 trigger: "Suspected data loss at unmount on a busy store: test_destroy runs finalize_locked for each live dirty cell, only prints an error, always retires the cell, then meta.commit() covers the write log (Phase 71 D-28; same shape as #792)."
 created: 2026-12-26T00:00:00Z
-updated: 2026-12-26T03:05:00Z
+updated: 2026-12-26T04:45:00Z
 ---
 
 ## Current Focus
 
-status_note: root cause CONFIRMED by red e2e tests; issue #846 opened; fix applied; tests and mutations done; running crate test suites and the Linux suite.
-bug_class: Bohrbug (deterministic once the store is busy for the finalize put and free for the commit)
-next_action: finish cargo test -p slicefs --tests, then slicefs-cli in batches (< 600 s each), then the Linux suite once (SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh); then commit.
+status_note: both root causes CONFIRMED red-first (#846 destroy, #847 replay truncate), fixed, mutation-checked; all gates green on head e929583d; awaiting owner verification. Not archived, no knowledge-base entry yet.
+bug_class: Bohrbug (deterministic once the store is busy for one put and free for the later commit)
+next_action: owner confirms; then move this file to .planning/debug/resolved/, append the knowledge-base entry, push the branch fix/destroy-busy-finalize and open the PR (not done here: no push, no PR by instruction).
 
 reasoning_checkpoint:
   hypothesis: "test_destroy loses acknowledged bytes because a failed finalize_locked (busy put: no upload end for slot_stall) only prints, retires the cell, and the following meta.commit() succeeds (a busy content put keeps no put error) and its commit_head covers the write-log records that hold the bytes."
@@ -110,20 +110,41 @@ started: print-and-go-on shape since v2.2.0 (write log #20); busy put error sinc
   implication: every rule of the fix has a test that kills its undo.
 
 - timestamp: 2026-12-26T03:05:00Z
-  checked: other places that cover the log after an ignored store error
-  found: commit_cut_begin_with (timer, root commit, file fence): a flush error of an open file fails the commit (Corrupted), RAM-only bytes are relogged; Replayer::finish/Release/Truncate arms: fixed by #792/#793; Op::Write/Op::Truncate arms count a failed handle_open as skipped (open_write with O_TRUNC does setattr_size_open(0): no store put, so no busy result; code reading only, tracked by Phase 71 D-10); Op::Setattr stops the replay on error; tar destroy hook ignores the shutdown result but Started::stop reads final_commit_ok; import/seed have no write log and propagate errors with ?.
-  implication: test_destroy was the only site in the current code that covers the write log after a printed store error.
+  checked: other places that cover the log after an ignored store error (callers of commit, commit_cut*, begin_commit*/finish_commit*, note_replayed)
+  found: commit_cut_begin_with (timer, root commit, file fence): a flush error of an open file fails the commit (Corrupted), RAM-only bytes are relogged; Replayer::finish/Release arms: fixed by #792/#793; Op::Write arm: handle_open(O_RDWR) fails only with ENOENT (open_write with trunc=false does no I/O), so "skipped" is right; Op::Setattr stops the replay on error; tar destroy hook ignores the shutdown result but Started::stop reads final_commit_ok; import/seed have no write log and propagate errors with ?.
+  implication: one more candidate: the Op::Truncate arm (next entry).
+
+- timestamp: 2026-12-26T03:25:00Z
+  checked: setattr_size_open(g, 0) (filesystem.rs ~5345), reached by handle_open(O_TRUNC) in the Op::Truncate arm of the replay
+  found: new_size == 0 runs g.run_step(prepare_manifest(&[])): a put of the empty manifest page; since #830 (v2.9.1) a failed put gives Err. The arm counted any failed open as skipped and returned Ok. A put of an object that is in the store is a hit (no slot wait), so the page must be new.
+  implication: CORRECTION of the first survey (which read only open_write): the arm can end busy.
+
+- timestamp: 2026-12-26T03:28:00Z
+  checked: red integration test store_busy_tests::a_busy_truncate_in_a_replay_fails_the_replay on the code with only the #846 fix
+  found: replay=Ok(ReplayStats { applied: 1, skipped: 1, last: None }) slot_waits=1 size=Ok(1048576) (expected 3000)
+  implication: CONFIRMED second site (#847): the truncate is dropped, the write goes on the old bytes, the replay ends Ok, and recover_pending commits and covers the log. Affected: v2.9.1 and develop (before v2.9.1 the failed page put gave ZERO + a kept put error, #830, so the replay commit failed). Issue https://github.com/o2alexanderfedin/slicefs/issues/847 opened the same day.
+
+- timestamp: 2026-12-26T03:32:00Z
+  checked: fix of the Truncate arm (oplog.rs) and its tests
+  found: a failed O_TRUNC open of an inode that is there returns Err(bad("truncate")); a gone inode (test_getattr Err) stays skipped. Unit (oplog a_truncate_that_does_not_apply_is_an_error, via a read-only fs), integration (store_busy_tests), e2e (mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content: recovery fails "write log record 0 (truncate) did not replay", next start reads the 3000 new bytes).
+  implication: green; mutations M6 (skip all errors) and M7 (no gone-inode guard) in the mutation log.
+
+- timestamp: 2026-12-26T03:34:00Z
+  checked: advisor review item 3 (one dirty file per test)
+  found: the first e2e test now has two open files; busy_destroy uses the real FUSE destroy callback (MountedFs::destroy) and frees the disk at DESTROY_FREE = stall + 4 s; the test asserts took <= stall + 2 steps and reads both files after the next mount.
+  implication: "stop at the first error" and "the other files come back by replay" are tested; mutation M5 (finish the other files, then return false) is in the log.
 
 ## Resolution
 
-root_cause: "test_destroy (filesystem.rs) prints a finalize_locked error and goes on; finalize_locked retires the cell also on error; the following meta.commit() succeeds (a busy content put keeps no put error) and commit_head covers the write-log records that hold the bytes. Bytes acknowledged by write(2), and fsync'd overlay/out-of-order bytes (durable only through the log), are lost; the mount exits 0."
-fix: "finalize_locked retires the cell only on Ok; test_destroy stops at the first finalize error, prints that no final commit is made and that the next mount replays the write log, syncs the log (meta.flush_wal: also writes out the RAM records of flush-on-fsync/periodic), and returns false (final_commit_ok false -> StopReport.final_commit_failed -> exit code 1). Test hook test_fail_steps also fails the locked destroy rebase step."
+root_cause: "(1, #846) test_destroy (filesystem.rs) prints a finalize_locked error and goes on; finalize_locked retires the cell also on error; the following meta.commit() succeeds (a busy content put keeps no put error) and commit_head covers the write-log records that hold the bytes. Bytes acknowledged by write(2), and fsync'd overlay/out-of-order bytes (durable only through the log), are lost; the mount exits 0.; (2, #847) the Op::Truncate arm of the replay counted a failed handle_open(O_TRUNC) (its put of the empty manifest page meets a busy store) as a skipped record; later writes went on the old bytes, the replay ended Ok and recover_pending's commit covered the log (old size and tail kept)."
+fix: "finalize_locked retires the cell only on Ok; test_destroy stops at the first finalize error, prints that no final commit is made and that the next mount replays the write log, syncs the log (meta.flush_wal: also writes out the RAM records of flush-on-fsync/periodic), and returns false (final_commit_ok false -> StopReport.final_commit_failed -> exit code 1). Test hook test_fail_steps also fails the locked destroy rebase step. (#847) the Truncate arm returns Err(bad(\"truncate\")) when the open fails on an inode that is there; a gone inode stays skipped."
 oracle_type: specified (exact bytes after the next mount; exact final_commit_failed and exit text)
 verification:
   target_test: { result: pass, tests: [e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back, e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy, e2e_a_busy_destroy_writes_out_a_buffered_write_log, a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty, a_busy_finalize_at_destroy_makes_no_final_commit] }
-  mutation_check: { result: pass, mutant_killed: [M0, M1, M2, M3, M4], note: "hand mutations (no Stryker for Rust); log destroy-busy-finalize-mutations.log" }
+  mutation_check: { result: pass, mutant_killed: [M0, M1, M2, M3, M4, M5, M6, M7], note: "hand mutations (no Stryker for Rust); log destroy-busy-finalize-mutations.log" }
   no_op_deletion: { result: flagged, deletion_justified_by_rca: true, note: "early return before meta.commit(): the commit is the harm (it covers the log); the RCA requires that no commit follows a failed finalize" }
-  adjacent_tests: { result: pass, suites_run: ["cargo test -p slicefs --lib (829 ok)"] }
-  revert_and_reconfirm: { result: pass, bug_returned_on_revert: true, fixed_on_reapply: true, note: "M0 = revert by file swap (no git stash per owner rule)" }
+  adjacent_tests: { result: pass, suites_run: ["cargo test -p slicefs --tests on e929583d (lib 831 ok + 10 integration targets ok)", "cargo test -p slicefs-cli in 12 bounded batches on e929583d (1213 passed, 0 failed, 15 ignored)", "clippy -p slicefs -p slicefs-cli --all-targets -D warnings (ok)", "scripts/storage-inventory.sh --gate (0)", "scripts/time-inventory.sh --gate (0)", "scripts/fault-ledger.sh --strict (LEDGER ok)", "scripts/docs-check.py pages + index (ok)", "SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh (all) on e929583d: exit 0, 3663 passed, 0 failed, 33 ignored, FUSE smokes ok"] }
+  stability: "20 loops of the 8 new tests: 0 failures"
+  revert_and_reconfirm: { result: pass, bug_returned_on_revert: true, fixed_on_reapply: true, note: "M0 (#846) and M6 (#847) = revert by file swap (no git stash per owner rule)" }
   guardrail_verdict: accepted
-files_changed: [crates/slicefs/src/filesystem.rs, crates/slicefs/src/patient_wait_tests.rs, crates/slicefs-cli/tests/store_busy_tests.rs, docs/design/write-log.md, docs/user/config.md, docs/releases/whats-new.md]
+files_changed: [crates/slicefs/src/filesystem.rs, crates/slicefs/src/oplog.rs, crates/slicefs/src/mount.rs (test), crates/slicefs/src/patient_wait_tests.rs, crates/slicefs-cli/tests/store_busy_tests.rs, docs/design/write-log.md, docs/user/config.md, docs/releases/whats-new.md]
