@@ -643,6 +643,12 @@ mod tests {
         assert!(fs.test_getattr(ino).is_ok(), "the reads work again: the inode is there");
         let err = got.expect_err("a truncate whose inode read failed must fail the replay");
         assert!(err.starts_with(&format!("write log record 0 (truncate) did not replay: errno {}", libc::EIO)), "{err}");
+        // The log stays: the next replay, with reads that work, truncates the
+        // file, and the write after it gives the new size and bytes.
+        let log = [Op::Truncate { ino }, Op::Write { ino, offset: 0, data: vec![9; 10] }, Op::Release { ino }]
+            .map(|op| Record { time: (1_700_000_000, 0), op }.encode());
+        replay(&fs, &log).expect("the replay of the kept log");
+        assert_eq!(fs.test_read(ino, 0, 4096), Ok(vec![9; 10]), "the truncate and the write applied");
     }
 
     /// WR-03 of the #846 review: a write to an inode that is there, whose
@@ -660,6 +666,12 @@ mod tests {
         let err = got.expect_err("a write whose inode read failed must fail the replay");
         // The error shows the length of the bytes, not the bytes (WR-02).
         assert_eq!(err, format!("write log record 0 (write) did not replay: errno {}: Write {{ ino: {ino}, offset: 0, len: 3 }}", libc::EIO));
+        // The log stays: the next replay, with reads that work, writes the bytes.
+        let log = [Op::Write { ino, offset: 0, data: vec![1, 2, 3] }, Op::Release { ino }].map(|op| Record { time: (1_700_000_000, 0), op }.encode());
+        replay(&fs, &log).expect("the replay of the kept log");
+        let mut want = vec![5u8; 100];
+        want[..3].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(fs.test_read(ino, 0, 4096), Ok(want), "the write applied");
     }
 
     /// WR-03 of the #846 review: a setattr or xattr change of an inode that
@@ -675,6 +687,8 @@ mod tests {
         ] {
             let (fs, _dir) = empty_fs();
             let ino = file_with_content(&fs);
+            // The removexattr of the kept log needs the name.
+            assert!(matches!(handlers::handle_setxattr(&fs, ino, "user.k", &[0]), handlers::EmptyResult::Ok));
             let op = match op {
                 Op::Setattr { mode, uid, gid, size, atime, mtime, .. } => Op::Setattr { ino, mode, uid, gid, size, atime, mtime },
                 Op::Setxattr { name, value, .. } => Op::Setxattr { ino, name, value },
@@ -682,9 +696,12 @@ mod tests {
                 _ => unreachable!(),
             };
             fs.meta().test_fail_inode_reads(ino, 1);
-            let got = replay(&fs, &[Record { time: (1_700_000_000, 0), op }.encode()]);
-            let err = got.expect_err(what);
+            let rec = Record { time: (1_700_000_000, 0), op }.encode();
+            let err = replay(&fs, std::slice::from_ref(&rec)).expect_err(what);
             assert!(err.starts_with(&format!("write log record 0 ({what}) did not replay")), "{what}: {err}");
+            // The log stays: the next replay, with reads that work, applies it.
+            let stats = replay(&fs, &[rec]).unwrap_or_else(|e| panic!("{what}: the replay of the kept log: {e}"));
+            assert_eq!((stats.applied, stats.skipped), (1, 0), "{what}");
         }
     }
 
