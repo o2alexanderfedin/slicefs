@@ -4984,6 +4984,7 @@ mod tests {
     #[test]
     fn a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use storage_engine::Clock as _;
         const STALL: Duration = Duration::from_secs(1);
         const STEP: Duration = Duration::from_millis(10);
 
@@ -5036,7 +5037,7 @@ mod tests {
                 self.0.hold_writes(false);
             }
         }
-        let stop = AtomicBool::new(false);
+        let (stop, freed) = (AtomicBool::new(false), AtomicBool::new(false));
         let (recovered, counted) = std::thread::scope(|s| {
             let _end = EndHold(&hook, &stop);
             hook.hold_writes(true);
@@ -5067,22 +5068,43 @@ mod tests {
             }
             // After the fill: its hand-backs count on `slot_wait` too.
             let slot_waits = cs.busy_counters().snapshot().slot_wait;
-            // The disk is free at an event: a put of the replay gave up (it
-            // counts one slot wait). The end of the scope joins the helpers.
-            let (hook, stop, cs) = (&hook, &stop, &cs);
+            // The disk is free at an event: the put of the truncate gave up
+            // (it counts one slot wait). The thread is a tracked loop of the
+            // clock: it looks at the count at each step, and the clock does
+            // not move while it frees the disk and waits for the held
+            // uploads to end. So each later put of the replay (the release
+            // at its end) finds a free slot (WR-04 of the #846 review: with
+            // the #847 fix undone, the replay then ends Ok, and the next
+            // start reads the old bytes). The end of the scope joins it.
+            let (hook, stop, cs, clock, freed) = (&hook, &stop, &cs, &clock, &freed);
+            let (tracked_tx, tracked) = std::sync::mpsc::channel();
             s.spawn(move || {
-                let t = std::time::Instant::now();
-                while cs.busy_counters().snapshot().slot_wait == slot_waits && t.elapsed() < Duration::from_secs(60) {
-                    // real time: event poll: the slot-wait count of the store (no event)
-                    std::thread::sleep(Duration::from_millis(2));
+                let _track = clock.track("the free of the disk at the give-up of the truncate");
+                tracked_tx.send(()).ok();
+                let start = clock.now();
+                while cs.busy_counters().snapshot().slot_wait == slot_waits && clock.now() - start < Duration::from_secs(60) {
+                    clock.sleep(STEP);
                 }
+                let ended = cs.progress();
                 stop.store(true, SeqCst);
                 hook.hold_writes(false);
+                let t = std::time::Instant::now();
+                while cs.progress() < ended + 2 && t.elapsed() < Duration::from_secs(60) {
+                    // real time: event poll: the upload ends of the store (no event)
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                // Still a tracked loop: the clock cannot move before this store.
+                freed.store(true, SeqCst);
             });
-            clock.drive(STEP, Duration::from_secs(60), || {
+            // real time: watchdog: the thread has its track before the clock moves
+            tracked.recv_timeout(Duration::from_secs(60)).expect("the free thread is tracked");
+            let got = clock.drive(STEP, Duration::from_secs(60), || {
                 let r = recover_pending(&store, &io, &log, &state, &opts).map(|r| r.line).map_err(|e| e.to_string());
                 (r, cs.busy_counters().snapshot().slot_wait - slot_waits)
-            })
+            });
+            // A recovery that failed at the truncate ends before the free.
+            clock.advance_until(STEP, Duration::from_secs(60), || freed.load(SeqCst));
+            got
         });
         drop(log);
         let closed = clock.drive(STEP, Duration::from_secs(60), || cs.close());
@@ -5106,16 +5128,20 @@ mod tests {
         );
         assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
         assert!(counted >= 1, "no put of the recovery waited the stall limit: the store was not busy for the truncate");
+        // The data first: a replay that drops the truncate ends Ok here (the
+        // store is free for the release), and its commit keeps the old size
+        // and the old tail (#847).
+        match &content {
+            Ok(got) => assert!(*got == new, "t.bin must hold the 3000 new bytes after the truncate: {} bytes read; the recovery gave {recovered:?}", got.len()),
+            Err(e) => panic!("t.bin does not read: {e}; the recovery gave {recovered:?}"),
+        }
         assert!(
-            recovered.as_ref().is_err_and(|e| e.contains("write log replay failed") && e.contains("truncate")),
-            "the recovery must fail at the truncate of the replay: {recovered:?}"
+            recovered.as_ref().is_err_and(|e| e.contains("write log replay failed: write log record 0 (truncate) did not replay: errno 5")
+                && e.contains("the write log stays as it was")),
+            "the recovery must fail at the truncate of the replay, with the errno: {recovered:?}"
         );
         assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
         assert!(ended, "the final commit of the next start works");
-        match content {
-            Ok(got) => assert!(got == new, "t.bin must hold the 3000 new bytes after the truncate: {} bytes read; the recovery gave {recovered:?}", got.len()),
-            Err(e) => panic!("t.bin does not read: {e}; the recovery gave {recovered:?}"),
-        }
     }
 }
 
