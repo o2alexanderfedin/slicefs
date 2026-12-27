@@ -455,16 +455,59 @@
   restored with git checkout; git status --porcelain (tracked): clean
   verdict: KILLED
 
+# Two more mutants, run after a review of the first 18 (same head of the code, a51cc02b):
+
+## M4_no_log_sync_in_sync_for_replay (#846)
+  mutant in crates/metadata/src/store.rs:
+    -         self.flush_wal().map_err(NoReplay::Failed)
+    -     }
+    +         Ok(())
+    +     }
+  $ cargo test -p metadata --lib -- store::tests::sync_for_replay  -> exit 101 (65 s)
+    test store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 178 filtered out; finished in 1.22s
+      panicked: a failed append: the log has a hole
+      error: test failed, to rerun pass `-p metadata --lib`
+  $ cargo test -p slicefs --lib -- filesystem::tests::after_a_failed_log_append mount::tests::e2e_failed_log mount::tests::e2e_a_busy_destroy_writes_out  -> exit 101 (63 s)
+    test filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored ... FAILED
+    test mount::tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... ok
+    test mount::tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+    test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 735 filtered out; finished in 1.70s
+      panicked: a log with a hole: the final commit must be made
+      panicked: a log with a hole: the final commit must keep the stored file: lookup hole.bin failed
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_busy_finalize_at_destroy_after_a_failed_log_append  -> exit 101 (28 s)
+    test a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.25s
+      panicked: a log with a hole: the final commit must be made
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## STAYS_text_removed (#847)
+  mutant in crates/slicefs/src/mount.rs:
+    - write log replay failed: {e}; the write log stays as it was, and the next mount replays it again; {}
+    + write log replay failed: {e}; {}
+  $ cargo test -p slicefs --lib -- mount::tests::a_busy_truncate_in_a_replay  -> exit 101 (66 s)
+    test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 737 filtered out; finished in 0.59s
+      panicked: the recovery must fail at the truncate of the replay, with the errno: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) t
+      error: test failed, to rerun pass `-p slicefs --lib`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+
 ## Summary
-18 mutants, 18 KILLED, 0 SURVIVED; each one by a failed test (no build error), and the tree
+20 mutants, 20 KILLED, 0 SURVIVED; each one by a failed test (no build error), and the tree
 was clean after each restore.
   #846: M1 (commit after a failed store), M3 (retire the cell on error), M5 (store the other
         files, then return false), CR01 (no-wal and no log taken as a usable log), WR01 (a
-        failed log append ignored), IN01 (no log sync before the first store)
+        failed log append ignored), M4 (no flush in sync_for_replay), IN01 (no log sync
+        before the first store)
   #847: M6 (a failed truncate skipped), M7 (a gone inode not skipped), CR02 (any read error
         taken as a gone inode), WR03a (open gives ENOENT for a read error), WR03b (the write arm
         skips any open error), WR03c (the change check skips any read error), WR02 (no errno
-        in the replay error)
+        in the replay error), STAYS (no "the write log stays" in the error of the start)
   #849: IN05a (the drop ignores the keep), IN05b (the destroy work does not keep), IN05c (the
         recovery does not keep), COMMIT_KEEP (the commit failure after a replay does not keep),
         RESET (the keep of a first destroy is not reset)

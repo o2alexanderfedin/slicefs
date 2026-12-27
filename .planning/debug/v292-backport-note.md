@@ -56,4 +56,8 @@ not on this branch):
 
 - `v292-backport-red.log`: each new test fails on v2.9.1.
 - `v292-backport-mutations.log`: each part of the fix, undone, makes its
-  tests fail.
+  tests fail (20 mutants, 20 killed).
+- The new busy rigs (the 6 e2e unmount tests and the busy truncate test of
+  `mount.rs`; the 5 destroy and truncate tests of `store_busy_tests.rs`)
+  ran 20 times each, one binary at a time, at a host load average of 137 to
+  198: 0 failures.
