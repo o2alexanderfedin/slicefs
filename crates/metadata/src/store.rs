@@ -363,6 +363,14 @@ pub struct DictMetadataStore {
     /// before its cut (#108).
     wal_fail_seq: AtomicU64,
     wal_fail_cleared: AtomicU64,
+    /// Test hook: the next `log_append` fails, as a failed append of the
+    /// write log does (`test_fail_next_log_append`).
+    fail_next_append: AtomicBool,
+    /// Test hook: the next `fail_reads_left` reads of inode `fail_reads_ino`
+    /// fail with an I/O error, as a failed read of the inode tree does
+    /// (`test_fail_inode_reads`). 0: no inode.
+    fail_reads_ino: AtomicU64,
+    fail_reads_left: AtomicU64,
     /// One commit at a time (see `PreparedCommit`). Lock order: the commit
     /// gate of the file system, then this. The cut runs with this lock held
     /// and takes the file system's own locks (cells, short maps), so it has
@@ -475,6 +483,9 @@ impl DictMetadataStore {
             wal: lk(None).timed(Site::Wal, &clock),
             wal_fail_seq: AtomicU64::new(0),
             wal_fail_cleared: AtomicU64::new(0),
+            fail_next_append: AtomicBool::new(false),
+            fail_reads_ino: AtomicU64::new(0),
+            fail_reads_left: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(None),
@@ -601,7 +612,12 @@ impl DictMetadataStore {
     /// the next commit).
     pub fn log_append(&self, bytes: Vec<u8>) -> Option<Lsn> {
         let w = self.wal_handle()?;
-        match w.append(&WalEntry::Op { bytes }) {
+        let got = if self.fail_next_append.load(Ordering::Relaxed) && self.fail_next_append.swap(false, Ordering::SeqCst) {
+            Err(WalError::Io(std::io::Error::other("a failed append (test hook)")))
+        } else {
+            w.append(&WalEntry::Op { bytes })
+        };
+        match got {
             Ok(lsn) => Some(lsn),
             Err(e) => {
                 self.note_wal_failure(&e);
@@ -852,6 +868,11 @@ impl DictMetadataStore {
 
     /// Current metadata of `ino`: the overlay, else the inode tree.
     fn load_meta(&self, ino: InodeId) -> Result<InodeMeta, MetaError> {
+        if self.fail_reads_ino.load(Ordering::Relaxed) == ino
+            && take_one(&self.fail_reads_left)
+        {
+            return Err(MetaError::Io(std::io::Error::other("a failed read of the inode tree (test hook)")));
+        }
         checked_inode(ino, self.inodes.read(&self.trees, &ino)?)?.ok_or(MetaError::NotFound(ino))
     }
 
@@ -1025,6 +1046,23 @@ impl DictMetadataStore {
     #[doc(hidden)]
     pub fn test_fail_next_commit_at(&self, at: CommitFault) {
         self.commit_fault.store(at as u8, Ordering::SeqCst);
+    }
+
+    /// Make the next `log_append` fail, as a failed append of the write log
+    /// does: the record is not in the log, and every `flush_wal` fails until
+    /// the next commit.
+    #[doc(hidden)]
+    pub fn test_fail_next_log_append(&self) {
+        self.fail_next_append.store(true, Ordering::SeqCst);
+    }
+
+    /// Make the next `n` reads of inode `ino` fail with an I/O error, as a
+    /// failed read of the inode tree in the store does (a node read that
+    /// fails for a short time). Then the reads work again.
+    #[doc(hidden)]
+    pub fn test_fail_inode_reads(&self, ino: InodeId, n: u64) {
+        self.fail_reads_left.store(n, Ordering::SeqCst);
+        self.fail_reads_ino.store(ino, Ordering::SeqCst);
     }
 
     /// Flush a map tree on the hot path at `n` dirty entries instead of
@@ -2192,6 +2230,9 @@ impl DictMetadataStore {
             wal: lk(None).timed(Site::Wal, &clock),
             wal_fail_seq: AtomicU64::new(0),
             wal_fail_cleared: AtomicU64::new(0),
+            fail_next_append: AtomicBool::new(false),
+            fail_reads_ino: AtomicU64::new(0),
+            fail_reads_left: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(Some(*root)),
@@ -2221,6 +2262,20 @@ fn parse_key(bytes: &[u8]) -> ObjectKey {
 
 
 // ─── tests ────────────────────────────────────────────────────────────────────
+
+/// Takes one from `left` if it is above zero, with no lock. (`fetch_update`
+/// is deprecated on the pinned toolchain, and `try_update` is not on older
+/// toolchains, so this is a plain compare-exchange loop.)
+fn take_one(left: &AtomicU64) -> bool {
+    let mut n = left.load(Ordering::SeqCst);
+    while n > 0 {
+        match left.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => n = now,
+        }
+    }
+    false
+}
 
 #[cfg(test)]
 mod tests {

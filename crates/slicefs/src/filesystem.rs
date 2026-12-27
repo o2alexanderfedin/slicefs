@@ -1820,8 +1820,9 @@ impl SliceFsFilesystem {
         self.step_wait_ms.store(d.as_millis() as u64, Ordering::Relaxed);
     }
 
-    /// Test hook: the next `n` unlocked rebase steps fail with EIO after
-    /// their I/O phase, as a store error does (nothing is published).
+    /// Test hook: the next `n` rebase steps fail with EIO after their I/O
+    /// phase, as a store error does (nothing is published): the unlocked
+    /// steps, and the locked steps of the destroy work (`rebase_step`).
     pub fn test_fail_steps(&self, n: usize) {
         self.fail_steps.store(n, Ordering::Relaxed);
     }
@@ -3179,6 +3180,9 @@ impl SliceFsFilesystem {
             (None, WriteMode::Streaming { .. }) => unreachable!("step_plan gives a plan for an overlay only"),
         }?;
         drop(part);
+        if self.forced_fail() {
+            return Err(libc::EIO);
+        }
         self.step_publish(ino, s, plan, (root, digest)).map(|_| Some(line))
     }
 
