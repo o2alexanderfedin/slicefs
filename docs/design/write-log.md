@@ -285,7 +285,11 @@ the log on the new head. The last writer of the branch is not in the
 journal, so the open sets the journal aside. Then the changes in the log
 are not on the branch, and no command puts them back. Before #849 the
 unmount gave the lease back, so another writer could take the branch at
-once.
+once. The fence is the same as after a crash: `slicefs gc` on this machine
+with the same journal folder proves the writer dead and ends the lease
+(it does not replay the log). After that, another writer can take the
+branch at once again. A lease that is not proved dead ends after
+`expire`, and then the other writer takes the branch.
 
 ## Overlays
 
