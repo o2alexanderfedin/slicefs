@@ -290,7 +290,12 @@ and lists affected files; it does not scan every physical pack or copy. See [Che
   write-behind. On a slow disk, the kernel can keep many unsynced bytes of the
   journal. The next sync then waits for all of them. A release or a commit that
   meets a busy store loses no data. The file stays in memory and in the write
-  log, and a later commit stores it. On a disk that stops, the daemon can stop.
+  log, and a later commit stores it. An unmount that cannot store an open file
+  makes no final commit when the write log keeps the requests, and the next
+  mount replays the log. Before v2.9.2, the final commit covered the log, and
+  the bytes of the file were lost
+  ([#846](https://github.com/o2alexanderfedin/slicefs/issues/846)). On a disk
+  that stops, the daemon can stop.
   The mount then gives `ENOTCONN`.
 - [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
   container or a systemd unit with a low memory limit, the daemon can be
