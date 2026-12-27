@@ -1500,6 +1500,10 @@ pub struct SliceFsFilesystem {
     /// only when `test_destroy` committed. The stop of a temp mount reads it
     /// as the clean-unmount flag.
     final_commit_ok: AtomicBool,
+    /// Why the last `shutdown()` did not end clean, in words for the user:
+    /// what the unmount kept and what it lost (#846). `None` after a clean
+    /// shutdown and before one. `Rank::Short`.
+    final_failure: sync::Mutex<Option<String>>,
     /// Threads that wait for the exclusive commit gate now (a test hook;
     /// see `ExclusiveWait`).
     gate_xwaiters: raw::atomic::AtomicUsize,
@@ -1649,6 +1653,7 @@ impl SliceFsFilesystem {
             flush_ctl: Arc::new(FlushCtl::new(clock, busy_sources)),
             shut_down: AtomicBool::new(false),
             final_commit_ok: AtomicBool::new(false),
+            final_failure: sync::Mutex::new(Rank::Short, None),
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
             flusher_thread: sync::Mutex::new(Rank::Short, None),
             ctl_gate: std::sync::OnceLock::new(),
@@ -4503,6 +4508,13 @@ impl SliceFsFilesystem {
         self.final_commit_ok.load(Ordering::SeqCst)
     }
 
+    /// Why the last `shutdown()` did not end clean: what the unmount kept
+    /// and what it lost, true for the WAL strategy of the mount (#846).
+    /// `None` after a clean shutdown, and before one.
+    pub fn final_failure(&self) -> Option<String> {
+        self.final_failure.lock().clone()
+    }
+
     /// The flush control block.
     pub(crate) fn flush_ctl(&self) -> &Arc<FlushCtl> {
         &self.flush_ctl
@@ -6571,9 +6583,15 @@ impl SliceFsFilesystem {
     }
 
     /// Destroy: store the open files, commit and shut down WAL.
-    /// Returns true if commit succeeded. When an open file cannot be stored,
-    /// no commit is made and the write log stays, synced, for the next
-    /// mount (#846); the file stays dirty, so a later call can try again.
+    /// Returns true if the commit succeeded and every open file was stored.
+    /// When an open file cannot be stored (#846), the result depends on the
+    /// write log. A log that keeps the requests: no commit is made (it would
+    /// cover the log), and the log stays, synced, for the next mount. No
+    /// such log (`no-wal`): the commit is the only way to keep the other
+    /// changes, so it is made, and the bytes of the file that were not
+    /// stored are lost. Then [`Self::final_failure`] says which. In the first
+    /// case the file stays dirty and the content store stays open, so a
+    /// later call (an embedder) can try again.
     pub fn test_destroy(&self) -> bool {
         // The read-only daemon mode writes nothing. The kernel sends no
         // write with the `RO` mount option, and each handler that changes
@@ -6583,46 +6601,83 @@ impl SliceFsFilesystem {
             return true;
         }
         debug_assert!(!self.flush_ctl.running.load(Ordering::Acquire), "test_destroy while a flusher runs");
+        *self.final_failure.lock() = None;
         // Write the content of handles that are still open (e.g. a forced
         // unmount), so the commit below keeps it.
+        let mut not_stored: Vec<(u64, i32)> = Vec::new();
+        let mut log = Ok(());
         for cell in self.cells.all() {
             let mut g = self.lock_cell(&cell);
             if g.retired {
                 continue;
             }
             // No request runs now: the steps keep the cell locked.
-            if let Err(e) = self.finalize_locked(&cell, &mut g) {
-                drop(g);
+            let Err(e) = self.finalize_locked(&cell, &mut g) else { continue };
+            drop(g);
+            if not_stored.is_empty() {
+                log = self.meta.sync_for_replay();
+            }
+            if log.is_ok() {
                 // No final commit (#846): it would cover the write log, and
                 // the bytes of this file are in no commit (a busy store, a
-                // store error). The log is now their only copy: write it out
-                // and sync it, so the next mount replays it, as after a
-                // crash. The other files wait for that replay too: one more
-                // finalize can wait one more stall limit and gives nothing.
+                // store error). The log is now their only copy, and
+                // `sync_for_replay` wrote it out and synced it, so the next
+                // mount replays it, as after a crash. The other files wait
+                // for that replay too: one more finalize can wait one more
+                // stall limit and gives nothing.
                 eprintln!(
-                    "[{}][FUSE] destroy: could not write open file ino={}: errno {}; no final commit: the next mount replays the write log",
+                    "[{}][FUSE] destroy: could not store open file inode {}: errno {}; no final commit: the next mount replays the write log",
                     ts(),
                     cell.ino,
                     e
                 );
-                if let Err(e) = self.meta.flush_wal() {
-                    eprintln!("[{}][FUSE] destroy: the sync of the write log failed: {}", ts(), e);
-                }
+                *self.final_failure.lock() = Some(format!(
+                    "the store of open file inode {} failed at the unmount (errno {e}); the mount made no final commit; the next mount replays a write log that the mount left",
+                    cell.ino
+                ));
                 return false;
             }
+            // No write log can give the bytes back: only the commit keeps
+            // the changes of the mount. Store the other files too, then
+            // commit all that is stored.
+            eprintln!("[{}][FUSE] destroy: could not store open file inode {}: errno {}; its bytes that are not stored are lost", ts(), cell.ino, e);
+            not_stored.push((cell.ino, e));
         }
         // No handle survives unmount: unlinked-but-open inodes go away now.
         self.reclaim_all_orphans();
-        if let Ok(_root) = self.meta.commit() {
-            let _ = self.meta.shutdown_wal();
-            // Seal the active pack (sync, index), so the next open needs no scan.
-            if let Err(e) = self.content.close() {
-                eprintln!("[{}][FUSE] destroy: content store close failed: {}", ts(), e);
+        // The files whose bytes were not stored, for the message.
+        let lost = || {
+            let files: Vec<String> = not_stored.iter().map(|(ino, e)| format!("inode {ino} (errno {e})")).collect();
+            format!("the store of open files failed at the unmount: {}; the bytes of these files that were not stored are lost", files.join(", "))
+        };
+        let failure = match self.meta.commit() {
+            Ok(_root) => {
+                let _ = self.meta.shutdown_wal();
+                // Seal the active pack (sync, index), so the next open needs no scan.
+                if let Err(e) = self.content.close() {
+                    eprintln!("[{}][FUSE] destroy: content store close failed: {}", ts(), e);
+                }
+                let Err(why) = &log else { return true };
+                format!("{}: {why}; the final commit keeps all other changes of the mount", lost())
             }
-            true
-        } else {
-            false
-        }
+            Err(e) => {
+                if not_stored.is_empty() {
+                    log = self.meta.sync_for_replay();
+                }
+                match &log {
+                    // The log stays for the next mount (the default text
+                    // of the stop report says so).
+                    Ok(()) => return false,
+                    Err(why) if not_stored.is_empty() => {
+                        format!("the final commit at the unmount failed ({e}); the changes since the last commit are lost: {why}")
+                    }
+                    Err(why) => format!("{}: {why}; the final commit failed too ({e}), so all changes since the last commit are lost", lost()),
+                }
+            }
+        };
+        eprintln!("[{}][FUSE] destroy: {failure}", ts());
+        *self.final_failure.lock() = Some(failure);
+        false
     }
 }
 
@@ -8362,15 +8417,26 @@ mod tests {
         assert!(ok, "destroy should succeed on fresh fs");
     }
 
+    /// A file system on a new store with a per-op write log on its branch.
+    fn fs_with_write_log() -> (SliceFsFilesystem, TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (io, log) = StoreIo::open_on_branch(dir.path()).unwrap();
+        let io = Arc::new(Mutex::new(io));
+        let mut meta = DictMetadataStore::new(io.clone());
+        meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, log).unwrap());
+        let fs = SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf()));
+        (fs, dir)
+    }
+
     /// #846: a file that the destroy work cannot store (here a rebase step
     /// of its overlay fails, as on a busy store) stops the destroy work
-    /// before the commit. `test_destroy` gives false, the head does not
-    /// move (a commit would cover the write log of the file), and the file
-    /// stays dirty. A second destroy, on a store that works, stores the
-    /// file and commits.
+    /// before the commit, when a write log keeps the requests. `test_destroy`
+    /// gives false, the head does not move (a commit would cover the write
+    /// log of the file), and the file stays dirty. A second destroy, on a
+    /// store that works, stores the file and commits.
     #[test]
     fn a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty() {
-        let (fs, dir) = fresh_fs_with_store();
+        let (fs, dir) = fs_with_write_log();
         let base = vec![1u8; 64 << 10];
         let (ino, fh) = fs.test_create(1, "f", 0o644, 0, 0, 0).unwrap();
         assert_eq!(fs.test_write(fh, 0, &base), Ok(base.len() as u32));
@@ -8399,6 +8465,43 @@ mod tests {
         let mut want = base;
         want[..patch.len()].copy_from_slice(&patch);
         assert!(fs.test_read(ino, 0, want.len() as u32).unwrap() == want, "the committed file has the patch");
+    }
+
+    /// CR-01 of the #846 review: with no write log, a commit is the only way
+    /// to keep the changes of the mount. A file that the destroy work cannot
+    /// store does not stop the final commit: the commit keeps the other
+    /// file, `test_destroy` gives false, and `final_failure` names the inode
+    /// of the file and says that the mount has no write log (no replay).
+    #[test]
+    fn with_no_write_log_a_failed_finalize_at_destroy_commits_the_rest_and_names_the_file() {
+        let (fs, dir) = fresh_fs_with_store();
+        let base = vec![1u8; 64 << 10];
+        let (ino, fh) = fs.test_create(1, "f", 0o644, 0, 0, 0).unwrap();
+        assert_eq!(fs.test_write(fh, 0, &base), Ok(base.len() as u32));
+        fs.test_release(ino, fh).unwrap();
+        fs.meta().commit().unwrap();
+        let head = fs.meta().head_commit();
+        // A file that is stored, not committed: only the final commit keeps it.
+        let kept = vec![7u8; 8 << 10];
+        let (kept_ino, kfh) = fs.test_create(1, "kept", 0o644, 0, 0, 0).unwrap();
+        assert_eq!(fs.test_write(kfh, 0, &kept), Ok(kept.len() as u32));
+        fs.test_release(kept_ino, kfh).unwrap();
+        let (fh, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+        assert_eq!(fs.test_write(fh, 0, &[9u8; 4096]), Ok(4096));
+        fs.test_fail_steps(1);
+        assert!(!fs.test_destroy(), "a destroy whose finalize failed must report the loss");
+        assert_ne!(fs.meta().head_commit(), head, "with no write log the final commit must be made");
+        let text = fs.final_failure().expect("the failure says what was lost");
+        assert!(text.contains(&format!("inode {ino} (errno")) && text.contains("no write log"), "{text}");
+        assert!(!text.contains("replay"), "no write log: no replay: {text}");
+        // The destroy closed the content store: read the final commit on a
+        // new open of the store.
+        let root = fs.meta().current_root().expect("the root of the final commit");
+        drop(fs);
+        let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+        let meta = DictMetadataStore::load_from_root(io.clone(), &root).unwrap();
+        let fs = SliceFsFilesystem::new(meta, io, None);
+        assert!(fs.test_read(kept_ino, 0, kept.len() as u32).unwrap() == kept, "the first final commit keeps the stored file");
     }
 
     // ── statfs with store path that has NUL byte ─────────────────────────────

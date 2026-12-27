@@ -3118,3 +3118,51 @@ fn e2e_a_busy_destroy_writes_out_a_buffered_write_log() {
     assert!(report.final_commit_failed, "the stop must report the failed final commit: {report:?}");
     assert!(content.as_ref().is_ok_and(|c| *c == data), "the next mount must replay the buffered log and read the file: {}", match &content { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
 }
+
+/// CR-01 of the #846 review, `--wal-strategy no-wal`: the write log keeps no
+/// requests, so only a commit keeps the changes of the mount. A program
+/// wrote `kept.bin` and closed it (the release stored it; no commit timer
+/// runs), and it still has `open.bin` open at the unmount. The finalize of
+/// `open.bin` meets the busy store. The unmount must make the final commit
+/// of all that is stored, name the inode of `open.bin` and exit with code 1.
+/// It must not say that the next mount replays a write log: there is none.
+/// Before the fix the unmount made no commit, so the next mount had none of
+/// the changes of the session.
+#[test]
+fn e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file() {
+    let m = destroy_mount();
+    let args = crate::mount::StartArgs { wal_strategy: Some("no-wal".into()), ..crate::mount::StartArgs::default() };
+    let started = m.start_args(&args);
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let kept = seeded(51, CHUNK);
+    let (kept_ino, fh) = create_logged(&fs, "kept.bin");
+    write_logged(&fs, fh, 0, &kept);
+    assert!(matches!(crate::handlers::handle_release(&fs, kept_ino, fh), EmptyResult::Ok), "the release of kept.bin");
+    let (open_ino, fh) = create_logged(&fs, "open.bin");
+    write_logged(&fs, fh, 0, &seeded(52, CHUNK));
+    let helpers = Helpers::start(&m, &fs);
+    let d = busy_destroy(&m, &fs, helpers);
+    drop(fs);
+    let report = started.stop();
+    let kept_back = m.try_read_back("kept.bin");
+    let open_back = m.try_read_back("open.bin");
+    let text = report.result().err().map(|e| e.to_string());
+    eprintln!(
+        "busy destroy, no-wal: committed={} slot_waits={} took={:?}; report={report:?}; next mount: kept.bin: {}; open.bin: {}",
+        d.committed,
+        d.slot_waits,
+        d.took,
+        match &kept_back { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == kept), Err(e) => e.clone() },
+        match &open_back { Ok(c) => format!("{} bytes", c.len()), Err(e) => e.clone() }
+    );
+    assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit ({} slot waits in {:?})", d.slot_waits, d.took);
+    assert!(kept_back.as_ref().is_ok_and(|c| *c == kept), "no-wal: the final commit must keep the stored file: {}", match &kept_back { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
+    assert!(report.final_commit_failed, "the stop must report the bytes that were not stored (exit code 1): {report:?}");
+    let text = text.expect("a file whose bytes were not stored is an error of the mount");
+    assert!(text.contains(&format!("inode {open_ino}")) && text.contains("no-wal"), "the error must name the file and the mode: {text}");
+    assert!(!text.contains("replay"), "no-wal keeps no write log: the error must not promise a replay: {text}");
+    // The commit keeps the name and the size of the file, but none of its
+    // bytes were stored: a read of it fails (EIO), as the docs say.
+    assert_eq!(open_back.as_ref().err().map(String::as_str), Some("read open.bin: errno 5"), "the file whose bytes were not stored");
+}

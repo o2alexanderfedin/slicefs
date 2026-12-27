@@ -278,6 +278,25 @@ fn lk<T>(v: T) -> sync::Mutex<T> {
 /// A sync run before a root is logged (see `DictMetadataStore::set_pre_root_sync`).
 pub type PreRootSync = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
+/// Why the write log cannot give back the requests since the last commit
+/// at the next mount (see [`DictMetadataStore::sync_for_replay`]).
+#[derive(Debug)]
+pub enum NoReplay {
+    /// No write log is set (a store of a test or of an embedder).
+    NoLog,
+    /// The write log keeps no request records (`--wal-strategy no-wal`).
+    NoRequests,
+}
+
+impl std::fmt::Display for NoReplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoReplay::NoLog => f.write_str("the mount has no write log"),
+            NoReplay::NoRequests => f.write_str("the mount keeps no write log of its requests (--wal-strategy no-wal)"),
+        }
+    }
+}
+
 pub struct DictMetadataStore {
     /// Node store — used for all put_node/get_node calls.
     io: Arc<Mutex<StoreIo>>,
@@ -540,6 +559,21 @@ impl DictMetadataStore {
         }
         if let Some(w) = self.wal_handle() {
             w.flush_and_sync()?;
+        }
+        Ok(())
+    }
+
+    /// Write out and sync the write log for a replay at the next mount, and
+    /// say whether that replay can give back the requests since the last
+    /// commit (#846). An `Err` says why not; then only a commit keeps them.
+    pub fn sync_for_replay(&self) -> Result<(), NoReplay> {
+        match self.wal_handle() {
+            Some(w) if w.records_ops() => {}
+            Some(_) => return Err(NoReplay::NoRequests),
+            None => return Err(NoReplay::NoLog),
+        }
+        if let Err(e) = self.flush_wal() {
+            eprintln!("write log: the sync for the replay failed: {e}");
         }
         Ok(())
     }

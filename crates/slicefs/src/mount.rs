@@ -992,8 +992,13 @@ pub struct StopReport {
     /// The end of the temp ref of a temp mount (`None`: not a temp mount).
     pub temp: Option<TempEnd>,
     /// True when the file system shut down (a clean unmount) but its final
-    /// commit failed (WR-01). A stop with no shutdown (a crash) is false.
+    /// commit failed (WR-01), or an open file was not stored (#846). A stop
+    /// with no shutdown (a crash) is false.
     pub final_commit_failed: bool,
+    /// What the unmount kept and what it lost, true for the WAL strategy of
+    /// the mount (`SliceFsFilesystem::final_failure`). `None`: the text of
+    /// a failed final commit with a write log that the next mount replays.
+    pub failure: Option<String>,
 }
 
 impl StopReport {
@@ -1002,6 +1007,9 @@ impl StopReport {
     /// with code 1. `run_mount` prints the unmount line first.
     pub fn result(&self) -> Result<(), Box<dyn std::error::Error>> {
         if self.final_commit_failed {
+            if let Some(text) = &self.failure {
+                return Err(text.clone().into());
+            }
             return Err("the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left".into());
         }
         Ok(())
@@ -1742,6 +1750,7 @@ impl Started {
         // worked. A shutdown whose final commit failed is not clean (WR-01).
         let shut_down = fs.is_shut_down();
         let committed = fs.final_commit_ok();
+        let failure = if shut_down && !committed { fs.final_failure() } else { None };
         let final_commit = fs.meta().head_commit();
         drop(fs);
         // The temporary branch ends after the writer gave the lease back, while
@@ -1758,7 +1767,7 @@ impl Started {
         if let Some(link) = host {
             link.host.leave(link.key);
         }
-        StopReport { temp, final_commit_failed: shut_down && !committed }
+        StopReport { temp, final_commit_failed: shut_down && !committed, failure }
     }
 }
 

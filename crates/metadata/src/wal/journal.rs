@@ -82,6 +82,11 @@ impl JournalLog {
         &self.log
     }
 
+    /// True when `append` of an `Op` record queues nothing (no-wal).
+    pub(crate) fn drops_ops(&self) -> bool {
+        self.drop_ops
+    }
+
     /// Hold the record in RAM (memory only). After a failed write, the record
     /// is not kept: every fsync fails until the next commit puts the state
     /// into a head.

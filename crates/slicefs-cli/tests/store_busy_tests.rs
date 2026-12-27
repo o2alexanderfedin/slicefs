@@ -81,6 +81,31 @@ fn rig() -> Rig {
 
 /// [`rig`] with a change of the tuning of the engine store before it opens.
 fn rig_with(tune: impl FnOnce(&mut storage_engine::Tuning)) -> Rig {
+    rig_with_wal(tune, None)
+}
+
+/// A write log that says it keeps the requests, for the rule of the destroy
+/// work (#846: with such a log, a failed finalize makes no final commit).
+/// It holds nothing: the e2e tests of `slicefs` replay a real log.
+struct KeepsRequests;
+
+impl metadata::wal::WalStrategy for KeepsRequests {
+    fn append(&self, _: &metadata::wal::WalEntry) -> Result<metadata::wal::Lsn, metadata::wal::WalError> {
+        Ok(metadata::wal::Lsn(1))
+    }
+    fn write_out(&self, _: metadata::wal::Lsn) -> Result<(), metadata::wal::WalError> {
+        Ok(())
+    }
+    fn flush_and_sync(&self) -> Result<(), metadata::wal::WalError> {
+        Ok(())
+    }
+    fn shutdown(&self) -> Result<(), metadata::wal::WalError> {
+        Ok(())
+    }
+}
+
+/// `rig_with`, with the write log `wal` (`None`: no write log).
+fn rig_with_wal(tune: impl FnOnce(&mut storage_engine::Tuning), wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> Rig {
     let manual = ManualClock::new();
     let mem = Arc::new(MemShared::new());
     // Only an event or the test ends a hold, never real time.
@@ -92,7 +117,11 @@ fn rig_with(tune: impl FnOnce(&mut storage_engine::Tuning)) -> Rig {
     store.clock = manual.clone() as Arc<dyn Clock>;
     let cs = ChunkStore::new(store, metadata::refs::options()).unwrap();
     let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::new(cs))));
-    let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
+    let mut meta = DictMetadataStore::new(io.clone());
+    if let Some(wal) = wal {
+        meta.set_wal(wal);
+    }
+    let fs = Arc::new(SliceFsFilesystem::new(meta, io, None));
     fs.meta().commit().unwrap();
     Rig { fs, mem, manual, _scratch: scratch }
 }
@@ -1029,23 +1058,13 @@ fn parked_write_gives_up(scoped: bool) -> storage_engine::BusySnapshot {
     }
 }
 
-/// #846 (D-28 of Phase 71): the destroy work meets a busy store and makes no
-/// final commit.
-///
-/// A file with written bytes is still open at the destroy (a forced
-/// unmount). Both upload slots wait in the held disk and the open pack is
-/// full, so the put of its finalize gives up at the stall limit of the slot
-/// wait (`slot_stall`: no upload ends). At that event the disk is free, so a
-/// commit after the finalize can finish. Before #846 that commit was made:
-/// it covered the write log, and the bytes of the file were in no commit.
-/// Now `shutdown` gives false, the head does not move, and the file stays
-/// dirty with all its bytes. A second destroy, with the disk free, commits
-/// the file.
-#[test]
-fn a_busy_finalize_at_destroy_makes_no_final_commit() {
-    const STALL: Duration = Duration::from_secs(1);
-    let _dog = watchdog();
-    let r = rig_with(|t| t.slot_stall = STALL);
+/// The stall limit of the destroy tests below.
+const DESTROY_STALL: Duration = Duration::from_secs(1);
+
+/// The rig of the destroy tests: `open.bin` with 2 MiB of written bytes is
+/// still open (a forced unmount). Returns the rig and the inode.
+fn open_file_at_destroy(wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> (Rig, u64) {
+    let r = rig_with_wal(|t| t.slot_stall = DESTROY_STALL, wal);
     let (ino, fh) = create(&r.fs, "open.bin", 0);
     for i in 0..2 {
         match request_write(&r.fs, fh, (i * MIB) as u64, &piece(i), 0) {
@@ -1053,16 +1072,24 @@ fn a_busy_finalize_at_destroy_makes_no_final_commit() {
             WriteResult::Error(e) => panic!("write {i}: errno {e}"),
         }
     }
-    let head = r.fs.meta().head_commit();
+    (r, ino)
+}
+
+/// The destroy work (`shutdown`) while both upload slots wait in the held
+/// disk and the open pack is full, so the put of the finalize gives up at
+/// the stall limit of the slot wait (`slot_stall`: no upload ends). At that
+/// event the disk is free, so a commit after the finalize can finish.
+/// Returns the result of `shutdown`, the clock time and the slot waits.
+fn busy_shutdown(r: &Rig) -> (bool, Duration, u64) {
     let stop = AtomicBool::new(false);
-    let (committed, took, counted) = thread::scope(|s| {
-        let helpers = slow_disk(&r, s, &stop);
+    let got = thread::scope(|s| {
+        let helpers = slow_disk(r, s, &stop);
         // The helpers stop and the disk is freed also when an assert fails.
-        let _end = FreeDisk(&r, &stop);
+        let _end = FreeDisk(r, &stop);
         r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
         // After the fill: its hand-back counts on `slot_wait` too.
         let slot_waits = r.fs.busy_counters().snapshot().slot_wait;
-        let (r, stop) = (&r, &stop);
+        let stop = &stop;
         // The disk is free at an event: the put of the finalize gave up (it
         // counts one slot wait). Not at a time of the clock: a commit after
         // the finalize can wait for the held uploads in real time (a sync),
@@ -1086,18 +1113,59 @@ fn a_busy_finalize_at_destroy_makes_no_final_commit() {
             (committed, r.manual.now() - t0, r.fs.busy_counters().snapshot().slot_wait - slot_waits)
         })
     });
-    eprintln!("busy destroy: committed={committed} took={took:?} slot_waits={counted}");
     assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
-    assert!(counted == 1 && took >= STALL, "the finalize did not wait the stall limit for a slot: the store was not busy for it ({counted} slot waits in {took:?})");
+    got
+}
+
+/// #846 (D-28 of Phase 71): the destroy work meets a busy store and makes no
+/// final commit, when the write log keeps the requests.
+///
+/// A file with written bytes is still open at the destroy (a forced
+/// unmount), and its finalize meets the busy store (see `busy_shutdown`).
+/// Before #846 the commit after it was made: it covered the write log, and
+/// the bytes of the file were in no commit. Now `shutdown` gives false, the
+/// head does not move, and the file stays dirty with all its bytes. A
+/// second destroy, with the disk free, commits the file.
+#[test]
+fn a_busy_finalize_at_destroy_makes_no_final_commit() {
+    let _dog = watchdog();
+    let (r, ino) = open_file_at_destroy(Some(Box::new(KeepsRequests)));
+    let head = r.fs.meta().head_commit();
+    let (committed, took, counted) = busy_shutdown(&r);
+    eprintln!("busy destroy: committed={committed} took={took:?} slot_waits={counted}");
+    assert!(counted == 1 && took >= DESTROY_STALL, "the finalize did not wait the stall limit for a slot: the store was not busy for it ({counted} slot waits in {took:?})");
     assert!(!committed, "the final commit was made after a finalize that failed: it covers the write log of the open file");
     assert!(!r.fs.final_commit_ok(), "the file system must keep the failed final commit");
     assert_eq!(r.fs.meta().head_commit(), head, "the head moved: a commit covers the write log");
     assert!(r.fs.has_open_writes(), "the open file must stay dirty after a finalize that failed");
+    let text = r.fs.final_failure().expect("the failure text");
+    assert!(text.contains(&format!("inode {ino} failed at the unmount (errno ")) && text.contains("replays a write log"), "{text}");
     check_content(&r.fs, ino, 2);
     // The disk is free now: a second destroy stores the file and commits.
     assert!(r.manual.drive(STEP, LIMIT, || r.fs.shutdown()), "a destroy on a free store commits");
     assert_ne!(r.fs.meta().head_commit(), head, "the second destroy made the final commit");
     assert!(!r.fs.has_open_writes(), "the second destroy stored the file");
+    assert_eq!(r.fs.final_failure(), None, "a clean destroy has no failure text");
+}
+
+/// CR-01 of the #846 review: the same busy destroy with no write log. Only
+/// a commit keeps the changes of the mount, so the final commit is made
+/// with all that is stored. `shutdown` still gives false (exit code 1),
+/// and the failure text names the inode whose bytes were not stored and
+/// promises no replay.
+#[test]
+fn a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest() {
+    let _dog = watchdog();
+    let (r, ino) = open_file_at_destroy(None);
+    let head = r.fs.meta().head_commit();
+    let (committed, took, counted) = busy_shutdown(&r);
+    eprintln!("busy destroy, no write log: committed={committed} took={took:?} slot_waits={counted} failure={:?}", r.fs.final_failure());
+    assert!(counted >= 1 && took >= DESTROY_STALL, "the finalize did not wait the stall limit for a slot ({counted} slot waits in {took:?})");
+    assert!(!committed, "a file whose bytes were not stored must fail the unmount");
+    assert_ne!(r.fs.meta().head_commit(), head, "with no write log the final commit must be made");
+    let text = r.fs.final_failure().expect("the failure text");
+    assert!(text.contains(&format!("inode {ino} (errno ")) && text.contains("no write log"), "{text}");
+    assert!(!text.contains("replay"), "no write log: no replay: {text}");
 }
 
 /// The `Truncate` arm of the replay of a write log (D-10 (1) of Phase 71,

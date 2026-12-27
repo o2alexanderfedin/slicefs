@@ -77,4 +77,8 @@ impl WalStrategy for PerOpWal {
     fn branch_log(&self) -> Option<&Arc<BranchLog>> {
         Some(self.core.log())
     }
+
+    fn records_ops(&self) -> bool {
+        !self.core.drops_ops()
+    }
 }

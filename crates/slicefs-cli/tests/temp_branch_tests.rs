@@ -448,8 +448,18 @@ fn root_keep_refusals_write_nothing() {
     assert_eq!(listing(&store), before);
 }
 
-/// The error of a mount whose final commit failed (exit code 1).
-const FINAL_COMMIT_FAILED: &str = "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left";
+/// The start of the error of a `no-wal` mount whose final commit failed
+/// (exit code 1). It must not promise a replay: `no-wal` keeps no write log
+/// of requests (CR-01 of the #846 review).
+const FINAL_COMMIT_FAILED: &str = "the final commit at the unmount failed (";
+
+/// The error of a failed final commit of a `no-wal` mount: it says that the
+/// changes are lost and names the mode, and it promises no replay.
+fn assert_no_wal_commit_error(text: &str) {
+    assert!(text.starts_with(FINAL_COMMIT_FAILED), "{text}");
+    assert!(text.contains("the changes since the last commit are lost") && text.contains("no-wal"), "{text}");
+    assert!(!text.contains("replay"), "no-wal keeps no write log: {text}");
+}
 
 /// WR-01: a shutdown whose final commit fails is not a clean unmount. Under
 /// `no-wal` the store has no write log, so only the result of the final
@@ -469,7 +479,7 @@ fn a_failed_final_commit_keeps_the_temp_branch() {
     let report = started.stop();
     assert_eq!(report.temp, Some(TempEnd::Kept { id: t }), "a failed final commit keeps the temp branch");
     assert!(report.final_commit_failed, "the report says that the final commit failed");
-    assert_eq!(report.result().unwrap_err().to_string(), FINAL_COMMIT_FAILED);
+    assert_no_wal_commit_error(&report.result().unwrap_err().to_string());
     assert_eq!(temps_of(&store).len(), 1, "the temp branch stays");
 }
 
@@ -486,8 +496,8 @@ fn a_failed_final_commit_fails_the_mount() {
     started.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
     assert!(!started.fs.shutdown(), "the final commit must fail");
     let report = started.stop();
-    assert_eq!(report, StopReport { temp: None, final_commit_failed: true });
-    assert_eq!(report.result().unwrap_err().to_string(), FINAL_COMMIT_FAILED);
+    assert!(report.temp.is_none() && report.final_commit_failed, "{report:?}");
+    assert_no_wal_commit_error(&report.result().unwrap_err().to_string());
 
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     assert!(started.fs.shutdown(), "the final commit must work");

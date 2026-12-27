@@ -29,3 +29,9 @@ failures:
     patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy
 test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 825 filtered out; finished in 0.87s
 error: test failed, to rerun pass `-p slicefs --lib`
+
+# Review fixes (2026-12-27), red-first on 9820b63a plus the new test only.
+## CR-01: e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file (no-wal)
+[FUSE] destroy: could not write open file ino=4: errno 5; no final commit: the next mount replays the write log
+busy destroy, no-wal: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: kept.bin: lookup kept.bin: errno 2; open.bin: lookup open.bin: errno 2
+panicked: no-wal: the final commit must keep the stored file: lookup kept.bin: errno 2
