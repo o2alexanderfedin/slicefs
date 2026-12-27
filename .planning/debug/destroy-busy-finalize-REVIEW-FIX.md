@@ -20,6 +20,7 @@ status: partial
 - Findings in scope: 11 (2 critical, 4 warning, 5 info; the owner put the info items in scope "if trivial and safe")
 - Fixed: 8 (CR-01, CR-02, WR-01, WR-02, WR-03, WR-04, IN-01, IN-02), plus the doc part of IN-03
 - Skipped: 3 (IN-03 code: no change needed; IN-04: not trivially safe; IN-05: owner decision)
+- **Deviation for the owner to accept:** the messages name each file by its inode number and errno, not by its path (CR-01, WR-01, WR-02). SliceFS has no map from an inode to its path (`InodeMeta` has no parent, a cell has no name), and a scan of the directory tree is not bounded (the 1B-file design). The docs tell the user to run `find <mount point> -inum <inode>`; the FUSE `st_ino` is the SliceFS inode (`inode_to_file_attr` sets `ino: INodeNo(meta.ino)`; checked in code for the FUSE path, not by a test on macOS FSKit).
 - New issue: #848 "No way to mount a branch whose write log cannot be replayed" (WR-02)
 - Comment on #847: the WR-03 data loss in released code (v2.3.0 to v2.9.1)
 
@@ -30,17 +31,22 @@ Mutation evidence: `.planning/debug/destroy-busy-finalize-mutations.log` (sectio
 
 | Finding | Status | Commit | Test (red before the fix) | Mutation (killed) |
 |---|---|---|---|---|
-| CR-01 no-wal loses the session | fixed: requires human verification | `8ef86f7d` | e2e `e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file` (red: next mount `lookup kept.bin: errno 2`); unit `with_no_write_log_a_failed_finalize_at_destroy_commits_the_rest_and_names_the_file`; integration `a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest`; `temp_branch_tests` no-wal texts | `CR01_no_log_check_undone`: 3 red (unit, e2e, integration) |
+| CR-01 no-wal loses the session | fixed: requires human verification (files named by inode, see the deviation) | `8ef86f7d` | e2e `e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file` (red: next mount `lookup kept.bin: errno 2`); unit `with_no_write_log_a_failed_finalize_at_destroy_commits_the_rest_and_names_the_file`; integration `a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest`; `temp_branch_tests` no-wal texts | `CR01_no_log_check_undone`: 3 red (unit, e2e, integration) |
 | WR-01 failed log append | fixed: requires human verification | `04a7d09a` | e2e `e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file` (red: `lookup hole.bin: errno 2`) | `WR01_failed_log_ignored`: e2e red; `M4_no_log_sync_at_failure`: e2e red |
-| CR-02 truncate guard `is_err` | fixed | `db5d8493` | unit `a_truncate_whose_inode_read_fails_is_an_error` (red: `skipped: 1`) | `CR02_any_read_error_is_gone`: unit red |
-| WR-03 write / setattr arms | fixed | `87c2f26f` | unit `a_write_whose_inode_read_fails_is_an_error`, `a_setattr_whose_inode_read_fails_is_an_error` (red: `skipped: 1`) | `WR03a` (open maps any error to ENOENT), `WR03b` (write arm skips any open error), `WR03c` (change guard `is_err`): each red |
-| WR-02 no cause in the errors | fixed (code part); operator path is issue #848 | `2bfd36db` | unit asserts of the exact replay error text with errno (EROFS, EIO) and the short write text; e2e asserts the start line | `WR02a_no_errno_in_replay_error`: 4 red; `WR02b_no_log_stays_line`: e2e red |
+| CR-02 truncate guard `is_err` | fixed | `db5d8493`, `93cdf66b` | unit `a_truncate_whose_inode_read_fails_is_an_error` (red: `skipped: 1`) | `CR02_any_read_error_is_gone`: unit red |
+| WR-03 write / setattr arms | fixed | `87c2f26f`, `93cdf66b` | unit `a_write_whose_inode_read_fails_is_an_error`, `a_setattr_whose_inode_read_fails_is_an_error` (red: `skipped: 1`) | `WR03a` (open maps any error to ENOENT), `WR03b` (write arm skips any open error), `WR03c` (change guard `is_err`): each red |
+| WR-02 no cause in the errors | fixed (code part; files named by inode); operator path is issue #848 | `2bfd36db` | unit asserts of the exact replay error text with errno (EROFS, EIO) and the short write text; e2e asserts the start line | `WR02a_no_errno_in_replay_error`: 4 red; `WR02b_no_log_stays_line`: e2e red |
 | WR-04 e2e kills M6 only on text | fixed | `099104ef` | `a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content` now checks the bytes first | `M6_truncate_skips_errors`: recovery `Ok`, next start `65536 bytes, new=false`: the test fails on the data |
 | IN-01 log synced late | fixed | `592cf1b5` | e2e `e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits` (red: 0 records in the journal in the finalize wait) | `IN01_no_early_log_sync`: e2e red |
 | IN-02 docs disagree with code | fixed | `835dc650` | docs-check pages, index, inbound | n/a (docs) |
 | IN-03 retry claim | doc fixed in `8ef86f7d`; code: skipped | `8ef86f7d` | n/a | n/a |
 | IN-04 abort paths lose buffered records | skipped | - | - | - |
 | IN-05 lease given back after a skipped final commit | skipped | - | - | - |
+
+Test levels still open (the owner rule asks for unit, integration, regression and e2e for each change before the merge):
+- CR-02 and WR-03: unit tests only (they fail the replay on a short read error, then replay the kept log and check the data, `93cdf66b`). No integration or e2e test with a store read error of the inode tree.
+- WR-01 and IN-01: e2e tests only (no unit or integration test of `sync_for_replay` with a failed append, or of the early sync).
+- CR-01 has unit, integration and e2e tests; WR-04 is an e2e test; WR-02 has unit and e2e asserts.
 
 The earlier mutations M1, M2, M3, M4, M5, M6 and M7 were ported to the final code and run again: all killed (see the mutation log). M0 (whole-fix revert) was not ported; M1 and M3 cover its two parts.
 
@@ -127,15 +133,17 @@ The earlier mutations M1, M2, M3, M4, M5, M6 and M7 were ported to the final cod
 | Gate | Result |
 |---|---|
 | `cargo test -p metadata` | exit 0: 323 passed, 0 failed |
-| `cargo test -p slicefs --lib` | 837 passed, 1 failed: `e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back` ("no event: the helpers ended", 10 s real-time limit) while `cargo test -p metadata` ran at the same time; 5 of 5 runs alone passed; the test does not touch the changed code before its failure point. Recorded on #842 (same helpers as row 3 there). |
+| `cargo test -p slicefs --lib` | final head `93cdf66b`, run alone: exit 0, 838 passed, 0 failed. (A first run on `835dc650`, started together with `cargo test -p metadata`, had 1 failure: `e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back`, "no event: the helpers ended" at the 10 s real-time limit, before the unmount of the test; 5 of 5 runs alone passed. Recorded on #842, same helpers as row 3 there.) |
 | `cargo test -p slicefs` integration targets (11) | exit 0: 65 passed |
-| `cargo test -p slicefs-cli` (lib + 84 targets in 12 batches of 7, each < 600 s) | all exit 0: 1160 passed, 0 failed, 14 ignored |
-| `cargo clippy -p metadata -p slicefs -p slicefs-cli --all-targets -- -D warnings` | exit 0 |
+| `cargo test -p slicefs-cli` (lib + 84 targets in 12 batches of 7, each < 600 s) | all exit 0: 1160 passed, 0 failed, 14 ignored (85 `test result:` lines for 85 targets, counted with no anchor; the 1213 of the first session is not the same count and was not reproduced) |
+| `cargo clippy -p metadata -p slicefs -p slicefs-cli --all-targets -- -D warnings` | exit 0 (and `-p slicefs` again on `93cdf66b`: exit 0) |
 | `scripts/storage-inventory.sh --gate` | exit 0 (unclassified=0, store-path=0) |
 | `scripts/time-inventory.sh --gate` | exit 0 (unclassified=0, fixed-wait=0, busy-wait=0, unmarked=0) |
 | `scripts/fault-ledger.sh --strict` | `LEDGER ok rows=22 kept=20 retired=2 pending=0` |
 | `scripts/docs-check.py` pages, index, inbound (4 pages) | ok |
-| `SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh` | exit 0 (all): 3671 passed, 0 failed, 33 ignored; the FUSE smokes and the quick-start check ok |
+| `SLICEFS_TARGET_VOL=slicefs-target-4026934643 scripts/docker-linux-test/run.sh` (on `835dc650`; `93cdf66b` changes only unit tests) | exit 0 (all): 3671 passed, 0 failed, 33 ignored; the FUSE smokes and the quick-start check ok |
+
+Other changes for the reader: `StopReport` has a new public field `failure: Option<String>`; `SliceFsFilesystem::final_failure()` is new; a live FUSE `open` now gives `EIO`, not `ENOENT`, on a store read error of the inode. Docs search for the old texts (`could not write open file`, `did not replay`, `write log replay failed`, `final commit at the unmount failed`, `exits with code 0`) in `docs/`, `README.md`, the `.facts` files and `scripts/`: no stale hit left.
 
 Store format 11 does not change (no encoder, record or layout code). No new global (`static`, `OnceLock`); the test hooks are fields of `DictMetadataStore`. The new tests use the `ManualClock`; the only real-time waits are a marked event poll (upload ends) and watchdog bounds. No timeout or retry count was raised.
 
