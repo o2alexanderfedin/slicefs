@@ -86,11 +86,11 @@ mod rt {
     }
 
     /// Block while `held()` is true (the hold of a pack write of the slow
-    /// backend, ended by an event). After `HOLD` it goes on by itself.
-    pub(super) fn wait_while(lock: &std::sync::Mutex<()>, cv: &std::sync::Condvar, mut held: impl FnMut() -> bool) {
-        let g = lock.lock().unwrap();
+    /// backend, ended by an event), with the lock of `g` let go in the wait.
+    /// Gives the lock back to the caller. After `HOLD` it goes on by itself.
+    pub(super) fn wait_while<'a>(g: std::sync::MutexGuard<'a, ()>, cv: &std::sync::Condvar, mut held: impl FnMut() -> bool) -> std::sync::MutexGuard<'a, ()> {
         // real time: watchdog: a held pack write goes on by itself after HOLD, so a test that fails does not hang
-        let _ = cv.wait_timeout_while(g, HOLD, |_| held());
+        cv.wait_timeout_while(g, HOLD, |_| held()).unwrap().0
     }
 
     /// Block until `go` has a message (or its sender is gone). After `HOLD`
@@ -1505,6 +1505,10 @@ struct SlowBackend {
     /// on the clock (in sleeps of `STEP`) until it is off. The other threads
     /// do not see it: their uploads end while the commit stays in its upload.
     commit_hold: AtomicBool,
+    /// Test hook of the rig test: a write that waited in the hold sends on
+    /// the first channel after it left the hold, then waits for a message on
+    /// the second before it goes on to the disk.
+    after_hold: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 /// The name of the thread of the commit whose uploads `commit_hold` holds.
@@ -1522,6 +1526,7 @@ impl SlowBackend {
             held: AtomicUsize::new(0),
             held_by: Mutex::new(Vec::new()),
             commit_hold: AtomicBool::new(false),
+            after_hold: Mutex::new(None),
         }
     }
 
@@ -1561,6 +1566,20 @@ impl SlowBackend {
     }
 
     /// The hold of a pack write (and the commit hold).
+    ///
+    /// The count of held writes changes only under the lock of the hold, the
+    /// lock that `hold` takes: a write checks the hold and counts itself in
+    /// one step, and a write that leaves the hold takes itself off the count
+    /// before it lets the lock go. So after `hold(true)` returns, `held()`
+    /// counts only writes that wait in the hold until the next `hold(false)`.
+    /// `end_held_uploads` needs this (#850 CI): it waits until two writes are
+    /// held, which then hold both upload slots, so its own fill of the open
+    /// pack finds no free slot. Before, a write left the wait and took itself
+    /// off the count later, with no lock. A write that was slow in that gap
+    /// still counted after the next hold, and then freed its upload slot; the
+    /// fill of the script sealed a pack into that slot and uploaded it on the
+    /// thread of the script into the hold, which only the script ends: the
+    /// clock stopped for good.
     fn wait_in_hold(&self) {
         if self.commit_hold.load(Ordering::SeqCst) && std::thread::current().name() == Some(COMMIT_THREAD) {
             self.held.fetch_add(1, Ordering::SeqCst);
@@ -1570,6 +1589,7 @@ impl SlowBackend {
             self.held.fetch_sub(1, Ordering::SeqCst);
             return;
         }
+        let mut g = self.lock.lock().unwrap();
         if !self.hold.load(Ordering::SeqCst) {
             return;
         }
@@ -1577,18 +1597,63 @@ impl SlowBackend {
         self.held_by.lock().unwrap().push(name.clone());
         self.held.fetch_add(1, Ordering::SeqCst);
         if self.event.load(Ordering::SeqCst) {
-            rt::wait_while(&self.lock, &self.changed, || self.hold.load(Ordering::SeqCst));
+            g = rt::wait_while(g, &self.changed, || self.hold.load(Ordering::SeqCst));
         } else {
             while self.hold.load(Ordering::SeqCst) {
+                drop(g);
                 self.clock.sleep(STEP);
+                g = self.lock.lock().unwrap();
             }
         }
         self.held.fetch_sub(1, Ordering::SeqCst);
-        let mut by = self.held_by.lock().unwrap();
-        if let Some(i) = by.iter().position(|n| *n == name) {
-            by.remove(i);
+        {
+            let mut by = self.held_by.lock().unwrap();
+            if let Some(i) = by.iter().position(|n| *n == name) {
+                by.remove(i);
+            }
+        }
+        drop(g);
+        self.after_hold_pause();
+    }
+
+    /// The pause of the test hook `after_hold` (no hook: nothing).
+    fn after_hold_pause(&self) {
+        if let Some((left, go)) = self.after_hold.lock().unwrap().as_ref() {
+            let _ = left.send(());
+            rt::hold(go);
         }
     }
+}
+
+/// #850 CI: `e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back`
+/// stopped the clock at 118 s (round 2 of its script). The count of held
+/// writes of the slow backend must count only writes that wait in the hold:
+/// a write that left the hold (here it waits in the pause of the test hook,
+/// after the hold and before the disk) must not count after the next
+/// `hold(true)`. Else `end_held_uploads` sees two held writes while one of
+/// them is about to free its upload slot (see `SlowBackend::wait_in_hold`).
+#[test]
+fn the_slow_backend_does_not_count_a_write_that_left_the_hold() {
+    let manual = ManualClock::new();
+    let slow = Arc::new(SlowBackend::on(&manual));
+    slow.event.store(true, Ordering::SeqCst);
+    let (left_tx, left) = channel();
+    let (go, go_rx) = channel();
+    *slow.after_hold.lock().unwrap() = Some((left_tx, go_rx));
+    slow.hold(true);
+    let writer = {
+        let slow = Arc::clone(&slow);
+        std::thread::spawn(move || slow.wait_in_hold())
+    };
+    rt::until("the write waits in the hold", || slow.held() == 1);
+    slow.hold(false);
+    let left_the_hold = rt::within(&left);
+    slow.hold(true);
+    let counted = slow.held();
+    go.send(()).unwrap_or(());
+    writer.join().expect("the writer ended");
+    assert!(left_the_hold.is_ok(), "the write did not leave the hold");
+    assert_eq!(counted, 0, "a write that left the hold must not count as held after the next hold");
 }
 
 impl crate::Backend for Arc<SlowBackend> {
