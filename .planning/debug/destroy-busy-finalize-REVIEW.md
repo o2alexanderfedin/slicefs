@@ -1,6 +1,6 @@
 ---
 phase: debug-846-847-destroy-busy-finalize
-reviewed: 2026-12-26T12:00:00Z
+reviewed: 2026-12-27T04:55:43Z
 depth: deep
 files_reviewed: 8
 files_reviewed_list:
@@ -23,7 +23,7 @@ status: issues_found
 
 # Debug #846 / #847: Code Review Report
 
-**Reviewed:** 2026-12-26
+**Reviewed:** 2026-12-27T04:55:43Z
 **Branch:** `fix/destroy-busy-finalize`, head `18505aef`, diff `origin/develop...HEAD` (develop `254aba85`)
 **Depth:** deep
 **Files Reviewed:** 8 (plus the `.planning/debug/` session file, red log and mutation log, read as evidence)
@@ -41,6 +41,8 @@ Two problems block the merge:
 The warnings are about these cases: a write log that has already failed, a finalize error that never ends (the branch cannot mount again), the pre-existing `Op::Write` and `Op::Setattr` arms that have the same error-as-gone shape, and an e2e test that kills the #847 mutation only through its error text.
 
 Store format 11 does not change: no encoder, record or layout code is in the diff. The diff adds no `static`, `OnceLock` or global. The new tests use `ManualClock`. The real-time waits are only the established `// real time: event poll` and watchdog patterns. No timeout or retry was raised.
+
+## Narrative Findings (AI reviewer)
 
 ## Critical Issues
 
@@ -82,7 +84,7 @@ if let Err(e) = self.finalize_locked(&cell, &mut g) {
 
 **Issue:** The new arm skips the truncate when `fs.test_getattr(*ino).is_err()`. `test_getattr` → `meta.get_inode` → `load_meta` → `inodes.read(&self.trees, &ino)?` (`store.rs:855`). For a cold inode this is `prolly::get_in` on store nodes (`pmap.rs:390`), which can return a tree I/O error (`tree_err`) or `Corrupted`. Only `MetaError::NotFound` means "gone". At the start of a mount, every inode is cold, so the read is real store I/O.
 
-**Failing scenario:** The log holds `Truncate{ino}` and then `Write{ino, 0, 3000 B}`. At replay, the read of the inode's tree node fails once (for example an S3 GET error). `open_logged` maps that error to `ENOENT` (`filesystem.rs:6175`), `test_getattr` fails with the same read, and the arm counts the record as skipped. The next record's open reads the node and succeeds, the write goes on the old bytes, the replay ends `Ok`, and `recover_pending` commits and covers the log. This is the #847 result (old size, old tail), through the guard that this branch adds.
+**Failing scenario:** The log holds `Truncate{ino}` and then `Write{ino, 0, 3000 B}`. At replay, the read of the inode's tree node fails two times in a row (for example S3 GET errors, or a backend that is down for a short time). The first failed read is in `open_logged`, which maps it to `ENOENT` (`filesystem.rs:6175`). The second is the guard's `test_getattr` (`oplog.rs:439`), and the arm counts the record as skipped. (One failed read alone is safe: the guard read then works, and the arm returns `Err`.) Then the read works again. The open of the next record succeeds, the write goes on the old bytes, the replay ends `Ok`, and `recover_pending` commits and covers the log. This is the #847 result (old size, old tail), through the guard that this branch adds.
 
 **Fix:** Test for `NotFound` only. Any other error stops the replay:
 
@@ -118,7 +120,7 @@ The log already has a hole. Before the fix, the final commit kept the full RAM s
 
 **File:** `crates/slicefs/src/filesystem.rs:6594-6611`, `crates/slicefs/src/oplog.rs:444`, `crates/slicefs/src/mount.rs:327`
 
-**Issue:** The fix assumes that the error clears up (a busy store). Some finalize errors do not clear up. For example, a rebase step reads base chunks of the file (`step_io`), and a missing or bad base chunk gives `EIO` each time. The cycle is then:
+**Issue:** The fix assumes that the error clears up (a busy store). Some finalize errors do not clear up. For example, a rebase step reads the base content of the file (`step_io` → `OverlaySource::new` / `content::splice` on `src.base`, `filesystem.rs:3551-3553`, mapped to `EIO`). A missing or bad base chunk then gives `EIO` each time. The cycle is then:
 
 1. The unmount makes no commit and exits 1.
 2. The next mount replays the log, and `Replayer::finish` releases the file.
@@ -171,7 +173,7 @@ On develop, the same error lost the tail of one file, and the branch stayed usab
 
 **File:** `crates/slicefs/src/filesystem.rs:2438-2443`, `filesystem.rs:6573-6576`
 **Category:** necessity
-**Issue:** The doc says "the file stays dirty, so a later call can try again". No production path calls `test_destroy` twice. `shutdown()` runs once from `MountedFs::destroy` (`fuse_callbacks.rs:417`) or `tar_destroy_hook` (`mount.rs:2096`), and `Started::stop` does not call it again. The process then ends. Only the two tests call it a second time. The mutation log agrees: M3 (retire on error) is killed only by those second-destroy asserts, and all three e2e tests stay green under M3. `shutdown` is `pub`, so an embedder could call it twice. That is why this is Info and not Warning. The change does no harm.
+**Issue:** The doc says "the file stays dirty, so a later call can try again". No production path calls `test_destroy` twice. `shutdown()` runs once from `MountedFs::destroy` (`fuse_callbacks.rs:417`) or `tar_destroy_hook` (`mount.rs:2096`), and `Started::stop` does not call it again. Then `Started::stop` drops the file system. In a store process with several mounts the process lives on (`host.wait_end()`), but this mount's file system is gone. Only the two tests call it a second time. The mutation log agrees: M3 (retire on error) is killed only by those second-destroy asserts, and all three e2e tests stay green under M3. `shutdown` is `pub`, so an embedder could call it twice. That is why this is Info and not Warning. The change does no harm.
 **Fix:** None needed. Either say in the doc comment that retry is for embedders only, or drop the claim.
 
 ### IN-04: The abort paths of `destroy` lose the buffered records but say the log replays (pre-existing)
@@ -183,13 +185,14 @@ On develop, the same error lost the tail of one file, and the branch stayed usab
 ### IN-05: After a failed final commit, the writer lease is given back, unlike after a crash (pre-existing)
 
 **File:** `crates/slicefs/src/mount.rs:1746` → `crates/chunk-store/src/engine.rs:1076-1085`
-**Issue:** `drop(fs)` in `Started::stop` drops the `ChunkStore`, and its `Drop` closes the writer, which gives the lease back. After a crash, the lease stays (`config.md:98`). Now that #846 uses the log on purpose, a mount from another host with `--branch <this branch>` can take the branch at once and work from the old head without this machine's local log. A later mount on this machine then replays an old log onto a moved head.
+**Issue:** `drop(fs)` in `Started::stop` drops the `ChunkStore`, and its `Drop` closes the writer, which gives the lease back. After a crash, the lease stays (`config.md:98`). Now that #846 uses the log on purpose, a mount from another host with `--branch <this branch>` can take the branch at once and work from the old head without this machine's local log. A later mount on this machine then has an old log for a head that moved. Not checked: whether the replay pairs the journal with the head and refuses it (`note_replayed`, the cut in `commit_head`), or applies it.
 **Fix:** Owner decision. Either keep the lease (do not close the writer) when the final commit was skipped with a pending log, or document the case.
 
 ## Checked and found right
 
 - **Exit code chain:** `test_destroy` false → `shutdown` stores `final_commit_ok=false` → `Started::stop` gives `final_commit_failed = shut_down && !committed` → `StopReport::result()` Err → `run_mount` returns it (exit 1). For a joined mount, `mount.rs:2802-2806` passes it on. For a temp mount, `remove_temp` keeps the temp ref (`mount_target.rs:269-271`). For `--tar`, the hook ignores the result, but `Started::stop` reads `final_commit_ok` of the same `fs`.
-- **Read-only:** returns true before the loop, and nothing is written.
+- **Read-only and follow mounts:** `test_destroy` returns true before the loop, and nothing is written. A follow mount needs `--read-only` (`mount.rs:1134`), so it takes this path too.
+- **A replay that keeps failing:** `recover_pending` returns `write log replay failed: ...` (`mount.rs:327`) after `shutdown_wal`. `run_mount` gives the error to `cmd::fail(json, "mount", &e, 1)` (`slicefs-cli/src/cmd/mount.rs:23-24`), so the exit code is 1. A replay appends nothing to the journal (`log_append` returns `None` while `replaying` is set, `filesystem.rs:2153-2156`), so each failed start leaves the same log, and nothing is damaged. The lease is given back by the same `ChunkStore` drop as in IN-05; this was not traced through every start error path. The message and the way out are in WR-02.
 - **No commit after the destroy:** `commit_timer::commit` checks `is_shut_down` before and under the gate (`commit_timer.rs:97,116`). The file fence checks it (`fuse_callbacks.rs:212`). `ctl` (`root commit`) is stopped before the destroy (`stop_ctl` in `shutdown`). `collector.rs` makes no commit.
 - **Relog invariant:** `commit_cut_begin_with` logs again the pending writes and the overlay extents after each cut, so at destroy the uncovered log holds every byte of a dirty cell for `per-op` and the buffered strategies.
 - **`meta.commit()` Err path (no `flush_wal`):** `begin_commit_with` cuts first, and `JournalLog::cut` writes out the held records into the journal (`journal.rs:184-190`). A process exit keeps them, and only a power loss can lose records that no fsync synced (within the contract).
@@ -199,6 +202,6 @@ On develop, the same error lost the tail of one file, and the branch stayed usab
 
 ---
 
-_Reviewed: 2026-12-26_
+_Reviewed: 2026-12-27T04:55:43Z_
 _Reviewer: Claude (gsd-code-reviewer)_
 _Depth: deep_
