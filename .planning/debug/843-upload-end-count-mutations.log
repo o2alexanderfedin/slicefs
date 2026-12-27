@@ -1,0 +1,44 @@
+# Mutation log of the upload_slots flake of PR #850 CI (eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s).
+# Hand mutations (no Stryker for Rust): the text is changed, the tests run, the file is restored and compared.
+=== fixed (no mutation)
+exit=0
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.49s
+=== mutation STEP_ends_at_the_backend_end
+exit=101
+test a_front_put_with_no_upload_end_gives_the_stall_text_at_the_stall_limit ... ok
+test sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods ... ok
+test sc2_a_failed_close_does_not_leave_the_front_closing ... ok
+test sc2_close_wakes_a_waiting_put_and_returns ... ok
+test sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads ... ok
+thread 'ending_one_held_upload_waits_until_the_engine_counted_it' (105632319) panicked at crates/chunk-store/tests/upload_slots.rs:777:5:
+test ending_one_held_upload_waits_until_the_engine_counted_it ... FAILED
+test eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s ... ok
+test eight_file_writers_store_all_also_when_the_backend_returns_late ... ok
+test result: FAILED. 7 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.47s
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+# (the run above used a late return until the first clock move: the late eight-writer test stayed green under the mutation; the late return now waits for two rounds)
+=== fixed (no mutation), late return by two rounds
+exit=0
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.38s
+=== mutation STEP_ends_at_the_backend_end
+exit=101
+test sc2_a_failed_close_does_not_leave_the_front_closing ... ok
+test sc2_close_wakes_a_waiting_put_and_returns ... ok
+test a_front_put_with_no_upload_end_gives_the_stall_text_at_the_stall_limit ... ok
+test sc3_the_lease_renews_while_a_put_waits_through_three_stall_periods ... ok
+test sc1_a_front_put_waits_while_another_front_of_the_store_ends_uploads ... ok
+thread 'ending_one_held_upload_waits_until_the_engine_counted_it' (105651488) panicked at crates/chunk-store/tests/upload_slots.rs:779:5:
+test ending_one_held_upload_waits_until_the_engine_counted_it ... FAILED
+thread 'eight_file_writers_store_all_also_when_the_backend_returns_late' (105651486) panicked at crates/chunk-store/tests/upload_slots.rs:745:17:
+test eight_file_writers_store_all_also_when_the_backend_returns_late ... FAILED
+test eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s ... ok
+test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.14s
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+# The same mutation again, with the panic messages (run_late.sh: the two new tests only)
+=== mutation STEP_ends_at_the_backend_end
+exit=101
+panicked message: the step returned before the engine counted the end of the upload (0 -> 0)
+panicked message: writer 3 gave Io(Custom { kind: TimedOut, error: StoreWaitTimeout("no pack upload of the store ended for 60 s (the upload slots stay full)") }) after 1298s: a file writer must wait for a slot while uploads end
+test ending_one_held_upload_waits_until_the_engine_counted_it ... FAILED
+test eight_file_writers_store_all_also_when_the_backend_returns_late ... FAILED
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.70s
