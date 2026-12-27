@@ -1,7 +1,7 @@
 # Phase 71: Release, replay and commit on a busy store (#422) - Context
 
 **Gathered:** 2026-12-26 (discuss step, auto mode)
-**Status:** Ready for planning. Three owner questions are open (see "Open owner questions"). The planner can do all other work before the answers come. Each question touches only one small task.
+**Status:** Ready for planning. The owner answered Q1-Q3 on 2026-12-27 (see "Owner answers").
 
 <domain>
 ## Phase Boundary
@@ -116,20 +116,27 @@ The owner delegates reversible technical choices. Each item below is **decided (
 
 </decisions>
 
-## Open owner questions
+## Owner answers (2026-12-27)
 
-These are one-way doors. They are not decided. Each has a recommendation. The planner can plan the rest of the phase before the answers; each answer changes one small task.
+The owner asked for "the right thing to do", with no limit on how much code or how many tests change. These answers replace the recommendations of the first draft. They are decided.
 
-- **Q1: The error of a busy commit changes from `MetaError::Corrupted` to the busy `MetaError::Io`.** Today a busy store in the cut gives `Corrupted("cut: flush of open file ... failed: errno 5")`. SC3 says the caller must get the typed busy error and not `Corrupted`. A program that embeds SliceFS and matches `Corrupted` for this case sees another variant (`commit_now` is public).
-  - A (recommended): `MetaError::Io` that holds the busy error (`is_store_busy` is true). No new variant. This is the Phase 70 D-14 precedent and meets SC3.
-  - B: a new variant `MetaError::Busy`. Clearer, but it breaks each exhaustive `match` of a program that embeds SliceFS (compile error).
-  - C: keep `Corrupted` and only change the text. It does not meet SC3.
-- **Q2: The exit code of `root commit` (and of a mount start whose replay gives up) on a busy store.**
-  - A (recommended): keep the current exit code. The message names the busy store and says "try again". No new public contract now; a code can be added later.
-  - B: a new exit code for "the store is busy, try again", as `slicefs gc` has code 3 for its harmless retry case. Scripts can then tell it from a real failure, but each new code is a public contract for good.
-- **Q3: Bound the upload waits of the engine for every caller, or only for the commits of a mount.** D-16 bounds the waits of `Writer::flush` for uploads (a hung or very slow upload) only inside a scope that a mount commit enters. The engine default stays: `ChunkStore::sync` and `close` in a program that embeds SliceFS still wait with no limit.
-  - A (recommended for this phase): the scope only, as D-16. No change for a program that embeds SliceFS. The engine-wide form can come later (Phase 73 or after v2.10).
-  - B: change the engine default. `sync`, `flush` and `close` of every caller give the busy error after the stall limit with no store progress. A program that embeds SliceFS then gets a new error where it waited before.
+- **Q1: a new typed variant `MetaError::Busy`.** A busy store is a temporary state that the caller must handle in a different way (try again later). It is not an I/O fault and not damage. A caller must not need a downcast (`is_store_busy` on an `io::Error`) to see it. So:
+  - Add `MetaError::Busy` with the facts of the stall (the stall limit, and the source if it is known). Its text says that the store made no progress for the stall limit and that the call can be tried again.
+  - Mark `MetaError` `#[non_exhaustive]` in the same change, so that later variants do not break programs again.
+  - Map the busy result to `MetaError::Busy` in one function at the metadata boundary, on every path (also where it became `Corrupted` before). `is_store_busy` stays for the engine and chunk-store layers.
+  - Every place in the workspace that matches `MetaError` handles `Busy` on purpose (FUSE errno, CLI exit code, retry). Audit each match; no wildcard arm hides it.
+  - The release note says: a program that embeds SliceFS gets a compile error on an exhaustive `match` of `MetaError` once; add a `Busy` arm (and a wildcard arm, because the enum is now non-exhaustive).
+- **Q2: exit code 75 for "the store is busy, try again".** 75 is `EX_TEMPFAIL` of `sysexits.h`, the standard code for a temporary failure where the caller is invited to try again. It is apart from 1 (a real failure), 2 (usage) and 3 (`slicefs gc`).
+  - `root commit` that gives up on a busy store exits 75. A mount start whose replay gives up on a busy store exits 75 (the write log stays). Each other command that ends with `MetaError::Busy` exits 75.
+  - A stop by a signal is not busy and keeps its current code.
+  - The exit-code tables of the user docs list 75. Tests check the code for each command that can give it.
+- **Q3: the engine default.** A wait with no limit is a hang, and the owner rule is that every wait is bounded. The rule is the same as the Phase 70 slot wait: the wait ends with the busy error only when no upload of the store ends for the stall limit. A slow store that makes progress never fails. So:
+  - Every wait of the engine for uploads (`Writer::flush`, `sync`, `close` and the other waits that the research finds) ends with the busy error after `Tuning::slot_stall` with no store progress, for every caller. One knob, `slot_stall`, for all upload waits.
+  - The mount scope of D-16 is not needed for the bound. D-16 changes: the bound is in the engine; a mount gets it through `slot_stall` (from `mount.stall_limit`, as in Phase 70).
+  - The waits must keep their wakes (upload end, upload failure, lost lease, close), as in Phase 70.
+  - The release note says: `sync`, `flush` and `close` of a program that embeds SliceFS now give the busy error after `slot_stall` with no store progress, where they waited with no limit before.
+
+D-02, D-16 and D-18 follow these answers. Where they say otherwise, these answers win.
 
 <canonical_refs>
 ## Canonical References
