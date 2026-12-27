@@ -720,7 +720,8 @@ impl CellGuard<'_> {
         let mut p = Patience::start(self.content, self.stall_limit, crate::request::deadline());
         while let Some(token) = self.stepping.clone() {
             let part = || (Arc::as_ptr(&token.progress) as usize, token.progress.load(Ordering::Relaxed));
-            match p.check(part()) {
+            // The part is read in the snapshot of the check (#853).
+            match p.check_with(part) {
                 Verdict::Wait => {}
                 Verdict::Stopped => return Err(libc::EIO),
                 Verdict::Deadline => {
