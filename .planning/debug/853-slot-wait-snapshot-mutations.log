@@ -1,0 +1,45 @@
+# Mutation log of the class 'a waiter reads the progress count and the clock as two reads' (#853).
+# Hand mutations (no Stryker for Rust): the text is changed, the tests run, the file is restored and compared.
+=== fixed (no mutation): storage-engine --test seal
+exit=0
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+=== mutation SLOT_TURN_two_plain_reads
+exit=101
+panicked message: the put gave Err(Busy(10s)) at its stall deadline: it missed the upload end that came before the time it read
+test a_slot_wait_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock ... FAILED
+test result: FAILED. 31 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+error: test failed, to rerun pass `-p storage-engine --test seal`
+=== fixed (no mutation): slicefs --lib request::tests
+exit=0
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 796 filtered out; finished in 2.84s
+=== mutation PATIENCE_two_plain_reads
+exit=101
+panicked message: assertion `left == right` failed: the store count moved before the time that the check read
+test request::tests::patience_sees_a_change_between_its_reads_of_the_key_and_the_clock ... FAILED
+test result: FAILED. 29 passed; 1 failed; 0 ignored; 0 measured; 796 filtered out; finished in 2.07s
+error: test failed, to rerun pass `-p slicefs --lib`
+=== mutation PATIENCE_part_outside_the_snapshot
+exit=101
+panicked message: assertion `left == right` failed: the part moved before the time that the check read
+test request::tests::patience_sees_a_change_between_its_reads_of_the_key_and_the_clock ... FAILED
+test result: FAILED. 29 passed; 1 failed; 0 ignored; 0 measured; 796 filtered out; finished in 1.89s
+error: test failed, to rerun pass `-p slicefs --lib`
+=== fixed (no mutation): slicefs --lib request::tests, with the start snapshot
+exit=0
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 796 filtered out; finished in 1.75s
+=== mutation PATIENCE_START_two_plain_reads
+exit=101
+panicked message: assertion `left == right` failed: a change in the start is not a change after the start
+test request::tests::patience_sees_a_change_between_its_reads_of_the_key_and_the_clock ... FAILED
+test result: FAILED. 29 passed; 1 failed; 0 ignored; 0 measured; 796 filtered out; finished in 5.42s
+error: test failed, to rerun pass `-p slicefs --lib`
+=== mutation SNAPSHOT_no_second_look
+exit=1
+panicked message: assertion `left == right` failed: the change between the reads is in the count
+panicked message: the put gave Err(Busy(10s)) at its stall deadline: it missed the upload end that came before the time it read
+test stall::tests::progress_at_gives_the_count_at_the_time_that_it_read ... FAILED
+test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 152 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p storage-engine --lib`   Compiling storage-engine v2.9.1 (<repo>/crates/storage-engine)
+test a_slot_wait_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p storage-engine --test seal`
