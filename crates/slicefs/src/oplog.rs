@@ -327,6 +327,27 @@ impl<'a> Replayer<'a> {
         let rec = Record::decode(bytes).ok_or_else(|| format!("write log record {i}: cannot decode"))?;
         let _clock = Clock::freeze_at(rec.time);
         let bad = |what: &str| format!("write log record {i} ({what}) did not replay: {:?}", rec.op);
+        // A change of an inode that replay has already reclaimed (an orphan
+        // whose open is not in the log) is skipped, as a write of a gone
+        // inode is: the setattr and xattr calls refuse a missing inode. Only
+        // `NotFound` says that the inode is gone; another read error (the
+        // store) stops the replay, so the log stays (#846 review WR-03).
+        let change = match &rec.op {
+            Op::Setattr { ino, .. } => Some(("setattr", *ino)),
+            Op::Setxattr { ino, .. } => Some(("setxattr", *ino)),
+            Op::Removexattr { ino, .. } => Some(("removexattr", *ino)),
+            _ => None,
+        };
+        if let Some((what, ino)) = change {
+            match fs.test_getattr(ino) {
+                Ok(_) => {}
+                Err(MetaError::NotFound(_)) => {
+                    self.stats.skipped += 1;
+                    return Ok(());
+                }
+                Err(e) => return Err(format!("{}; the read of inode {ino} failed: {e}", bad(what))),
+            }
+        }
         match &rec.op {
             // A create takes the inode number it logged (D-08): records of
             // creates in different directories can be in any inode order,
@@ -373,16 +394,6 @@ impl<'a> Replayer<'a> {
                     return Err(bad("rename"));
                 }
             }
-            // A change of an inode that replay has already reclaimed (an
-            // orphan whose open is not in the log) is skipped, as a write of
-            // a gone inode is: the setattr and xattr calls refuse a missing
-            // inode.
-            Op::Setattr { ino, .. } | Op::Setxattr { ino, .. } | Op::Removexattr { ino, .. }
-                if fs.test_getattr(*ino).is_err() =>
-            {
-                self.stats.skipped += 1;
-                return Ok(());
-            }
             Op::Setattr { ino, mode, uid, gid, size, atime, mtime } => {
                 let fh = self.handles.get(ino).copied();
                 if !matches!(
@@ -407,7 +418,11 @@ impl<'a> Replayer<'a> {
                     Some(&fh) => fh,
                     None => match handlers::handle_open(fs, *ino, libc::O_RDWR) {
                         handlers::OpenResult::Ok(fh, _) => { self.handles.insert(*ino, fh); fh }
-                        _ => { self.stats.skipped += 1; return Ok(()); }
+                        // A gone inode (replay reclaimed it) is skipped. Any
+                        // other error (a store read error is EIO) stops the
+                        // replay: the bytes must not be dropped (WR-03).
+                        handlers::OpenResult::Error(libc::ENOENT) => { self.stats.skipped += 1; return Ok(()); }
+                        handlers::OpenResult::Error(_) => return Err(bad("write")),
                     },
                 };
                 if !matches!(handlers::handle_write(fs, fh, *offset, data), handlers::WriteResult::Ok(_)) {
@@ -592,6 +607,48 @@ mod tests {
         assert!(fs.test_getattr(ino).is_ok(), "the reads work again: the inode is there");
         let err = got.expect_err("a truncate whose inode read failed must fail the replay");
         assert!(err.starts_with("write log record 0 (truncate) did not replay"), "{err}");
+    }
+
+    /// WR-03 of the #846 review: a write to an inode that is there, whose
+    /// inode read fails one time (a store read error), is not a gone
+    /// inode. The open of the arm fails with EIO, not ENOENT, and the replay
+    /// stops, so the log stays. Before the fix the open gave ENOENT for any
+    /// read error, and the arm dropped the written bytes as "skipped".
+    #[test]
+    fn a_write_whose_inode_read_fails_is_an_error() {
+        let (fs, _dir) = empty_fs();
+        let ino = file_with_content(&fs);
+        fs.meta().test_fail_inode_reads(ino, 1);
+        let got = replay(&fs, &[Record { time: (1_700_000_000, 0), op: Op::Write { ino, offset: 0, data: vec![1, 2, 3] } }.encode()]);
+        assert!(fs.test_getattr(ino).is_ok(), "the reads work again: the inode is there");
+        let err = got.expect_err("a write whose inode read failed must fail the replay");
+        assert!(err.starts_with("write log record 0 (write) did not replay"), "{err}");
+    }
+
+    /// WR-03 of the #846 review: a setattr or xattr change of an inode that
+    /// is there, whose inode read fails one time, stops the replay. Before
+    /// the fix the check of a gone inode counted any read error as gone,
+    /// and the change was dropped as "skipped".
+    #[test]
+    fn a_setattr_whose_inode_read_fails_is_an_error() {
+        for (what, op) in [
+            ("setattr", Op::Setattr { ino: 0, mode: Some(0o600), uid: None, gid: None, size: None, atime: None, mtime: None }),
+            ("setxattr", Op::Setxattr { ino: 0, name: "user.k".into(), value: vec![1] }),
+            ("removexattr", Op::Removexattr { ino: 0, name: "user.k".into() }),
+        ] {
+            let (fs, _dir) = empty_fs();
+            let ino = file_with_content(&fs);
+            let op = match op {
+                Op::Setattr { mode, uid, gid, size, atime, mtime, .. } => Op::Setattr { ino, mode, uid, gid, size, atime, mtime },
+                Op::Setxattr { name, value, .. } => Op::Setxattr { ino, name, value },
+                Op::Removexattr { name, .. } => Op::Removexattr { ino, name },
+                _ => unreachable!(),
+            };
+            fs.meta().test_fail_inode_reads(ino, 1);
+            let got = replay(&fs, &[Record { time: (1_700_000_000, 0), op }.encode()]);
+            let err = got.expect_err(what);
+            assert!(err.starts_with(&format!("write log record 0 ({what}) did not replay")), "{what}: {err}");
+        }
     }
 
     /// Records of an inode that replay cannot open or that is gone are

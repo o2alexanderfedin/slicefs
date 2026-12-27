@@ -6184,8 +6184,11 @@ impl SliceFsFilesystem {
         // unlinked inode alive as an orphan.
         let fh = {
             let _ns = self.ns.lock(&[ino]);
-            if self.meta.get_inode(ino).is_err() {
-                return (Err(libc::ENOENT), None);
+            // Only a missing inode is ENOENT. A read error of the store is
+            // EIO: the replay must not take it for a gone inode (#846
+            // review WR-03).
+            if let Err(e) = self.meta.get_inode(ino) {
+                return (Err(meta_error_to_errno(&e)), None);
             }
             self.open_handle(ino, is_write, flags & libc::O_APPEND != 0)
         };
