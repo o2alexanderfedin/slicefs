@@ -435,7 +435,13 @@ impl<'a> Replayer<'a> {
                 }
                 match handlers::handle_open(fs, *ino, libc::O_RDWR | libc::O_TRUNC) {
                     handlers::OpenResult::Ok(fh, _) => { self.handles.insert(*ino, fh); }
-                    _ => { self.stats.skipped += 1; return Ok(()); }
+                    // An inode that replay has already reclaimed is skipped.
+                    _ if fs.test_getattr(*ino).is_err() => { self.stats.skipped += 1; return Ok(()); }
+                    // The truncate did not replay (it puts the empty manifest
+                    // page: a busy store, a store error). Later writes would go
+                    // on the old bytes, and the commit after the replay covers
+                    // the log: stop the replay, so the log stays (#847).
+                    _ => return Err(bad("truncate")),
                 }
             }
         }
@@ -537,6 +543,25 @@ mod tests {
         .map(|op| Record { time: (1_700_000_000, 0), op }.encode());
         let err = replay(&fs, &recs).unwrap_err();
         assert!(err.starts_with("write log record 1 (setattr) did not replay"), "{err}");
+    }
+
+    /// #847: a truncate of an inode that is there, whose open with
+    /// `O_TRUNC` fails, stops the replay: the later writes would go on the
+    /// old bytes, and the commit after the replay covers the log. Here the
+    /// open fails because the file system refuses changes (the busy store of
+    /// the integration test `a_busy_truncate_in_a_replay_fails_the_replay`
+    /// gives the same failed open).
+    #[test]
+    fn a_truncate_that_does_not_apply_is_an_error() {
+        let (mut fs, _dir) = empty_fs();
+        let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(&fs, 1, "t", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+            panic!("create t")
+        };
+        assert!(matches!(handlers::handle_write(&fs, fh, 0, &[5; 100]), handlers::WriteResult::Ok(100)));
+        assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
+        fs.set_read_only(true);
+        let err = replay(&fs, &[Record { time: (1_700_000_000, 0), op: Op::Truncate { ino } }.encode()]).unwrap_err();
+        assert!(err.starts_with("write log record 0 (truncate) did not replay"), "{err}");
     }
 
     /// Records of an inode that replay cannot open or that is gone are

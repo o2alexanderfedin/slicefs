@@ -119,6 +119,11 @@ continues:
 
 A record that does not apply stops the mount with an error that names its
 place: `write log record <n>`. Thus no record is lost without an error.
+A write, a truncate, a setattr or an xattr change of an inode that is gone
+(the replay reclaimed it) is a skipped record, not an error. A truncate of
+an inode that is there, whose open with `O_TRUNC` fails (for example, on a
+busy store at the put of the empty manifest page), does not apply, and it
+stops the mount (#847).
 After a replay or commit error, the journal stays as it was, for the next
 start.
 

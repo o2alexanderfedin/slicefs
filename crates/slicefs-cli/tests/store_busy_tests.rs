@@ -1099,3 +1099,76 @@ fn a_busy_finalize_at_destroy_makes_no_final_commit() {
     assert_ne!(r.fs.meta().head_commit(), head, "the second destroy made the final commit");
     assert!(!r.fs.has_open_writes(), "the second destroy stored the file");
 }
+
+/// The `Truncate` arm of the replay of a write log (D-10 (1) of Phase 71,
+/// the same shape as #846 and #792). The open with `O_TRUNC` of the arm puts
+/// the empty manifest page (`setattr_size_open` to 0), so it can meet a busy
+/// store. Before the fix the arm counted a failed open as a skipped record
+/// and went on: the later write of the log went on the old bytes, the
+/// replay ended Ok, and the commit after a replay covers the log. The file
+/// then kept the old tail and the old size for good.
+///
+/// Here the file holds 1 MiB. The log has a truncate and a write of 3000
+/// bytes. Both upload slots wait in the held disk and the ordinary open pack
+/// is at its object count, so the new empty manifest page finds no slot and
+/// its put gives up at the stall limit. At that event the disk is free (the
+/// later puts of the replay work). A truncate that did not replay must fail
+/// the replay, so the log stays for the next mount.
+#[test]
+fn a_busy_truncate_in_a_replay_fails_the_replay() {
+    use slicefs_cli::oplog::{self, Op, Record};
+    const STALL: Duration = Duration::from_secs(1);
+    let _dog = watchdog();
+    // The ordinary open pack is at its object count when `fill_to_the_cap`
+    // ends: a new small node (the empty manifest page) finds no slot.
+    let r = rig_with(|t| {
+        t.pack_objects = 64;
+        t.slot_stall = STALL;
+    });
+    let (ino, fh) = create(&r.fs, "t.bin", 0);
+    match request_write(&r.fs, fh, 0, &piece(0), 0) {
+        WriteResult::Ok(n) => assert_eq!(n as usize, MIB),
+        WriteResult::Error(e) => panic!("write: errno {e}"),
+    }
+    assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok), "release");
+    r.fs.meta().commit().expect("the commit of the old version");
+    let short = vec![7u8; 3000];
+    let time = (1_700_000_000, 0);
+    let records = vec![
+        Record { time, op: Op::Truncate { ino } }.encode(),
+        Record { time, op: Op::Write { ino, offset: 0, data: short.clone() } }.encode(),
+    ];
+    let stop = AtomicBool::new(false);
+    let (replayed, counted) = thread::scope(|s| {
+        let helpers = slow_disk(&r, s, &stop);
+        // The helpers stop and the disk is freed also when an assert fails.
+        let _end = FreeDisk(&r, &stop);
+        r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
+        // After the fill: its hand-back counts on `slot_wait` too.
+        let slot_waits = r.fs.busy_counters().snapshot().slot_wait;
+        let (r, stop) = (&r, &stop);
+        // The disk is free at an event: the put of the truncate gave up (it
+        // counts one slot wait). The end of the scope joins the helpers.
+        s.spawn(move || {
+            let _helpers = helpers;
+            let t = Instant::now();
+            while r.fs.busy_counters().snapshot().slot_wait == slot_waits && t.elapsed() < HELD_WAIT {
+                // real time: event poll: the slot-wait count of the store (no event)
+                thread::sleep(Duration::from_millis(2));
+            }
+            stop.store(true, Ordering::SeqCst);
+            r.mem.hold_writes(false);
+        });
+        r.manual.drive(STEP, LIMIT, || {
+            // No hand-back: the replay runs before the park of a mount.
+            let replayed = oplog::replay(&r.fs, &records);
+            (replayed, r.fs.busy_counters().snapshot().slot_wait - slot_waits)
+        })
+    });
+    let size = r.fs.test_getattr(ino).map(|m| m.size);
+    eprintln!("busy truncate in a replay: replay={replayed:?} slot_waits={counted} size={size:?}");
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
+    assert!(counted >= 1, "no put of the replay waited the stall limit for a slot: the store was not busy for the truncate");
+    let e = replayed.expect_err("a truncate that did not replay must fail the replay: the log must stay");
+    assert!(e.contains("truncate"), "the error must name the truncate: {e}");
+}

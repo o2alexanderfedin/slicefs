@@ -4939,6 +4939,175 @@ mod tests {
             Err(e) => panic!("open.bin does not read: {e}; the recovery under a busy store gave {recovered:?}"),
         }
     }
+
+    /// A writer of the branch `b` commits the file `t.bin` with `old`, then
+    /// logs an open with `O_TRUNC` and a write of `new` at 0 (the records
+    /// that these requests log), syncs the log and crashes. The records go
+    /// in with `log_op`: the live truncate would put the empty manifest page,
+    /// and the test needs that page to be new at the replay.
+    fn crash_with_a_logged_truncate(app: &crate::App, store: &Path, clock: &storage_engine::ManualClock, old: &[u8], new: &[u8]) {
+        use crate::oplog::{Op, Record};
+        let (meta, io, log) = load_store_on(app, store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
+        let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+        let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(&fs, 1, "t.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+            panic!("create t.bin")
+        };
+        assert!(matches!(handlers::handle_write(&fs, fh, 0, old), handlers::WriteResult::Ok(_)), "write t.bin");
+        assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok), "release t.bin");
+        clock.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.commit_cut()).expect("the commit of the old version");
+        let time = (1_700_000_000, 0);
+        fs.meta().log_op(Record { time, op: Op::Truncate { ino } }.encode());
+        fs.meta().log_op(Record { time, op: Op::Write { ino, offset: 0, data: new.to_vec() } }.encode());
+        fs.meta().flush_wal().unwrap();
+        drop(fs);
+        drop(log);
+    }
+
+    /// #847: the replay at the next start opens `t.bin` with `O_TRUNC`, and
+    /// the put of the empty manifest page meets a busy store: two helpers
+    /// keep both upload slots full, the open packs are at their object cap,
+    /// and no upload ends for the stall limit of the slot wait (1 s; the
+    /// replay has no hand-back). The disk is free at the give-up of that put,
+    /// so the later puts of the replay work. The replay must fail, so the
+    /// log stays. Before #847 it skipped the truncate, wrote the new bytes on
+    /// the old ones, and the commit of the replay kept the old size. The next
+    /// start replays the log and reads the new content.
+    #[test]
+    fn a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        const STALL: Duration = Duration::from_secs(1);
+        const STEP: Duration = Duration::from_millis(10);
+
+        // No unbounded wait: abort the process if the test does not end.
+        let (dog, dog_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            // real time: watchdog: the real-time bound of a test that hangs
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = dog_rx.recv_timeout(Duration::from_secs(120)) {
+                eprintln!("a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content: no finish after 120 s");
+                std::process::abort();
+            }
+        });
+
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let tuning = storage_engine::Tuning { pack_objects: 4, slot_stall: STALL, ..r4_tuning() };
+        let app = crate::App::builder(crate::Config::default())
+            .clock(clock.clone())
+            .tuning(tuning)
+            .backend(Arc::new(Arc::clone(&hook)))
+            .build()
+            .unwrap();
+        let (_dir, store) = r4_store(&app);
+        let (old, new) = (noise(64 << 10, 11), noise(3000, 12));
+        crash_with_a_logged_truncate(&app, &store, &clock, &old, &new);
+
+        // The steps of `start` up to the recovery of the log.
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let opened = check_writable(&app, &store).unwrap();
+        let (io, log) = open_branch_io(&app, &store, "b", None, None, NODE_CACHE_BYTES, None).unwrap();
+        let cs = Arc::clone(io.lock().unwrap().store());
+        let state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap();
+        assert!(state.pending >= 2, "the log holds the truncate and the write: {}", state.pending);
+        let opts = crate::mount_target::RecoverOpts {
+            hash: None,
+            wal_config: WalConfig::PerOp,
+            meta_cache_size: NODE_CACHE_BYTES,
+            zstd_level: args.zstd_level,
+            dirty: &args.dirty,
+            header: opened.header.as_ref(),
+            message: None,
+            stall_limit: crate::config::STALL_LIMIT_DEFAULT,
+        };
+
+        // Ends the hold and stops the helpers, also on a panic.
+        struct EndHold<'a>(&'a ReplayHook, &'a AtomicBool);
+        impl Drop for EndHold<'_> {
+            fn drop(&mut self) {
+                self.1.store(true, SeqCst);
+                self.0.hold_writes(false);
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let (recovered, counted) = std::thread::scope(|s| {
+            let _end = EndHold(&hook, &stop);
+            hook.hold_writes(true);
+            // Two helpers put until each one has filled a pack: both uploads
+            // park in the held disk and take the two upload slots.
+            for h in 0..2u64 {
+                let (cs, stop) = (&cs, &stop);
+                s.spawn(move || {
+                    // A short hand-back: a put of a helper that finds no slot gives up quickly.
+                    let _hand_back = storage_engine::HandBack::enter(Some(Duration::from_millis(100)));
+                    let mut n = 0u64;
+                    while !stop.load(SeqCst) {
+                        // An error is a busy store: the loop looks at `stop`.
+                        let _ = cs.put(&noise(256 << 10, (h << 40) | n));
+                        n += 1;
+                    }
+                });
+            }
+            if !hook.wait_parked(2) {
+                return (Err("the two uploads of the helpers did not park".to_owned()), 0);
+            }
+            let filled = clock.drive(STEP, Duration::from_secs(60), || {
+                let _hand_back = storage_engine::HandBack::enter(Some(Duration::from_millis(100)));
+                fill_to_the_cap(&cs)
+            });
+            if let Err(e) = filled {
+                return (Err(e), 0);
+            }
+            // After the fill: its hand-backs count on `slot_wait` too.
+            let slot_waits = cs.busy_counters().snapshot().slot_wait;
+            // The disk is free at an event: a put of the replay gave up (it
+            // counts one slot wait). The end of the scope joins the helpers.
+            let (hook, stop, cs) = (&hook, &stop, &cs);
+            s.spawn(move || {
+                let t = std::time::Instant::now();
+                while cs.busy_counters().snapshot().slot_wait == slot_waits && t.elapsed() < Duration::from_secs(60) {
+                    // real time: event poll: the slot-wait count of the store (no event)
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                stop.store(true, SeqCst);
+                hook.hold_writes(false);
+            });
+            clock.drive(STEP, Duration::from_secs(60), || {
+                let r = recover_pending(&store, &io, &log, &state, &opts).map(|r| r.line).map_err(|e| e.to_string());
+                (r, cs.busy_counters().snapshot().slot_wait - slot_waits)
+            })
+        });
+        drop(log);
+        let closed = clock.drive(STEP, Duration::from_secs(60), || cs.close());
+        drop(cs);
+        drop(io);
+
+        // The next start: it replays a log that stayed, and reads the file.
+        let next = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None));
+        let (content, ended) = match next {
+            Ok(s) => {
+                let content = try_read_file(&s.fs, "t.bin");
+                (content, r4_end(&clock, s))
+            }
+            Err(e) => (Err(format!("the next start failed: {e}")), false),
+        };
+        drop(dog);
+
+        eprintln!(
+            "recovery with a busy truncate: {recovered:?}; slot waits {counted}; next start: {}",
+            match &content { Ok(c) => format!("{} bytes, new={}", c.len(), *c == new), Err(e) => e.clone() }
+        );
+        assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
+        assert!(counted >= 1, "no put of the recovery waited the stall limit: the store was not busy for the truncate");
+        assert!(
+            recovered.as_ref().is_err_and(|e| e.contains("write log replay failed") && e.contains("truncate")),
+            "the recovery must fail at the truncate of the replay: {recovered:?}"
+        );
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert!(ended, "the final commit of the next start works");
+        match content {
+            Ok(got) => assert!(got == new, "t.bin must hold the 3000 new bytes after the truncate: {} bytes read; the recovery gave {recovered:?}", got.len()),
+            Err(e) => panic!("t.bin does not read: {e}; the recovery gave {recovered:?}"),
+        }
+    }
 }
 
 /// The lines and the end of a joined mount (plan 60-03, Pitfall 3): a test
