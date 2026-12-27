@@ -904,7 +904,7 @@ impl DictMetadataStore {
     /// Current metadata of `ino`: the overlay, else the inode tree.
     fn load_meta(&self, ino: InodeId) -> Result<InodeMeta, MetaError> {
         if self.fail_reads_ino.load(Ordering::Relaxed) == ino
-            && self.fail_reads_left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
+            && take_one(&self.fail_reads_left)
         {
             return Err(MetaError::Io(std::io::Error::other("a failed read of the inode tree (test hook)")));
         }
@@ -2315,6 +2315,20 @@ fn parse_key(bytes: &[u8]) -> ObjectKey {
 
 
 // ─── tests ────────────────────────────────────────────────────────────────────
+
+/// Takes one from `left` if it is above zero, with no lock. (`fetch_update`
+/// is deprecated on the pinned toolchain, and `try_update` is not on older
+/// toolchains, so this is a plain compare-exchange loop.)
+fn take_one(left: &AtomicU64) -> bool {
+    let mut n = left.load(Ordering::SeqCst);
+    while n > 0 {
+        match left.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => n = now,
+        }
+    }
+    false
+}
 
 #[cfg(test)]
 mod tests {
