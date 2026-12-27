@@ -35,3 +35,7 @@ error: test failed, to rerun pass `-p slicefs --lib`
 [FUSE] destroy: could not write open file ino=4: errno 5; no final commit: the next mount replays the write log
 busy destroy, no-wal: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: kept.bin: lookup kept.bin: errno 2; open.bin: lookup open.bin: errno 2
 panicked: no-wal: the final commit must keep the stored file: lookup kept.bin: errno 2
+## WR-01: e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file (per-op, one failed append), on 8ef86f7d
+[FUSE] destroy: could not store open file inode 4: errno 5; no final commit: the next mount replays the write log
+busy destroy, failed log: committed=false slot_waits=1 took=8s; report=StopReport { ..., failure: Some("the store of open file inode 4 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: hole.bin: lookup hole.bin: errno 2
+panicked: a log with a hole: the final commit must keep the stored file: lookup hole.bin: errno 2

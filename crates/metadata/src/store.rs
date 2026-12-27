@@ -286,6 +286,9 @@ pub enum NoReplay {
     NoLog,
     /// The write log keeps no request records (`--wal-strategy no-wal`).
     NoRequests,
+    /// A write of the write log failed: an earlier append (the log has a
+    /// hole until the next commit) or this sync.
+    Failed(WalError),
 }
 
 impl std::fmt::Display for NoReplay {
@@ -293,6 +296,7 @@ impl std::fmt::Display for NoReplay {
         match self {
             NoReplay::NoLog => f.write_str("the mount has no write log"),
             NoReplay::NoRequests => f.write_str("the mount keeps no write log of its requests (--wal-strategy no-wal)"),
+            NoReplay::Failed(e) => write!(f, "the write log is not complete ({e})"),
         }
     }
 }
@@ -382,6 +386,9 @@ pub struct DictMetadataStore {
     /// before its cut (#108).
     wal_fail_seq: AtomicU64,
     wal_fail_cleared: AtomicU64,
+    /// Test hook: the next `log_append` fails, as a failed append of the
+    /// write log does (`test_fail_next_log_append`).
+    fail_next_append: AtomicBool,
     /// One commit at a time (see `PreparedCommit`). Lock order: the commit
     /// gate of the file system, then this. The cut runs with this lock held
     /// and takes the file system's own locks (cells, short maps), so it has
@@ -494,6 +501,7 @@ impl DictMetadataStore {
             wal: lk(None).timed(Site::Wal, &clock),
             wal_fail_seq: AtomicU64::new(0),
             wal_fail_cleared: AtomicU64::new(0),
+            fail_next_append: AtomicBool::new(false),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(None),
@@ -572,10 +580,7 @@ impl DictMetadataStore {
             Some(_) => return Err(NoReplay::NoRequests),
             None => return Err(NoReplay::NoLog),
         }
-        if let Err(e) = self.flush_wal() {
-            eprintln!("write log: the sync for the replay failed: {e}");
-        }
-        Ok(())
+        self.flush_wal().map_err(NoReplay::Failed)
     }
 
     /// Flush remaining mutations and shut down the WAL cleanly.
@@ -635,7 +640,12 @@ impl DictMetadataStore {
     /// the next commit).
     pub fn log_append(&self, bytes: Vec<u8>) -> Option<Lsn> {
         let w = self.wal_handle()?;
-        match w.append(&WalEntry::Op { bytes }) {
+        let got = if self.fail_next_append.load(Ordering::Relaxed) && self.fail_next_append.swap(false, Ordering::SeqCst) {
+            Err(WalError::Io(std::io::Error::other("a failed append (test hook)")))
+        } else {
+            w.append(&WalEntry::Op { bytes })
+        };
+        match got {
             Ok(lsn) => Some(lsn),
             Err(e) => {
                 self.note_wal_failure(&e);
@@ -1059,6 +1069,14 @@ impl DictMetadataStore {
     #[doc(hidden)]
     pub fn test_fail_next_commit_at(&self, at: CommitFault) {
         self.commit_fault.store(at as u8, Ordering::SeqCst);
+    }
+
+    /// Make the next `log_append` fail, as a failed append of the write log
+    /// does: the record is not in the log, and every `flush_wal` fails until
+    /// the next commit.
+    #[doc(hidden)]
+    pub fn test_fail_next_log_append(&self) {
+        self.fail_next_append.store(true, Ordering::SeqCst);
     }
 
     /// Flush a map tree on the hot path at `n` dirty entries instead of
@@ -2244,6 +2262,7 @@ impl DictMetadataStore {
             wal: lk(None).timed(Site::Wal, &clock),
             wal_fail_seq: AtomicU64::new(0),
             wal_fail_cleared: AtomicU64::new(0),
+            fail_next_append: AtomicBool::new(false),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(Some(*root)),

@@ -3166,3 +3166,46 @@ fn e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file() {
     // bytes were stored: a read of it fails (EIO), as the docs say.
     assert_eq!(open_back.as_ref().err().map(String::as_str), Some("read open.bin: errno 5"), "the file whose bytes were not stored");
 }
+
+/// WR-01 of the #846 review: an append of the write log failed earlier in
+/// the session (here the create record of `hole.bin`), so the log has a
+/// hole, and the commit is the only way back for the changes after it.
+/// Then `open.bin` is still open at the unmount, and its finalize meets the
+/// busy store. The unmount must make the final commit of all that is stored
+/// (`hole.bin` is stored: its release wrote it), name the inode of
+/// `open.bin`, say that the write log is not complete, and exit with code 1.
+/// Before the fix the unmount made no commit and promised a replay, and the
+/// replay of the log with the hole lost `hole.bin`.
+#[test]
+fn e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file() {
+    let m = destroy_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let hole = seeded(61, CHUNK);
+    fs.meta().test_fail_next_log_append();
+    let (hole_ino, fh) = create_logged(&fs, "hole.bin");
+    write_logged(&fs, fh, 0, &hole);
+    assert!(matches!(crate::handlers::handle_release(&fs, hole_ino, fh), EmptyResult::Ok), "the release of hole.bin");
+    let (open_ino, fh) = create_logged(&fs, "open.bin");
+    write_logged(&fs, fh, 0, &seeded(62, CHUNK));
+    let helpers = Helpers::start(&m, &fs);
+    let d = busy_destroy(&m, &fs, helpers);
+    drop(fs);
+    let report = started.stop();
+    let hole_back = m.try_read_back("hole.bin");
+    let text = report.result().err().map(|e| e.to_string());
+    eprintln!(
+        "busy destroy, failed log: committed={} slot_waits={} took={:?}; report={report:?}; next mount: hole.bin: {}",
+        d.committed,
+        d.slot_waits,
+        d.took,
+        match &hole_back { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == hole), Err(e) => e.clone() }
+    );
+    assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit ({} slot waits in {:?})", d.slot_waits, d.took);
+    assert!(hole_back.as_ref().is_ok_and(|c| *c == hole), "a log with a hole: the final commit must keep the stored file: {}", match &hole_back { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
+    assert!(report.final_commit_failed, "the stop must report the bytes that were not stored (exit code 1): {report:?}");
+    let text = text.expect("a file whose bytes were not stored is an error of the mount");
+    assert!(text.contains(&format!("inode {open_ino} (errno")) && text.contains("the write log is not complete"), "the error must name the file and the log: {text}");
+    assert!(!text.contains("replay"), "a log with a hole: the error must not promise a replay: {text}");
+}
