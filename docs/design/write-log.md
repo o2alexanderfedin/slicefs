@@ -131,7 +131,9 @@ the record was dropped. A truncate of an inode that is there, whose open
 with `O_TRUNC` fails (for example, on a busy store at the put of the empty
 manifest page), does not apply, and it stops the mount (#847).
 After a replay or commit error, the journal stays as it was, for the next
-start. The error of the mount start says this. If the error does not clear
+start. The lease of the branch stays in the store too, as after a crash
+([#849](https://github.com/o2alexanderfedin/slicefs/issues/849)). The error
+of the mount start says this. If the error does not clear
 up, each later mount stops at the same record. No command can mount such
 a branch for writes now ([#848](https://github.com/o2alexanderfedin/slicefs/issues/848)).
 
@@ -269,6 +271,21 @@ depends on the log (#846):
 In both cases the mount exits with code 1. The error names the inode and
 the errno of each file that was not stored, and it says what stays. It
 says that the next mount replays the log only when that is true.
+
+When the log stays for the next mount (the first row, or a final commit
+that fails), the lease of the branch also stays in the store, as after a
+crash ([#849](https://github.com/o2alexanderfedin/slicefs/issues/849)). The
+next mount on this machine with the same journal folder proves that the old
+writer is dead. Thus it takes the branch at once and replays the log. A
+mount with another journal folder (another machine, or another
+`--local-dir`) waits until the lease expires, or it needs
+`--force-takeover`. The lease is a fence: when such a mount takes the
+branch and commits first, the next mount on this machine does not replay
+the log on the new head. The last writer of the branch is not in the
+journal, so the open sets the journal aside. Then the changes in the log
+are not on the branch, and no command puts them back. Before #849 the
+unmount gave the lease back, so another writer could take the branch at
+once.
 
 ## Overlays
 

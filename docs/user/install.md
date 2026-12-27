@@ -115,7 +115,7 @@ docker stop slicefs
 docker rm slicefs
 ```
 
-`docker stop` sends SIGTERM. The mount then unmounts, makes a last commit, gives back the lease of the branch, prints `SliceFS unmounted.` and exits with code 0. If the store is busy and the mount cannot store an open file, the mount exits with code 1. With the default WAL (write-ahead log) strategy, it makes no last commit, and the next mount replays the write log. The section about `mount.stall_limit` in [Configuration](config.md) tells what each WAL strategy keeps.
+`docker stop` sends SIGTERM. The mount then unmounts, makes a last commit, gives back the lease of the branch, prints `SliceFS unmounted.` and exits with code 0. If the store is busy and the mount cannot store an open file, the mount exits with code 1. With the default WAL (write-ahead log) strategy, it makes no last commit, and the next mount replays the write log. The lease of the branch then stays in the store (see [The machine id](machine-id.md)). The section about `mount.stall_limit` in [Configuration](config.md) tells what each WAL strategy keeps.
 
 Known limits:
 

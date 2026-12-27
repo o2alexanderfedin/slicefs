@@ -509,6 +509,68 @@ fn a_failed_final_commit_fails_the_mount() {
     assert!(!report.final_commit_failed && report.result().is_ok(), "{report:?}");
 }
 
+/// The writer of the lease of the branch of this host now (`None`: no lease).
+fn lease_writer(store: &Path) -> Option<String> {
+    let app = common::app(None);
+    let refs = slicefs_cli::open::ref_map(&app, store).unwrap();
+    let info = refs.list(&[RefKind::Branch]).unwrap().into_iter().find(|i| i.engine_name == host())?;
+    refs.writer(&info).map(|w| format!("{w:?}"))
+}
+
+/// IN-05 of the #846 review: a mount with a write log that keeps the
+/// requests (`per-op`, the default) whose final commit fails leaves the log
+/// for the next mount, and the lease of the branch stays in the store, as
+/// after a crash: a writer with another journal cannot take the branch and
+/// commit first (its open would set the log aside, so the log would not be
+/// replayed). The text of the error says so. The next mount on this machine
+/// (the same journal folder) takes the branch at once, replays the log and
+/// reads the file. Its clean unmount gives the lease back.
+#[test]
+fn a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays() {
+    let app = common::app(None);
+    let (_dir, store) = seeded();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
+    write_file(&started.fs, "x.txt", b"only in the write log");
+    started.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
+    assert!(!started.fs.shutdown(), "the final commit must fail");
+    let report = started.stop();
+    let text = report.result().expect_err("a failed final commit fails the mount").to_string();
+    let kept = lease_writer(&store);
+    assert!(report.final_commit_failed, "{report:?}");
+    assert!(text.contains("the next mount replays a write log") && text.contains(slicefs_cli::filesystem::LEASE_STAYS), "{text}");
+    assert!(kept.is_some(), "the lease of the branch must stay after a failed final commit that left the write log");
+
+    let started = start(&app, &store, &StartArgs::default(), None).expect("the next mount here takes the branch at once");
+    assert!(sees(&started.fs, "x.txt"), "the next mount replays the write log");
+    assert!(started.fs.shutdown(), "the final commit must work");
+    let report = started.stop();
+    assert!(!report.final_commit_failed && report.result().is_ok(), "{report:?}");
+    assert_eq!(lease_writer(&store), None, "a clean unmount gives the lease back");
+}
+
+/// IN-05 of the #846 review: a mount start whose replay of the write log
+/// fails keeps the log for the next start, and the lease of the branch
+/// stays in the store, as after a crash. Here a crash left a record that
+/// cannot apply (a link into a directory that is not there). The error of
+/// the start says that the log and the lease stay.
+#[test]
+fn a_start_whose_replay_fails_keeps_the_lease() {
+    use slicefs_cli::oplog::{Op, Record};
+    let app = common::app(None);
+    let (_dir, store) = seeded();
+    let (meta, io, log) = slicefs_cli::mount::load_store(&app, &store, metadata::wal::WalConfig::PerOp, None).unwrap();
+    meta.log_op(Record { time: (1_700_000_000, 0), op: Op::Link { ino: 1, newparent: 999_999, newname: "x".into() } }.encode());
+    meta.flush_wal().unwrap();
+    drop(meta);
+    drop(io);
+    drop(log);
+    assert_eq!(lease_writer(&store), None, "the writer of the crash gave its lease back (a drop, not a real crash)");
+    let err = start(&app, &store, &StartArgs::default(), None).err().expect("a replay that fails fails the start").to_string();
+    assert!(err.contains("write log replay failed: write log record 0 (link) did not replay"), "{err}");
+    assert!(err.contains(slicefs_cli::filesystem::LEASE_STAYS), "{err}");
+    assert!(lease_writer(&store).is_some(), "a start whose replay failed must keep the lease of the branch");
+}
+
 // ── A temp mount that is really killed ───────────────────────────────────────
 
 /// The child: a temp mount that writes and commits, says `READY`, and waits to

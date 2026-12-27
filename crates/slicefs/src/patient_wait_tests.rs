@@ -3024,6 +3024,9 @@ fn e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_b
     let d = busy_destroy(&m, &fs, helpers);
     drop(fs);
     let report = started.stop();
+    // #846 review IN-05: the log stays for the next mount, and so does the
+    // lease of the branch, as after a crash.
+    let lease = lease_of_the_branch(&m);
     let contents: Vec<_> = files.iter().map(|(name, _)| m.try_read_back(name)).collect();
     let seen = |i: usize| match &contents[i] {
         Ok(c) => format!("{}: {} bytes, equal={}", files[i].0, c.len(), *c == files[i].1),
@@ -3042,6 +3045,17 @@ fn e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_b
     for (i, (_, data)) in files.iter().enumerate() {
         assert!(contents[i].as_ref().is_ok_and(|c| c == data), "the next mount must read back the {} bytes of each open file: {}", data.len(), seen(i));
     }
+    assert!(lease.is_some(), "an unmount that leaves the write log must keep the lease of the branch (#846 review IN-05)");
+    assert!(text.contains(crate::filesystem::LEASE_STAYS), "{text}");
+}
+
+/// The writer of the lease of the branch of the mounts of `m` now (`None`:
+/// no lease).
+fn lease_of_the_branch(m: &SlowMount) -> Option<String> {
+    let branch = crate::HostPlaces::branch(&m.app).unwrap();
+    let refs = crate::open::ref_map(&m.app, &m.store).unwrap();
+    let info = refs.list(&[metadata::names::RefKind::Branch]).unwrap().into_iter().find(|i| i.engine_name == branch)?;
+    refs.writer(&info).map(|w| format!("{w:?}"))
 }
 
 /// D-28 end to end, fsync'd bytes: a program changes the start of an

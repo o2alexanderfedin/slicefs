@@ -320,19 +320,25 @@ pub(crate) fn recover_pending(
     let stop = |fs: &SliceFsFilesystem| {
         let _ = fs.meta().shutdown_wal();
     };
+    // A replay or a commit that fails leaves the log for the next mount:
+    // the lease stays too, as after a crash (#846 review IN-05).
+    let keep = |fs: &SliceFsFilesystem| {
+        stop(fs);
+        fs.content().keep_lease_at_drop(true);
+    };
     let stats = match crate::oplog::replay_log(&fs, log) {
         Ok(stats) => stats,
         Err(e) => {
-            stop(&fs);
-            return Err(format!("write log replay failed: {e}; the write log stays as it was, and the next mount replays it again").into());
+            keep(&fs);
+            return Err(format!("write log replay failed: {e}; the write log stays as it was, and the next mount replays it again; {}", crate::filesystem::LEASE_STAYS).into());
         }
     };
     let meta = fs.meta();
     let outcome = match meta.begin_commit_with(opts.message.map(str::to_owned)).and_then(|p| meta.finish_commit_outcome(p)) {
         Ok(outcome) => outcome,
         Err(e) => {
-            stop(&fs);
-            return Err(format!("commit after replay failed: {e}").into());
+            keep(&fs);
+            return Err(format!("commit after replay failed: {e}; {}", crate::filesystem::LEASE_STAYS).into());
         }
     };
     let synced = meta.flush_wal();
@@ -1010,7 +1016,11 @@ impl StopReport {
             if let Some(text) = &self.failure {
                 return Err(text.clone().into());
             }
-            return Err("the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left".into());
+            return Err(format!(
+                "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; {}",
+                crate::filesystem::LEASE_STAYS
+            )
+            .into());
         }
         Ok(())
     }
@@ -1685,7 +1695,9 @@ impl Started {
     /// Stop what [`start`] started, in this order: the requests of the root
     /// (and the request thread, when no other root of its store process is
     /// open), the flusher, the commit timer; then drop the file system (it
-    /// gives the lease of the branch back); for a temp mount, end the
+    /// gives the lease of the branch back, unless the shutdown left the write
+    /// log for the next mount: then the lease stays, as after a crash, see
+    /// `ChunkStore::keep_lease_at_drop`); for a temp mount, end the
     /// temporary branch ([`crate::mount_target::finish_temp`]); then the
     /// record and the entry of the root in its store process, whose last root
     /// frees the locks of the mount, so `unmount` and `stats` see the mount
@@ -4346,6 +4358,11 @@ mod tests {
         renewals: std::sync::atomic::AtomicUsize,
         hold: Mutex<Hold>,
         hold_changed: std::sync::Condvar,
+        /// While set, each pack read of a thread whose replay applies a
+        /// record of this time fails (`fail_reads_in_record`).
+        read_fault: Mutex<Option<(i64, u32)>>,
+        /// The pack reads that `read_fault` failed.
+        reads_failed: std::sync::atomic::AtomicUsize,
     }
 
     /// The hold of the pack writes of a [`ReplayHook`].
@@ -4374,7 +4391,32 @@ mod tests {
                 renewals: Default::default(),
                 hold: Mutex::default(),
                 hold_changed: std::sync::Condvar::new(),
+                read_fault: Mutex::new(None),
+                reads_failed: Default::default(),
             })
+        }
+
+        /// Fail each pack read of a thread whose replay applies a record of
+        /// the time `time` (the frozen clock of the record, `oplog::Clock`):
+        /// a read error of the store for a short time, in that record only.
+        /// `None` ends it.
+        fn fail_reads_in_record(&self, time: Option<(i64, u32)>) {
+            *self.read_fault.lock().unwrap() = time;
+        }
+
+        /// The pack reads that `fail_reads_in_record` failed.
+        fn reads_failed(&self) -> usize {
+            self.reads_failed.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Before a pack read: fail it in the record of `read_fault`.
+        fn before_read(&self) -> storage::Result<()> {
+            let fault = *self.read_fault.lock().unwrap();
+            if fault.is_some() && crate::oplog::frozen_now() == fault {
+                self.reads_failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(storage::StoreError::with(storage::ErrorKind::Io, "packs.read", "the hook of the test fails this read"));
+            }
+            Ok(())
         }
 
         /// Hold (`true`) or let go the pack writes of all threads.
@@ -4484,6 +4526,7 @@ mod tests {
             self.inner.write_shared(name, data)
         }
         fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.hook.before_read()?;
             self.inner.read(name, off, buf)
         }
         fn remove(&self, names: &[storage::PackName]) -> storage::Result<()> {
@@ -4496,6 +4539,7 @@ mod tests {
             self.inner.snap_write(name, from)
         }
         fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+            self.hook.before_read()?;
             self.inner.snap_read(name, off, buf)
         }
         fn snap_copy(&self, name: storage::SnapName, to: &mut dyn FnMut(u64, &[u8]) -> storage::Result<()>) -> storage::Result<()> {
@@ -4715,6 +4759,11 @@ mod tests {
         assert_eq!(hook.fired(), 1, "the hook failed a pack write of the replay");
         let Err(e) = failed else { panic!("the start must fail") };
         assert!(e.to_string().contains("replay"), "{e}");
+        // #846 review IN-05: the log stays for the next start, and so does the
+        // lease, as after a crash: a writer with another journal must not take
+        // the branch first (its open would set the log aside).
+        assert!(lease_writer(&app, &store, "b").is_some(), "a start whose replay failed must keep the lease of the branch");
+        assert!(e.to_string().contains(crate::filesystem::LEASE_STAYS), "{e}");
         let before = hook.renewals();
         clock.advance(5 * r4_tuning().renew);
         assert_eq!(hook.renewals(), before, "no renewal after a failed start");
@@ -4727,6 +4776,56 @@ mod tests {
         let committed = r4_end(&clock, s);
         assert!(renewed, "a mount that runs renews");
         assert!(committed, "the final commit works");
+    }
+
+    /// IN-05 of the #846 review, `recover_pending` alone: a replay that fails
+    /// (here a record that cannot apply: a link into a directory that is not
+    /// there) returns the error with the words of the lease, and the drop of
+    /// the front keeps the lease of the branch, as after a crash. A replay
+    /// that works and commits gives the lease back at the drop.
+    #[test]
+    fn a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front() {
+        use crate::oplog::{Op, Record};
+        for bad in [true, false] {
+            let clock = storage_engine::ManualClock::new();
+            let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+            let app = r4_app(&clock, &hook, &Arc::default());
+            let (_dir, store) = r4_store(&app);
+            let (meta, io, log) = load_store_on(&app, &store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
+            let op = if bad { Op::Link { ino: 1, newparent: 999_999, newname: "x".into() } } else { Op::Setxattr { ino: 1, name: "user.ok".into(), value: vec![1] } };
+            meta.log_op(Record { time: (1_700_000_000, 0), op }.encode());
+            meta.flush_wal().unwrap();
+            drop(meta);
+            drop(io);
+            drop(log);
+            let opened = check_writable(&app, &store).unwrap();
+            let (io, log) = open_branch_io(&app, &store, "b", None, None, NODE_CACHE_BYTES, None).unwrap();
+            let cs = Arc::clone(io.lock().unwrap().store());
+            let state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap();
+            let opts = crate::mount_target::RecoverOpts {
+                hash: None,
+                wal_config: WalConfig::PerOp,
+                meta_cache_size: NODE_CACHE_BYTES,
+                zstd_level: 0,
+                dirty: &crate::filesystem::DirtyConfig::default(),
+                header: opened.header.as_ref(),
+                message: None,
+                stall_limit: crate::config::STALL_LIMIT_DEFAULT,
+            };
+            let got = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || recover_pending(&store, &io, &log, &state, &opts).map(|r| r.line).map_err(|e| e.to_string()));
+            drop(cs);
+            drop(io);
+            drop(log);
+            let lease = lease_writer(&app, &store, "b");
+            if bad {
+                let err = got.expect_err("a record that cannot apply fails the recovery");
+                assert!(err.contains("(link) did not replay") && err.contains(crate::filesystem::LEASE_STAYS), "{err}");
+                assert!(lease.is_some(), "a failed recovery must keep the lease of the branch at the drop");
+            } else {
+                assert!(got.is_ok(), "{got:?}");
+                assert_eq!(lease, None, "a recovery that commits gives the lease back at the drop");
+            }
+        }
     }
 
     /// A crash of a writer of the branch `b` with the file `open.bin` still
@@ -5143,6 +5242,333 @@ mod tests {
         assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
         assert!(ended, "the final commit of the next start works");
     }
+
+    // ── A store read error of the inode in a replay (#846 review CR-02, WR-03) ──
+
+    /// The time of the first record of the logs of the read-error tests: the
+    /// hook fails each pack read of a replay record of this time.
+    const FAULT_TIME: (i64, u32) = (1_700_000_000, 0);
+    /// The time of the other records of these logs.
+    const LATER_TIME: (i64, u32) = (1_700_000_001, 0);
+    /// The empty files that a writer makes before `t.bin`: the inode tree then
+    /// has more than one leaf, so the start of a mount reads the leaf of the
+    /// root inode, not the leaf of `t.bin` (a cold inode at the replay).
+    const MANY: usize = 1500;
+
+    /// A writer of the branch `b` makes `MANY` empty files, then `t.bin` with
+    /// `old` and the xattr `user.k`, and commits. Then it logs the records of
+    /// `ops` (made from the inode of `t.bin`), the first at `FAULT_TIME` and
+    /// the others at `LATER_TIME`, syncs the log and crashes. The records go
+    /// in with `log_op`, as the requests log them. Returns the inode.
+    fn crash_with_a_cold_log(
+        app: &crate::App,
+        store: &Path,
+        clock: &storage_engine::ManualClock,
+        old: &[u8],
+        ops: impl FnOnce(u64) -> Vec<crate::oplog::Op>,
+    ) -> u64 {
+        use crate::oplog::Record;
+        let (meta, io, log) = load_store_on(app, store, WalConfig::PerOp, None, NODE_CACHE_BYTES, Some("b"), None).unwrap();
+        let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+        for i in 0..MANY {
+            let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(&fs, 1, &format!("f{i}"), 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+                panic!("create f{i}")
+            };
+            assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok), "release f{i}");
+        }
+        let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(&fs, 1, "t.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+            panic!("create t.bin")
+        };
+        assert!(matches!(handlers::handle_write(&fs, fh, 0, old), handlers::WriteResult::Ok(_)), "write t.bin");
+        assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok), "release t.bin");
+        assert!(matches!(handlers::handle_setxattr(&fs, ino, "user.k", b"old"), handlers::EmptyResult::Ok), "setxattr user.k");
+        clock.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.commit_cut()).expect("the commit of t.bin");
+        for (i, op) in ops(ino).into_iter().enumerate() {
+            let time = if i == 0 { FAULT_TIME } else { LATER_TIME };
+            fs.meta().log_op(Record { time, op }.encode());
+        }
+        fs.meta().flush_wal().unwrap();
+        drop(fs);
+        drop(log);
+        ino
+    }
+
+    /// What a read-error start saw.
+    struct ColdStart<T> {
+        /// The first start: `Err` when its replay failed (the log stays).
+        first: Result<(), String>,
+        /// The pack reads that the hook failed in the first record.
+        reads_failed: usize,
+        /// What `see` read on the next start, or why that start failed.
+        seen: Result<T, String>,
+        /// The final commit of the next start worked.
+        ended: bool,
+    }
+
+    /// The e2e read-error case: a writer of `b` crashes with the log of
+    /// `ops` (see `crash_with_a_cold_log`). The next start (the full mount
+    /// start) replays it, while each pack read of its first record fails (a
+    /// read error of the store for a short time); then the reads work again.
+    /// A start whose replay dropped the record ends Ok, and its commit covers
+    /// the log; it is ended cleanly. Then one more start runs, and `see`
+    /// reads its file system (it must not panic, so that start ends too).
+    fn cold_read_error_start<T>(old: &[u8], ops: impl FnOnce(u64) -> Vec<crate::oplog::Op>, see: impl FnOnce(&SliceFsFilesystem, u64) -> T) -> ColdStart<T> {
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = crate::App::builder(crate::Config::default())
+            .clock(clock.clone())
+            .tuning(r4_tuning())
+            .backend(Arc::new(Arc::clone(&hook)))
+            .build()
+            .unwrap();
+        let (_dir, store) = r4_store(&app);
+        let ino = crash_with_a_cold_log(&app, &store, &clock, old, ops);
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        hook.fail_reads_in_record(Some(FAULT_TIME));
+        let first = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None));
+        hook.fail_reads_in_record(None);
+        let reads_failed = hook.reads_failed();
+        let first = match first {
+            Ok(s) => {
+                r4_end(&clock, s);
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        };
+        let (seen, ended) = match clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None)) {
+            Ok(s) => {
+                let seen = see(&s.fs, ino);
+                (Ok(seen), r4_end(&clock, s))
+            }
+            Err(e) => (Err(format!("the next start failed: {e}")), false),
+        };
+        ColdStart { first, reads_failed, seen, ended }
+    }
+
+    /// The checks of a read-error start after the check of the data: the
+    /// first start failed at record 0 of the replay with errno 5, the hook
+    /// failed pack reads (the inode was cold), and the next start ended clean.
+    fn assert_cold_start_stopped<T>(case: &ColdStart<T>, what: &str) {
+        let err = case.first.as_ref().expect_err("a record whose inode read failed must fail the start: the log must stay");
+        assert!(err.contains(&format!("write log replay failed: write log record 0 ({what}) did not replay: errno 5")), "{what}: {err}");
+        assert!(case.reads_failed > 0, "{what}: the hook failed no pack read: the inode of t.bin was not cold at the replay");
+        assert!(case.ended, "{what}: the final commit of the next start works");
+    }
+
+    /// CR-02 of the #846 review, end to end: the log of a crash has a
+    /// truncate of `t.bin` and a write of 3000 bytes. At the next start, each
+    /// pack read of the truncate fails (the read of the open with `O_TRUNC`
+    /// and the read of the check of a gone inode); then the reads work again.
+    /// Before the fix the check took any read error for a gone inode: the
+    /// truncate was skipped, the write went on the old bytes, and the commit
+    /// of the replay kept the old size. The start must fail, and a later
+    /// start must read the 3000 new bytes only.
+    #[test]
+    fn a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content() {
+        use crate::oplog::Op;
+        let (old, new) = (noise(64 << 10, 21), noise(3000, 22));
+        let case = cold_read_error_start(&old, |ino| vec![Op::Truncate { ino }, Op::Write { ino, offset: 0, data: new.clone() }, Op::Release { ino }], |fs, _| {
+            try_read_file(fs, "t.bin")
+        });
+        let got = case.seen.clone().and_then(|r| r);
+        eprintln!("read error in a replayed truncate: first={:?} reads_failed={}; next start: {:?}", case.first, case.reads_failed, got.as_ref().map(|b| (b.len(), *b == new)));
+        assert!(got.as_ref().is_ok_and(|b| *b == new), "a later start must read the 3000 new bytes only: {:?}", got.map(|b| b.len()));
+        assert_cold_start_stopped(&case, "truncate");
+    }
+
+    /// WR-03 of the #846 review, end to end: the log of a crash has a write
+    /// of 3000 bytes at the start of `t.bin`. At the next start, each pack
+    /// read of the write fails (the read of the inode of its open). Before the
+    /// fix the open gave ENOENT for any read error, the write was skipped,
+    /// and the commit of the replay lost the bytes. The start must fail, and a
+    /// later start must read the written bytes.
+    #[test]
+    fn a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes() {
+        use crate::oplog::Op;
+        let (old, new) = (noise(64 << 10, 23), noise(3000, 24));
+        let case = cold_read_error_start(&old, |ino| vec![Op::Write { ino, offset: 0, data: new.clone() }, Op::Release { ino }], |fs, _| try_read_file(fs, "t.bin"));
+        let mut want = old.clone();
+        want[..new.len()].copy_from_slice(&new);
+        let got = case.seen.clone().and_then(|r| r);
+        eprintln!("read error in a replayed write: first={:?} reads_failed={}; next start: {:?}", case.first, case.reads_failed, got.as_ref().map(|b| (b.len(), *b == want)));
+        assert!(got.as_ref().is_ok_and(|b| *b == want), "a later start must read the written bytes: {:?}", got.map(|b| b.len()));
+        assert_cold_start_stopped(&case, "write");
+    }
+
+    /// WR-03 of the #846 review, end to end: the log of a crash has a
+    /// setattr, a setxattr or a removexattr of `t.bin`. At the next start,
+    /// each pack read of the change fails (the read of the check of a gone
+    /// inode). Before the fix the check took any read error for a gone inode,
+    /// the change was skipped, and the commit of the replay lost it. The start
+    /// must fail, and a later start must see the change.
+    #[test]
+    fn a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it() {
+        use crate::oplog::Op;
+        let old = noise(16 << 10, 25);
+        let xattr = |fs: &SliceFsFilesystem, ino: u64, name: &str| match handlers::handle_getxattr(fs, ino, name, 64, 0) {
+            handlers::XattrResult::Data(v) => Some(v),
+            _ => None,
+        };
+        let case = cold_read_error_start(
+            &old,
+            |ino| vec![Op::Setattr { ino, mode: Some(0o600), uid: None, gid: None, size: None, atime: None, mtime: None }],
+            |fs, ino| fs.test_getattr(ino).map(|m| m.mode & 0o7777).ok(),
+        );
+        eprintln!("read error in a replayed setattr: first={:?} reads_failed={}; next start mode: {:?}", case.first, case.reads_failed, case.seen);
+        assert_eq!(case.seen.clone().ok().flatten(), Some(0o600), "a later start must see the new mode");
+        assert_cold_start_stopped(&case, "setattr");
+
+        let case = cold_read_error_start(&old, |ino| vec![Op::Setxattr { ino, name: "user.n".into(), value: b"new".to_vec() }], |fs, ino| xattr(fs, ino, "user.n"));
+        eprintln!("read error in a replayed setxattr: first={:?} reads_failed={}; next start user.n: {:?}", case.first, case.reads_failed, case.seen);
+        assert_eq!(case.seen.clone().ok().flatten().as_deref(), Some(&b"new"[..]), "a later start must see the new xattr");
+        assert_cold_start_stopped(&case, "setxattr");
+
+        let case = cold_read_error_start(&old, |ino| vec![Op::Removexattr { ino, name: "user.k".into() }], |fs, ino| xattr(fs, ino, "user.k"));
+        eprintln!("read error in a replayed removexattr: first={:?} reads_failed={}; next start user.k: {:?}", case.first, case.reads_failed, case.seen);
+        assert_eq!(case.seen.clone(), Ok(None), "a later start must not see the removed xattr");
+        assert_cold_start_stopped(&case, "removexattr");
+    }
+
+    // ── The lease after an unmount that left a write log (#846 review IN-05) ──
+
+    /// The writer of the lease of the branch `name` now (`None`: no lease).
+    fn lease_writer(app: &crate::App, store: &Path, name: &str) -> Option<String> {
+        let refs = crate::open::ref_map(app, store).unwrap();
+        let info = refs.list(&[metadata::names::RefKind::Branch]).unwrap().into_iter().find(|i| i.engine_name == name)?;
+        refs.writer(&info).map(|w| format!("{w:?}"))
+    }
+
+    /// A lease sink that keeps the lines.
+    fn kept_sink() -> (crate::lease::Sink, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&lines);
+        (Arc::new(move |l: &str| into.lock().unwrap().push(l.to_owned())), lines)
+    }
+
+    /// A mount of the branch `b` (the journal folder of this machine, the
+    /// default) writes `a.bin`, and its final commit fails, so the unmount
+    /// leaves the write log for the next mount ("the next mount replays a
+    /// write log that the mount left"). Returns the bytes of `a.bin`.
+    fn unmount_leaving_a_write_log(app: &crate::App, store: &Path, clock: &Arc<storage_engine::ManualClock>) -> Vec<u8> {
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let s = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(app, store, &args, None)).expect("the mount of b");
+        let bytes = noise(64 << 10, 41);
+        let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(&s.fs, 1, "a.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+            panic!("create a.bin")
+        };
+        assert!(matches!(handlers::handle_write(&s.fs, fh, 0, &bytes), handlers::WriteResult::Ok(_)), "write a.bin");
+        assert!(matches!(handlers::handle_release(&s.fs, ino, fh), handlers::EmptyResult::Ok), "release a.bin");
+        s.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
+        assert!(!r4_end(clock, s), "the final commit fails: the unmount leaves the write log");
+        bytes
+    }
+
+    /// IN-05 of the #846 review, what happens when another writer comes
+    /// first: the mount of `b` ends with no final commit and leaves its write
+    /// log (in the journal folder of this machine). Then a mount of `b` with
+    /// another journal folder (another machine, or another `--local-dir`)
+    /// starts, writes `b.bin` and commits. Then this machine mounts `b` again.
+    ///
+    /// No damage: the head of `b` is the commit of the other writer, and its
+    /// file reads back. The open of the branch does not replay the log of
+    /// this machine on that head: the last writer of the branch is not in its
+    /// journal, so the journal is set aside (a line says where), and `a.bin`
+    /// is not on the branch. No command puts the records of a journal that
+    /// was set aside back. So the other writer must not take the branch at
+    /// once: the lease stays, as after a crash, and the other writer waits
+    /// for it to expire (`expire`, 60 s in this test). This machine has that
+    /// time to mount again and replay the log. Before the fix the unmount gave
+    /// the lease back, and the other writer took the branch at once.
+    #[test]
+    fn after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease() {
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = crate::App::builder(crate::Config::default())
+            .clock(clock.clone())
+            .tuning(r4_tuning())
+            .backend(Arc::new(Arc::clone(&hook)))
+            .build()
+            .unwrap();
+        let (dir, store) = r4_store(&app);
+        let bytes = unmount_leaving_a_write_log(&app, &store, &clock);
+        let kept = lease_writer(&app, &store, "b");
+        // The other writer: another journal folder.
+        let (sink, other_lines) = kept_sink();
+        let other = StartArgs {
+            branch: Some("b".into()),
+            local_dir: Some(dir.path().join("other-local")),
+            lease: LeaseSetup { sink: Arc::clone(&sink), print_every: Duration::from_secs(10) },
+            ..StartArgs::default()
+        };
+        let t0 = storage_engine::Clock::now(&*clock);
+        let s = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start_with_lines(&app, &store, &other, None, Arc::clone(&sink))).expect("the other writer of b");
+        let waited = storage_engine::Clock::now(&*clock) - t0;
+        let b_bytes = noise(16 << 10, 42);
+        let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(&s.fs, 1, "b.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+            panic!("create b.bin")
+        };
+        assert!(matches!(handlers::handle_write(&s.fs, fh, 0, &b_bytes), handlers::WriteResult::Ok(_)), "write b.bin");
+        assert!(matches!(handlers::handle_release(&s.fs, ino, fh), handlers::EmptyResult::Ok), "release b.bin");
+        let other_committed = r4_end(&clock, s);
+        // This machine again.
+        let (sink, lines) = kept_sink();
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let s = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start_with_lines(&app, &store, &args, None, Arc::clone(&sink))).expect("this machine mounts b again");
+        let (a_back, b_back) = (try_read_file(&s.fs, "a.bin"), try_read_file(&s.fs, "b.bin"));
+        let ended = r4_end(&clock, s);
+        let lines = lines.lock().unwrap().clone();
+        let aside: Vec<&String> = lines.iter().filter(|l| l.contains("was set aside at")).collect();
+        eprintln!(
+            "IN-05, another writer first: lease after the failed unmount: {kept:?}; the other writer waited {waited:?} (lines {:?}) and committed={other_committed}; \
+             next mount here: a.bin {:?}, b.bin {:?}, set-aside lines {aside:?}",
+            other_lines.lock().unwrap(),
+            a_back.as_ref().map(|b| *b == bytes),
+            b_back.as_ref().map(|b| *b == b_bytes)
+        );
+        // No damage: the commit of the other writer is the head, and the log
+        // of this machine did not go onto it.
+        assert!(other_committed, "the other writer commits");
+        assert!(b_back.as_ref().is_ok_and(|b| *b == b_bytes), "the commit of the other writer is on the branch");
+        assert_eq!(aside.len(), 1, "the journal of this machine is set aside, not replayed on the moved head: {lines:?}");
+        assert!(a_back.is_err(), "the records of a journal that was set aside are not on the branch");
+        assert!(ended, "the final commit of the next mount works");
+        // The fix: the lease stayed, as after a crash.
+        assert!(kept.is_some(), "an unmount that leaves a write log must keep the lease of the branch");
+        assert!(waited >= r4_tuning().expire, "a writer with another journal must wait for the lease to expire; it took the branch after {waited:?}");
+    }
+
+    /// IN-05 of the #846 review, this machine first: after an unmount that
+    /// left its write log, the next mount on this machine (the same journal
+    /// folder) takes the branch at once, also with the lease that stays
+    /// (the lease proves that its writer is dead: the same kernel, the lock
+    /// file of the journal is free), replays the log and reads `a.bin`.
+    #[test]
+    fn after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays() {
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = crate::App::builder(crate::Config::default())
+            .clock(clock.clone())
+            .tuning(r4_tuning())
+            .backend(Arc::new(Arc::clone(&hook)))
+            .build()
+            .unwrap();
+        let (_dir, store) = r4_store(&app);
+        let bytes = unmount_leaving_a_write_log(&app, &store, &clock);
+        let kept = lease_writer(&app, &store, "b");
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let t0 = storage_engine::Clock::now(&*clock);
+        let s = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None)).expect("this machine mounts b again");
+        let waited = storage_engine::Clock::now(&*clock) - t0;
+        let a_back = try_read_file(&s.fs, "a.bin");
+        let ended = r4_end(&clock, s);
+        let after = lease_writer(&app, &store, "b");
+        eprintln!("IN-05, this machine first: lease after the failed unmount {kept:?}; the next mount waited {waited:?}; a.bin {:?}; lease after a clean unmount {after:?}", a_back.as_ref().map(|b| *b == bytes));
+        assert!(a_back.as_ref().is_ok_and(|b| *b == bytes), "the next mount here replays the log and reads a.bin");
+        assert!(waited < r4_tuning().renew, "the next mount here takes the branch at once: it waited {waited:?}");
+        assert!(ended, "the final commit of the next mount works");
+        assert!(after.is_none(), "a clean unmount gives the lease back");
+        assert!(kept.is_some(), "an unmount that leaves a write log must keep the lease of the branch");
+    }
 }
 
 /// The lines and the end of a joined mount (plan 60-03, Pitfall 3): a test
@@ -5170,8 +5596,14 @@ mod join_tests {
         assert_eq!(session_point(&gone), gone);
     }
 
-    /// The text of a failed final commit ([`StopReport::result`]).
-    const FINAL_COMMIT_FAILED: &str = "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left";
+    /// The text of a failed final commit ([`StopReport::result`]): the log
+    /// and the lease of the branch stay (#846 review IN-05).
+    fn final_commit_failed() -> String {
+        format!(
+            "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; {}",
+            crate::filesystem::LEASE_STAYS
+        )
+    }
 
     /// The services on a manual clock that nobody moves.
     fn app() -> crate::App {
@@ -5350,7 +5782,7 @@ mod join_tests {
         let end = end.expect("the join reads its end");
         assert_eq!(start.last(), Some(&out(&mounted_line(&std::fs::canonicalize(dir.path().join("mp")).unwrap()))));
         assert_eq!(end.lines, vec![out(UNMOUNTED_LINE)]);
-        assert_eq!(end.error.as_deref(), Some(FINAL_COMMIT_FAILED));
+        assert_eq!(end.error, Some(final_commit_failed()));
         destroy(&a);
         a.stop();
     }

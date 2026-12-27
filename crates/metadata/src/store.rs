@@ -2433,6 +2433,41 @@ mod tests {
         (dir, store)
     }
 
+    /// A store on the branch of a new store in `dir`, with the write log
+    /// `config` on the journal of the branch.
+    fn store_with_log(dir: &TempDir, config: crate::wal::WalConfig) -> DictMetadataStore {
+        let (io, log) = StoreIo::open_on_branch(dir.path()).unwrap();
+        let mut store = DictMetadataStore::new(Arc::new(Mutex::new(io)));
+        store.set_wal(crate::wal::create_wal(config, log).unwrap());
+        store
+    }
+
+    /// #846 (WR-01 of its review): `sync_for_replay` says whether the write
+    /// log can give back the requests since the last commit at the next
+    /// mount. No: with no write log, with `no-wal` (it keeps no request
+    /// records), and after a failed append (the log has a hole) until the
+    /// next commit. Yes: with a log that keeps the requests.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+    fn sync_for_replay_says_when_the_log_can_give_the_requests_back() {
+        let (_d, store) = make_store();
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::NoLog)), "no write log");
+        let dir = TempDir::new().unwrap();
+        let store = store_with_log(&dir, crate::wal::WalConfig::NoWal);
+        store.log_op(b"dropped".to_vec());
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::NoRequests)), "no-wal");
+        let dir = TempDir::new().unwrap();
+        let store = store_with_log(&dir, crate::wal::WalConfig::PerOp);
+        store.log_op(b"kept".to_vec());
+        assert!(store.sync_for_replay().is_ok(), "a per-op log keeps the requests");
+        store.test_fail_next_log_append();
+        store.log_op(b"lost".to_vec());
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::Failed(_))), "a failed append: the log has a hole");
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::Failed(_))), "the hole stays until the next commit");
+        store.commit().unwrap();
+        assert!(store.sync_for_replay().is_ok(), "the commit is the way back");
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
     fn test_delete_inode_drops_manifest_xattrs_and_dir_entries() {
