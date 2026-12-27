@@ -45,7 +45,7 @@ Filled by the planner from the plans. Requirement-to-test map (from research):
 |-------------|-----------|-----------|-------------------|-------------|--------|
 | REL-01 | release frees the handle once, keeps data, replies at once, finishes in the park, order per inode | unit + e2e | `cargo test -p slicefs --lib retry::tests`; `... patient_wait_tests::rel01_` | ❌ W0 | ⬜ pending |
 | REL-01 / SC5 | gate wait of release and releasedir ends at the stall and at the stop | integration | `cargo test -p slicefs --lib patient_wait_tests::sc5_` | ❌ W0 | ⬜ pending |
-| REL-02 | replay waits; no progress fails at the stall and keeps the log; next start gives full content | integration + regression | `cargo test -p slicefs --lib mount::tests::rel02_` | ❌ W0 | ⬜ pending |
+| REL-02 | replay waits; no progress fails at the stall and keeps the log; next start gives full content; a busy truncate waits on top of #847 | integration + regression | `cargo test -p slicefs --lib mount::tests::rel02_`; `... mount::tests::replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits` | ❌ W0 | ⬜ pending |
 | REL-03 | three commit callers: progress gives success, no progress gives `MetaError::Busy` | integration | `cargo test -p slicefs --lib patient_wait_tests::rel03_`; `cargo test -p slicefs-cli --test store_busy_tests gives_meta_error_busy` | ❌ W0 | ⬜ pending |
 | REL-03 / D-15 | commit retry ends with success under sustained writes | integration | `cargo test -p slicefs --lib patient_wait_tests::commit_retry_ends_with_success_while_writers_keep_the_slots_busy` | ❌ W0 | ⬜ pending |
 | REL-03 / SC4 | whole-commit retry after a made cut loses nothing | crash suite | `cargo test -p slicefs-cli --test crash_inproc commit_retry::` | ❌ W0 | ⬜ pending |
@@ -61,31 +61,31 @@ Filled by the planner from the plans. Requirement-to-test map (from research):
 
 | Plan | Wave | Requirement / criterion | Red log | Quick command | Mutations |
 |------|------|-------------------------|---------|---------------|-----------|
-| 71-01 | 1 | REL-02 (D-10, D-11, D-12, D-13) red tests; D-28 precondition | `71-01-red-truncate.log`, `71-01-red-replay.log` | `cargo test -p slicefs --lib mount::tests` | none (red tests only) |
+| 71-01 | 1 | REL-02 (D-10, D-11, D-12, D-13) red tests (the busy truncate on the #847 rig); D-28 precondition (with #847) | `71-01-red-truncate.log`, `71-01-red-replay.log` | `cargo test -p slicefs --lib mount::tests` | none (red tests only) |
 | 71-02 | 1 | SC7 (#842) | `71-02-loop-base.log`, `71-02-red-guard.log` | `PD/71-sc7-loop.sh 120 6` | M22 |
 | 71-03 | 2 | Q3 (engine upload-wait bound) | `71-03-red-flush.log` | `cargo test -p storage-engine --test upload_slots flush_` | M18, M19, M20 |
 | 71-04 | 3 | Q1 (`MetaError::Busy`) | `71-04-red-busy.log` | `cargo test -p slicefs-cli --test store_busy_tests gives_meta_error_busy` | M12, M24, M32 |
 | 71-05 | 4 | REL-01 split, SC5 | `71-05-red-release.log` | `cargo test -p slicefs --lib patient_wait_tests::sc5_` | M1, M2, M6, M7 |
-| 71-06 | 5 | REL-01 / SC1 park | `71-06-red-park.log` | `cargo test -p slicefs --lib patient_wait_tests::rel01_` | M3, M4, M5, M29 |
-| 71-07 | 5 | REL-02 / SC2 | `71-07-red-replay.log` | `cargo test -p slicefs --lib mount::tests::rel02_` | M8, M9, M10, M11 |
+| 71-06 | 5 | REL-01 / SC1 park | `71-06-red-park.log` | `cargo test -p slicefs --lib patient_wait_tests::rel01_` | M3, M4, M5, M29, M33, M34 |
+| 71-07 | 5 | REL-02 / SC2 (the truncate wait on top of #847; the `Write` open, R3-W1) | `71-07-red-replay.log` | `cargo test -p slicefs --lib mount::tests::rel02_` | M8, M9, M10, M11, M35 |
 | 71-08 | 6 | REL-03 / SC3 (root commit, commit after replay), D-15 | `71-08-red-commit.log` | `cargo test -p slicefs --lib patient_wait_tests::rel03_` | M13, M14, M15, M30 |
-| 71-09 | 7 | REL-03 / SC3 (final commit), SC6 | `71-09-red-final.log` | `cargo test -p slicefs-cli --test stress_harness sc6_` | M16, M21, M28 |
+| 71-09 | 7 | REL-03 / SC3 (final commit), SC6 | `71-09-red-final.log` | `cargo test -p slicefs-cli --test stress_harness sc6_` | M16, M21, M28, M36, M37, M38, M39 |
 | 71-10 | 7 | REL-03 / SC4 | `71-10-red-sc4.log` | `cargo test -p slicefs-cli --test crash_inproc commit_retry::` | M25 |
-| 71-11 | 7 | Q2 (root commit, replay, recover) | `71-11-red-exit.log` | `cargo test -p slicefs-cli --lib cmd::` | M17, M23, M27 |
-| 71-12 | 8 | Q2 (mount start/end, other commands, help) | `71-12-red-exit.log` | `cargo test -p slicefs-cli --lib` | M26, M31 |
-| 71-13 | 9 | D-25 docs | none (docs) | `python3 -I scripts/docs-check.py pages docs/user/*.md README.md` | none |
-| 71-14 | 10 | final gate, SC7 on the final head, coverage | `71-14-*.log` | `PD/71-sc7-loop.sh 120 6`; Safety workflow | tally M1-M32 |
+| 71-11 | 8 | Q2 (root commit, replay, recover) | `71-11-red-exit.log` | `cargo test -p slicefs-cli --lib cmd::` | M17, M23, M27, M40, M41 |
+| 71-12 | 9 | Q2 (mount start/end, other commands, help) | `71-12-red-exit.log` | `cargo test -p slicefs-cli --lib` | M26, M31, M42 |
+| 71-13 | 10 | D-25 docs | none (docs) | `python3 -I scripts/docs-check.py pages docs/user/*.md README.md` | none |
+| 71-14 | 11 | final gate, SC7 on the final head, coverage | `71-14-*.log` | `PD/71-sc7-loop.sh 120 6`; Safety workflow | tally M1-M42 |
 
-PD is `.planning/phases/71-release-replay-and-commit-on-a-busy-store-422`. The mutation numbers M1-M24 come from the research; M25-M32 are added by the plans. Each number belongs to one plan. Where a plan redefines a research mutation (M1, M9, M12), the plan text wins.
+PD is `.planning/phases/71-release-replay-and-commit-on-a-busy-store-422`. The mutation numbers M1-M24 come from the research; M25-M42 are added by the plans (M33-M42 by the checker round 3 revision: M33, M34 order per inode and new writer in the park; M35 the `Write` open; M36-M39 the final unit and the harness retry; M40, M41 the typed replay and commit errors; M42 `MountEnd.busy`). Each number belongs to one plan. Where a plan redefines a research mutation (M1, M9, M12), the plan text wins (M9 is now "the `Truncate` open with no retry", because the base has the #847 rule).
 
-Mutation list: 24 mutations with expected red tests, in `71-RESEARCH.md` (Validation Architecture). Each plan saves its mutation output in `71-NN-mutations.log`.
+Mutation list: 24 mutations with expected red tests in `71-RESEARCH.md` (Validation Architecture), and 18 more in the plans (42 in all). Each plan saves its mutation output in `71-NN-mutations.log`.
 
 ---
 
 ## Wave 0 Requirements
 
 - [ ] `crates/slicefs/src/patient_wait_tests.rs`: `rel01_*`, `sc5_*`, `rel03_*`, sustained-writes test, `rig_a_commit_makes_no_disk_sync` (red logs saved)
-- [ ] `crates/slicefs/src/mount.rs` tests: `rel02_*`, the O_TRUNC and setattr-size replay tests
+- [ ] `crates/slicefs/src/mount.rs` tests: `rel02_*`, the busy `O_TRUNC` (on the #847 rig) and setattr-size replay tests
 - [ ] `crates/slicefs-cli/tests/crash_inproc`: the hold-packs fault and the SC4 round
 - [ ] `crates/slicefs-cli/tests/stress_harness.rs`: the SC6 test
 - [ ] `crates/storage-engine/tests/upload_slots.rs`: `flush_*` tests

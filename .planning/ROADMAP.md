@@ -427,15 +427,17 @@ Plans:
 **Wave 7** *(blocked on Wave 6 completion)*
 - [ ] 71-09-PLAN.md — the final commit at unmount as one retried unit on top of the D-28 fix (D-17); the stress-harness final commit moves the clock (SC6)
 - [ ] 71-10-PLAN.md — the crash-suite proof of a whole-commit retry after a made cut (SC4)
-- [ ] 71-11-PLAN.md — exit code 75: `exit_code`, the typed busy reply on the control socket, typed replay and `recover_pending` errors (owner answer Q2)
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 71-12-PLAN.md — exit code 75 for the mount start and end, joined mounts and every other command; the help text and `commands.md`
+- [ ] 71-11-PLAN.md — exit code 75: `exit_code`, the typed busy reply on the control socket, typed replay and `recover_pending` errors (owner answer Q2)
 
 **Wave 9** *(blocked on Wave 8 completion)*
-- [ ] 71-13-PLAN.md — the docs and the release note through af:plain (D-25)
+- [ ] 71-12-PLAN.md — exit code 75 for the mount start and end, joined mounts and every other command; the help text and `commands.md`
 
 **Wave 10** *(blocked on Wave 9 completion)*
+- [ ] 71-13-PLAN.md — the docs and the release note through af:plain (D-25)
+
+**Wave 11** *(blocked on Wave 10 completion)*
 - [ ] 71-14-PLAN.md — the final gate, the Linux suite, the SC7 loop on the final head, push, and the Safety coverage gate
 
 ### Phase 72: Pessimistic step fallback (#655)
