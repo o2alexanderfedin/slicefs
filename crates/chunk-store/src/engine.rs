@@ -129,6 +129,9 @@ pub struct ChunkStore {
     store: Store,
     /// The lease is lost: each write is an error.
     failed: AtomicBool,
+    /// The drop keeps the lease of the branch, as a crash does
+    /// ([`ChunkStore::keep_lease_at_drop`]).
+    keep_lease: AtomicBool,
     /// The zstd level of the writer.
     level: AtomicI32,
     /// The hash of the store.
@@ -463,6 +466,7 @@ impl ChunkStore {
             engine,
             store,
             failed: AtomicBool::new(false),
+            keep_lease: AtomicBool::new(false),
             level,
             hasher,
             profile,
@@ -475,6 +479,20 @@ impl ChunkStore {
             logged_bytes: AtomicU64::new(0),
             reads: ReadCounters::default(),
         }
+    }
+
+    /// With `true`, the drop of this front does not close its writer: the
+    /// lease of the branch stays in the store, as after a crash. A later
+    /// open of the branch takes it at once when it proves the writer dead
+    /// (the same machine and the same journal folder); any other open waits
+    /// for the lease to expire, or needs `--force-takeover`. For a front that
+    /// leaves a write log that the next mount must replay: a writer with
+    /// another journal must not take the branch and commit first, because
+    /// then the open sets the log aside and does not replay it (#849).
+    /// `false` (the default) gives the lease back at the drop. A call of
+    /// [`ChunkStore::close`] gives it back in both cases.
+    pub fn keep_lease_at_drop(&self, keep: bool) {
+        self.keep_lease.store(keep, Ordering::SeqCst);
     }
 
     /// The lease was lost: the front writes no more.
@@ -967,11 +985,12 @@ impl ChunkStore {
 
 impl Drop for ChunkStore {
     fn drop(&mut self) {
-        // The lease must not stay until it expires.
+        // The lease must not stay until it expires, unless the caller keeps
+        // it on purpose (a write log for the next mount).
         match &self.engine {
             Engine::Write(slot) => {
                 if let Some(w) = unlock(slot.write()).take() {
-                    if !self.is_failed() {
+                    if !self.is_failed() && !self.keep_lease.load(Ordering::SeqCst) {
                         let _ = w.close();
                     }
                 }
@@ -1042,6 +1061,38 @@ mod tests {
         fn refs(&self, _kind: u8, _data: &[u8]) -> storage_engine::Result<Vec<(ObjectId, u8)>> {
             Ok(Vec::new())
         }
+    }
+
+    /// #849 (IN-05 of the #846 review): the drop of a front on a branch
+    /// gives the lease of the branch back, and `keep_lease_at_drop(true)`
+    /// keeps it in the store, as a crash does. `close` gives it back also
+    /// then.
+    #[test]
+    fn a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop() {
+        let _dog = watchdog("a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop", Duration::from_secs(120));
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(MemShared::new());
+        let s = mem_store(&m, dir.path());
+        let front = |name: &str| ChunkStore::on_branch(s.clone(), Writer::open_branch(&s, name, &mut |_, _| Ok(())).unwrap(), Options::default()).unwrap();
+        let cs = front("given");
+        cs.put(b"given").unwrap();
+        drop(cs);
+        assert!(!s.branch_leased("given").unwrap(), "the drop gives the lease back");
+        let cs = front("kept");
+        cs.put(b"kept").unwrap();
+        cs.keep_lease_at_drop(true);
+        drop(cs);
+        assert!(s.branch_leased("kept").unwrap(), "a front that keeps its lease leaves it in the store at the drop");
+        let cs = front("closed");
+        cs.keep_lease_at_drop(true);
+        cs.close().unwrap();
+        drop(cs);
+        assert!(!s.branch_leased("closed").unwrap(), "close gives the lease back");
+        let cs = front("again");
+        cs.keep_lease_at_drop(true);
+        cs.keep_lease_at_drop(false);
+        drop(cs);
+        assert!(!s.branch_leased("again").unwrap(), "false gives the default back");
     }
 
     /// D-9 of Phase 49: a lean front finds a chunk of 1 MiB (a pack of its

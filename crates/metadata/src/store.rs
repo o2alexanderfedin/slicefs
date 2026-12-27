@@ -278,6 +278,29 @@ fn lk<T>(v: T) -> sync::Mutex<T> {
 /// A sync run before a root is logged (see `DictMetadataStore::set_pre_root_sync`).
 pub type PreRootSync = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
+/// Why the write log cannot give back the requests since the last commit
+/// at the next mount (see [`DictMetadataStore::sync_for_replay`]).
+#[derive(Debug)]
+pub enum NoReplay {
+    /// No write log is set (a store of a test or of an embedder).
+    NoLog,
+    /// The write log keeps no request records (`--wal-strategy no-wal`).
+    NoRequests,
+    /// A write of the write log failed: an earlier append (the log has a
+    /// hole until the next commit) or this sync.
+    Failed(WalError),
+}
+
+impl std::fmt::Display for NoReplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoReplay::NoLog => f.write_str("the mount has no write log"),
+            NoReplay::NoRequests => f.write_str("the mount keeps no write log of its requests (--wal-strategy no-wal)"),
+            NoReplay::Failed(e) => write!(f, "the write log is not complete ({e})"),
+        }
+    }
+}
+
 pub struct DictMetadataStore {
     /// Node store — used for all put_node/get_node calls.
     io: Arc<Mutex<StoreIo>>,
@@ -553,6 +576,18 @@ impl DictMetadataStore {
             w.flush_and_sync()?;
         }
         Ok(())
+    }
+
+    /// Write out and sync the write log for a replay at the next mount, and
+    /// say whether that replay can give back the requests since the last
+    /// commit (#846). An `Err` says why not; then only a commit keeps them.
+    pub fn sync_for_replay(&self) -> Result<(), NoReplay> {
+        match self.wal_handle() {
+            Some(w) if w.records_ops() => {}
+            Some(_) => return Err(NoReplay::NoRequests),
+            None => return Err(NoReplay::NoLog),
+        }
+        self.flush_wal().map_err(NoReplay::Failed)
     }
 
     /// Flush remaining mutations and shut down the WAL cleanly.
@@ -2392,6 +2427,41 @@ mod tests {
         let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
         let store = DictMetadataStore::new(io);
         (dir, store)
+    }
+
+    /// A store on the branch of a new store in `dir`, with the write log
+    /// `config` on the journal of the branch.
+    fn store_with_log(dir: &TempDir, config: crate::wal::WalConfig) -> DictMetadataStore {
+        let (io, log) = StoreIo::open_on_branch(dir.path()).unwrap();
+        let mut store = DictMetadataStore::new(Arc::new(Mutex::new(io)));
+        store.set_wal(crate::wal::create_wal(config, log).unwrap());
+        store
+    }
+
+    /// #846 (CR-01 and WR-01 of its review): `sync_for_replay` says whether
+    /// the write log can give back the requests since the last commit at the
+    /// next mount. No: with no write log, with `no-wal` (it keeps no request
+    /// records), and after a failed append (the log has a hole) until the
+    /// next commit. Yes: with a log that keeps the requests.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+    fn sync_for_replay_says_when_the_log_can_give_the_requests_back() {
+        let (_d, store) = make_store();
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::NoLog)), "no write log");
+        let dir = TempDir::new().unwrap();
+        let store = store_with_log(&dir, crate::wal::WalConfig::NoWal);
+        store.log_op(b"dropped".to_vec());
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::NoRequests)), "no-wal");
+        let dir = TempDir::new().unwrap();
+        let store = store_with_log(&dir, crate::wal::WalConfig::PerOp);
+        store.log_op(b"kept".to_vec());
+        assert!(store.sync_for_replay().is_ok(), "a per-op log keeps the requests");
+        store.test_fail_next_log_append();
+        store.log_op(b"lost".to_vec());
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::Failed(_))), "a failed append: the log has a hole");
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::Failed(_))), "the hole stays until the next commit");
+        store.commit().unwrap();
+        assert!(store.sync_for_replay().is_ok(), "the commit is the way back");
     }
 
     #[test]

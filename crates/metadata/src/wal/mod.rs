@@ -231,6 +231,12 @@ pub trait WalStrategy: Send + Sync {
     fn branch_log(&self) -> Option<&Arc<BranchLog>> {
         None
     }
+    /// True when the log keeps the request records (`Op`), so that the next
+    /// mount can replay the requests since the last commit. False for a log
+    /// that drops them (`--wal-strategy no-wal`) or keeps nothing.
+    fn records_ops(&self) -> bool {
+        true
+    }
 }
 
 /// Wait for the record write of `wait` to end, at most until `deadline`. At
