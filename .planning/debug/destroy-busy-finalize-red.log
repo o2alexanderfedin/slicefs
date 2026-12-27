@@ -1,0 +1,31 @@
+# Red run of the D-28 destroy tests on develop 254aba85 (2026-12-26)
+# cargo test -p slicefs --lib -- patient_wait_tests::e2e_a_busy_finalize_at_destroy patient_wait_tests::e2e_fsynced_overlay --nocapture
+# ([t=...] commit lines and compiler warnings filtered out)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 16s
+     Running unittests src/lib.rs (<target>/debug/deps/slicefs-faa52536230ffeb2)
+running 2 tests
+01a2b557-7e26-76a2-b416-bcc6a094a865 base
+01a2b557-7e27-7028-8049-2d69374b9d4d base
+01a2b557-7e3c-7807-8e68-6eb6de52c0ee
+01a2b557-7e3c-7d63-8ece-33349283ec29
+[02:32:20.154][FUSE] write: fh=2 ino=3 switches to overlay (offset=0 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[02:32:20.184][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+[02:32:20.184][FUSE] destroy: could not write open file ino=3: errno 5
+[02:32:20.266][FUSE] rebase: content store error: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+[02:32:20.321][FUSE] rebase: content store error: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+[02:32:20.321][FUSE] destroy: could not write open file ino=3: errno 5
+busy destroy: committed=true slot_waits=1 took=9s; report=StopReport { temp: None, final_commit_failed: false }; next mount: read open.bin: errno 5
+thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (100302561) panicked at crates/slicefs/src/patient_wait_tests.rs:3009:5:
+the final commit was made after a finalize that failed: it covers the write log of the open file
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+busy release + busy destroy: release=Error(5) committed=true slot_waits=1 took=9s; report=StopReport { temp: None, final_commit_failed: false }; next mount: 65536 bytes, equal=false, patch kept=false
+thread 'patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy' (100302562) panicked at crates/slicefs/src/patient_wait_tests.rs:3060:5:
+the final commit was made after a finalize that failed: it covers the fsync'd bytes in the write log
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... FAILED
+failures:
+failures:
+    patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back
+    patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 825 filtered out; finished in 0.87s
+error: test failed, to rerun pass `-p slicefs --lib`

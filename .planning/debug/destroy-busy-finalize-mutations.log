@@ -1,0 +1,134 @@
+# Mutation check of the #846 fix (destroy on a busy store), 2026-12-26
+# Each mutation replaces crates/slicefs/src/filesystem.rs with a variant of the fixed file
+# (scratchpad script mutate.py), runs the new tests, then restores the fixed file.
+#   M0_revert_fix        : the whole product fix undone (print + retire + commit, as on develop 254aba85) = revert-and-reconfirm
+#   M1_go_on_to_commit   : the `return false` after a finalize error removed (next cells, then the commit)
+#   M2_break_then_commit : `break` in place of `return false` (stop the loop, still commit)
+#   M3_retire_on_error   : finalize_locked retires the cell also on error (old body)
+#   M4_no_log_sync       : the `self.meta.flush_wal()` of the abort path removed
+# A mutation is killed when at least one test is red. Expected: every mutation killed.
+#
+# Part 1: slicefs lib tests (unit + e2e). The store_busy_tests lines of this part were superseded:
+# the first version of the integration rig freed the disk from a tracked clock thread and hung
+# under M0-M2 (watchdog abort); part 2 is the run of the fixed rig.
+=== mutation M0_revert_fix
+slicefs lib exit=101
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... FAILED
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... FAILED
+thread 'filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty' (100390388) panicked at crates/slicefs/src/filesystem.rs:8370:9:
+busy destroy, flush-on-fsync: committed=true slot_waits=1 took=9s; report=StopReport { temp: None, final_commit_failed: false }; next mount: read buffered.bin: errno 5
+thread 'patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log' (100390389) panicked at crates/slicefs/src/patient_wait_tests.rs:3101:5:
+busy destroy: committed=true slot_waits=1 took=9s; report=StopReport { temp: None, final_commit_failed: false }; next mount: read open.bin: errno 5
+thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (100390390) panicked at crates/slicefs/src/patient_wait_tests.rs:3016:5:
+busy release + busy destroy: release=Error(5) committed=true slot_waits=1 took=9s; report=StopReport { temp: None, final_commit_failed: false }; next mount: 65536 bytes, equal=false, patch kept=false
+thread 'patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy' (100390391) panicked at crates/slicefs/src/patient_wait_tests.rs:3067:5:
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 825 filtered out; finished in 1.42s
+a destroy whose finalize failed must not report a commit
+the final commit was made after a finalize that failed
+
+the final commit was made after a finalize that failed: it covers the write log of the open file
+
+the final commit was made after a finalize that failed: it covers the fsync'd bytes in the write log
+
+=== mutation M1_go_on_to_commit
+slicefs lib exit=101
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... FAILED
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... FAILED
+thread 'filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty' (100398274) panicked at crates/slicefs/src/filesystem.rs:8385:9:
+busy destroy, flush-on-fsync: committed=true slot_waits=1 took=9s; report=StopReport { temp: None, final_commit_failed: false }; next mount: read buffered.bin: errno 5
+thread 'patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log' (100398275) panicked at crates/slicefs/src/patient_wait_tests.rs:3101:5:
+busy destroy: committed=true slot_waits=1 took=9s; report=StopReport { temp: None, final_commit_failed: false }; next mount: read open.bin: errno 5
+thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (100398276) panicked at crates/slicefs/src/patient_wait_tests.rs:3016:5:
+busy release + busy destroy: release=Error(5) committed=true slot_waits=1 took=9s; report=StopReport { temp: None, final_commit_failed: false }; next mount: 65536 bytes, equal=false, patch kept=false
+thread 'patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy' (100398277) panicked at crates/slicefs/src/patient_wait_tests.rs:3067:5:
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 825 filtered out; finished in 1.26s
+a destroy whose finalize failed must not report a commit
+the final commit was made after a finalize that failed
+
+the final commit was made after a finalize that failed: it covers the write log of the open file
+
+the final commit was made after a finalize that failed: it covers the fsync'd bytes in the write log
+
+=== mutation M2_break_then_commit
+slicefs lib exit=101
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... FAILED
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... FAILED
+thread 'filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty' (100405218) panicked at crates/slicefs/src/filesystem.rs:8386:9:
+busy destroy, flush-on-fsync: committed=true slot_waits=1 took=9s; report=StopReport { temp: None, final_commit_failed: false }; next mount: read buffered.bin: errno 5
+thread 'patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log' (100405219) panicked at crates/slicefs/src/patient_wait_tests.rs:3101:5:
+busy destroy: committed=true slot_waits=1 took=9s; report=StopReport { temp: None, final_commit_failed: false }; next mount: read open.bin: errno 5
+thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (100405220) panicked at crates/slicefs/src/patient_wait_tests.rs:3016:5:
+busy release + busy destroy: release=Error(5) committed=true slot_waits=1 took=9s; report=StopReport { temp: None, final_commit_failed: false }; next mount: 65536 bytes, equal=false, patch kept=false
+thread 'patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy' (100405221) panicked at crates/slicefs/src/patient_wait_tests.rs:3067:5:
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 825 filtered out; finished in 1.30s
+a destroy whose finalize failed must not report a commit
+the final commit was made after a finalize that failed
+
+the final commit was made after a finalize that failed: it covers the write log of the open file
+
+the final commit was made after a finalize that failed: it covers the fsync'd bytes in the write log
+
+=== mutation M3_retire_on_error
+slicefs lib exit=101
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... FAILED
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... ok
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... ok
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... ok
+thread 'filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty' (100420012) panicked at crates/slicefs/src/filesystem.rs:8388:9:
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 825 filtered out; finished in 1.87s
+the file stays dirty after a failed finalize
+=== mutation M4_no_log_sync
+slicefs lib exit=101
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... ok
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... ok
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... ok
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=7s; report=StopReport { temp: None, final_commit_failed: true }; next mount: lookup buffered.bin: errno 2
+thread 'patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log' (100424781) panicked at crates/slicefs/src/patient_wait_tests.rs:3103:5:
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 825 filtered out; finished in 1.32s
+the next mount must replay the buffered log and read the file: lookup buffered.bin: errno 2
+
+# Part 2: slicefs-cli store_busy_tests::a_busy_finalize_at_destroy_makes_no_final_commit (integration), fixed rig
+=== mutation fixed
+slicefs-cli store_busy_tests exit=0
+busy destroy: committed=false took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.36s
+=== mutation M0_revert_fix
+slicefs-cli store_busy_tests exit=101
+busy destroy: committed=true took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.24s
+the final commit was made after a finalize that failed: it covers the write log of the open file
+=== mutation M1_go_on_to_commit
+slicefs-cli store_busy_tests exit=101
+busy destroy: committed=true took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.24s
+the final commit was made after a finalize that failed: it covers the write log of the open file
+=== mutation M2_break_then_commit
+slicefs-cli store_busy_tests exit=101
+busy destroy: committed=true took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.24s
+the final commit was made after a finalize that failed: it covers the write log of the open file
+=== mutation M3_retire_on_error
+slicefs-cli store_busy_tests exit=101
+busy destroy: committed=false took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.23s
+the open file must stay dirty after a finalize that failed
+=== mutation M4_no_log_sync
+slicefs-cli store_busy_tests exit=0
+busy destroy: committed=false took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.27s
+=== done
+
+# Summary: M0 killed (5/5 red), M1 killed (5/5), M2 killed (5/5), M3 killed (unit + integration), M4 killed (e2e buffered write log). Fixed file: 5/5 green; 20 loops of the 5 tests: 0 failures.
