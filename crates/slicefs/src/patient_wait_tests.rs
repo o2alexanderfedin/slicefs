@@ -2899,6 +2899,11 @@ fn e2e_eng02_two_big_chunk_writes_on_a_mount_both_hand_back_at_10_s_and_read_bac
 /// the slot wait of a put on the destroy thread ends after it.
 const DESTROY_STALL: Duration = Duration::from_secs(7);
 
+/// The time after the start of [`busy_destroy`] at which the disk is free:
+/// after the give-up of the first finalize (one stall limit and the first
+/// step of the drive), and long before a second finalize would give up.
+const DESTROY_FREE: Duration = Duration::from_secs(DESTROY_STALL.as_secs() + 4);
+
 /// A slow mount whose config stall limit is [`DESTROY_STALL`].
 fn destroy_mount() -> SlowMount {
     let config = crate::Config::builder().mount_stall_limit(DESTROY_STALL.as_secs()).build().unwrap();
@@ -2915,19 +2920,23 @@ struct BusyDestroy {
     took: Duration,
 }
 
-/// The destroy work of a mount, as `MountedFs::destroy` runs it (the own
-/// stop flag, then `shutdown`), while both upload slots wait in the held
-/// backend of `helpers` and the open pack is full. The disk is free two
-/// steps after one stall limit: a put of the finalize of an open file gives
-/// up at the stall limit (no upload ends), and a put of the final commit
-/// after it waits for the free disk and succeeds (a slow upload).
+/// The destroy work of a mount: the FUSE `destroy` callback
+/// (`MountedFs::destroy`: the own stop flag, the drains, then `shutdown`),
+/// while both upload slots wait in the held backend of `helpers` and the
+/// open pack is full. The disk is free four steps after one stall limit
+/// ([`DESTROY_FREE`]): a put of the finalize of an open file gives up at the
+/// stall limit (no upload ends), and a put of the final commit after it
+/// waits for the free disk and succeeds (a slow upload), well within its
+/// own stall limit.
 fn busy_destroy(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers) -> BusyDestroy {
     m.manual.drive(STEP, LIMIT, || fill_open_pack(fs, 7));
     let before = fs.busy_counters().snapshot().slot_wait;
     let t0 = m.manual.now();
-    let script = script_on(&m.manual, vec![(t0 + DESTROY_STALL + 2 * STEP, Box::new(move || helpers.free()))]);
-    fs.stop_flag().stop_own();
-    let committed = m.manual.drive(STEP, 4 * DESTROY_STALL, || fs.shutdown());
+    let script = script_on(&m.manual, vec![(t0 + DESTROY_FREE, Box::new(move || helpers.free()))]);
+    let committed = m.manual.drive(STEP, 4 * DESTROY_STALL, || {
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(fs), None));
+        fs.final_commit_ok()
+    });
     let took = m.manual.now() - t0;
     m.manual.advance_until(STEP, 4 * DESTROY_STALL, || script.ended());
     script.join();
@@ -2978,46 +2987,53 @@ impl SlowMount {
     }
 }
 
-/// D-28 end to end: a program still has a written file open when the mount
-/// ends (a stop signal, a forced unmount). The destroy work finalizes the
-/// open file, and its put meets a busy store: both upload slots wait in the
-/// slow backend and no upload ends for the stall limit. The disk is free
-/// after that, so the final commit could be made. It must not be made: a
-/// commit covers the write log, and the bytes of the open file are in no
-/// commit. The mount must end with the final commit failed ("the next mount
-/// replays a write log"), and the next mount reads the whole file.
+/// D-28 end to end: a program still has two written files open when the
+/// mount ends (a stop signal, a forced unmount). The destroy work finalizes
+/// the open files, and the put of the first one meets a busy store: both
+/// upload slots wait in the slow backend and no upload ends for the stall
+/// limit. The disk is free after that, so the final commit could be made.
+/// It must not be made: a commit covers the write log, and the bytes of the
+/// open file are in no commit. The destroy work stops at the first error
+/// (one stall limit, not one for each file). The mount must end with the
+/// final commit failed ("the next mount replays a write log"), and the next
+/// mount reads both whole files.
 #[test]
 fn e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back() {
     let m = destroy_mount();
     let started = m.start();
     let fs = Arc::clone(&started.fs);
     // The flusher is not the subject: with no pass it does not store the
-    // file before the destroy work, and its join in `shutdown` does not wait
-    // for a step of its own on the busy store.
+    // files before the destroy work, and its join in `shutdown` does not
+    // wait for a step of its own on the busy store.
     fs.test_pause_flusher(true);
-    let data = seeded(21, CHUNK);
-    let (_ino, fh) = create_logged(&fs, "open.bin");
-    write_logged(&fs, fh, 0, &data);
-    // No release: the program still has the file open at the unmount.
+    let files = [("open.bin", seeded(21, CHUNK)), ("other.bin", seeded(22, CHUNK))];
+    for (name, data) in &files {
+        let (_ino, fh) = create_logged(&fs, name);
+        write_logged(&fs, fh, 0, data);
+    }
+    // No release: the program still has the files open at the unmount.
     let helpers = Helpers::start(&m, &fs);
     let d = busy_destroy(&m, &fs, helpers);
     drop(fs);
     let report = started.stop();
-    let content = m.try_read_back("open.bin");
-    eprintln!(
-        "busy destroy: committed={} slot_waits={} took={:?}; report={report:?}; next mount: {}",
-        d.committed,
-        d.slot_waits,
-        d.took,
-        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
-    );
+    let contents: Vec<_> = files.iter().map(|(name, _)| m.try_read_back(name)).collect();
+    let seen = |i: usize| match &contents[i] {
+        Ok(c) => format!("{}: {} bytes, equal={}", files[i].0, c.len(), *c == files[i].1),
+        Err(e) => format!("{}: {e}", files[i].0),
+    };
+    eprintln!("busy destroy: committed={} slot_waits={} took={:?}; report={report:?}; next mount: {}; {}", d.committed, d.slot_waits, d.took, seen(0), seen(1));
     // The case ran: the finalize waited one stall limit and gave up.
     assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit: the store was not busy for it ({} slot waits in {:?})", d.slot_waits, d.took);
     assert!(!d.committed, "the final commit was made after a finalize that failed: it covers the write log of the open file");
+    // One stall limit and the first step of the drive; a second finalize
+    // would end at the free disk (`DESTROY_FREE`) or later.
+    assert!(d.took <= DESTROY_STALL + 2 * STEP, "the destroy work took {:?}: after the first error it must not finalize the other file", d.took);
     assert!(report.final_commit_failed, "the stop must report the failed final commit (exit code 1): {report:?}");
     let text = report.result().expect_err("a failed final commit is an error of the mount").to_string();
     assert!(text.contains("the next mount replays a write log"), "{text}");
-    assert!(content.as_ref().is_ok_and(|c| *c == data), "the next mount must read back the {} bytes of the open file: {}", data.len(), match &content { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
+    for (i, (_, data)) in files.iter().enumerate() {
+        assert!(contents[i].as_ref().is_ok_and(|c| c == data), "the next mount must read back the {} bytes of each open file: {}", data.len(), seen(i));
+    }
 }
 
 /// D-28 end to end, fsync'd bytes: a program changes the start of an
