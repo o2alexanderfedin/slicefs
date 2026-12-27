@@ -326,7 +326,9 @@ impl<'a> Replayer<'a> {
         let (fs, i) = (self.fs, self.i);
         let rec = Record::decode(bytes).ok_or_else(|| format!("write log record {i}: cannot decode"))?;
         let _clock = Clock::freeze_at(rec.time);
-        let bad = |what: &str| format!("write log record {i} ({what}) did not replay: {:?}", rec.op);
+        // The error names the record, its kind, the errno and the inode
+        // (#846 review WR-02).
+        let bad = |what: &str, e: i32| format!("write log record {i} ({what}) did not replay: errno {e}: {}", brief(&rec.op));
         // A change of an inode that replay has already reclaimed (an orphan
         // whose open is not in the log) is skipped, as a write of a gone
         // inode is: the setattr and xattr calls refuse a missing inode. Only
@@ -345,7 +347,7 @@ impl<'a> Replayer<'a> {
                     self.stats.skipped += 1;
                     return Ok(());
                 }
-                Err(e) => return Err(format!("{}; the read of inode {ino} failed: {e}", bad(what))),
+                Err(e) => return Err(format!("{}; the read of inode {ino} failed: {e}", bad(what, crate::filesystem::meta_error_to_errno(&e)))),
             }
         }
         match &rec.op {
@@ -356,61 +358,58 @@ impl<'a> Replayer<'a> {
             Op::Create { parent, name, mode, umask, uid, gid, flags, ino } => {
                 match handlers::handle_create_at(fs, *parent, name, *mode, *umask, *uid, *gid, *flags, Some(*ino)) {
                     handlers::CreateResult::Ok(_, fh, _) => { self.handles.insert(*ino, fh); }
-                    _ => return Err(bad("create")),
+                    handlers::CreateResult::Error(e) => return Err(bad("create", e)),
                 }
             }
             Op::Mkdir { parent, name, mode, umask, uid, gid, ino } => {
-                if !matches!(handlers::handle_mkdir_at(fs, *parent, name, *mode, *umask, *uid, *gid, Some(*ino)), handlers::EntryResult::Ok(..)) {
-                    return Err(bad("mkdir"));
+                if let Some(e) = handlers::handle_mkdir_at(fs, *parent, name, *mode, *umask, *uid, *gid, Some(*ino)).errno() {
+                    return Err(bad("mkdir", e));
                 }
             }
             Op::Mknod { parent, name, mode, umask, rdev, uid, gid, ino } => {
-                if !matches!(handlers::handle_mknod_at(fs, *parent, name, *mode, *umask, *rdev, *uid, *gid, Some(*ino)), handlers::EntryResult::Ok(..)) {
-                    return Err(bad("mknod"));
+                if let Some(e) = handlers::handle_mknod_at(fs, *parent, name, *mode, *umask, *rdev, *uid, *gid, Some(*ino)).errno() {
+                    return Err(bad("mknod", e));
                 }
             }
             Op::Symlink { parent, name, target, uid, gid, ino } => {
-                if !matches!(handlers::handle_symlink_at(fs, *parent, name, target, *uid, *gid, Some(*ino)), handlers::EntryResult::Ok(..)) {
-                    return Err(bad("symlink"));
+                if let Some(e) = handlers::handle_symlink_at(fs, *parent, name, target, *uid, *gid, Some(*ino)).errno() {
+                    return Err(bad("symlink", e));
                 }
             }
             Op::Link { ino, newparent, newname } => {
-                if !matches!(handlers::handle_link(fs, *ino, *newparent, newname), handlers::EntryResult::Ok(..)) {
-                    return Err(bad("link"));
+                if let Some(e) = handlers::handle_link(fs, *ino, *newparent, newname).errno() {
+                    return Err(bad("link", e));
                 }
             }
             Op::Unlink { parent, name } => {
-                if !matches!(handlers::handle_unlink(fs, *parent, name), handlers::EmptyResult::Ok) {
-                    return Err(bad("unlink"));
+                if let Some(e) = handlers::handle_unlink(fs, *parent, name).errno() {
+                    return Err(bad("unlink", e));
                 }
             }
             Op::Rmdir { parent, name } => {
-                if !matches!(handlers::handle_rmdir(fs, *parent, name), handlers::EmptyResult::Ok) {
-                    return Err(bad("rmdir"));
+                if let Some(e) = handlers::handle_rmdir(fs, *parent, name).errno() {
+                    return Err(bad("rmdir", e));
                 }
             }
             Op::Rename { parent, name, newparent, newname, flags } => {
-                if !matches!(handlers::handle_rename(fs, *parent, name, *newparent, newname, *flags), handlers::EmptyResult::Ok) {
-                    return Err(bad("rename"));
+                if let Some(e) = handlers::handle_rename(fs, *parent, name, *newparent, newname, *flags).errno() {
+                    return Err(bad("rename", e));
                 }
             }
             Op::Setattr { ino, mode, uid, gid, size, atime, mtime } => {
                 let fh = self.handles.get(ino).copied();
-                if !matches!(
-                    handlers::handle_setattr(fs, *ino, *mode, *uid, *gid, *size, fh, *atime, *mtime),
-                    handlers::AttrResult::Ok(_)
-                ) {
-                    return Err(bad("setattr"));
+                if let Some(e) = handlers::handle_setattr(fs, *ino, *mode, *uid, *gid, *size, fh, *atime, *mtime).errno() {
+                    return Err(bad("setattr", e));
                 }
             }
             Op::Setxattr { ino, name, value } => {
-                if !matches!(handlers::handle_setxattr(fs, *ino, name, value), handlers::EmptyResult::Ok) {
-                    return Err(bad("setxattr"));
+                if let Some(e) = handlers::handle_setxattr(fs, *ino, name, value).errno() {
+                    return Err(bad("setxattr", e));
                 }
             }
             Op::Removexattr { ino, name } => {
-                if !matches!(handlers::handle_removexattr(fs, *ino, name), handlers::EmptyResult::Ok) {
-                    return Err(bad("removexattr"));
+                if let Some(e) = handlers::handle_removexattr(fs, *ino, name).errno() {
+                    return Err(bad("removexattr", e));
                 }
             }
             Op::Write { ino, offset, data } => {
@@ -422,44 +421,51 @@ impl<'a> Replayer<'a> {
                         // other error (a store read error is EIO) stops the
                         // replay: the bytes must not be dropped (WR-03).
                         handlers::OpenResult::Error(libc::ENOENT) => { self.stats.skipped += 1; return Ok(()); }
-                        handlers::OpenResult::Error(_) => return Err(bad("write")),
+                        handlers::OpenResult::Error(e) => return Err(bad("write", e)),
                     },
                 };
-                if !matches!(handlers::handle_write(fs, fh, *offset, data), handlers::WriteResult::Ok(_)) {
-                    return Err(bad("write"));
+                if let Some(e) = handlers::handle_write(fs, fh, *offset, data).errno() {
+                    return Err(bad("write", e));
                 }
             }
             Op::Flush { ino } => {
                 if let Some(&fh) = self.handles.get(ino)
-                    && !matches!(handlers::handle_flush(fs, *ino, fh), handlers::EmptyResult::Ok)
+                    && let Some(e) = handlers::handle_flush(fs, *ino, fh).errno()
                 {
-                    return Err(bad("flush"));
+                    return Err(bad("flush", e));
                 }
             }
             Op::Release { ino } => {
                 if let Some(fh) = self.handles.remove(ino)
-                    && !matches!(handlers::handle_release(fs, *ino, fh), handlers::EmptyResult::Ok)
+                    && let Some(e) = handlers::handle_release(fs, *ino, fh).errno()
                 {
-                    return Err(bad("release"));
+                    return Err(bad("release", e));
                 }
             }
             Op::Truncate { ino } => {
                 if let Some(fh) = self.handles.remove(ino)
-                    && !matches!(handlers::handle_release(fs, *ino, fh), handlers::EmptyResult::Ok)
+                    && let Some(e) = handlers::handle_release(fs, *ino, fh).errno()
                 {
-                    return Err(bad("truncate"));
+                    return Err(bad("truncate", e));
                 }
                 match handlers::handle_open(fs, *ino, libc::O_RDWR | libc::O_TRUNC) {
                     handlers::OpenResult::Ok(fh, _) => { self.handles.insert(*ino, fh); }
-                    // An inode that replay has already reclaimed is skipped.
-                    // Only `NotFound` says that: another read error (the
-                    // store) does not, and it stops the replay below.
-                    _ if matches!(fs.test_getattr(*ino), Err(MetaError::NotFound(_))) => { self.stats.skipped += 1; return Ok(()); }
-                    // The truncate did not replay (it puts the empty manifest
-                    // page: a busy store, a store error). Later writes would go
-                    // on the old bytes, and the commit after the replay covers
-                    // the log: stop the replay, so the log stays (#847).
-                    _ => return Err(bad("truncate")),
+                    handlers::OpenResult::Error(e) => {
+                        // An inode that replay has already reclaimed is
+                        // skipped. Only `NotFound` says that: another read
+                        // error (the store) does not, and it stops the
+                        // replay below.
+                        if matches!(fs.test_getattr(*ino), Err(MetaError::NotFound(_))) {
+                            self.stats.skipped += 1;
+                            return Ok(());
+                        }
+                        // The truncate did not replay (it puts the empty
+                        // manifest page: a busy store, a store error). Later
+                        // writes would go on the old bytes, and the commit
+                        // after the replay covers the log: stop the replay,
+                        // so the log stays (#847).
+                        return Err(bad("truncate", e));
+                    }
                 }
             }
         }
@@ -467,6 +473,35 @@ impl<'a> Replayer<'a> {
         Ok(())
     }
 }
+
+/// A short text of a record for an error: a write shows the length of its
+/// bytes, not the bytes.
+fn brief(op: &Op) -> String {
+    match op {
+        Op::Write { ino, offset, data } => format!("Write {{ ino: {ino}, offset: {offset}, len: {} }}", data.len()),
+        op => format!("{op:?}"),
+    }
+}
+
+/// The errno of a handler result that failed; `None` when it worked.
+trait Errno {
+    fn errno(&self) -> Option<i32>;
+}
+
+macro_rules! errno_of {
+    ($($t:ident),*) => {$(
+        impl Errno for handlers::$t {
+            fn errno(&self) -> Option<i32> {
+                match self {
+                    handlers::$t::Error(e) => Some(*e),
+                    _ => None,
+                }
+            }
+        }
+    )*};
+}
+
+errno_of!(EntryResult, EmptyResult, AttrResult, WriteResult);
 
 #[cfg(test)]
 mod tests {
@@ -579,7 +614,8 @@ mod tests {
         assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
         fs.set_read_only(true);
         let err = replay(&fs, &[Record { time: (1_700_000_000, 0), op: Op::Truncate { ino } }.encode()]).unwrap_err();
-        assert!(err.starts_with("write log record 0 (truncate) did not replay"), "{err}");
+        // WR-02: the error names the errno of the open and the inode.
+        assert_eq!(err, format!("write log record 0 (truncate) did not replay: errno {}: Truncate {{ ino: {ino} }}", libc::EROFS));
     }
 
     /// A file `t` with content, released, and its inode.
@@ -606,7 +642,7 @@ mod tests {
         let got = replay(&fs, &[Record { time: (1_700_000_000, 0), op: Op::Truncate { ino } }.encode()]);
         assert!(fs.test_getattr(ino).is_ok(), "the reads work again: the inode is there");
         let err = got.expect_err("a truncate whose inode read failed must fail the replay");
-        assert!(err.starts_with("write log record 0 (truncate) did not replay"), "{err}");
+        assert!(err.starts_with(&format!("write log record 0 (truncate) did not replay: errno {}", libc::EIO)), "{err}");
     }
 
     /// WR-03 of the #846 review: a write to an inode that is there, whose
@@ -622,7 +658,8 @@ mod tests {
         let got = replay(&fs, &[Record { time: (1_700_000_000, 0), op: Op::Write { ino, offset: 0, data: vec![1, 2, 3] } }.encode()]);
         assert!(fs.test_getattr(ino).is_ok(), "the reads work again: the inode is there");
         let err = got.expect_err("a write whose inode read failed must fail the replay");
-        assert!(err.starts_with("write log record 0 (write) did not replay"), "{err}");
+        // The error shows the length of the bytes, not the bytes (WR-02).
+        assert_eq!(err, format!("write log record 0 (write) did not replay: errno {}: Write {{ ino: {ino}, offset: 0, len: 3 }}", libc::EIO));
     }
 
     /// WR-03 of the #846 review: a setattr or xattr change of an inode that

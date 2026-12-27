@@ -324,7 +324,7 @@ pub(crate) fn recover_pending(
         Ok(stats) => stats,
         Err(e) => {
             stop(&fs);
-            return Err(format!("write log replay failed: {e}").into());
+            return Err(format!("write log replay failed: {e}; the write log stays as it was, and the next mount replays it again").into());
         }
     };
     let meta = fs.meta();
