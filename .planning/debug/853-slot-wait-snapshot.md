@@ -11,6 +11,24 @@ hypothesis: "CONFIRMED: a wait reads the progress count and then the clock in tw
 next_action: "owner review of fix/seal-slot-wait-flake (pushed, no PR by instruction)"
 bug_class: Heisenbug (a race of a waiter with the test clock)
 
+reasoning_checkpoint:
+  hypothesis: "a wait reads its progress key and then the clock in two plain reads; a clock step (or an upload end) between them pairs an old key with a later time, which gives a false stall at the deadline turn or a stall that starts one turn late (the CI hang)"
+  confirming_evidence:
+    - "turn log of a hung experiment run: progress=9 now=82 (count read before the upload end at 81 s, clock read after the move); count 10 seen only at 92 s; deadline 102 s > last step 101 s"
+    - "random delays: the CI test 21/30 and 16/30 (2 hangs with the CI signature) before, 0/30 after; two other seal waits 18/30 and 17/30 before, 0/30 after"
+    - "a sample of a hung run: test thread in c.join(), the put in slot_turn"
+  falsification_test: "the hang or the false Busy with the snapshot in place under the same delays (0/30 at 3 ms and at 20 ms: not seen); a mutation back to two reads that the deterministic tests do not kill (none: all seven mutations red)"
+  fix_rationale: "progress_at makes the key and the time one snapshot, so a change before the time is in the key; this removes the pairing at its source in every wait of this shape (slot_turn, Patience check/start, pool::Watch check/start); no timeout or retry changes"
+  blind_spots:
+    - "CI printed nothing (the watchdog line is captured, abort drops it): the match of the CI failure to this cause is by signature (hang in the slot wait test, no text, SIGABRT at 60 s) and by the reproduction, not by a CI trace"
+    - "the slicefs sites have deterministic unit tests only; no higher-level test failed before the fix (the rigs wait for the waiter's turns)"
+    - "the Watch::start call sites have no killing test each; the submit order (clock, then counts) was not wrong for the abort case"
+  candidate_causes:
+    - "code: two plain reads in the waiter (confirmed)"
+    - "code (test rig): the script moves the clock before the engine counted an upload end (#851 class; audited: no instance in the Phase 70 rigs outside #852)"
+    - "environment: real-time limits under load (#842; g839 and the e2e parked write: real-time limits, not this cause)"
+  and_gate: "no: the hang needs only the pairing in the waiter plus a test that stops the clock at a fixed time; load only widens the window"
+
 ## Symptoms
 
 expected: the test passes in about 0.07 s
@@ -120,10 +138,28 @@ started: Phase 70 (develop)
     storage-engine seal (all 32 tests): 0 of 30 at 3 ms, 0 of 30 at 20 ms.
     storage-engine upload_slots: 0 of 30 at 3 ms, 0 of 30 at 20 ms.
     chunk-store upload_slots: 0 of 30 at 3 ms, 0 of 30 at 20 ms.
-    slicefs patient_wait_tests (whole module, 41 tests): at 3 ms 4 of 30 and then 4 of 18 (output kept): 3x g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move "no event: the commit waits for the gate (no new reader gets in)", 1x e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back "no event: a held upload ended ... not settled: [loop a pack write of the slow backend has not finished its pass x2]" then "completed at 60.8s, before the disk was free at 150s". At 20 ms the loop of 30 did not end in its 290 s bound (no result).
+    slicefs patient_wait_tests (whole module, 41 tests): at 3 ms 4 of 30 runs, then 3 of 18 runs (output kept; 4 test failures, one run had two): 3x g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move "no event: the commit waits for the gate (no new reader gets in)", 1x e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back "no event: a held upload ended ... not settled: [loop a pack write of the slow backend has not finished its pass x2]" then "completed at 60.8s, before the disk was free at 150s". At 20 ms the loop of 30 did not end in its 290 s bound (no result).
     Alone with the same delays: g839 0 of 1104 (no run >= 4 s); the e2e test 0 of 234 (max 5.4 s).
   implication: |
     no failure of the #853 or #851 class. The two failures are rows 2 and 3 of #842 (real-time limits under load): g839 does not move the test clock (it asserts now() == 0); the e2e event waited for two real disk writes of the rig inside their PACK_WRITE track (D70-04-1), outside the injected delays. Recipe and texts posted to #842 (comment 8132705919); the slow part is still open there.
+
+- timestamp: 2026-12-27
+  checked: control for the patient_wait_tests failures: the committed slicefs lib test binary of 0788f662, no injected delay, the whole module, 30 runs, 6 at once, load average 130 to 230
+  found: "5 of 30 runs fail, each g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move; module runs 47 to 51 s (my #842 comment had said 'about 10 s with no delay', which was not measured; corrected in comment 8133630352)"
+  implication: the #842 row 2 recipe is 6 module processes at once under load, no delays needed; not the #853 class (the test does not move the clock); left open in #842 for dispatch
+
+- timestamp: 2026-12-27
+  checked: a sweep by shape (not by name) over all crates for a stored since/seen compared with a limit: grep -E '\bsince\s*[:=]|\.since\b|\bseen\s*[:=]|\.seen\b|last_progress|last_change' crates/ --include='*.rs' (no test files), and every Stall::new / observe / check
+  found: |
+    storage-engine writer.rs slot_turn (fixed) and wait_slot_event (calls slot_turn); slicefs request.rs Patience (fixed; the gate wait at filesystem.rs ~2504 and retry.rs check call it); slicefs pool.rs Watch (fixed); opener.rs Stall: test code only.
+    storage-engine collect.rs look (lease and hold watch, HoldWatch): the version comes from the listing and the clock is read after it, the same shape, but a collector pass is a tracked loop (the test clock does not move inside it), and real time has the expire tolerance: not an instance.
+    slicefs lease.rs Answer (counts ticks, reads no clock), filesystem.rs lock_namespace (metadata looks, no clock), chunk-store file.rs (slot_events counts, CutMark flag), fuset_watch / mount / unmount / seed / locks / reader / metadata (sets of names or test probes): not of this shape.
+  implication: no further site; the class of the waiter side is closed at the sites of this shape
+
+- timestamp: 2026-12-27
+  checked: since when each site is in a release (git log -S, git tag --contains)
+  found: "Watch::check_now with two reads since 45f7e046 (Phase 45): v2.6.0 to v2.9.2. Patience::check (07629fdf, Phase 69) and the slot_turn reads (18046b8c, Phase 70): in no tag"
+  implication: the #853 body says so; with the real clock the Watch window is two reads on one thread (an abort at the limit after a whole limit with no other tick)
 
 - timestamp: 2026-12-27
   checked: gates on 0788f662 (the commits after 737f0592 change slicefs pool.rs, retry.rs, the filesystem tests and the seal test); load average 160 to 240 from other work
@@ -137,5 +173,12 @@ started: Phase 70 (develop)
 root_cause: "a wait read the progress count (and the step token) and then the clock in two plain reads (storage-engine Writer::slot_turn; slicefs request::Patience::check and ::start; slicefs pool::Watch check_now and its start). A test clock step between the reads paired an old count with a later time: at a deadline turn a false stall (Busy/EIO); else the change was seen one turn late, the stall ended after the last step of the test, and the test hung until its watchdog aborted (the CI failure)."
 fix: "storage_engine::progress_at: the key and the clock as one snapshot (key read before and after the clock read, again while it moves, at most 16 looks); used by slot_turn, Patience::check_with/check (the step wait passes its token reader), Patience::start, pool::Watch::check_now and Watch::start. No timeout or retry changed; no rig change needed."
 oracle_type: specified (no Busy/Stalled when the key changed before the time of the turn; Stalled at exactly the limit after a change in the start)
-verification: "see Evidence; gates in the commit message of the fix"
+verification:
+  reproduction_before: "random-delay injection 21/30, 16/30 (2 CI-like hangs) on the CI test; 18/30 and 17/30 on two other seal waits"
+  reproduction_after: "0/30 at 3 ms and at 20 ms on the whole seal binary and both upload_slots binaries"
+  regression_tests: "7 new tests: stall progress_at; seal a_slot_wait_sees_...; request patience_sees_...; filesystem wait_step_sees_...; pool watch_sees_...; plus the seal test v2 and the step-wait test v2 fixes"
+  mutation_check: "SLOT_TURN_two_plain_reads, SNAPSHOT_no_second_look, PATIENCE_two_plain_reads, PATIENCE_part_outside_the_snapshot, PATIENCE_START_two_plain_reads, STEP_WAIT_check_part_outside, WATCH_CHECK_two_plain_reads, WATCH_START_two_plain_reads: all red (log 853-slot-wait-snapshot-mutations.log); not killed: a revert at one Watch::start call site"
+  stability: "the new seal test 0/300 (8 at once); the three new slicefs tests 0/200 each"
+  gates: "see the two gate entries in Evidence (737f0592 and 0788f662): all pass; clippy +1.100.0 -D warnings exit 0; inventories and fault-ledger ok"
+  guardrail_verdict: accepted
 files_changed: [crates/storage-engine/src/stall.rs, crates/storage-engine/src/lib.rs, crates/storage-engine/src/writer.rs, crates/storage-engine/tests/seal.rs, crates/slicefs/src/request.rs, crates/slicefs/src/filesystem.rs, crates/slicefs/src/pool.rs, crates/slicefs/src/retry.rs]
