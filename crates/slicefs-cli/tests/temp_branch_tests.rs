@@ -448,8 +448,18 @@ fn root_keep_refusals_write_nothing() {
     assert_eq!(listing(&store), before);
 }
 
-/// The error of a mount whose final commit failed (exit code 1).
-const FINAL_COMMIT_FAILED: &str = "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left";
+/// The start of the error of a `no-wal` mount whose final commit failed
+/// (exit code 1). It must not promise a replay: `no-wal` keeps no write log
+/// of requests (CR-01 of the #846 review).
+const FINAL_COMMIT_FAILED: &str = "the final commit at the unmount failed (";
+
+/// The error of a failed final commit of a `no-wal` mount: it says that the
+/// changes are lost and names the mode, and it promises no replay.
+fn assert_no_wal_commit_error(text: &str) {
+    assert!(text.starts_with(FINAL_COMMIT_FAILED), "{text}");
+    assert!(text.contains("the changes since the last commit are lost") && text.contains("no-wal"), "{text}");
+    assert!(!text.contains("replay"), "no-wal keeps no write log: {text}");
+}
 
 /// WR-01: a shutdown whose final commit fails is not a clean unmount. Under
 /// `no-wal` the store has no write log, so only the result of the final
@@ -469,7 +479,7 @@ fn a_failed_final_commit_keeps_the_temp_branch() {
     let report = started.stop();
     assert_eq!(report.temp, Some(TempEnd::Kept { id: t }), "a failed final commit keeps the temp branch");
     assert!(report.final_commit_failed, "the report says that the final commit failed");
-    assert_eq!(report.result().unwrap_err().to_string(), FINAL_COMMIT_FAILED);
+    assert_no_wal_commit_error(&report.result().unwrap_err().to_string());
     assert_eq!(temps_of(&store).len(), 1, "the temp branch stays");
 }
 
@@ -486,8 +496,8 @@ fn a_failed_final_commit_fails_the_mount() {
     started.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
     assert!(!started.fs.shutdown(), "the final commit must fail");
     let report = started.stop();
-    assert_eq!(report, StopReport { temp: None, final_commit_failed: true });
-    assert_eq!(report.result().unwrap_err().to_string(), FINAL_COMMIT_FAILED);
+    assert!(report.temp.is_none() && report.final_commit_failed, "{report:?}");
+    assert_no_wal_commit_error(&report.result().unwrap_err().to_string());
 
     let started = start(&app, &store, &StartArgs::default(), None).unwrap();
     assert!(started.fs.shutdown(), "the final commit must work");
@@ -497,6 +507,190 @@ fn a_failed_final_commit_fails_the_mount() {
     // A stop with no shutdown is a crash, not a failed final commit.
     let report = start(&app, &store, &StartArgs::default(), None).unwrap().stop();
     assert!(!report.final_commit_failed && report.result().is_ok(), "{report:?}");
+}
+
+/// The writer of the lease of the branch of this host now (`None`: no lease).
+fn lease_writer(store: &Path) -> Option<String> {
+    let app = common::app(None);
+    let refs = slicefs_cli::open::ref_map(&app, store).unwrap();
+    let info = refs.list(&[RefKind::Branch]).unwrap().into_iter().find(|i| i.engine_name == host())?;
+    refs.writer(&info).map(|w| format!("{w:?}"))
+}
+
+/// #849 (IN-05 of the #846 review): a mount with a write log that keeps the
+/// requests (`per-op`, the default) whose final commit fails leaves the log
+/// for the next mount, and the lease of the branch stays in the store, as
+/// after a crash: a writer with another journal cannot take the branch and
+/// commit first (its open would set the log aside, so the log would not be
+/// replayed). The text of the error says so. The next mount on this machine
+/// (the same journal folder) takes the branch at once, replays the log and
+/// reads the file. Its clean unmount gives the lease back.
+#[test]
+fn a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays() {
+    let app = common::app(None);
+    let (_dir, store) = seeded();
+    let started = start(&app, &store, &StartArgs::default(), None).unwrap();
+    write_file(&started.fs, "x.txt", b"only in the write log");
+    started.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
+    assert!(!started.fs.shutdown(), "the final commit must fail");
+    let report = started.stop();
+    let text = report.result().expect_err("a failed final commit fails the mount").to_string();
+    let kept = lease_writer(&store);
+    assert!(report.final_commit_failed, "{report:?}");
+    assert!(kept.is_some(), "the lease of the branch must stay after a failed final commit that left the write log");
+    assert!(text.contains("the next mount replays a write log") && text.contains(slicefs_cli::filesystem::LEASE_STAYS), "{text}");
+
+    let started = start(&app, &store, &StartArgs::default(), None).expect("the next mount here takes the branch at once");
+    assert!(sees(&started.fs, "x.txt"), "the next mount replays the write log");
+    assert!(started.fs.shutdown(), "the final commit must work");
+    let report = started.stop();
+    assert!(!report.final_commit_failed && report.result().is_ok(), "{report:?}");
+    assert_eq!(lease_writer(&store), None, "a clean unmount gives the lease back");
+}
+
+/// #849 (IN-05 of the #846 review): a mount start whose replay of the write log
+/// fails keeps the log for the next start, and the lease of the branch
+/// stays in the store, as after a crash. Here a crash left a record that
+/// cannot apply (a link into a directory that is not there). The error of
+/// the start says that the log and the lease stay.
+#[test]
+fn a_start_whose_replay_fails_keeps_the_lease() {
+    use slicefs_cli::oplog::{Op, Record};
+    let app = common::app(None);
+    let (_dir, store) = seeded();
+    let (meta, io, log) = slicefs_cli::mount::load_store(&app, &store, metadata::wal::WalConfig::PerOp, None).unwrap();
+    meta.log_op(Record { time: (1_700_000_000, 0), op: Op::Link { ino: 1, newparent: 999_999, newname: "x".into() } }.encode());
+    meta.flush_wal().unwrap();
+    drop(meta);
+    drop(io);
+    drop(log);
+    assert_eq!(lease_writer(&store), None, "the writer of the crash gave its lease back (a drop, not a real crash)");
+    let err = start(&app, &store, &StartArgs::default(), None).err().expect("a replay that fails fails the start").to_string();
+    assert!(lease_writer(&store).is_some(), "a start whose replay failed must keep the lease of the branch: {err}");
+    assert!(err.contains("write log replay failed: write log record 0 (link) did not replay"), "{err}");
+    assert!(err.contains(slicefs_cli::filesystem::LEASE_STAYS), "{err}");
+}
+
+/// A folder store whose next pack write on the armed thread fails, once.
+#[derive(Default)]
+struct FailArmedWrite {
+    armed: Mutex<Option<std::thread::ThreadId>>,
+    fired: std::sync::atomic::AtomicUsize,
+}
+
+impl FailArmedWrite {
+    /// Arm the calling thread.
+    fn arm(&self) {
+        *self.armed.lock().unwrap() = Some(std::thread::current().id());
+    }
+
+    fn before_write(&self) -> storage::Result<()> {
+        let mut armed = self.armed.lock().unwrap();
+        if *armed != Some(std::thread::current().id()) {
+            return Ok(());
+        }
+        *armed = None;
+        self.fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(storage::StoreError::with(storage::ErrorKind::Io, "packs.write", "the hook of the test fails this write"))
+    }
+}
+
+/// The backend of a [`FailArmedWrite`] store (a folder).
+struct FailArmedBackend(Arc<FailArmedWrite>);
+
+impl slicefs::Backend for FailArmedBackend {
+    fn scheme(&self) -> &str {
+        slicefs::DirBackend.scheme()
+    }
+
+    fn home_key(&self, at: &slicefs::Location) -> Vec<u8> {
+        slicefs::DirBackend.home_key(at)
+    }
+
+    fn connect(&self, at: &slicefs::Location, home: &Path) -> std::io::Result<slicefs::Parts> {
+        let inner = slicefs::DirBackend.connect_with(at, home, storage::FileSync::Skip)?;
+        Ok(slicefs::Parts { packs: Arc::new(FailArmedPacks { inner: inner.packs, hook: Arc::clone(&self.0) }), values: inner.values, scratch: inner.scratch })
+    }
+}
+
+/// The packs of a [`FailArmedWrite`] store.
+struct FailArmedPacks {
+    inner: Arc<dyn storage::SharedPacks>,
+    hook: Arc<FailArmedWrite>,
+}
+
+impl storage::SharedPacks for FailArmedPacks {
+    fn max_pack(&self) -> u64 {
+        self.inner.max_pack()
+    }
+    fn write(&self, name: storage::PackName, data: &[u8]) -> storage::Result<()> {
+        self.hook.before_write()?;
+        self.inner.write(name, data)
+    }
+    fn write_shared(&self, name: storage::PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
+        self.hook.before_write()?;
+        self.inner.write_shared(name, data)
+    }
+    fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.inner.read(name, off, buf)
+    }
+    fn remove(&self, names: &[storage::PackName]) -> storage::Result<()> {
+        self.inner.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.each(f)
+    }
+    fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.inner.snap_write(name, from)
+    }
+    fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.inner.snap_read(name, off, buf)
+    }
+    fn snap_copy(&self, name: storage::SnapName, to: &mut dyn FnMut(u64, &[u8]) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_copy(name, to)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+        self.inner.snap_remove(names)
+    }
+}
+
+/// #849 (IN-05 of the #846 review): a mount start replays the write log of a crash
+/// (a change of the root directory: its replay puts no content), and the
+/// commit after the replay fails (its pack write fails, before the head
+/// moves). The log stays for the next start, and the lease of the branch
+/// stays in the store, as after a crash. The error says so. The next start
+/// here takes the branch at once, replays the log and sees the change.
+#[test]
+fn a_start_whose_commit_after_the_replay_fails_keeps_the_lease() {
+    use slicefs_cli::oplog::{Op, Record};
+    let hook = Arc::new(FailArmedWrite::default());
+    let app = common::builder(slicefs::Config::default()).backend(Arc::new(FailArmedBackend(Arc::clone(&hook)))).build().unwrap();
+    let (_dir, store) = seeded();
+    let (meta, io, log) = slicefs_cli::mount::load_store(&app, &store, metadata::wal::WalConfig::PerOp, None).unwrap();
+    meta.log_op(Record { time: (1_700_000_000, 0), op: Op::Setxattr { ino: 1, name: "user.ok".into(), value: vec![1] } }.encode());
+    meta.flush_wal().unwrap();
+    drop(meta);
+    drop(io);
+    drop(log);
+    hook.arm();
+    let failed = start(&app, &store, &StartArgs::default(), None).map(|s| s.stop());
+    let kept = lease_writer(&store);
+    let err = failed.expect_err("a commit after the replay that fails fails the start").to_string();
+    assert_eq!(hook.fired.load(std::sync::atomic::Ordering::SeqCst), 1, "the hook failed the pack write of the commit");
+    assert!(kept.is_some(), "a start whose commit after the replay failed must keep the lease of the branch: {err}");
+    assert!(err.contains("commit after replay failed: ") && err.contains(slicefs_cli::filesystem::LEASE_STAYS), "{err}");
+
+    let started = start(&app, &store, &StartArgs::default(), None).expect("the next start here takes the branch at once");
+    let ok = match handlers::handle_getxattr(&started.fs, 1, "user.ok", 64, 0) {
+        handlers::XattrResult::Data(v) => Some(v),
+        _ => None,
+    };
+    assert!(started.fs.shutdown(), "the final commit must work");
+    started.stop();
+    assert_eq!(ok, Some(vec![1]), "the next start replays the log that stayed");
 }
 
 // ── A temp mount that is really killed ───────────────────────────────────────

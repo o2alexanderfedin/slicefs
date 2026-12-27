@@ -61,6 +61,8 @@ const LIMIT: Duration = Duration::from_secs(30);
 
 struct Rig {
     fs: Arc<SliceFsFilesystem>,
+    /// The chunk store under `fs` (a test loads another metadata store on it).
+    cs: Arc<ChunkStore>,
     mem: Arc<MemShared>,
     /// The clock of the engine store and of the file system.
     manual: Arc<ManualClock>,
@@ -77,6 +79,32 @@ fn rig() -> Rig {
 
 /// [`rig`] with a change of the tuning of the engine store before it opens.
 fn rig_with(tune: impl FnOnce(&mut storage_engine::Tuning)) -> Rig {
+    rig_with_wal(tune, None)
+}
+
+/// A write log that says it keeps the requests, for the rule of the destroy
+/// work (#846: with such a log, a failed store of an open file makes no
+/// final commit). It holds nothing: the e2e tests of `slicefs` replay a real
+/// log.
+struct KeepsRequests;
+
+impl metadata::wal::WalStrategy for KeepsRequests {
+    fn append(&self, _: &metadata::wal::WalEntry) -> Result<metadata::wal::Lsn, metadata::wal::WalError> {
+        Ok(metadata::wal::Lsn(1))
+    }
+    fn write_out(&self, _: metadata::wal::Lsn) -> Result<(), metadata::wal::WalError> {
+        Ok(())
+    }
+    fn flush_and_sync(&self) -> Result<(), metadata::wal::WalError> {
+        Ok(())
+    }
+    fn shutdown(&self) -> Result<(), metadata::wal::WalError> {
+        Ok(())
+    }
+}
+
+/// `rig_with`, with the write log `wal` (`None`: no write log).
+fn rig_with_wal(tune: impl FnOnce(&mut storage_engine::Tuning), wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> Rig {
     let manual = ManualClock::new();
     let mem = Arc::new(MemShared::new());
     // Only an event or the test ends a hold, never real time.
@@ -87,11 +115,15 @@ fn rig_with(tune: impl FnOnce(&mut storage_engine::Tuning)) -> Rig {
     store.t.slot_wait = STORE_WAIT;
     tune(&mut store.t);
     store.clock = manual.clone() as Arc<dyn Clock>;
-    let cs = ChunkStore::new(store, metadata::refs::options()).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::new(cs))));
-    let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
+    let cs = Arc::new(ChunkStore::new(store, metadata::refs::options()).unwrap());
+    let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs))));
+    let mut meta = DictMetadataStore::new(io.clone());
+    if let Some(wal) = wal {
+        meta.set_wal(wal);
+    }
+    let fs = Arc::new(SliceFsFilesystem::new(meta, io, None));
     fs.meta().commit().unwrap();
-    Rig { fs, mem, manual, _scratch: scratch }
+    Rig { fs, cs, mem, manual, _scratch: scratch }
 }
 
 /// No unbounded wait: abort the process if the test does not end.
@@ -816,4 +848,558 @@ fn a_parked_write_gives_up_on_the_manual_clock() {
     assert!(r.fs.store_busy_retries() >= 2, "the write did not try again on the retry thread");
     eprintln!("manual clock test: the parked write gave up after {used:?} more of the clock");
     park.close_and_drain(WAIT).expect("the park drains");
+}
+
+// ── The destroy work on a busy store (#846) ─────────────────────────────────
+
+/// The slot wait of the destroy tests below.
+const DESTROY_STALL: Duration = Duration::from_secs(1);
+/// The time after the start of the destroy work at which the disk is free:
+/// after the give-up of the store of the first open file (one slot wait),
+/// and before a put that starts to wait after that give-up gives up.
+const DESTROY_FREE: Duration = Duration::from_millis(1500);
+
+/// Put objects of the small class, then of the ordinary class, until a put
+/// of each class meets full upload slots and gives the busy error: the open
+/// pack of each class is then at its object cap (packs of four objects).
+fn fill_both_classes(fs: &SliceFsFilesystem) {
+    for (size, class) in [(512usize, 1u64), (4096, 2)] {
+        for i in 0..64u64 {
+            match fs.content().put(&filler(1000 + class, i)[..size]) {
+                Ok(_) => assert!(i < 63, "no put of {size} bytes met the full slots"),
+                Err(e) if chunk_store::is_store_busy(&e) => break,
+                Err(e) => panic!("put of {size} bytes: {e}"),
+            }
+        }
+    }
+}
+
+/// The rig of the destroy tests: packs of four objects and the slot wait
+/// `DESTROY_STALL`. `open.bin` with 2 MiB of written bytes is still open (a
+/// forced unmount). Returns the rig and the inode.
+fn open_file_at_destroy(wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> (Rig, u64) {
+    let r = rig_with_wal(
+        |t| {
+            t.slot_wait = DESTROY_STALL;
+            t.pack_objects = 4;
+        },
+        wal,
+    );
+    let (ino, fh) = create(&r.fs, "open.bin", 0);
+    for i in 0..2 {
+        match request_write(&r.fs, fh, (i * MIB) as u64, &piece(i), 0) {
+            WriteResult::Ok(n) => assert_eq!(n as usize, MIB),
+            WriteResult::Error(e) => panic!("write {i}: errno {e}"),
+        }
+    }
+    (r, ino)
+}
+
+/// What `busy_shutdown` saw.
+struct BusyShutdown {
+    /// The result of `shutdown` (the final commit was made).
+    committed: bool,
+    /// The clock time at the start of the destroy work.
+    t0: Duration,
+    /// The clock time of the destroy work.
+    took: Duration,
+}
+
+/// The destroy work (`shutdown`) while both upload slots wait in the held
+/// disk and the open packs of the small and of the ordinary class are at
+/// their object cap, so the put of the store of the open file gives up at
+/// the slot wait. A tracked thread frees the disk at `DESTROY_FREE` after the
+/// start of the destroy work: after that give-up, and before a put that
+/// starts to wait after it gives up. Then the clock moves until the disk is
+/// free.
+fn busy_shutdown(r: &Rig) -> BusyShutdown {
+    let stop = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let freed = AtomicBool::new(false);
+    let got = thread::scope(|s| {
+        let helpers = slow_disk(r, s, &stop);
+        // The helpers stop and the disk is freed also when an assert fails.
+        let _end = EndDisk { r, done: &done, freed: &freed };
+        r.manual.drive(STEP, LIMIT, || fill_both_classes(&r.fs));
+        let t0 = r.manual.now();
+        let (stop, done, freed) = (&stop, &done, &freed);
+        let (tracked, is_tracked) = mpsc::channel();
+        s.spawn(move || {
+            // The clock does not move while this loop runs its pass.
+            let _track = r.manual.track("the free of the disk of the busy destroy");
+            // Also when a clock wait panics (a failed `drive`).
+            let _free = FreeDisk(r, stop);
+            tracked.send(()).unwrap();
+            while r.manual.now() < t0 + DESTROY_FREE && !done.load(Ordering::SeqCst) {
+                r.manual.sleep(STEP);
+            }
+            stop.store(true, Ordering::SeqCst);
+            r.mem.hold_writes(false);
+            // An event: the channel disconnects when both helpers have ended.
+            for () in helpers.iter() {}
+            freed.store(true, Ordering::SeqCst);
+        });
+        // real time: watchdog: the free thread has its track before the clock moves
+        is_tracked.recv_timeout(WAIT).expect("the free thread is tracked");
+        let committed = r.manual.drive(STEP, LIMIT, || r.fs.shutdown());
+        let took = r.manual.now() - t0;
+        r.manual.advance_until(STEP, LIMIT, || freed.load(Ordering::SeqCst));
+        BusyShutdown { committed, t0, took }
+    });
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
+    got
+}
+
+/// #846: the destroy work meets a busy store and makes no final commit,
+/// when the write log keeps the requests.
+///
+/// A file with written bytes is still open at the destroy (a forced
+/// unmount), and its store meets the busy store (see `busy_shutdown`).
+/// Before #846 the commit after it was made: it covered the write log, and
+/// the bytes of the file were in no commit. Now `shutdown` gives false, the
+/// head does not move, and the file stays dirty with all its bytes. A
+/// second destroy, with the disk free, commits the file.
+#[test]
+fn a_busy_finalize_at_destroy_makes_no_final_commit() {
+    let _dog = watchdog();
+    let (r, ino) = open_file_at_destroy(Some(Box::new(KeepsRequests)));
+    let head = r.fs.meta().head_commit();
+    let d = busy_shutdown(&r);
+    let moved = r.fs.meta().head_commit() != head;
+    eprintln!("busy destroy: committed={} took={:?} head moved={moved} failure={:?}", d.committed, d.took, r.fs.final_failure());
+    assert!(d.took >= DESTROY_STALL, "the store of the open file did not wait the slot wait: the store was not busy for it ({:?})", d.took);
+    assert!(!d.committed, "the final commit was made after the store of an open file failed: it covers the write log of the file");
+    assert!(!r.fs.final_commit_ok(), "the file system must keep the failed final commit");
+    assert!(!moved, "the head moved: a commit covers the write log");
+    assert!(r.fs.has_open_writes(), "the open file must stay dirty after a store that failed");
+    let text = r.fs.final_failure().expect("the failure text");
+    assert!(text.contains(&format!("inode {ino} failed at the unmount (errno ")) && text.contains("replays a write log"), "{text}");
+    check_content(&r.fs, ino, 2);
+    // The disk is free now: a second destroy stores the file and commits.
+    assert!(r.manual.drive(STEP, LIMIT, || r.fs.shutdown()), "a destroy on a free store commits");
+    assert_ne!(r.fs.meta().head_commit(), head, "the second destroy made the final commit");
+    assert!(!r.fs.has_open_writes(), "the second destroy stored the file");
+    assert_eq!(r.fs.final_failure(), None, "a clean destroy has no failure text");
+}
+
+/// CR-01 of the #846 review: the same busy destroy with no write log. Only
+/// a commit keeps the changes of the mount, so the final commit is made
+/// with all that is stored. `shutdown` still gives false (exit code 1),
+/// and the failure text names the inode whose bytes were not stored and
+/// promises no replay.
+#[test]
+fn a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest() {
+    let _dog = watchdog();
+    let (r, ino) = open_file_at_destroy(None);
+    let head = r.fs.meta().head_commit();
+    let d = busy_shutdown(&r);
+    let moved = r.fs.meta().head_commit() != head;
+    eprintln!("busy destroy, no write log: committed={} took={:?} head moved={moved} failure={:?}", d.committed, d.took, r.fs.final_failure());
+    assert!(d.took >= DESTROY_STALL, "the store of the open file did not wait the slot wait ({:?})", d.took);
+    assert!(moved, "with no write log the final commit must be made");
+    assert!(!d.committed, "a file whose bytes were not stored must fail the unmount");
+    let text = r.fs.final_failure().expect("the failure text");
+    assert!(text.contains(&format!("inode {ino} (errno ")) && text.contains("no write log"), "{text}");
+    assert!(!text.contains("replay"), "no write log: no replay: {text}");
+}
+
+/// WR-01 of the #846 review: the busy destroy of
+/// `a_busy_finalize_at_destroy_makes_no_final_commit`, after an append of
+/// the write log failed (the create record of `hole.bin`): the log has a
+/// hole, so only a commit can keep the changes of the mount. The final
+/// commit must be made with all that is stored (`hole.bin` was closed after
+/// the failed append), `shutdown` gives false, and the failure text names
+/// the inode of the open file and says that the log is not complete.
+#[test]
+fn a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored() {
+    let _dog = watchdog();
+    let (r, ino) = open_file_at_destroy(Some(Box::new(KeepsRequests)));
+    r.fs.meta().test_fail_next_log_append();
+    let (hole_ino, fh) = create(&r.fs, "hole.bin", 0);
+    let hole = piece(5)[..64 << 10].to_vec();
+    match request_write(&r.fs, fh, 0, &hole, 0) {
+        WriteResult::Ok(n) => assert_eq!(n as usize, hole.len()),
+        WriteResult::Error(e) => panic!("write hole.bin: errno {e}"),
+    }
+    assert!(matches!(h::handle_release(&r.fs, hole_ino, fh), EmptyResult::Ok), "release hole.bin");
+    let head = r.fs.meta().head_commit();
+    let d = busy_shutdown(&r);
+    let moved = r.fs.meta().head_commit() != head;
+    let text = r.fs.final_failure();
+    eprintln!("busy destroy, failed log append: committed={} took={:?} head moved={moved} failure={text:?}", d.committed, d.took);
+    assert!(d.took >= DESTROY_STALL, "the store of the open file did not wait the slot wait ({:?})", d.took);
+    assert!(moved, "a log with a hole: the final commit must be made");
+    assert!(!d.committed, "a file whose bytes were not stored must fail the unmount");
+    let text = text.expect("the failure text");
+    assert!(text.contains(&format!("inode {ino} (errno ")) && text.contains("the write log is not complete"), "{text}");
+    assert!(!text.contains("replay"), "a log with a hole: no replay: {text}");
+    // The next mount opens a new front on the same disk and loads the head.
+    let root = r.fs.meta().current_root().expect("the root of the final commit");
+    let fs = reopened_load(&r, &root);
+    let got = fs.test_read(hole_ino, 0, 1 << 20);
+    assert!(got.as_ref().is_ok_and(|b| *b == hole), "the final commit keeps hole.bin, stored after the failed append: {:?}", got.map(|b| b.len()));
+}
+
+/// A new front on the disk of `r` (its old front can be closed) and a file
+/// system at the commit `root`: what the next mount loads.
+fn reopened_load(r: &Rig, root: &slicefs_traits::key::ObjectKey) -> SliceFsFilesystem {
+    let mut store = storage_engine::Store::new(r.mem.clone(), r.mem.clone(), r._scratch.path().to_path_buf());
+    store.t.pack_bytes = PACK;
+    store.clock = r.manual.clone() as Arc<dyn Clock>;
+    let cs = Arc::new(ChunkStore::new(store, metadata::refs::options()).unwrap());
+    let io = Arc::new(Mutex::new(StoreIo::new("/unused", cs)));
+    let meta = DictMetadataStore::load_from_root(io.clone(), root).expect("load the commit");
+    SliceFsFilesystem::new(meta, io, None)
+}
+
+/// A write log that holds nothing and says that it keeps the requests. At
+/// each `flush_and_sync` it records the time of the clock of the rig (set
+/// in `clock` after the rig is made), so a test sees when the syncs come.
+struct ClockAtSync {
+    clock: Arc<std::sync::OnceLock<Arc<ManualClock>>>,
+    seen: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl metadata::wal::WalStrategy for ClockAtSync {
+    fn append(&self, _: &metadata::wal::WalEntry) -> Result<metadata::wal::Lsn, metadata::wal::WalError> {
+        Ok(metadata::wal::Lsn(1))
+    }
+    fn write_out(&self, _: metadata::wal::Lsn) -> Result<(), metadata::wal::WalError> {
+        Ok(())
+    }
+    fn flush_and_sync(&self) -> Result<(), metadata::wal::WalError> {
+        if let Some(clock) = self.clock.get() {
+            self.seen.lock().unwrap().push(clock.now());
+        }
+        Ok(())
+    }
+    fn shutdown(&self) -> Result<(), metadata::wal::WalError> {
+        Ok(())
+    }
+}
+
+/// IN-01 of the #846 review: the busy destroy of
+/// `a_busy_finalize_at_destroy_makes_no_final_commit`, with a write log that
+/// records the time of the clock at each sync. The destroy work must sync
+/// the log before the store of the open file waits for a slot (one slot
+/// wait): a stop that kills the process in that wait then keeps the records
+/// of a buffered log. So the first sync of the destroy work comes at the
+/// start of the destroy work. Before the fix the first sync came after the
+/// store gave up (one slot wait later).
+#[test]
+fn a_busy_destroy_syncs_the_write_log_before_the_finalize_waits() {
+    let _dog = watchdog();
+    let clock = Arc::new(std::sync::OnceLock::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (r, _ino) = open_file_at_destroy(Some(Box::new(ClockAtSync { clock: Arc::clone(&clock), seen: Arc::clone(&seen) })));
+    assert!(clock.set(Arc::clone(&r.manual)).is_ok(), "the clock is set once");
+    let d = busy_shutdown(&r);
+    let seen = seen.lock().unwrap().clone();
+    eprintln!("busy destroy, early sync: committed={} start {:?} took={:?}; the clock at each sync: {seen:?}", d.committed, d.t0, d.took);
+    assert!(d.took >= DESTROY_STALL, "the store of the open file did not wait the slot wait ({:?})", d.took);
+    assert_eq!(seen.first(), Some(&d.t0), "the first sync of the destroy work must come before the store of the open file waits for a slot: {seen:?}");
+    assert!(!d.committed, "no final commit after the store of an open file failed");
+}
+
+/// The lease records of the store of the rig (a front that is not on a
+/// branch keeps its lease in `Space::Lease`).
+fn lease_records(mem: &MemShared) -> usize {
+    storage::Values::list(mem, storage::Space::Lease, "", None, 1000).expect("list the leases").len()
+}
+
+/// #849, a second `shutdown` (a program that embeds SliceFS can call it
+/// again). The first one cannot store the open file and leaves the write
+/// log, so it keeps the lease. Then an append of the log fails (the log has
+/// a hole), and in the second `shutdown` the store of the file and the
+/// final commit fail too: no usable log and no commit stay. The drop of the
+/// file system must give the lease back. Without the reset of the keep at
+/// the start of the destroy work, the keep of the first call stays.
+#[test]
+fn a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back() {
+    let _dog = watchdog();
+    let r = rig_with_wal(|_| {}, Some(Box::new(KeepsRequests)));
+    let (ino, fh) = create(&r.fs, "f.bin", 0);
+    let base = piece(6)[..64 << 10].to_vec();
+    match request_write(&r.fs, fh, 0, &base, 0) {
+        WriteResult::Ok(n) => assert_eq!(n as usize, base.len()),
+        WriteResult::Error(e) => panic!("write f.bin: errno {e}"),
+    }
+    assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok), "release f.bin");
+    r.fs.meta().commit().expect("the commit of f.bin");
+    let h::OpenResult::Ok(fh, true) = h::handle_open(&r.fs, ino, libc::O_RDWR) else { panic!("open f.bin for write") };
+    match request_write(&r.fs, fh, 0, &[9u8; 4096], 0) {
+        WriteResult::Ok(n) => assert_eq!(n, 4096),
+        WriteResult::Error(e) => panic!("write the overlay: errno {e}"),
+    }
+    r.fs.test_fail_steps(1);
+    assert!(!r.manual.drive(STEP, LIMIT, || r.fs.shutdown()), "the first shutdown leaves the write log");
+    let first = r.fs.final_failure().expect("the failure text of the first shutdown");
+    assert!(first.contains(slicefs_cli::filesystem::LEASE_STAYS), "{first}");
+    r.fs.meta().test_fail_next_log_append();
+    r.fs.meta().log_op(b"lost".to_vec());
+    r.fs.test_fail_steps(1);
+    r.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
+    assert!(!r.manual.drive(STEP, LIMIT, || r.fs.shutdown()), "the second shutdown fails too");
+    let text = r.fs.final_failure().expect("the failure text of the second shutdown");
+    let live = lease_records(&r.mem);
+    let Rig { fs, cs, mem, manual: _manual, _scratch } = r;
+    drop(fs);
+    drop(cs);
+    let after = lease_records(&mem);
+    eprintln!("a second shutdown with no usable log: {text}; lease records while open {live}, after the drop {after}");
+    assert!(text.contains("the write log is not complete") && text.contains("the final commit failed too"), "{text}");
+    assert!(!text.contains(slicefs_cli::filesystem::LEASE_STAYS), "no usable log: the text must not say that the lease stays: {text}");
+    assert_eq!(live, 1, "the front holds its lease while it is open");
+    assert_eq!(after, 0, "no usable log and no commit stay: the drop must give the lease back");
+}
+
+// ── A truncate in a replay on a busy store (#847) ───────────────────────────
+
+/// #847: the `Truncate` arm of the replay of a write log. The open with
+/// `O_TRUNC` of the arm puts the empty manifest page (a truncate to 0), so it
+/// can meet a busy store. Before the fix the arm counted a failed open as a
+/// skipped record and went on: the later write of the log went on the old
+/// bytes, the replay ended Ok, and the commit after a replay covers the log.
+/// The file then kept the old tail and the old size for good.
+///
+/// Here the file holds 1 MiB. The log has a truncate and a write of 3000
+/// bytes. Both upload slots wait in the held disk and the ordinary open pack
+/// is at its object count, so the new empty manifest page finds no slot and
+/// its put gives up at the slot wait. Half a slot wait later the disk is
+/// free (the later puts of the replay work). A truncate that did not replay
+/// must fail the replay, so the log stays for the next mount.
+#[test]
+fn a_busy_truncate_in_a_replay_fails_the_replay() {
+    use slicefs_cli::oplog::{self, Op, Record};
+    const STALL: Duration = Duration::from_secs(1);
+    const FREE_AT: Duration = Duration::from_millis(1500);
+    let _dog = watchdog();
+    // The ordinary open pack is at its object count when `fill_to_the_cap`
+    // ends: a new small node (the empty manifest page) finds no slot.
+    let r = rig_with(|t| {
+        t.pack_objects = 64;
+        t.slot_wait = STALL;
+    });
+    let (ino, fh) = create(&r.fs, "t.bin", 0);
+    match request_write(&r.fs, fh, 0, &piece(0), 0) {
+        WriteResult::Ok(n) => assert_eq!(n as usize, MIB),
+        WriteResult::Error(e) => panic!("write: errno {e}"),
+    }
+    assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok), "release");
+    r.fs.meta().commit().expect("the commit of the old version");
+    let short = vec![7u8; 3000];
+    let time = (1_700_000_000, 0);
+    let records = vec![
+        Record { time, op: Op::Truncate { ino } }.encode(),
+        Record { time, op: Op::Write { ino, offset: 0, data: short.clone() } }.encode(),
+    ];
+    let stop = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let freed = AtomicBool::new(false);
+    let (replayed, took) = thread::scope(|s| {
+        let helpers = slow_disk(&r, s, &stop);
+        // The helpers stop and the disk is freed also when an assert fails.
+        let _end = EndDisk { r: &r, done: &done, freed: &freed };
+        r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
+        let t0 = r.manual.now();
+        let (r, stop, done, freed) = (&r, &stop, &done, &freed);
+        let (tracked, is_tracked) = mpsc::channel();
+        s.spawn(move || {
+            // The clock does not move while this loop runs its pass.
+            let _track = r.manual.track("the free of the disk of the busy truncate");
+            let _free = FreeDisk(r, stop);
+            tracked.send(()).unwrap();
+            while r.manual.now() < t0 + FREE_AT && !done.load(Ordering::SeqCst) {
+                r.manual.sleep(STEP);
+            }
+            stop.store(true, Ordering::SeqCst);
+            r.mem.hold_writes(false);
+            for () in helpers.iter() {}
+            freed.store(true, Ordering::SeqCst);
+        });
+        // real time: watchdog: the free thread has its track before the clock moves
+        is_tracked.recv_timeout(WAIT).expect("the free thread is tracked");
+        let replayed = r.manual.drive(STEP, LIMIT, || oplog::replay(&r.fs, &records));
+        let took = r.manual.now() - t0;
+        r.manual.advance_until(STEP, LIMIT, || freed.load(Ordering::SeqCst));
+        (replayed, took)
+    });
+    let size = r.fs.test_getattr(ino).map(|m| m.size);
+    eprintln!("busy truncate in a replay: replay={replayed:?} took={took:?} size={size:?}");
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
+    assert!(took >= STALL, "no put of the replay waited the slot wait: the store was not busy for the truncate ({took:?})");
+    let e = replayed.expect_err("a truncate that did not replay must fail the replay: the log must stay");
+    assert!(e.starts_with("write log record 0 (truncate) did not replay: errno 5"), "the error must name the truncate and the errno: {e}");
+}
+
+// ── A store read error of the inode in a replay (#847: CR-02, WR-03 of the #846 review) ──
+
+/// The empty files that the read-error tests make before `t.bin`: the inode
+/// tree then has more than one leaf, so a new load of the tree reads the
+/// leaf of `t.bin` only when the replay asks for it (a cold inode).
+const MANY: usize = 1500;
+
+/// A metadata store and a file system on the store of `r` at the commit
+/// `root`, on a new node cache: as the start of a mount loads it, only the
+/// path to the root inode is read.
+fn cold_load(r: &Rig, root: &slicefs_traits::key::ObjectKey) -> SliceFsFilesystem {
+    let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&r.cs))));
+    let meta = DictMetadataStore::load_from_root(io.clone(), root).expect("load the commit");
+    SliceFsFilesystem::new(meta, io, None)
+}
+
+/// The rig of the read-error tests: `MANY` empty files, then `t.bin` with
+/// `old` and the xattr `user.k`, committed. Returns the root of the commit
+/// and the inode of `t.bin`.
+fn committed_cold_file(r: &Rig, old: &[u8]) -> (slicefs_traits::key::ObjectKey, u64) {
+    r.manual.drive(STEP, LIMIT, || {
+        for i in 0..MANY {
+            let (ino, fh) = create(&r.fs, &format!("f{i}"), 0);
+            assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok), "release f{i}");
+        }
+        let (ino, fh) = create(&r.fs, "t.bin", 0);
+        match request_write(&r.fs, fh, 0, old, 0) {
+            WriteResult::Ok(n) => assert_eq!(n as usize, old.len()),
+            WriteResult::Error(e) => panic!("write t.bin: errno {e}"),
+        }
+        assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok), "release t.bin");
+        assert!(matches!(h::handle_setxattr(&r.fs, ino, "user.k", b"old"), EmptyResult::Ok), "setxattr user.k");
+        r.fs.meta().commit().expect("the commit of t.bin");
+        (r.fs.meta().current_root().expect("the root of the commit"), ino)
+    })
+}
+
+/// Replays `records` on `fs`, while each pack read of the store fails
+/// during the record `at` only (a read error of the store for a short
+/// time). The stream turns the error on before it gives the record `at`,
+/// and off before the next record and before the end of the replay.
+fn replay_failing_at(fs: &SliceFsFilesystem, mem: &MemShared, records: &[Vec<u8>], at: usize) -> Result<slicefs_cli::oplog::ReplayStats, String> {
+    assert!(at < records.len(), "the record with the read error is in the log");
+    let mut i = 0;
+    let feed = std::iter::from_fn(|| {
+        mem.fail_reads(i == at);
+        let next = records.get(i).map(|b| Ok::<&[u8], String>(b.as_slice()));
+        i += 1;
+        next
+    });
+    let got = slicefs_cli::oplog::replay_stream(fs, feed);
+    mem.fail_reads(false);
+    got
+}
+
+/// What a read-error case saw: the first replay, the pack reads that the
+/// error failed, the file system that the next mount sees, and the inode.
+struct ReadErrorCase {
+    first: Result<slicefs_cli::oplog::ReplayStats, String>,
+    failed_reads: u64,
+    next: SliceFsFilesystem,
+    ino: u64,
+}
+
+/// One read-error case on a new rig: the log of `ops` (made from the inode
+/// of `t.bin`) is replayed on a cold load of the commit, and every pack read
+/// fails while the first record applies. The commit after a replay that
+/// ended Ok covers the log, so the next mount sees what that replay made. A
+/// replay that failed keeps the log, and the head did not move: the next
+/// mount loads the head again and replays the kept log with reads that work.
+fn read_error_case(old: &[u8], ops: impl FnOnce(u64) -> Vec<slicefs_cli::oplog::Op>) -> ReadErrorCase {
+    use slicefs_cli::oplog::Record;
+    let _dog = watchdog();
+    let r = rig();
+    let (root, ino) = committed_cold_file(&r, old);
+    let records: Vec<Vec<u8>> = ops(ino).into_iter().map(|op| Record { time: (1_700_000_000, 0), op }.encode()).collect();
+    let cold = cold_load(&r, &root);
+    let before = r.mem.fired(Switch::FailReads);
+    let first = r.manual.drive(STEP, LIMIT, || replay_failing_at(&cold, &r.mem, &records, 0));
+    let failed_reads = r.mem.fired(Switch::FailReads) - before;
+    let next = match &first {
+        Ok(_) => cold,
+        Err(_) => {
+            let fs = cold_load(&r, &root);
+            r.manual.drive(STEP, LIMIT, || slicefs_cli::oplog::replay(&fs, &records)).expect("the replay of the kept log");
+            fs
+        }
+    };
+    ReadErrorCase { first, failed_reads, next, ino }
+}
+
+/// The checks of each read-error case after the check of the data: the
+/// first replay failed at record 0 with an I/O error (errno 5), and the
+/// error came from pack reads of the store (the inode was cold).
+fn assert_read_error_stopped(case: &ReadErrorCase, what: &str) {
+    let err = case.first.as_ref().expect_err("a record whose inode read failed must fail the replay: the log must stay");
+    assert!(err.starts_with(&format!("write log record 0 ({what}) did not replay: errno 5")), "{what}: {err}");
+    assert!(case.failed_reads > 0, "{what}: no pack read failed: the inode of t.bin was not cold");
+}
+
+/// CR-02 of the #846 review, with the store: the log has a truncate of
+/// `t.bin` and a write of 3000 bytes. While the truncate applies, the reads
+/// of the inode tree fail (both the read of the open with `O_TRUNC` and the
+/// read of the check of a gone inode). Then the reads work again. Before the
+/// fix the check took any read error for a gone inode: the truncate was
+/// skipped, the write went on the old bytes, the replay ended Ok and its
+/// commit covered the log (#847 by another way). The replay must fail, and
+/// the next mount must read the 3000 new bytes only.
+#[test]
+fn a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay() {
+    use slicefs_cli::oplog::Op;
+    let old = piece(0)[..64 << 10].to_vec();
+    let new = vec![7u8; 3000];
+    let case = read_error_case(&old, |ino| vec![Op::Truncate { ino }, Op::Write { ino, offset: 0, data: new.clone() }, Op::Release { ino }]);
+    let got = case.next.test_read(case.ino, 0, 1 << 20);
+    eprintln!("read error in a truncate: first={:?} failed_reads={} next: {:?}", case.first, case.failed_reads, got.as_ref().map(Vec::len));
+    assert!(got.as_ref().is_ok_and(|b| *b == new), "the next mount must read the 3000 new bytes only: {:?} bytes", got.map(|b| b.len()));
+    assert_read_error_stopped(&case, "truncate");
+}
+
+/// WR-03 of the #846 review, with the store: the log has a write of 3000
+/// bytes at the start of `t.bin`. While it applies, the read of the inode of
+/// its open fails. Before the fix the open gave ENOENT for any read error,
+/// and the arm dropped the bytes as "skipped". The replay must fail, and the
+/// next mount must read the new bytes.
+#[test]
+fn a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay() {
+    use slicefs_cli::oplog::Op;
+    let old = piece(1)[..64 << 10].to_vec();
+    let new = vec![9u8; 3000];
+    let case = read_error_case(&old, |ino| vec![Op::Write { ino, offset: 0, data: new.clone() }, Op::Release { ino }]);
+    let mut want = old.clone();
+    want[..new.len()].copy_from_slice(&new);
+    let got = case.next.test_read(case.ino, 0, 1 << 20);
+    eprintln!("read error in a write: first={:?} failed_reads={} next: new bytes={:?}", case.first, case.failed_reads, got.as_ref().map(|b| b.get(..new.len()) == Some(&new[..])));
+    assert!(got.as_ref().is_ok_and(|b| *b == want), "the next mount must read the written bytes");
+    assert_read_error_stopped(&case, "write");
+}
+
+/// WR-03 of the #846 review, with the store: a setattr, a setxattr and a
+/// removexattr of `t.bin`. While the change applies, the read of the check
+/// of a gone inode fails. Before the fix the check took any read error for
+/// a gone inode, and the change was dropped as "skipped". The replay must
+/// fail, and the next mount must see the change.
+#[test]
+fn a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay() {
+    use slicefs_cli::oplog::Op;
+    let old = piece(2)[..16 << 10].to_vec();
+    let value = |fs: &SliceFsFilesystem, ino: u64, name: &str| match h::handle_getxattr(fs, ino, name, 64, 0) {
+        h::XattrResult::Data(v) => Some(v),
+        _ => None,
+    };
+    // setattr: the mode.
+    let case = read_error_case(&old, |ino| vec![Op::Setattr { ino, mode: Some(0o600), uid: None, gid: None, size: None, atime: None, mtime: None }]);
+    let mode = case.next.test_getattr(case.ino).map(|m| m.mode & 0o7777);
+    eprintln!("read error in a setattr: first={:?} failed_reads={} next mode={mode:?}", case.first, case.failed_reads);
+    assert_eq!(mode.ok(), Some(0o600), "the next mount must see the new mode");
+    assert_read_error_stopped(&case, "setattr");
+    // setxattr: a new name.
+    let case = read_error_case(&old, |ino| vec![Op::Setxattr { ino, name: "user.n".into(), value: b"new".to_vec() }]);
+    let got = value(&case.next, case.ino, "user.n");
+    eprintln!("read error in a setxattr: first={:?} failed_reads={} next user.n={got:?}", case.first, case.failed_reads);
+    assert_eq!(got.as_deref(), Some(&b"new"[..]), "the next mount must see the new xattr");
+    assert_read_error_stopped(&case, "setxattr");
+    // removexattr: the name of the commit.
+    let case = read_error_case(&old, |ino| vec![Op::Removexattr { ino, name: "user.k".into() }]);
+    let got = value(&case.next, case.ino, "user.k");
+    eprintln!("read error in a removexattr: first={:?} failed_reads={} next user.k={got:?}", case.first, case.failed_reads);
+    assert_eq!(got, None, "the next mount must not see the removed xattr");
+    assert_read_error_stopped(&case, "removexattr");
 }

@@ -278,6 +278,29 @@ fn lk<T>(v: T) -> sync::Mutex<T> {
 /// A sync run before a root is logged (see `DictMetadataStore::set_pre_root_sync`).
 pub type PreRootSync = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
+/// Why the write log cannot give back the requests since the last commit
+/// at the next mount (see [`DictMetadataStore::sync_for_replay`]).
+#[derive(Debug)]
+pub enum NoReplay {
+    /// No write log is set (a store of a test or of an embedder).
+    NoLog,
+    /// The write log keeps no request records (`--wal-strategy no-wal`).
+    NoRequests,
+    /// A write of the write log failed: an earlier append (the log has a
+    /// hole until the next commit) or this sync.
+    Failed(WalError),
+}
+
+impl std::fmt::Display for NoReplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoReplay::NoLog => f.write_str("the mount has no write log"),
+            NoReplay::NoRequests => f.write_str("the mount keeps no write log of its requests (--wal-strategy no-wal)"),
+            NoReplay::Failed(e) => write!(f, "the write log is not complete ({e})"),
+        }
+    }
+}
+
 pub struct DictMetadataStore {
     /// Node store — used for all put_node/get_node calls.
     io: Arc<Mutex<StoreIo>>,
@@ -363,6 +386,14 @@ pub struct DictMetadataStore {
     /// before its cut (#108).
     wal_fail_seq: AtomicU64,
     wal_fail_cleared: AtomicU64,
+    /// Test hook: the next `log_append` fails, as a failed append of the
+    /// write log does (`test_fail_next_log_append`).
+    fail_next_append: AtomicBool,
+    /// Test hook: the next `fail_reads_left` reads of inode `fail_reads_ino`
+    /// fail with an I/O error, as a failed read of the inode tree does
+    /// (`test_fail_inode_reads`). 0: no inode.
+    fail_reads_ino: AtomicU64,
+    fail_reads_left: AtomicU64,
     /// One commit at a time (see `PreparedCommit`). Lock order: the commit
     /// gate of the file system, then this. The cut runs with this lock held
     /// and takes the file system's own locks (cells, short maps), so it has
@@ -475,6 +506,9 @@ impl DictMetadataStore {
             wal: lk(None).timed(Site::Wal, &clock),
             wal_fail_seq: AtomicU64::new(0),
             wal_fail_cleared: AtomicU64::new(0),
+            fail_next_append: AtomicBool::new(false),
+            fail_reads_ino: AtomicU64::new(0),
+            fail_reads_left: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(None),
@@ -544,6 +578,18 @@ impl DictMetadataStore {
         Ok(())
     }
 
+    /// Write out and sync the write log for a replay at the next mount, and
+    /// say whether that replay can give back the requests since the last
+    /// commit (#846). An `Err` says why not; then only a commit keeps them.
+    pub fn sync_for_replay(&self) -> Result<(), NoReplay> {
+        match self.wal_handle() {
+            Some(w) if w.records_ops() => {}
+            Some(_) => return Err(NoReplay::NoRequests),
+            None => return Err(NoReplay::NoLog),
+        }
+        self.flush_wal().map_err(NoReplay::Failed)
+    }
+
     /// Flush remaining mutations and shut down the WAL cleanly.
     ///
     /// Should be called before dropping the store (e.g., in `destroy()`).
@@ -601,7 +647,12 @@ impl DictMetadataStore {
     /// the next commit).
     pub fn log_append(&self, bytes: Vec<u8>) -> Option<Lsn> {
         let w = self.wal_handle()?;
-        match w.append(&WalEntry::Op { bytes }) {
+        let got = if self.fail_next_append.load(Ordering::Relaxed) && self.fail_next_append.swap(false, Ordering::SeqCst) {
+            Err(WalError::Io(std::io::Error::other("a failed append (test hook)")))
+        } else {
+            w.append(&WalEntry::Op { bytes })
+        };
+        match got {
             Ok(lsn) => Some(lsn),
             Err(e) => {
                 self.note_wal_failure(&e);
@@ -852,6 +903,11 @@ impl DictMetadataStore {
 
     /// Current metadata of `ino`: the overlay, else the inode tree.
     fn load_meta(&self, ino: InodeId) -> Result<InodeMeta, MetaError> {
+        if self.fail_reads_ino.load(Ordering::Relaxed) == ino
+            && take_one(&self.fail_reads_left)
+        {
+            return Err(MetaError::Io(std::io::Error::other("a failed read of the inode tree (test hook)")));
+        }
         checked_inode(ino, self.inodes.read(&self.trees, &ino)?)?.ok_or(MetaError::NotFound(ino))
     }
 
@@ -1025,6 +1081,23 @@ impl DictMetadataStore {
     #[doc(hidden)]
     pub fn test_fail_next_commit_at(&self, at: CommitFault) {
         self.commit_fault.store(at as u8, Ordering::SeqCst);
+    }
+
+    /// Make the next `log_append` fail, as a failed append of the write log
+    /// does: the record is not in the log, and every `flush_wal` fails until
+    /// the next commit.
+    #[doc(hidden)]
+    pub fn test_fail_next_log_append(&self) {
+        self.fail_next_append.store(true, Ordering::SeqCst);
+    }
+
+    /// Make the next `n` reads of inode `ino` fail with an I/O error, as a
+    /// failed read of the inode tree in the store does (a node read that
+    /// fails for a short time). Then the reads work again.
+    #[doc(hidden)]
+    pub fn test_fail_inode_reads(&self, ino: InodeId, n: u64) {
+        self.fail_reads_left.store(n, Ordering::SeqCst);
+        self.fail_reads_ino.store(ino, Ordering::SeqCst);
     }
 
     /// Flush a map tree on the hot path at `n` dirty entries instead of
@@ -2192,6 +2265,9 @@ impl DictMetadataStore {
             wal: lk(None).timed(Site::Wal, &clock),
             wal_fail_seq: AtomicU64::new(0),
             wal_fail_cleared: AtomicU64::new(0),
+            fail_next_append: AtomicBool::new(false),
+            fail_reads_ino: AtomicU64::new(0),
+            fail_reads_left: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(Some(*root)),
@@ -2221,6 +2297,20 @@ fn parse_key(bytes: &[u8]) -> ObjectKey {
 
 
 // ─── tests ────────────────────────────────────────────────────────────────────
+
+/// Takes one from `left` if it is above zero, with no lock. (`fetch_update`
+/// is deprecated on the pinned toolchain, and `try_update` is not on older
+/// toolchains, so this is a plain compare-exchange loop.)
+fn take_one(left: &AtomicU64) -> bool {
+    let mut n = left.load(Ordering::SeqCst);
+    while n > 0 {
+        match left.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => n = now,
+        }
+    }
+    false
+}
 
 #[cfg(test)]
 mod tests {
@@ -2337,6 +2427,41 @@ mod tests {
         let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
         let store = DictMetadataStore::new(io);
         (dir, store)
+    }
+
+    /// A store on the branch of a new store in `dir`, with the write log
+    /// `config` on the journal of the branch.
+    fn store_with_log(dir: &TempDir, config: crate::wal::WalConfig) -> DictMetadataStore {
+        let (io, log) = StoreIo::open_on_branch(dir.path()).unwrap();
+        let mut store = DictMetadataStore::new(Arc::new(Mutex::new(io)));
+        store.set_wal(crate::wal::create_wal(config, log).unwrap());
+        store
+    }
+
+    /// #846 (CR-01 and WR-01 of its review): `sync_for_replay` says whether
+    /// the write log can give back the requests since the last commit at the
+    /// next mount. No: with no write log, with `no-wal` (it keeps no request
+    /// records), and after a failed append (the log has a hole) until the
+    /// next commit. Yes: with a log that keeps the requests.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+    fn sync_for_replay_says_when_the_log_can_give_the_requests_back() {
+        let (_d, store) = make_store();
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::NoLog)), "no write log");
+        let dir = TempDir::new().unwrap();
+        let store = store_with_log(&dir, crate::wal::WalConfig::NoWal);
+        store.log_op(b"dropped".to_vec());
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::NoRequests)), "no-wal");
+        let dir = TempDir::new().unwrap();
+        let store = store_with_log(&dir, crate::wal::WalConfig::PerOp);
+        store.log_op(b"kept".to_vec());
+        assert!(store.sync_for_replay().is_ok(), "a per-op log keeps the requests");
+        store.test_fail_next_log_append();
+        store.log_op(b"lost".to_vec());
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::Failed(_))), "a failed append: the log has a hole");
+        assert!(matches!(store.sync_for_replay(), Err(NoReplay::Failed(_))), "the hole stays until the next commit");
+        store.commit().unwrap();
+        assert!(store.sync_for_replay().is_ok(), "the commit is the way back");
     }
 
     #[test]

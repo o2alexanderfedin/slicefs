@@ -117,10 +117,28 @@ continues:
    applied, so the log is closed.
 4. Print the `Replayed` line on stdout, then read the branch again.
 
-A record that does not apply stops the mount with an error that names its
-place: `write log record <n>`. Thus no record is lost without an error.
+A record that does not apply stops the mount with an error. The error
+names the place of the record, its kind, the errno and the record:
+`write log record <n> (<kind>) did not replay: errno <e>: <record>`. The
+record names the inode. For a write, the error shows the length of the
+bytes, not the bytes. Thus no record is lost without an error.
+
+A write, a truncate, a setattr or an xattr change of an inode that is gone
+(the replay reclaimed it) is a skipped record, not an error. Only an inode
+that is not there (`MetaError::NotFound`, errno `ENOENT`) is gone. A read
+error of the inode in the store (errno `EIO`) does not show that the inode
+is gone, so it stops the mount. A truncate of an inode that is there can
+also fail: its open with `O_TRUNC` puts the empty manifest page, and the
+store can be busy. Such a truncate does not apply, and it stops the mount
+too ([#847](https://github.com/o2alexanderfedin/slicefs/issues/847)). Before v2.9.2, the replay skipped such a record, and the
+commit after the replay covered the log. Thus the data of the record was
+lost.
+
 After a replay or commit error, the journal stays as it was, for the next
-start.
+start. The lease of the branch also stays in the store, as after a crash
+([#849](https://github.com/o2alexanderfedin/slicefs/issues/849)). The error of the mount start says this. If the error does not
+clear up, each later mount stops at the same record. No command can mount
+such a branch for writes now ([#848](https://github.com/o2alexanderfedin/slicefs/issues/848)).
 
 A store that this release can only read (the store header has a
 ro_compat flag, a read-only compatibility flag, that this release does not
@@ -238,6 +256,47 @@ Each commit of a mount writes the line
 `[commit-cut] finish_ms=<ms> commit=<hash> parent=<hash>` to stderr. The
 commit timer commits every 30 s by default (`--commit-interval`), and the
 unmount makes a final commit.
+
+Before the unmount stores the first open file, it writes out the log and
+syncs it. On a busy store, the store of a file can wait one slot wait
+(`Tuning::slot_wait`, 10 s in a mount). Thus a stop that kills the process
+in that wait keeps the records of a buffered log (`flush-on-fsync`,
+`periodic`).
+
+The unmount can fail to store the bytes of an open file. For example, the
+store is busy: all upload slots stay busy for the slot wait. The result
+depends on the log ([#846](https://github.com/o2alexanderfedin/slicefs/issues/846)):
+
+| Log | What the unmount does | What stays |
+|---|---|---|
+| `per-op`, `flush-on-fsync` or `periodic`, and no append of the log failed | It makes no final commit. That commit would cover the records of the file, but the bytes of the file are in no commit. It writes out the log, syncs it, and stops at the first file that fails. | All changes since the last commit. The next mount replays the log. The other open files also wait for that replay: each more store of a file can wait one more slot wait and gives nothing. |
+| `no-wal` (the log keeps no request records), or an earlier append of the log failed (the log has a hole until the next commit) | It stores the other open files, then makes the final commit of all that is stored. Only a commit can keep the changes. | All changes, except the bytes of the files that were not stored. Those bytes are lost. A read of such a file can fail with an I/O error (errno 5). |
+
+In both cases the mount exits with code 1. The error names the inode and
+the errno of each file that was not stored, and it says what stays. It
+says that the next mount replays the log only when this is true. To find
+the file of an inode, use `find <mount point> -inum <inode>`. Before
+v2.9.2, the unmount made the final commit in all cases. That commit
+covered the log, so the bytes of the file were lost, and the mount exited
+with code 0.
+
+When the log stays for the next mount (the first row, or a final commit
+that fails), the lease of the branch also stays in the store, as after a
+crash ([#849](https://github.com/o2alexanderfedin/slicefs/issues/849)). The next mount on this machine with the same journal folder
+proves that the old writer is dead. Thus it takes the branch at once and
+replays the log. A mount with another journal folder (another machine, or
+another `--local-dir`) waits until the lease expires, or it needs
+`--force-takeover`. The lease is a fence. If such a mount takes the branch
+and commits first, the next mount on this machine does not replay the log
+on the new head: the last writer of the branch is not in the journal, so
+the open sets the journal aside. Then the changes in the log are not on the
+branch, and no command puts them back. Before v2.9.2, the unmount gave the
+lease back, so another writer could take the branch at once. The fence is
+the same as after a crash: `slicefs gc` on this machine with the same
+journal folder proves that the writer is dead and ends the lease (it does
+not replay the log). After that, another writer can take the branch at
+once. A lease that is not proved dead ends after `expire`. Then the other
+writer takes the branch.
 
 ## Overlays
 

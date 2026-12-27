@@ -1,0 +1,169 @@
+# v2.9.2 backport of #846, #847, #849: red run on v2.9.1 (2026-12-27)
+#
+# Base: origin/main 162ae3da (v2.9.1), branch hotfix/v2.9.2-unmount-data-loss.
+# The red build is v2.9.1 plus:
+#   - the test hooks of the first commit (no change of behavior when they are not set):
+#     DictMetadataStore::test_fail_next_log_append, ::test_fail_inode_reads,
+#     the test_fail_steps check in the locked rebase step of the destroy work;
+#   - the pack read fault of the ReplayHook of the mount tests (test code);
+#   - inert stubs that give what v2.9.1 does, so that the same test code
+#     compiles before and after the fix (removed before the fix, never committed):
+#       SliceFsFilesystem::final_failure() -> None   (v2.9.1 keeps no failure text)
+#       filesystem::LEASE_STAYS                       (a text; v2.9.1 never prints it)
+#       ChunkStore::keep_lease_at_drop(_) does nothing (v2.9.1: the drop always gives the lease back)
+#   - all new tests. The test code is the same in the red run and in the green run.
+# One test has no red run: metadata store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back
+# is a test of a new function (DictMetadataStore::sync_for_replay); v2.9.1 has no such
+# function. The rule that it guards shows red below at the unit, integration and e2e levels
+# (CR-01, WR-01), and the mutation log kills its removal.
+#
+# Commands (CARGO_TARGET_DIR = the build folder of the worktree; each one alone):
+#   cargo test -p chunk-store --lib -- engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop
+#   cargo test -p slicefs --lib -- <the filesystem, oplog, mount and join tests named below>
+#   cargo test -p slicefs-cli --test store_busy_tests -- <the tests named below>
+#   cargo test -p slicefs-cli --test temp_branch_tests -- a_failed_final_commit a_start_whose
+# Result: every new or changed test fails on v2.9.1 (42 tests: chunk-store 1, slicefs lib 27, slicefs-cli 14; 0 passed); the lines below are
+# the first failed assert of each test and the line that the test prints.
+# All waits are on a ManualClock. The busy store: two helper uploads park in a held disk
+# (both upload slots), the open packs are at their object cap, and a put gives up after
+# Tuning::slot_wait (v2.9.1 has slot_wait, not the slot_stall of develop). A tracked thread
+# frees the disk half a slot wait after the first give-up and waits, in its pass, until both
+# helpers ended, so a later put finds a free slot before the clock moves on.
+
+## #846: the unmount stores an open file, the store is busy, and the final commit covers the log
+### e2e (slicefs mount::tests, the FUSE destroy callback MountedFs::destroy, then Started::stop, then the next mount)
+e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back: FAILED
+  [FUSE] content store error: chunk store I/O: the chunk store waited 7 s for a free upload slot of a pack
+  [FUSE] destroy: could not write open file ino=3: errno 5
+  [FUSE] destroy: EXIT — commit_ok=true
+  busy destroy: committed=true took=11s; report=StopReport { temp: None, final_commit_failed: false }; lease after the stop None; next mount: open.bin: read open.bin: errno 5; other.bin: 262144 bytes, equal=true
+  panicked: the final commit was made after a store of an open file failed: it covers the write log of the file
+e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy: FAILED
+  busy release + busy destroy: release=Some(Error(5)) committed=true took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: 262144 bytes, equal=false, patch kept=false
+  panicked: the final commit was made after a store of an open file failed: it covers the fsync'd bytes in the write log
+e2e_a_busy_destroy_writes_out_a_buffered_write_log (flush-on-fsync): FAILED
+  busy destroy, flush-on-fsync: committed=true took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: read buffered.bin: errno 5
+  panicked: the final commit was made after a store of an open file failed
+e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits (IN-01, flush-on-fsync): FAILED
+  busy destroy, flush-on-fsync: records in the journal in the wait of the store: 0; committed=true took=11s
+  panicked: the journal must hold the create and the write before the store of the open file waits: 0 records
+e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file (CR-01, no-wal): FAILED
+  busy destroy, no-wal: committed=true took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: kept.bin: 262144 bytes, equal=true; open.bin: read open.bin: errno 5
+  panicked: the stop must report the bytes that were not stored (exit code 1): StopReport { temp: None, final_commit_failed: false }
+  (v2.9.1 loses the bytes of open.bin with no error and exit code 0)
+e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file (WR-01): FAILED
+  busy destroy, failed log: committed=true took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: hole.bin: 262144 bytes, equal=true
+  panicked: the stop must report the bytes that were not stored (exit code 1): StopReport { temp: None, final_commit_failed: false }
+### integration (slicefs-cli store_busy_tests: MemShared held disk, SliceFsFilesystem::shutdown)
+a_busy_finalize_at_destroy_makes_no_final_commit: FAILED
+  busy destroy: committed=true took=1.5s head moved=true failure=None
+  panicked: the final commit was made after the store of an open file failed: it covers the write log of the file
+a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest (CR-01): FAILED
+  busy destroy, no write log: committed=true took=1.5s head moved=true failure=None
+  panicked: a file whose bytes were not stored must fail the unmount
+a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored (WR-01): FAILED
+  busy destroy, failed log append: committed=true took=1.5s head moved=true failure=None
+  panicked: a file whose bytes were not stored must fail the unmount
+a_busy_destroy_syncs_the_write_log_before_the_finalize_waits (IN-01): FAILED
+  busy destroy, early sync: committed=true start 2s took=1.5s; the clock at each sync: []
+  panicked: the first sync of the destroy work must come before the store of the open file waits for a slot: []
+### unit (slicefs filesystem::tests, a failed rebase step of the destroy work through test_fail_steps)
+a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty: FAILED
+  panicked: a destroy whose finalize failed must not report a commit
+with_no_write_log_a_failed_finalize_at_destroy_commits_the_rest_and_names_the_file (CR-01): FAILED
+  no write log, failed finalize: test_destroy=true head moved=true failure=None
+  panicked: a destroy whose finalize failed must report the loss
+after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored (WR-01): FAILED
+  failed log append, failed finalize: test_destroy=true head moved=true failure=None
+  panicked: a destroy whose finalize failed must report the loss
+the_destroy_work_syncs_the_write_log_before_the_first_finalize (IN-01): FAILED
+  early sync: test_destroy=true; syncs saw put counts []; puts 11 -> 17
+  panicked: the first sync of the destroy work must come before the puts of the finalize: syncs saw [], puts 11 -> 17
+### the no-wal text (slicefs-cli temp_branch_tests, CR-01): v2.9.1 promises a replay of a log that no-wal does not keep
+a_failed_final_commit_keeps_the_temp_branch: FAILED
+a_failed_final_commit_fails_the_mount: FAILED
+  panicked: the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left
+
+## #847: the replay drops a truncate (busy store) or a record whose inode read fails (store read error)
+### e2e (slicefs mount::tests, the full mount start, then a later start)
+a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content: FAILED
+  recovery with a busy truncate: Ok("Replayed 1 request(s) from the write log of the branch b (1 skipped)."); it ran 1.5s of the clock; next start: 65536 bytes, equal=false
+  panicked: t.bin must hold the 3000 new bytes after the truncate: 65536 bytes, equal=false
+a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content (CR-02): FAILED
+  read error in a replayed truncate: first=Ok(()) reads_failed=1; next start: 65536 bytes, equal=false
+a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes (WR-03): FAILED
+  read error in a replayed write: first=Ok(()) reads_failed=1; next start: 65536 bytes, equal=false
+a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it (WR-03): FAILED
+  read error in a replayed setattr: first=Ok(()) reads_failed=1; next start mode: Ok(Some(420))
+  panicked: a later start must see the new mode (left: Some(420) = 0o644, right: Some(384) = 0o600)
+### integration (slicefs-cli store_busy_tests)
+a_busy_truncate_in_a_replay_fails_the_replay: FAILED
+  busy truncate in a replay: replay=Ok(ReplayStats { applied: 1, skipped: 1, last: None }) took=1.5s size=Ok(1048576)
+a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay (CR-02): FAILED
+  read error in a truncate: first=Ok(ReplayStats { applied: 2, skipped: 1, last: None }) failed_reads=1 next: Ok(65536)
+a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay (WR-03): FAILED
+  read error in a write: first=Ok(ReplayStats { applied: 1, skipped: 1, last: None }) failed_reads=1 next: new bytes=Ok(false)
+a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay (WR-03): FAILED
+  read error in a setattr: first=Ok(ReplayStats { applied: 0, skipped: 1, last: None }) failed_reads=1 next mode=Ok(420)
+### unit (slicefs oplog::tests)
+a_truncate_that_does_not_apply_is_an_error: FAILED
+  panicked: called `Result::unwrap_err()` on an `Ok` value: ReplayStats { applied: 0, skipped: 1, last: None }
+a_truncate_whose_inode_read_fails_is_an_error (CR-02): FAILED
+  panicked: a truncate whose inode read failed must fail the replay: ReplayStats { applied: 0, skipped: 1, last: None }
+a_write_whose_inode_read_fails_is_an_error (WR-03): FAILED
+  panicked: a write whose inode read failed must fail the replay: ReplayStats { applied: 0, skipped: 1, last: None }
+a_setattr_whose_inode_read_fails_is_an_error (WR-03): FAILED
+  panicked: setattr: ReplayStats { applied: 0, skipped: 1, last: None }
+(The first red run of the truncate and write tests failed on the rig assert "the reads work
+again" first: v2.9.1 reads the inode once, so one of the two failed reads of the hook was
+left. The replay result is now checked first; the red above is from that run.)
+
+## #849: an unmount or a start that leaves the write log gives the lease of the branch back
+### e2e (slicefs mount::tests)
+after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease: FAILED
+  #849, another writer first: lease after the failed unmount: None; the other writer waited 0ns and committed=true;
+  next mount here: a.bin Err("lookup a.bin failed"), b.bin Ok(true), set-aside lines ["the write log of branch b was set aside at <tmp>/store/local/b.aside-1: another machine wrote the branch since; the records are not replayed"]
+  panicked: an unmount that leaves a write log must keep the lease of the branch
+  (the loss: a.bin, acknowledged before the failed final commit, is not on the branch, and no command puts the set-aside journal back)
+after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays: FAILED
+  #849, this machine first: lease after the failed unmount None; the next mount waited 0ns; a.bin Ok(true); lease after a clean unmount None
+  panicked: an unmount that leaves a write log must keep the lease of the branch
+a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays: FAILED
+  a start whose commit after the replay fails: Err("commit after replay failed: corrupted data: commit: object sync failed: chunk store I/O: packs.write: Io: the hook of the test fails this write"); hook fired 1; lease None; next start after 0ns: user.ok Ok(Some([1]))
+  panicked: a start whose commit after the replay failed must keep the lease of the branch
+a_failed_start_renews_nothing (a lease assert added): FAILED
+  panicked: a start whose replay failed must keep the lease of the branch
+e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back (lease assert): see #846 above (lease after the stop None)
+### integration (slicefs-cli temp_branch_tests; mount::tests for recover_pending alone)
+a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays: FAILED
+  panicked: the lease of the branch must stay after a failed final commit that left the write log
+a_start_whose_replay_fails_keeps_the_lease: FAILED
+  panicked: a start whose replay failed must keep the lease of the branch: write log replay failed: write log record 0 (link) did not replay: Link { ino: 1, newparent: 999999, newname: "x" }
+a_start_whose_commit_after_the_replay_fails_keeps_the_lease: FAILED
+  panicked: a start whose commit after the replay failed must keep the lease of the branch: commit after replay failed: corrupted data: commit: object sync failed: chunk store I/O: packs.write: Io: the hook of the test fails this write
+a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front: FAILED
+  a recovery with a bad record=true: Err("write log replay failed: write log record 0 (link) did not replay: Link { ino: 1, newparent: 999999, newname: \"x\" }"); lease after the drop None
+a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front: FAILED
+  a failed commit after a replay: Err("commit after replay failed: ..."); the hook fired 1; head moved=false; lease None
+mount::join_tests::a_joined_root_whose_final_commit_fails_ends_with_the_error: FAILED (the text has no words about the lease)
+### unit
+chunk-store engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop: FAILED
+  panicked: a front that keeps its lease leaves it in the store at the drop
+slicefs filesystem::tests::a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch: FAILED
+  destroy ends (end, committed, lease kept, failure): [(Clean, true, false, None), (CommitFails, false, false, None), (FinalizeFails, true, false, None), (HoleInTheLog, true, false, None)]
+  panicked: CommitFails: the lease stays only when the write log stays for the next mount
+### tests of details of the fix (red on v2.9.1 only through #846)
+filesystem::tests::a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back: FAILED ("the first destroy leaves the write log")
+store_busy_tests::a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back: FAILED ("the first shutdown leaves the write log")
+  These guard the reset of the keep of the lease at the start of the destroy work. On
+  v2.9.1 the first destroy commits, so the case does not come up; the mutation log kills
+  the removal of the reset.
+
+## Rig notes
+- The first red run of the mount rigs freed the disk with no wait for the helpers. Then the
+  clock could move past the deadline of a put while the uploads of the helpers ended in real
+  time. Two v2.9.1 runs showed it: the final commit of the WR-01 e2e test gave up at 14.1 s,
+  and the release at the end of the busy-truncate replay gave up at 2 s (so the truncate loss
+  did not show, and the fsync'd overlay test passed on v2.9.1). The free thread now waits, in
+  its tracked pass, until both helpers ended (as with_slow_disk of store_busy_tests does since
+  #588). All runs above are with that rig; the reds are the same in each run.
