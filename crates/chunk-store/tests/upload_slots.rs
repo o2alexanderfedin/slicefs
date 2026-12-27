@@ -12,7 +12,7 @@
 
 use chunk_store::file::{FileReader, FileWriter};
 use chunk_store::{ChunkProfile, ChunkStore, Error, ObjectId, Options};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
@@ -30,6 +30,9 @@ const ROUNDS: u32 = 10;
 const EVENT: Duration = Duration::from_secs(20);
 /// The real time after which the watchdog of a test aborts the process.
 const DOG: Duration = Duration::from_secs(300);
+/// The most real time that a late return of the turnstile waits for a move
+/// of the clock (see [`Turnstile::return_late`]).
+const LATE_BOUND: Duration = Duration::from_millis(200);
 /// The size of an object of the rig (a pack of one object).
 const OBJECT: usize = 1500;
 const MIB: usize = 1 << 20;
@@ -155,11 +158,13 @@ struct Turnstile {
     m: Arc<MemShared>,
     st: Mutex<Gate>,
     cv: Condvar,
+    /// With a clock and a time: see [`Turnstile::return_late`].
+    late: Mutex<Option<(Arc<ManualClock>, Duration)>>,
 }
 
 impl Turnstile {
     fn new(m: &Arc<MemShared>) -> Arc<Turnstile> {
-        Arc::new(Turnstile { m: m.clone(), st: Mutex::new(Gate::default()), cv: Condvar::new() })
+        Arc::new(Turnstile { m: m.clone(), st: Mutex::new(Gate::default()), cv: Condvar::new(), late: Mutex::new(None) })
     }
 
     fn lock(&self) -> MutexGuard<'_, Gate> {
@@ -201,6 +206,15 @@ impl Turnstile {
         self.lock().fail = on;
     }
 
+    /// From now on, a held write that ended returns to the engine only after
+    /// `clock` moved by `by` (or after `LATE_BOUND` of real time): the gap
+    /// between the end of the write in the backend and the end of the upload
+    /// in the engine is then long. A test that steps the clock in that gap
+    /// skips an upload end for a waiter of a slot.
+    fn return_late(&self, clock: Arc<ManualClock>, by: Duration) {
+        *self.late.lock().unwrap_or_else(PoisonError::into_inner) = Some((clock, by));
+    }
+
     /// Ends the hold: each held write goes on, and no later write is held.
     fn open(&self) {
         let mut g = self.lock();
@@ -238,6 +252,14 @@ impl SharedPacks for Turnstile {
         let r = self.m.write(name, data);
         self.lock().ended += 1;
         self.cv.notify_all();
+        let late = self.late.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some((clock, by)) = late {
+            let (t, end) = (clock.now(), Instant::now() + LATE_BOUND);
+            while clock.now() < t + by && Instant::now() < end {
+                // real time: event poll: a move of the test clock, bounded by LATE_BOUND (a late return of a held write to the engine)
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
         r
     }
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
@@ -417,6 +439,19 @@ impl Fronts {
             assert_eq!(&self.a.read(&storage_engine::object_id(d)).unwrap(), d);
         }
     }
+}
+
+/// Ends one held upload of `gate` and returns when the engine has counted
+/// the end of that upload (`Store::progress` moved), not only when its write
+/// in the backend ended: a waiter of a slot sees the count, and the engine
+/// adds to it after the backend returns (on the upload thread, off the
+/// clock). A test that steps the clock after the end in the backend and
+/// before the count let a writer see no upload end for two rounds (118 s)
+/// and give the busy error of the stall (CI of PR #850, under coverage).
+fn end_one_upload(gate: &Turnstile, progress: &AtomicU64) {
+    let before = progress.load(Ordering::Acquire);
+    gate.release_one();
+    until_within(EVENT, &|| "the engine did not count the end of the released upload".to_string(), || progress.load(Ordering::Acquire) != before);
 }
 
 impl Drop for Fronts {
@@ -617,8 +652,32 @@ fn sc2_a_failed_close_does_not_leave_the_front_closing() {
 #[test]
 fn eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s() {
     let _dog = watchdog("eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s", DOG);
+    eight_file_writers(false);
+}
+
+/// The test above with a backend that returns each held write to the engine
+/// late (after the clock moved two rounds, see [`Turnstile::return_late`]): the gap in
+/// which the end of an upload is in the backend but not yet in the count of
+/// the engine is long. The rig steps the clock only after the engine counted
+/// the end ([`end_one_upload`]), so every writer still stores its file. With
+/// a step after the end in the backend only, a writer gave the busy error of
+/// the stall (as in the CI of PR #850 under coverage, where that gap was
+/// slow by itself).
+#[test]
+fn eight_file_writers_store_all_also_when_the_backend_returns_late() {
+    let _dog = watchdog("eight_file_writers_store_all_also_when_the_backend_returns_late", DOG);
+    eight_file_writers(true);
+}
+
+/// The body of the two tests above; `late`: [`Turnstile::return_late`].
+fn eight_file_writers(late: bool) {
     let profile = ChunkProfile::new(MIB as u32, 2 * MIB as u32, 4 * MIB as u32).unwrap();
     let r = Fronts::new(Tuning { large_seals_in_flight: Some(2), ..Tuning::default() }, profile);
+    if late {
+        // Two rounds: a writer that waits for a slot then sees no upload end
+        // for more than the stall limit when the clock moves in the gap.
+        r.gate.return_late(r.manual.clone(), 2 * ROUND);
+    }
     let (writers, total, piece) = (8u64, 8 * MIB, MIB);
     r.gate.hold_next(usize::MAX / 2);
     // The writers that ended, with Ok or with an error.
@@ -641,7 +700,7 @@ fn eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s() {
     let start = r.manual.now();
     // One held upload ends at each step of the clock while a writer is not
     // done. When a writer waits for a slot, both large uploads are held.
-    let (gate, left) = (r.gate.clone(), ended.clone());
+    let (gate, left, progress) = (r.gate.clone(), ended.clone(), r.s.progress.clone());
     let all = writers as usize;
     let rounds = 10_000;
     let ends = r.script("the upload ends", start, ROUND, rounds, move |_| {
@@ -650,7 +709,7 @@ fn eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s() {
         });
         let more = left.load(Ordering::SeqCst) < all;
         if more {
-            gate.release_one();
+            end_one_upload(&gate, &progress);
         }
         more
     });
@@ -695,4 +754,28 @@ fn eight_file_writers_with_big_chunks_store_all_while_uploads_end_every_59_s() {
     }
     assert!(steps > 0, "no writer waited for a slot on the clock: the test did not run the case");
     assert!(used >= ROUND, "the writers did not wait for an upload end: {used:?}");
+}
+
+/// The rig step [`end_one_upload`] returns only when the engine has counted
+/// the end of the released upload (`Store::progress` moved), also when the
+/// backend returns the write to the engine late. A step that returned at the
+/// end of the write in the backend let the test move the clock before the
+/// count (CI of PR #850).
+#[test]
+fn ending_one_held_upload_waits_until_the_engine_counted_it() {
+    let _dog = watchdog("ending_one_held_upload_waits_until_the_engine_counted_it", DOG);
+    let r = Fronts::case1();
+    r.gate.return_late(r.manual.clone(), ROUND);
+    r.gate.hold_next(1);
+    let first = noise(60, OBJECT);
+    let putter = r.spawn_puts("held-1", vec![first.clone(), noise(61, OBJECT)]);
+    r.gate.wait_held(1);
+    let before = r.s.progress.load(Ordering::Acquire);
+    end_one_upload(&r.gate, &r.s.progress);
+    let after = r.s.progress.load(Ordering::Acquire);
+    for got in putter.join().unwrap() {
+        got.unwrap();
+    }
+    assert!(after > before, "the step returned before the engine counted the end of the upload ({before} -> {after})");
+    assert_eq!(r.a.read(&storage_engine::object_id(&first)).unwrap(), first);
 }
