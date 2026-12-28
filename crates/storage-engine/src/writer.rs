@@ -1492,12 +1492,21 @@ impl Writer {
         let mut ids: Vec<_> = ranges[..mid].iter().map(|r| hasher.id(&block[r.clone()])).collect();
         ids.extend(hash.take().0);
         let mut misses = Vec::new();
-        for (i, id) in ids.iter().enumerate() {
+        let mut order: Vec<_> = (0..ids.len()).collect();
+        // A batch already in hand can share index shards and cached pages.
+        // Never wait for a future request to enlarge it. Only the advisory
+        // lookups are reordered; protected hits still pass State::hit and
+        // the misses are accepted into packs in original stream order.
+        if self.store_index().is_some() {
+            order.sort_unstable_by_key(|&i| ids[i]);
+        }
+        for i in order {
             self.check_upload_error()?;
-            if !self.state().hit(id, false)? && !self.map_hit(id, false)? {
+            if !self.state().hit(&ids[i], false)? && !self.map_hit(&ids[i], false)? {
                 misses.push(i);
             }
         }
+        misses.sort_unstable();
         let level = self.store.t.zstd_level;
         if !misses.is_empty() && !zstd::compression_level_range().contains(&level) {
             return Err(bad("the zstd level is out of range"));

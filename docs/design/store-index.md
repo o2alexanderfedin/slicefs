@@ -356,7 +356,8 @@ The pass examines up to 1,000 delta keys, picks 8–16 approximately equal-sized
 runs from a single power-of-two size tier (total serialized input at most
 64 MiB), reads their checked location and dictionary pages, and externally
 sorts the entries using the existing delta log. Like a commit delta, the
-replacement records one candidate per ID. No candidate is a proof of data:
+replacement records one candidate per ID, preferring a candidate not marked
+bad by scrub when the input contains several copies. No candidate is a proof of data:
 writers still check the actual pack table and the lease / GC exclusion rules,
 and a required read miss still refreshes. The replacement is a normal
 format-11 index run and a normal create-once `d-` key, not a new manifest
@@ -372,7 +373,8 @@ unindexed pack; full GC remains the repair path.
 One successful pass replaces K keys with one (K−1 fewer), where 8 ≤ K ≤ 16.
 It needs one bounded LIST, O(K) input reads (one GET per whole small run,
 additional range reads for longer ones), one replacement snapshot PUT and
-one key PUT, K key deletes, and O(1) lease/ownership requests, with additional
+one key PUT, K key deletes, a list of known bad copies (normally empty),
+and O(1) lease/ownership requests, with additional
 heartbeats on long operations. The merge is externally sorted, not a scan
 of all repository packs. Inputs too large for the bound and stores without
 a readable base are left to full GC. This is one maintenance primitive, not
@@ -382,7 +384,9 @@ automatic maintenance, lazy filtered delta pages and a scalable base
 manifest remain follow-up work.
 
 The first lookup now opens the listed deltas with up to `Tuning::parallel`
-concurrent reads. A single unnamed scratch file is reserved before the reads;
+concurrent reads. All handles in one process share a cap of 16 extra
+delta-open helpers; foreground opens always retain their own lane. A single
+unnamed scratch file is reserved before the reads;
 workers write non-overlapping offsets. The read count remains D GETs for D
 small deltas, but the idealized added-RTT contribution falls from D×RTT
 to ceil(D/parallel)×RTT: at D=640, parallel=16, RTT=40 ms that is 25.6 s vs
@@ -401,3 +405,23 @@ and saves up to 65,434 transferred bytes (99.84% of the old 64 KiB range).
 This is a byte-volume optimization, not an RTT reduction. It does not
 introduce payload hashing on the dedup path or batched validation of many
 different packs.
+
+
+### Local delta paging and sorted write batches
+
+After copying a small delta to scratch, the reader needs only a 4 KiB
+initial read from that local file, plus roots if needed. It keeps the same
+checked snapshot pages and page cache. For the small-object copies alone
+the worst old bound of 640 × 64 KiB (40 MiB) falls to 640 × 4 KiB (2.5 MiB);
+roots, page caches, scratch storage and in-flight I/O must be accounted
+separately. Remote ranged fallback deliberately keeps the existing 64 KiB
+initial range to avoid adding a GET. The model is not a measured RSS value.
+
+For the opt-in adaptive chunk batch path (`Writer::put_chunks`), advisory
+checks of IDs already in the batch are now sorted by ID when a store index
+exists. This improves shard/page locality without holding or delaying
+additional calls. The actual per-hit lease protection and pack-table check
+stay in place; misses are sorted back into the original stream order before
+compression and acceptance. This is the bounded first step of the sorted
+read batch proposal in #715; it does not yet coalesce neighbor page ranges
+or parallelize the lookups of distinct shards.

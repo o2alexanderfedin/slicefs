@@ -557,8 +557,8 @@ impl<'a> RunWriter<'a> {
 /// The sizes of the reader of a store index, from [`Tuning`]
 /// ([`IndexCfg::of`]). RAM: at most `open_runs` open runs, each with its
 /// roots and `page_cache` bytes of pages; the deltas with their roots and
-/// `max(delta_cache / deltas, 16 KiB)` bytes of pages each (a delta of at
-/// most 64 KiB is whole in RAM). Local disk: one scratch file for the deltas
+/// `max(delta_cache / deltas, 16 KiB)` bytes of pages each. A delta in the
+/// local scratch retains only the roots and, at most, a 4 KiB whole copy. Local disk: one scratch file for the deltas
 /// (each delta is copied there whole, one GET) and one for the filter pages,
 /// of at most `filter_disk` bytes. So the deltas of a handle hold one open
 /// file in all, and the filters one.
@@ -602,6 +602,29 @@ impl IndexCfg {
 impl Default for IndexCfg {
     fn default() -> Self {
         IndexCfg::of(&Tuning::default())
+    }
+}
+
+/// Additional delta-open workers across all handles in this process. The
+/// demand caller is never admitted through this pool; it can always progress
+/// even when other mounts own every helper slot.
+const DELTA_HELPERS_MAX: usize = 16;
+static DELTA_HELPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct DeltaHelpers(usize);
+
+impl DeltaHelpers {
+    fn claim(want: usize) -> Self {
+        let prior = DELTA_HELPERS.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            Some(used + want.min(DELTA_HELPERS_MAX - used))
+        }).expect("the delta helper reservation always succeeds");
+        Self(want.min(DELTA_HELPERS_MAX - prior))
+    }
+}
+
+impl Drop for DeltaHelpers {
+    fn drop(&mut self) {
+        DELTA_HELPERS.fetch_sub(self.0, Ordering::Relaxed);
     }
 }
 
@@ -1014,6 +1037,7 @@ pub(crate) fn compact_deltas(store: &Store, origin: Origin, beat: &mut dyn FnMut
     if group.is_empty() {
         return Ok(IndexCompaction::default());
     }
+    store.load_bad_copies()?;
     let mut log = DeltaLog::default();
     for &name in &group {
         beat(false)?;
@@ -1046,7 +1070,7 @@ pub(crate) fn compact_deltas(store: &Store, origin: Origin, beat: &mut dyn FnMut
         }
     }
     beat(true)?;
-    let Some(replacement) = log.write(store, origin)? else {
+    let Some(replacement) = log.write_compact(store, origin)? else {
         return Err(corrupt("the compacted index delta is empty"));
     };
     // Fence again after publication. If the collector took over while the
@@ -1131,6 +1155,50 @@ impl DeltaLog {
         };
         write_sorted(store, origin, &sorter.finish()?)
     }
+
+    /// Maintenance can encounter two different copies of an ID written by
+    /// independent writers. Prefer a candidate scrub has not marked bad;
+    /// retain a bad candidate only when no better candidate was supplied.
+    fn write_compact(self, store: &Store, origin: Origin) -> Result<Option<SnapName>> {
+        if self.broken {
+            return Err(Error::Io(std::io::Error::other("a write of the delta compaction log failed")));
+        }
+        let Some(sorter) = self.sorter else {
+            return Ok(None);
+        };
+        let sorted = sorter.finish()?;
+        let mut reader = sorted.reader()?;
+        let mut pending = None;
+        let entries = std::iter::from_fn(|| {
+            let first = match pending.take() {
+                Some(r) => r,
+                None => match reader.next_rec() {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return None,
+                    Err(e) => return Some(Err(e.into())),
+                },
+            };
+            let mut chosen = delta_record(&first);
+            loop {
+                match reader.next_rec() {
+                    Ok(Some(r)) => {
+                        let candidate = delta_record(&r);
+                        if candidate.0 != chosen.0 {
+                            pending = Some(r);
+                            break;
+                        }
+                        if store.bad.has(&chosen.0, &chosen.1.key) && !store.bad.has(&candidate.0, &candidate.1.key) {
+                            chosen = candidate;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Some(Err(e.into())),
+                }
+            }
+            Some(Ok(chosen))
+        });
+        write_delta_from(store, origin, entries)
+    }
 }
 
 /// The delta of the sorted records of a [`DeltaLog`] ([`DeltaLog::write`]).
@@ -1145,23 +1213,29 @@ fn write_sorted(store: &Store, origin: Origin, sorted: &SortedFile<DREC>) -> Res
             Ok(None) => return None,
             Err(e) => return Some(Err(e.into())),
         };
-        let id = ObjectId(r[..ID].try_into().expect("an id"));
+        let (id, pack, loc) = delta_record(&r);
         if last == Some(id) {
             continue;
         }
         last = Some(id);
-        let pack = PackName { key: PackKey(r[ID..ID + PACK_KEY].try_into().expect("a key")), len: u64_be(&r, ID + PACK_KEY, 8) };
-        let at = ID + PACK_KEY + 8;
-        let loc = Loc {
-            pack: 0,
-            off: u64_be(&r, at, 4) as u32,
-            stored: u64_be(&r, at + 4, 4) as u32,
-            raw: u64_be(&r, at + 8, 4) as u32,
-            kind: r[at + 12],
-        };
         return Some(Ok((id, pack, loc)));
     });
     write_delta_from(store, origin, entries)
+}
+
+/// Decodes a fixed-size record of the delta sorter.
+fn delta_record(r: &[u8; DREC]) -> (ObjectId, PackName, Loc) {
+    let id = ObjectId(r[..ID].try_into().expect("an id"));
+    let pack = PackName { key: PackKey(r[ID..ID + PACK_KEY].try_into().expect("a key")), len: u64_be(r, ID + PACK_KEY, 8) };
+    let at = ID + PACK_KEY + 8;
+    let loc = Loc {
+        pack: 0,
+        off: u64_be(r, at, 4) as u32,
+        stored: u64_be(r, at + 4, 4) as u32,
+        raw: u64_be(r, at + 8, 4) as u32,
+        kind: r[at + 12],
+    };
+    (id, pack, loc)
 }
 
 /// The big-endian number of `w` bytes at `at`.
@@ -1355,6 +1429,12 @@ impl StoreIndex {
         runs + deltas
     }
 
+    /// The total retained roots and small-object copies of open deltas
+    /// (not the page caches, scratch disk usage or process RSS).
+    pub fn delta_resident_bytes(&self) -> usize {
+        lock(&self.deltas).as_ref().map_or(0, |d| d.iter().map(|f| f.reader.resident_bytes()).sum())
+    }
+
     /// Looks `id` up in the deltas, and then in the run of its shard. The run
     /// opens at the first lookup, and at most `open_runs` stay open. A run
     /// that is gone or damaged gives [`Probe::Lost`] one time (and is
@@ -1447,6 +1527,7 @@ impl StoreIndex {
             end.map(|_| at)
         }).collect();
         let threads = self.store.t.parallel.max(1).min(self.delta_names.len());
+        let helpers = DeltaHelpers::claim(threads.saturating_sub(1));
         let one = |name: SnapName, at: Option<u64>| {
             match self.open_delta(&scratch, at, name, cache) {
                 Ok(f) if f.reader.role() == ROLE_INDEX_RUN => Ok(Some((f.reader.origin(), name, Arc::new(f)))),
@@ -1457,35 +1538,46 @@ impl StoreIndex {
         };
         let mut open = Vec::with_capacity(self.delta_names.len());
         let mut damaged = 0;
-        // A single flight still owns the initialization. The backend's
-        // parallel tuning bounds the outstanding copies, not the key count.
         let mut accept = |found| {
             match found {
                 Some(f) => open.push(f),
                 None => damaged += 1,
             }
         };
-        if threads == 1 {
+        if helpers.0 == 0 {
             for (&name, &at) in self.delta_names.iter().zip(&offsets) {
                 accept(one(name, at)?);
             }
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|sc| -> Result<()> {
-                let (send, recv) = std::sync::mpsc::sync_channel(threads);
-                for _ in 0..threads {
-                    let (one, next, offsets, send) = (&one, &next, &offsets, send.clone());
-                    sc.spawn(move || loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&name) = self.delta_names.get(i) else { return };
-                        if send.send(one(name, offsets[i])).is_err() {
-                            return;
+            let failed = AtomicBool::new(false);
+            let work = || -> Result<Vec<_>> {
+                let mut found = Vec::new();
+                while !failed.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&name) = self.delta_names.get(i) else { break };
+                    match one(name, offsets[i]) {
+                        Ok(f) => found.push(f),
+                        Err(e) => {
+                            failed.store(true, Ordering::Relaxed);
+                            return Err(e);
                         }
-                    });
+                    }
                 }
-                drop(send);
-                for found in recv {
-                    accept(found?);
+                Ok(found)
+            };
+            // The caller owns one lane; other mounts cannot stall its open.
+            // All helpers are scoped and joined before the handle publishes
+            // the opened deltas or releases their process-wide reservations.
+            std::thread::scope(|sc| -> Result<()> {
+                let jobs: Vec<_> = (0..helpers.0).map(|_| sc.spawn(&work)).collect();
+                for f in work()? {
+                    accept(f);
+                }
+                for job in jobs {
+                    for f in job.join().expect("a delta-open helper panicked")? {
+                        accept(f);
+                    }
                 }
                 Ok(())
             })?;
@@ -1500,14 +1592,19 @@ impl StoreIndex {
     /// Opens one delta: a copy at its reserved offset in the shared scratch
     /// file, or ranged reads of a long one or one whose local copy fails.
     fn open_delta(&self, scratch: &Arc<TempScratch>, at: Option<u64>, name: SnapName, cache: usize) -> Result<SnapFile> {
-        let read: SnapRead = match self.copy_delta(scratch, at, name)? {
+        let copied = self.copy_delta(scratch, at, name)?;
+        let read: SnapRead = match copied {
             Some(base) => {
                 let scratch = Arc::clone(scratch);
                 Box::new(move |off, buf| Ok(scratch.read(DELTAS, base + off, buf)?))
             }
             None => self.ranged(name, Arc::clone(&self.reads.deltas), Arc::clone(&self.reads.delta_bytes)),
         };
-        let reader = SnapshotReader::open_with(read, name.len, self.store.hasher, FIRST_READ)?;
+        let reader = if copied.is_some() {
+            SnapshotReader::open_paged(read, name.len, self.store.hasher, 4096)?
+        } else {
+            SnapshotReader::open_with(read, name.len, self.store.hasher, FIRST_READ)?
+        };
         Ok(SnapFile { reader: reader.with_cache(cache) })
     }
 
@@ -2138,6 +2235,32 @@ mod tests {
         let broken = DeltaLog { sorter: None, broken: true };
         assert!(!broken.is_empty());
         assert!(broken.write(&store, Origin { writer: WriterId(5), num: 3 }).is_err());
+    }
+
+    #[test]
+    fn compacted_delta_prefers_a_copy_not_marked_bad() {
+        let (store, _dir) = store();
+        let id = id(1);
+        let mut log = DeltaLog::default();
+        log.add(&store, pack(1), &[(id, loc(1))]);
+        log.add(&store, pack(2), &[(id, loc(2))]);
+        store.bad.add(id, pack(1).key);
+        let name = log.write_compact(&store, Origin { writer: WriterId(5), num: 1 }).unwrap().unwrap();
+        let f = SnapFile::open(&store, name).unwrap();
+        let (key, _, got) = f.reader.location(&id).unwrap().unwrap();
+        assert_eq!(key.0, pack(2).key.0);
+        assert_eq!(got.off, 2);
+    }
+
+    #[test]
+    fn delta_compaction_group_is_bounded_and_size_tiered() {
+        let make = |n, len| SnapName { key: pack(n).key, len };
+        let group = compact_group((0..32).map(|n| make(n, 1024)));
+        assert_eq!(group.len(), COMPACT_FAN_IN);
+        assert!(compact_group((0..8).map(|n| make(n, (COMPACT_BYTES / COMPACT_MIN as u64) + 1))).is_empty());
+        assert!(compact_group((0..7).map(|n| make(n, 1024))).is_empty());
+        let group = compact_group((0..16).map(|n| make(n, 6 << 20)));
+        assert_eq!(group.len(), 10);
     }
 
     #[test]

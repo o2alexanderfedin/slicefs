@@ -768,7 +768,7 @@ fn compact_index_reduces_fanout_and_keeps_concurrent_delta() {
     let pack = entries[0].1;
     let loc = Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 };
     for (k, id) in ids[..16].iter().enumerate() {
-        write_delta(&s, storage_engine::Origin { writer: WriterId(4), num: k as u64 }, [(*id, pack, loc)]).unwrap();
+        write_delta(&s, storage_engine::snapshot::Origin { writer: WriterId(4), num: k as u64 }, [(*id, pack, loc)]).unwrap();
     }
     let before = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
     assert_eq!(before.deltas(), 16);
@@ -779,7 +779,7 @@ fn compact_index_reduces_fanout_and_keeps_concurrent_delta() {
     let with_hook = faulty(&s, 0, Some(Box::new(move || {
         if once {
             once = false;
-            write_delta(&concurrent, storage_engine::Origin { writer: WriterId(9), num: 1 }, [(new_id, pack, loc)]).unwrap();
+            write_delta(&concurrent, storage_engine::snapshot::Origin { writer: WriterId(9), num: 1 }, [(new_id, pack, loc)]).unwrap();
         }
     })));
     let report = storage_engine::compact_index(&with_hook).unwrap();
@@ -808,7 +808,7 @@ fn compact_index_publication_failure_leaves_all_inputs() {
     let pack = entries[0].1;
     let loc = Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 };
     for (k, id) in ids.iter().enumerate() {
-        write_delta(&s, storage_engine::Origin { writer: WriterId(4), num: k as u64 }, [(*id, pack, loc)]).unwrap();
+        write_delta(&s, storage_engine::snapshot::Origin { writer: WriterId(4), num: k as u64 }, [(*id, pack, loc)]).unwrap();
     }
     let before = delta_keys(&s);
     assert!(storage_engine::compact_index(&faulty(&s, 1, None)).is_err());
@@ -818,6 +818,26 @@ fn compact_index_publication_failure_leaves_all_inputs() {
         assert!(matches!(ix.lookup(id).unwrap(), Probe::Found(p, _) if p == pack));
     }
     assert_eq!(storage_engine::compact_index(&s).unwrap().merged, 16);
+}
+
+/// #729: small delta objects copied to scratch need not keep their entire
+/// contents in RAM. Lookups of every ID stay local after the first GET.
+#[test]
+fn copied_deltas_keep_only_roots_and_cached_pages() {
+    let _dog = watchdog("copied_deltas_keep_only_roots_and_cached_pages", LIMIT);
+    let s = mem_store(Tuning::default());
+    let base = synthetic_index(&s, 0, 10, 10, 1).unwrap();
+    let mut ids = absent(&s, 600);
+    ids.sort_unstable();
+    let loc = Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 };
+    let name = write_delta(&s, storage_engine::snapshot::Origin { writer: WriterId(4), num: 1 }, ids.iter().map(|id| (*id, base[0].1, loc))).unwrap().unwrap();
+    assert!(name.len > 4096 && name.len <= 64 << 10, "delta bytes {}", name.len);
+    let ix = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    for id in &ids {
+        assert!(matches!(ix.lookup(id).unwrap(), Probe::Found(p, _) if p == base[0].1));
+    }
+    assert_eq!(ix.delta_fetches(), 1);
+    assert!(ix.delta_resident_bytes() < 4096, "retained metadata bytes {}", ix.delta_resident_bytes());
 }
 
 /// Gets each of `ids` through `w` and gives the counts of the gets.

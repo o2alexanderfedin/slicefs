@@ -946,11 +946,18 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
     /// longer than 64 KiB; when they are in the first read, the open is one
     /// read. When they are not, a second read gets them.
     pub fn open_with(read: R, len: u64, hasher: &'static dyn ObjectHasher, first: u64) -> Result<Self> {
+        Self::open_paged(read, len, hasher, first.max(FIRST_READ))
+    }
+
+    /// Opens a snapshot already copied to local scratch. A smaller first
+    /// read avoids retaining the entire small object in RAM when its pages
+    /// can be fetched cheaply from the local copy. The same checks apply.
+    pub(crate) fn open_paged(read: R, len: u64, hasher: &'static dyn ObjectHasher, first: u64) -> Result<Self> {
         let bad = || Error::Store(corrupt("snapshot.tail"));
         if len < (HEAD + TAIL) as u64 {
             return Err(bad());
         }
-        let first = len.min(first.max(FIRST_READ));
+        let first = len.min(first.max(TAIL as u64));
         let mut buf = vec![0u8; first as usize];
         read(len - first, &mut buf)?;
         let tail: [u8; TAIL] = buf[buf.len() - TAIL..].try_into().expect("a tail");
@@ -1090,6 +1097,11 @@ impl<R: Fn(u64, &mut [u8]) -> Result<()>> SnapshotReader<R> {
     /// The bytes of the roots, which the reader holds while it is open.
     pub fn root_bytes(&self) -> usize {
         self.roots.len()
+    }
+
+    /// The retained metadata and small-object copy, excluding the page cache.
+    pub(crate) fn resident_bytes(&self) -> usize {
+        self.roots.len() + self.whole.as_ref().map_or(0, Vec::len)
     }
 
     /// The peak of the RAM model of the reader: the roots (and the whole
