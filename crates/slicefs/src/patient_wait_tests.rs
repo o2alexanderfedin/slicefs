@@ -3959,3 +3959,79 @@ fn sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte() {
     assert!(committed, "the unmount commits");
     assert!(content == data, "the unmount stored the bytes of the open file, and a new mount reads them back");
 }
+
+/// A directory handle of the root of `fs` with a resume cursor: a file in
+/// the root, and one listing of the root through the handle.
+fn dir_handle_with_a_cursor(fs: &SliceFsFilesystem) -> u64 {
+    fs.test_create(1, "listed", 0o644, 0, 0, 0).unwrap();
+    let fh = fs.alloc_dir_handle();
+    fs.readdir_handle(1, fh, 0, &mut |_, _, _, _| std::ops::ControlFlow::Continue(())).expect("the listing of the root");
+    assert!(fs.test_has_dir_cursor(fh), "the rig: the listing keeps a resume cursor for the handle");
+    fh
+}
+
+/// A `releasedir_request` of `fh` on its own thread, which the clock does
+/// not track. It sends the result and the time of the clock at the result.
+fn releasedir_waiter(fs: &Arc<SliceFsFilesystem>, fh: u64) -> (Receiver<(Result<(), i32>, Duration)>, JoinHandle<()>) {
+    let (tx, rx) = channel();
+    let fs = Arc::clone(fs);
+    let h = std::thread::spawn(move || {
+        let r = crate::fuse_callbacks::releasedir_request(&fs, fh);
+        tx.send((r, fs.clock().now())).ok();
+    });
+    (rx, h)
+}
+
+/// SC5, D-08, A8: a releasedir whose gate wait ends at the stall limit (no
+/// progress, the gate held exclusive) frees its handle with no gate: the
+/// result is `Ok` at exactly the stall limit, one `gate_deadline` counts,
+/// and the resume cursor of the handle is gone. On the base the gate wait
+/// gives EIO at the limit and the cursor stays (a leak).
+#[test]
+fn sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall() {
+    let rig = rig();
+    let fh = dir_handle_with_a_cursor(&rig.fs);
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let (rx, waiter) = releasedir_waiter(&rig.fs, fh);
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    rig.manual.advance(LIMIT - STEP);
+    let early = rx.try_recv().ok();
+    rig.manual.advance(STEP);
+    let got = rt::within(&rx);
+    let kept = rig.fs.test_has_dir_cursor(fh);
+    let delta = rig.counters();
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    rt::until("the releasedir thread ended", || waiter.is_finished());
+    waiter.join().expect("the releasedir thread ended with no panic");
+    assert_eq!(early, None, "the releasedir gate wait ended one step before the stall limit");
+    assert_eq!(got, Ok((Ok(()), LIMIT)), "the releasedir gives Ok when its gate wait ends at the stall limit {LIMIT:?} (it waited on the clock: {on_clock})");
+    assert!(!kept, "the releasedir frees the cursor of its handle when its gate wait ends");
+    assert_eq!(delta, BusySnapshot { gate_deadline: before.gate_deadline + 1, ..before }, "one gate_deadline, no other count");
+}
+
+/// SC5, D-08, D-24, A8: a stop ends the gate wait of a releasedir at once,
+/// with no clock move and no count, and the releasedir frees its handle
+/// with no gate: `Ok`, and the cursor is gone. On the base the gate wait
+/// gives EIO at the stop and the cursor stays.
+#[test]
+fn sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle() {
+    let rig = rig();
+    let fh = dir_handle_with_a_cursor(&rig.fs);
+    let (go, holder) = hold_gate(&rig);
+    let (rx, waiter) = releasedir_waiter(&rig.fs, fh);
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &rx);
+    let kept = rig.fs.test_has_dir_cursor(fh);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    rt::until("the releasedir thread ended", || waiter.is_finished());
+    waiter.join().expect("the releasedir thread ended with no panic");
+    let (r, at) = s.result();
+    assert_eq!(r, Ok(()), "the releasedir gives Ok at the stop (it waited on the clock: {on_clock})");
+    assert_eq!(at, Duration::ZERO, "the releasedir ended with no clock move");
+    assert!(!kept, "the releasedir frees the cursor of its handle at the stop");
+}

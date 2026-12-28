@@ -125,3 +125,43 @@ test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 870 filtered out
 error: test failed, to rerun pass `-p slicefs --lib`
 exit=101
 
+
+# task 3
+# HEAD fc45cb6aca95835242907170c132b849f285f00c
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/mount.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/request.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# the tests run on the Task 2 commit plus the cfg(test) seam test_has_dir_cursor; releasedir_request does not free its handle when its gate wait ends
+# cargo test -p slicefs --lib -- patient_wait_tests::sc5_releasedir_
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.71s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 2 tests
+test patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall ... FAILED
+test patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle ... FAILED
+
+failures:
+
+---- patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall stdout ----
+
+thread 'patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall' (116183692) panicked at crates/slicefs/src/patient_wait_tests.rs:3944:5:
+assertion `left == right` failed: the releasedir gives Ok when its gate wait ends at the stall limit 60s (it waited on the clock: true)
+  left: Ok((Err(5), 60s))
+ right: Ok((Ok(()), 60s))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle stdout ----
+
+thread 'patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle' (116183691) panicked at crates/slicefs/src/patient_wait_tests.rs:3969:5:
+assertion `left == right` failed: the releasedir gives Ok at the stop (it waited on the clock: true)
+  left: Err(5)
+ right: Ok(())
+
+
+failures:
+    patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle
+    patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 875 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+

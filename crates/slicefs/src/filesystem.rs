@@ -4701,6 +4701,12 @@ impl SliceFsFilesystem {
         (!g.retired).then(|| CellView { write_handles: g.write_handles, dirty: !Self::is_clean(&g.file) })
     }
 
+    /// Test seam: true when the directory handle `fh` has a resume cursor.
+    #[cfg(test)]
+    pub(crate) fn test_has_dir_cursor(&self, fh: u64) -> bool {
+        self.dir_cursors.lock().contains_key(&fh)
+    }
+
     /// Test seam: the open handles of `ino` that the table counts.
     #[cfg(test)]
     pub(crate) fn test_open_count(&self, ino: u64) -> usize {

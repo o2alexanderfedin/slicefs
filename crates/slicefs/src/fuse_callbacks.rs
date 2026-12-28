@@ -166,13 +166,26 @@ pub(crate) fn release_request(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> Empt
 
 /// One `releasedir` request: no deadline, for the same reason as
 /// `release_request`. Its wait for the gate ends as the wait of
-/// `release_request` does.
+/// `release_request` does. Then it frees the handle with no gate and gives
+/// `Ok` (SC5, D-08, decision A8 of Plan 71-05): `release_dir_handle`
+/// changes no state that a commit cut reads. It removes the resume cursor
+/// of the handle (`dir_cursors`, a short lock that no commit takes). On a
+/// `follow` mount it removes the view of the handle (`dir_views`) and can
+/// drop the last user of an old view: that drop closes the read-only front
+/// of that view (its hold on its commit), not the front of the mount, and a
+/// `follow` mount refuses changes, so it makes no commit. So no handle
+/// leaks when the gate wait ends.
 pub(crate) fn releasedir_request(fs: &SliceFsFilesystem, fh: u64) -> Result<(), i32> {
     crate::request::without_deadline(|| {
-        serve(fs, || {
+        let served = serve(fs, || {
             fs.release_dir_handle(fh);
             Ok(())
-        })
+        });
+        if served.is_err() {
+            // Only the gate wait can fail: the handler gives `Ok`.
+            fs.release_dir_handle(fh);
+        }
+        Ok(())
     })
 }
 
