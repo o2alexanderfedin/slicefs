@@ -119,3 +119,29 @@ error: test failed, to rerun pass `-p slicefs --lib`
 exit=101
 # reverted: git diff --quiet -- crates/slicefs/src/oplog.rs exits 0
 RESULT oplog-mark-extra: red
+# break: cut-mark-extra crates/slicefs/src/filesystem.rs: (extra, no plan number) the cut does not set the busy mark again before it returns Busy
+# cargo test -p slicefs-cli --test store_busy_tests a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy
+test a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy ... FAILED
+---- a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy stdout ----
+[07:00:40.016][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)
+cut: took=10s slot_waits=1 res=Err(Busy { stall: None, source: None })
+thread 'a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy' (114862355) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:879:5:
+    a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.27s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+exit=101
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+RESULT cut-mark-extra: red
+# break: rename-busy-extra crates/slicefs/src/filesystem.rs: (extra, no plan number) the rename target arm without Busy: a busy lookup means no target
+# cargo test -p slicefs --lib filesystem::tests::a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio
+test filesystem::tests::a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio ... FAILED
+---- filesystem::tests::a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio stdout ----
+thread 'filesystem::tests::a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio' (114876865) panicked at crates/slicefs/src/filesystem.rs:8060:9:
+assertion `left == right` failed
+  left: Err(17)
+ right: Err(5)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 862 filtered out; finished in 0.23s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+RESULT rename-busy-extra: red
