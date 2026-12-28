@@ -963,3 +963,25 @@ fn the_pools_line_of_a_follower_counts_the_reads_of_its_views() {
     f.stop();
     w.stop();
 }
+
+/// Owner answer Q1 of Phase 71: an open on the view of a follower whose
+/// read of the inode is busy gives EIO, not ENOENT. Only a gone inode is
+/// ENOENT. The next open, with reads that work, opens the file.
+#[test]
+fn an_open_on_a_view_whose_inode_read_is_busy_is_eio_not_enoent() {
+    let _dog = common::watchdog("an_open_on_a_view_whose_inode_read_is_busy_is_eio_not_enoent", LIMIT);
+    let clock = ManualClock::new();
+    let app = manual_app(&clock);
+    let (dir, store) = seeded_on(&app);
+    let w = writer_on(&app, &store, &dir.path().join("local-w"));
+    first_commit(&w);
+    let f = follower_on(&app, &store, 1);
+    let ino = lookup(&f.fs, "a").expect("the file of the first commit");
+    let view = f.fs.following().expect("a follower").current();
+    view.fs().meta().test_busy_inode_reads(ino, 1);
+    let got = handlers::handle_open(&f.fs, ino, libc::O_RDONLY);
+    assert!(matches!(got, handlers::OpenResult::Error(e) if e == libc::EIO), "a busy read of the inode gave {got:?}");
+    assert!(matches!(handlers::handle_open(&f.fs, ino, libc::O_RDONLY), handlers::OpenResult::Ok(..)), "the next open");
+    f.stop();
+    w.stop();
+}

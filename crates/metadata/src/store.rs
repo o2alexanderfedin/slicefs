@@ -405,6 +405,9 @@ pub struct DictMetadataStore {
     /// (`test_fail_inode_reads`). 0: no inode.
     fail_reads_ino: AtomicU64,
     fail_reads_left: AtomicU64,
+    /// Test hook: the failed reads of `fail_reads_ino` give `MetaError::Busy`
+    /// in place of an I/O error (`test_busy_inode_reads`).
+    fail_reads_busy: AtomicBool,
     /// One commit at a time (see `PreparedCommit`). Lock order: the commit
     /// gate of the file system, then this. The cut runs with this lock held
     /// and takes the file system's own locks (cells, short maps), so it has
@@ -522,6 +525,7 @@ impl DictMetadataStore {
             wal_fail_cleared: AtomicU64::new(0),
             fail_next_append: AtomicBool::new(false),
             fail_reads_ino: AtomicU64::new(0),
+            fail_reads_busy: AtomicBool::new(false),
             fail_reads_left: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),
@@ -920,6 +924,9 @@ impl DictMetadataStore {
         if self.fail_reads_ino.load(Ordering::Relaxed) == ino
             && take_one(&self.fail_reads_left)
         {
+            if self.fail_reads_busy.load(Ordering::Relaxed) {
+                return Err(MetaError::busy_unknown());
+            }
             return Err(MetaError::Io(std::io::Error::other("a failed read of the inode tree (test hook)")));
         }
         checked_inode(ino, self.inodes.read(&self.trees, &ino)?)?.ok_or(MetaError::NotFound(ino))
@@ -1110,6 +1117,18 @@ impl DictMetadataStore {
     /// fails for a short time). Then the reads work again.
     #[doc(hidden)]
     pub fn test_fail_inode_reads(&self, ino: InodeId, n: u64) {
+        self.fail_reads_busy.store(false, Ordering::SeqCst);
+        self.fail_reads_left.store(n, Ordering::SeqCst);
+        self.fail_reads_ino.store(ino, Ordering::SeqCst);
+    }
+
+    /// [`Self::test_fail_inode_reads`], but each failed read gives
+    /// `MetaError::Busy` (with no stall limit and no source), as a read on
+    /// a busy store would. The read does not set the busy mark of the
+    /// thread.
+    #[doc(hidden)]
+    pub fn test_busy_inode_reads(&self, ino: InodeId, n: u64) {
+        self.fail_reads_busy.store(true, Ordering::SeqCst);
         self.fail_reads_left.store(n, Ordering::SeqCst);
         self.fail_reads_ino.store(ino, Ordering::SeqCst);
     }
@@ -2299,6 +2318,7 @@ impl DictMetadataStore {
             wal_fail_cleared: AtomicU64::new(0),
             fail_next_append: AtomicBool::new(false),
             fail_reads_ino: AtomicU64::new(0),
+            fail_reads_busy: AtomicBool::new(false),
             fail_reads_left: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),

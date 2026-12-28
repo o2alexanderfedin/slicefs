@@ -4857,8 +4857,10 @@ impl SliceFsFilesystem {
             return Err(libc::EROFS);
         }
         let view = self.served().expect("a following mount has a view");
-        if view.fs().meta().get_inode(ino).is_err() {
-            return Err(libc::ENOENT);
+        // Only a gone inode is ENOENT: a busy store or a read error is not
+        // (owner answer Q1 of Phase 71).
+        if let Err(e) = view.fs().meta().get_inode(ino) {
+            return Err(meta_error_to_errno(&e));
         }
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed) + 1;
         self.handles.lock().views.insert(fh, (view, ino));
@@ -4945,12 +4947,20 @@ impl SliceFsFilesystem {
         let cells = self.cells.all();
         // Streamed prefixes go into the manifests (cheap: an ended clone).
         for cell in &cells {
+            // The busy mark tells a busy flush from a real error (the errno
+            // does not). It is cleared before each flush, so a stale mark of
+            // an earlier call does not make a real error busy (research P6).
+            clear_store_busy();
             let r = {
                 let mut g = self.lock_cell(cell);
                 // Locked: the exclusive gate is held, so no request runs.
                 if g.retired { Ok(()) } else { self.flush_cell(&mut g, FlushIo::Locked).map(|_| ()) }
             };
             if let Err(e) = r {
+                // Owner answer Q1 of Phase 71: a busy store is `Busy`.
+                if chunk_store::take_store_busy() {
+                    return Err(MetaError::busy_unknown());
+                }
                 return Err(MetaError::Corrupted(format!("cut: flush of open file {} failed: errno {e}", cell.ino)));
             }
         }
@@ -5250,8 +5260,10 @@ impl SliceFsFilesystem {
             // manifest, which this change replaces in one install). Only an
             // open, a second size change or a fields setattr of the inode
             // waits (19-07 order).
-            if self.meta.get_inode(ino).is_err() {
-                return Err(libc::ENOENT);
+            // Only a gone inode is ENOENT: a busy store or a read error is
+            // not (owner answer Q1 of Phase 71).
+            if let Err(e) = self.meta.get_inode(ino) {
+                return Err(meta_error_to_errno(&e));
             }
             let cell = Arc::new(FileCell::transient(ino, &self.cells.clock));
             let mut g = self.lock_cell(&cell);
@@ -5847,7 +5859,9 @@ impl SliceFsFilesystem {
         // RENAME_NOREPLACE: fail if target already exists
         let target_ino = match dst {
             Ok(ino) => Some(ino),
-            Err(MetaError::NameTooLong(n)) => return Err(meta_error_to_errno(&MetaError::NameTooLong(n))),
+            // A busy store is not "no target" (owner answer Q1 of Phase 71):
+            // the rename stops with its errno.
+            Err(e @ (MetaError::NameTooLong(_) | MetaError::Busy { .. })) => return Err(meta_error_to_errno(&e)),
             Err(_) => None,
         };
         if flags & 1 != 0 && target_ino.is_some() {

@@ -347,6 +347,14 @@ impl<'a> Replayer<'a> {
                     self.stats.skipped += 1;
                     return Ok(());
                 }
+                // A busy store (owner answer Q1 of Phase 71) is not a gone
+                // inode: the record stops. The busy mark of this thread is
+                // set (and not cleared), so a retry of the record sees a
+                // busy store and tries the record again.
+                Err(e @ MetaError::Busy { .. }) => {
+                    chunk_store::mark_store_busy();
+                    return Err(format!("{}; the store is busy at the read of inode {ino}: {e}", bad(what, crate::filesystem::meta_error_to_errno(&e))));
+                }
                 Err(e) => return Err(format!("{}; the read of inode {ino} failed: {e}", bad(what, crate::filesystem::meta_error_to_errno(&e)))),
             }
         }
@@ -703,6 +711,39 @@ mod tests {
             let stats = replay(&fs, &[rec]).unwrap_or_else(|e| panic!("{what}: the replay of the kept log: {e}"));
             assert_eq!((stats.applied, stats.skipped), (1, 0), "{what}");
         }
+    }
+
+    /// Owner answer Q1 of Phase 71: a busy read of the inode in the
+    /// pre-check of a change stops the replay. The record is not skipped as a
+    /// record of a gone inode. The text says that the store is busy, and the
+    /// busy mark of the thread is set, so the record retry sees a busy store.
+    /// The log stays: the next replay applies the record.
+    #[test]
+    fn a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark() {
+        let (fs, _dir) = empty_fs();
+        let ino = file_with_content(&fs);
+        let op = Op::Setattr { ino, mode: Some(0o600), uid: None, gid: None, size: None, atime: None, mtime: None };
+        fs.meta().test_busy_inode_reads(ino, 1);
+        chunk_store::clear_store_busy();
+        let rec = Record { time: (1_700_000_000, 0), op }.encode();
+        let err = replay(&fs, std::slice::from_ref(&rec)).expect_err("a busy read of the inode");
+        let busy = chunk_store::take_store_busy();
+        assert!(err.starts_with("write log record 0 (setattr) did not replay") && err.contains("the store is busy"), "{err}");
+        assert!(busy, "the replay stopped on a busy store with no busy mark: {err}");
+        let stats = replay(&fs, &[rec]).unwrap_or_else(|e| panic!("the replay of the kept log: {e}"));
+        assert_eq!((stats.applied, stats.skipped), (1, 0));
+    }
+
+    /// Owner answer Q1 of Phase 71: a size change of a closed file whose
+    /// read of the inode is busy gives EIO, not ENOENT (a gone inode). The
+    /// next size change, with reads that work, applies.
+    #[test]
+    fn a_size_change_of_a_closed_file_whose_inode_read_is_busy_is_eio_not_enoent() {
+        let (fs, _dir) = empty_fs();
+        let ino = file_with_content(&fs);
+        fs.meta().test_busy_inode_reads(ino, 1);
+        assert_eq!(fs.test_setattr_size(ino, None, 3), Err(libc::EIO));
+        assert_eq!(fs.test_setattr_size(ino, None, 3), Ok(()));
     }
 
     /// Records of an inode that replay cannot open or that is gone are

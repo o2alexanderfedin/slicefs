@@ -106,3 +106,105 @@ failures:
     busy_map_tests::tree_err_of_a_busy_store_error_is_busy
 test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 180 filtered out; finished in 0.00s
 error: test failed, to rerun pass `-p metadata --lib`
+
+# task 3
+# HEAD 1aa819ea9b9d2dda46a3b30babde529cb547dba2
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/mount.rs crates/slicefs/src/oplog.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# the tests of task 3 run at the commit of task 2. Stubs that do not change behaviour: rehash walk_err (the old mapping moved into one function) and the test seam DictMetadataStore::test_busy_inode_reads.
+# cargo test -p slicefs-cli --test store_busy_tests -- a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 10s
+     Running tests/store_busy_tests.rs (target/debug/deps/store_busy_tests-fd27e54056fcc8e5)
+running 1 test
+test a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy ... FAILED
+failures:
+---- a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy stdout ----
+[05:57:19.159][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)
+cut: took=10s slot_waits=1 res=Err(Corrupted("cut: flush of open file 2 failed: errno 5"))
+thread 'a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy' (114361518) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:870:5:
+the cut on a stalled store gave Err(Corrupted("cut: flush of open file 2 failed: errno 5")): it must give MetaError::Busy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.27s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+# cargo test -p metadata --lib a_busy_rehash_error_keeps_meta_error_busy_in_its_chain
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.48s
+     Running unittests src/lib.rs (target/debug/deps/metadata-c544d03aaf264141)
+running 1 test
+test rehash::tests::a_busy_rehash_error_keeps_meta_error_busy_in_its_chain ... FAILED
+failures:
+---- rehash::tests::a_busy_rehash_error_keeps_meta_error_busy_in_its_chain stdout ----
+thread 'rehash::tests::a_busy_rehash_error_keeps_meta_error_busy_in_its_chain' (114363101) panicked at crates/metadata/src/rehash/mod.rs:679:18:
+a busy walk gave Corrupt("manifest list 000000000000000000000000000000000000000000000000000000000000000000: the store is busy: it made no progress for 60 s (no pack upload ended); try the call again")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    rehash::tests::a_busy_rehash_error_keeps_meta_error_busy_in_its_chain
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 182 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p metadata --lib`
+# cargo test -p slicefs --lib oplog::tests::a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 26s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+test oplog::tests::a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark ... FAILED
+failures:
+---- oplog::tests::a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark stdout ----
+thread 'oplog::tests::a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark' (114370324) panicked at crates/slicefs/src/oplog.rs:724:9:
+the replay stopped on a busy store with no busy mark: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 2, mode: Some(384), uid: None, gid: None, size: None, atime: None, mtime: None }; the read of inode 2 failed: the store is busy; try the call again
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    oplog::tests::a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 860 filtered out; finished in 0.23s
+error: test failed, to rerun pass `-p slicefs --lib`
+# cargo test -p slicefs-cli --test coverage_boost_tests -- meta_error
+# These pass at the commit of task 2: task 1 step 1 added the Busy arm and the wildcard arm of the two errno functions (the workspace did not compile without them). Their red is mutation M24 in 71-04-mutations.log.
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.36s
+     Running tests/coverage_boost_tests.rs (target/debug/deps/coverage_boost_tests-860f71720db61021)
+running 3 tests
+test test_meta_error_to_fuse_errno_all_variants ... ok
+test test_meta_error_to_errno_all_variants ... ok
+test every_meta_error_variant_has_its_own_errno_arm ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 103 filtered out; finished in 0.00s
+
+# task 3, the audit: two arms that the grep of the plan finds (get_inode(..).is_err() gives ENOENT, the errno of a gone inode). Run at the commit of task 2 with the test seam test_busy_inode_reads and the other task 3 changes in the tree; the two arms are not changed yet.
+# HEAD 1aa819ea9b9d2dda46a3b30babde529cb547dba2
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/mount.rs crates/slicefs/src/oplog.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# cargo test -p slicefs --lib oplog::tests::a_size_change_of_a_closed_file_whose_inode_read_is_busy_is_eio_not_enoent
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 24s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+test oplog::tests::a_size_change_of_a_closed_file_whose_inode_read_is_busy_is_eio_not_enoent ... FAILED
+failures:
+---- oplog::tests::a_size_change_of_a_closed_file_whose_inode_read_is_busy_is_eio_not_enoent stdout ----
+thread 'oplog::tests::a_size_change_of_a_closed_file_whose_inode_read_is_busy_is_eio_not_enoent' (114417642) panicked at crates/slicefs/src/oplog.rs:745:9:
+assertion `left == right` failed
+  left: Err(2)
+ right: Err(5)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    oplog::tests::a_size_change_of_a_closed_file_whose_inode_read_is_busy_is_eio_not_enoent
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 861 filtered out; finished in 0.22s
+error: test failed, to rerun pass `-p slicefs --lib`
+# cargo test -p slicefs-cli --test follow_tests an_open_on_a_view_whose_inode_read_is_busy_is_eio_not_enoent
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 06s
+     Running tests/follow_tests.rs (target/debug/deps/follow_tests-62bda5c0c8c72653)
+running 1 test
+01a2bb47-bc78-7c1c-9cf2-069c5db8cb06
+test an_open_on_a_view_whose_inode_read_is_busy_is_eio_not_enoent ... FAILED
+failures:
+---- an_open_on_a_view_whose_inode_read_is_busy_is_eio_not_enoent stdout ----
+01a2bb47-bc66-7bb4-b4b4-bb78e2dd5b39 base
+Compression of new data: zstd default level (the engine has no setting for none).
+[t=1798438370.440][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798438370.445][commit-cut] finish_ms=0 commit=1edb1c8095d57cc33f4657bf272a2fd7aa23f1e41ff807bd40fa13eb96c03d8120 parent=-
+[t=1798438370.449][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+[t=1798438370.456][commit-cut] finish_ms=0 commit=1ee16eedc00761ae240e5618cc246f17f423f40eaffe1403b212d1106f0c4e1f8f parent=1edb1c8095d57cc33f4657bf272a2fd7aa23f1e41ff807bd40fa13eb96c03d8120
+Chunk store: read-only.
+Read-only mount of branch m1: it looks for a new commit every 1 s.
+Compression of new data: zstd default level (the engine has no setting for none).
+thread 'an_open_on_a_view_whose_inode_read_is_busy_is_eio_not_enoent' (114429341) panicked at crates/slicefs-cli/tests/follow_tests.rs:983:5:
+a busy read of the inode gave Error(2)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    an_open_on_a_view_whose_inode_read_is_busy_is_eio_not_enoent
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.08s
+error: test failed, to rerun pass `-p slicefs-cli --test follow_tests`

@@ -781,6 +781,9 @@ fn a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy() {
     assert_ne!(r.fs.meta().head_commit(), head, "the next commit moved the head");
 }
 
+/// A way to keep a busy put error for the next commit of the rig.
+type KeepBusy = fn(&Rig, &Mutex<StoreIo>);
+
 /// Owner answer Q1 of Phase 71: the put errors that a commit gets back at
 /// its object sync give `MetaError::Busy` when they are busy, not
 /// `Corrupted("commit: object sync failed: ..")`. Three ways to keep one,
@@ -798,7 +801,7 @@ fn a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy() {
 #[test]
 fn an_object_sync_that_is_busy_gives_meta_error_busy() {
     let _dog = watchdog();
-    let cases: [(&str, fn(&Rig, &Mutex<StoreIo>)); 3] = [
+    let cases: [(&str, KeepBusy); 3] = [
         ("a hot-path put", |r, _| {
             // A page of 200 keys (above `small_object_max`): an ordinary
             // object, so it meets the full ordinary open pack.
@@ -840,6 +843,57 @@ fn an_object_sync_that_is_busy_gives_meta_error_busy() {
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Owner answer Q1 of Phase 71: the cut of a commit (`commit_cut_begin`)
+/// flushes each open file under the exclusive gate. A flush that meets a
+/// stalled store gives `MetaError::Busy`, not
+/// `Corrupted("cut: flush of open file ..")`. The errno of the flush says
+/// nothing about busy; the busy mark of the flush itself does (the cut
+/// clears the mark before the flush and takes it after the error).
+///
+/// The rig: a file with written bytes is open. Both upload slots wait in
+/// the held disk and the ordinary open pack is at its object cap, so a put
+/// of the flush waits in the slot wait of the put until the stall limit.
+///
+/// Then the other case (research pitfall P6): a stale busy mark on the
+/// thread before the cut, and a flush that fails for another reason (the
+/// disk fails each pack write, and the put of the flush seals a pack and
+/// uploads it). The cut gives `Corrupted`, not `Busy`.
+#[test]
+fn a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy() {
+    use slicefs_traits::metadata::MetaError;
+    let _dog = watchdog();
+    let r = rig_with(stall_tuning);
+    let (_ino, fh) = create(&r.fs, "open.bin", 0);
+    let data = filler(12, 0);
+    assert!(matches!(request_write(&r.fs, fh, 0, &data, 0), WriteResult::Ok(_)));
+    let (res, took, waits) = on_a_full_stalled_store(&r, || r.fs.commit_cut_begin().map(drop));
+    eprintln!("cut: took={took:?} slot_waits={waits} res={res:?}");
+    assert!(matches!(res, Err(MetaError::Busy { .. })), "the cut on a stalled store gave {res:?}: it must give MetaError::Busy");
+    assert!(waits >= 1 && took >= STALL, "the flush of the cut did not wait the stall limit ({waits} waits in {took:?})");
+
+    // P6: a stale mark does not make a real error busy.
+    let r = rig_with(stall_tuning);
+    let (_ino, fh) = create(&r.fs, "open.bin", 0);
+    assert!(matches!(request_write(&r.fs, fh, 0, &data, 0), WriteResult::Ok(_)));
+    // The open pack is empty after the sync; then it holds `pack_objects`
+    // objects, so the next new ordinary object seals it (a free slot: the
+    // put uploads it on this thread) and the write of the pack fails.
+    r.manual.drive(STEP, LIMIT, || r.cs.sync()).expect("the sync on a free disk");
+    for n in 0..64 {
+        r.cs.put(&filler(13, n)[..4096]).expect("a put under the object cap");
+    }
+    r.mem.fail_writes(true);
+    chunk_store::mark_store_busy();
+    let res = r.manual.drive(STEP, LIMIT, || r.fs.commit_cut_begin().map(drop));
+    r.mem.fail_writes(false);
+    chunk_store::clear_store_busy();
+    assert!(r.mem.fired(Switch::FailWrites) > 0, "no pack write failed: the flush did not upload ({res:?})");
+    assert!(
+        matches!(&res, Err(MetaError::Corrupted(t)) if t.starts_with("cut: flush of open file")),
+        "a failed flush after a stale busy mark gave {res:?}: it must stay Corrupted"
+    );
 }
 
 /// Holds the pack writes of `mem`, and parks two full packs of `cs` in
