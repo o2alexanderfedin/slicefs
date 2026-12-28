@@ -1,0 +1,70 @@
+# Plan 71-08 mutations. HEAD 1542593c72bb970414f83fc751dea90689a88957. Each: the break, the output of the named tests (exact names), the result, the revert.
+
+# break: M13 crates/slicefs/src/commit_timer.rs: the pre-gate sync is swallowed again (let _ = fs.content().sync())
+test patient_wait_tests::rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit ... FAILED
+thread 'patient_wait_tests::rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit' (124393330) panicked at crates/slicefs/src/patient_wait_tests.rs:5086:5:
+assertion `left == right` failed: the commit asked for the exclusive gate: a busy pre-gate sync must end the try before the gate (Err(Busy { stall: Some(7s), source: None }) after 7s)
+  left: 1
+ right: 0
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 915 filtered out; finished in 0.07s
+RESULT M13: red
+# reverted: git diff --quiet -- crates/slicefs/src/commit_timer.rs exits 0
+
+# break: M30 crates/slicefs/src/ctl.rs: the root commit retry passes no allowed rank
+test patient_wait_tests::rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_new_whole_commit ... FAILED
+thread 'patient_wait_tests::rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_new_whole_commit' (124402973) panicked at crates/slicefs/src/handlers.rs:698:13:
+a commit pause with a lock held: [(Head, 0)] (allowed: [])
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 915 filtered out; finished in 0.07s
+RESULT M30: red
+# reverted: git diff --quiet -- crates/slicefs/src/ctl.rs exits 0
+
+# break: M46 crates/slicefs/src/request.rs: the Patience with no stop reads content.progress() and then clock.now() in two plain reads (its own copy, no progress_at)
+test request::tests::patience_start_heedless_reads_the_count_and_the_clock_as_one_snapshot ... FAILED
+test request::tests::patience_sees_a_change_between_its_reads_of_the_key_and_the_clock ... ok
+thread 'request::tests::patience_start_heedless_reads_the_count_and_the_clock_as_one_snapshot' (124415215) panicked at crates/slicefs/src/request.rs:949:9:
+assertion `left == right` failed: a change in the start is not a change after the start, and the stop flag is not read
+  left: Wait
+ right: Stalled
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 914 filtered out; finished in 0.40s
+RESULT M46: red
+# reverted: git diff --quiet -- crates/slicefs/src/request.rs exits 0
+
+# break: M15 crates/slicefs/src/commit_timer.rs: the exclusive gate is taken once in commit_retrying around the whole loop and kept through each pause (Rank::Gate allowed in the pause); commit takes no gate
+help: use `let _ = ...` to ignore the expression or result
+test patient_wait_tests::rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits ... FAILED
+thread 'patient_wait_tests::rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits' (124424584) panicked at crates/slicefs/src/patient_wait_tests.rs:5176:5:
+assertion `left == right` failed: a read and a write of other files while the retry waits
+  left: ["in a retry pause: the reader is blocked behind the retry"]
+ right: []
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 915 filtered out; finished in 10.06s
+RESULT M15: red
+# reverted: git diff --quiet -- crates/slicefs/src/commit_timer.rs exits 0
+
+# break: M14 crates/slicefs/src/ctl.rs: the other D-15 value: the cut of root commit hands back after SLOT_YIELD (10 s), not at once
+test patient_wait_tests::rel03_a_root_commit_whose_cut_hands_back_is_retried ... FAILED
+test patient_wait_tests::commit_retry_ends_with_success_while_writers_keep_the_slots_busy ... FAILED
+thread 'patient_wait_tests::rel03_a_root_commit_whose_cut_hands_back_is_retried' (124441392) panicked at crates/slicefs/src/patient_wait_tests.rs:5139:5:
+the first try held the exclusive gate for 4.85s (holds of the tries: [4.85s]): its cut must hand back at once
+thread 'patient_wait_tests::commit_retry_ends_with_success_while_writers_keep_the_slots_busy' (124441391) panicked at crates/slicefs/src/patient_wait_tests.rs:5439:9:
+try 0 held the exclusive gate for 5s (holds [5s]): not below one upload interval
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 914 filtered out; finished in 0.45s
+RESULT M14: red
+# reverted: git diff --quiet -- crates/slicefs/src/ctl.rs exits 0
+
+# break: X-limit crates/slicefs/src/commit_timer.rs: a give-up at the stall gives the last error as it is (a hand-back busy error has no stall limit)
+test commit_timer::tests::a_retried_commit_gives_busy_with_the_stall_limit_and_a_stop_is_not_busy ... FAILED
+thread 'commit_timer::tests::a_retried_commit_gives_busy_with_the_stall_limit_and_a_stop_is_not_busy' (124456656) panicked at crates/slicefs/src/commit_timer.rs:532:21:
+assertion `left == right` failed: Stalled: the busy error names the stall limit of the retry
+  left: None
+ right: Some(7s)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 915 filtered out; finished in 0.67s
+RESULT X-limit: red
+# reverted: git diff --quiet -- crates/slicefs/src/commit_timer.rs exits 0
+
+# break: X-stop crates/slicefs/src/commit_timer.rs: a stop give-up is mapped to MetaError::Busy
+test commit_timer::tests::a_retried_commit_gives_busy_with_the_stall_limit_and_a_stop_is_not_busy ... FAILED
+thread 'commit_timer::tests::a_retried_commit_gives_busy_with_the_stall_limit_and_a_stop_is_not_busy' (124470036) panicked at crates/slicefs/src/commit_timer.rs:544:26:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 915 filtered out; finished in 0.66s
+RESULT X-stop: red
+# reverted: git diff --quiet -- crates/slicefs/src/commit_timer.rs exits 0
+
