@@ -4957,8 +4957,11 @@ impl SliceFsFilesystem {
                 if g.retired { Ok(()) } else { self.flush_cell(&mut g, FlushIo::Locked).map(|_| ()) }
             };
             if let Err(e) = r {
-                // Owner answer Q1 of Phase 71: a busy store is `Busy`.
+                // Owner answer Q1 of Phase 71: a busy store is `Busy`. The
+                // mark stays set for the caller: a retry loop (`retry_busy`)
+                // tells busy by the mark.
                 if chunk_store::take_store_busy() {
+                    chunk_store::mark_store_busy();
                     return Err(MetaError::busy_unknown());
                 }
                 return Err(MetaError::Corrupted(format!("cut: flush of open file {} failed: errno {e}", cell.ino)));
@@ -8037,6 +8040,27 @@ mod tests {
         fs.test_create(1, "b", 0o644, 0, 0, 0).unwrap();
         let err = fs.simulate_rename(1, "a", 1, "b", 1).unwrap_err(); // RENAME_NOREPLACE=1
         assert_eq!(err, libc::EEXIST);
+    }
+
+    /// Owner answer Q1 of Phase 71: a busy lookup of the target of a rename
+    /// is not "no target". A `RENAME_NOREPLACE` rename stops with EIO and
+    /// replaces nothing; with lookups that work it gives EEXIST.
+    #[test]
+    fn a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio() {
+        let (fs, _dir) = fresh_fs();
+        let dir_a = fs.simulate_mkdir(1, "a", 0o755, 0, 0, 0).unwrap();
+        let dir_b = fs.simulate_mkdir(1, "b", 0o755, 0, 0, 0).unwrap();
+        let (src, fh) = fs.test_create(dir_a, "f", 0o644, 0, 0, 0).unwrap();
+        fs.test_release(src, fh).unwrap();
+        let (dst, fh) = fs.test_create(dir_b, "f", 0o644, 0, 0, 0).unwrap();
+        fs.test_release(dst, fh).unwrap();
+        // Two busy lookups: `lock_namespace` looks the names up, takes the
+        // locks, and looks them up again until two looks agree.
+        fs.meta().test_busy_lookups(dir_b, 2);
+        assert_eq!(fs.simulate_rename(dir_a, "f", dir_b, "f", 1), Err(libc::EIO)); // RENAME_NOREPLACE=1
+        assert_eq!(fs.test_lookup(dir_a, "f").unwrap().0, src, "the source moved");
+        assert_eq!(fs.test_lookup(dir_b, "f").unwrap().0, dst, "the target was replaced");
+        assert_eq!(fs.simulate_rename(dir_a, "f", dir_b, "f", 1), Err(libc::EEXIST));
     }
 
     #[test]

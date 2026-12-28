@@ -208,3 +208,39 @@ failures:
     an_open_on_a_view_whose_inode_read_is_busy_is_eio_not_enoent
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.08s
 error: test failed, to rerun pass `-p slicefs-cli --test follow_tests`
+
+# task 3, follow-up after the review of the audit: (1) the busy cut must leave the busy mark set (retry_busy tells busy by the mark); (2) the rename target lookup arm gets a test through the new seam test_busy_lookups. The tests ran with the code as it was before each fix: the cut without the mark_store_busy before its Busy return, and the old rename arm (NameTooLong only).
+# HEAD ea857a7d76c0028590a07df5420b7be7e848f397
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/mount.rs crates/slicefs/src/oplog.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# cargo test -p slicefs-cli --test store_busy_tests a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 07s
+     Running tests/store_busy_tests.rs (target/debug/deps/store_busy_tests-fd27e54056fcc8e5)
+running 1 test
+test a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy ... FAILED
+failures:
+---- a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy stdout ----
+[06:47:29.584][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)
+cut: took=10s slot_waits=1 res=Err(Busy { stall: None, source: None })
+thread 'a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy' (114793201) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:879:5:
+a busy cut cleared the busy mark: a retry loop (retry_busy) tells busy by the mark
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.51s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+# cargo test -p slicefs --lib filesystem::tests::a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 59s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+test filesystem::tests::a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio ... FAILED
+failures:
+---- filesystem::tests::a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio stdout ----
+thread 'filesystem::tests::a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio' (114841188) panicked at crates/slicefs/src/filesystem.rs:8060:9:
+assertion `left == right` failed
+  left: Err(17)
+ right: Err(5)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    filesystem::tests::a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 862 filtered out; finished in 0.23s
+error: test failed, to rerun pass `-p slicefs --lib`

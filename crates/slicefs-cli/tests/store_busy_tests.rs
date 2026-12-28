@@ -868,9 +868,15 @@ fn a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy() {
     let (_ino, fh) = create(&r.fs, "open.bin", 0);
     let data = filler(12, 0);
     assert!(matches!(request_write(&r.fs, fh, 0, &data, 0), WriteResult::Ok(_)));
-    let (res, took, waits) = on_a_full_stalled_store(&r, || r.fs.commit_cut_begin().map(drop));
+    let (got, took, waits) = on_a_full_stalled_store(&r, || {
+        chunk_store::clear_store_busy();
+        let res = r.fs.commit_cut_begin().map(drop);
+        (res, chunk_store::take_store_busy())
+    });
+    let (res, marked) = got;
     eprintln!("cut: took={took:?} slot_waits={waits} res={res:?}");
     assert!(matches!(res, Err(MetaError::Busy { .. })), "the cut on a stalled store gave {res:?}: it must give MetaError::Busy");
+    assert!(marked, "a busy cut cleared the busy mark: a retry loop (retry_busy) tells busy by the mark");
     assert!(waits >= 1 && took >= STALL, "the flush of the cut did not wait the stall limit ({waits} waits in {took:?})");
 
     // P6: a stale mark does not make a real error busy.
@@ -886,9 +892,9 @@ fn a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy() {
     }
     r.mem.fail_writes(true);
     chunk_store::mark_store_busy();
-    let res = r.manual.drive(STEP, LIMIT, || r.fs.commit_cut_begin().map(drop));
+    let (res, marked) = r.manual.drive(STEP, LIMIT, || (r.fs.commit_cut_begin().map(drop), chunk_store::take_store_busy()));
     r.mem.fail_writes(false);
-    chunk_store::clear_store_busy();
+    assert!(!marked, "a failed flush that is not busy left the busy mark set ({res:?})");
     assert!(r.mem.fired(Switch::FailWrites) > 0, "no pack write failed: the flush did not upload ({res:?})");
     assert!(
         matches!(&res, Err(MetaError::Corrupted(t)) if t.starts_with("cut: flush of open file")),

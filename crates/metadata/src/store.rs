@@ -408,6 +408,11 @@ pub struct DictMetadataStore {
     /// Test hook: the failed reads of `fail_reads_ino` give `MetaError::Busy`
     /// in place of an I/O error (`test_busy_inode_reads`).
     fail_reads_busy: AtomicBool,
+    /// Test hook: the next `busy_lookups_left` lookups of a name in the
+    /// directory `busy_lookups_dir` give `MetaError::Busy`
+    /// (`test_busy_lookups`). 0: no directory.
+    busy_lookups_dir: AtomicU64,
+    busy_lookups_left: AtomicU64,
     /// One commit at a time (see `PreparedCommit`). Lock order: the commit
     /// gate of the file system, then this. The cut runs with this lock held
     /// and takes the file system's own locks (cells, short maps), so it has
@@ -526,6 +531,8 @@ impl DictMetadataStore {
             fail_next_append: AtomicBool::new(false),
             fail_reads_ino: AtomicU64::new(0),
             fail_reads_busy: AtomicBool::new(false),
+            busy_lookups_dir: AtomicU64::new(0),
+            busy_lookups_left: AtomicU64::new(0),
             fail_reads_left: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),
@@ -835,6 +842,9 @@ impl DictMetadataStore {
     /// One read of the entry with the name bytes `name`; on a miss, one read
     /// of the parent's `.` tells `NotADirectory` from `NotFound(0)`.
     pub fn lookup_name(&self, parent_ino: InodeId, name: &[u8]) -> Result<InodeId, MetaError> {
+        if self.busy_lookups_dir.load(Ordering::Relaxed) == parent_ino && take_one(&self.busy_lookups_left) {
+            return Err(MetaError::busy_unknown());
+        }
         if name.len() > NAME_MAX {
             return Err(MetaError::NameTooLong(name.len()));
         }
@@ -1120,6 +1130,15 @@ impl DictMetadataStore {
         self.fail_reads_busy.store(false, Ordering::SeqCst);
         self.fail_reads_left.store(n, Ordering::SeqCst);
         self.fail_reads_ino.store(ino, Ordering::SeqCst);
+    }
+
+    /// Make the next `n` lookups of a name in the directory `dir` give
+    /// `MetaError::Busy` (with no stall limit and no source), as a read on a
+    /// busy store would. Then the lookups work again.
+    #[doc(hidden)]
+    pub fn test_busy_lookups(&self, dir: InodeId, n: u64) {
+        self.busy_lookups_left.store(n, Ordering::SeqCst);
+        self.busy_lookups_dir.store(dir, Ordering::SeqCst);
     }
 
     /// [`Self::test_fail_inode_reads`], but each failed read gives
@@ -2319,6 +2338,8 @@ impl DictMetadataStore {
             fail_next_append: AtomicBool::new(false),
             fail_reads_ino: AtomicU64::new(0),
             fail_reads_busy: AtomicBool::new(false),
+            busy_lookups_dir: AtomicU64::new(0),
+            busy_lookups_left: AtomicU64::new(0),
             fail_reads_left: AtomicU64::new(0),
             commit_lock: sync::Mutex::new(Rank::Rename, ()),
             commit_fault: std::sync::atomic::AtomicU8::new(0),
