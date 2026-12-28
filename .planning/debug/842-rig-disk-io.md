@@ -34,7 +34,7 @@ started: seen since 2026-12-26 (Phase 70); the rigs are older
   timestamp: 2026-12-27T16:20:00Z
 
 - hypothesis: "a lock or the pause hook holds the commit before the gate"
-  evidence: "stack samples of 8 failed runs (below): the commit thread is in each one in a pack write of the directory backend, not in a lock wait"
+  evidence: "stack samples (below): in each of the 7 samples whose commit thread was read, that thread is in a pack write of the directory backend, not in a lock wait"
   timestamp: 2026-12-27T16:20:00Z
 
 ## Evidence
@@ -49,15 +49,25 @@ started: seen since 2026-12-26 (Phase 70); the rigs are older
     experiment build (not committed): at the end of a failed rt::until or rt::within the test ran
     `/usr/bin/sample <pid> 2` on its own process. 30 runs, 6 at once.
   found: |
-    8 of 30 failed, each in g839_the_end_of_a_commit... All 8 samples show the commit thread in a pack write of the
-    directory store:
-      before the gate (7):   commit_timer::commit (commit_timer.rs:104, fs.content().sync()) -> ChunkStore::sync
-                             -> Writer::flush -> Core::upload -> SharedDir::write -> rename / File::sync_all (fcntl F_FULLFSYNC)
-      after the cut (1):     commit_timer::commit (:127) -> commit_cut_finish_outcome -> DictMetadataStore::finish_inner
+    First run: 8 of 30 failed, each in g839_the_end_of_a_commit... (7 at "the commit waits for the gate", 1 at "the commit ran").
+    The commit thread was read in 2 of these samples (the files of the other 6 were removed before they were read):
+      "the commit waits for the gate":  commit_timer::commit (commit_timer.rs:104, fs.content().sync()) -> ChunkStore::sync
+                             -> Writer::flush -> Core::upload -> SharedDir::write -> rename / File::sync_all (fcntl F_FULLFSYNC);
+                             227 samples of the thread: 147 + 6 in rename, 74 in sync_all
+      "the commit ran: Err(Timeout)":   commit_timer::commit (:127) -> commit_cut_finish_outcome -> DictMetadataStore::finish_inner
                              -> ChunkStore::sync -> ... -> SharedDir::write -> rename
-    In one sample the 227 samples of the thread were 147 in rename, 74 in sync_all, 6 in rename.
     Another test thread of the same process was in rig() -> Writer::open -> swap_sure -> SharedDir swap -> rename.
+    Second run (the same binary, 17:59, load average about 130 to 175): 9 of 30 failed, 5 in g839 ("the commit waits for the
+    gate"). The commit thread was read in each of the 5 samples: each one at commit_timer.rs:104 in SharedDir::write, in rename.
   implication: "CONFIRMED: real disk I/O (rename in the kernel, and fsync) inside the 10 s event bound. The commit syncs the store before the gate (#108) and after its cut; rig() used chunk_store::engine::dir_store (FileSync::Full)."
+
+- timestamp: 2026-12-27T18:05:00Z
+  checked: the second sampling run above, the other failures (old rig)
+  found: |
+    2 runs failed at "no event: the helpers ended" (e2e_eng02_a_release_that_waits_for_a_slot..., e2e_eng02_close_of_the_mount_front...;
+    #842 comment 2), 2 at "the helpers fill both upload slots again". In both "helpers ended" samples, 18 and 24 threads of the process
+    (upload threads, helper threads, lease-renew, test threads) are in SharedDir pack writes or value swaps, most of them in rename.
+  implication: the "helpers ended" failures of #842 have the same cause: the helpers write packs and values on the disk
 
 - timestamp: 2026-12-27T16:25:00Z
   checked: fault injection (experiment builds, not committed): a sleep of 11 s at the start of SharedDir::write (pack writes of a directory store), env EXP_SLOW_PACK_WRITE
@@ -131,13 +141,25 @@ verification: |
   Mutations (842-rig-disk-io-mutations.log): M1 rig() back to dir_store -> rig_a_commit... red; M2 slow backend packs back to the
   directory -> rig_the_slow_backend... red; M3 slow backend values back to the directory -> rig_the_slow_backend... red.
 
-  Gates on the final tree: cargo +1.100.0 clippy --workspace --all-targets -D warnings: clean; `cargo test -p slicefs` (lib 827 passed, every integration target and the doc tests passed);
+  Gates on the final tree (d80ed93d): cargo +1.100.0 clippy --workspace --all-targets -D warnings: clean; `cargo test -p slicefs`
+  in three runs (one command hit the 590 s limit of a foreground command after the lib tests): lib 827 passed, every integration
+  target and the doc tests passed;
   storage-inventory --gate 0; time-inventory --gate 0; fault-ledger --strict 0.
 
 not_shown: |
   - Row 1 of #842 (store_host::tests::a_commit_with_no_ref_is_refused_while_several_roots_are_mounted, a 30 s ctl limit) is not in
     this module and was not looked at.
-  - The "no event: the helpers ended" failure (#842 comment 2) was seen once in the old A/B runs, not on the new rig; it is likely the
-    same cause (the helpers write packs), but it was not sampled.
+  - Row 3 (e2e_a_parked_write...) is shown by fault injection only: its natural rate is too low for the A/B runs to show it.
+  - Disk I/O that stays in the converted rigs was not measured under load: the scratch folder (temporary files of the writer), the
+    `local/` home of a mount (branch log, write log), and the empty lock files of the directory backend.
+  - s04_a_failed_start_sets_the_own_stop_flag keeps a store on the disk (a plain App); it has no rt:: bound, so it was not changed.
+  - The e2e tests of this module no longer run the pack and value code of the directory backend. Other tests cover that backend.
+  - Linux (Docker) was not run; the change is in test code that is the same on both systems.
   - The rig fix of PR #850 (SlowBackend::wait_in_hold counts under the hold lock) is not on develop; this branch does not include it.
   - Other test modules that bound real disk writes by a real-time limit were not audited.
+
+why_not_virtual_time: |
+  The 10 s bounds of rt:: are watchdogs, and they stay real time: they bound events that come at once in a passing run, so a broken
+  test fails and does not hang. The defect was that real disk I/O, which has no bound in real time, ran inside such an event. The
+  rest of each test already runs on the ManualClock. With the store in RAM the event is CPU work only, and the watchdog is a
+  watchdog again.
