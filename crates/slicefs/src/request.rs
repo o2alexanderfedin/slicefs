@@ -278,6 +278,8 @@ pub(crate) struct Patience {
     stop: StopFlag,
     /// The no-progress rule over `epoch`.
     stall: Stall,
+    /// The stall limit of `stall`.
+    limit: Duration,
     deadline: Option<Deadline>,
     /// The part of the key that the last check saw (`None` before the first
     /// check: the first part is the start, not a change).
@@ -311,7 +313,7 @@ impl Patience {
             crate::pool::tick();
         }
         let stall = Stall::new(0, now, limit);
-        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), stall, deadline, part: None, count, epoch: 0 }
+        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), stall, limit, deadline, part: None, count, epoch: 0 }
     }
 
     /// True when `(part, count)` is not the key of the last check. Each
@@ -377,6 +379,26 @@ impl Patience {
     pub(crate) fn left(&self) -> Duration {
         let stall = self.stall.left(self.clock.now());
         self.deadline.as_ref().map_or(stall, |d| stall.min(d.remaining()))
+    }
+
+    /// Start the no-progress time again from now: for a wait that does not
+    /// end at the stall (a parked release, D-06), after it counted a stall
+    /// period. The limit and the deadline stay. The progress count of the
+    /// store and the clock are read as one snapshot
+    /// (`storage_engine::progress_at`, #853), as in `start`: a change that
+    /// comes before the time of the restart is in the count, so the next
+    /// check does not take it for a change after the restart.
+    pub(crate) fn restart(&mut self) {
+        let (count, now) = storage_engine::progress_at(|| self.content.progress(), &*self.clock);
+        self.count = count;
+        // A new period: the stall starts at `now`, whatever the last change.
+        self.epoch += 1;
+        self.stall.observe(self.epoch, now);
+    }
+
+    /// The stall limit of the wait.
+    pub(crate) fn limit(&self) -> Duration {
+        self.limit
     }
 
     /// True when the stop flag of the store is set.

@@ -2512,7 +2512,7 @@ impl SliceFsFilesystem {
     /// same turn with a `Patience` that has no deadline: its wait ends only
     /// after `stall_limit` with no progress (counts `gate_deadline`) or at
     /// the stop flag (counts nothing). The caller of such a wait decides
-    /// what an end means for its handle (`fuse_callbacks::release_request`,
+    /// what an end means for its handle (`fuse_callbacks::release_request_parked`,
     /// `releasedir_request`). The FUSE `serve` takes the gate through this.
     pub(crate) fn gate_shared_bounded(&self) -> Result<GateGuard<'_>, i32> {
         // `None` for a request with no deadline: the stall limit and the

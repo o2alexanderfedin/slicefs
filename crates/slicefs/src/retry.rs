@@ -102,6 +102,13 @@ pub trait Parked: Send {
     fn ino(&self) -> u64;
     /// The payload bytes that the item owns (0 for flush and fsync).
     fn weight(&self) -> usize;
+    /// True for an item with no time end (a release, D-06): no caller waits
+    /// for its reply. The stall limit does not end it: at each stall period
+    /// with no progress it counts `busy_limit` once, prints one line, and
+    /// goes on. Only a stop or a park close ends it, after one last attempt.
+    fn endless(&self) -> bool {
+        false
+    }
 }
 
 /// One item in the park, with its timing.
@@ -110,6 +117,8 @@ pub struct Item {
     p: Option<Box<dyn Parked>>,
     ino: u64,
     weight: usize,
+    /// [`Parked::endless`] of the item.
+    endless: bool,
     /// The first time that the next attempt may start (on the park clock).
     due: Duration,
     /// The pause after the next busy attempt.
@@ -123,8 +132,8 @@ impl Item {
     /// An item for `p` with the `Patience` of its request, started before
     /// its first attempt. The park sets its due time.
     pub(crate) fn new(p: Box<dyn Parked>, wait: Option<Patience>) -> Item {
-        let (ino, weight) = (p.ino(), p.weight());
-        Item { p: Some(p), ino, weight, due: Duration::ZERO, pause: PAUSE_MIN, patience: wait }
+        let (ino, weight, endless) = (p.ino(), p.weight(), p.endless());
+        Item { p: Some(p), ino, weight, endless, due: Duration::ZERO, pause: PAUSE_MIN, patience: wait }
     }
 
     /// The deadline of the request of the item, if any.
@@ -560,7 +569,10 @@ fn run_attempt(p: &mut dyn Parked, deadline: Option<Deadline>) -> Step {
 /// A head whose attempt runs has no box and is not chosen (one thread runs the
 /// attempts, so there is none when this looks; the check is for clarity). A
 /// head whose stop flag is set is due at once: it gets its last attempt now,
-/// with no wait for the clock.
+/// with no wait for the clock. After the close of the park an endless head
+/// is due at once too: it gets its last attempt (D-06), so the drain ends.
+/// Under loom an endless head waits for the close after a busy attempt
+/// (`WAITS_FOR_CLOSE`): a model has no time, so its pause has no end.
 fn pick(st: &State, at: Duration) -> Option<u64> {
     st.queues
         .iter()
@@ -568,11 +580,17 @@ fn pick(st: &State, at: Duration) -> Option<u64> {
             let h = q.front()?;
             h.p.as_ref()?;
             let stopped = h.patience.as_ref().is_some_and(Patience::stopped);
-            (cfg!(loom) || stopped || h.due <= at).then_some((*ino, h.due))
+            let closed = h.endless && st.closed;
+            let due = if cfg!(loom) { h.due != WAITS_FOR_CLOSE } else { h.due <= at };
+            (stopped || closed || due).then_some((*ino, h.due))
         })
         .min_by_key(|&(_, due)| due)
         .map(|(ino, _)| ino)
 }
+
+/// The due time of an endless head under loom after a busy attempt: it
+/// waits for the close of the park (see `pick`).
+const WAITS_FOR_CLOSE: Duration = Duration::MAX;
 
 /// The time to the earliest due head, if no head is due now.
 fn next_due(st: &State, at: Duration) -> Option<Duration> {
@@ -618,6 +636,23 @@ fn count_exit(busy: &storage_engine::BusyCounters, v: WaitVerdict) {
     };
 }
 
+/// An endless head (a parked release) at the end of a stall period with no
+/// progress: it counts `busy_limit` once, prints one line with its inode,
+/// starts its stall period again and stays parked (D-06, D-24).
+fn stay_parked(busy: &storage_engine::BusyCounters, head: &mut Item) {
+    busy.busy_limit.fetch_add(1, Ordering::Relaxed);
+    let limit = head.patience.as_ref().map_or(Duration::ZERO, Patience::limit);
+    eprintln!(
+        "[{}][FUSE] release of ino={}: the store made no progress for {:.1} s; the release stays parked and goes on",
+        crate::util::ts(),
+        head.ino,
+        limit.as_secs_f64()
+    );
+    if let Some(p) = head.patience.as_mut() {
+        p.restart();
+    }
+}
+
 /// Remove the head of `ino` and give it up with EIO, with no lock held; then
 /// wake the waits for space. It returns the lock.
 fn give_up_head<'a>(s: &'a Shared, mut st: MutexGuard<'a, State>, ino: u64, p: Box<dyn Parked>) -> MutexGuard<'a, State> {
@@ -645,8 +680,12 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
             // moves the deadline of the request on (an item that waited behind
             // another head had no check while it waited). At its limit the
             // item ends with no attempt; a stop still gets one last attempt.
+            // An endless item does not end at the stall: it counts it and
+            // makes its attempt.
             let before = head.check();
-            if matches!(before, WaitVerdict::Deadline | WaitVerdict::Stalled) {
+            if before == WaitVerdict::Stalled && head.endless {
+                stay_parked(&s.busy, head);
+            } else if matches!(before, WaitVerdict::Deadline | WaitVerdict::Stalled) {
                 count_exit(&s.busy, before);
                 st = give_up_head(s, st, ino, p);
                 continue;
@@ -664,14 +703,29 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
                     st = s.lock();
                 }
                 Step::Busy => {
+                    let closed = st.closed;
                     let head = st.queues.get_mut(&ino).and_then(VecDeque::front_mut).expect("the running head");
                     let v = head.check();
-                    if v == WaitVerdict::Wait {
+                    if head.endless && (closed || v == WaitVerdict::Stopped) {
+                        // The last attempt of an endless item at a close or
+                        // a stop: it ends, with no count.
+                        st = give_up_head(s, st, ino, p);
+                        continue;
+                    }
+                    let stays = v == WaitVerdict::Stalled && head.endless;
+                    if stays {
+                        stay_parked(&s.busy, head);
+                    }
+                    if v == WaitVerdict::Wait || stays {
                         head.p = Some(p);
                         // The pause ends at the limit at the latest, so the
                         // exit is exact (the check before the next attempt).
                         let left = head.patience.as_ref().map_or(head.pause, Patience::left);
-                        head.due = s.clock.now().saturating_add(head.pause.min(left));
+                        head.due = if cfg!(loom) && head.endless {
+                            WAITS_FOR_CLOSE
+                        } else {
+                            s.clock.now().saturating_add(head.pause.min(left))
+                        };
                         head.pause = head.pause.saturating_mul(2).min(s.pause_max);
                     } else {
                         // One count per exit; a stop counts nothing.

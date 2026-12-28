@@ -3709,7 +3709,7 @@ fn handle_release_on_a_busy_store_gives_eio_and_keeps_the_cell_dirty() {
 
 /// A release or releasedir gate wait on its own thread, which the clock does
 /// not track: `gate_shared_bounded` with no deadline
-/// (`request::without_deadline`, as `release_request` and
+/// (`request::without_deadline`, as `release_attempt` and
 /// `releasedir_request` run it). It sends the result and the time of the
 /// clock at the result.
 struct ReleaseGateWaiter {
@@ -3918,18 +3918,23 @@ fn sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress() {
     assert_eq!(rig.counters(), before, "a wait that gets the gate counts nothing");
 }
 
-/// SC5, D-08, D-28: a release request (`release_request`) whose gate wait
-/// ends at the stall limit gives EIO and detaches nothing. The handle stays
-/// in the table and counts as a write handle, so no other release finalizes
-/// the cell, and its bytes stay in the dirty cell. After the hold ends, the
-/// unmount (destroy) stores the bytes, and a new mount reads them back. On
-/// the base the gate wait is a plain hold: no result at the stall limit.
+/// SC5, D-08, D-28, D-06: a release request whose gate wait ends at the
+/// stall limit detaches nothing and parks its work: it replies `Ok` at the
+/// limit, with one item in the park that did not detach yet. The handle
+/// stays in the table and counts as a write handle, so no other release
+/// finalizes the cell, and its bytes stay in the dirty cell. After the hold
+/// ends, the item gets the gate, detaches the handle and stores the bytes;
+/// a new mount reads them back. Plan 71-05 had the one-try release here
+/// (EIO at the limit, the bytes stored by the unmount); Plan 71-06 parks
+/// the release (D-06), so the reply is `Ok` and the park holds the item.
+/// On the base the gate wait is a plain hold: no result at the stall limit.
 #[test]
 fn sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte() {
     let m = slow_mount();
     let started = m.start();
     let fs = Arc::clone(&started.fs);
     fs.test_pause_flusher(true);
+    let park = Arc::new(RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap());
     let (ino, fh) = create_logged(&fs, "gate.bin");
     let data = seeded(51, CHUNK);
     write_logged(&fs, fh, 0, &data);
@@ -3937,27 +3942,37 @@ fn sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte() {
     let t0 = m.manual.now();
     let (go, holder) = hold_gate_on(&fs);
     let (tx, rx) = channel();
-    let (f, clock) = (Arc::clone(&fs), fs.clock());
+    let (f, p, clock) = (Arc::clone(&fs), Arc::clone(&park), fs.clock());
     let waiter = std::thread::spawn(move || {
-        let r = crate::fuse_callbacks::release_request(&f, ino, fh);
+        let r = crate::fuse_callbacks::release_request_parked(&f, &p, ino, fh);
         tx.send((r, clock.now())).ok();
     });
     let on_clock = rt::seen(|| m.manual.describe().contains("a wait for the commit gate"));
     m.manual.advance(limit);
     let got = rt::within(&rx);
-    let after = (fs.handle(fh).is_some(), fs.test_cell_of(ino), fs.test_open_count(ino));
+    let after = (fs.handle(fh).is_some(), fs.test_cell_of(ino), fs.test_open_count(ino), park.len());
     go.send(()).ok();
     holder.join().expect("the holder of the gate ended");
     rt::until("the release thread ended", || waiter.is_finished());
     waiter.join().expect("the release thread ended with no panic");
+    m.manual.advance_until(STEP, LIMIT, || park.is_empty());
+    let detached = (fs.handle(fh).is_some(), fs.test_cell_of(ino), fs.test_open_count(ino));
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
     drop(fs);
     let committed = m.unmount(started);
     let content = m.read_back("gate.bin");
-    let gave = got.map(|(r, at)| (matches!(r, EmptyResult::Error(libc::EIO)), at - t0));
-    assert_eq!(gave, Ok((true, limit)), "no result at the stall limit: the release must give EIO when its gate wait ends (it waited on the clock: {on_clock})");
-    assert_eq!(after, (true, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), 1), "the release detached nothing: the handle stays and counts as a write handle");
+    let gave = got.map(|(r, at)| (matches!(r, EmptyResult::Ok), at - t0));
+    assert_eq!(gave, Ok((true, limit)), "no result at the stall limit: the release must park its work and reply Ok when its gate wait ends (it waited on the clock: {on_clock})");
+    assert_eq!(
+        after,
+        (true, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), 1, 1),
+        "the release detached nothing: the handle stays and counts as a write handle, and the park holds the item"
+    );
+    assert_eq!(detached, (false, None, 0), "the item got the gate, detached the handle once and stored the cell");
+    assert_eq!(drained, Ok(()), "the park drained");
     assert!(committed, "the unmount commits");
-    assert!(content == data, "the unmount stored the bytes of the open file, and a new mount reads them back");
+    assert!(content == data, "the bytes of the open file are stored, and a new mount reads them back");
 }
 
 /// A directory handle of the root of `fs` with a resume cursor: a file in
@@ -4151,4 +4166,106 @@ fn rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release() 
     assert!(gone, "the inode is gone");
     assert!(logged.is_empty(), "a finalize that did not retire the cell appends no Release record: {logged:?}");
     assert!(committed, "the unmount commits");
+}
+
+// ── REL-01: a busy release goes to the park (Plan 71-06, D-06, D-07) ───────
+
+/// The rounds of the rel01 end-to-end tests: the held uploads end every
+/// `REL_ROUND`. A round waits for a busy attempt of the parked release
+/// first (`slow_round`, up to the pause and the hand-back of one attempt,
+/// about 1.2 s), so a round of 59 s can come more than one stall limit
+/// after the previous change that the item saw. 50 s keeps each round
+/// well within the stall limit.
+const REL_ROUND: Duration = Duration::from_secs(50);
+
+/// The time after `t0` at which the disk of [`rel_script`] is free: one and
+/// a half stall limits after the last round. So the parked release meets
+/// exactly one stall period with no progress (at the last round + `LIMIT`),
+/// counts it, and goes on.
+fn rel_free_at() -> Duration {
+    REL_ROUND * ROUNDS + LIMIT + LIMIT / 2
+}
+
+/// The script of the rel01 end-to-end tests, from `t0`: five rounds of
+/// real uploads (`slow_round`, each just after a busy attempt), then no
+/// progress for more than one stall limit, then the disk is free
+/// ([`rel_free_at`]).
+fn rel_script(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, t0: Duration, mut helpers: Helpers) -> Script {
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> = (1..=ROUNDS)
+        .map(|n| {
+            let (manual, slow, fs) = (Arc::clone(&m.manual), Arc::clone(&m.slow), Arc::clone(fs));
+            let event: Box<dyn FnOnce() + Send> = Box::new(move || slow_round(&manual, &slow, &fs, 600 + u64::from(n)));
+            (t0 + REL_ROUND * n, event)
+        })
+        .collect();
+    events.push((t0 + rel_free_at(), Box::new(move || helpers.free())));
+    script_on(&m.manual, events)
+}
+
+/// REL-01 / SC1, D-06, D-07: a release on a busy store frees its handle
+/// once, replies at once and finishes later in the park. On a mount, a file
+/// of 64 KiB is written; both upload slots wait in the slow backend and the
+/// open pack is full. The release request runs with a park of the mount
+/// (hand-back `RIG_HAND_BACK`). Its first attempt detaches the handle, then
+/// the finalize hands back: the request replies `Ok` at once (no clock move
+/// after the hand-back), the handle is gone, and the park holds one item
+/// with no bytes. The dirty cell stays. Uploads end every 50 s for five
+/// rounds; then no upload ends for more than one stall limit (the item
+/// counts one `busy_limit` and goes on); then the disk is free. The item
+/// finalizes the cell and appends the one `Release` record with the time
+/// of the request. After a clean unmount, a new mount reads the file back.
+/// On the plan start commit the release has no park and no hand-back: it
+/// waits on the request thread and gives EIO at the stall limit, and no
+/// item is parked.
+#[test]
+fn rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh) = create_logged(&fs, "rel01.bin");
+    let data = seeded(61, CHUNK);
+    write_logged(&fs, fh, 0, &data);
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let busy_limit = fs.busy_counters().snapshot().busy_limit;
+    let t0 = m.manual.now();
+    let r = m.manual.drive(STEP, 2 * LIMIT, || {
+        let _time = crate::oplog::Clock::freeze_at(RELEASE_TIME);
+        crate::fuse_callbacks::release_request_parked(&fs, &park, ino, fh)
+    });
+    let at = m.manual.now() - t0;
+    let after_reply = (fs.handle(fh).is_some(), fs.test_open_count(ino), fs.test_cell_of(ino), park.len(), park.bytes());
+    let logged_at_reply = release_times(&fs, ino);
+    // The script starts after the reply: before it, no upload ends, so no
+    // thread under test uploads into the held disk.
+    let script = rel_script(&m, &fs, t0, helpers);
+    m.manual.advance_until(STEP, 8 * LIMIT, || park.is_empty());
+    let finished_at = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 8 * LIMIT, || script.ended());
+    script.join();
+    let stalls = fs.busy_counters().snapshot().busy_limit - busy_limit;
+    let cell = fs.test_cell_of(ino);
+    let logged = release_times(&fs, ino);
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("rel01.bin");
+    assert!(matches!(r, EmptyResult::Ok), "the release gave {r:?} after {at:?}: on a busy store it must park and reply Ok at once");
+    assert!(at >= RIG_HAND_BACK && at <= STEP, "the release replied after {at:?}: it must reply at its hand-back ({RIG_HAND_BACK:?}), with no wait for the item");
+    assert_eq!(
+        after_reply,
+        (false, 0, Some(crate::filesystem::CellView { write_handles: 0, dirty: true }), 1, 0),
+        "at the reply: the handle is gone, the dirty cell stays, and the park holds one item with no bytes"
+    );
+    assert!(logged_at_reply.is_empty(), "no Release record before the cell is retired: {logged_at_reply:?}");
+    assert!(finished_at >= rel_free_at(), "the item finished at {finished_at:?}, before the disk was free at {:?}", rel_free_at());
+    assert_eq!(stalls, 1, "the item counts busy_limit once for the one stall period with no progress, and goes on");
+    assert_eq!(cell, None, "the item finalized and retired the cell");
+    assert_eq!(logged, vec![RELEASE_TIME], "one Release record, with the time of the release request");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
 }

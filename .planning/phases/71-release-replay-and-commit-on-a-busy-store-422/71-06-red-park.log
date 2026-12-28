@@ -1,0 +1,19 @@
+# HEAD ce9f2127362a0b7e27300aa1791df951a90ccdd3
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/mount.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/request.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# task 1: stub release_request_parked (calls the one-try release_request), test of the behavior
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.35s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bc7d-d3a3-744a-bd2f-0ff4af306d2d
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... FAILED
+failures:
+---- patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later stdout ----
+01a2bc7d-d39a-7704-b2d7-c5fb6b0f6d9f base
+[11:51:37.075][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 60 s (the upload slots stay full)
+thread 'patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later' (117412726) panicked at crates/slicefs/src/patient_wait_tests.rs:4176:5:
+the release gave Error(5) after 60s: on a busy store it must park and reply Ok at once
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 879 filtered out; finished in 12.85s
+error: test failed, to rerun pass `-p slicefs --lib`
