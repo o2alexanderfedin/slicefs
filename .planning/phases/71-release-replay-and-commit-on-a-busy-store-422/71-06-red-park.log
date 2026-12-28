@@ -51,3 +51,15 @@ the first release: Error(5)
 thread 'patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order' (117497847) panicked at crates/slicefs/src/patient_wait_tests.rs:4295:5:
 the first release: Error(5)
 test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 883 filtered out; finished in 2.40s
+
+# decision (b) of the orchestrator: a request behind a parked release keeps its own wait
+# HEAD 3844f733f1b9f3acbd2236a8cf3dfc63a6268b4c; the tree has the new tests, and the code of (b) is turned off (expire_behind_endless is not called, next_due looks at the heads only): the behaviour of HEAD
+running 3 tests
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free ... ok
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... FAILED
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119131692) panicked at crates/slicefs/src/retry.rs:1935:9:
+the item behind the endless head did not end by its stall limit
+thread 'patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress' (119131690) panicked at crates/storage-engine/src/manual_clock.rs:429:17:
+ManualClock::advance_until: the condition is still false after 120s of virtual time (limit 120s)
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 889 filtered out; finished in 4.18s

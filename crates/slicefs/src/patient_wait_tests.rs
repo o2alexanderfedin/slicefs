@@ -4570,3 +4570,155 @@ fn rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmo
     assert!(committed, "the unmount commits");
     assert!(content == data, "the unmount stored the dirty cell, and a new mount reads the file back");
 }
+
+/// A flush request of `fh` (inode `ino`) through the park `park`, in the
+/// shape of the FUSE flush (`fuse_callbacks::flush_request`: the request
+/// scope, then `retry_or_park` with one gate hold for each attempt). It
+/// returns at once when the request is parked. The reply comes on `Timed`
+/// with the clock time and the state of the cell of `ino` at the reply.
+fn flush_parked(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u64) -> Timed<(EmptyResult, Option<crate::filesystem::CellView>)> {
+    let (tx, rx) = channel();
+    let _scope = crate::fuse_callbacks::request_scope(fs);
+    let (done_fs, attempt_fs) = (Arc::clone(fs), Arc::clone(fs));
+    let attempt = move |fs: &SliceFsFilesystem| {
+        let _op = fs.gate_shared();
+        crate::handlers::flush_once(fs, ino, fh)
+    };
+    retry_or_park(
+        fs,
+        park,
+        "flush",
+        ino,
+        0,
+        || attempt(fs),
+        move || Box::new(move || attempt(&attempt_fs)),
+        move |r| {
+            // The reply can run on the retry thread: a cell lock there needs the gate.
+            let cell = {
+                let _op = done_fs.gate_shared();
+                done_fs.test_cell_of(ino)
+            };
+            tx.send(((r, cell), done_fs.clock().now())).ok();
+        },
+    );
+    rx
+}
+
+/// D-01, D-06 (orchestrator decision (b)): a flush that waits behind a
+/// parked release of its inode keeps its own wait. On a busy store (both
+/// upload slots wait, the open pack is full, no upload ends) a release
+/// parks its finalize. A flush of a second handle of the file then goes
+/// behind it (no attempt of its own, no clock move). With no progress of
+/// the store the flush ends with EIO at its stall limit, counted once as a
+/// request exit (`request_deadline`: its deadline and its stall limit end
+/// at the same time, and the deadline wins the tie). The release stays
+/// parked and counts its own stall period (`busy_limit`). After the disk is
+/// free the release finalizes, and a new mount reads the file back. Before
+/// decision (b) the flush waited as long as the release.
+#[test]
+fn rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh) = create_logged(&fs, "behind.bin");
+    let data = seeded(79, CHUNK);
+    write_logged(&fs, fh, 0, &data);
+    let reader = match crate::handlers::handle_open(&fs, ino, libc::O_RDONLY) {
+        crate::handlers::OpenResult::Ok(fh, _) => fh,
+        crate::handlers::OpenResult::Error(e) => panic!("open: errno {e}"),
+    };
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r, _) = release_on(&m, &fs, &park, ino, fh, RELEASE_TIME);
+    let before = fs.busy_counters().snapshot();
+    let t1 = m.manual.now();
+    let reply = flush_parked(&fs, &park, ino, reader);
+    let parked = (park.len(), reply.try_recv().is_err(), m.manual.now() - t1);
+    let mut got = None;
+    m.manual.advance_until(STEP, 2 * LIMIT, || {
+        got = got.take().or_else(|| reply.try_recv().ok());
+        got.is_some()
+    });
+    let counted = fs.busy_counters().snapshot();
+    let release_parked = (park.len(), fs.test_cell_of(ino));
+    helpers.free();
+    m.manual.advance_until(STEP, LIMIT, || park.is_empty());
+    let logged = release_times(&fs, ino);
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    assert!(matches!(crate::handlers::handle_release(&fs, ino, reader), EmptyResult::Ok), "the release of the reader");
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("behind.bin");
+    let ((flushed, _), at) = got.unwrap();
+    let dirty = Some(crate::filesystem::CellView { write_handles: 0, dirty: true });
+    assert!(matches!(r, EmptyResult::Ok), "the release: {r:?}");
+    assert_eq!(parked, (2, true, Duration::ZERO), "the flush went behind the release with no attempt and no clock move");
+    assert!(matches!(flushed, EmptyResult::Error(libc::EIO)), "the flush behind the release got {flushed:?} at {at:?}: with no progress it must end with EIO at its stall limit");
+    assert!(at_limit(at, t1), "the flush ended at {at:?}: its stall limit is {:?} after {t1:?}", LIMIT);
+    assert_eq!(
+        (counted.request_deadline - before.request_deadline, counted.busy_limit - before.busy_limit),
+        (1, 1),
+        "one request exit for the flush, one stall period of the release"
+    );
+    assert_eq!(release_parked, (1, dirty), "the release stays parked, and its dirty cell stays");
+    assert_eq!(logged, vec![RELEASE_TIME], "the release finalized after the disk was free");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// D-06, the order per inode with progress: a flush that waits behind a
+/// parked release runs after it. On a busy store a release parks its
+/// finalize, and a flush of a second handle goes behind it. Then the disk
+/// is free: the release finalizes (the cell is retired, its `Release`
+/// record is written), and only then the flush runs and replies `Ok`: at
+/// its reply the cell is gone.
+#[test]
+fn rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh) = create_logged(&fs, "after.bin");
+    let data = seeded(80, CHUNK);
+    write_logged(&fs, fh, 0, &data);
+    let reader = match crate::handlers::handle_open(&fs, ino, libc::O_RDONLY) {
+        crate::handlers::OpenResult::Ok(fh, _) => fh,
+        crate::handlers::OpenResult::Error(e) => panic!("open: errno {e}"),
+    };
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r, _) = release_on(&m, &fs, &park, ino, fh, RELEASE_TIME);
+    let reply = flush_parked(&fs, &park, ino, reader);
+    let parked = park.len();
+    let t1 = m.manual.now();
+    let script = script_on(&m.manual, vec![(t1 + 10 * STEP, Box::new(move || helpers.free()))]);
+    let mut got = None;
+    m.manual.advance_until(STEP, LIMIT, || {
+        got = got.take().or_else(|| reply.try_recv().ok());
+        got.is_some()
+    });
+    m.manual.advance_until(STEP, LIMIT, || script.ended());
+    script.join();
+    let logged = release_times(&fs, ino);
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    assert!(matches!(crate::handlers::handle_release(&fs, ino, reader), EmptyResult::Ok), "the release of the reader");
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("after.bin");
+    let ((flushed, cell_at_reply), at) = got.unwrap();
+    assert!(matches!(r, EmptyResult::Ok), "the release: {r:?}");
+    assert_eq!(parked, 2, "the flush went behind the release");
+    assert!(matches!(flushed, EmptyResult::Ok), "the flush behind the release got {flushed:?} at {at:?}");
+    assert!(at >= t1 + 10 * STEP, "the flush replied at {at:?}, before the disk was free");
+    assert_eq!(cell_at_reply, None, "the flush ran after the release: at its reply the release had retired the cell");
+    assert_eq!(logged, vec![RELEASE_TIME], "one Release record");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
