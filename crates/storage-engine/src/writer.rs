@@ -292,6 +292,14 @@ pub struct SlotWait {
     yield_from: Option<Duration>,
 }
 
+/// The state of the upload waits of one [`Writer::flush`] call (see
+/// [`Writer::flush_turn`]): one stall for the whole call, from its first wait
+/// turn, and the scope of the wait in slices while the call waits.
+struct FlushWait<'s> {
+    stall: Option<Stall>,
+    scope: Option<SliceScope<'s>>,
+}
+
 /// The result of [`Writer::try_put`], a put that never waits for a free
 /// upload slot.
 #[doc(hidden)]
@@ -2414,6 +2422,53 @@ impl Writer {
         Ok(())
     }
 
+    /// One turn of an upload wait of [`Writer::flush`]. The caller holds
+    /// `fl` and found that it must wait: for a slot of a pack of many objects
+    /// (`flush_wait_slot`), or for the packs sealed before the call. It tests
+    /// its condition again after `Ok`. `w` is the state of the whole `flush`
+    /// call. In this order:
+    ///
+    /// 1. A sealed pack that `want` accepts failed its upload: the flush
+    ///    uploads it again on its own thread, after the end of the scope
+    ///    (`None`: no pack is taken, see the failed upload thread in
+    ///    `flush`).
+    /// 2. The lease is lost (`Core::lost`): the flush gives `LeaseLost`.
+    /// 3. The stall: `Store::progress` did not change for
+    ///    [`Tuning::slot_stall`] from the first turn of the call. The flush
+    ///    gives `Busy(slot_stall)` and adds 1 to `busy.slot_wait`. An upload
+    ///    end of any writer of the store is progress.
+    ///
+    /// Else the turn waits one slice of the time to the stall, at most the
+    /// wake cap of the writer ([`Writer::slot_wake`]). The close flag of the
+    /// front is not read: the close of a front sets it before its own flush.
+    /// The hand-back of the thread is not read either: only a put of a caller
+    /// with a park hands back. As in [`Writer::slot_turn`], each turn reads
+    /// the progress count and the clock as one snapshot (#853), and the turn
+    /// holds `fl` from its checks to the wait, so no wake is lost.
+    fn flush_turn<'s>(&'s self, w: &mut FlushWait<'s>, mut fl: MutexGuard<'_, Flight>, want: Option<&dyn Fn(&Sealed) -> bool>) -> Result<()> {
+        let (progress, now) = crate::stall::progress_at(|| self.store.progress.load(Ordering::Acquire), &*self.store.clock);
+        let limit = self.store.t.slot_stall;
+        let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
+        if let Some(want) = want
+            && let Some(job) = Self::claim(&mut fl, want)
+        {
+            drop(fl);
+            drop(w.scope.take());
+            return self.upload(job);
+        }
+        if self.core.lost.load(Ordering::SeqCst) {
+            return Err(Error::LeaseLost);
+        }
+        if stall.observe(progress, now) {
+            self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::Busy(limit));
+        }
+        let left = stall.left(now);
+        // `fl` is held from the checks above to this wait (see the doc).
+        drop(self.core.slot.wait_timeout(fl, w.scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
+        Ok(())
+    }
+
     /// Uploads a sealed pack on this thread (see [`Core::upload`]).
     fn upload(&self, job: Job) -> Result<()> {
         self.core.upload(job, false)
@@ -2578,23 +2633,22 @@ impl Writer {
                 break upto;
             };
         }
+        let mut w = FlushWait { stall: None, scope: None };
         let mut fl = lock(&self.core.flight);
-        while fl.packs.iter().any(|s| s.seq < upto) {
+        let before = |s: &Sealed| s.seq < upto;
+        while fl.packs.iter().any(before) {
             // An upload thread failed: the flush gives its error when no
             // upload of its packs runs any more, and does not upload the
             // failed pack again (the next flush does).
-            if fl.failed.is_some() {
-                if !fl.packs.iter().any(|s| s.seq < upto && s.busy) {
-                    break;
-                }
-            } else if let Some(job) = Self::claim(&mut fl, |s| s.seq < upto) {
-                drop(fl);
-                self.upload(job)?;
-                fl = lock(&self.core.flight);
-                continue;
+            let failed = fl.failed.is_some();
+            if failed && !fl.packs.iter().any(|s| s.seq < upto && s.busy) {
+                break;
             }
-            fl = self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner());
+            let want: Option<&dyn Fn(&Sealed) -> bool> = if failed { None } else { Some(&before) };
+            self.flush_turn(&mut w, fl, want)?;
+            fl = lock(&self.core.flight);
         }
+        drop(w.scope.take());
         match fl.failed.take() {
             Some(e) => Err(e),
             None => Ok(()),

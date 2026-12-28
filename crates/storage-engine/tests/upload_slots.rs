@@ -10,6 +10,7 @@
 //! says so. Each test runs on a `ManualClock`; real time only bounds the
 //! events of other threads.
 
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
@@ -79,16 +80,19 @@ fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
 struct Spy {
     clock: Arc<ManualClock>,
     reads: Mutex<std::collections::HashMap<ThreadId, Vec<Duration>>>,
-    sliced: Mutex<std::collections::HashSet<ThreadId>>,
+    /// The slices of each thread so far.
+    sliced: Mutex<std::collections::HashMap<ThreadId, usize>>,
     /// When on, `slice` records the wait on the `ManualClock` and then gives
     /// `left` itself, as `SystemClock` does: one condvar wait blocks for the
     /// whole time that is left, unless a notify wakes it.
     whole: bool,
+    /// See [`Spy::bump_at`].
+    bump: Mutex<Option<(ThreadId, Duration, Arc<AtomicU64>)>>,
 }
 
 impl Spy {
     fn new(clock: Arc<ManualClock>, whole: bool) -> Arc<Spy> {
-        Arc::new(Spy { clock, reads: Default::default(), sliced: Default::default(), whole })
+        Arc::new(Spy { clock, reads: Default::default(), sliced: Default::default(), whole, bump: Mutex::new(None) })
     }
 
     /// The first time at or after `t` that `id` read, if there is one.
@@ -98,12 +102,40 @@ impl Spy {
 
     /// True when `id` has waited in slices.
     fn has_sliced(&self, id: ThreadId) -> bool {
-        self.sliced.lock().unwrap().contains(&id)
+        self.slices_of(id) > 0
+    }
+
+    /// The slices of `id` so far.
+    fn slices_of(&self, id: ThreadId) -> usize {
+        self.sliced.lock().unwrap().get(&id).copied().unwrap_or(0)
+    }
+
+    /// Arms the clock for the thread `id` and the time `at`: the first
+    /// `now()` of that thread at or after that time adds 1 to `progress`
+    /// before it reads the time (an upload of the store that ends between
+    /// the read of the count and the read of the clock of that turn, #853).
+    /// A read of that thread before that time does not use it up.
+    fn bump_at(&self, id: ThreadId, at: Duration, progress: Arc<AtomicU64>) {
+        *self.bump.lock().unwrap() = Some((id, at, progress));
+    }
+
+    /// True when the armed change of the count came (see `bump_at`).
+    fn bumped(&self) -> bool {
+        self.bump.lock().unwrap().is_none()
     }
 }
 
 impl Clock for Spy {
     fn now(&self) -> Duration {
+        let mut bump = self.bump.lock().unwrap();
+        if let Some((id, at, progress)) = &*bump
+            && *id == std::thread::current().id()
+            && self.clock.now() >= *at
+        {
+            progress.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *bump = None;
+        }
+        drop(bump);
         let t = self.clock.now();
         self.reads.lock().unwrap().entry(std::thread::current().id()).or_default().push(t);
         t
@@ -117,7 +149,7 @@ impl Clock for Spy {
         let got = self.clock.slice(left, s);
         // Mark only after the clock has the record of the wait: a test that
         // sees the mark moves the clock at once.
-        self.sliced.lock().unwrap().insert(std::thread::current().id());
+        *self.sliced.lock().unwrap().entry(std::thread::current().id()).or_default() += 1;
         if self.whole { left } else { got }
     }
 
@@ -382,24 +414,24 @@ impl Values for Forge {
     }
 }
 
-/// The result of a put on its own thread, and the time of the clock when it
-/// returned.
-type Got = (Result<ObjectId, Error>, Duration);
+/// The result of a call on its own thread (a put gives an `ObjectId`, a
+/// flush gives `()`), and the time of the clock when it returned.
+type Got<T = ObjectId> = (Result<T, Error>, Duration);
 
-/// A put P that runs on its own thread.
-struct Pending {
-    rx: mpsc::Receiver<Got>,
+/// A call (a put P, or a flush F) that runs on its own thread.
+struct Pending<T = ObjectId> {
+    rx: mpsc::Receiver<Got<T>>,
     id: ThreadId,
 }
 
-impl Pending {
-    /// The result, if P has returned.
-    fn now(&self) -> Option<Got> {
+impl<T> Pending<T> {
+    /// The result, if the call has returned.
+    fn now(&self) -> Option<Got<T>> {
         self.rx.try_recv().ok()
     }
 
-    /// The result, when P returns within `EVENT` of real time.
-    fn wait(&self) -> Option<Got> {
+    /// The result, when the call returns within `EVENT` of real time.
+    fn wait(&self) -> Option<Got<T>> {
         // real time: watchdog: the bound of the result of the put on its own thread; a put that does not return fails the test
         self.rx.recv_timeout(EVENT).ok()
     }
@@ -1437,5 +1469,138 @@ fn eng02_wait_slot_event_returns_at_once_after_an_event_since_seen() {
     assert!(got.is_ok(), "the wait gave {got:?}");
     assert_eq!(r.manual.now(), t, "the clock moved");
     waiter.join().unwrap();
+    r.reads_back(&[], 0);
+}
+
+// ── Owner answer Q3 of Phase 71: the waits of `flush` end at the stall ───────
+
+/// Waits (real time, at most 5 s) until `cond` is true, and gives false at
+/// the bound. A test uses it as a soft gate before it moves the clock: a
+/// wait with no clock never slices, and the test then fails at its result
+/// with the reason of the missing rule, not here.
+fn soon(mut cond: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        if cond() {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        // real time: event poll: a wait of a flush on the clock; false at the bound, and the test then fails at its result
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+impl Two {
+    /// Row 2 of the flush waits: `n` helper threads (at most 2) each put one
+    /// object on writer A and flush. Each flush seals the open pack and
+    /// uploads it on its helper thread, where the upload holds. After it the
+    /// open packs of writer A are empty: a flush of writer A seals nothing,
+    /// makes no slot wait and no upload of its own, and waits only in its
+    /// final loop for the packs of the helpers.
+    fn seal_a(&mut self, n: usize) {
+        self.gate.hold_next(n);
+        for k in 1..=n {
+            let d = noise(200 + k as u64, OBJECT);
+            let (a, put) = (self.a.clone(), d.clone());
+            let h = std::thread::Builder::new()
+                .name(format!("sealed-{k}"))
+                .spawn(move || {
+                    let got = a.put(&put);
+                    let flushed = a.flush().map(|()| storage_engine::object_id(&put));
+                    vec![got, flushed]
+                })
+                .unwrap();
+            self.fillers.push(h);
+            self.gate.wait_held(k);
+            self.filled.push(d);
+        }
+    }
+
+    /// Starts F: a flush of writer A on its own thread.
+    fn flush_a(&self) -> Pending<()> {
+        let (tx, rx) = mpsc::channel();
+        let (a, manual) = (self.a.clone(), self.manual.clone());
+        let h = std::thread::Builder::new()
+            .name("flush".to_string())
+            .spawn(move || {
+                let got = a.flush();
+                tx.send((got, manual.now())).ok();
+            })
+            .unwrap();
+        Pending { rx, id: h.thread().id() }
+    }
+
+    /// True when the thread `id` waits on the clock within 5 s of real time
+    /// (see `soon`).
+    fn waits_on_clock(&self, id: ThreadId) -> bool {
+        soon(|| self.spy.has_sliced(id))
+    }
+}
+
+/// F gives `Busy(LIMIT)` at exactly the stall limit with no progress: the
+/// clock moves in steps of 1 s from `start` to `start + LIMIT + 1 s`. F read
+/// the clock at the limit, and the stall counts once on `busy.slot_wait`.
+/// `sliced` is the result of the gate before the first step.
+fn flush_stall(r: &Two, f: &Pending<()>, sliced: bool, start: Duration) {
+    for _ in 0..(LIMIT + STEP).as_secs() {
+        r.manual.advance(STEP);
+    }
+    let Some((got, at)) = f.wait() else {
+        panic!("no Busy at the stall limit: the flush wait has no limit");
+    };
+    assert!(sliced, "the flush did not wait on the clock before the clock moved");
+    assert!(matches!(got, Err(Error::Busy(d)) if d == LIMIT), "the flush gave {got:?} at {at:?}; it must give Busy({LIMIT:?}) at the stall limit");
+    assert_eq!(r.spy.first_read_from(f.id, start + LIMIT), Some(start + LIMIT), "the flush did not read the clock at the stall limit");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
+}
+
+/// Q3, row 2: the wait of `flush` for the packs sealed before the call. Two
+/// helper threads hold both slots with the uploads of their own flushes, and
+/// the open packs of writer A are empty. F makes no slot wait; with no
+/// upload end it gives `Busy(LIMIT)` at exactly the stall limit. After the
+/// holds end, each object reads back.
+#[test]
+fn flush_upload_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress() {
+    let _dog = watchdog("flush_upload_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress", DOG);
+    let mut r = Two::case1();
+    r.seal_a(2);
+    let waits = r.a.slot_waits();
+    let f = r.flush_a();
+    let sliced = r.waits_on_clock(f.id);
+    let start = r.manual.now();
+    flush_stall(&r, &f, sliced, start);
+    assert_eq!(r.a.slot_waits(), waits, "the flush made a slot wait: the test must reach the wait for the sealed packs");
+    r.reads_back(&[], 0);
+}
+
+/// Q3, a guard: the flush of row 2 waits while writer B ends an upload every
+/// 59 s for 10 rounds (590 s). F gives no `Busy`; when the holds end, it
+/// gives Ok, and each object reads back.
+#[test]
+fn flush_waits_through_ten_rounds_of_store_progress() {
+    let _dog = watchdog("flush_waits_through_ten_rounds_of_store_progress", DOG);
+    let mut r = Two::case1();
+    r.seal_a(2);
+    let f = r.flush_a();
+    // The base waits off the clock: there is no slice to wait for.
+    r.waits_on_clock(f.id);
+    let start = r.manual.now();
+    let script = r.rounds_b(start);
+    for k in 1..=ROUNDS {
+        r.manual.advance(ROUND);
+        if let Some((got, at)) = f.now() {
+            panic!("the flush gave {got:?} at {at:?} (round {k}) while writer B ended an upload every {ROUND:?}");
+        }
+    }
+    script.join().expect("the rounds of writer B");
+    r.gate.open();
+    let Some((got, at)) = f.wait() else {
+        panic!("the flush did not return after the held uploads ended");
+    };
+    got.unwrap_or_else(|e| panic!("the flush gave {e:?} at {at:?} while writer B ended an upload every {ROUND:?}"));
+    assert!(at >= start + ROUND * ROUNDS, "the flush returned at {at:?}, before the last round");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot::default(), "a busy source counted");
     r.reads_back(&[], 0);
 }
