@@ -1082,8 +1082,21 @@ fn open_file_at_destroy(wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> (Ri
 /// the stall limit of the slot wait (`slot_stall`: no upload ends). At that
 /// event the disk is free, so a commit after the finalize can finish.
 /// Returns the result of `shutdown`, the clock time and the slot waits.
+///
+/// The thread that frees the disk is a tracked loop of the clock (the rule
+/// of `with_slow_disk`, #588): at each step of the clock it reads the count
+/// of slot waits. At the first change it stops the helpers, ends the hold,
+/// and waits until both helpers have ended, so their uploads have ended and
+/// the store counted them. The clock does not move during that pass. Since
+/// Plan 71-03 (owner answer Q3) the sync of the commit after the finalize
+/// waits for the held uploads on the clock, and gives the busy error after
+/// `slot_stall` with no progress. A free of the disk off the clock let the
+/// pump of `drive` pass the stall limit of that sync before the uploads
+/// ended.
 fn busy_shutdown(r: &Rig) -> (bool, Duration, u64) {
     let stop = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    let freed = AtomicBool::new(false);
     let got = thread::scope(|s| {
         let helpers = slow_disk(r, s, &stop);
         // The helpers stop and the disk is freed also when an assert fails.
@@ -1091,25 +1104,35 @@ fn busy_shutdown(r: &Rig) -> (bool, Duration, u64) {
         r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
         // After the fill: its hand-back counts on `slot_wait` too.
         let slot_waits = r.fs.busy_counters().snapshot().slot_wait;
-        let stop = &stop;
-        // The disk is free at an event: the put of the finalize gave up (it
-        // counts one slot wait). Not at a time of the clock: a commit after
-        // the finalize can wait for the held uploads in real time (a sync),
-        // and then the clock does not move. The end of the scope joins the
-        // helpers: with the disk free, their uploads end, and a put that
-        // waits for a slot looks again within the wake cap of the writer.
-        s.spawn(move || {
-            let _helpers = helpers;
-            let t = Instant::now();
-            while r.fs.busy_counters().snapshot().slot_wait == slot_waits && t.elapsed() < HELD_WAIT {
-                // real time: event poll: the slot-wait count of the store (no event)
-                thread::sleep(Duration::from_millis(2));
-            }
-            stop.store(true, Ordering::SeqCst);
-            r.mem.hold_writes(false);
-        });
+        let (stop, done, freed) = (&stop, &done, &freed);
+        // A destroy that gives up and returns before the disk thread saw the
+        // count: the guard moves the clock one step, so the thread wakes,
+        // frees the disk and ends (also when the destroy panics).
+        let _end_disk = EndDisk { r, done, freed };
         let t0 = r.manual.now();
         r.manual.drive(STEP, LIMIT, || {
+            let (tracked, is_tracked) = mpsc::channel();
+            // The disk is free at an event: the put of the finalize gave up
+            // (it counts one slot wait). Not at a time of the clock.
+            s.spawn(move || {
+                // The clock does not move while this loop runs its pass.
+                let _track = r.manual.track("the free of the disk at the busy finalize");
+                tracked.send(()).unwrap();
+                let start = r.manual.now();
+                while r.fs.busy_counters().snapshot().slot_wait == slot_waits && !done.load(Ordering::SeqCst) && r.manual.now() - start < LIMIT {
+                    r.manual.sleep(STEP);
+                }
+                stop.store(true, Ordering::SeqCst);
+                r.mem.hold_writes(false);
+                // An event: the channel disconnects when both helpers have
+                // ended, so their uploads have ended.
+                for () in helpers.iter() {}
+                freed.store(true, Ordering::SeqCst);
+            });
+            // The destroy starts only when the clock tracks the disk thread.
+            // The clock does not move in this wait: `drive` tracks this
+            // closure as running. A hang here ends at the watchdog.
+            is_tracked.recv().expect("the disk thread ended before it was tracked");
             // No hand-back: the destroy thread waits by the rule of the engine.
             let committed = r.fs.shutdown();
             (committed, r.manual.now() - t0, r.fs.busy_counters().snapshot().slot_wait - slot_waits)
