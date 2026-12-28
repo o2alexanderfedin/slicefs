@@ -131,3 +131,129 @@ error: test failed, to rerun pass `-p slicefs --lib`
 # reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
 # killed by the named test, earlier than the plan text says: the parked item retires the cell of the new writer, and the next write through the new handle fails with EBADF (errno 9)
 RESULT M34: red
+
+# loop
+# PD/71-sc7-loop.sh 120 6 (the whole patient_wait_tests module), no build while it ran
+# HEAD 3974d6a26dd6c9d477136f2657e37e1db20cea74
+# runs ok: 119
+RUN 102: FAILED patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate 
+    ---- patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back stdout ----
+    thread '<unnamed>' (117927158) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+    ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back) has not finished its pass
+    thread 'lease-renew' (117927479) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+    ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back) has not finished its pass
+    thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (117924084) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+    ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back) has not finished its pass
+    ---- patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back stdout ----
+    thread '<unnamed>' (117927258) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+    ManualClock::advance: after 60s of real time, at 130.05s: loop the closure of drive (thread patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back) has not finished its pass
+    thread 'lease-renew' (117926335) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+    ManualClock::advance: after 60s of real time, at 130.05s: loop the closure of drive (thread patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back) has not finished its pass
+    thread 'patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back' (117924090) panicked at crates/storage-engine/src/manual_clock.rs:384:13:
+    ManualClock::advance: after 60s of real time, at 130.05s: loop the closure of drive (thread patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back) has not finished its pass
+    ---- patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate stdout ----
+    thread '<unnamed>' (117927703) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+    ManualClock::advance: after 60s of real time, at 61s: loop the closure of drive (thread patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate) has not finished its pass
+    thread 'lease-renew' (117926783) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+    ManualClock::advance: after 60s of real time, at 61s: loop the closure of drive (thread patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate) has not finished its pass
+    thread 'patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate' (117924113) panicked at crates/storage-engine/src/manual_clock.rs:384:13:
+    ManualClock::advance: after 60s of real time, at 61s: loop the closure of drive (thread patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate) has not finished its pass
+    test result: FAILED. 66 passed; 3 failed; 0 ignored; 0 measured; 819 filtered out; finished in 95.20s
+SC7 runs=120 failed_runs=1 g839_failures=0 other_failures=3 load=131.27/106.99
+# other failures: run 102, three tests at once at the 60 s real-time limit of ManualClock; not g839. Issue #862 (opened the same day; related to #842).
+# extra mutations for the guards (after the review): HEAD 332dc9a565967028bf389d06350b120fd20ad914
+
+# break: X-follow crates/slicefs/src/fuse_callbacks.rs: the first attempt has no follow branch: a follow mount takes the detach and finalize path
+# HEAD 332dc9a565967028bf389d06350b120fd20ad914
+# diff of the break:
+#   -        if fs.is_following() {
+#   -            // A `follow` mount: the handle keeps a view, not a cell. The
+#   -            // one-try release frees it and does no store work of the mount.
+#   -            return handle_release(fs, ino, fh);
+#   -        }
+#   +        // X-follow: no follow branch.
+running 1 test
+test patient_wait_tests::rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view ... FAILED
+thread 'patient_wait_tests::rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view' (118071365) panicked at crates/slicefs/src/patient_wait_tests.rs:4465:5:
+assertion `left == right` failed: the release freed the slot of the inode in the view of its handle
+  left: 1
+ right: 0
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 13.87s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/fuse_callbacks.rs exits 0
+# guard of rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view (Rule 1 fix of Task 1): with no follow branch the release keeps the view and the slot of its handle
+RESULT X-follow: red
+
+# break: X-stop crates/slicefs/src/retry.rs: a stopped endless head gives up with no last attempt
+# HEAD 332dc9a565967028bf389d06350b120fd20ad914
+# diff of the break:
+#   +            // X-stop: a stopped endless head gives up with no attempt.
+#   +            if before == WaitVerdict::Stopped && head.endless {
+#   +                st = give_up_head(s, st, ino, p);
+#   +                continue;
+#   +            }
+running 1 test
+test retry::tests::an_endless_item_gets_one_last_attempt_at_a_stop ... FAILED
+thread 'retry::tests::an_endless_item_gets_one_last_attempt_at_a_stop' (118085994) panicked at crates/slicefs/src/retry.rs:1848:9:
+assertion `left == right` failed: one last attempt, then give_up
+  left: [(1, "give_up")]
+ right: [(1, "attempt"), (1, "give_up")]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 3.19s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# guard of an_endless_item_gets_one_last_attempt_at_a_stop: with the break the item gives up with no last attempt
+RESULT X-stop: red
+
+# break: X-close crates/slicefs/src/retry.rs: after a busy attempt at a park close an endless head stays parked
+# HEAD 332dc9a565967028bf389d06350b120fd20ad914
+# diff of the break:
+#   -                    if head.endless && closed {
+#   +                    if false && head.endless && closed {
+running 1 test
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it has been running for over 60 seconds
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it ... FAILED
+thread 'retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it' (118105750) panicked at crates/slicefs/src/retry.rs:968:13:
+no event: close_and_drain did not end: the close must make the endless item due
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 60.73s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# guard of the close rule after a busy attempt (a_park_close_makes_an_endless_item_due_and_ends_it): with the break the item stays parked at the close and close_and_drain does not end (real-time bound 60 s)
+RESULT X-close: red
+
+# break: X-gate crates/slicefs/src/fuse_callbacks.rs: the detach of a release runs before its gate wait, outside serve
+# HEAD 332dc9a565967028bf389d06350b120fd20ad914
+# diff of the break:
+#   +    // X-gate: the detach runs before the gate wait, outside serve.
+#   +    if !*detached && !fs.is_following() {
+#   +        *detached = true;
+#   +        if !matches!(fs.release_detach(fh), Some(crate::filesystem::Detached { write: true, .. })) {
+#   +            return Some(EmptyResult::Ok);
+#   +        }
+#   +    }
+running 1 test
+test patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte ... FAILED
+thread 'patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte' (118130434) panicked at crates/slicefs/src/patient_wait_tests.rs:3927:5:
+assertion `left == right` failed: the release detached nothing: the handle stays and counts as a write handle, and the park holds the item
+  left: (false, Some(CellView { write_handles: 0, dirty: true }), 0, 1)
+ right: (true, Some(CellView { write_handles: 1, dirty: true }), 1, 1)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 2.42s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/fuse_callbacks.rs exits 0
+# guard of sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte (P9: no detach when the gate wait ended): with the break the handle is gone before the gate wait
+RESULT X-gate: red
+
+# break: X-wr04 crates/slicefs/src/filesystem.rs: a finalize that failed retires the dirty cell too (WR-04 gone)
+# HEAD 332dc9a565967028bf389d06350b120fd20ad914
+# diff of the break:
+#   -        if g.retired || g.write_handles > 0 || (r.is_err() && !Self::is_clean(&g.file)) {
+#   +        // X-wr04: a finalize that failed retires the dirty cell too.
+#   +        if g.retired || g.write_handles > 0 {
+running 1 test
+test patient_wait_tests::rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount ... FAILED
+thread 'patient_wait_tests::rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount' (118139766) panicked at crates/slicefs/src/patient_wait_tests.rs:1872:58:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 0.35s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+# guard of rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount: with the break the busy first attempt retires the dirty cell, and the file cannot be read after a new mount (the panic is the unwrap of test_read in SlowMount::read_back at line 1872; the log filter dropped its message line)
+RESULT X-wr04: red
+
