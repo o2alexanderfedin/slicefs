@@ -1,0 +1,147 @@
+# One-off desktop validation of #854. Never run untrusted PR code on a
+# self-hosted machine. This file lives only on the dedicated ci branch.
+name: "#854 desktop macOS validation"
+on:
+  push:
+    branches: ["ci/854-mac-validation"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: slicefs-854-desktop-mac
+  cancel-in-progress: false
+
+jobs:
+  desktop:
+    if: github.repository == 'o2alexanderfedin/slicefs' && github.ref == 'refs/heads/ci/854-mac-validation' && github.event_name == 'push'
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 75
+    env:
+      CHECKOUT: ${{ github.workspace }}/slice-854-${{ github.run_id }}-${{ github.run_attempt }}
+      RUST_BACKTRACE: "1"
+      O_SHA: fe9f9a66fa60d79e37cde1366fc8435c9949e777
+      A_SHA: 7c3bf997bcb9a649a314a97a08d0291fb60ba11d
+      B_SHA: 62ca5fa53ee9e6f365c63a92fd5d92aa6bf78747
+      D_SHA: bf806910aeeb9eacd430f887e6b6ff35b9462e53
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          path: slice-854-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Prepare isolated build and log directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$HOME/.cargo/bin" /opt/homebrew/bin /usr/local/bin >> "$GITHUB_PATH"
+          work=$(mktemp -d "${RUNNER_TEMP%/}/slicefs-854.XXXXXX")
+          mkdir -p "$work/results" "$work/bin" "$work/scratch"
+          echo "WORKROOT=$work" >> "$GITHUB_ENV"
+
+      - name: Check desktop toolchain and system
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            sw_vers
+            uname -m
+            sysctl -n hw.logicalcpu
+            rustc --version
+            cargo --version
+            python3 --version
+            uptime
+          } 2>&1 | tee "$WORKROOT/results/host.txt"
+          # A child regression deliberately aborts. Prevent large core dumps.
+          ulimit -c 0
+          printf '%s\n' "$WORKROOT/scratch" > "$WORKROOT/results/scratch.txt"
+
+      - name: Build pinned revisions and run the actual Rust tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          export CARGO_TARGET_DIR="$WORKROOT/target"
+          export TMPDIR="$WORKROOT/scratch"
+          build() {
+            local label="$1" sha="$2"
+            local source="$WORKROOT/src-$label"
+            git -C "$CHECKOUT" worktree add --detach "$source" "$sha"
+            (
+              cd "$source"
+              cargo test --locked -p storage-engine --test pack_list --no-run --message-format=json \
+                2> >(tee "$WORKROOT/results/build-$label.stderr" >&2) \
+                > "$WORKROOT/results/build-$label.jsonl"
+            )
+            local binary
+            binary=$(python3 - "$WORKROOT/results/build-$label.jsonl" <<'PY'
+          import json, sys
+          paths = []
+          for line in open(sys.argv[1]):
+              row = json.loads(line)
+              if row.get("reason") == "compiler-artifact" and row.get("target", {}).get("name") == "pack_list" and row.get("executable"):
+                  paths.append(row["executable"])
+          if len(paths) != 1:
+              raise SystemExit(f"Expected one pack_list binary, got {paths!r}")
+          print(paths[0])
+          PY
+            )
+            cp "$binary" "$WORKROOT/bin/$label"
+            echo "Built $label at $sha"
+          }
+          # Fail early on candidate compilation or correctness failures.
+          build D "$D_SHA"
+          "$WORKROOT/bin/D" --nocapture 2>&1 | tee "$WORKROOT/results/candidate-full.log"
+          build O "$O_SHA"
+          build A "$A_SHA"
+          build B "$B_SHA"
+
+      - name: Paired measurements on desktop under controlled light load
+        shell: bash
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          cd "$CHECKOUT"
+          # Two CPU burners and one bounded scratch churn worker avoid
+          # saturating the user's desktop. Each block runs A,B,B,A.
+          failed=0
+          compare() {
+            local first="$1" second="$2" name="$3"
+            echo "=== $name: $first versus $second ==="
+            python3 scripts/bench-pack-list-watchdog.py \
+              "$WORKROOT/bin/$first" "$WORKROOT/bin/$second" \
+              --rounds 1 --cpu-burners 2 --io-burners 1 --scratch "$WORKROOT/scratch" \
+              --output "$WORKROOT/results/$name" || failed=1
+          }
+          compare O D original-vs-candidate
+          compare A B instrumentation-vs-page-count
+          compare B D page-count-vs-stall-watchdog
+          # Emit raw phase/counter/object metrics into the job log too.
+          grep -hE 'PACK_LIST_(PHASE|REQUESTS|OBJECTS|WATCHDOG)|tracer: record|test result:' \
+            "$WORKROOT/results"/*/*.log || true
+          exit "$failed"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && env.WORKROOT != ''
+        with:
+          name: slicefs-854-desktop-validation
+          path: ${{ env.WORKROOT }}/results
+          if-no-files-found: warn
+
+      - name: Clean only this job's temporary worktrees
+        if: always() && env.WORKROOT != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$WORKROOT" in
+            "${RUNNER_TEMP%/}"/slicefs-854.*)
+              for label in O A B D; do
+                if test -d "$WORKROOT/src-$label"; then
+                  git -C "$CHECKOUT" worktree remove --force "$WORKROOT/src-$label"
+                fi
+              done
+              rm -rf -- "$WORKROOT"
+              ;;
+            *) echo "Refusing to clean an unexpected path" >&2; exit 1 ;;
+          esac
