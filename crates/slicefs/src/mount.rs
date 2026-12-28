@@ -6009,12 +6009,21 @@ mod tests {
                     let _hand_back = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
                     fill_to_the_cap(&cs).map(|()| crate::oplog::replay_log(&fs, &log))
                 };
-                // The free of the disk: the clock moves while the helpers end.
-                stop.store(true, SeqCst);
-                hook.hold_writes(false);
-                while alive.load(SeqCst) > 0 {
-                    clock.sleep(REL02_STEP);
-                }
+                // The free of the disk, on a tracked thread: the clock does
+                // not move until the helpers have ended (each one ends after
+                // its upload ended in real time), as in `rel02_run`.
+                std::thread::scope(|f| {
+                    f.spawn(|| {
+                        let _track = clock.track("the free of the disk of the M10 test");
+                        stop.store(true, SeqCst);
+                        hook.hold_writes(false);
+                        let t = std::time::Instant::now();
+                        while alive.load(SeqCst) > 0 && t.elapsed() < HOLD_CAP {
+                            // real time: event poll: the end of the helpers (no event)
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    });
+                });
                 r
             })
         });
