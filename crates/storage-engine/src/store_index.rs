@@ -105,6 +105,15 @@ const SHARD_BYTES: usize = 2 * NAME_BYTES;
 pub const MANIFEST_PREFIX: &str = "m-";
 /// The prefix of the keys of the commit deltas.
 pub const DELTA_PREFIX: &str = "d-";
+/// Immutable, advisory repair requests. Older releases ignore these keys.
+pub(crate) const REPAIR_PREFIX: &str = "r-";
+
+pub(crate) fn is_repair_key(key: &str) -> bool {
+    key.strip_prefix(REPAIR_PREFIX).is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// The most delta keys that one round of the collector merges: one LIST
 /// page. (A branch open reads at most `Tuning::index_keys_max` keys.)
 pub const DELTA_LIST: usize = 1000;

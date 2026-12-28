@@ -440,3 +440,39 @@ rechecks lease/GC exclusions, and authenticates pack membership through
 the table as before. A lost run triggers the ordinary manifest-refresh
 path, and a changed index handle makes speculative results advisory misses
 that are looked up again.
+
+### Delta negative filters and durable scrub repair
+
+For deltas copied to scratch (at most 64 KiB), the open checks every location
+page locally once to build an optional 1 KiB in-memory Bloom filter. A filter
+is used only if the entire walk succeeded. It skips negative probes, never
+proves a hit, and adds no backend GETs. At most 1 MiB of filters is retained
+per handle. Ranged remote deltas do not incur an eager scan; durable per-delta
+filters that could eliminate the initial whole-object copies are future work.
+`delta_filter_bytes` and `delta_filter_skips` expose the actual overhead and
+negative probes.
+
+Scrub's streaming content verification checks the configured hash of each
+referenced run, filter, and delta. On writer-compatible stores a confirmed
+missing or corrupt object also creates a unique immutable advisory `r-`
+repair request. A normal GC lists these keys in its cut and forces an index
+rebuild, then removes only the listed requests after a replacement manifest
+is durable. Index-only compaction does not acknowledge requests. Unknown
+manifest versions are not interpreted. Read-only scrub never writes repair
+requests; transient I/O and malformed unrecognized keys are diagnostics, not
+automatic evidence of repairable index damage. Explicit
+`gc --rebuild-index` remains available.
+
+### Why payload-only validation is unsafe in format 11
+
+A payload hash proves that bytes match an object ID; it does not prove
+membership in a pack's authenticated table. An advisory location may name
+an offset inside an unrelated entry (including raw bytes of identical
+content), or an obsolete pack. If a writer accepts that location as a
+dedup hit, subsequent GC and a cold reader enumerate the actual pack table
+and cannot find the ID. Format 11 authenticates the table as a whole, not
+each table entry through an independent Merkle proof. Therefore a
+multi-entry pack must still be validated by its actual table, unless an
+equivalent authenticated membership proof or validated immutable table
+cache is available. The one-entry optimization and bounded index probes
+preserve this invariant. No payload-only fast path is enabled.

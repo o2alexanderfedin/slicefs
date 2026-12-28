@@ -606,8 +606,12 @@ fn scrub_with(
     // the ordinary object walk cannot detect damage to its runs or filters.
     // Keep these findings in the bounded errors list, not the file-damage
     // list: index damage is not evidence of lost user data.
-    if let Err(e) = storage_engine::index_scrub::scrub_index(refs.store(), &mut |line| findings.error(line)) {
-        findings.error(format!("store index: could not complete verification: {e}"));
+    match storage_engine::index_scrub::scrub_index_with_repair(
+        refs.store(), opened.access == crate::header::Access::ReadWrite, &mut |line| findings.error(line),
+    ) {
+        Ok(true) => warn("store index: a repair request was published for the next full gc", json),
+        Ok(false) => {}
+        Err(e) => findings.error(format!("store index: could not complete verification: {e}")),
     }
 
     // Step 3: the path pass of each root, only after damage, each through a

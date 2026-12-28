@@ -4,7 +4,7 @@
 
 use crate::error::Result;
 use crate::store::Store;
-use crate::store_index::{DELTA_PREFIX, MANIFEST_PREFIX, Manifest, parse_delta_key, parse_manifest_key};
+use crate::store_index::{DELTA_PREFIX, MANIFEST_PREFIX, REPAIR_PREFIX, Manifest, parse_delta_key, parse_manifest_key};
 use storage::{ErrorKind, SnapName, Space, StoreError};
 
 /// Verify the newest known manifest and all listed delta objects. Report
@@ -20,11 +20,29 @@ use storage::{ErrorKind, SnapName, Space, StoreError};
 /// # Errors
 /// The index key listing or the recheck of a key failed.
 pub fn scrub_index(store: &Store, finding: &mut dyn FnMut(String)) -> Result<()> {
+    scan_index(store, finding).map(drop)
+}
+
+/// On a writer-compatible store, persistent damage also creates a unique
+/// advisory repair request. It is never acknowledged before a full collector
+/// has published a new manifest, and cannot be confused with pack damage.
+/// Returns whether a repair request was published.
+pub fn scrub_index_with_repair(store: &Store, writable: bool, finding: &mut dyn FnMut(String)) -> Result<bool> {
+    if !scan_index(store, finding)? || !writable {
+        return Ok(false);
+    }
+    let key = format!("{REPAIR_PREFIX}{:032x}", store.random()?);
+    storage::swap_sure(&*store.values, Space::Index, &key, None, &[1])?;
+    Ok(true)
+}
+
+fn scan_index(store: &Store, finding: &mut dyn FnMut(String)) -> Result<bool> {
+    let mut repair = false;
     let keys = store.again(|| store.values.list(Space::Index, MANIFEST_PREFIX, None, 1))?;
     if let Some((key, _)) = keys.into_iter().next() {
         if let Some((bytes, version)) = store.get(Space::Index, &key)? {
             if Manifest::is_unknown_version(&bytes) {
-                return Ok(());
+                return Ok(false);
             }
             if parse_manifest_key(&key).is_none() {
                 finding(format!("store index: malformed manifest key {key}; investigate the index key"));
@@ -33,10 +51,12 @@ pub fn scrub_index(store: &Store, finding: &mut dyn FnMut(String)) -> Result<()>
                     if let Err(e) = verify(store, name)
                         && store.get(Space::Index, &key)?.is_some_and(|(_, v)| v == version)
                     {
+                        repair |= matches!(e.kind, ErrorKind::NotFound | ErrorKind::Corrupt);
                         finding(object_finding(name, &e));
                     }
                 }
             } else if store.get(Space::Index, &key)?.is_some_and(|(_, v)| v == version) {
+                repair = true;
                 finding(format!("store index: malformed manifest {key}; run slicefs gc --rebuild-index"));
             }
         }
@@ -49,6 +69,7 @@ pub fn scrub_index(store: &Store, finding: &mut dyn FnMut(String)) -> Result<()>
                 if let Err(e) = verify(store, name)
                     && store.get(Space::Index, &key)?.is_some()
                 {
+                    repair |= matches!(e.kind, ErrorKind::NotFound | ErrorKind::Corrupt);
                     finding(object_finding(name, &e));
                 }
             }
@@ -60,7 +81,8 @@ pub fn scrub_index(store: &Store, finding: &mut dyn FnMut(String)) -> Result<()>
             None => {}
         }
         Ok(())
-    })
+    })?;
+    Ok(repair)
 }
 
 fn object_finding(name: SnapName, e: &StoreError) -> String {
