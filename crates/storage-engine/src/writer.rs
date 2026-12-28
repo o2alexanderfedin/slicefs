@@ -2373,11 +2373,11 @@ impl Writer {
     /// `Flight::events` is not read here: it is for a caller that lets
     /// `flight` go between its look and its wait ([`Writer::wait_slot_event`]).
     fn slot_turn<'s>(&'s self, w: &mut SlotWait, scope: &mut Option<SliceScope<'s>>, mut fl: MutexGuard<'_, Flight>, large: bool) -> Result<()> {
-        // One read of the clock and of the progress for each turn: the
-        // stall, the hand-back and the slice count from them. The first turn
-        // starts the stall and the hand-back, also when it uploads.
-        let progress = self.store.progress.load(Ordering::Acquire);
-        let now = self.store.clock.now();
+        // One snapshot of the progress and of the clock for each turn (the
+        // count did not change while the time was read, #853): the stall,
+        // the hand-back and the slice count from them. The first turn starts
+        // the stall and the hand-back, also when it uploads.
+        let (progress, now) = crate::stall::progress_at(|| self.store.progress.load(Ordering::Acquire), &*self.store.clock);
         let limit = self.store.t.slot_stall;
         let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
         let from = *w.yield_from.get_or_insert(now);

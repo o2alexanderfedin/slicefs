@@ -720,7 +720,8 @@ impl CellGuard<'_> {
         let mut p = Patience::start(self.content, self.stall_limit, crate::request::deadline());
         while let Some(token) = self.stepping.clone() {
             let part = || (Arc::as_ptr(&token.progress) as usize, token.progress.load(Ordering::Relaxed));
-            match p.check(part()) {
+            // The part is read in the snapshot of the check (#853).
+            match p.check_with(part) {
                 Verdict::Wait => {}
                 Verdict::Stopped => return Err(libc::EIO),
                 Verdict::Deadline => {
@@ -6894,6 +6895,123 @@ mod tests {
         });
         assert_eq!(r, Err(libc::EIO));
         assert_eq!(at, round * ROUNDS + limit, "EIO exactly the stall limit after the last move");
+        assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { step_wait: before.step_wait + 1, ..before });
+    }
+
+    /// A store clock that passes each call to a `ManualClock`. When armed for
+    /// a thread, a count and a time, it adds 1 to the count inside the first
+    /// `now()` of that thread at or after that time outside a wait in slices,
+    /// before it gives the time: a move of the step between the read of the
+    /// step token and the read of the clock of the check of the turn. (The
+    /// wait of the step reads the clock in its slice scope too, and then ends
+    /// by the time; its own condition reads the token again, so a move there
+    /// is seen by any check.)
+    struct MoveInNow {
+        clock: Arc<storage_engine::ManualClock>,
+        armed: std::sync::Mutex<Option<(std::thread::ThreadId, Arc<AtomicU64>, Duration)>>,
+        in_wait: std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+    }
+
+    impl storage_engine::Clock for MoveInNow {
+        fn now(&self) -> Duration {
+            let mut armed = self.armed.lock().unwrap();
+            if let Some((id, count, at)) = armed.as_ref()
+                && *id == std::thread::current().id()
+                && !self.in_wait.lock().unwrap().contains(id)
+                && storage_engine::Clock::now(&*self.clock) >= *at
+            {
+                count.fetch_add(1, Ordering::AcqRel);
+                *armed = None;
+            }
+            drop(armed);
+            storage_engine::Clock::now(&*self.clock)
+        }
+        fn sleep(&self, d: Duration) {
+            storage_engine::Clock::sleep(&*self.clock, d);
+        }
+        fn slice(&self, left: Duration, s: storage_engine::InScope) -> Duration {
+            self.in_wait.lock().unwrap().insert(std::thread::current().id());
+            self.clock.slice(left, s)
+        }
+        fn wait_ends(&self, s: storage_engine::InScope) {
+            self.in_wait.lock().unwrap().remove(&std::thread::current().id());
+            self.clock.wait_ends(s);
+        }
+        fn track(&self, name: &str) -> Option<Box<dyn storage_engine::LoopTrack>> {
+            self.clock.track(name)
+        }
+    }
+
+    /// On a panic of the test thread, it moves the manual clock on, so that a
+    /// step waiter on that clock ends by its stall: the scope of the test
+    /// then ends and the test fails, and does not hang.
+    struct EndWaitOnPanic<'a>(&'a storage_engine::ManualClock, Duration);
+
+    impl Drop for EndWaitOnPanic<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.advance(self.1);
+            }
+        }
+    }
+
+    /// #853: the step wait reads the step token in the snapshot of its check
+    /// (`Patience::check_with`). The step moves between the read of the token
+    /// and the read of the clock of the turn at the stall limit: the move came
+    /// before that time, so the wait goes on and ends with EIO exactly the
+    /// stall limit after the move, not at the first limit.
+    #[test]
+    fn wait_step_sees_a_move_of_the_step_between_its_reads_of_the_token_and_the_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let clock = Arc::new(MoveInNow { clock: manual.clone(), armed: std::sync::Mutex::new(None), in_wait: Default::default() });
+        let fs = fs_on(&dir, clock.clone());
+        let limit = Duration::from_secs(10);
+        fs.test_set_stall_limit(limit);
+        let before = fs.busy_counters().snapshot();
+        let cell = FileCell::new(5, &(Arc::new(storage_engine::SystemClock::default()) as Arc<dyn storage_engine::Clock>));
+        let token = StepToken::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (r, at) = std::thread::scope(|s| {
+            let (fs, cell, manual, token) = (&fs, &cell, &manual, &token);
+            let waiter = s.spawn(move || {
+                let mut g = fs.lock_cell(cell);
+                g.stepping = Some(token.clone());
+                let r = g.wait_step();
+                g.stepping = None;
+                tx.send((r, storage_engine::Clock::now(&**manual))).unwrap();
+            });
+            let _end = EndWaitOnPanic(manual, limit * 3);
+            // The waiter waits on the clock until `end` (its stall); an exit
+            // of the waiter before that is the failure of the test.
+            let waits_until = |end: Duration| {
+                let start = Instant::now();
+                while manual.next_deadline() != Some(end) {
+                    if let Ok((r, at)) = rx.try_recv() {
+                        panic!("the step waiter gave {r:?} at {at:?}: it missed the move of the step that came before the time it read");
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(5), "the step waiter does not wait until {end:?} on the manual clock");
+                    std::thread::yield_now();
+                }
+            };
+            waits_until(limit);
+            *clock.armed.lock().unwrap() = Some((waiter.thread().id(), Arc::clone(&token.progress), limit));
+            manual.advance(limit);
+            // The advance settles at the read of the wait; the check of the
+            // turn reads the clock after that wait ended by the time.
+            let start = Instant::now();
+            while clock.armed.lock().unwrap().is_some() {
+                assert!(start.elapsed() < Duration::from_secs(5), "the check of the turn at the limit did not read the clock");
+                std::thread::yield_now();
+            }
+            waits_until(limit + limit);
+            manual.advance(limit - Duration::from_nanos(1));
+            assert!(rx.try_recv().is_err(), "no exit before the limit after the move");
+            manual.advance(Duration::from_nanos(1));
+            rx.recv_timeout(Duration::from_secs(5)).expect("the waiter ends at the stall limit")
+        });
+        assert_eq!(r, Err(libc::EIO));
+        assert_eq!(at, limit + limit, "EIO exactly the stall limit after the move");
         assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { step_wait: before.step_wait + 1, ..before });
     }
 
