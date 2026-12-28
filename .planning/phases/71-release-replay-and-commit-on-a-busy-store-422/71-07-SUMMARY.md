@@ -32,9 +32,11 @@ key-files:
     - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-07-mutations.log
     - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-07-suites.log
     - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-07-suites-first-run.log
+    - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-07-suites-abort-run.log
   modified:
     - crates/slicefs/src/oplog.rs
     - crates/slicefs/src/handlers.rs
+    - crates/slicefs/src/filesystem.rs (open_logged: the busy mark of a busy read)
     - crates/slicefs/src/mount.rs (tests module only)
     - crates/slicefs-cli/tests/store_busy_tests.rs
 
@@ -50,11 +52,11 @@ duration: 330min
 completed: 2026-12-28
 
 actuals:
-  tokens: 22739  # chars/4 of the crate diff against the plan start
+  tokens: 24188  # chars/4 of the crate diff against the plan start
   tasks: 3
-  commits: 8  # measured from the ledger before the last docs commit
+  commits: 14  # measured from the ledger before the last docs commit
 plan_head_before: 96ba896eb425a2089c908f80fce97c352dd04455
-plan_head_after: f27619e86df7a523f7d1c738f3857bbb8daaf372
+plan_head_after: b06182ac00d00777a6af317f3a9bd784eaf173a8
 ---
 
 # Phase 71 Plan 07: The replay waits on a busy store Summary
@@ -87,8 +89,8 @@ plan_head_after: f27619e86df7a523f7d1c738f3857bbb8daaf372
 | Setxattr | Yes, a large value (`xattr::spill`). | Yes, with the read of the inode |
 | Removexattr | No put. Its read of the inode can be busy (71-04). | Yes, with the read of the inode |
 | Write | Yes, the stream steps put chunks during the record. | Yes (`write_retried`) |
-| Write, the open of the record | No. `open_logged` with no `O_TRUNC` reads the inode and calls `open_write(ino, false)`: no put. | No (kept as on the base) |
-| Flush | Yes. | Yes, already (`busy_retrying`). Its give-up keeps the old text, with no reason. |
+| Write, the open of the record | No. `open_logged` with no `O_TRUNC` reads the inode and calls `open_write(ino, false)`: no put. Its read of the inode can be busy. | Yes, since owner decision 3 (`6ba9aab1`); the `ENOENT`-only skip did not change |
+| Flush | Yes. | Yes: first `busy_retrying`, since owner decision 2 (`6ba9aab1`) `retry_busy` of `flush_once`, so a give-up names the reason |
 | Release, the release half of Truncate, finish | Yes (the finalize). | Yes (`release`) |
 | Truncate, the `O_TRUNC` open | Yes (the empty manifest page). | Yes |
 
@@ -129,6 +131,7 @@ In each red test the read-back after a new start was complete: no loss on the ba
   - `oplog::tests::the_text_of_a_failed_step_names_the_reason_of_a_give_up` (all four `GiveUp` reasons and no give-up).
   - `oplog::tests::a_truncate_whose_inode_read_is_busy_is_tried_again` (two busy reads: the read of the open, then the check of a gone inode).
 - Other replay callers: `slicefs-cli --test replay_memory_tests` 1 passed, `--test write_log_replay_tests` 34 passed.
+- After the owner decisions: `oplog::tests` 19 passed; the no-progress test of `store_busy_tests` has five cases (write, symlink, setattr, release, flush) and passes.
 - Runs: `oplog::tests` 16 passed (17 with the symlink test); `mount::tests` 104 passed, 0 ignored (before the symlink and M10 tests); `store_busy_tests -- --exact a_busy_truncate_in_a_replay_fails_the_replay` 1 passed; the suite job below.
 
 ## Mutations (71-07-mutations.log)
@@ -148,6 +151,10 @@ In each red test the read-back after a new start was complete: no loss on the ba
 | X-busyread | a busy read before a change sets no busy mark | `oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies` |
 | X-write-gaveup | a give-up of the Write arm counts the record as applied | `store_busy_tests::a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit` |
 | X-trunc-busyread | a busy read of the inode in a truncate try sets no busy mark | `oplog::tests::a_truncate_whose_inode_read_is_busy_is_tried_again` |
+| X-flush-typed | the Flush arm goes back to `handle_flush` | `store_busy_tests::a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit` (flush case) |
+| X-open-mark | `open_logged` sets no busy mark for a busy read | `oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again` |
+| X-open-retry | the open of a Write record has one try | `oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again` |
+| M35 (again) | the Write arm skips every failed open, on the arm after decision 3 | the two #850 tests |
 
 After each revert, `git diff --quiet -- <file>` exited 0.
 
@@ -163,6 +170,7 @@ M10 is an equivalent mutant at the mount. `note_replayed` acts only at the next 
 - Suite job, first run (`71-07-suites-first-run.log`, HEAD `c63a07ef`): `-p slicefs --lib` 898 passed, 1 failed (`a_failed_replay_marks_nothing_as_replayed`, deviation 10); `store_busy_tests` 26 passed; `SUITES runs=2 failed=1`. A stop: the cause was fixed and committed (`cab473c8`).
 - Suite job, second run (HEAD `cab473c8`): `-p slicefs --lib` 899 passed, 0 failed, 0 ignored (248 s); `store_busy_tests` 26 passed; `SUITES runs=2 failed=0`. It went stale with the tests of `17654bb0`.
 - Suite job, third run (`71-07-suites.log`, HEAD `f27619e8`, cap 90 min): `-p slicefs --lib` 901 passed, 0 failed, 0 ignored (253 s); `store_busy_tests` 27 passed; `SUITES runs=2 failed=0`. The suite check of rule 6 passes (no crate change after the run).
+- Suite job after the owner decisions: the run at `6c33c43d` aborted (`71-07-suites-abort-run.log`, see above). The run at `b06182ac` (`71-07-suites.log`, cap 90 min): `-p slicefs --lib` 902 passed, 0 failed, 0 ignored (235 s); `store_busy_tests` 27 passed; `SUITES runs=2 failed=0`; the suite check passes. The gates ran again at `b06182ac`: time inventory exit 0, storage inventory exit 0, `LEDGER ok`, clippy `result=ok`, `UNSAFE ... result=ok`.
 - The gates ran again at `f27619e8`: time inventory exit 0, storage inventory exit 0, `LEDGER ok rows=22 kept=20 retired=2 pending=0`, clippy `CLIPPY ... result=ok`, `UNSAFE ... result=ok`.
 - `Cargo.lock` and the `Cargo.toml` files did not change.
 
@@ -202,7 +210,16 @@ A truncate, a write, a size change, an xattr change, a symbolic link and a relea
 - Fix (`cab473c8`): the free runs on a tracked thread that waits, with the clock held, until the helpers end (as `rel02_run` does). Then 15 loop runs of the rig tests passed, M10 is red again on the fixed test (third M10 entry in the log), and the second suite run passed.
 - The free thread takes its track after its spawn, with no handshake. The clock can move a few steps in that gap. That is harmless: the replay returned before the spawn, and only the real-time wait for the helpers needs the clock held.
 
-## Owner questions
+## Owner decisions after the plan (orchestrator, 2026-12-28)
+
+The four questions below went to the orchestrator. Its answers: (1) keep; (2) yes; (3) yes; (4) no answer needed.
+- Decision 2 (`6ba9aab1`): the Flush arm runs `retry_busy` of `handlers::flush_once` (the typed form of `busy_retrying`). A give-up now adds the D-11 reason. Red first (`f330f368`): the flush case of `a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit` gave up at 7.55 s with the text `write log record 2 (flush) did not replay: errno 5: Flush { ino: 1000 }` (no reason). Mutation X-flush-typed (back to `handle_flush`) is red.
+- Decision 3 (`6ba9aab1`): one rule, as `manifest_err`: `open_logged` sets the busy mark of the thread when its read of the inode gives `MetaError::Busy`. The open of a `Write` record runs on `retry_busy`; `ENOENT` still skips, any other failure still stops at once with `bad("write")`. Red first (`f330f368`): `oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again` failed with `write log record 0 (write) did not replay: errno 5`. Mutations X-open-mark (no mark in `open_logged`) and X-open-retry (one try of the open) are red. M35 ran again on the changed arm and is red on both #850 tests.
+- The red-test commit `f330f368` has two failing tests; the next commit `6ba9aab1` makes them green.
+- Suite run at `6c33c43d` (`71-07-suites-abort-run.log`): the slicefs lib process ended with SIGABRT. The only unfinished test with an abort watchdog was `a_busy_write_in_a_replay_is_tried_again` (120 s real time). The test took 1.5 to 3 s alone, but more than 60 s in parallel `mount::` runs at a high machine load: it wrote 4 MiB of noise, tried the write 57 times in 59 s of clock and read 4 MiB back, all in a debug build. Fix (`1aa40f42`): 256 KiB to a new file, stall limit 7 s, free at 6 s (store progress before the stall limit, as before). It now takes 0.6 s alone, and M8 is red on it again (`record 1 (write) did not replay`). This changes the plan text ("4 MiB", "freed 59 s later") for the cause above; the point of the test did not change.
+- Effect outside the replay: a FUSE open whose inode read is busy now also leaves the busy mark. Every retry loop clears the mark before its try, and `manifest_err` sets it the same way on other paths. Today no store read gives `Busy` outside the test hook.
+
+## Owner questions (answered above)
 
 1. `finish` only detaches the other replay handles after the first failure (no finalize). The replay fails anyway and the bytes stay in the log. Keep this, or finalize each handle once more (N stall limits on a dead store)?
 2. A `Flush` give-up keeps the old text with no reason (the plan keeps `busy_retrying`; D-11 asks for the reason in every give-up). Put `Flush` on the typed retry too?
@@ -212,6 +229,8 @@ A truncate, a write, a size change, an xattr change, a symbolic link and a relea
 ## Flakes and issues
 
 - Two failures seen once, both of test rigs that let the `ManualClock` move while held uploads ended in real time (deviations 2 and 10). Both rigs now free the disk with the clock held. Fixed the same day; no issue.
+- A third: the 120 s watchdog of `a_busy_write_in_a_replay_is_tried_again` aborted the suite process at `6c33c43d` (too much work for a parallel debug run, see the owner decisions). Fixed the same day (`1aa40f42`); no issue.
+- One process slip: a `cargo test` loop that I thought had ended still ran its last iteration when I started the next `cargo test`, so two cargo processes overlapped for a short time.
 - #862 and #864 did not show in this plan's runs.
 - No new GitHub issue.
 - `patient_wait_tests.rs` was not touched (not the rig, not the tests).
@@ -229,7 +248,13 @@ A truncate, a write, a size change, an xattr change, a symbolic link and a relea
 | 3 | `5d43ac25` | docs(71-07): the suite logs, the third M10 run and the summary |
 | 3 (review) | `17654bb0` | test(71-07): give-ups of the write, symlink, size-change and release arms |
 | 3 (review) | `f27619e8` | test(71-07): guard mutations X-write-gaveup and X-trunc-busyread, both red |
-| 3 | (last docs commit) | docs(71-07): the third suite run and the summary after the review |
+| 3 | `4fb1b9ae` | docs(71-07): the third suite run and the summary after the review |
+| decisions | `f330f368` | test(71-07): red tests of owner decisions 2 and 3 |
+| decisions | `6ba9aab1` | feat(71-07): flush give-ups name the reason; a busy read in a write open waits |
+| decisions | `6c33c43d` | test(71-07): mutations of owner decisions 2 and 3, all red |
+| decisions | `1aa40f42` | test(71-07): the busy write test writes 256 KiB with a 7 s stall limit |
+| decisions | `b06182ac` | test(71-07): M8 red on the smaller busy write test; the aborted suite log |
+| decisions | (last docs commit) | docs(71-07): the suite run and the summary after the owner decisions |
 
 ## Self-Check
 
