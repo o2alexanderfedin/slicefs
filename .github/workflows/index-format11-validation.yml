@@ -1,0 +1,33 @@
+name: Format-11 mixed-release compatibility
+on:
+  push:
+    branches: [validation/format11-488edfbe]
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    name: v2.6.0 and v2.7.0 against current format 11
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      INDEXED: "1"
+      GH_TOKEN: ${{ github.token }}
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 488edfbe7c4f8a28d5b1404164bf0e894cec2bf3
+          persist-credentials: false
+      - name: Confirm exact candidate
+        run: test "$(git rev-parse HEAD)" = '488edfbe7c4f8a28d5b1404164bf0e894cec2bf3'
+      - name: Format-11 golden fixture and old release interoperability
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/docker-linux-test/run.sh fixture-v11 2>&1 | tee "$RUNNER_TEMP/format11-fixture.log"
+          scripts/docker-linux-test/run.sh old-binaries 2>&1 | tee "$RUNNER_TEMP/format11-mixed.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: format11-compatibility
+          path: ${{ runner.temp }}/format11-*.log
