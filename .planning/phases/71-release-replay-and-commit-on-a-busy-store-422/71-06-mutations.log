@@ -445,3 +445,10 @@ error: test failed, to rerun pass `-p slicefs --lib`
 # reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
 # killed by both named tests at their asserts: the item behind the endless head never ends while the store makes no progress
 RESULT X-behind-full: red
+
+# loop (third run, after decision (b); PD/71-sc7-loop.sh 120 6, no build while it ran)
+# HEAD 5a4c579e6068f6ec32833ee376f207628975598b
+RUN 7: FAILED patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back 
+ManualClock::advance: after 60s of real time, at 151s: loop the closure of drive (thread patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back) has not finished its pass
+SC7 runs=120 failed_runs=1 g839_failures=0 other_failures=1 load=69.47/107.06
+# other failures: 1, an older test (Phase 70), at the 60 s real-time limit of ManualClock: the class of #862
