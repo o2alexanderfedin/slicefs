@@ -1,0 +1,133 @@
+# 71-06 mutations (rule 2): each break, the output of the named tests, the result; each break is reverted and checked with git diff --quiet
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+
+# break: M45 crates/slicefs/src/request.rs: Patience::restart reads the store count and then the clock in two plain reads (no progress_at)
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   -        let (count, now) = storage_engine::progress_at(|| self.content.progress(), &*self.clock);
+#   +        let count = self.content.progress();
+#   +        let now = self.clock.now();
+running 1 test
+test request::tests::patience_restart_reads_the_count_and_the_clock_as_one_snapshot ... FAILED
+thread 'request::tests::patience_restart_reads_the_count_and_the_clock_as_one_snapshot' (117536652) panicked at crates/slicefs/src/request.rs:903:9:
+assertion `left == right` failed: a change in the restart is not a change after the restart: the stall is at exactly the restart time + the limit
+  left: Wait
+ right: Stalled
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 5.67s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/request.rs exits 0
+RESULT M45: red
+
+# break: M3 crates/slicefs/src/retry.rs: an endless item gives up at Stalled like other items (before and after an attempt)
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   -            if before == WaitVerdict::Stalled && head.endless {
+#   +            if false && before == WaitVerdict::Stalled && head.endless {
+#   -                    let stays = v == WaitVerdict::Stalled && head.endless;
+#   +                    let stays = false && v == WaitVerdict::Stalled && head.endless;
+running 2 tests
+test retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period ... FAILED
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... FAILED
+---- retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period stdout ----
+thread 'retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period' (117545472) panicked at crates/slicefs/src/retry.rs:1817:9:
+assertion `left == right` failed: one busy_limit for each stall period, no other count
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 1 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 3 }
+thread 'patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later' (117545471) panicked at crates/slicefs/src/patient_wait_tests.rs:4220:5:
+the item finished at 312s, before the disk was free at 340s
+    retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 886 filtered out; finished in 16.78s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed by both named tests: the unit test counts one busy_limit (the item gave up at the first stall), the end-to-end item ended at the stall at 312 s, before the disk was free
+RESULT M3: red
+
+# break: M4 crates/slicefs/src/fuse_callbacks.rs: the release request waits for its parked item and replies at its end
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   +            // M4: wait for the item, reply at its end.
+#   +            let clock = fs.clock();
+#   +            while !park.is_empty() {
+#   +                clock.sleep(Duration::from_millis(50));
+#   +            }
+running 1 test
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... FAILED
+thread 'patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later' (117554287) panicked at crates/storage-engine/src/manual_clock.rs:238:17:
+ManualClock::drive: the closure still waits after the limit of 120s of virtual time (now 121s)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 10.72s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/fuse_callbacks.rs exits 0
+# killed by the named test: the request thread waits for the item, so the drive of the request reaches its virtual limit (120 s) with no reply: the reply is not at once
+RESULT M4: red
+
+# break: M5 crates/slicefs/src/retry.rs: a park close does not make an endless item due (pick)
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   -            let closed = h.endless && st.closed;
+#   +            let closed = false && h.endless && st.closed;
+running 1 test
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it has been running for over 60 seconds
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it ... FAILED
+thread 'retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it' (117564232) panicked at crates/slicefs/src/retry.rs:966:13:
+no event: close_and_drain did not end: the close must make the endless item due
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 66.34s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed by the named test at its real-time bound (60 s) with its text: close_and_drain waits for the clock
+RESULT M5: red
+
+# break: M29 crates/slicefs/src/fuse_callbacks.rs: a parked release whose detached is false skips the detach (the item sets the flag before its attempt)
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   +        // M29: a parked release skips the detach.
+#   +        self.detached = true;
+running 1 test
+test patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate ... FAILED
+thread 'patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate' (117577511) panicked at crates/slicefs/src/patient_wait_tests.rs:4413:5:
+assertion `left == right` failed: the item got the gate and detached its handle once: one write handle and one open handle left
+  left: (true, Some(CellView { write_handles: 2, dirty: true }), 2)
+ right: (false, Some(CellView { write_handles: 1, dirty: true }), 1)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 15.79s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/fuse_callbacks.rs exits 0
+# killed by the named test: the handle stays in the table and both write handles count after the item ended
+RESULT M29: red
+
+# break: M33 crates/slicefs/src/fuse_callbacks.rs: the release request does not park behind the items of its inode (no park_behind): it runs its own first attempt
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   -    if park.park_behind(ino, || item(false, start())) {
+#   -        return EmptyResult::Ok;
+#   -    }
+#   +    // M33: no park behind the items of the inode.
+#   +    let _ = &item;
+running 1 test
+test patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order ... FAILED
+thread 'patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order' (117586955) panicked at crates/slicefs/src/patient_wait_tests.rs:4298:5:
+assertion `left == right` failed: the second release replied with no clock move: it goes behind the item of its inode
+  left: 1s
+ right: 0ns
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 1.56s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/fuse_callbacks.rs exits 0
+# killed by the named test at its first check: the second release runs its own first attempt (a hand-back of one clock step) and does not go behind the item of its inode
+RESULT M33: red
+
+# break: M34 crates/slicefs/src/filesystem.rs: finalize_released ignores write_handles > 0 in its whole finalize path (no guard; the count is 0 for its finalize)
+# HEAD a0007d2cf039dcb40c417a04a1dd17322e0cb0cc
+# diff of the break:
+#   -        if g.retired || g.write_handles > 0 {
+#   +        if g.retired {
+#   +        // M34: the whole finalize path ignores the write handles.
+#   +        let saved = g.write_handles;
+#   +        g.write_handles = 0;
+#   +        g.write_handles = saved;
+running 1 test
+test patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file ... FAILED
+thread 'patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file' (117603973) panicked at crates/slicefs/src/patient_wait_tests.rs:3159:5:
+write at 66536: Error(9)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 0.31s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+# killed by the named test, earlier than the plan text says: the parked item retires the cell of the new writer, and the next write through the new handle fails with EBADF (errno 9)
+RESULT M34: red
