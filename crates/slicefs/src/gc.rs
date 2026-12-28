@@ -53,18 +53,24 @@ pub struct GcOptions {
     pub name_grace: Duration,
     /// Go on with rounds for so long (`--for`).
     pub stay: Duration,
+    /// Force a new index base even if normal coverage passes.
+    pub rebuild_index: bool,
 }
 
 impl Default for GcOptions {
     fn default() -> Self {
-        GcOptions { grace: Duration::ZERO, name_grace: Duration::from_secs(24 * 60 * 60), stay: Duration::ZERO }
+        GcOptions { grace: Duration::ZERO, name_grace: Duration::from_secs(24 * 60 * 60), stay: Duration::ZERO, rebuild_index: false }
     }
 }
 
 impl GcOptions {
     /// The options of the collector.
     pub fn collect_options(&self) -> storage_engine::CollectOptions {
-        storage_engine::CollectOptions { grace: self.grace, tombstone_grace: self.name_grace, ..storage_engine::CollectOptions::default() }
+        let mut opts = storage_engine::CollectOptions { grace: self.grace, tombstone_grace: self.name_grace, ..storage_engine::CollectOptions::default() };
+        if self.rebuild_index {
+            opts.index_rebuild_keys = 0;
+        }
+        opts
     }
 }
 
@@ -266,7 +272,11 @@ fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService + S
     let total = crate::collector::run_rounds_checked(&*app.collector(), &store, &opts.collect_options(), opts.stay, say, &check).map_err(|e| format!("gc: {e}"))?;
     say(&index_line(&total));
     say(&usage_line(before, store_usage(app, store_path)?));
-    outcome(&total)
+    outcome(&total)?;
+    if opts.rebuild_index && total.index != storage_engine::IndexBuild::Built {
+        return Err("requested store-index rebuild did not run; check the report and retry".into());
+    }
+    Ok(())
 }
 
 /// Ends the lease of each branch whose writer is proven dead on this machine
