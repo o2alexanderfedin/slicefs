@@ -165,3 +165,170 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 875 filtered out
 error: test failed, to rerun pass `-p slicefs --lib`
 exit=101
 
+
+# loop
+# PD/71-sc7-loop.sh 120 6 (the whole patient_wait_tests module, 120 runs at 6 in parallel), after Task 3 and the suite job
+# HEAD 384060d13bce0bb01ef546f8b0769298400a78be
+RUN 1: ok
+RUN 2: ok
+RUN 3: ok
+RUN 4: ok
+RUN 5: ok
+RUN 6: ok
+RUN 7: ok
+RUN 8: ok
+RUN 9: ok
+RUN 10: ok
+RUN 11: ok
+RUN 12: ok
+RUN 13: ok
+RUN 14: ok
+RUN 15: ok
+RUN 16: ok
+RUN 17: ok
+RUN 18: ok
+RUN 19: ok
+RUN 20: ok
+RUN 21: ok
+RUN 22: ok
+RUN 23: ok
+RUN 24: ok
+RUN 25: ok
+RUN 26: ok
+RUN 27: ok
+RUN 28: ok
+RUN 29: ok
+RUN 30: ok
+RUN 31: ok
+RUN 32: ok
+RUN 33: ok
+RUN 34: ok
+RUN 35: ok
+RUN 36: ok
+RUN 37: ok
+RUN 38: ok
+RUN 39: ok
+RUN 40: ok
+RUN 41: ok
+RUN 42: ok
+RUN 43: ok
+RUN 44: ok
+RUN 45: ok
+RUN 46: ok
+RUN 47: ok
+RUN 48: ok
+RUN 49: ok
+RUN 50: ok
+RUN 51: ok
+RUN 52: ok
+RUN 53: ok
+RUN 54: ok
+RUN 55: ok
+RUN 56: ok
+RUN 57: ok
+RUN 58: ok
+RUN 59: ok
+RUN 60: ok
+RUN 61: ok
+RUN 62: ok
+RUN 63: ok
+RUN 64: ok
+RUN 65: ok
+RUN 66: ok
+RUN 67: ok
+RUN 68: ok
+RUN 69: ok
+RUN 70: ok
+RUN 71: ok
+RUN 72: ok
+RUN 73: ok
+RUN 74: ok
+RUN 75: ok
+RUN 76: ok
+RUN 77: ok
+RUN 78: ok
+RUN 79: ok
+RUN 80: ok
+RUN 81: ok
+RUN 82: ok
+RUN 83: ok
+RUN 84: ok
+RUN 85: ok
+RUN 86: ok
+RUN 87: ok
+RUN 88: ok
+RUN 89: ok
+RUN 90: ok
+RUN 91: ok
+RUN 92: ok
+RUN 93: ok
+RUN 94: ok
+RUN 95: ok
+RUN 96: ok
+RUN 97: ok
+RUN 98: ok
+RUN 99: ok
+RUN 100: ok
+RUN 101: ok
+RUN 102: ok
+RUN 103: ok
+RUN 104: ok
+RUN 105: ok
+RUN 106: ok
+RUN 107: ok
+RUN 108: ok
+RUN 109: ok
+RUN 110: ok
+RUN 111: ok
+RUN 112: ok
+RUN 113: ok
+RUN 114: ok
+RUN 115: ok
+RUN 116: ok
+RUN 117: ok
+RUN 118: ok
+RUN 119: ok
+RUN 120: ok
+SC7 runs=120 failed_runs=0 g839_failures=0 other_failures=0 load=218.57/216.54
+
+# review fix (Rule 1): the Release record only from the finalize that retired the cell
+# HEAD 384060d13bce0bb01ef546f8b0769298400a78be
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/mount.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/request.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# the two new tests run on the Task 3 head (finalize_released appends the record whenever the cell is retired after its finalize)
+# cargo test -p slicefs --lib -- patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.86s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 2 tests
+01a2bc56-6f32-76e0-b00b-a64ad47fc689
+01a2bc56-6f32-7862-b190-efd9d6971c60
+test patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release ... FAILED
+test patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record ... FAILED
+
+failures:
+
+---- patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release stdout ----
+01a2bc56-6f27-7f68-89cf-4d4e813a8cf3 base
+
+thread 'patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release' (116931820) panicked at crates/slicefs/src/patient_wait_tests.rs:4087:5:
+a finalize that did not retire the cell appends no Release record: [(1700000000, 7)]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record stdout ----
+01a2bc56-6f27-79a4-80ac-9bf7ecb7fd02 base
+
+thread 'patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record' (116931821) panicked at crates/slicefs/src/patient_wait_tests.rs:4047:5:
+assertion `left == right` failed: only the finalize that retired the cell appends the Release record
+  left: [(1700000000, 7), (1700000000, 7)]
+ right: [(1700000000, 7)]
+
+
+failures:
+    patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release
+    patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 877 filtered out; finished in 0.58s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+

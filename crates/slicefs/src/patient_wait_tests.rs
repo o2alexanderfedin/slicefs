@@ -4039,3 +4039,116 @@ fn sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle() {
     assert_eq!(at, Duration::ZERO, "the releasedir ended with no clock move");
     assert!(!kept, "the releasedir frees the cursor of its handle at the stop");
 }
+
+/// A push hook whose first call (a step of a write or a flush, in its I/O
+/// with the cell unlocked) sends on `parked` and blocks until `go` has a
+/// message. Later calls do not block.
+fn hold_first_push(fs: &SliceFsFilesystem) -> (Receiver<()>, Sender<()>) {
+    let (parked_tx, parked) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    let (once, parked_tx, go_rx) = (AtomicBool::new(true), Mutex::new(parked_tx), Mutex::new(go_rx));
+    fs.test_set_push_hook(Some(Arc::new(move || {
+        if once.swap(false, Ordering::SeqCst) {
+            parked_tx.lock().unwrap().send(()).ok();
+            rt::hold(&go_rx.lock().unwrap());
+        }
+    })));
+    (parked, go)
+}
+
+/// `finalize_released(ino, RELEASE_TIME)` on its own thread, which the clock
+/// does not track; it sends the result.
+fn finalize_on_a_thread(fs: &Arc<SliceFsFilesystem>, ino: u64) -> (Receiver<Result<(), i32>>, JoinHandle<()>) {
+    let (tx, rx) = channel();
+    let fs = Arc::clone(fs);
+    let h = std::thread::spawn(move || {
+        let (r, lsn) = fs.finalize_released(ino, Some(RELEASE_TIME));
+        fs.log_write_out(lsn);
+        tx.send(r).ok();
+    });
+    (rx, h)
+}
+
+/// D-05, the `Release` record: two releases of one inode detach before
+/// either one finalizes (two write handles), so both run the second step.
+/// The first finalize is held in the I/O of its flush step (the cell
+/// unlocked); the second waits for that step. Then the step ends: one of
+/// the two retires the cell, and the other finds it retired. Only the call
+/// that retired the cell appends the `Release` record: one record, with
+/// the time of the release request. Before, each call that found the cell
+/// retired after its finalize appended one (two records). A new mount
+/// reads the file back.
+#[test]
+fn rel01_two_finalizes_of_one_cell_append_one_release_record() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let (ino, fh) = create_logged(&fs, "twice.bin");
+    let data = seeded(44, 16 << 10);
+    write_logged(&fs, fh, 0, &data);
+    let (other, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+    let detached = (fs.release_detach(fh), fs.release_detach(other));
+    let (parked, go) = hold_first_push(&fs);
+    let (first_rx, first) = finalize_on_a_thread(&fs, ino);
+    rt::within(&parked).expect("the first finalize holds its flush step in its I/O");
+    let (second_rx, second) = finalize_on_a_thread(&fs, ino);
+    rt::until("the second finalize waits for the step of the first", || fs.test_step_waiters() == 1);
+    go.send(()).ok();
+    let results = (rt::within(&first_rx), rt::within(&second_rx));
+    rt::until("both finalize threads ended", || first.is_finished() && second.is_finished());
+    first.join().expect("the first finalize thread");
+    second.join().expect("the second finalize thread");
+    fs.test_set_push_hook(None);
+    let cell = fs.test_cell_of(ino);
+    let logged = release_times(&fs, ino);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("twice.bin");
+    let w = crate::filesystem::Detached { ino, write: true };
+    assert_eq!(detached, (Some(w), Some(w)), "both detaches give their write handle");
+    assert_eq!(results, (Ok(Ok(())), Ok(Ok(()))), "both finalizes give Ok");
+    assert_eq!(cell, None, "the cell is retired");
+    assert_eq!(logged, vec![RELEASE_TIME], "only the finalize that retired the cell appends the Release record");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// D-05, research P8, the order change: the detach takes the open count
+/// down before the finalize, so an unlink of the last link while the
+/// finalize stores the file (its flush step held in its I/O, the cell
+/// unlocked) reclaims the inode at once. The finalize then finds the cell
+/// retired: it gives `Ok`, installs nothing and appends no `Release`
+/// record (it did not retire the cell). No orphan and no live cell stay,
+/// and the inode is gone.
+#[test]
+fn rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let (ino, fh) = create_logged(&fs, "unlinked.bin");
+    write_logged(&fs, fh, 0, &seeded(45, 16 << 10));
+    let detached = fs.release_detach(fh);
+    let (parked, go) = hold_first_push(&fs);
+    let (rx, finalize) = finalize_on_a_thread(&fs, ino);
+    rt::within(&parked).expect("the finalize holds its flush step in its I/O");
+    let unlinked = crate::handlers::handle_unlink(&fs, 1, "unlinked.bin");
+    let reclaimed = (fs.test_orphan_count(), fs.test_cell_of(ino));
+    go.send(()).ok();
+    let r = rt::within(&rx);
+    rt::until("the finalize thread ended", || finalize.is_finished());
+    finalize.join().expect("the finalize thread");
+    fs.test_set_push_hook(None);
+    let gone = matches!(fs.test_getattr(ino), Err(slicefs_traits::metadata::MetaError::NotFound(_)));
+    let logged = release_times(&fs, ino);
+    drop(fs);
+    let committed = m.unmount(started);
+    assert_eq!(detached, Some(crate::filesystem::Detached { ino, write: true }), "the detach gives the write handle");
+    assert!(matches!(unlinked, EmptyResult::Ok), "the unlink: {unlinked:?}");
+    assert_eq!(reclaimed, (0, None), "the unlink reclaims the inode at once: no orphan, no live cell");
+    assert_eq!(r, Ok(Ok(())), "the finalize gives Ok on the reclaimed inode");
+    assert!(gone, "the inode is gone");
+    assert!(logged.is_empty(), "a finalize that did not retire the cell appends no Release record: {logged:?}");
+    assert!(committed, "the unmount commits");
+}

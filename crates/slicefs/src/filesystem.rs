@@ -2286,7 +2286,7 @@ impl SliceFsFilesystem {
         if g.write_handles > 0 {
             return Ok(());
         }
-        self.finalize(cell, g)
+        self.finalize(cell, g).0
     }
 
     /// The last write handle of the cell `g` is gone (D-03): store its
@@ -2302,15 +2302,18 @@ impl SliceFsFilesystem {
     /// no unstored byte is lost. Reads still see it, a commit cut flushes it
     /// or logs it again, and the next open and last release (or destroy)
     /// store it; an unlink of the last link drops it (`reclaim_inode`).
-    fn finalize(&self, cell: &Arc<FileCell>, g: &mut CellGuard<'_>) -> Result<(), i32> {
+    /// The flag is true when this call retired the cell: not when another
+    /// finalize or `reclaim_inode` retired it while a step of this call ran
+    /// with the cell unlocked.
+    fn finalize(&self, cell: &Arc<FileCell>, g: &mut CellGuard<'_>) -> (Result<(), i32>, bool) {
         let r = self.finalize_steps(g);
         g.no_drop_hook = false;
         if g.retired || g.write_handles > 0 || (r.is_err() && !Self::is_clean(&g.file)) {
-            return r;
+            return (r, false);
         }
         g.retired = true;
         self.cells.remove(cell);
-        r
+        (r, true)
     }
 
     /// The steps of `finalize`; returns when the content is clean, the cell
@@ -4678,17 +4681,20 @@ impl SliceFsFilesystem {
     /// release finalizes. It can run again: after an error the dirty cell
     /// stays in the map (WR-04), and the next call stores it. With `time`
     /// (the time of the release request), the call that retires the cell
-    /// appends the `Release` record of the inode in that hold (D-08); a
-    /// call that does not retire it appends nothing.
+    /// appends the `Release` record of the inode in that hold (D-08). A
+    /// call that does not retire it appends nothing: also a call that finds
+    /// the cell retired after a step that ran with the cell unlocked (a
+    /// second finalize of the same cell, or an unlink that reclaimed the
+    /// inode), so one retire gives one record.
     pub(crate) fn finalize_released(&self, ino: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
         let Some(cell) = self.cells.get(ino) else { return (Ok(()), None) };
         let mut g = self.lock_cell(&cell);
         if g.retired || g.write_handles > 0 {
             return (Ok(()), None);
         }
-        let r = self.finalize(&cell, &mut g);
+        let (r, retired) = self.finalize(&cell, &mut g);
         let rec = |time| crate::oplog::Record { time, op: crate::oplog::Op::Release { ino: cell.ino } };
-        let lsn = if g.retired { time.and_then(|t| self.log_append(rec(t))) } else { None };
+        let lsn = if retired { time.and_then(|t| self.log_append(rec(t))) } else { None };
         (r, lsn)
     }
 
