@@ -103,7 +103,8 @@ fn verify(store: &Store, name: SnapName) -> storage::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Loc, Origin, WriterId};
+    use crate::{Loc, WriterId};
+    use crate::snapshot::Origin;
     use crate::store_index::{delta_key, manifest_key, write_delta};
     use std::sync::Arc;
     use storage::{PackKey, PackName, mem_shared::MemShared, swap_sure};
