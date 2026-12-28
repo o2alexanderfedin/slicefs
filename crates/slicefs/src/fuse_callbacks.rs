@@ -136,8 +136,10 @@ pub(crate) fn request_scope(fs: &SliceFsFilesystem) -> RequestScope {
 /// are the only places in this file that take the gate (test
 /// `reply_after_locks`). In a debug build, it panics when its result keeps
 /// a ranked lock alive at the reply point. The wait for the gate ends at the
-/// deadline of the request: the result is then `T::fails(EIO)` and `f` does
-/// not run.
+/// deadline of the request, after `stall_limit` with no progress of the
+/// store, or at the stop flag (also for a request with no deadline,
+/// `release` and `releasedir`): the result is then `T::fails(EIO)` and `f`
+/// does not run.
 fn serve<T: Fails>(fs: &SliceFsFilesystem, f: impl FnOnce() -> T) -> T {
     let r = match fs.gate_shared_bounded() {
         Ok(_op) => f(),
@@ -153,15 +155,19 @@ fn serve<T: Fails>(fs: &SliceFsFilesystem, f: impl FnOnce() -> T) -> T {
 
 /// One `release` request. It has no deadline: the kernel does not make the
 /// process wait for it, and a release that gives up at the deadline would
-/// leave the handle and its write state open. It waits for the gate as
-/// `gate_shared` does.
-fn release_request(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
+/// leave the handle and its write state open. Its wait for the gate still
+/// ends after `stall_limit` with no progress of the store, or at the stop
+/// flag (SC5, D-08). Then it gives EIO and detaches nothing: the handle
+/// stays in the table and counts as a write handle, so no other release
+/// finalizes its cell, and destroy stores the bytes.
+pub(crate) fn release_request(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
     crate::request::without_deadline(|| serve(fs, || handle_release(fs, ino, fh)))
 }
 
 /// One `releasedir` request: no deadline, for the same reason as
-/// `release_request`.
-fn releasedir_request(fs: &SliceFsFilesystem, fh: u64) -> Result<(), i32> {
+/// `release_request`. Its wait for the gate ends as the wait of
+/// `release_request` does.
+pub(crate) fn releasedir_request(fs: &SliceFsFilesystem, fh: u64) -> Result<(), i32> {
     crate::request::without_deadline(|| {
         serve(fs, || {
             fs.release_dir_handle(fh);

@@ -116,8 +116,9 @@ pub enum LockResult {
 // ── Results at the request deadline ─────────────────────────────────────────
 
 /// A result that says "this request failed with `errno`". `serve` returns
-/// it, with no handler call, when the request deadline has passed before it
-/// got the commit gate (`SliceFsFilesystem::gate_shared_bounded`).
+/// it, with no handler call, when its wait for the commit gate ended before
+/// it got the gate (`SliceFsFilesystem::gate_shared_bounded`: the request
+/// deadline, `stall_limit` with no progress, or the stop flag).
 pub trait Fails {
     /// The failed result of a request, with `errno`.
     fn fails(errno: i32) -> Self;

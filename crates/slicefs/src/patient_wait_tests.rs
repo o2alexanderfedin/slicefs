@@ -62,6 +62,21 @@ mod rt {
         }
     }
 
+    /// True when `cond` is true within `EVENT`; false after it. For a test
+    /// whose red on the base comes later, at a clock limit: the caller does
+    /// not fail here.
+    pub(super) fn seen(mut cond: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while !cond() {
+            // real time: event-wait: the bound of a wait for an event; the caller asserts on a later result
+            if start.elapsed() >= EVENT {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
     /// [`until`] with `detail()` in the failure text (read at the failure).
     pub(super) fn until_with(what: &str, detail: impl Fn() -> String, mut cond: impl FnMut() -> bool) {
         let start = Instant::now();
@@ -138,11 +153,18 @@ pub(crate) struct Rig {
 }
 
 pub(crate) fn rig() -> Rig {
+    rig_on(|manual, _| manual)
+}
+
+/// [`rig`] whose store has the clock that `clock` makes from the manual
+/// clock of the rig and the progress count of the store (a clock of a
+/// test that wraps the manual clock).
+fn rig_on(clock: impl FnOnce(Arc<ManualClock>, &Arc<AtomicU64>) -> Arc<dyn Clock>) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
     let mem = Arc::new(storage::mem_shared::MemShared::new());
     let mut store = storage_engine::Store::new(mem.clone(), mem.clone(), dir.path().join("scratch"));
-    store.clock = manual.clone();
+    store.clock = clock(Arc::clone(&manual), &store.progress);
     let progress = Arc::clone(&store.progress);
     let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
     let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
@@ -843,9 +865,14 @@ fn i02_a_step_waiter_in_a_request_waits_while_real_uploads_end() {
 /// The commit gate held exclusive by a thread that the clock does not track
 /// (it blocks on a std channel) until `go` has a message.
 fn hold_gate(rig: &Rig) -> (Sender<()>, JoinHandle<()>) {
+    hold_gate_on(&rig.fs)
+}
+
+/// [`hold_gate`] on the file system `fs` (a mount).
+fn hold_gate_on(fs: &Arc<SliceFsFilesystem>) -> (Sender<()>, JoinHandle<()>) {
     let (held_tx, held_rx) = channel::<()>();
     let (go, go_rx) = channel::<()>();
-    let fs = Arc::clone(&rig.fs);
+    let fs = Arc::clone(fs);
     let holder = std::thread::spawn(move || {
         let _x = fs.gate_exclusive();
         held_tx.send(()).ok();
@@ -1402,10 +1429,11 @@ fn s04_a_failed_start_sets_the_own_stop_flag() {
 }
 
 /// Criterion 4: a stop ends a wait for the commit gate at once with EIO and
-/// counts no `gate_deadline`. The wait is in a request scope (with no scope
-/// the gate wait is a plain blocking hold, on purpose, for `release`). On
-/// the base the poll sleeps on the clock until the deadline, which never
-/// comes with no advance.
+/// counts no `gate_deadline`. The wait is in a request scope (with no scope,
+/// as for `release`, the stop ends it too:
+/// `sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move`). On the
+/// base the poll sleeps on the clock until the deadline, which never comes
+/// with no advance.
 #[test]
 fn s04_a_stop_ends_a_gate_wait_at_once() {
     let rig = rig();
@@ -3675,4 +3703,259 @@ fn handle_release_on_a_busy_store_gives_eio_and_keeps_the_cell_dirty() {
     assert_eq!(after, (Some(crate::filesystem::CellView { write_handles: 0, dirty: true }), 0, false), "the handle is gone and the dirty cell stays in the map");
     assert!(committed, "the unmount commits");
     assert!(content == data, "the unmount stored the dirty cell, and a new mount reads the file back");
+}
+
+// ── SC5: the gate wait of release and releasedir (D-08) ─────────────────────
+
+/// A release or releasedir gate wait on its own thread, which the clock does
+/// not track: `gate_shared_bounded` with no deadline
+/// (`request::without_deadline`, as `release_request` and
+/// `releasedir_request` run it). It sends the result and the time of the
+/// clock at the result.
+struct ReleaseGateWaiter {
+    rx: Receiver<(Result<(), i32>, Duration)>,
+    h: JoinHandle<()>,
+}
+
+impl ReleaseGateWaiter {
+    /// The waiter; `before` runs first on its thread.
+    fn start(fs: &Arc<SliceFsFilesystem>, before: impl FnOnce() + Send + 'static) -> ReleaseGateWaiter {
+        let (tx, rx) = channel();
+        let fs = Arc::clone(fs);
+        let h = std::thread::spawn(move || {
+            before();
+            let r = crate::request::without_deadline(|| fs.gate_shared_bounded().map(|_| ()));
+            tx.send((r, fs.clock().now())).ok();
+        });
+        ReleaseGateWaiter { rx, h }
+    }
+
+    /// Wait (real time, `EVENT`) for the end of the thread.
+    fn join(self) {
+        rt::until("the release gate waiter ended", || self.h.is_finished());
+        self.h.join().expect("the release gate waiter ended with no panic");
+    }
+}
+
+/// True when a thread waits for the commit gate on the clock of `manual`
+/// with its stall limit at `at` (within `EVENT` of real time). On the base a
+/// release gate wait is a plain hold of the gate: nothing on the clock.
+fn gate_wait_on_the_clock(manual: &ManualClock, at: Duration) -> bool {
+    rt::seen(|| manual.next_deadline() == Some(at))
+}
+
+/// SC5, D-08: a release gate wait (no deadline) behind an exclusive hold of
+/// the gate ends with EIO at exactly the stall limit when the store makes no
+/// progress, and counts one `gate_deadline`. The clock moves in steps; no
+/// result comes one step before the limit. On the base the wait is a plain
+/// hold with no limit: no result at the stall limit.
+#[test]
+fn sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress() {
+    let rig = rig();
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let waiter = ReleaseGateWaiter::start(&rig.fs, || {});
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    rig.manual.advance(LIMIT - STEP);
+    let early = waiter.rx.try_recv().ok();
+    rig.manual.advance(STEP);
+    let got = rt::within(&waiter.rx);
+    let delta = rig.counters();
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    waiter.join();
+    assert_eq!(early, None, "the release gate wait ended one step before the stall limit");
+    assert_eq!(got, Ok((Err(libc::EIO), LIMIT)), "no result at the stall limit: the release gate wait must end with EIO at {LIMIT:?} (it waited on the clock: {on_clock})");
+    assert_eq!(delta, BusySnapshot { gate_deadline: before.gate_deadline + 1, ..before }, "one gate_deadline, no other count");
+}
+
+/// SC5, D-08, D-24: a stop ends a release gate wait at once, with EIO, no
+/// clock move and no count. On the base the plain hold does not see the
+/// stop flag.
+#[test]
+fn sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move() {
+    let rig = rig();
+    let (go, holder) = hold_gate(&rig);
+    let waiter = ReleaseGateWaiter::start(&rig.fs, || {});
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    let mark = Mark::now(&rig);
+    rig.fs.stop_flag().stop_own();
+    let s = mark.wait(&rig, &waiter.rx);
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    waiter.join();
+    let (r, at) = s.result();
+    assert_eq!(r, Err(libc::EIO), "the release gate wait ends with EIO at the stop (it waited on the clock: {on_clock})");
+    assert_eq!(at, Duration::ZERO, "the release gate wait ended with no clock move");
+}
+
+/// A store clock that passes each call to a `ManualClock` and, when armed
+/// for a thread, adds 1 to the progress count of the store inside the next
+/// `now()` of that thread, before it reads the time (the clock of
+/// `request::tests::patience_sees_a_change_between_its_reads_of_the_key_and_the_clock`,
+/// armed for one thread as in `storage-engine/tests/seal.rs`): a change
+/// that comes between the read of the count of a wait and its read of the
+/// clock.
+struct BumpClock {
+    clock: Arc<ManualClock>,
+    progress: Arc<AtomicU64>,
+    armed: Mutex<Option<std::thread::ThreadId>>,
+    bumped: AtomicBool,
+}
+
+impl BumpClock {
+    /// Arm the bump for the calling thread.
+    fn arm(&self) {
+        *self.armed.lock().unwrap() = Some(std::thread::current().id());
+    }
+}
+
+impl Clock for BumpClock {
+    fn now(&self) -> Duration {
+        let mut armed = self.armed.lock().unwrap();
+        if *armed == Some(std::thread::current().id()) {
+            *armed = None;
+            self.progress.fetch_add(1, Ordering::AcqRel);
+            self.bumped.store(true, Ordering::SeqCst);
+        }
+        drop(armed);
+        self.clock.now()
+    }
+
+    fn sleep(&self, d: Duration) {
+        self.clock.sleep(d);
+    }
+
+    fn slice(&self, left: Duration, s: storage_engine::InScope) -> Duration {
+        self.clock.slice(left, s)
+    }
+
+    fn wait_ends(&self, s: storage_engine::InScope) {
+        self.clock.wait_ends(s);
+    }
+
+    fn track(&self, name: &str) -> Option<Box<dyn LoopTrack>> {
+        self.clock.track(name)
+    }
+}
+
+/// SC5, #853: the release gate wait reads the progress count and the clock
+/// as one snapshot when it starts (`Patience::start`, `progress_at`). The
+/// store clock of the rig adds 1 to the count inside the first clock read of
+/// the waiter thread. In `gate_shared_bounded` with no deadline, no clock is
+/// read before that start: `request::deadline()` is a thread-local read, and
+/// `hold_shared_until` reads only the gate and the count of ended holds.
+/// So the change comes between the read of the count and the read of the
+/// clock of the start: it is a change before the start, not progress of the
+/// wait. The wait then counts no progress (no tick of the pool of its job)
+/// and ends with EIO at exactly the stall limit, with one `gate_deadline`.
+/// On the base the wait is a plain hold: no result at the stall limit.
+#[test]
+fn sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock() {
+    let bump: Arc<Mutex<Option<Arc<BumpClock>>>> = Arc::new(Mutex::new(None));
+    let made = Arc::clone(&bump);
+    let rig = rig_on(move |manual, progress| {
+        let b = Arc::new(BumpClock { clock: manual, progress: Arc::clone(progress), armed: Mutex::new(None), bumped: AtomicBool::new(false) });
+        *made.lock().unwrap() = Some(Arc::clone(&b));
+        b
+    });
+    let bump = bump.lock().unwrap().take().expect("the bump clock of the rig");
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let record = Arc::new(Progress::default());
+    let (arm, job) = (Arc::clone(&bump), Arc::clone(&record));
+    let (tx, rx) = channel();
+    let fs = Arc::clone(&rig.fs);
+    let waiter = std::thread::spawn(move || {
+        arm.arm();
+        let r = pool::with_current_progress(&job, || crate::request::without_deadline(|| fs.gate_shared_bounded().map(|_| ())));
+        tx.send((r, fs.clock().now())).ok();
+    });
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    rig.manual.advance(LIMIT - STEP);
+    let early = rx.try_recv().ok();
+    rig.manual.advance(STEP);
+    let got = rt::within(&rx);
+    let (ticks, _, _) = record.read();
+    let delta = rig.counters();
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    rt::until("the waiter ended", || waiter.is_finished());
+    waiter.join().expect("the waiter ended with no panic");
+    assert_eq!(early, None, "the release gate wait ended one step before the stall limit");
+    assert_eq!(got, Ok((Err(libc::EIO), LIMIT)), "no result at the stall limit: the release gate wait must end with EIO at {LIMIT:?} (it waited on the clock: {on_clock})");
+    assert!(bump.bumped.load(Ordering::SeqCst), "the clock added 1 to the count in the first clock read of the waiter");
+    assert_eq!(ticks, 0, "the change came between the reads of the start: it is not progress of the wait (no tick of the pool)");
+    assert_eq!(delta, BusySnapshot { gate_deadline: before.gate_deadline + 1, ..before }, "one gate_deadline, no other count");
+}
+
+/// SC5, D-08: progress of the store keeps a release gate wait. The store
+/// makes progress every 59 s for five rounds while the gate is held; the
+/// wait does not end. Then the hold ends, and the wait gets the gate with
+/// no clock move and no count. It passes on the base too (a plain hold
+/// waits for ever); with the stall limit it shows that progress, not the
+/// time, decides.
+#[test]
+fn sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress() {
+    let rig = rig();
+    let before = rig.counters();
+    let (go, holder) = hold_gate(&rig);
+    let waiter = ReleaseGateWaiter::start(&rig.fs, || {});
+    let on_clock = gate_wait_on_the_clock(&rig.manual, LIMIT);
+    let script = script(&rig, rounds(&rig));
+    rig.manual.advance_until(STEP, last_round() + STEP, || script.ended());
+    script.join();
+    let at = rig.manual.now();
+    let early = waiter.rx.try_recv().ok();
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    let got = rt::within(&waiter.rx);
+    waiter.join();
+    assert!(on_clock, "the release gate wait waits on the clock with its stall limit");
+    assert_eq!(at, last_round(), "the script ran its five rounds");
+    assert_eq!(early, None, "the release gate wait ended while the store made progress");
+    assert_eq!(got, Ok((Ok(()), last_round())), "the release gate wait gets the gate when the hold ends, with no clock move");
+    assert_eq!(rig.counters(), before, "a wait that gets the gate counts nothing");
+}
+
+/// SC5, D-08, D-28: a release request (`release_request`) whose gate wait
+/// ends at the stall limit gives EIO and detaches nothing. The handle stays
+/// in the table and counts as a write handle, so no other release finalizes
+/// the cell, and its bytes stay in the dirty cell. After the hold ends, the
+/// unmount (destroy) stores the bytes, and a new mount reads them back. On
+/// the base the gate wait is a plain hold: no result at the stall limit.
+#[test]
+fn sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let (ino, fh) = create_logged(&fs, "gate.bin");
+    let data = seeded(51, CHUNK);
+    write_logged(&fs, fh, 0, &data);
+    let limit = fs.stall_limit();
+    let t0 = m.manual.now();
+    let (go, holder) = hold_gate_on(&fs);
+    let (tx, rx) = channel();
+    let (f, clock) = (Arc::clone(&fs), fs.clock());
+    let waiter = std::thread::spawn(move || {
+        let r = crate::fuse_callbacks::release_request(&f, ino, fh);
+        tx.send((r, clock.now())).ok();
+    });
+    let on_clock = rt::seen(|| m.manual.describe().contains("a wait for the commit gate"));
+    m.manual.advance(limit);
+    let got = rt::within(&rx);
+    let after = (fs.handle(fh).is_some(), fs.test_cell_of(ino), fs.test_open_count(ino));
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    rt::until("the release thread ended", || waiter.is_finished());
+    waiter.join().expect("the release thread ended with no panic");
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("gate.bin");
+    let gave = got.map(|(r, at)| (matches!(r, EmptyResult::Error(libc::EIO)), at - t0));
+    assert_eq!(gave, Ok((true, limit)), "no result at the stall limit: the release must give EIO when its gate wait ends (it waited on the clock: {on_clock})");
+    assert_eq!(after, (true, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), 1), "the release detached nothing: the handle stays and counts as a write handle");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "the unmount stored the bytes of the open file, and a new mount reads them back");
 }

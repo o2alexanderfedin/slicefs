@@ -19,9 +19,11 @@
 //! and each progress that a wait sees ticks the pool watchdog.
 //!
 //! Code that runs with no scope (the test harness, the flusher, the commit
-//! timer, replay) has no deadline here. A step wait or a busy retry in such
-//! code still ends after `stall_limit` with no store progress, and counts
-//! `step_wait` or `busy_limit`.
+//! timer, replay) has no deadline here, and nor has a request that runs
+//! under [`without_deadline`] (`release`, `releasedir`). A step wait, a busy
+//! retry or a wait for the commit gate in such code still ends after
+//! `stall_limit` with no store progress, and counts `step_wait`,
+//! `busy_limit` or `gate_deadline`.
 //!
 //! The deadline is a time on the clock of the mount (Phase 45, VT-01:
 //! `SliceFsFilesystem::clock`), and it carries that clock ([`Deadline`]). A

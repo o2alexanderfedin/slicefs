@@ -59,3 +59,69 @@ test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 865 filtered out
 
 error: test failed, to rerun pass `-p slicefs --lib`
 exit=101
+
+# task 2
+# HEAD 3072430abb4ad5dc79bef2f3c7ebf9fadfa49335
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/mount.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# the tests run on the Task 1 commit plus the visibility change of release_request and releasedir_request (pub(crate)) and the test helpers (rig_on, hold_gate_on, rt::seen); gate_shared_bounded still does a plain hold with no deadline
+# cargo test -p slicefs --lib -- patient_wait_tests::sc5_
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 39s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 5 tests
+01a2bbfa-2294-7861-ab21-1b9b805a3e66
+test patient_wait_tests::sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress ... FAILED
+test patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock ... FAILED
+test patient_wait_tests::sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress ... FAILED
+test patient_wait_tests::sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move ... FAILED
+test patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte ... FAILED
+
+failures:
+
+---- patient_wait_tests::sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress stdout ----
+
+thread 'patient_wait_tests::sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress' (116125582) panicked at crates/slicefs/src/patient_wait_tests.rs:3848:5:
+the release gate wait waits on the clock with its stall limit
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock stdout ----
+
+thread 'patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock' (116125583) panicked at crates/slicefs/src/patient_wait_tests.rs:3820:5:
+assertion `left == right` failed: no result at the stall limit: the release gate wait must end with EIO at 60s (it waited on the clock: false)
+  left: Err(Timeout)
+ right: Ok((Err(5), 60s))
+
+---- patient_wait_tests::sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress stdout ----
+
+thread 'patient_wait_tests::sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress' (116125581) panicked at crates/slicefs/src/patient_wait_tests.rs:3702:5:
+assertion `left == right` failed: no result at the stall limit: the release gate wait must end with EIO at 60s (it waited on the clock: false)
+  left: Err(Timeout)
+ right: Ok((Err(5), 60s))
+
+---- patient_wait_tests::sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move stdout ----
+
+thread 'patient_wait_tests::sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move' (116125580) panicked at crates/slicefs/src/patient_wait_tests.rs:1365:26:
+the wait did not end at the stop: Timeout
+
+---- patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte stdout ----
+01a2bbfa-228c-7f91-8727-210fee8dfdd7 base
+
+thread 'patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte' (116125584) panicked at crates/slicefs/src/patient_wait_tests.rs:3891:5:
+assertion `left == right` failed: no result at the stall limit: the release must give EIO when its gate wait ends (it waited on the clock: false)
+  left: Err(Timeout)
+ right: Ok((true, 60s))
+
+
+failures:
+    patient_wait_tests::sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move
+    patient_wait_tests::sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress
+    patient_wait_tests::sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress
+    patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock
+    patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte
+
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 870 filtered out; finished in 25.92s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+

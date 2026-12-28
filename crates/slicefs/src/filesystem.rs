@@ -2505,14 +2505,16 @@ impl SliceFsFilesystem {
     /// for each pause. Progress and the stop flag are read at least once a
     /// second (`chunk_store::sync::WAKE`). A gate that is free at the first
     /// ask costs no `Patience`. A request with no deadline (`release`,
-    /// `releasedir` under `request::without_deadline`) waits as
-    /// `gate_shared` does: a release that gives up would leave its handle
-    /// open. The FUSE `serve` takes the gate through this.
+    /// `releasedir` under `request::without_deadline`, SC5, D-08) runs the
+    /// same turn with a `Patience` that has no deadline: its wait ends only
+    /// after `stall_limit` with no progress (counts `gate_deadline`) or at
+    /// the stop flag (counts nothing). The caller of such a wait decides
+    /// what an end means for its handle (`fuse_callbacks::release_request`,
+    /// `releasedir_request`). The FUSE `serve` takes the gate through this.
     pub(crate) fn gate_shared_bounded(&self) -> Result<GateGuard<'_>, i32> {
-        let Some(deadline) = crate::request::deadline() else {
-            // A plain wait: with no turn the hold never gives up.
-            return hold_shared_until(&self.commit_gate, &self.gate_wake, None).ok_or(libc::EIO);
-        };
+        // `None` for a request with no deadline: the stall limit and the
+        // stop flag still end the wait.
+        let deadline = crate::request::deadline();
         let mut wait: Option<Patience> = None;
         // The track of this wait on a clock that a test moves (made at the
         // first sleep, kept until the wait ends).
@@ -2520,7 +2522,7 @@ impl SliceFsFilesystem {
         let mut verdict = Verdict::Wait;
         let got = {
             let mut turn = |seen: u64| {
-                let p = wait.get_or_insert_with(|| Patience::start(self.content(), self.stall_limit(), Some(deadline.clone())));
+                let p = wait.get_or_insert_with(|| Patience::start(self.content(), self.stall_limit(), deadline.clone()));
                 // Store-wide progress keeps the wait and ticks the pool
                 // watchdog (review WR-01): the holder of the gate is a
                 // commit, and the commit waits for the uploads of the store.
