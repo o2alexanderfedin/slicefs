@@ -602,6 +602,14 @@ fn scrub_with(
         findings.error(format!("the records of bad copies: {e}"));
     }
 
+    // #730: the advisory index is not reachable from a file commit, so
+    // the ordinary object walk cannot detect damage to its runs or filters.
+    // Keep these findings in the bounded errors list, not the file-damage
+    // list: index damage is not evidence of lost user data.
+    if let Err(e) = storage_engine::index_scrub::scrub_index(refs.store(), &mut |line| findings.error(line)) {
+        findings.error(format!("store index: could not complete verification: {e}"));
+    }
+
     // Step 3: the path pass of each root, only after damage, each through a
     // front that holds the commit that its ref names now (the head tree through
     // the front of the start). When the report holds all the uses that it

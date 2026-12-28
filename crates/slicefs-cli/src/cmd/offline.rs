@@ -40,11 +40,11 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
                 fail(json, "import", &e, 1);
             }
         }
-        Cmd::Gc { store, grace, name_grace, stay, .. } => {
+        Cmd::Gc { store, grace, name_grace, stay, rebuild_index, .. } => {
             // `config.gc` holds a flag that the user gave (config_file::load).
             let grace = config.gc.grace.unwrap_or(grace);
             let name_grace = config.gc.name_grace.unwrap_or(name_grace);
-            let opts = gc::GcOptions { grace: Duration::from_secs(grace), name_grace: Duration::from_secs(name_grace), stay: Duration::from_secs(stay) };
+            let opts = gc::GcOptions { grace: Duration::from_secs(grace), name_grace: Duration::from_secs(name_grace), stay: Duration::from_secs(stay), rebuild_index };
             if let Err(e) = gc::run_gc(app, &store, &opts) {
                 // 3: the store-index step failed, the next gc tries again;
                 // 1: every other error, also damaged packs or missing live

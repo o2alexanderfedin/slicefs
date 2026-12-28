@@ -559,6 +559,10 @@ pub enum Cmd {
         /// nothing to do.
         #[arg(long = "for", value_name = "SECS", default_value_t = 0)]
         stay: u64,
+        /// Force a new store-index base (for example after scrub finds index
+        /// damage). The normal collector's lease and recovery rules apply.
+        #[arg(long, conflicts_with = "stay")]
+        rebuild_index: bool,
         /// Accepted, with no effect: the engine collector has one mode.
         #[arg(long, hide = true)]
         full: bool,

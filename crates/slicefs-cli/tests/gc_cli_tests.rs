@@ -118,9 +118,9 @@ fn test_run_gc_with_dead_entries_compacts() {
 fn test_cli_parses_gc_subcommand() {
     let cli = Cli::try_parse_from(["slicefs", "gc", "/data/store"]).expect("gc subcommand should parse");
     match cli.command {
-        Cmd::Gc { store, grace, name_grace, stay, full } => {
+        Cmd::Gc { store, grace, name_grace, stay, full, rebuild_index } => {
             assert_eq!(store, PathBuf::from("/data/store"));
-            assert_eq!((grace, name_grace, stay, full), (0, 24 * 60 * 60, 0, false));
+            assert_eq!((grace, name_grace, stay, full, rebuild_index), (0, 24 * 60 * 60, 0, false, false));
         }
         _ => panic!("expected Gc subcommand"),
     }
@@ -129,6 +129,9 @@ fn test_cli_parses_gc_subcommand() {
     // The old flag is still accepted.
     let cli = Cli::try_parse_from(["slicefs", "gc", "--full", "/data/store"]).expect("gc --full should parse");
     assert!(matches!(cli.command, Cmd::Gc { full: true, .. }));
+    let cli = Cli::try_parse_from(["slicefs", "gc", "--rebuild-index", "/data/store"]).expect("forced rebuild parses");
+    assert!(matches!(cli.command, Cmd::Gc { rebuild_index: true, .. }));
+    assert!(Cli::try_parse_from(["slicefs", "gc", "--rebuild-index", "--for", "7", "/data/store"]).is_err());
 }
 
 // ── Test 5: the report ──────────────────────────────────────────────────────

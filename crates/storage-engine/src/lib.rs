@@ -35,6 +35,7 @@ mod stall;
 mod snap_file;
 mod store;
 pub mod store_index;
+pub mod index_scrub;
 pub mod tasks;
 mod writer;
 
