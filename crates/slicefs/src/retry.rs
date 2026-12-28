@@ -23,7 +23,7 @@
 //!   bound waits for space while the store makes progress. The wait ends after
 //!   `stall_limit` with no store progress or at the request deadline (then the
 //!   request fails with EIO), or at once at a stop. An item with no payload
-//!   (flush, fsync) is always admitted.
+//!   (flush, fsync, release) is always admitted.
 //! - Time. An item holds the [`Patience`] of its request, started on the
 //!   request thread before the first attempt: the stall limit
 //!   (`mount.stall_limit`), the sliding deadline of the request and the stop
@@ -32,8 +32,17 @@
 //!   one: it ends with EIO after `stall_limit` with no store progress, or at
 //!   the deadline. A stop makes the item due at once; it gets one last
 //!   attempt and then ends.
+//! - Release (D-06, REL-01). A release on a busy store replies `Ok` at
+//!   once and parks the rest of its work: a [`Parked::endless`] item with
+//!   weight 0 and no deadline. The stall limit does not end it. At each
+//!   stall period with no store progress it counts `busy_limit` once,
+//!   prints one line with its inode, and goes on. It ends when its cell is
+//!   finalized (or a new writer owns the cell), or at a stop or a park
+//!   close, after one last attempt. The count of these items is at most
+//!   the count of open handles.
 //! - Unmount. [`RetryPark::close_and_drain`] runs every item until it is done
-//!   or given up, then joins the thread. `MountedFs::destroy` calls it after the
+//!   or given up, then joins the thread. The close makes an endless item due
+//!   at once: it gets one last attempt and ends, so the drain ends. `MountedFs::destroy` calls it after the
 //!   pool drain. The wait aborts only after `DRAIN_WAIT` with no progress of the
 //!   mount (`pool::Progress`; the retry thread ticks after each attempt).
 //! - Panic. The thread name has the prefix `slicefs-retry-`, which
@@ -43,8 +52,9 @@
 //! attempt can wait for a free upload slot. After [`SLOT_YIELD`] (10 s) the
 //! put gives the busy result, and the request is parked. Each parked attempt
 //! has the same hand-back. This time counts in the `Patience` of the request.
-//! Only a caller with a park hands back. The flusher, a commit, a release and
-//! replay have no park: they wait by the rule of the engine.
+//! Only a caller with a park hands back: write, flush, fsync and release
+//! (D-07). The flusher, a commit, a truncate and replay have no park: they
+//! wait by the rule of the engine.
 //!
 //! Two layers. [`RetryPark`] has no fuser type and no file system: its items are
 //! `Box<dyn Parked>`. It is built on `chunk_store::sync::raw`, so the loom models
@@ -96,7 +106,8 @@ pub trait Parked: Send {
     /// It runs on the retry thread with no park lock held.
     fn attempt(&mut self) -> Step;
     /// End the request with EIO (a limit passed, or the park is closed). It
-    /// sends the reply. It is called at most once, and never after `Done`.
+    /// sends the reply (an endless item replied before it was parked: it
+    /// only prints). It is called at most once, and never after `Done`.
     fn give_up(self: Box<Self>);
     /// The inode of the request: the queue key.
     fn ino(&self) -> u64;
