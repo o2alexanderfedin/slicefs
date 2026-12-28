@@ -211,3 +211,60 @@ exit=101
 # revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
 RESULT X-trunc-busyread: red
 
+# Owner decisions 2 and 3, after commit 6ba9aab1.
+
+# break: X-flush-typed crates/slicefs/src/oplog.rs: the Flush arm goes back to handle_flush (no reason in a give-up)
+# cmd: cargo test -p slicefs-cli --test store_busy_tests -- --exact a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit
+test a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit ... FAILED
+failures:
+thread 'a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit' (123031397) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1714:9:
+flush: the error must name the stall: write log record 2 (flush) did not replay: errno 5: Flush { ino: 1000 }
+failures:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 2.70s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT X-flush-typed: red
+
+# break: X-open-mark crates/slicefs/src/filesystem.rs: open_logged sets no busy mark for a busy read of the inode
+# cmd: cargo test -p slicefs --lib oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again
+test oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again ... FAILED
+failures:
+thread 'oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again' (123074797) panicked at crates/slicefs/src/oplog.rs:1019:46:
+the busy read of the open must be tried again: write log record 0 (write) did not replay: errno 5: Write { ino: 2, offset: 0, len: 3 }
+failures:
+    oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 901 filtered out; finished in 0.25s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/filesystem.rs: exit 0
+RESULT X-open-mark: red
+
+# break: X-open-retry crates/slicefs/src/oplog.rs: the open of a Write record has one try
+# cmd: cargo test -p slicefs --lib oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again
+test oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again ... FAILED
+failures:
+thread 'oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again' (123106402) panicked at crates/slicefs/src/oplog.rs:1019:46:
+the busy read of the open must be tried again: write log record 0 (write) did not replay: errno 5: Write { ino: 2, offset: 0, len: 3 }
+failures:
+    oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 901 filtered out; finished in 0.34s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT X-open-retry: red
+
+# break: M35 crates/slicefs/src/oplog.rs: the Write arm counts every failed open as skipped (again, after the open moved onto the retry)
+# cmd: cargo test -p slicefs --lib -- oplog::tests::a_write_whose_inode_read_fails_is_an_error mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... FAILED
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... FAILED
+failures:
+thread 'oplog::tests::a_write_whose_inode_read_fails_is_an_error' (123146491) panicked at crates/slicefs/src/oplog.rs:813:23:
+a write whose inode read failed must fail the replay: ReplayStats { applied: 0, skipped: 1, last: None }
+thread 'mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes' (123146490) panicked at crates/slicefs/src/mount.rs:6294:9:
+a later start must read the written bytes: Ok(65536)
+failures:
+    mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes
+    oplog::tests::a_write_whose_inode_read_fails_is_an_error
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 900 filtered out; finished in 1.18s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT M35: red
+
