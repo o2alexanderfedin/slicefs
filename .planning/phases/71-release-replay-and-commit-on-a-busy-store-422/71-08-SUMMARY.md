@@ -44,7 +44,7 @@ key-files:
     - crates/slicefs/src/patient_wait_tests.rs
 
 key-decisions:
-  - "D-15: the cut of root commit hands back at once (zero). The sustained-writes test ended Ok in 3 of 3 runs, gate hold 0 ms for each try, and in 120 of 120 module runs of the SC7 loop"
+  - "D-15: the cut of root commit hands back at once (zero). The mechanism is proven (the cut hands back, the retry waits outside the gate, a gate hold of 0 ms for each try; 3 of 3 runs Ok). Saturated real writes are not measured: in the rig only the first try is forced busy. Follow-up: the stress harness of Plan 71-09 (real threads) records the busy tries of each commit"
   - "The rank check of a pause accepts each held rank that is in allow_ranks (a subset), not only the exact list"
   - "The give-up mapping groups Deadline with Stalled (a busy give-up); a commit runs in no request scope, so it does not come"
 
@@ -100,7 +100,7 @@ M14 with `SLOT_YIELD` (10 s) in `ctl.rs`: the first try held the gate for 5 s in
 
 Why zero: the test ends with success with no livelock, each try holds the exclusive gate for 0 ms of the clock, and the writer goes on during the retry. `SLOT_YIELD` holds the gate (and so every request of the mount) for up to 10 s at each busy cut.
 
-Limit of this evidence: the rig makes the store full at the first cut only (the hook); after that, whether a cut finds a free slot depends on the order of the threads. The test shows that zero does not livelock in this rig; it does not prove that it never livelocks under a different write load.
+Limit of this evidence: each `D15` line has `busy_tries=1`, the try that the hook forces. The next try succeeds because its pre-gate sync returns when the hold ends, and the backend then holds nothing for `UPLOAD_FREE`. So the test proves the mechanism (the cut hands back, the retry waits outside the gate, the gate hold of each try is 0 ms, the writer is not starved), and the 120 loop runs show a stable test. It does not measure saturated real writes, where a cut can meet full slots on many tries. Follow-up: the stress harness of Plan 71-09 (real threads) records the busy tries of each commit.
 
 ## Red results (`71-08-red-commit.log`)
 
@@ -142,7 +142,7 @@ Each red is an assert on the cause, not a compile error, a rig panic or a watchd
 | Mutation | Break | Red test |
 |----------|-------|----------|
 | M13 | the pre-gate sync swallowed again | `rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit` (gate waits 1; `source: None`; same 7 s and text) |
-| M14 | `SLOT_YIELD` as the D-15 value in `ctl.rs` | `commit_retry_ends_with_success_while_writers_keep_the_slots_busy` ((c): 5 s hold) and `rel03_a_root_commit_whose_cut_hands_back_is_retried` (4.85 s) |
+| M14 | `SLOT_YIELD` as the D-15 value in `ctl.rs` | `rel03_a_root_commit_whose_cut_hands_back_is_retried` (4.85 s; the deterministic killer) and `commit_retry_ends_with_success_while_writers_keep_the_slots_busy` ((c): 5 s hold; its 5 s bound depends on the phase of the hook, the old code held 4.0 to 5.0 s in different runs) |
 | M15 | the gate taken once in `commit_retrying` around the loop, `commit` takes none (and `Rank::Gate` allowed in the pause, else the rank assert panics first) | `rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits` ("the reader is blocked behind the retry" at `rt::EVENT`, 10.06 s; no watchdog) |
 | M30 | no allowed rank in `ctl.rs` | the tracer: "a commit pause with a lock held: [(Head, 0)] (allowed: [])" |
 | M46 | `start_heedless` with two plain reads | `patience_start_heedless_reads_the_count_and_the_clock_as_one_snapshot` (the #857 test stays green) |
@@ -155,9 +155,11 @@ After each revert `git diff --quiet -- <file>` exited 0 (in the log). The tree i
 ## Suites and gates
 
 - SC7 loop (`# loop` in the mutation log): `SC7 runs=120 failed_runs=0 g839_failures=0 other_failures=0 load=51.46/56.44` at `c6e34d4b`.
+- A second loop of the two `mount::tests::rel03_` tests (the REL-02 rig class that showed two rig faults in 71-07): `SC7 runs=120 failed_runs=0 g839_failures=0 other_failures=0 load=26.03/25.43` at `7450b759` (no crate change after `2a66fa88`).
 - Suite job (`71-08-suites.log`, cap 90 min, HEAD `2a66fa88`): `-p slicefs --lib` 918 passed, 0 failed, 0 ignored (268 s); `-p slicefs-cli --test store_busy_tests` 27 passed; `SUITES runs=2 failed=0`. The suite check of rule 6 passes.
 - Gates at `3742f7eb` (no crate change after): `scripts/time-inventory.sh --gate` exit 0 (`unclassified=0 fixed-wait=0 unmarked=0`); `bash scripts/storage-inventory.sh --gate` exit 0; `scripts/fault-ledger.sh --strict` exit 0 (`LEDGER ok rows=22 kept=20 retired=2 pending=0`); `RUST_STABLE=stable scripts/safety/clippy.sh` `CLIPPY os=Darwin toolchain=stable result=ok`, `UNSAFE files=38 tokens=184 result=ok` (after the fix `9ce7780d`, a type alias). No `model.sh`: no change to `retry.rs`, the gate wake or the park.
 - Also run: `temp_branch_tests -- a_start_whose_commit_after_the_replay_fails_keeps_the_lease` 1 passed.
+- The production call of `recover_pending` (in `start`) holds no ranked lock (read of the code): the retry pause asserts an empty rank stack there, as the replay retries of 71-07 do.
 - No package added.
 
 ## Deviations from Plan
@@ -180,6 +182,10 @@ After each revert `git diff --quiet -- <file>` exited 0 (in the log). The tree i
 - No flake in the SC7 loop (120 runs), the suite job, or the foreground runs. #862, #864, #865, #866 and #867 did not show. No new issue.
 - The red-run and green-run faults above were faults of new test rigs, found and fixed before their commits.
 
+## Known gaps
+
+- `RetryOpts::heed_shutdown: false` has no caller, no test and no mutation in this plan. Plan 71-09 (the final commit at unmount) is its first caller and must bring both.
+
 ## Observations for the owner
 
 1. Each try of a retried commit that reaches the cut runs `begin_commit_with`, which cuts the write log, and the cut of `root commit` logs again the bytes that are only in RAM. Until a commit covers the log, each such failed try leaves one more generation with that relog. With the typed pre-gate sync, a try on a busy store ends at the sync in most cases, before the cut; a try reaches the cut only when the slots fill between the sync and the cut. The commit after replay has no relog (no open cells). Plan 71-10 (SC4) proves the replay of such generations. No change here; a note for 71-10 and for the docs of 71-13.
@@ -200,7 +206,8 @@ None that block. Every choice here is reversible (zero hand-back, the subset ran
 | 3 | `9ce7780d` | style(71-08): a type alias for the action of the commit hook (clippy type_complexity) |
 | 3 | `3742f7eb` | feat(71-08): the commit after replay waits on a busy store (D-14, D-20, #849 kept) |
 | 3 | `2a66fa88` | test(71-08): mutation X-replay-retry (one try of the commit after replay), red |
-| 3 | (this commit) | docs(71-08): the suite log and the summary |
+| 3 | `7450b759` | docs(71-08): the suite log and the summary |
+| 3 | (this commit) | docs(71-08): the review notes and the loop of the mount rel03 tests |
 
 ROADMAP, STATE and REQUIREMENTS were not changed (REL-03 also needs Plan 71-09).
 

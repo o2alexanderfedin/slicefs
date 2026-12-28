@@ -85,3 +85,6 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 916 filtered out
 RESULT X-replay-retry: red
 # reverted: git diff --quiet -- crates/slicefs/src/mount.rs exits 0
 
+
+# loop: the two mount::tests::rel03_ tests (71-sc7-loop.sh 120 6 mount::tests::rel03_), on HEAD 7450b759790d4bb929aa7680ef699dc11747585a
+SC7 runs=120 failed_runs=0 g839_failures=0 other_failures=0 load=26.03/25.43
