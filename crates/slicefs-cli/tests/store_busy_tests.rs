@@ -1639,6 +1639,78 @@ fn a_busy_truncate_in_a_replay_fails_the_replay() {
     );
 }
 
+/// D-10, D-11: a record of each kind that puts (a write, a symbolic link,
+/// a size change, and a release of a replay handle), on a store with no
+/// progress. Both upload slots wait in the held disk, the ordinary open pack
+/// is at its object count, and a put gives up at the slot stall (1 s). The
+/// replay waits on the retry and gives up at the stall limit of the file
+/// system (7 s here), not at the first busy result. The error names the
+/// record, its kind, its inode and the reason. A give-up is never counted as
+/// applied: the replay fails, so the log stays.
+#[test]
+fn a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit() {
+    use slicefs_cli::oplog::{self, Op, Record};
+    const STALL: Duration = Duration::from_secs(1);
+    const STALL_LIMIT: Duration = Duration::from_secs(7);
+    type Ops = fn(u64) -> Vec<Op>;
+    let _dog = watchdog();
+    let cases: [(&str, Ops); 4] = [
+        // A new file (a write over stored bytes goes to an overlay in RAM)
+        // and 4 MiB: the stream steps of the write put during the record.
+        ("write", |_| {
+            vec![
+                Op::Create { parent: 1, name: "w.bin".into(), mode: S_IFREG | 0o644, umask: 0o022, uid: 501, gid: 20, flags: libc::O_RDWR, ino: 1000 },
+                Op::Write { ino: 1000, offset: 0, data: [piece(1), piece(2), piece(3), piece(4)].concat() },
+            ]
+        }),
+        ("symlink", |_| vec![Op::Symlink { parent: 1, name: "l".into(), target: "the/target/of/a/busy/symlink".into(), uid: 501, gid: 20, ino: 1000 }]),
+        ("setattr", |ino| vec![Op::Setattr { ino, mode: None, uid: None, gid: None, size: Some(3000), atime: None, mtime: None }]),
+        ("release", |ino| vec![Op::Write { ino, offset: 0, data: vec![7; 3000] }, Op::Release { ino }]),
+    ];
+    assert!(LIMIT > STALL_LIMIT + slicefs_cli::retry::PAUSE_MAX);
+    for (what, ops) in cases {
+        let r = rig_with(|t| {
+            t.pack_objects = 64;
+            t.slot_stall = STALL;
+        });
+        r.fs.test_set_stall_limit(STALL_LIMIT);
+        let (ino, fh) = create(&r.fs, "t.bin", 0);
+        assert!(matches!(request_write(&r.fs, fh, 0, &piece(0), 0), WriteResult::Ok(_)), "{what}: write");
+        assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok), "{what}: release");
+        r.fs.meta().commit().expect("the commit of the file");
+        let ops = ops(ino);
+        let (last, of) = (ops.len() - 1, if matches!(what, "write" | "symlink") { 1000 } else { ino });
+        let records: Vec<_> = ops.into_iter().map(|op| Record { time: (1_700_000_000, 0), op }.encode()).collect();
+        let stop = AtomicBool::new(false);
+        let (replayed, counted, waited, ended) = thread::scope(|s| {
+            slow_disk(&r, s, &stop);
+            // The helpers stop and the disk is freed when the scope ends.
+            let _end = FreeDisk(&r, &stop);
+            r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
+            let slot_waits = r.fs.busy_counters().snapshot().slot_wait;
+            let ended_before = r.fs.content().progress();
+            r.manual.drive(STEP, LIMIT, || {
+                let start = r.manual.now();
+                // No hand-back: the replay runs before the park of a mount.
+                let replayed = oplog::replay(&r.fs, &records);
+                let waited = r.manual.now() - start;
+                (replayed, r.fs.busy_counters().snapshot().slot_wait - slot_waits, waited, r.fs.content().progress() - ended_before)
+            })
+        });
+        eprintln!("busy {what} with no progress: replay={replayed:?} slot_waits={counted} waited={waited:?}");
+        assert!(counted >= 1, "{what}: no put of the replay waited the slot stall: the store was not busy for it");
+        assert_eq!(ended, 0, "{what}: an upload ended while the disk was held");
+        let e = replayed.expect_err(what);
+        assert!(e.starts_with(&format!("write log record {last} ({what}) did not replay: errno 5: ")), "{what}: {e}");
+        assert!(e.contains(&format!("ino: {of}")), "{what}: the error must name the inode {of}: {e}");
+        assert!(e.ends_with("; the store made no progress for 7s"), "{what}: the error must name the stall: {e}");
+        assert!(
+            waited >= STALL_LIMIT && waited < STALL_LIMIT + slicefs_cli::retry::PAUSE_MAX,
+            "{what}: the replay must fail at the stall limit {STALL_LIMIT:?} (within one pause): {waited:?}"
+        );
+    }
+}
+
 // ── A store read error of the inode in a replay (#846 review CR-02, WR-03) ──
 
 /// The empty files that the read-error tests make before `t.bin`: the inode

@@ -954,6 +954,42 @@ mod tests {
         assert_eq!(fs.test_setattr_size(ino, None, 3), Ok(()));
     }
 
+    /// D-11: the text of a failed step. With no give-up it is the text of
+    /// the step alone (the #850 tests assert it exactly). Each reason of a
+    /// give-up adds its own words.
+    #[test]
+    fn the_text_of_a_failed_step_names_the_reason_of_a_give_up() {
+        let (fs, _clock, _dir) = manual_fs(std::time::Duration::from_secs(7));
+        let text = |e: i32| format!("step: errno {e}");
+        assert_eq!(failed_text(&fs, text, (5, None)), "step: errno 5");
+        for (why, reason) in [
+            (handlers::GiveUp::Stalled, "the store made no progress for 7s"),
+            (handlers::GiveUp::Stopped, "the replay was stopped; the write log"),
+            (handlers::GiveUp::Deadline, "the deadline of the request passed"),
+            (handlers::GiveUp::ShutDown, "the file system shut down"),
+        ] {
+            let got = failed_text(&fs, text, (5, Some(why)));
+            assert!(got.starts_with("step: errno 5; ") && got.contains(reason), "{why:?}: {got}");
+        }
+    }
+
+    /// D-10 check 1: a busy read of the inode in a try of a truncate (the
+    /// read of the open, then the check of a gone inode) is a busy store.
+    /// The try sets the busy mark, the retry tries again, and the truncate
+    /// and the write after it apply.
+    #[test]
+    fn a_truncate_whose_inode_read_is_busy_is_tried_again() {
+        let (fs, clock, _dir) = manual_fs(std::time::Duration::from_secs(60));
+        let ino = clock.drive(STEP, std::time::Duration::from_secs(60), || file_with_content(&fs));
+        fs.meta().test_busy_inode_reads(ino, 2);
+        let log = [Op::Truncate { ino }, Op::Write { ino, offset: 0, data: vec![9; 10] }, Op::Release { ino }]
+            .map(|op| Record { time: (1_700_000_000, 0), op }.encode());
+        let stats = clock.drive(STEP, std::time::Duration::from_secs(60), || replay(&fs, &log));
+        let stats = stats.unwrap_or_else(|e| panic!("the busy read of the truncate must be tried again: {e}"));
+        assert_eq!((stats.applied, stats.skipped), (3, 0));
+        assert_eq!(fs.test_read(ino, 0, 4096), Ok(vec![9; 10]), "the truncate and the write applied");
+    }
+
     /// Records of an inode that replay cannot open or that is gone are
     /// skipped, not errors: a write and a truncate of a missing inode, and a
     /// setattr or xattr change of one.
