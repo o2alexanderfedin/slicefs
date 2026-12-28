@@ -4,6 +4,14 @@
 **Domain:** Rust, FUSE file system. Busy-store waits in the mount: release, write-log replay, commits, the engine upload waits, one typed busy error, CLI exit code.
 **Confidence:** HIGH for what the code does today (every claim below was read in this session, with file and line). MEDIUM for the designs (nothing is built or run). Two items are LOW and marked: the D-15 hand-back value (needs a spike) and whether the D-10 `Truncate` arm can see a busy open on a real store.
 
+**Revision note (2026-12-27, develop `fe9f9a66`).** PR #850 (merge `28afd524`), #852 (`d147f979`), #857 (`f3a6f4e5`) and v2.9.2 (#858) came after this research. The plans were revised for them; where this file and a plan differ, the plan wins. The statements of this file that no longer hold:
+- "D-28 finding" (below): fixed by PR #850. `finalize_locked` retires a cell only after it stored it; `test_destroy` has per-WAL branches (a usable log: no final commit, the log and the lease stay, #849; no usable log: commit what is stored and name the lost files); `final_failure()` and `StopReport::failure` (public, v2.9.2) carry the text. Plan 71-09 builds the retry on that.
+- The replay arms (P2 list and the `Write` / `Truncate` lines): the `Truncate` arm skips only a gone inode (`MetaError::NotFound`, `1d05d747` and `d6c45ef2`) and fails at once on any other failed open; the `Write` arm skips only `ENOENT` (`222152d3`, R3-W1 done); the change records read the inode first (`NotFound` skips, another error stops); the error texts name the errno and the inode (`847e7633`). Phase 71 adds only the waits (Plans 71-01, 71-07).
+- `StopReport` "tri-state": `StopReport` gained `failure` in v2.9.2. Phase 71 does not change its shape (Plan 71-12; a typed field is an open owner question); the busy kind is in the final-failure record (`final_failure_is_busy`, Plan 71-09).
+- The stall waits: since #857 (#853) every wait reads the progress count and the clock as one snapshot (`storage_engine::progress_at`, in `Writer::slot_turn`, `request::Patience`, `pool::Watch`). Every new wait of Phase 71 does the same (mutations M43-M46).
+- #843: #852 is a rig fix of `upload_slots.rs` (#851), not a cure of #843; its session eliminated the #843 window for that flake. #842 stays open (Plan 71-02).
+- The coverage gate (Environment table): this phase run does not push or dispatch a workflow; Plan 71-14 runs `scripts/safety/coverage.sh` (the command of the Safety `coverage` job) on the final head.
+
 Rules for this file: plain English (ASD-STE100), no home-directory paths, no e-mail addresses. Tags: `[VERIFIED: path:lines]` means the file was opened with Read or sed this session and the value is quoted. `[CITED: path]` means a document says it. `[ASSUMED]` means a design choice or a claim that was not run.
 
 <user_constraints>
