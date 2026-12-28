@@ -1532,3 +1532,113 @@ fn a_put_does_not_get_busy_from_the_background_uploads_of_other_threads() {
     w.flush().unwrap();
     assert_eq!(large_packs(&m), 3, "three large packs are durable");
 }
+
+/// A store clock for the test of the snapshot of a slot wait: it passes each
+/// call to a `ManualClock`, counts the slices of each thread, and, when armed
+/// for a thread and a time, adds 1 to the progress count of the store inside
+/// the first `now()` of that thread at or after that time, before it gives
+/// the time (an upload of the store that ends between the read of the count
+/// and the read of the clock of that turn). A turn of the waiter before that
+/// time (it looks about once a `TICK` of real time) does not use it up.
+struct BumpClock {
+    clock: Arc<ManualClock>,
+    progress: Arc<std::sync::atomic::AtomicU64>,
+    armed: std::sync::Mutex<Option<(std::thread::ThreadId, Duration)>>,
+    slices: std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, usize>>,
+}
+
+impl BumpClock {
+    /// The slices of `id` so far.
+    fn slices_of(&self, id: std::thread::ThreadId) -> usize {
+        self.slices.lock().unwrap().get(&id).copied().unwrap_or(0)
+    }
+}
+
+impl Clock for BumpClock {
+    fn now(&self) -> Duration {
+        let mut armed = self.armed.lock().unwrap();
+        if let Some((id, at)) = *armed
+            && id == std::thread::current().id()
+            && self.clock.now() >= at
+        {
+            *armed = None;
+            self.progress.fetch_add(1, Ordering::AcqRel);
+        }
+        drop(armed);
+        self.clock.now()
+    }
+
+    fn sleep(&self, d: Duration) {
+        self.clock.sleep(d);
+    }
+
+    fn slice(&self, left: Duration, s: InScope) -> Duration {
+        let got = self.clock.slice(left, s);
+        // Count only after the clock has the record of the wait.
+        *self.slices.lock().unwrap().entry(std::thread::current().id()).or_default() += 1;
+        got
+    }
+
+    fn wait_ends(&self, s: InScope) {
+        self.clock.wait_ends(s);
+    }
+
+    fn track(&self, name: &str) -> Option<Box<dyn storage_engine::LoopTrack>> {
+        self.clock.track(name)
+    }
+}
+
+/// #853: a put that waits for a slot reads the progress count of the store
+/// and the clock as one snapshot. Here an upload of the store ends between
+/// its read of the count and its read of the clock, in the turn at its stall
+/// deadline (the clock of the test adds to the count inside that `now()`).
+/// The change came before the time that the turn reads, so the turn must see
+/// it and wait on. Before, the turn paired the old count with the new time:
+/// a false stall (`Busy`). In CI the same gap made a waiter see a change one
+/// turn late, so its stall ended after the last step of
+/// `a_writer_that_waits_for_slots_waits_while_uploads_end_and_gives_busy_at_the_stall`,
+/// and that test hung until its watchdog aborted the process.
+#[test]
+fn a_slot_wait_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock() {
+    let _dog = watchdog("a_slot_wait_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock", LIMIT);
+    let m = Arc::new(MemShared::new());
+    let wait = Duration::from_secs(10);
+    let mut s = store(&m, Tuning { pack_objects: 1, seals_in_flight: 2, slot_stall: wait, ..Tuning::default() });
+    let manual = ManualClock::new();
+    let clock = Arc::new(BumpClock { clock: manual.clone(), progress: s.progress.clone(), armed: Default::default(), slices: Default::default() });
+    s.clock = clock.clone();
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 90, OBJECT)).collect();
+    m.hold_writes(true);
+    let (verdict, waiting) = std::thread::scope(|sc| {
+        // Each put after the first fills a pack, and its upload waits.
+        let a = sc.spawn(|| {
+            w.put(&data[0]).unwrap();
+            w.put(&data[1]).unwrap();
+        });
+        wait_held(&m, 1);
+        let b = sc.spawn(|| {
+            w.put(&data[2]).unwrap();
+        });
+        wait_held(&m, 2);
+        // Both slots are taken: this put waits for one.
+        let c = sc.spawn(|| w.put(&data[3]));
+        let id = c.thread().id();
+        until(&|| "the put does not wait on the clock".to_string(), || clock.slices_of(id) > 0);
+        let start = manual.now();
+        // The turn of the put at its deadline reads the clock with the count
+        // one more than the count that a read before the clock gives.
+        *clock.armed.lock().unwrap() = Some((id, start + wait));
+        manual.advance(wait);
+        let fired = clock.armed.lock().unwrap().is_none();
+        // The holds end: a put that still waits gets a slot and gives Ok; a
+        // put that gave `Busy` at its deadline keeps that result.
+        m.hold_writes(false);
+        a.join().unwrap();
+        b.join().unwrap();
+        (c.join().unwrap(), fired)
+    });
+    assert!(waiting, "the upload end in the turn at the deadline did not come: the test did not run the case");
+    assert!(verdict.is_ok(), "the put gave {verdict:?}: at its stall deadline it missed the upload end that came before the time it read");
+    w.flush().unwrap();
+}

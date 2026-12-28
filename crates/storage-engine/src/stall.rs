@@ -19,6 +19,34 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// The most looks of [`progress_at`] while the count moves at each look.
+const SNAPSHOT_LOOKS: usize = 16;
+
+/// The progress key of a wait (`progress`: a count, or a tuple of counts) and
+/// the time of `clock` as one snapshot: the key did not change while the time
+/// was read (it is read before and after the time, and again while it
+/// moved). A wait that reads the key and then the clock in two plain reads
+/// can pair an old key with a later time: a test clock, or a slow thread, can
+/// move between the two reads. The wait then misses a change that came
+/// before that time. At its deadline it gives a false stall; else it sees the
+/// change only at its next turn, and its stall ends one turn later than the
+/// limit (#853). A key that moves at each of `SNAPSHOT_LOOKS` looks is
+/// progress: then the newest key goes with the time, which can only start
+/// the time of a stall again.
+pub fn progress_at<K: PartialEq>(progress: impl Fn() -> K, clock: &dyn crate::Clock) -> (K, Duration) {
+    let mut before = progress();
+    let mut now = clock.now();
+    for _ in 0..SNAPSHOT_LOOKS {
+        let after = progress();
+        if after == before {
+            return (before, now);
+        }
+        before = after;
+        now = clock.now();
+    }
+    (progress(), now)
+}
+
 /// The state of one wait. `seen` is the last count; `since` is the time at
 /// which the count last changed.
 #[derive(Clone, Copy, Debug)]
@@ -160,6 +188,45 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(60);
     const NS: Duration = Duration::from_nanos(1);
+
+    /// A clock that moves `step` and adds 1 to `count` at each of its first
+    /// `bumps` reads: the count changes between a read of the count and the
+    /// read of the time.
+    struct Moving {
+        clock: Arc<ManualClock>,
+        count: Arc<std::sync::atomic::AtomicU64>,
+        bumps: std::sync::atomic::AtomicU64,
+    }
+
+    impl Clock for Moving {
+        fn now(&self) -> Duration {
+            if self.bumps.load(Ordering::SeqCst) > 0 {
+                self.bumps.fetch_sub(1, Ordering::SeqCst);
+                self.count.fetch_add(1, Ordering::SeqCst);
+            }
+            self.clock.now()
+        }
+        fn sleep(&self, d: Duration) {
+            self.clock.sleep(d);
+        }
+    }
+
+    /// #853: `progress_at` gives a count that did not change while the time
+    /// was read. A change between the first read of the count and the read
+    /// of the clock is in the count that it gives. A count that moves at
+    /// each look ends the looks after `SNAPSHOT_LOOKS` with the newest count.
+    #[test]
+    fn progress_at_gives_the_count_at_the_time_that_it_read() {
+        let count = Arc::new(std::sync::atomic::AtomicU64::new(7));
+        let clock = Moving { clock: ManualClock::new(), count: Arc::clone(&count), bumps: std::sync::atomic::AtomicU64::new(1) };
+        let read = || count.load(Ordering::SeqCst);
+        assert_eq!(progress_at(read, &clock).0, 8, "the change between the reads is in the count");
+        assert_eq!(progress_at(read, &clock).0, 8, "no change: the same count");
+        clock.bumps.store(u64::MAX, Ordering::SeqCst);
+        let (got, _) = progress_at(read, &clock);
+        assert_eq!(got, count.load(Ordering::SeqCst), "a count that moves at each look: the newest count");
+        assert_eq!(got, 8 + SNAPSHOT_LOOKS as u64 + 1, "the looks end after SNAPSHOT_LOOKS");
+    }
 
     #[test]
     fn no_progress_is_seen_at_exactly_the_limit_and_not_before() {

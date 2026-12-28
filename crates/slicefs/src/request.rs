@@ -298,14 +298,17 @@ impl Patience {
     /// sees does.
     pub(crate) fn start(content: &Content, limit: Duration, deadline: Option<Deadline>) -> Patience {
         let clock = content.clock();
-        let count = content.progress();
+        // The count and the start of the stall as one snapshot (#853): a
+        // change between the two reads is in the count, so the first check
+        // does not take it for a change after the start.
+        let (count, now) = storage_engine::progress_at(|| content.progress(), &*clock);
         if let Some(d) = &deadline
             && d.saw(count)
         {
             d.extend(d.clock().now());
             crate::pool::tick();
         }
-        let stall = Stall::new(0, clock.now(), limit);
+        let stall = Stall::new(0, now, limit);
         Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), stall, deadline, part: None, count, epoch: 0 }
     }
 
@@ -324,11 +327,19 @@ impl Patience {
     /// stall limit); then `Deadline` when the deadline has passed, `Stalled`
     /// when the key did not change for the stall limit, else `Wait`.
     pub(crate) fn check(&mut self, part: (usize, u64)) -> Verdict {
+        self.check_with(|| part)
+    }
+
+    /// [`Self::check`] with a part that the turn reads itself (the step token
+    /// of a step wait). The key (the part and the store count) and the clock
+    /// are read as one snapshot (`storage_engine::progress_at`, #853): a
+    /// change of the key that came before the time of the check is seen in
+    /// this check, also when a test moves the clock between the two reads.
+    pub(crate) fn check_with(&mut self, part: impl Fn() -> (usize, u64)) -> Verdict {
         if self.stop.is_set() {
             return Verdict::Stopped;
         }
-        let count = self.content.progress();
-        let now = self.clock.now();
+        let ((part, count), now) = storage_engine::progress_at(|| (part(), self.content.progress()), &*self.clock);
         if self.differs(part, count) {
             self.epoch += 1;
             crate::pool::tick();
@@ -770,6 +781,73 @@ mod tests {
         fn bump(&self, n: u64) {
             self.progress.fetch_add(n, Ordering::Release);
         }
+    }
+
+    /// A store clock that passes each call to a `ManualClock` and, when
+    /// armed, adds 1 to a counter inside the next `now()`, before it reads the
+    /// time: a change that comes between the read of the key of a wait and
+    /// its read of the clock.
+    struct BumpClock {
+        clock: Arc<ManualClock>,
+        armed: std::sync::Mutex<Option<Arc<AtomicU64>>>,
+    }
+
+    impl Clock for BumpClock {
+        fn now(&self) -> Duration {
+            if let Some(c) = self.armed.lock().unwrap().take() {
+                c.fetch_add(1, Ordering::AcqRel);
+            }
+            self.clock.now()
+        }
+        fn sleep(&self, d: Duration) {
+            self.clock.sleep(d);
+        }
+        fn slice(&self, left: Duration, s: storage_engine::InScope) -> Duration {
+            self.clock.slice(left, s)
+        }
+        fn wait_ends(&self, s: storage_engine::InScope) {
+            self.clock.wait_ends(s);
+        }
+        fn track(&self, name: &str) -> Option<Box<dyn storage_engine::LoopTrack>> {
+            self.clock.track(name)
+        }
+    }
+
+    /// #853: a check reads its key (the store count and the part) and the
+    /// clock as one snapshot. In the check at the stall limit, a change of
+    /// the key comes between the two reads (the clock of the test adds 1
+    /// inside `now()`): the change came before the time that the check
+    /// reads, so the check must see it and give `Wait`, not a false
+    /// `Stalled`. The same for the part of a step wait (`check_with`). The
+    /// busy retry, the gate wait, the retry park and the step wait all use
+    /// this check.
+    #[test]
+    fn patience_sees_a_change_between_its_reads_of_the_key_and_the_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = ManualClock::new();
+        let bump = Arc::new(BumpClock { clock: manual.clone(), armed: std::sync::Mutex::new(None) });
+        let mut engine = chunk_store::engine::dir_store(dir.path()).unwrap();
+        engine.clock = bump.clone();
+        let progress = Arc::clone(&engine.progress);
+        let content: Content = Arc::new(chunk_store::ChunkStore::new(engine, metadata::refs::options()).unwrap());
+        let mut p = Patience::start(&content, LIMIT, None);
+        manual.advance(LIMIT);
+        *bump.armed.lock().unwrap() = Some(Arc::clone(&progress));
+        assert_eq!(p.check(NO_PART), Verdict::Wait, "the store count moved before the time that the check read");
+        // The part of a step wait: its first check starts the time.
+        let token = Arc::new(AtomicU64::new(5));
+        let part = || (1, token.load(Ordering::Acquire));
+        assert_eq!(p.check_with(part), Verdict::Wait);
+        manual.advance(LIMIT);
+        *bump.armed.lock().unwrap() = Some(Arc::clone(&token));
+        assert_eq!(p.check_with(part), Verdict::Wait, "the part moved before the time that the check read");
+        // The start: a change between its read of the count and its read of
+        // the clock is a change before the start, not after it. With no later
+        // change the wait stalls at exactly the limit, not one limit later.
+        *bump.armed.lock().unwrap() = Some(Arc::clone(&progress));
+        let mut p = Patience::start(&content, LIMIT, None);
+        manual.advance(LIMIT);
+        assert_eq!(p.check(NO_PART), Verdict::Stalled, "a change in the start is not a change after the start");
     }
 
     #[test]
