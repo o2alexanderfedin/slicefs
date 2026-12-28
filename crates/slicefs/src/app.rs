@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use object_core::hash::ObjectHasher;
 use storage::FileSync;
-use storage_engine::{Buffers, BusyCounters, Clock, Codecs, HostIds, Siblings, StopFlag, Store, SystemClock, Tuning, DEFAULT_CODECS};
+use storage_engine::{Buffers, BusyCounters, Clock, Codecs, DirHome, HostIds, LogHome, Siblings, StopFlag, Store, SystemClock, Tuning, DEFAULT_CODECS};
 
 use crate::backend::{Backend, DirBackend, DirBackendWith};
 use crate::collector::{Collector, EngineCollector};
@@ -65,6 +65,14 @@ pub trait HostPlaces {
     fn file_sync(&self) -> FileSync {
         FileSync::Full
     }
+    /// The home of the journals of the branches of the store `at` (the write
+    /// log of each branch and its lock), with the ids `ids` of this host:
+    /// a [`DirHome`] in [`HostPlaces::journal_dir`] with
+    /// [`HostPlaces::file_sync`]. Each open of a branch and the lease sweep
+    /// of a root map get their home here.
+    fn log_home(&self, at: &Location, local: Option<&Path>, ids: HostIds) -> Arc<dyn LogHome + Send + Sync> {
+        Arc::new(DirHome::with_ids(&self.journal_dir(at, local), ids).with_sync(self.file_sync()))
+    }
     /// The time with no progress of the store after which a wait for the
     /// store ends with an error: `mount.stall_limit` of the config (default
     /// [`crate::config::STALL_LIMIT_DEFAULT`]). Each file system that a mount
@@ -119,6 +127,9 @@ struct Inner {
     collector: Arc<dyn Collector>,
     /// The sync of the journals and of the directory backend.
     file_sync: FileSync,
+    /// The one home of the journals of every store of a test (see
+    /// [`AppBuilder::log_home`]). `None`: a `DirHome` for each store.
+    log_home: Option<Arc<dyn LogHome + Send + Sync>>,
     /// The zstd contexts of every store.
     codecs: Arc<Codecs>,
     /// One sibling set for each store location (its home key), given to
@@ -142,7 +153,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, codecs: None, buffers: None, share_dedup: true }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, log_home: None, codecs: None, buffers: None, share_dedup: true }
     }
 
     pub fn config(&self) -> &Config {
@@ -317,6 +328,13 @@ impl HostPlaces for App {
         self.inner.file_sync
     }
 
+    fn log_home(&self, at: &Location, local: Option<&Path>, ids: HostIds) -> Arc<dyn LogHome + Send + Sync> {
+        match &self.inner.log_home {
+            Some(home) => Arc::clone(home),
+            None => Arc::new(DirHome::with_ids(&self.journal_dir(at, local), ids).with_sync(self.file_sync())),
+        }
+    }
+
     fn stall_limit(&self) -> Duration {
         crate::mount::stall_limit(&self.inner.config)
     }
@@ -349,6 +367,7 @@ pub struct AppBuilder {
     known_flags: Vec<String>,
     collector: Option<Arc<dyn Collector>>,
     file_sync: FileSync,
+    log_home: Option<Arc<dyn LogHome + Send + Sync>>,
     codecs: Option<Arc<Codecs>>,
     buffers: Option<Arc<Buffers>>,
     share_dedup: bool,
@@ -442,6 +461,18 @@ impl AppBuilder {
         self
     }
 
+    /// For a test only: the journals of the branches of every store of this
+    /// `App` are in `home` (for example the `MemHome` of the `conformance`
+    /// feature of `storage-engine`: in RAM, no file), not in a `DirHome` in
+    /// the journal folder of each store. The journals are found by the name
+    /// of the branch only, so the `App` must open only one store. Its host
+    /// ids should be the ids of `home` ([`AppBuilder::host_ids`]).
+    #[doc(hidden)]
+    pub fn log_home(mut self, home: Arc<dyn LogHome + Send + Sync>) -> Self {
+        self.log_home = Some(home);
+        self
+    }
+
     pub fn build(self) -> io::Result<App> {
         let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
         if !self.backends.iter().any(|b| b.scheme().is_empty()) {
@@ -480,6 +511,7 @@ impl AppBuilder {
                 known_flags: self.known_flags,
                 collector: self.collector.unwrap_or_else(|| Arc::new(EngineCollector)),
                 file_sync: self.file_sync,
+                log_home: self.log_home,
                 codecs,
                 buffers,
                 busy: Arc::new(BusyCounters::default()),
@@ -500,6 +532,39 @@ mod tests {
             c = c.local_dir(l);
         }
         App::new(c.build().unwrap()).unwrap()
+    }
+
+    /// #862: with no home given, the home of the journals is a `DirHome` in
+    /// the journal folder of the store: a lock of a branch makes its lock
+    /// file there.
+    #[test]
+    fn the_default_log_home_is_a_dir_home_in_the_journal_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = Location::Dir(dir.path().join("store"));
+        let a = App::builder(Config::builder().branch("b").build().unwrap()).file_sync(FileSync::Skip).build().unwrap();
+        let journal = a.journal_dir(&at, None);
+        let home = a.log_home(&at, None, HostIds::new(None, Some([7; 16])));
+        let key = "k";
+        let _held = home.lock(key).expect("the lock of a journal");
+        assert!(journal.join(format!("{key}.lock")).is_file(), "the lock file is in the journal folder");
+        assert!(home.ids() == HostIds::new(None, Some([7; 16])), "the home has the ids of the call");
+    }
+
+    /// #862: a home given to the builder is the home of every store of the
+    /// `App`, whatever the store and the local folder, and the default home
+    /// is not used.
+    #[test]
+    fn a_log_home_of_the_builder_is_the_home_of_every_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let given: Arc<dyn LogHome + Send + Sync> = Arc::new(storage_engine::conformance::MemHome::new(1));
+        let a = App::builder(Config::builder().branch("b").build().unwrap()).log_home(Arc::clone(&given)).build().unwrap();
+        let ids = HostIds::new(None, Some([7; 16]));
+        for at in [Location::Dir(dir.path().join("one")), Location::Dir(dir.path().join("two"))] {
+            let home = a.log_home(&at, Some(dir.path()), ids.clone());
+            assert!(std::ptr::addr_eq(Arc::as_ptr(&home), Arc::as_ptr(&given)), "the given home");
+            let _held = home.lock("k2").expect("the lock of a journal");
+            assert!(!a.journal_dir(&at, Some(dir.path())).exists(), "no file of the default home");
+        }
     }
 
     #[test]

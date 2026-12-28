@@ -1783,6 +1783,14 @@ struct SlowMount {
     slow: Arc<SlowBackend>,
     app: crate::App,
     store: std::path::PathBuf,
+    /// The journals of the branches (the write log) of every mount of the
+    /// store (#862): in RAM, not in the `local/` folder of the store. On the
+    /// disk the open of a journal and its cut at each commit are a `rename`
+    /// and an `F_FULLFSYNC`, and an append is a `pwrite`. On a loaded machine
+    /// the closure of a `drive` (the final commit of an unmount, a write) sat
+    /// in such a call (stack samples), and the 60 s real-time watchdog of
+    /// `ManualClock::advance` fired. The seed and each mount get this home.
+    home: Arc<storage_engine::conformance::MemHome>,
     _dir: TempDir,
 }
 
@@ -1810,12 +1818,20 @@ fn slow_mount_full(config: crate::Config, tuning: storage_engine::Tuning, profil
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
     let slow = Arc::new(SlowBackend::on(&manual));
-    let app = crate::App::builder(config).clock(manual.clone()).tuning(tuning).backend(Arc::new(Arc::clone(&slow))).build().unwrap();
+    let home = Arc::new(storage_engine::conformance::MemHome::new(862));
+    let app = crate::App::builder(config)
+        .clock(manual.clone())
+        .tuning(tuning)
+        .backend(Arc::new(Arc::clone(&slow)))
+        .host_ids(storage_engine::LogHome::ids(&*home))
+        .log_home(home.clone())
+        .build()
+        .unwrap();
     let (src, store) = (dir.path().join("src"), dir.path().join("store"));
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
     crate::test_flow::create_seed_clone_with(&app, &store, &src, "base", None, profile).unwrap();
-    SlowMount { manual, slow, app, store, _dir: dir }
+    SlowMount { manual, slow, app, store, home, _dir: dir }
 }
 
 impl SlowMount {
@@ -1891,6 +1907,55 @@ fn rig_the_slow_backend_writes_its_packs_and_values_to_ram_not_to_the_disk() {
     let lock = |p: &std::path::Path| p.parent() == Some(m.store.as_path()) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("lock-"));
     let on_disk: Vec<_> = files_outside(&m.store, None).into_iter().filter(|p| !lock(p)).collect();
     assert!(on_disk.is_empty(), "the slow backend wrote no pack or value file to the disk: {on_disk:?}");
+}
+
+/// The paths of journal files (the write log of a branch and its lock)
+/// below `dir`: a part of the path that ends in `.journal`, or a `.lock`
+/// file that is not the lock of a lease and not in a `ctl` folder (the
+/// control files of a mount stay on the disk) (a test of the rig).
+fn journal_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    files_outside(dir, None)
+        .into_iter()
+        .filter(|p| {
+            let journal = p.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".journal"));
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let ctl = p.components().any(|c| c.as_os_str() == crate::ctl::CTL_DIR);
+            journal || (name.ends_with(".lock") && !name.starts_with(storage_engine::liveness::LOCK_PREFIX) && !ctl)
+        })
+        .collect()
+}
+
+/// #862: the slow mount keeps the journal of its branch (the write log) in
+/// the `MemHome` of the rig. A write on a mount puts its records there, the
+/// unmount commits, the next mount reads the file back, and no journal file
+/// and no journal lock is on the disk. On the disk the open of the journal
+/// and its cut at a commit are a `rename` and an `F_FULLFSYNC`; on a loaded
+/// machine the closure of a `drive` sat in such a call for the 60 s of the
+/// watchdog of `ManualClock::advance`.
+#[test]
+fn rig_the_slow_mount_keeps_its_write_log_in_ram_not_on_the_disk() {
+    let m = slow_mount();
+    let branch = crate::HostPlaces::branch(&m.app).unwrap();
+    let data = seeded(862, CHUNK);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = create_logged(&fs, "logged.bin");
+    write_logged(&fs, fh, 0, &data);
+    let mut records = 0usize;
+    storage::Journal::read(&*m.home.mem(&branch), storage::Lsn(0), &mut |_, _| {
+        records += 1;
+        Ok(true)
+    })
+    .unwrap();
+    assert!(records >= 2, "the create and the write are in the RAM journal of the rig: {records} records");
+    let on_disk = journal_files(m._dir.path());
+    assert!(on_disk.is_empty(), "the mount wrote no journal file to the disk: {on_disk:?}");
+    assert!(matches!(crate::handlers::handle_release(&fs, ino, fh), EmptyResult::Ok), "the release");
+    drop(fs);
+    assert!(m.unmount(started), "the unmount commits");
+    assert_eq!(m.read_back("logged.bin"), data, "the next mount reads the file back");
+    let on_disk = journal_files(m._dir.path());
+    assert!(on_disk.is_empty(), "no journal file on the disk after two mounts: {on_disk:?}");
 }
 
 /// The name of the track of a pack write of the slow backend on the clock.

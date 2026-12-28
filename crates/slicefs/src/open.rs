@@ -147,10 +147,9 @@ pub fn open_copy_target(
     let ids = app.host_ids(&at, local)?;
     let mode = OpenMode { front: Some(opts.clone()), lease_proof: header.node(), scratch: None, local: local.map(Path::to_path_buf) };
     let es = app.open_store(&at, &mode)?;
-    let journal = app.journal_dir(&at, local);
     // The copy has its own node id, so its leases have a proof of their own.
     let take = OpenOptions { store_id: header.node(), ..OpenOptions::default() };
-    let (writer, log) = BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&journal, ids).with_sync(app.file_sync()), &take).map_err(|e| branch_error(branch, e))?;
+    let (writer, log) = BranchLog::open_with(&es, branch, &*app.log_home(&at, local, ids), &take).map_err(|e| branch_error(branch, e))?;
     // The lease is held: no other run of rehash writes this store, so the temp
     // files of the copy are stale.
     remove_rehash_tmp(app, &at, store)?;
@@ -202,11 +201,10 @@ fn open_branch_by(
     // sizes of the profile and the level of the store.
     let mode = OpenMode { front: Some(opts.clone()), lease_proof: node, scratch: None, local: local.map(Path::to_path_buf) };
     let es = app.open_store(&at, &mode)?;
-    let journal = app.journal_dir(&at, local);
     // The proof of a lease is salted with the id of the store (row 3 when it has none).
     let take = take(&es.t);
     let take = OpenOptions { store_id: take.store_id.or(node), ..take };
-    let (writer, log) = BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&journal, ids).with_sync(app.file_sync()), &take).map_err(|e| branch_error(branch, e))?;
+    let (writer, log) = BranchLog::open_with(&es, branch, &*app.log_home(&at, local, ids), &take).map_err(|e| branch_error(branch, e))?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(io::Error::other)?;
     Ok(BranchOpen { content: Arc::new(cs), log: Arc::new(log), salt })
 }
@@ -324,9 +322,9 @@ fn ref_map_for(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, wr
     let es = app.open_store(&at, &OpenMode { front: Some(opts.clone()), lease_proof: Some(node), ..OpenMode::bare() })?;
     // The journal home of this machine: the sweep, `root keep` and `root delete`
     // end the lease of a writer that the proof of the lease says is dead.
-    let home = storage_engine::DirHome::with_ids(&app.journal_dir(&at, None), app.host_ids(&at, None)?).with_sync(app.file_sync());
+    let home = app.log_home(&at, None, app.host_ids(&at, None)?);
     let on_wait = LeaseSetup::default().on_wait();
-    Ok(RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(Arc::new(home), Some(on_wait)))
+    Ok(RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(home, Some(on_wait)))
 }
 
 /// A front of the copy `store` that `slicefs rehash` makes
