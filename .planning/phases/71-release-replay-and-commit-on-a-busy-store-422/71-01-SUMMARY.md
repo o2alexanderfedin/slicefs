@@ -18,9 +18,9 @@ affects: [71-07, 71-09, 71-14]
 actuals:
   tokens: 16800
   tasks: 2
-  commits: 2
+  commits: 4  # measured from the ledger: dd9664d0, 1115607a, 53d49787 (first summary), f4ca9987
 plan_head_before: c1255269b971a956cb78e547b6f3e161e045bc67
-plan_head_after: 1115607a7cfe51bc745ce0379ff191555ecffae2
+plan_head_after: f4ca9987bc00e7032e4259b8393ccaa4da2be5dd
 
 tech-stack:
   added: []
@@ -111,7 +111,7 @@ All five tests use the same rig, `rel02_run`. It has the #793 shape: the recover
 | `a_busy_setattr_size_in_a_replay_waits` | `the recovery must wait for the busy size change and end Ok: Err("... write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 3, ... size: Some(3000) ... }")` after 100 ms |
 | `rel02_a_replay_waits_on_a_busy_store_through_five_rounds` | `the recovery must wait while the store makes progress and end Ok: Err("... the release of inode 3 at the end of the write log did not replay: errno 5 ...")` after 100 ms. The first busy result is at the release at the end of the replay, not in the `Write` arm. 0 rounds ran |
 | `rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log` | `the error must name the stall:` the text is "... did not replay: errno 5 ..."; the error came after 100 ms. The text names `inode 3` already |
-| `rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log` | `the error must name the stop:` the text is "... did not replay: errno 5 ...". The stop flag asserts pass on the base: the store flag is clear before `stop_process` and set after it. The error came at 100 ms, before the stop at 310 ms |
+| `rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log` | `the error must name the stop:` the text is "... did not replay: errno 5 ...". The stop flag asserts pass on the base: the store flag is clear before `stop_process` and set after it, and the flag of a new `App` is clear. The error came 100 ms after the start of the recovery, before any pause. The script then set the stop |
 | `rel02_recover_pending_waits_with_the_configured_stall_limit` | `the recovery failed after 100ms, before the configured stall limit 7s` |
 
 ## No loss on the base
@@ -124,13 +124,14 @@ In each of the six red tests, the new start after the failed recovery read the f
 |------|--------|---------|
 | 1 | `dd9664d0` | test(71-01): D-28 record, phase base, suite runner, busy truncate red test |
 | 2 | `1115607a` | test(71-01): red tests of the busy setattr replay and of REL-02 |
+| 2 (fix) | `f4ca9987` | test(71-01): the stop test asserts that the replay returns in the hold of the clock |
 
 ## Verification
 
 - `cargo test -p slicefs --lib mount::tests`: 96 passed, 0 failed, 6 ignored.
 - `scripts/time-inventory.sh --gate`: exit 0 (`unclassified=0`, `fixed-wait=0`).
 - `bash scripts/storage-inventory.sh --gate`: exit 0. `scripts/fault-ledger.sh --strict`: `LEDGER ok`.
-- `RUST_STABLE=stable scripts/safety/clippy.sh`: `CLIPPY ... result=ok`, `UNSAFE ... result=ok`. The first run found `clippy::type_complexity` in a new test helper. The type alias `Rel02ReadBack` fixed it. The red tests ran again after the fix, with the same results.
+- `RUST_STABLE=stable scripts/safety/clippy.sh`: `CLIPPY ... result=ok`, `UNSAFE ... result=ok`. The first run found `clippy::type_complexity` in a new test helper. The type alias `Rel02ReadBack` fixed it. After the stop test fix (`f4ca9987`), `cargo +stable clippy -p slicefs --all-targets` with the same flags passed. The red tests ran again after each fix, with the same red reasons.
 - The part of `mount.rs` before its first `#[cfg(test)]` line is the same as on the base. `Cargo.lock` and the `Cargo.toml` files did not change.
 - Mutations: none. `71-VALIDATION.md` gives no mutation to 71-01 (red tests only). The red run on the base is the check that each test catches the missing behaviour.
 
@@ -141,6 +142,7 @@ In each of the six red tests, the new start after the failed recovery read the f
 - With more threads, libtest writes the whole line after the test. The command is otherwise the same as in the plan.
 
 **2. [Rule 1 - Bug in the plan timing] The rounds test uses a 58 s round, not 59 s.**
+- This comes from an analysis of the `retry_busy` doc, not from a run (no base run reaches a round).
 - A round must come in a pause of the recovery. So it comes up to one pause (`PAUSE_MAX`, 1 s) and one hand-back (100 ms) after its time. With 59 s, two progress events can be 60.1 s apart, and the 60 s stall limit can end the wait.
 - With 58 s the most is 59.1 s. The test asserts `waited >= 6 x 58 s = 348 s`. That is more than the plan's 5 x 59 s.
 
@@ -152,14 +154,24 @@ In each of the six red tests, the new start after the failed recovery read the f
 - `crash_with_a_logged_size_change` puts the `Setattr` record in with `log_op`, as `crash_with_a_logged_truncate` does. A live size change would store the new tail chunk, so the replay could find it already stored.
 - `rel02_run`, `Rel02Disk`, `Rel02Run`, `rel02_read_back`, `rel02_stall_run`, `rel02_app` and `rel02_watchdog` are the shared REL-02 rig. `crash_with_a_logged_truncate` was not copied: the count is still 1.
 
-**5. Branch.** The commits are on `gsd/phase-71-busy-store`, as the owner rules say (sequential run, `use_worktrees=false`). This is not an `agent-*` branch, and it is not a protected branch.
+**5. The WR-05 test asserts a range, not one exact time.**
+- The plan says "exactly `start + 7 s`". The retry checks the stall at its checks, and the clock moves in steps of 10 ms. So the test asserts: at or after 7 s, under 7 s + `PAUSE_MAX` (1 s), and under 60 s (the default). The last bound catches a recovery that uses the default (M11).
+
+**6. The stop test asserts the return in the hold of the clock.**
+- The script holds the clock (a tracked loop) from the stop until the recovery returns. A check that the clock time did not move could not fail. So the test asserts that the recovery returned while the script held the clock (a real-time bound of 30 s, below the 60 s settle cap of the clock).
+- A rig assert checks that the stop of one `App` does not reach a new `App`. It passes on the base.
+
+**7. Branch.** The commits are on `gsd/phase-71-busy-store`, as the owner rules say (sequential run, `use_worktrees=false`). This is not an `agent-*` branch, and it is not a protected branch.
+
+**8. Rule slip: two cargo processes at one time.** The D-28 runs of `-p chunk-store` and `-p metadata` started in one tool step, so they ran at the same time one time. Both passed. All other cargo runs were one at a time.
 
 ROADMAP, STATE and REQUIREMENTS were not changed: the orchestrator said so, and REL-02 is not complete.
 
 ## Notes for Plan 71-07
 
 - The disk scripts of the rig see the busy tries of the recovery through `busy.slot_wait` of the store. `recover_pending` makes its own file system, so `store_busy_retries` cannot be read. Each script sleeps on the clock in steps of 10 ms and stops when the recovery returns. So the base runs end fast.
-- The stop test needs the stop flag to end the retry pause of the replay at once: it asserts that the clock does not move after the stop.
+- The stop test needs the stop flag to end the retry pause of the replay at once: it asserts that the recovery returns while the script holds the clock at the stop.
+- No base run reached a round: `Rel02Disk::round` and the 58 s spacing of the rounds test did not run yet. Plan 71-07 runs them first. It can fix the mechanics of a round, but it must not weaken an assert.
 
 ## Flakes
 
@@ -172,4 +184,4 @@ None.
 ## Self-Check: PASSED
 
 - FOUND: 71-base.txt, 71-d28.txt, 71-suites.sh, 71-01-red-truncate.log, 71-01-red-replay.log
-- FOUND: commits dd9664d0, 1115607a in HEAD
+- FOUND: commits dd9664d0, 1115607a, f4ca9987 in HEAD
