@@ -1500,10 +1500,64 @@ impl Writer {
         if self.store_index().is_some() {
             order.sort_unstable_by_key(|&i| ids[i]);
         }
-        for i in order {
-            self.check_upload_error()?;
-            if !self.state().hit(&ids[i], false)? && !self.map_hit(&ids[i], false)? {
-                misses.push(i);
+        // Keep speculative reads independent of writer state, within the
+        // existing process-wide adaptive READ budget. The coordinator alone
+        // installs authenticated tables and notes hits against the current GC
+        // exclusions. Lean/base maps retain their normal precedence.
+        if self.map.is_none() && self.bases.is_none() && let Some(index) = self.store_index() {
+            for window in order.chunks(4) {
+                let mut work = Vec::with_capacity(window.len());
+                for &i in window {
+                    self.check_upload_error()?;
+                    if self.state().hit(&ids[i], false)? {
+                        continue;
+                    }
+                    let ix = index.clone();
+                    let id = ids[i];
+                    let ticket = crate::tasks::READ.submit(4096, move || ix.lookup(&id));
+                    work.push((i, ticket));
+                }
+                for (i, ticket) in work {
+                    self.check_upload_error()?;
+                    let id = &ids[i];
+                    let hit = match ticket {
+                        Some(ticket) => {
+                            let (probe, _charge) = ticket.take();
+                            // Even if an earlier table supplied this ID, a
+                            // speculative lost run must not hide its loss.
+                            if matches!(&probe, Ok(Probe::Lost)) {
+                                self.index_lost.fetch_add(1, Ordering::Relaxed);
+                                self.newer_index()?;
+                            }
+                            if self.state().hit(id, false)? {
+                                true
+                            } else if self.store_index().is_some_and(|current| Arc::ptr_eq(&current, &index)) {
+                                match probe? {
+                                    Probe::Found(pack, loc) => {
+                                        !matches!(self.load_pack_hint(pack, Some(loc))?, Loaded::No)
+                                            && self.state().hit(id, false)?
+                                    }
+                                    Probe::Miss | Probe::Lost => self.sibling_hit(id, false)?,
+                                }
+                            } else {
+                                // Refresh might have changed the advisory
+                                // index while a helper was in flight.
+                                self.map_hit(id, false)?
+                            }
+                        }
+                        None => self.state().hit(id, false)? || self.map_hit(id, false)?,
+                    };
+                    if !hit {
+                        misses.push(i);
+                    }
+                }
+            }
+        } else {
+            for i in order {
+                self.check_upload_error()?;
+                if !self.state().hit(&ids[i], false)? && !self.map_hit(&ids[i], false)? {
+                    misses.push(i);
+                }
             }
         }
         misses.sort_unstable();
@@ -1693,6 +1747,15 @@ impl Writer {
             Loaded::No => Ok(false),
             _ => self.state().hit(id, any),
         }
+    }
+
+    /// The final advisory source after a store-index miss. As with every
+    /// indexed hit, the actual pack table and State::hit remain authoritative.
+    fn sibling_hit(&self, id: &ObjectId, any: bool) -> Result<bool> {
+        let Some(pack) = self.sibling.as_ref().and_then(|m| m.set.find(&self.core, id)) else {
+            return Ok(false);
+        };
+        Ok(!matches!(self.load_pack(pack)?, Loaded::No) && self.state().hit(id, any)?)
     }
 
     /// The pack that the advisory maps name for the object: the dedup map and

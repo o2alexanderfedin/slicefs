@@ -562,6 +562,57 @@ fn scattered_duplicates_cost_one_table_read_for_each_pack() {
     assert_eq!(seen[0], seen[1], "the same counts at both sizes but the run pages");
 }
 
+/// The bounded batch path may overlap advisory lookups but it still reads
+/// the real pack table for each old pack, coalesces repeated hits, and puts
+/// misses in stream order. Run with SLICEFS_IO_MIB as well as without it.
+#[test]
+fn chunk_batch_preserves_pack_membership_and_order() {
+    let _dog = watchdog("chunk_batch_preserves_pack_membership_and_order", LIMIT);
+    let (p, clock) = packed(24);
+    gc(&p, &clock);
+    make_branch(&p.store, &p.tag, "batch");
+    let w = open_branch(&p.store, "batch");
+    assert!(w.is_lazy());
+    let seeds = [9, 1, 7, 9, 1, 5, 7, 5];
+    let block: Vec<_> = seeds.iter().flat_map(|&k| blob_bytes(k, BLOB)).collect();
+    let ranges: Vec<_> = (0..seeds.len()).map(|i| i * BLOB..(i + 1) * BLOB).collect();
+    let before = p.counting.pack_count().unwrap();
+    let (ids, counts) = p.counting.count(|| {
+        let ids = w.put_chunks(Arc::new(block), &ranges).unwrap();
+        w.flush().unwrap();
+        ids
+    });
+    assert_eq!(ids, seeds.iter().map(|&k| p.ids[k as usize]).collect::<Vec<_>>());
+    assert_eq!(p.counting.pack_count().unwrap(), before);
+    assert_eq!((counts.table_reads, counts.pack_lists, counts.puts), (4, 0, 0), "{counts:?}");
+
+    // A forged advisory entry has the right structure and names an existing
+    // pack but the actual table cannot prove membership. A real copy must
+    // be stored, not a hit against the unrelated pack.
+    w.close().unwrap();
+    let fake = blob_bytes(10_000, BLOB);
+    let id = p.store.object_id(&fake);
+    let ix = StoreIndex::open(&p.store, IndexCfg::of(&p.store.t)).unwrap().unwrap();
+    let Probe::Found(pack, loc) = ix.lookup(&p.ids[0]).unwrap() else {
+        panic!("expected indexed pack");
+    };
+    write_delta(&p.store, storage_engine::snapshot::Origin { writer: WriterId(77), num: 1 }, [(id, pack, loc)]).unwrap();
+    let w = open_branch(&p.store, "batch");
+    let mut block = fake.clone();
+    block.extend(blob_bytes(0, BLOB));
+    let ids = w.put_chunks(Arc::new(block), &[0..BLOB, BLOB..2 * BLOB]).unwrap();
+    assert_eq!(ids, vec![id, p.ids[0]]);
+    assert_eq!(w.get(&id).unwrap(), fake);
+    let refs: Vec<_> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    w.commit(root, 1, b"batch").unwrap();
+    w.close().unwrap();
+    gc(&p, &clock);
+    let w = open_branch(&p.store, "batch");
+    assert_eq!(w.get(&id).unwrap(), fake);
+    w.close().unwrap();
+}
+
 /// The objects of the pack list of the commit `c` (D-10): one page, or an
 /// index and its pages. Read after the count.
 fn list_objects(s: &Store, c: &Commit) -> u64 {
