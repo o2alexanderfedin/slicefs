@@ -4836,9 +4836,13 @@ fn busy_at(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, at: Option<crate::filesys
     (seen, slot)
 }
 
+/// The action of [`commit_hook`] that makes the store busy (on the commit
+/// thread).
+type Arm = Box<dyn Fn(&Arc<SliceFsFilesystem>) + Send + Sync>;
+
 /// The pause hook of [`busy_at`] with the action `arm` at the first point
 /// `at` (on the commit thread).
-fn commit_hook(fs: &Arc<SliceFsFilesystem>, at: Option<crate::filesystem::Pause>, arm: Box<dyn Fn(&Arc<SliceFsFilesystem>) + Send + Sync>) -> Arc<CommitSeen> {
+fn commit_hook(fs: &Arc<SliceFsFilesystem>, at: Option<crate::filesystem::Pause>, arm: Arm) -> Arc<CommitSeen> {
     use crate::filesystem::Pause;
     let seen = Arc::new(CommitSeen::default());
     let (s, weak) = (Arc::clone(&seen), Arc::downgrade(fs));
