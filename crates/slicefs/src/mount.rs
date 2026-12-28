@@ -5994,7 +5994,8 @@ mod tests {
 
         // (set before the stop, set after it, the clock at the stop)
         let seen = Mutex::new(None::<(bool, bool, Duration)>);
-        let returned_at = Mutex::new(None::<Duration>);
+        // The recovery returned while the script still held the clock.
+        let returned_in_hold = std::sync::atomic::AtomicBool::new(false);
         let run = rel02_run(&app, &clock, &hook, &store, crate::config::STALL_LIMIT_DEFAULT, |disk| {
             if !disk.busy_try(disk.slot_waits()) {
                 return;
@@ -6003,14 +6004,16 @@ mod tests {
             app.stop_flag().stop_process();
             let after = disk.cs.stop_flag().is_set();
             *seen.lock().unwrap() = Some((before, after, disk.clock.now()));
-            // Still a tracked loop: the clock does not move until the
-            // recovery has returned.
+            // Still a tracked loop: the clock does not move while this
+            // waits for the return of the recovery. The bound is below the
+            // settle cap of the clock (60 s), so a replay that does not stop
+            // fails at the assert below, not at a panic of the clock.
             let t = std::time::Instant::now();
-            while !disk.returned() && t.elapsed() < HOLD_CAP {
+            while !disk.returned() && t.elapsed() < Duration::from_secs(30) {
                 // real time: event poll: the return of the recovery (no event)
                 std::thread::sleep(Duration::from_millis(1));
             }
-            *returned_at.lock().unwrap() = Some(disk.clock.now());
+            returned_in_hold.store(disk.returned(), std::sync::atomic::Ordering::SeqCst);
         });
         // A new `App`: the process part of the stop flag of `app` stays set.
         let next_app = rel02_app(&clock, &hook);
@@ -6019,9 +6022,10 @@ mod tests {
 
         let Rel02Run { recovered, waited, slot_waits, rig, closed } = run;
         let seen = seen.into_inner().unwrap();
-        let returned_at = returned_at.into_inner().unwrap();
-        eprintln!("busy replay with a stop: {recovered:?} after {waited:?}; stop {seen:?}; returned seen at {returned_at:?}; slot waits {slot_waits}; held {}; rig {rig:?}", hook.held());
+        let returned_in_hold = returned_in_hold.into_inner();
+        eprintln!("busy replay with a stop: {recovered:?} after {waited:?}; stop {seen:?}; returned in the hold of the clock {returned_in_hold}; slot waits {slot_waits}; held {}; rig {rig:?}", hook.held());
         assert_eq!(rig, None, "the rig failed");
+        assert!(!next_app.stop_flag().is_set(), "the stop of one App reached a new App: the process part must belong to one App");
         assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
         assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the replay");
         let Some((before, after, stopped_at)) = seen else { panic!("the script did not stop the process: no busy put of the recovery") };
@@ -6035,7 +6039,7 @@ mod tests {
         assert!(ended, "the final commit of the next start works");
         let Err(e) = &recovered else { panic!("the recovery with a stop must fail: {recovered:?}") };
         assert!(e.contains("the replay was stopped; the write log replays at the next mount"), "the error must name the stop: {e}");
-        assert_eq!(returned_at, Some(stopped_at), "the clock moved after the stop: the stop did not end the replay at once");
+        assert!(returned_in_hold, "the recovery did not return while the clock stayed at the stop ({stopped_at:?}): the stop did not end the replay at once");
     }
 
     /// REL-02 WR-05 (D-13): `recover_pending` gives its stall limit
