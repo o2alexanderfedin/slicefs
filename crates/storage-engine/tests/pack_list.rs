@@ -106,12 +106,13 @@ impl ProgressState {
     }
 
     fn remaining(&self, now: Duration, limit: Duration) -> Duration {
-        // Instrumentation baseline (#854): keep the original absolute bound.
-        limit.saturating_sub(now)
+        // #854, as #585: bound the time since the last completed unit, not
+        // the total duration of a test that is still making progress.
+        limit.saturating_sub(now.saturating_sub(self.last))
     }
 }
 
-/// An instrumented watchdog for the three large tests. The test itself moves
+/// A progress-based watchdog for the three large tests. The test itself moves
 /// the counters, after completed work, not a heartbeat or a background task.
 struct ProgressTrace {
     name: &'static str,
@@ -190,6 +191,92 @@ impl Drop for ProgressTrace {
             thread.join().expect("pack-list watchdog thread");
         }
     }
+}
+
+
+#[test]
+fn progress_watchdog_tracks_only_completed_work() {
+    const PHASES: &[Phase] = &[("input", 2), ("verify", 1)];
+    let sec = Duration::from_secs;
+    let mut state = ProgressState::new(PHASES);
+    assert_eq!(state.remaining(sec(299), LIMIT), sec(1));
+    assert_eq!(state.remaining(sec(300), LIMIT), Duration::ZERO);
+
+    // Progress near the old absolute deadline renews the stall bound.
+    assert!(state.record(1, sec(299)));
+    assert_eq!(state.remaining(sec(300), LIMIT), sec(299));
+    // Duplicate reports do not advance the clock, even if they are frequent.
+    assert!(!state.record(1, sec(597)));
+    assert_eq!(state.remaining(sec(597), LIMIT), sec(2));
+    // A progressing test can outlive the absolute limit.
+    assert!(state.record(2, sec(598)));
+    assert_eq!(state.remaining(sec(598), LIMIT), LIMIT);
+    state.end_phase(sec(598));
+    assert!(!state.done());
+    // Merely changing phase cannot renew a deadline.
+    assert_eq!(state.remaining(sec(897), LIMIT), sec(1));
+    assert!(state.record(1, sec(897)));
+    state.end_phase(sec(897));
+    assert_eq!(state.phase, PHASES.len());
+    // The guard stays armed through teardown until its owner drops it.
+    assert!(!state.done());
+    state.stopped = true;
+    assert!(state.done());
+}
+
+#[test]
+#[should_panic(expected = "incomplete phase")]
+fn progress_watchdog_cannot_skip_work() {
+    let mut state = ProgressState::new(&[("verify", 2)]);
+    state.record(1, Duration::ZERO);
+    state.end_phase(Duration::ZERO);
+}
+
+#[test]
+#[should_panic]
+fn progress_watchdog_cannot_exceed_work_bound() {
+    let mut state = ProgressState::new(&[("verify", 2)]);
+    state.record(3, Duration::ZERO);
+}
+
+#[test]
+#[should_panic]
+fn progress_watchdog_cannot_move_backwards() {
+    let mut state = ProgressState::new(&[("verify", 2)]);
+    state.record(2, Duration::ZERO);
+    state.record(1, Duration::ZERO);
+}
+
+/// Exercise the actual abort and diagnostic in a child with libtest capture
+/// enabled. A short *test of the watchdog* is distinct from LIMIT, which
+/// remains 300 s for the scale/merge tests. The parent has a safety guard.
+#[test]
+fn progress_watchdog_aborts_a_stalled_child() {
+    const CHILD: &str = "SLICEFS_PACK_LIST_WATCHDOG_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let _trace = ProgressTrace::with_limit("intentional_stall", &[("verify", 2)], Duration::from_millis(100));
+        let (tx, rx) = mpsc::channel::<()>();
+        // This wait can end only if the watchdog aborts the child.
+        let result = rx.recv();
+        drop(tx);
+        panic!("stalled child returned: {result:?}");
+    }
+
+    let _dog = watchdog("progress_watchdog_aborts_a_stalled_child", LIMIT);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "progress_watchdog_aborts_a_stalled_child"])
+        .env(CHILD, "1")
+        .env_remove("RUST_TEST_NOCAPTURE")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "the stalled child must abort");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(output.status.signal(), Some(6), "expected SIGABRT, not a test panic");
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("PACK_LIST_WATCHDOG test=intentional_stall phase=verify completed=0 expected=2"), "{stderr}");
 }
 
 fn log_counts(phase: &str, counting: &CountingStore) {
