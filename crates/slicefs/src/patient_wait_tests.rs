@@ -114,26 +114,40 @@ fn seeded(seed: u64, n: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A file system on a directory store on a manual clock, with a handle on
-/// the progress count of the store. (Also the rig of
+/// A file system on a store in RAM on a manual clock, with a handle on the
+/// progress count of the store. (Also the rig of
 /// `fuse_callbacks::tests::a_request_ends_at_its_deadline_on_the_mount_clock`.)
+///
+/// #842: the packs and values are in RAM (`MemShared`), not in a directory.
+/// A commit syncs the store before it asks for the gate and again after
+/// its cut, and each sync writes the open pack. On a directory store that
+/// write is a file, a `rename` and an fsync on the real disk. On a loaded
+/// machine one such write took more than the 10 s of `rt::EVENT` (stack
+/// samples: `SharedDir::write` in `rename` or `sync_all`), and
+/// `g839_the_end_of_a_commit...` failed at that real-time limit, which is
+/// only a watchdog. In RAM a commit of the rig does no disk I/O for its
+/// packs, so its events come at once.
 pub(crate) struct Rig {
     pub(crate) fs: Arc<SliceFsFilesystem>,
     progress: Arc<AtomicU64>,
     pub(crate) manual: Arc<ManualClock>,
-    _dir: TempDir,
+    /// The packs and values of the store.
+    mem: Arc<storage::mem_shared::MemShared>,
+    /// The scratch directory of the store (temporary files).
+    dir: TempDir,
 }
 
 pub(crate) fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
-    let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+    let mem = Arc::new(storage::mem_shared::MemShared::new());
+    let mut store = storage_engine::Store::new(mem.clone(), mem.clone(), dir.path().join("scratch"));
     store.clock = manual.clone();
     let progress = Arc::clone(&store.progress);
     let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
     let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
     let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
-    Rig { fs, progress, manual, _dir: dir }
+    Rig { fs, progress, manual, mem, dir }
 }
 
 impl Rig {
@@ -1030,6 +1044,44 @@ fn g839_the_end_of_an_exclusive_hold_tells_the_clock_that_its_waiter_runs() {
     waiter.join().expect("the waiter ended with no panic");
 }
 
+/// The files below `dir`, but not below `dir/skip` (a test of the rig).
+fn files_outside(dir: &std::path::Path, skip: Option<&str>) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                if skip.is_none_or(|k| p != dir.join(k)) {
+                    todo.push(p);
+                }
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// #842: the rig keeps the packs and values of its store in RAM. A commit of
+/// the rig (two syncs, each writes the open pack) puts its packs in the
+/// `MemShared` of the rig, and no file below the directory of the rig
+/// outside its scratch directory. On a directory store each of these pack
+/// writes was a file, a `rename` and an fsync on the disk, and on a loaded
+/// machine the commit of `g839_the_end_of_a_commit...` did not get to the
+/// gate in the 10 s of `rt::EVENT`.
+#[test]
+fn rig_a_commit_writes_its_packs_to_ram_not_to_the_disk() {
+    let rig = rig();
+    assert_eq!(rig.mem.pack_count(), 0, "a new rig has no pack");
+    let committed = crate::commit_timer::timed_commit(&rig.fs, &rig.fs.commit_gate()).map(|t| t.is_some()).map_err(|e| e.to_string());
+    assert_eq!(committed, Ok(true), "the commit ran");
+    assert!(rig.mem.pack_count() > 0, "the commit wrote its packs to the RAM store of the rig");
+    let files = files_outside(rig.dir.path(), Some("scratch"));
+    assert!(files.is_empty(), "the rig wrote no store file to the disk: {files:?}");
+    assert_eq!(rig.manual.now(), Duration::ZERO, "the clock did not move");
+}
+
 /// #839: a commit (`commit_timer::timed_commit`) waits for the gate behind a
 /// shared hold, and a request waits for the gate behind that commit (a std
 /// `RwLock` lets no new reader in while a writer waits). When the shared
@@ -1484,12 +1536,20 @@ fn s04_a_stop_ends_a_parked_item_at_once() {
 
 // ── End to end: a mount (`mount::start`) with a slow backend ────────────────
 
-/// The directory backend, but while the hold is on each pack write waits on
-/// the manual clock (in sleeps of `STEP`) until the test ends the hold: an
-/// upload that takes as long as the test wants, in virtual time. In the shape
-/// of the `ReplayHook` of the `mount.rs` tests.
+/// The directory backend with its packs and values in RAM, but while the
+/// hold is on each pack write waits on the manual clock (in sleeps of
+/// `STEP`) until the test ends the hold: an upload that takes as long as the
+/// test wants, in virtual time. In the shape of the `ReplayHook` of the `mount.rs` tests.
 struct SlowBackend {
     clock: Arc<ManualClock>,
+    /// The packs and values of the store (#842): in RAM, not in the store
+    /// directory. A pack or value write in a directory is a file and a
+    /// `rename` on the real disk. On a loaded machine one such write took
+    /// more than the 10 s of `rt::EVENT`: a pack write while its track
+    /// (`before_write`) held the clock, and the value write of the lease at
+    /// `close` of a front. Every open of the store (the seed, each mount)
+    /// gets these packs and values.
+    mem: Arc<storage::mem_shared::MemShared>,
     hold: AtomicBool,
     /// With `event` on, a held write waits for the end of the hold as an
     /// event (a std condvar), not on the clock: the test can end a hold, see
@@ -1519,6 +1579,7 @@ impl SlowBackend {
     fn on(clock: &Arc<ManualClock>) -> SlowBackend {
         SlowBackend {
             clock: Arc::clone(clock),
+            mem: Arc::new(storage::mem_shared::MemShared::new()),
             hold: AtomicBool::new(false),
             event: AtomicBool::new(false),
             lock: Mutex::new(()),
@@ -1551,15 +1612,15 @@ impl SlowBackend {
     /// The caller keeps the track until the write of the inner backend has
     /// returned.
     ///
-    /// D70-04-1: the write after the hold runs on the real disk (a temporary
-    /// file, a rename). An upload thread of the store has no track of its
-    /// own, so with no track here the clock moved on while the write ran. On
-    /// a loaded machine the write on the disk took seconds of real time (one
-    /// sample showed `rename`), the test moved the clock 66 s in that time,
-    /// and a parked write saw no upload end for its stall limit. With the
-    /// track, a write outside the hold takes no time of the clock, as the rig
-    /// means. The track starts after the hold: the clock must move while a
-    /// write is held.
+    /// D70-04-1: the write after the hold ran on the real disk (a temporary
+    /// file, a rename; since #842 it is in RAM, see `mem`). An upload thread
+    /// of the store has no track of its own, so with no track here the clock
+    /// moved on while the write ran. On a loaded machine the write on the
+    /// disk took seconds of real time (one sample showed `rename`), the test
+    /// moved the clock 66 s in that time, and a parked write saw no upload
+    /// end for its stall limit. With the track, a write outside the hold
+    /// takes no time of the clock, as the rig means. The track starts after
+    /// the hold: the clock must move while a write is held.
     fn before_write(&self) -> Option<Box<dyn LoopTrack>> {
         self.wait_in_hold();
         self.clock.track(PACK_WRITE)
@@ -1667,7 +1728,8 @@ impl crate::Backend for Arc<SlowBackend> {
 
     fn connect(&self, at: &crate::Location, home: &std::path::Path) -> std::io::Result<crate::Parts> {
         let inner = crate::DirBackend.connect_with(at, home, storage::FileSync::Skip)?;
-        Ok(crate::Parts { packs: Arc::new(SlowPacks { inner: inner.packs, slow: Arc::clone(self) }), values: inner.values, scratch: inner.scratch })
+        let packs: Arc<dyn storage::SharedPacks> = self.mem.clone();
+        Ok(crate::Parts { packs: Arc::new(SlowPacks { inner: packs, slow: Arc::clone(self) }), values: self.mem.clone(), scratch: inner.scratch })
     }
 }
 
@@ -1811,6 +1873,24 @@ impl SlowMount {
         assert!(self.unmount(started), "the second unmount commits");
         files
     }
+}
+
+/// #842: the slow backend keeps the packs and values of its store in RAM.
+/// The seed of a slow mount puts its packs and values there, and no file in
+/// the store directory. There each pack or value write was a file and a
+/// `rename` on the real disk, which on a loaded machine took more than the
+/// 10 s of `rt::EVENT`: a pack write while its track held the clock
+/// (`e2e_a_parked_write...`), the lease write of `close`
+/// (`e2e_eng02_close_of_the_mount_front...`).
+#[test]
+fn rig_the_slow_backend_writes_its_packs_and_values_to_ram_not_to_the_disk() {
+    let m = slow_mount();
+    assert!(m.slow.mem.pack_count() > 0, "the seed wrote its packs to the RAM store of the slow backend");
+    // Only the lock files of the directory backend (made at its open, empty)
+    // are in the store directory: no pack and no value.
+    let lock = |p: &std::path::Path| p.parent() == Some(m.store.as_path()) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("lock-"));
+    let on_disk: Vec<_> = files_outside(&m.store, None).into_iter().filter(|p| !lock(p)).collect();
+    assert!(on_disk.is_empty(), "the slow backend wrote no pack or value file to the disk: {on_disk:?}");
 }
 
 /// The name of the track of a pack write of the slow backend on the clock.

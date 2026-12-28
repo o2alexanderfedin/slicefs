@@ -1,0 +1,58 @@
+# Mutation log of #842 row 2 and row 3 (patient_wait_tests rig on the real disk).
+# Hand mutations: the text is changed, the tests run, the file is restored and compared.
+=== fixed (no mutation)
+exit=0
+test patient_wait_tests::rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends ... ok
+test patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk ... ok
+test patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move ... ok
+test patient_wait_tests::rig_the_slow_backend_writes_its_packs_to_ram_not_to_the_disk ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 823 filtered out; finished in 5.23s
+=== mutation M1: rig() stores on the directory again (dir_store)
+exit=101
+test patient_wait_tests::rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends ... ok
+test patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk ... FAILED
+test patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move ... ok
+test patient_wait_tests::rig_the_slow_backend_writes_its_packs_to_ram_not_to_the_disk ... ok
+thread 'patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk' panicked at crates/slicefs/src/patient_wait_tests.rs:1079:5:
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 823 filtered out; finished in 5.75s
+=== mutation M2: the slow backend writes its packs to the store directory again
+exit=101
+test patient_wait_tests::rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends ... ok
+test patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk ... ok
+test patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move ... ok
+test patient_wait_tests::rig_the_slow_backend_writes_its_packs_to_ram_not_to_the_disk ... FAILED
+thread 'patient_wait_tests::rig_the_slow_backend_writes_its_packs_to_ram_not_to_the_disk' panicked at crates/slicefs/src/patient_wait_tests.rs:1820:5:
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 823 filtered out; finished in 7.20s
+=== restored: identical
+# --- second round: the slow backend has its packs and values in RAM ---
+=== fixed (no mutation), values in RAM too
+exit=0
+test patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk ... ok
+test patient_wait_tests::rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends ... ok
+test patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move ... ok
+test patient_wait_tests::rig_the_slow_backend_writes_its_packs_and_values_to_ram_not_to_the_disk ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 823 filtered out; finished in 0.03s
+=== mutation M2b: the slow backend writes its packs to the store directory again
+exit=101
+warning: unused variable: `packs`
+test patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk ... ok
+test patient_wait_tests::rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends ... ok
+test patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move ... ok
+test patient_wait_tests::rig_the_slow_backend_writes_its_packs_and_values_to_ram_not_to_the_disk ... FAILED
+thread 'patient_wait_tests::rig_the_slow_backend_writes_its_packs_and_values_to_ram_not_to_the_disk' panicked at crates/slicefs/src/patient_wait_tests.rs:1823:5:
+the seed wrote its packs to the RAM store of the slow backend
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 823 filtered out; finished in 0.03s
+=== mutation M3: the slow backend writes its values to the store directory again
+exit=101
+test patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk ... ok
+test patient_wait_tests::rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends ... ok
+test patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move ... ok
+test patient_wait_tests::rig_the_slow_backend_writes_its_packs_and_values_to_ram_not_to_the_disk ... FAILED
+thread 'patient_wait_tests::rig_the_slow_backend_writes_its_packs_and_values_to_ram_not_to_the_disk' panicked at crates/slicefs/src/patient_wait_tests.rs:1828:5:
+the slow backend wrote no pack or value file to the disk: ["<tmp>/store/name/sys%2fformat", "<tmp>/... (cut)
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 823 filtered out; finished in 0.04s
+=== restored: identical
+# Notes:
+# - M1 and M2 of the first round ran when the slow backend had only its packs in RAM. M2b and M3 ran on the final tree.
+# - g839_the_end_of_a_commit... stays green under M1 on an idle disk: it fails only when a disk write takes more than 10 s.
+#   The fault injection runs of the debug notes (a sleep of 11 s in SharedDir::write) make it red 6 of 6 on the old rig.
