@@ -1,0 +1,221 @@
+---
+phase: 71-release-replay-and-commit-on-a-busy-store-422
+plan: 07
+subsystem: slicefs (write-log replay)
+tags: [rel-02, sc2, replay, busy-store, retry, mutation]
+status: complete
+
+requires:
+  - phase: 71-01
+    provides: the red replay tests and the REL-02 rig (rel02_run, Rel02Disk)
+  - phase: 71-04
+    provides: MetaError::Busy; the busy mark of the replay pre-check
+  - phase: 71-05
+    provides: release_detach (once) and finalize_released (can run again)
+provides:
+  - "oplog: release() (release_detach once, then retry_busy of finalize_released), failed_text() (the D-11 give-up text), change() (the read of the inode and the handler as one retried attempt), Truncated (one try of the O_TRUNC open)"
+  - "handlers::write_retried (pub(crate)): handle_write_retrying with the typed outcome"
+  - "every replay arm that can put waits on the blocking retry: Write, Setattr, Setxattr, Removexattr, Symlink, the Truncate open, Release, the release half of Truncate, finish (Flush was on it already)"
+  - "finish: after the first failure the other handles are only detached"
+  - "mount tests: Rel02Run.pending, rel02_run_with (the hand-back as a parameter), crash_with_open_files, crash_with_a_logged_symlink"
+affects: [71-13, 71-14]
+
+tech-stack:
+  added: []
+  patterns:
+    - "A replay arm keeps the typed outcome of retry_busy (Retried::GaveUp { why }) so its text names the reason; a result that is not busy keeps the old text"
+    - "A rig that frees a held disk waits, with the clock held, until the held uploads end (the REL-02 rig); a free that lets the clock move at once races the real-time upload ends"
+
+key-files:
+  created:
+    - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-07-red-replay.log
+    - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-07-mutations.log
+    - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-07-suites.log
+    - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-07-suites-first-run.log
+  modified:
+    - crates/slicefs/src/oplog.rs
+    - crates/slicefs/src/handlers.rs
+    - crates/slicefs/src/mount.rs (tests module only)
+    - crates/slicefs-cli/tests/store_busy_tests.rs
+
+key-decisions:
+  - "finish: after the first failure the other replay handles are only detached (no finalize): the replay fails anyway and commits nothing, and a store with no progress then costs one stall limit, not one for each handle"
+  - "The Symlink arm is on the retry too: its handler stores the target (a chunk and a manifest page) before the entry (#830)"
+  - "Arms that make no put (Create, Mkdir, Mknod, Link, Unlink, Rmdir, Rename, the Write open) stay off the retry: only a real slot-wait exit sets the busy mark, so a retry there could never try again"
+  - "M10 in the words of the plan is an equivalent mutant at the mount; its killing form is a commit of the same file system after the failed replay"
+
+requirements-completed: [REL-02]
+
+duration: 330min
+completed: 2026-12-28
+
+actuals:
+  tokens: 21000  # chars/4 of the crate diff against the plan start
+  tasks: 3
+  commits: 5  # measured from the ledger before the docs commit
+plan_head_before: 96ba896eb425a2089c908f80fce97c352dd04455
+plan_head_after: cab473c8400b1c70b53917e070350665cb2a4606
+---
+
+# Phase 71 Plan 07: The replay waits on a busy store Summary
+
+**The write-log replay at a mount start now waits on a busy store while the store makes progress. Each arm that can put runs on the blocking `retry_busy`. A release runs `release_detach` once and `finalize_released` on the retry. A give-up keeps the whole log, and its text names the inode and the reason: "the store made no progress for <stall_limit>" or "the replay was stopped; the write log replays at the next mount".**
+
+## What changed
+
+`crates/slicefs/src/oplog.rs`:
+- `release(fs, fh)`: `release_detach(fh)` once. For a write handle, `retry_busy(fs, "replay release", || fs.finalize_released(ino, None), |r| r.0.is_err())`. A non-busy error is EIO, as in `handle_release`.
+- `failed_text(fs, text, (errno, why))`: one function for the text of a failed step. With no give-up it gives the text of `847e7633` exactly (the #850 tests assert it). With a give-up it adds `; the store made no progress for 7s` (`Stalled`, the stall limit of the file system) or `; the replay was stopped; the write log replays at the next mount` (`Stopped`). `Deadline` and `ShutDown` have their own texts (the replay has no request deadline). The match has no wildcard.
+- `Release`, the release half of `Truncate`, and `finish` use `release`.
+- `finish`: after the first failure, the other handles are only detached (see the decision below).
+- `Write`: the write runs on `handlers::write_retried`, the typed form of `handle_write_retrying` (a busy write applied nothing). The open of the arm did not change: only `ENOENT` is skipped, any other failed open is `bad("write")` at once (R3-W1, `222152d3`).
+- `Setattr`, `Setxattr`, `Removexattr`: `change()` runs the read of the inode and the handler as one attempt of `retry_busy`. A busy read (`MetaError::Busy`) sets the busy mark and is tried again. `NotFound` skips. Another read error stops at once with the text of the base. A give-up keeps the 71-04 text ("the store is busy at the read of inode N") and adds the reason.
+- `Truncate`: the `O_TRUNC` open runs on `retry_busy`. One try (`Truncated`) is the open, and after a failed open the read of the inode: `NotFound` is `Gone` (skipped, `d6c45ef2`); a busy read sets the busy mark; any other failure is `Failed(errno)`. A busy give-up fails the replay with the D-11 text, which keeps the prefix `write log record <n> (truncate)` and the inode. Any other failure fails at once with `bad("truncate")`, as on the base.
+- `Symlink`: on `retry_busy` (see the table).
+
+`crates/slicefs/src/handlers.rs`: `write_retried(fs, what, attempt) -> Retried<WriteResult>` (`pub(crate)`). `handle_write_retrying` wraps it; its public signature did not change.
+
+## Arms of the replay
+
+| Arm | Can it put? | Retried |
+|-----|-------------|---------|
+| Create | No. `create_logged` makes the inode, the entry and an open cell with `open_write(ino, false)`: no `O_TRUNC`, no store write. | No |
+| Mkdir, Mknod | No. Metadata in RAM until the commit. | No |
+| Symlink | Yes. `symlink_logged` stores the target with `content::put_all` and `prepare_manifest` before the entry (#830). | Yes (new red test) |
+| Link, Unlink, Rmdir, Rename | No. An unlink or a rename over a file reclaims the inode with no store work (71-05). | No |
+| Setattr | Yes, a size change (`setattr_size_closed`, `setattr_size_open`: the tail chunk and the manifest page). | Yes, with the read of the inode |
+| Setxattr | Yes, a large value (`xattr::spill`). | Yes, with the read of the inode |
+| Removexattr | No put. Its read of the inode can be busy (71-04). | Yes, with the read of the inode |
+| Write | Yes, the stream steps put chunks during the record. | Yes (`write_retried`) |
+| Write, the open of the record | No. `open_logged` with no `O_TRUNC` reads the inode and calls `open_write(ino, false)`: no put. | No (kept as on the base) |
+| Flush | Yes. | Yes, already (`busy_retrying`). Its give-up keeps the old text, with no reason. |
+| Release, the release half of Truncate, finish | Yes (the finalize). | Yes (`release`) |
+| Truncate, the `O_TRUNC` open | Yes (the empty manifest page). | Yes |
+
+A busy result is the busy mark of the thread. Only a real slot-wait exit (`chunk_store::slot_busy`) and the code that maps `MetaError::Busy` to the mark (`manifest_err`, the replay read of the inode) set it. `meta_error_to_errno` does not set it. So a retry on an arm with no put can never try again, and the arms with no put stay as on the base.
+
+## D-12: the stop reaches the replay
+
+`recovery_fs` builds its file system on the store of `io`. `SliceFsFilesystem::stop_flag` gives the stop flag of that store, and its process part is the one of the `App` (`StopFlag::for_store`). The test `rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log` sets the process part of the `App` (`stop_process`), sees it set on the store of `io`, and the replay ends with the stop text and with no clock move. No change was necessary. The lease is renewed during the wait: `replay_keeps_its_lease` passes.
+
+## Decision: finish after the first failure
+
+The advisor review found that `finish` with N open handles on a store with no progress would wait N stall limits before the mount start fails (each `retry_busy` starts a new stall). After the first failure the replay fails anyway and nothing of it is committed. So the other handles are only detached (`release_detach`), with no finalize. Their bytes stay in the log. Test: `rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit` (two open files, 7 s stall limit: the recovery fails at 7 s and within one pause, the log keeps its 4 records, and a new start reads both files). Mutation X-finish (the whole retry for each handle) makes it red.
+
+## Red results (71-07-red-replay.log)
+
+| Part | HEAD | Test | Red reason |
+|------|------|------|------------|
+| Task 1 | `96ba896e` (plan start) | the four `rel02_` tests (`--ignored`) | stop and stall: the text has no reason ("did not replay: errno 5"); rounds: the recovery fails at the release after 100 ms; WR-05: fails before the configured stall limit |
+| Task 2 | `c4e5c79a` (Task 1) | `a_busy_write_in_a_replay_is_tried_again` (new) | `write log record 1 (write) did not replay: errno 5: Write { ino: 3, offset: 0, len: 4194304 }`: the Write arm, not the release |
+| Task 2 | `c4e5c79a` | `replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits` | `write log record 0 (truncate) did not replay: errno 5` |
+| Task 2 | `c4e5c79a` | `a_busy_setattr_size_in_a_replay_waits` | `write log record 0 (setattr) did not replay: errno 5` |
+| Task 2 (Rule 2) | `c4e5c79a` + the Task 2 arms | `a_busy_symlink_in_a_replay_is_tried_again` (new) | `write log record 0 (symlink) did not replay: errno 5` |
+
+In each red test the read-back after a new start was complete: no loss on the base, so no bug issue.
+
+## Tests
+
+- Plan 71-01 tests without ignore: the four `rel02_`, `replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits`, `a_busy_setattr_size_in_a_replay_waits`. `grep -c 'red until 71-07' crates/slicefs/src/mount.rs` is 0.
+- New: `a_busy_write_in_a_replay_is_tried_again` (4 MiB of noise, free at 59 s), `a_busy_symlink_in_a_replay_is_tried_again`, `rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit`, `a_failed_replay_marks_nothing_as_replayed` (M10). The stall and stop tests now also assert that the log keeps all its records (`Rel02Run.pending`).
+- EVID-03, `a_busy_store_at_the_last_release_of_a_replay_loses_no_data`: rewritten, name kept. It now runs on the REL-02 rig, and the disk is free at the first busy put of the recovery. The release waits, the recovery ends `Ok`, the log is covered (`pending == 0`), and a new start reads `open.bin` in full. Its doc names `rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log` for the part "the log stays when the replay gives up".
+- The two #847 tests, names kept, in the no-progress form:
+  - `store_busy_tests::a_busy_truncate_in_a_replay_fails_the_replay`: stall limit 7 s, no free during the replay (the real-time poll of the old rig is gone), no upload end during it. The error starts with `write log record 0 (truncate) did not replay: errno 5: Truncate { ino: N }` and contains `; the store made no progress for 7s`. It comes at 7 s, within one pause. The disk is free at the end of the scope.
+  - `mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content`: on `rel02_run_with` with no hand-back (slot stall 1 s), `RecoverOpts.stall_limit` 7 s, no free during the recovery. The recovery fails with "write log replay failed: write log record 0 (truncate) did not replay: errno 5", "made no progress for 7s" and "the write log stays as it was", at 7 s within one pause. The log keeps 2 records. The next start reads the 3000 new bytes.
+- The 71-04 unit test `a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark` asserted the old rule (a busy read stops the replay). It is now `a_change_whose_inode_read_is_busy_is_tried_again_and_applies` (three busy reads, then the change applies, for each of the three kinds), on a `ManualClock` file system (`manual_fs`), plus `a_change_whose_inode_read_stays_busy_gives_up_at_the_stall_limit`, `a_stop_ends_the_retry_of_a_busy_change_at_once` and `a_change_whose_inode_read_fails_is_not_tried_again`.
+- The #850 tests keep their exact texts: `oplog::tests::a_*_whose_inode_read_fails_is_an_error`, `mount::tests::a_store_read_error_in_a_replayed_*`.
+- Runs: `oplog::tests` 16 passed (17 with the symlink test); `mount::tests` 104 passed, 0 ignored (before the symlink and M10 tests); `store_busy_tests -- --exact a_busy_truncate_in_a_replay_fails_the_replay` 1 passed; the suite job below.
+
+## Mutations (71-07-mutations.log)
+
+| Mutation | Break | Red test |
+|----------|-------|----------|
+| M8 | the Write arm calls `handle_write` once | `a_busy_write_in_a_replay_is_tried_again` |
+| M9 | the Truncate open has one try (the #847 rule of the base) | `replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits` |
+| M35 | the Write arm skips every failed open | `oplog::tests::a_write_whose_inode_read_fails_is_an_error`, `mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes` |
+| M10 | `replay_log` calls `note_replayed` also when `finish` failed | first run: not red (equivalent at the mount, see below); second run: `a_failed_replay_marks_nothing_as_replayed` |
+| M11 | `recovery_fs` passes the default stall limit | `rel02_recover_pending_waits_with_the_configured_stall_limit` |
+| X-finish | `finish` runs the whole retry for each handle | `rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit` |
+| X-release | the release helper makes one try of the finalize | `rel02_a_replay_waits_on_a_busy_store_through_five_rounds`, `a_busy_store_at_the_last_release_of_a_replay_loses_no_data` |
+| X-change | `change()` makes one attempt | `a_busy_setattr_size_in_a_replay_waits`, `oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies` |
+| X-symlink | the Symlink arm has one try | `a_busy_symlink_in_a_replay_is_tried_again` |
+| X-text | the Stalled text does not name the stall | `rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log`, `oplog::tests::a_change_whose_inode_read_stays_busy_gives_up_at_the_stall_limit` |
+| X-busyread | a busy read before a change sets no busy mark | `oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies` |
+
+After each revert, `git diff --quiet -- <file>` exited 0.
+
+M10 is an equivalent mutant at the mount. `note_replayed` acts only at the next cut of the same file system. `recover_pending` returns the error of a failed replay with no commit and drops the file system, so the mark never reaches a cut. The strongest killing form is a commit of the same file system after the failed replay: `a_failed_replay_marks_nothing_as_replayed` (a busy release at the end of the log, stall limit 2 s; after the free, a commit; the log must keep its 2 records). With M10 the commit covers the log (pending 0). A finding of this test: a commit after a failed replay also puts the half replay in the head, and the next start then fails at the create (EEXIST). The mount never does that commit, so this is no bug, but the test does not read back for that reason.
+
+## Gates and suites
+
+- `scripts/time-inventory.sh --gate`: exit 0 (`unclassified=0`, `fixed-wait=0`).
+- `bash scripts/storage-inventory.sh --gate`: exit 0.
+- `scripts/fault-ledger.sh --strict`: `LEDGER ok rows=22 kept=20 retired=2 pending=0`.
+- `RUST_STABLE=stable scripts/safety/clippy.sh`: `CLIPPY os=Darwin toolchain=stable result=ok`, `UNSAFE files=38 tokens=184 result=ok`.
+- No `model.sh`: no change to `retry.rs`, the gate wake or the park.
+- Suite job, first run (`71-07-suites-first-run.log`, HEAD `c63a07ef`): `-p slicefs --lib` 898 passed, 1 failed (`a_failed_replay_marks_nothing_as_replayed`, deviation 10); `store_busy_tests` 26 passed; `SUITES runs=2 failed=1`. A stop: the cause was fixed and committed (`cab473c8`).
+- Suite job, second run (`71-07-suites.log`, HEAD `cab473c8`, cap 90 min): `-p slicefs --lib` 899 passed, 0 failed, 0 ignored (248 s); `store_busy_tests` 26 passed; `SUITES runs=2 failed=0`. The suite check of rule 6 passes (no crate change after the run).
+- The gates ran again after `cab473c8`: time inventory exit 0, storage inventory exit 0, `LEDGER ok`, clippy `result=ok`.
+- `Cargo.lock` and the `Cargo.toml` files did not change.
+
+## Release note (for Plan 71-13)
+
+A truncate, a write, a size change, an xattr change, a symbolic link and a release in a write-log replay that meet a busy store now wait while the store makes progress. Since v2.9.2 (#846, #847) they failed the mount start at the first busy result and kept the log. A replay that gives up still keeps the whole log; its error names the inode and the reason ("the store made no progress for <stall limit>", or "the replay was stopped; the write log replays at the next mount"). The `Write` open rule (a failed open of a file that is there fails the mount start) is in the v2.9.2 release note already: no new item.
+
+## Deviations from Plan
+
+**1. [Rule 3 - Blocking] `handlers::write_retried`, a change to `handlers.rs` (not in `files_modified`).**
+- `handle_write_retrying` gives back only the last result, so the Write arm could not tell a busy give-up from a plain EIO, or `Stalled` from `Stopped` (D-11).
+- `write_retried` returns `Retried<WriteResult>`; `handle_write_retrying` wraps it with the same predicate. The Write arm calls `write_retried`; its comment names `handle_write_retrying` (the plan grep).
+
+**2. [Rule 1 - Bug] The EVID-03 (#793) test moved from Task 3 to Task 1, and to the REL-02 rig.**
+- With the release on the retry (Task 1), the old test asserted a failure that no longer comes, so the Task 1 commit would have one red test.
+- The first run of the old form also hit the `ManualClock::drive` limit (60 s of clock) one time, at a load average near 280. The old rig freed the disk and let the clock move at once, while the held uploads ended in real time. The retry then saw busy puts for 60 s of clock. This is the race class of the owner rule (the script moves the clock before an engine effect is visible). The cure: the REL-02 rig waits, with the clock held, until the helpers end. Seen once, fixed the same day; no issue.
+
+**3. [Rule 2 - Missing critical] The Symlink arm is on the retry.**
+- The plan table step found that `symlink_logged` stores the target before the entry (#830). A busy symlink failed the replay at the first busy result.
+- Red test first: `a_busy_symlink_in_a_replay_is_tried_again`; mutation X-symlink.
+
+**4. [Rule 1 - Bug] The 71-04 unit test of a busy read before a change was rewritten.**
+- It asserted that one busy read stops the replay. With the read and the change on one retry, the second read works and the change applies. It is now `a_change_whose_inode_read_is_busy_is_tried_again_and_applies`, on a `ManualClock` file system (no real sleep), with three new unit tests (give-up, stop, read error).
+
+**5. [Rule 2] `finish` detaches the other handles after the first failure** (see the decision above), with a test and mutation X-finish.
+
+**6. [Rule 2] The Truncate arm keys a busy read of the inode on the busy mark.** After a failed open, a `MetaError::Busy` of the read sets the mark (the 71-04 note: the retry keys on the mark, and `meta_error_to_errno` sets none).
+
+**7. Flush keeps `busy_retrying`, as the plan says.** Its give-up keeps the old text, with no reason. All other arms that can put use `failed_text`.
+
+**8. The red runs do not use `--test-threads=1`** (the 71-01 deviation: ids on stdout split the libtest line).
+
+**9. M10 needed a killing form** (see the mutations).
+
+**10. [Rule 1 - Bug in a new test] The first suite run failed one time in `a_failed_replay_marks_nothing_as_replayed`.**
+- `ManualClock::drive` hit its 60 s limit after the replay gave up correctly at 2 s. The free of the disk ran on the driven thread with clock sleeps, so the clock moved while the held uploads of the helpers ended in real time (load average near 460). This is the same race class as deviation 2.
+- Fix (`cab473c8`): the free runs on a tracked thread that waits, with the clock held, until the helpers end (as `rel02_run` does). Then 15 loop runs of the rig tests passed, M10 is red again on the fixed test (third M10 entry in the log), and the second suite run passed.
+
+## Flakes and issues
+
+- Two failures seen once, both of test rigs that let the `ManualClock` move while held uploads ended in real time (deviations 2 and 10). Both rigs now free the disk with the clock held. Fixed the same day; no issue.
+- #862 and #864 did not show in this plan's runs.
+- No new GitHub issue.
+
+## Commits
+
+| Task | Commit | Message |
+|------|--------|---------|
+| 1 | `c4e5c79a` | feat(71-07): a release in replay detaches once and finalizes on the retry (REL-02, D-10 to D-12) |
+| 2 | `f8fef606` | feat(71-07): every replay arm that can put waits on the retry (D-10, R3-W1 kept) |
+| 3 | `abe8901b` | test(71-07): a failed replay marks nothing as replayed (M10 killing form) |
+| 3 | `c63a07ef` | test(71-07): mutations M8, M9, M10, M11, M35 and six guard mutations, all red |
+| 3 (fix) | `cab473c8` | test(71-07): the M10 test frees the disk with the clock held |
+| 3 | (this docs commit) | docs(71-07): the suite logs, the third M10 run and the summary |
+
+## Self-Check
+
+## Self-Check: PASSED
+
+- Files: `71-07-red-replay.log`, `71-07-mutations.log`, `71-07-suites.log`, `71-07-suites-first-run.log`: found.
+- Commits `c4e5c79a`, `f8fef606`, `abe8901b`, `c63a07ef`, `cab473c8`: in HEAD.
+- Verify commands of the plan: four `rel02_` FAILED lines in the red log; `RESULT M8/M9/M10/M11/M35: red` (5 distinct); the suite check passes; the gates pass.
+- Acceptance greps: `red until 71-07` 0; the stop text 1 time in `oplog.rs`; `made no progress for` 1; `handle_write_retrying` 1; `Err(MetaError::NotFound(_))` 2; the `ENOENT` skip line of the `Write` open 1; the names of the two #847 tests and of the EVID-03 test 1 each.
+- No home path, temp path or e-mail address in the phase files of this plan.

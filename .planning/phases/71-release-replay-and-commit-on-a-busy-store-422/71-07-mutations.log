@@ -170,3 +170,18 @@ exit=101
 # revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
 RESULT M10: red
 
+# M10 a third time, after commit cab473c8: the M10 test now frees the disk with the clock held (a flake of its old free in the suite run).
+
+# break: M10 crates/slicefs/src/oplog.rs: replay_log calls note_replayed also when finish returned an error (killing form, the test with the fixed free)
+# cmd: cargo test -p slicefs --lib mount::tests::a_failed_replay_marks_nothing_as_replayed
+test mount::tests::a_failed_replay_marks_nothing_as_replayed ... FAILED
+failures:
+thread 'mount::tests::a_failed_replay_marks_nothing_as_replayed' (122312937) panicked at crates/slicefs/src/mount.rs:6043:9:
+assertion `left == right` failed: a failed replay must mark nothing as replayed: a commit after it covered the log
+failures:
+    mount::tests::a_failed_replay_marks_nothing_as_replayed
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 898 filtered out; finished in 0.53s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT M10: red
+
