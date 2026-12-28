@@ -29,6 +29,7 @@ use chunk_store::sync::raw::RwLock;
 use chunk_store::sync::MutexGuard;
 
 use crate::filesystem::{Pause, SliceFsFilesystem};
+use crate::handlers::{retry_busy_with, GiveUp, Retried, RetryOpts};
 use crate::stop::StopSignal;
 use metadata::store::CommitOutcome;
 use slicefs_traits::metadata::MetaError;
@@ -81,6 +82,66 @@ pub fn commit_now(
     head: &MutexGuard<'_, ()>,
 ) -> Result<Option<CommitOutcome>, MetaError> {
     Ok(commit(fs, gate, message, head)?.map(|(_, o)| o))
+}
+
+/// [`commit_now`] on the blocking busy retry (D-14, REL-03): `root commit`
+/// on a mount. Each try is one whole commit: the pre-gate sync, the cut
+/// under the exclusive gate, and the finish. A try that ends with
+/// `MetaError::Busy` (also after a made cut: the dropped `PreparedCommit`
+/// gives its trees back to the next commit) is followed by a new whole
+/// commit, after a pause on the clock of the mount with no gate held. The
+/// retry goes on while the store makes progress
+/// ([`crate::handlers::retry_busy_with`]); `opts` gives its options, and
+/// busy is always the type of the result (`busy_by_result`), not the busy
+/// mark of the thread. `hand_back` is the hand-back of the cut (D-15). A
+/// give-up gives the error of [`retried_result`]. The caller holds the head
+/// lock `head`; `opts.allow_ranks` must allow it in a pause.
+pub fn commit_retrying(
+    fs: &SliceFsFilesystem,
+    gate: &RwLock<()>,
+    message: Option<String>,
+    head: &MutexGuard<'_, ()>,
+    hand_back: Option<Duration>,
+    opts: RetryOpts,
+) -> Result<Option<CommitOutcome>, MetaError> {
+    let _ = hand_back;
+    let opts = RetryOpts { busy_by_result: true, ..opts };
+    let r = retry_busy_with(fs, "commit", opts, || commit(fs, gate, message.clone(), head).map(|o| o.map(|(_, o)| o)), is_busy);
+    retried_result(fs, "commit", r)
+}
+
+/// True for a result that is the typed busy error (`MetaError::Busy`).
+pub(crate) fn is_busy<T>(r: &Result<T, MetaError>) -> bool {
+    matches!(r, Err(MetaError::Busy { .. }))
+}
+
+/// The result of a retried commit unit (`what`, for the text). `Done` gives
+/// its result. A give-up at the stall gives `MetaError::Busy` with the stall
+/// limit of the retry (D-18: the text names the limit, also when the last
+/// try ended at a hand-back, which has no limit) and the store error of the
+/// last try as its source. A stop or a shut down is not busy (owner answer
+/// Q2): an I/O error of kind `Interrupted` whose text says why. A deadline
+/// does not come (a commit runs in no request scope); it would be a busy
+/// give-up too.
+pub(crate) fn retried_result<T>(fs: &SliceFsFilesystem, what: &str, r: Retried<Result<T, MetaError>>) -> Result<T, MetaError> {
+    let (last, why) = match r {
+        Retried::Done(r) => return r,
+        Retried::GaveUp { last, why, .. } => (last, why),
+    };
+    let stopped = |why: &str| MetaError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, format!("the {what} was not made: {why}")));
+    match why {
+        GiveUp::Stalled | GiveUp::Deadline => Err(MetaError::busy(Some(fs.stall_limit()), busy_source(last))),
+        GiveUp::Stopped => Err(stopped("a stop signal came while the store was busy")),
+        GiveUp::ShutDown => Err(stopped("the file system shut down while the store was busy")),
+    }
+}
+
+/// The store error of a busy result, if it has one.
+fn busy_source<T>(last: Result<T, MetaError>) -> Option<std::io::Error> {
+    match last {
+        Err(MetaError::Busy { source, .. }) => source,
+        _ => None,
+    }
 }
 
 /// `timed_commit` with `message`: `Ok(None)` and no commit when the file

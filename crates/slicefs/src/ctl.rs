@@ -568,9 +568,10 @@ pub(crate) const ENDING: &str = "the mount is ending; its final commit holds the
 /// 3. the kind: a branch or a temporary branch;
 /// 4. the mounted branch: with no change (no uncommitted change and no open
 ///    file with a write since its last stamp, research F3), its head and no
-///    write; else the commit of the commit timer and the unmount
-///    ([`commit_timer::commit_now`]), which returns after the sync. Another
-///    ref: its head, no write;
+///    write; else the commit of the commit timer and the unmount on the
+///    busy retry ([`commit_timer::commit_retrying`]: a busy store makes it
+///    try a whole commit again while the store makes progress), which
+///    returns after the sync. Another ref: its head, no write;
 /// 5. `snapshot`: the tag at the commit of step 4, in the same request
 ///    (research F5). The expiry pass runs before step 2, and its notes go
 ///    with the reply (research F10).
@@ -607,7 +608,10 @@ fn commit(
     };
     crate::roots::committable(&info)?;
     let (commit, new) = if mine == Some(info.id) && (fs.meta().has_uncommitted_changes() || fs.has_open_writes()) {
-        match commit_timer::commit_now(fs, &fs.commit_gate(), message, &head).map_err(|e| format!("commit failed: {e}"))? {
+        // The head lock is the one lock that the retry may hold in a pause
+        // (D-03): it keeps the commit the head of the branch up to the tag.
+        let opts = crate::handlers::RetryOpts { allow_ranks: &[chunk_store::sync::Rank::Head], ..crate::handlers::RetryOpts::default() };
+        match commit_timer::commit_retrying(fs, &fs.commit_gate(), message, &head, Some(std::time::Duration::ZERO), opts).map_err(|e| format!("commit failed: {e}"))? {
             None => return Err(ENDING.into()),
             Some(o) => (o.commit, o.new),
         }

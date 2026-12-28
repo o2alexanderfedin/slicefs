@@ -270,12 +270,14 @@ pub(crate) enum Verdict {
 /// starts the time again and ticks the watchdog of the request pool.
 ///
 /// The stop flag of the store wins over the time: when it is set, the wait
-/// ends at once. The deadline of the request wins a tie with the stall
+/// ends at once (not for a wait from [`Patience::start_heedless`]). The deadline of the request wins a tie with the stall
 /// limit.
 pub(crate) struct Patience {
     content: Content,
     clock: Arc<dyn Clock>,
     stop: StopFlag,
+    /// False for a wait that does not read `stop` ([`Self::start_heedless`]).
+    heed_stop: bool,
     /// The no-progress rule over `epoch`.
     stall: Stall,
     /// The stall limit of `stall`.
@@ -301,6 +303,20 @@ impl Patience {
     /// and ticks the watchdog of the request pool, as a change that a check
     /// sees does.
     pub(crate) fn start(content: &Content, limit: Duration, deadline: Option<Deadline>) -> Patience {
+        Patience::begin(content, limit, deadline, true)
+    }
+
+    /// [`Self::start`] for a wait that does not read the stop flag of the
+    /// store: `check` and `stopped` never see a stop. For a retry that must
+    /// end only at the stall (the final commit of an unmount after `destroy`
+    /// set the own stop flag, D-17). It has the same start as `start`: one
+    /// snapshot of the count and the clock (#853).
+    pub(crate) fn start_heedless(content: &Content, limit: Duration, deadline: Option<Deadline>) -> Patience {
+        Patience::begin(content, limit, deadline, false)
+    }
+
+    /// The body of [`Self::start`] and [`Self::start_heedless`].
+    fn begin(content: &Content, limit: Duration, deadline: Option<Deadline>, heed_stop: bool) -> Patience {
         let clock = content.clock();
         // The count and the start of the stall as one snapshot (#853): a
         // change between the two reads is in the count, so the first check
@@ -313,7 +329,7 @@ impl Patience {
             crate::pool::tick();
         }
         let stall = Stall::new(0, now, limit);
-        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), stall, limit, deadline, part: None, count, epoch: 0 }
+        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), heed_stop, stall, limit, deadline, part: None, count, epoch: 0 }
     }
 
     /// True when `(part, count)` is not the key of the last check. Each
@@ -340,7 +356,7 @@ impl Patience {
     /// change of the key that came before the time of the check is seen in
     /// this check, also when a test moves the clock between the two reads.
     pub(crate) fn check_with(&mut self, part: impl Fn() -> (usize, u64)) -> Verdict {
-        if self.stop.is_set() {
+        if self.stopped() {
             return Verdict::Stopped;
         }
         let ((part, count), now) = storage_engine::progress_at(|| (part(), self.content.progress()), &*self.clock);
@@ -401,9 +417,10 @@ impl Patience {
         self.limit
     }
 
-    /// True when the stop flag of the store is set.
+    /// True when the stop flag of the store is set (never for a wait that
+    /// does not read it, [`Self::start_heedless`]).
     pub(crate) fn stopped(&self) -> bool {
-        self.stop.is_set()
+        self.heed_stop && self.stop.is_set()
     }
 
     /// The deadline of the wait, if any.
@@ -900,6 +917,33 @@ mod tests {
         assert_eq!(p.check(NO_PART), Verdict::Wait, "no stall before the restart time + the limit");
         manual.advance(NS);
         assert_eq!(p.check(NO_PART), Verdict::Stalled, "a change in the restart is not a change after the restart: the stall is at exactly the restart time + the limit");
+    }
+
+    /// #853, M46: the `Patience` that does not read the stop flag (the retry
+    /// of a commit, Plan 71-08) reads the store count and the clock at its
+    /// start as one snapshot, as `start` does. The stop flag of the store is
+    /// set, and the clock of the test adds 1 to the store count inside the
+    /// `now()` of the start. That change came before the start, so with no
+    /// later change the check at the limit gives `Stalled`: not `Wait` (a
+    /// change after the start, from two plain reads), and not `Stopped` (the
+    /// stop flag is not read).
+    #[test]
+    fn patience_start_heedless_reads_the_count_and_the_clock_as_one_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = ManualClock::new();
+        let bump = Arc::new(BumpClock { clock: manual.clone(), armed: std::sync::Mutex::new(None) });
+        let mut engine = chunk_store::engine::dir_store(dir.path()).unwrap();
+        engine.clock = bump.clone();
+        let progress = Arc::clone(&engine.progress);
+        let content: Content = Arc::new(chunk_store::ChunkStore::new(engine, metadata::refs::options()).unwrap());
+        content.stop_flag().stop_own();
+        *bump.armed.lock().unwrap() = Some(Arc::clone(&progress));
+        let mut p = Patience::start_heedless(&content, LIMIT, None);
+        assert!(!p.stopped(), "the wait does not read the stop flag");
+        manual.advance(LIMIT - NS);
+        assert_eq!(p.check(NO_PART), Verdict::Wait, "no stall before the limit");
+        manual.advance(NS);
+        assert_eq!(p.check(NO_PART), Verdict::Stalled, "a change in the start is not a change after the start, and the stop flag is not read");
     }
 
     #[test]

@@ -1,0 +1,52 @@
+# HEAD dcaf919b1505567a584f3ddf6b24ee2ba3cb2faf
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/reply_after_locks.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/app.rs crates/slicefs/src/commit_timer.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/mount.rs crates/slicefs/src/open.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/pool.rs crates/slicefs/src/request.rs crates/slicefs/src/retry.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# task 1: the five tests at the plan start (HEAD) with the stub signatures of Task 1 step 1 (not committed)
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
+635 | pub(crate) struct cuse_init_in {
+644 | pub(crate) struct cuse_init_out {
+689 | pub(crate) struct fuse_ioctl_iovec {
+815 | pub(crate) struct fuse_notify_retrieve_out {
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 25s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 5 tests
+test handlers::tests::retry_busy_with_busy_by_result_retries_with_no_thread_mark ... FAILED
+test handlers::tests::retry_busy_with_heed_stop_false_goes_on_after_a_stop ... FAILED
+test handlers::tests::retry_busy_with_allows_only_the_given_ranks_in_a_pause ... FAILED
+test request::tests::patience_start_heedless_reads_the_count_and_the_clock_as_one_snapshot ... FAILED
+01a2bed2-eead-70f4-a888-7415b1b409f5
+test patient_wait_tests::rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_new_whole_commit ... FAILED
+failures:
+---- handlers::tests::retry_busy_with_busy_by_result_retries_with_no_thread_mark stdout ----
+thread 'handlers::tests::retry_busy_with_busy_by_result_retries_with_no_thread_mark' (124011478) panicked at crates/slicefs/src/handlers.rs:1508:9:
+a typed busy result with no thread mark is tried again: Done(Err("busy"))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- handlers::tests::retry_busy_with_heed_stop_false_goes_on_after_a_stop stdout ----
+[22:43:44.316][FUSE] commit: the chunk store stayed busy for 0.0 s (0 new tries); it gives up (Stopped) with the last error
+thread 'handlers::tests::retry_busy_with_heed_stop_false_goes_on_after_a_stop' (124011479) panicked at crates/slicefs/src/handlers.rs:1462:9:
+a retry that does not read the stop flag goes on: GaveUp { last: Error(5), why: Stopped, waited: 0ns }
+---- handlers::tests::retry_busy_with_allows_only_the_given_ranks_in_a_pause stdout ----
+[22:43:44.359][FUSE] commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+thread 'handlers::tests::retry_busy_with_allows_only_the_given_ranks_in_a_pause' (124011477) panicked at crates/slicefs/src/handlers.rs:650:13:
+a commit pause with a lock held: [(Head, 0)]
+[22:43:44.359][FUSE] commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+thread 'handlers::tests::retry_busy_with_allows_only_the_given_ranks_in_a_pause' (124011477) panicked at crates/slicefs/src/handlers.rs:650:13:
+a commit pause with a lock held: [(Head, 0)]
+thread 'handlers::tests::retry_busy_with_allows_only_the_given_ranks_in_a_pause' (124011477) panicked at crates/slicefs/src/handlers.rs:1490:9:
+a pause with the head lock held and Rank::Head allowed must pass and end with Ok: Err(Any { .. })
+---- request::tests::patience_start_heedless_reads_the_count_and_the_clock_as_one_snapshot stdout ----
+thread 'request::tests::patience_start_heedless_reads_the_count_and_the_clock_as_one_snapshot' (124011481) panicked at crates/slicefs/src/request.rs:931:9:
+the wait does not read the stop flag
+---- patient_wait_tests::rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_new_whole_commit stdout ----
+01a2bed2-ee53-7175-9082-a7c743ecf2ee base
+[t=1798497824.438][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+thread 'patient_wait_tests::rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_new_whole_commit' (124011480) panicked at crates/slicefs/src/patient_wait_tests.rs:4868:5:
+the root commit got Err("commit failed: the store is busy: it made no progress for 2 s (no pack upload ended); try the call again") at 3s: a finish that is busy after a made cut must be followed by a new whole commit
+failures:
+    handlers::tests::retry_busy_with_allows_only_the_given_ranks_in_a_pause
+    handlers::tests::retry_busy_with_busy_by_result_retries_with_no_thread_mark
+    handlers::tests::retry_busy_with_heed_stop_false_goes_on_after_a_stop
+    patient_wait_tests::rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_new_whole_commit
+    request::tests::patience_start_heedless_reads_the_count_and_the_clock_as_one_snapshot
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 905 filtered out; finished in 0.83s
+error: test failed, to rerun pass `-p slicefs --lib`
