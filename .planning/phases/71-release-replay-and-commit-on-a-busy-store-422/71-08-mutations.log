@@ -68,3 +68,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 915 filtered out
 RESULT X-stop: red
 # reverted: git diff --quiet -- crates/slicefs/src/commit_timer.rs exits 0
 
+# loop
+# 71-sc7-loop.sh 120 6 (the whole patient_wait_tests module, with the rel03 tests and the D-15 sustained-writes test), on HEAD c6e34d4b3401cb22fe90a09d1ca3e84b07af3475
+SC7 runs=120 failed_runs=0 g839_failures=0 other_failures=0 load=51.46/56.44

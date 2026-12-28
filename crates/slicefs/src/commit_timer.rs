@@ -20,6 +20,14 @@
 //! request thread of the mount holds that lock from the read of a target of
 //! the mounted ref to the write of a ref at that target, so no commit of the
 //! timer moves the head between the two (review WR-02 of Phase 35).
+//!
+//! On a busy store (Phase 71, REL-03): a commit gives `MetaError::Busy` when
+//! its pre-gate sync or a later store wait ends busy. The timer has no retry
+//! (its interval is its retry). `root commit` on a mount runs on the
+//! blocking busy retry ([`commit_retrying`], D-14): a busy try is followed by
+//! a new whole commit after a pause with no gate held, while the store makes
+//! progress. Its cut hands back at once when the upload slots are full
+//! (D-15), so requests do not wait behind a slot wait of the cut.
 
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
@@ -104,9 +112,20 @@ pub fn commit_retrying(
     hand_back: Option<Duration>,
     opts: RetryOpts,
 ) -> Result<Option<CommitOutcome>, MetaError> {
+    retried_unit(fs, "commit", opts, || commit(fs, gate, message.clone(), head, hand_back).map(|o| o.map(|(_, o)| o)))
+}
+
+/// One commit unit on the blocking busy retry (D-14): `unit` makes one try,
+/// a whole commit. The commit after replay (`mount::recover_pending`) has
+/// no gate and no cut of a file system (the recovery file system has no
+/// requests), so its unit is the metadata commit alone; [`commit_retrying`]
+/// gives a whole commit of the mount. A failed try drops its prepared
+/// commit, so the next try is a new whole commit. Busy is the type of the
+/// result, `MetaError::Busy` (`busy_by_result`; the other options are
+/// `opts`). A give-up gives the error of [`retried_result`].
+pub(crate) fn retried_unit<T>(fs: &SliceFsFilesystem, what: &str, opts: RetryOpts, unit: impl FnMut() -> Result<T, MetaError>) -> Result<T, MetaError> {
     let opts = RetryOpts { busy_by_result: true, ..opts };
-    let r = retry_busy_with(fs, "commit", opts, || commit(fs, gate, message.clone(), head, hand_back).map(|o| o.map(|(_, o)| o)), is_busy);
-    retried_result(fs, "commit", r)
+    retried_result(fs, what, retry_busy_with(fs, what, opts, unit, is_busy))
 }
 
 /// True for a result that is the typed busy error (`MetaError::Busy`).

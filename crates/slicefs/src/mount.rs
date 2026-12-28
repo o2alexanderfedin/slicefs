@@ -307,7 +307,9 @@ fn recovery_fs(meta: DictMetadataStore, io: &Arc<Mutex<StoreIo>>, store_path: &P
 /// It returns the `Replayed` line and the outcome of the commit, and prints
 /// nothing. The front and the journal stay open: the caller goes on with
 /// them (the mount), and a failed replay or commit returns the error with the
-/// journal as it was, for the next start.
+/// journal as it was, for the next start. The commit runs on the busy retry
+/// (D-14): on a busy store it waits while the store makes progress, and it
+/// fails with `MetaError::Busy` after the stall limit with no progress.
 pub(crate) fn recover_pending(
     store_path: &Path,
     io: &Arc<Mutex<StoreIo>>,
@@ -334,7 +336,18 @@ pub(crate) fn recover_pending(
         }
     };
     let meta = fs.meta();
-    let outcome = match meta.begin_commit_with(opts.message.map(str::to_owned)).and_then(|p| meta.finish_commit_outcome(p)) {
+    // D-14: the commit after the replay is one try of the busy retry. A
+    // busy try (also after its commit was prepared: the dropped
+    // `PreparedCommit` gives its trees back) is followed by a new whole
+    // commit while the store makes progress. A stop of the store ends it at
+    // once (D-12). Each error, a busy give-up too, keeps the log and the
+    // lease (#849).
+    let commit = || {
+        let prepared = meta.begin_commit_with(opts.message.map(str::to_owned))?;
+        meta.finish_commit_outcome(prepared)
+    };
+    let retry = crate::handlers::RetryOpts { busy_by_result: true, ..crate::handlers::RetryOpts::default() };
+    let outcome = match crate::commit_timer::retried_unit(&fs, "commit after replay", retry, commit) {
         Ok(outcome) => outcome,
         Err(e) => {
             keep(&fs);
@@ -5441,6 +5454,24 @@ mod tests {
         hand_back: Option<Duration>,
         script: impl FnOnce(&Rel02Disk<'_>) + Send,
     ) -> Rel02Run {
+        rel02_run_full(app, clock, hook, store, stall_limit, hand_back, true, script)
+    }
+
+    /// [`rel02_run_with`] that closes the chunk store after the recovery
+    /// only with `close`. With no close the store is dropped: a recovery
+    /// that failed keeps the lease of the branch at the drop (#849), and a
+    /// test can see it.
+    #[allow(clippy::too_many_arguments, reason = "the rig of rel02_run_with and one switch")]
+    fn rel02_run_full(
+        app: &crate::App,
+        clock: &Arc<storage_engine::ManualClock>,
+        hook: &Arc<ReplayHook>,
+        store: &Path,
+        stall_limit: Duration,
+        hand_back: Option<Duration>,
+        close: bool,
+        script: impl FnOnce(&Rel02Disk<'_>) + Send,
+    ) -> Rel02Run {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
         use storage_engine::Clock as _;
         let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
@@ -5554,7 +5585,9 @@ mod tests {
         });
         run.pending = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).map(|s| s.pending).map_err(|e| e.to_string());
         drop(log);
-        run.closed = clock.drive(REL02_STEP, Duration::from_secs(60), || cs.close()).map_err(|e| e.to_string());
+        if close {
+            run.closed = clock.drive(REL02_STEP, Duration::from_secs(60), || cs.close()).map_err(|e| e.to_string());
+        }
         drop(cs);
         drop(io);
         run
@@ -6331,6 +6364,125 @@ mod tests {
         eprintln!("read error in a replayed removexattr: first={:?} reads_failed={}; next start user.k: {:?}", case.first, case.reads_failed, case.seen);
         assert_eq!(case.seen.clone(), Ok(None), "a later start must not see the removed xattr");
         assert_cold_start_stopped(&case, "removexattr");
+    }
+
+    // ── REL-03: the commit after a replay on a busy store (Phase 71, D-14) ──
+
+    /// A new start of branch `b` with `app` (a log that stayed replays
+    /// first): the xattr `user.ok` of the root, and whether the final commit
+    /// of the start worked.
+    fn rel03_read_back(app: &crate::App, clock: &Arc<storage_engine::ManualClock>, store: &Path) -> (Result<Option<Vec<u8>>, String>, bool) {
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        match clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(app, store, &args, None)) {
+            Ok(s) => {
+                let seen = root_ok(&s.fs);
+                (Ok(seen), r4_end(clock, s))
+            }
+            Err(e) => (Err(format!("the next start failed: {e}")), false),
+        }
+    }
+
+    /// REL-03 / SC3 (D-14, D-20): the log has one change that puts nothing
+    /// at its replay (a small xattr of the root), so the replay ends, and
+    /// the commit after it meets the held disk (the REL-02 rig: helpers hold
+    /// both upload slots, the open packs are at their cap, and the recovery
+    /// thread hands back after 100 ms). The disk ends its held writes in
+    /// three rounds of 58 s, each while the retry pauses (a round comes up
+    /// to one pause and one hand-back after its time, so the progress is
+    /// never 60 s apart), and is then free. `recover_pending` ends `Ok`, the
+    /// log is covered, and a new start sees the change. On the plan start
+    /// the recovery fails at the first busy result of the commit.
+    #[test]
+    fn rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds() {
+        const ROUND: Duration = Duration::from_secs(58);
+        const ROUNDS: u32 = 3;
+        const FREE_AT: Duration = Duration::from_secs(58 * 4);
+        let dog = rel02_watchdog("rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_root_xattr_in_the_log(&app, &store);
+
+        let rounds = std::sync::atomic::AtomicU32::new(0);
+        let round_error = Mutex::new(None::<String>);
+        let run = rel02_run(&app, &clock, &hook, &store, crate::config::STALL_LIMIT_DEFAULT, |disk| {
+            for k in 1..=ROUNDS {
+                if !disk.sleep_until(ROUND * k) || !disk.busy_try(disk.slot_waits()) {
+                    return;
+                }
+                if let Err(e) = disk.round() {
+                    *round_error.lock().unwrap() = Some(e);
+                    return;
+                }
+                rounds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            disk.sleep_until(FREE_AT);
+        });
+        let (seen, ended) = rel03_read_back(&app, &clock, &store);
+        drop(dog);
+
+        let Rel02Run { recovered, waited, slot_waits, rig, closed, pending } = run;
+        let rounds = rounds.into_inner();
+        let round_error = round_error.into_inner().unwrap();
+        eprintln!("busy commit after a replay with rounds: {recovered:?} after {waited:?}; rounds {rounds}; slot waits {slot_waits}; pending {pending:?}; rig {rig:?} {round_error:?}");
+        assert_eq!(rig, None, "the rig failed");
+        assert_eq!(round_error, None, "a round of the disk script failed");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the commit");
+        if let Err(e) = &recovered {
+            assert!(e.starts_with("commit after replay failed: "), "the rig: the replay itself failed, not the commit after it: {e}");
+        }
+        assert!(recovered.is_ok(), "the commit after the replay must wait while the store makes progress and end Ok: {recovered:?}");
+        assert_eq!(rounds, ROUNDS, "the commit did not wait through all the rounds");
+        assert!(waited >= FREE_AT, "the recovery ended at {waited:?}, before the disk was free at {FREE_AT:?}");
+        assert_eq!(pending, Ok(0), "the commit covers the log");
+        assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
+        assert_eq!(seen, Ok(Some(vec![1])), "a new start sees the change of the log");
+        assert!(ended, "the final commit of the next start works");
+    }
+
+    /// REL-03 / SC3 (D-14, D-18, D-20, #849): the commit after a replay on a
+    /// store with no progress (the rig of
+    /// `rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds`,
+    /// with the disk held until the recovery returns), stall limit 7 s. The
+    /// start fails at the stall limit (within one pause), with the text of
+    /// `MetaError::Busy` that names the limit and the `LEASE_STAYS` end. The
+    /// log is not covered, the lease of the branch stays at the drop of the
+    /// front, and a new start with a free store replays the log. On the plan
+    /// start the recovery fails at the first busy result (one hand-back).
+    #[test]
+    fn rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log() {
+        const STALL_LIMIT: Duration = Duration::from_secs(7);
+        let dog = rel02_watchdog("rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_root_xattr_in_the_log(&app, &store);
+        let run = rel02_run_full(&app, &clock, &hook, &store, STALL_LIMIT, Some(REL02_HAND_BACK), false, |disk| {
+            // No progress: the disk stays held until the recovery returns.
+            disk.sleep_until(REL02_EVENT);
+        });
+        let lease = lease_writer(&app, &store, "b");
+        let (seen, ended) = rel03_read_back(&app, &clock, &store);
+        drop(dog);
+
+        let Rel02Run { recovered, waited, slot_waits, rig, pending, .. } = run;
+        eprintln!("busy commit after a replay with no progress: {recovered:?} after {waited:?}; slot waits {slot_waits}; pending {pending:?}; lease {lease:?}; rig {rig:?}");
+        assert_eq!(rig, None, "the rig failed");
+        assert!(slot_waits >= 1, "no put of the recovery ended busy: the store was not busy for the commit");
+        let Err(e) = &recovered else { panic!("the recovery on a held disk must fail: {recovered:?}") };
+        assert!(e.starts_with("commit after replay failed: "), "the commit after the replay must fail, not the replay: {e}");
+        assert!(
+            waited >= STALL_LIMIT && waited < STALL_LIMIT + crate::retry::PAUSE_MAX,
+            "the commit after the replay must fail at the stall limit {STALL_LIMIT:?} (within one pause): it failed after {waited:?}"
+        );
+        assert!(e.contains("the store is busy: it made no progress for 7 s") && e.contains("try the call again"), "the text of MetaError::Busy with the stall limit: {e}");
+        assert!(e.ends_with(crate::filesystem::LEASE_STAYS), "the text ends with LEASE_STAYS: {e}");
+        assert_eq!(pending, Ok(1), "the failed commit must keep the whole log");
+        assert!(lease.is_some(), "the lease of the branch stays at the drop of the front (#849)");
+        assert_eq!(seen, Ok(Some(vec![1])), "a new start with a free store replays the log that stayed");
+        assert!(ended, "the final commit of the next start works");
     }
 
     // ── The lease after an unmount that left a write log (#846 review IN-05) ──

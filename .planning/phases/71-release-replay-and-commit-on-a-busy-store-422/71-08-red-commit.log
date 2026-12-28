@@ -105,3 +105,44 @@ failures:
     patient_wait_tests::rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit
 test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 910 filtered out; finished in 12.37s
 error: test failed, to rerun pass `-p slicefs --lib`
+
+# task 3
+# HEAD c6e34d4b3401cb22fe90a09d1ca3e84b07af3475 (Task 2 and its mutations) with the two tests of Task 3 (recover_pending as at the Task 2 commit; not committed)
+635 | pub(crate) struct cuse_init_in {
+644 | pub(crate) struct cuse_init_out {
+689 | pub(crate) struct fuse_ioctl_iovec {
+815 | pub(crate) struct fuse_notify_retrieve_out {
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 53.56s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 2 tests
+01a2bf00-c185-7638-bb2c-971cee77bc4a
+01a2bf00-c186-75a4-93f2-7d9e8e607efa
+01a2bf00-c18c-73e3-9390-4add0a0cef87
+01a2bf00-c18d-7e80-bfd3-cedb513e8ea5
+01a2bf00-c193-7650-9089-6a51f60e6953
+01a2bf00-c193-7cd8-bef7-307ad913c131
+test mount::tests::rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log ... FAILED
+test mount::tests::rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds ... FAILED
+failures:
+---- mount::tests::rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log stdout ----
+01a2bf00-c171-7dbc-be20-f8890ea540f5 base
+branch b was held by writer 02dc023741006604a858f1bd4ea786f7, a process of this kernel that ended (same boot, same journal lock); taking it at once
+Replayed 1 request(s) from the write log of the branch b (0 skipped).
+Compression of new data: zstd default level (the engine has no setting for none).
+busy commit after a replay with no progress: Err("commit after replay failed: the store is busy; try the call again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") after 100ms; slot waits 1; pending Ok(1); lease Some("WriterId(3800806242932646817650108709862868727)"); rig None
+thread 'mount::tests::rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log' (124841678) panicked at crates/slicefs/src/mount.rs:6465:9:
+the commit after the replay must fail at the stall limit 7s (within one pause): it failed after 100ms
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- mount::tests::rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds stdout ----
+01a2bf00-c171-731c-9527-f9030574d92b base
+Replayed 1 request(s) from the write log of the branch b (0 skipped).
+Compression of new data: zstd default level (the engine has no setting for none).
+busy commit after a replay with rounds: Err("commit after replay failed: the store is busy; try the call again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") after 100ms; rounds 0; slot waits 1; pending Ok(1); rig None None
+thread 'mount::tests::rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds' (124841677) panicked at crates/slicefs/src/mount.rs:6424:9:
+the commit after the replay must wait while the store makes progress and end Ok: Err("commit after replay failed: the store is busy; try the call again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+failures:
+    mount::tests::rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds
+    mount::tests::rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 916 filtered out; finished in 0.86s
+error: test failed, to rerun pass `-p slicefs --lib`
