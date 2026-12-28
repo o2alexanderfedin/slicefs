@@ -63,7 +63,7 @@ pub struct CommitTimes {
 /// can take the gate before the woken writer runs (issue #332).
 pub fn timed_commit(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<Option<CommitTimes>, MetaError> {
     let head = fs.hold_head();
-    Ok(commit(fs, gate, None, &head)?.map(|(t, _)| t))
+    Ok(commit(fs, gate, None, &head, None)?.map(|(t, _)| t))
 }
 
 /// The commit of `root commit` on a mounted store (ROOT-06): the commit of
@@ -81,7 +81,7 @@ pub fn commit_now(
     message: Option<String>,
     head: &MutexGuard<'_, ()>,
 ) -> Result<Option<CommitOutcome>, MetaError> {
-    Ok(commit(fs, gate, message, head)?.map(|(_, o)| o))
+    Ok(commit(fs, gate, message, head, None)?.map(|(_, o)| o))
 }
 
 /// [`commit_now`] on the blocking busy retry (D-14, REL-03): `root commit`
@@ -104,9 +104,8 @@ pub fn commit_retrying(
     hand_back: Option<Duration>,
     opts: RetryOpts,
 ) -> Result<Option<CommitOutcome>, MetaError> {
-    let _ = hand_back;
     let opts = RetryOpts { busy_by_result: true, ..opts };
-    let r = retry_busy_with(fs, "commit", opts, || commit(fs, gate, message.clone(), head).map(|o| o.map(|(_, o)| o)), is_busy);
+    let r = retry_busy_with(fs, "commit", opts, || commit(fs, gate, message.clone(), head, hand_back).map(|o| o.map(|(_, o)| o)), is_busy);
     retried_result(fs, "commit", r)
 }
 
@@ -148,21 +147,33 @@ fn busy_source<T>(last: Result<T, MetaError>) -> Option<std::io::Error> {
 /// system is shut down, checked before the sync and with the exclusive gate
 /// held (see `timed_commit`). Every commit of this module comes here, so no
 /// commit runs after the final commit. `_head` is the head lock, which the
-/// caller holds.
+/// caller holds. `hand_back` is the hand-back scope of the cut (D-15; `None`:
+/// no scope, the cut waits for a slot by the stall rule, Phase 70).
 fn commit(
     fs: &SliceFsFilesystem,
     gate: &RwLock<()>,
     message: Option<String>,
     _head: &MutexGuard<'_, ()>,
+    hand_back: Option<Duration>,
 ) -> Result<Option<(CommitTimes, CommitOutcome)>, MetaError> {
     if fs.is_shut_down() {
         return Ok(None);
     }
+    // A busy mark of an earlier call must not make an error of this commit
+    // busy (research P6).
+    chunk_store::clear_store_busy();
     // Sync the objects so far before the gate: writes go on while
     // it runs, and the sync inside the commit (pre_root_sync) then
-    // has only the bytes written since (#108). An error here is
-    // seen again by that sync, which fails the commit.
-    let _ = fs.content().sync();
+    // has only the bytes written since (#108). A busy sync (no upload of
+    // the store ended for the stall limit) ends the commit here, before
+    // the gate, with `MetaError::Busy` (research P4): with the slots full,
+    // the cut would meet the same busy store under the gate. Another error
+    // is seen again by that sync, which fails the commit.
+    if let Err(e) = fs.content().sync()
+        && chunk_store::is_store_busy(&e)
+    {
+        return Err(metadata::store_io::busy_or(e, |e| MetaError::Io(std::io::Error::other(e))));
+    }
     fs.pause(Pause::CommitGateWait);
     // The times of the log line are on the clock of the mount.
     let clock = fs.clock();
@@ -179,10 +190,18 @@ fn commit(
     }
     let gate_wait = clock.now().saturating_sub(w);
     let t = clock.now();
-    // Only the generation switch runs under the gate (#108).
-    let cut = fs.commit_cut_begin_with(message);
+    // Only the generation switch runs under the gate (#108). With a
+    // hand-back (D-15, a commit that retries), a put of the cut that finds
+    // the upload slots full ends busy after the hand-back, so the retry
+    // waits outside the gate. Only the cut is in the scope: the finish
+    // after the gate waits by the stall rule.
+    let cut = {
+        let _hand_back = hand_back.map(|d| storage_engine::HandBack::enter(Some(d)));
+        fs.commit_cut_begin_with(message)
+    };
     drop(all);
     let hold = clock.now().saturating_sub(t);
+    fs.note_gate_hold(hold);
     let cut = cut?;
     fs.pause(Pause::CommitGateReleased);
     let outcome = fs.commit_cut_finish_outcome(cut)?;

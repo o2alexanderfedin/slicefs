@@ -1602,6 +1602,14 @@ struct SlowBackend {
 /// The name of the thread of the commit whose uploads `commit_hold` holds.
 const COMMIT_THREAD: &str = "the commit of the test";
 
+/// The name of the thread of the writer of
+/// `commit_retry_ends_with_success_while_writers_keep_the_slots_busy`: its
+/// pack writes do not wait in the hold. The writer holds the shared gate
+/// while it writes, and the exclusive gate wait of a commit is not a wait on
+/// the clock: a write that waited on the clock under the shared gate would
+/// stop the clock behind the commit.
+const WRITER_THREAD: &str = "the writer of the test";
+
 impl SlowBackend {
     /// No hold, on the clock `clock`.
     fn on(clock: &Arc<ManualClock>) -> SlowBackend {
@@ -1670,6 +1678,11 @@ impl SlowBackend {
     /// thread of the script into the hold, which only the script ends: the
     /// clock stopped for good.
     fn wait_in_hold(&self) {
+        // The writer of the sustained-writes test holds the shared gate
+        // while it writes: its pack writes never wait (see `WRITER_THREAD`).
+        if std::thread::current().name() == Some(WRITER_THREAD) {
+            return;
+        }
         if self.commit_hold.load(Ordering::SeqCst) && std::thread::current().name() == Some(COMMIT_THREAD) {
             self.held.fetch_add(1, Ordering::SeqCst);
             while self.commit_hold.load(Ordering::SeqCst) {
@@ -4775,6 +4788,13 @@ struct CommitSeen {
     gate_waits: AtomicUsize,
     /// The `Pause::CommitGateReleased` points: one for each made cut.
     made: AtomicUsize,
+    /// The exclusive gate hold of each try before the last one
+    /// (`test_last_gate_hold`, read at the gate wait of the next try).
+    holds: Mutex<Vec<Duration>>,
+    /// `busy.slot_wait` when the hook had made the store busy.
+    armed_slot_wait: AtomicU64,
+    /// The clock time of the last gate wait, until a gate watch takes it.
+    asked: Mutex<Option<Duration>>,
 }
 
 impl CommitSeen {
@@ -4785,33 +4805,170 @@ impl CommitSeen {
     fn made(&self) -> usize {
         self.made.load(Ordering::SeqCst)
     }
+
+    /// The exclusive gate hold of each try of the commit of `fs`, in order
+    /// (call it after the commit).
+    fn holds(&self, fs: &SliceFsFilesystem) -> Vec<Duration> {
+        let mut holds = self.holds.lock().unwrap().clone();
+        holds.push(fs.test_last_gate_hold());
+        holds
+    }
+
+    /// The slot waits that ended after the hook made the store busy.
+    fn slot_waits_since_armed(&self, fs: &SliceFsFilesystem) -> u64 {
+        fs.busy_counters().snapshot().slot_wait - self.armed_slot_wait.load(Ordering::SeqCst)
+    }
 }
 
-/// A pause hook on `fs` that counts the commit points (see [`CommitSeen`]).
-/// At the first point `at`, on the commit thread, it makes the store busy:
-/// helpers hold both upload slots (event hold) and the open pack is full, so
-/// the next put of the commit thread needs a slot and waits in a stall wait
-/// of the engine. The helpers go into the slot that it returns.
-fn busy_at(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, at: crate::filesystem::Pause) -> (Arc<CommitSeen>, HelperSlot) {
+/// A pause hook on `fs` that counts the commit points and keeps the gate
+/// holds (see [`CommitSeen`]). At the first point `at` (`None`: never), on
+/// the commit thread, it makes the store busy: helpers hold both upload slots
+/// (event hold) and the open pack is full, so the next put of the commit
+/// thread needs a slot. The helpers go into the slot that it returns.
+fn busy_at(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, at: Option<crate::filesystem::Pause>) -> (Arc<CommitSeen>, HelperSlot) {
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    let (h, slow) = (Arc::clone(&slot), Arc::clone(&m.slow));
+    let seen = commit_hook(fs, at, Box::new(move |fs| {
+        let helpers = Helpers::spawn_on(&slow, fs, 4 << 10, Some(RIG_HAND_BACK));
+        fill_open_pack(fs, 71);
+        *h.lock().unwrap() = Some(helpers);
+    }));
+    (seen, slot)
+}
+
+/// The pause hook of [`busy_at`] with the action `arm` at the first point
+/// `at` (on the commit thread).
+fn commit_hook(fs: &Arc<SliceFsFilesystem>, at: Option<crate::filesystem::Pause>, arm: Box<dyn Fn(&Arc<SliceFsFilesystem>) + Send + Sync>) -> Arc<CommitSeen> {
     use crate::filesystem::Pause;
     let seen = Arc::new(CommitSeen::default());
-    let slot: HelperSlot = Arc::new(Mutex::new(None));
-    let (s, h, slow, weak) = (Arc::clone(&seen), Arc::clone(&slot), Arc::clone(&m.slow), Arc::downgrade(fs));
+    let (s, weak) = (Arc::clone(&seen), Arc::downgrade(fs));
     fs.test_set_pause_hook(Some(Arc::new(move |p| {
+        let Some(fs) = weak.upgrade() else { return };
         let n = match p {
-            Pause::CommitGateWait => s.gate_waits.fetch_add(1, Ordering::SeqCst),
+            Pause::CommitGateWait => {
+                let n = s.gate_waits.fetch_add(1, Ordering::SeqCst);
+                if n > 0 {
+                    s.holds.lock().unwrap().push(fs.test_last_gate_hold());
+                }
+                *s.asked.lock().unwrap() = Some(fs.clock().now());
+                n
+            }
             Pause::CommitGateReleased => s.made.fetch_add(1, Ordering::SeqCst),
             _ => return,
         };
-        if p == at && n == 0
-            && let Some(fs) = weak.upgrade()
-        {
-            let helpers = Helpers::spawn_on(&slow, &fs, 4 << 10, Some(RIG_HAND_BACK));
-            fill_open_pack(&fs, 71);
-            *h.lock().unwrap() = Some(helpers);
+        if Some(p) == at && n == 0 {
+            arm(&fs);
+            s.armed_slot_wait.store(fs.busy_counters().snapshot().slot_wait, Ordering::SeqCst);
         }
     })));
-    (seen, slot)
+    seen
+}
+
+/// A read and a write of other files of a mount, each through the gate as a
+/// FUSE request takes it (`gate_shared_bounded`), on a thread of their own:
+/// a check that a commit does not block the requests of the mount.
+#[derive(Clone)]
+struct Others {
+    fs: Arc<SliceFsFilesystem>,
+    manual: Arc<ManualClock>,
+    /// The file that a check reads (the seed file).
+    read_ino: u64,
+    /// The file and handle that a check writes (a few bytes: no put).
+    write: (u64, u64),
+    /// The failure texts of the checks.
+    failed: Arc<Mutex<Vec<String>>>,
+    /// The threads of the checks.
+    threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// The checks so far.
+    checks: Arc<AtomicUsize>,
+}
+
+/// The bytes of one write of a check of [`Others`].
+const OTHER_WRITE: usize = 16;
+
+impl Others {
+    fn new(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> Others {
+        let read_ino = match crate::handlers::handle_lookup(fs, 1, "seed.txt") {
+            crate::handlers::EntryResult::Ok(ino, _) => ino,
+            crate::handlers::EntryResult::Error(e) => panic!("lookup seed.txt: errno {e}"),
+        };
+        let write = fs.test_create(1, "other", 0o644, 0, 0, 0).unwrap();
+        Others {
+            fs: Arc::clone(fs),
+            manual: Arc::clone(&m.manual),
+            read_ino,
+            write,
+            failed: Arc::new(Mutex::new(Vec::new())),
+            threads: Arc::new(Mutex::new(Vec::new())),
+            checks: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Read the seed file and write `OTHER_WRITE` bytes to the other file,
+    /// now. Call it with the clock held (an event of a script). Each must end
+    /// within `rt::EVENT` with no move of the clock; else the failure text
+    /// is kept, and the thread is joined later. After a failure it does
+    /// nothing (one failure fails the test; each blocked check costs
+    /// `rt::EVENT` of real time).
+    fn check(&self, when: &str) {
+        if !self.failed.lock().unwrap().is_empty() {
+            return;
+        }
+        let n = self.checks.fetch_add(1, Ordering::SeqCst);
+        let t = self.manual.now();
+        let (tx, rx) = channel();
+        let (fs, ino, fh) = (Arc::clone(&self.fs), self.read_ino, self.write.1);
+        let h = std::thread::spawn(move || {
+            let read = match fs.gate_shared_bounded() {
+                Ok(_op) => match crate::handlers::handle_read(&fs, ino, 0, 4096) {
+                    crate::handlers::DataResult::Ok(d) if d == b"seed" => Ok(()),
+                    crate::handlers::DataResult::Ok(d) => Err(format!("{} bytes that are not the seed", d.len())),
+                    crate::handlers::DataResult::Error(e) => Err(format!("errno {e}")),
+                },
+                Err(e) => Err(format!("the gate wait gave errno {e}")),
+            };
+            tx.send(("read", read)).ok();
+            let admit = fs.throttle_write();
+            let write = match fs.gate_shared_bounded() {
+                Ok(_op) => match crate::handlers::handle_write_admitted(&fs, fh, (n * OTHER_WRITE) as u64, &[n as u8; OTHER_WRITE], 0, admit) {
+                    WriteResult::Ok(k) if k as usize == OTHER_WRITE => Ok(()),
+                    r => Err(format!("{r:?}")),
+                },
+                Err(e) => Err(format!("the gate wait gave errno {e}")),
+            };
+            tx.send(("write", write)).ok();
+        });
+        self.threads.lock().unwrap().push(h);
+        for _ in 0..2 {
+            match rt::within(&rx) {
+                Ok((_, Ok(()))) => {}
+                Ok((what, Err(e))) => self.failed.lock().unwrap().push(format!("{when}: the {what}: {e}")),
+                Err(_) => {
+                    self.failed.lock().unwrap().push(format!("{when}: the reader is blocked behind the retry"));
+                    return;
+                }
+            }
+        }
+        if self.manual.now() != t {
+            self.failed.lock().unwrap().push(format!("{when}: the clock moved from {t:?} to {:?}", self.manual.now()));
+        }
+    }
+
+    /// The failure texts of the checks so far.
+    fn failures(&self) -> Vec<String> {
+        self.failed.lock().unwrap().clone()
+    }
+
+    /// Wait for the end of the threads of the checks (real time, after the
+    /// commit), and release the handle of the other file.
+    fn finish(&self) {
+        let threads = std::mem::take(&mut *self.threads.lock().unwrap());
+        rt::until("the threads of the checks ended", || threads.iter().all(JoinHandle::is_finished));
+        for t in threads {
+            t.join().expect("a check thread panicked");
+        }
+        assert_eq!(self.fs.test_release(self.write.0, self.write.1), Ok(()), "the release of the other file");
+    }
 }
 
 /// A script that waits on the clock (at most `FIRST_RETRY_BOUND`) for the
@@ -4852,7 +5009,7 @@ fn rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_n
     let (ino, fh) = fs.test_create(1, "made", 0o644, 0, 0, 0).unwrap();
     let data = seeded(81, 16 << 10);
     assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
-    let (seen, slot) = busy_at(&m, &fs, crate::filesystem::Pause::CommitGateReleased);
+    let (seen, slot) = busy_at(&m, &fs, Some(crate::filesystem::Pause::CommitGateReleased));
     let retries = fs.store_busy_retries();
     let script = free_at_first_retry(&m, &fs, &slot, Box::new(|| {}));
     let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
@@ -4874,4 +5031,418 @@ fn rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_n
     assert_eq!(released, Ok(()), "the release");
     assert!(committed, "the unmount commits");
     assert!(content == data, "a new mount reads the file back");
+}
+
+/// The options of the retry of `root commit` (D-03: the head lock is the one
+/// lock that a pause may hold).
+fn root_commit_opts() -> crate::handlers::RetryOpts {
+    crate::handlers::RetryOpts { allow_ranks: &[chunk_store::sync::Rank::Head], ..crate::handlers::RetryOpts::default() }
+}
+
+/// SC3 / D-18 / D-20, research P4: a store with no progress. Helpers hold
+/// both upload slots and the open pack is full, so the pre-gate sync of the
+/// commit waits in the slot wait of the flush and ends busy at the stall
+/// limit. The commit (`commit_retrying` with the hand-back of `root commit`)
+/// gives `MetaError::Busy` at the stall limit: its stall is the limit, its
+/// text says that the store made no progress and that the call can be tried
+/// again, and its source is the busy error of the sync. It counts one
+/// `busy_limit`. Each try ended at its sync: the commit never asked for the
+/// exclusive gate. A read and a write of other files during the wait end
+/// with no move of the clock. On the base the sync was swallowed, and the
+/// cut then waited under the gate.
+#[test]
+fn rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "stuck", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(82, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let others = Others::new(&m, &fs);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 82));
+    let (seen, _slot) = busy_at(&m, &fs, None);
+    let before = fs.busy_counters().snapshot();
+    let t0 = m.manual.now();
+    let o = others.clone();
+    let script = script_on(&m.manual, vec![(t0 + 3 * STEP, Box::new(move || o.check("in the pre-gate sync")))]);
+    let r = m.manual.drive(STEP, 4 * REL03_STALL, || {
+        let head = fs.hold_head();
+        crate::commit_timer::commit_retrying(&fs, &fs.commit_gate(), None, &head, Some(Duration::ZERO), root_commit_opts())
+    });
+    let waited = m.manual.now() - t0;
+    let after = fs.busy_counters().snapshot();
+    let gate_waits = seen.gate_waits();
+    m.manual.advance_until(STEP, LIMIT, || script.ended());
+    script.join();
+    helpers.free();
+    others.finish();
+    let failures = others.failures();
+    drop(others);
+    fs.test_set_pause_hook(None);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    assert_eq!(gate_waits, 0, "the commit asked for the exclusive gate: a busy pre-gate sync must end the try before the gate ({r:?} after {waited:?})");
+    let e = match r {
+        Err(e) => e,
+        Ok(o) => panic!("the commit gave {o:?} on a store with no progress"),
+    };
+    let text = e.to_string();
+    match e {
+        slicefs_traits::metadata::MetaError::Busy { stall, source, .. } => {
+            assert_eq!(stall, Some(REL03_STALL), "the busy error names the stall limit");
+            let source = source.expect("the busy error has the store error of the sync as its source");
+            assert!(chunk_store::is_store_busy(&source), "the source is not a busy store error: {source}");
+            assert!(source.to_string().contains("no pack upload of the store ended for"), "the source is not the flush stall of the sync: {source}");
+        }
+        other => panic!("not MetaError::Busy: {other:?}"),
+    }
+    assert!(text.contains("made no progress for") && text.contains("try"), "the text: {text}");
+    assert!(waited >= REL03_STALL && waited <= REL03_STALL + PAUSE_MAX, "the commit gave up after {waited:?}, not at the stall limit {REL03_STALL:?}");
+    assert_eq!(after.busy_limit, before.busy_limit + 1, "one busy_limit");
+    assert_eq!(failures, Vec::<String>::new(), "a read and a write of other files during the wait");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+}
+
+/// D-15: the cut of a `root commit` try runs in a hand-back scope. The
+/// pre-gate sync passes (no pack in flight); then, at the gate wait of the
+/// first try, helpers fill both upload slots and the open pack. The cut ends
+/// busy at its hand-back under the gate. The retry lets go of the gate,
+/// pauses, the store is free in the pause, and a new try succeeds. The cut
+/// counts one slot wait, and the first try held the gate for at most the
+/// hand-back (zero) plus one step. On the base the cut waited for a slot
+/// under the gate until an upload ended: no slot wait, a long hold.
+#[test]
+fn rel03_a_root_commit_whose_cut_hands_back_is_retried() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "handed", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(83, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let (seen, slot) = busy_at(&m, &fs, Some(crate::filesystem::Pause::CommitGateWait));
+    let script = free_at_first_retry(&m, &fs, &slot, Box::new(|| {}));
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    let at = m.manual.now();
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    let holds = seen.holds(&fs);
+    let slot_waits = seen.slot_waits_since_armed(&fs);
+    fs.test_set_pause_hook(None);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("handed");
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?} at {at:?}");
+    assert!(holds[0] <= STEP, "the first try held the exclusive gate for {:?} (holds of the tries: {holds:?}): its cut must hand back at once", holds[0]);
+    assert!(slot_waits >= 1, "the cut did not end at its hand-back: no slot wait after the store was busy");
+    assert!(seen.gate_waits() >= 2, "no new try after the busy cut");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// SC3 / D-20: a read and a write of other files of the mount end with no
+/// move of the clock while a `root commit` retry waits in its pause (the
+/// rig of `rel03_a_root_commit_whose_cut_hands_back_is_retried`; the wait in
+/// the pre-gate sync is the check of
+/// `rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit`).
+/// On the base the cut waited for a slot with the gate held, so the read
+/// waited behind it.
+#[test]
+fn rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "paused", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(84, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let others = Others::new(&m, &fs);
+    let (_seen, slot) = busy_at(&m, &fs, Some(crate::filesystem::Pause::CommitGateWait));
+    let o = others.clone();
+    let script = free_at_first_retry(&m, &fs, &slot, Box::new(move || o.check("in a retry pause")));
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    others.finish();
+    let (failures, checks) = (others.failures(), others.checks.load(Ordering::SeqCst));
+    drop(others);
+    fs.test_set_pause_hook(None);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    assert_eq!(failures, Vec::<String>::new(), "a read and a write of other files while the retry waits");
+    assert_eq!(checks, 1, "the check ran");
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?}");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+}
+
+/// The time between two rounds of store progress in
+/// `rel03_root_commit_waits_outside_the_gate_while_the_store_makes_progress_and_succeeds`.
+/// A round waits for the next busy try of the commit (it ends its uploads
+/// only while the retry pauses), and the retry checks its stall after each
+/// try, before its pause: so a round comes up to one try
+/// (`SHORT_SLOT_STALL`) and one pause (`PAUSE_MAX`) after its time, and the
+/// rounds must be that much below the stall limit (60 s).
+const COMMIT_ROUND: Duration = Duration::from_secs(55);
+
+/// SC3 / D-20: `root commit` on a store that is busy for five rounds of 55 s
+/// (past the stall limit of 60 s several times) and makes progress. Helpers
+/// hold both upload slots and the open pack is full; each try ends busy at
+/// the pre-gate sync (`SHORT_SLOT_STALL`). In each round, while the retry
+/// pauses, a read and a write of other files end with no clock move, then
+/// the held uploads end and the store is busy again. After round 5 the store
+/// is free and the commit succeeds; a new mount reads the file back. A gate
+/// watch also reads and writes one step after each gate wait of the commit:
+/// on the base the cut then waited for a slot with the gate held.
+#[test]
+fn rel03_root_commit_waits_outside_the_gate_while_the_store_makes_progress_and_succeeds() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, slot_stall: SHORT_SLOT_STALL, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "rounds", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(85, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let others = Others::new(&m, &fs);
+    let helpers = Arc::new(Mutex::new(Some(Helpers::start(&m, &fs))));
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 85));
+    let (seen, _slot) = busy_at(&m, &fs, None);
+    let t0 = m.manual.now();
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> = Vec::new();
+    for s in 1..=(COMMIT_ROUND.as_secs() as u32 * ROUNDS + 10) {
+        let at = t0 + STEP * s;
+        let (o, fs2, manual, slow, seen2, helpers2) = (others.clone(), Arc::clone(&fs), Arc::clone(&m.manual), Arc::clone(&m.slow), Arc::clone(&seen), Arc::clone(&helpers));
+        let event: Box<dyn FnOnce() + Send> = if s % COMMIT_ROUND.as_secs() as u32 == 0 {
+            let n = s / COMMIT_ROUND.as_secs() as u32;
+            Box::new(move || {
+                let tries = fs2.store_busy_retries();
+                let start = manual.now();
+                while fs2.store_busy_retries() == tries {
+                    assert!(manual.now() - start < LIMIT, "round {n}: no busy try of the commit");
+                    manual.sleep(LOOK);
+                }
+                o.check(&format!("round {n}, in a retry pause"));
+                if n < ROUNDS {
+                    end_held_uploads(&slow, &fs2, 850 + u64::from(n));
+                } else if let Some(mut h) = helpers2.lock().unwrap().take() {
+                    h.free();
+                }
+            })
+        } else {
+            Box::new(move || {
+                let asked = seen2.asked.lock().unwrap().take_if(|t| manual.now() > *t);
+                if asked.is_some() {
+                    o.check("one step after a gate wait of the commit");
+                }
+            })
+        };
+        events.push((at, event));
+    }
+    let script = script_on(&m.manual, events);
+    let reply = m.manual.drive(STEP, 6 * LIMIT, || root_commit(&m, &fs));
+    let at = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 2 * LIMIT, || script.ended());
+    script.join();
+    if let Some(mut h) = helpers.lock().unwrap().take() {
+        h.free();
+    }
+    others.finish();
+    let (failures, checks) = (others.failures(), others.checks.load(Ordering::SeqCst));
+    // `others` holds the file system: the unmount must be the last holder.
+    drop(others);
+    fs.test_set_pause_hook(None);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.try_read_back("rounds");
+    eprintln!("rel03 rounds: the root commit got {reply:?} at {at:?}; checks {checks}; failures {failures:?}");
+    assert_eq!(failures, Vec::<String>::new(), "reads and writes of other files while the commit waits");
+    assert!(checks >= ROUNDS as usize, "a check in each round");
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?} at {at:?}: it must wait while the store makes progress");
+    assert!(at >= COMMIT_ROUND * ROUNDS, "the commit ended at {at:?}, before the store was free at {:?}", COMMIT_ROUND * ROUNDS);
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content.as_deref() == Ok(data.as_slice()), "a new mount reads the file back");
+}
+
+/// The time between two ends of held uploads in the sustained-writes test
+/// (an upload interval).
+const UPLOAD_EVERY: Duration = Duration::from_secs(5);
+
+/// The part of each upload interval in which the slow backend holds no
+/// write (from its start).
+const UPLOAD_FREE: Duration = Duration::from_secs(2);
+
+/// D-15, the sustained-writes test of the research: does a `root commit`
+/// retry with the hand-back of `ctl` end with success while writers keep the
+/// upload slots busy (no livelock)?
+///
+/// The rig, all on the clock: the slow backend holds each pack write on the
+/// clock (no event hold), and lets them go for `UPLOAD_FREE` at the start of
+/// each `UPLOAD_EVERY`. Two filler threads put small objects (one each 50 ms
+/// of the clock), so they keep the upload slots held. A writer thread
+/// writes 4 KiB to a file each 100 ms of the clock through the gate, as a
+/// FUSE write (`gate_shared_bounded`, with a zero hand-back: it never waits
+/// on the clock under the gate; its own pack writes are not held, see
+/// `WRITER_THREAD`). At the gate wait of the first try, the hook fills both
+/// slots and the open pack, so the first cut must meet a full store. Then
+/// `root commit` runs through `ctl`.
+///
+/// It asserts: (a) the commit returns `Ok` within 10 upload intervals while
+/// the writer still runs; (b) the writer wrote during the retry; (c) each
+/// try held the exclusive gate for less than one upload interval; (d) the
+/// cut handed back (a slot wait for each busy try, and busy tries counted);
+/// (e) the writer file reads back in full after the commit and after a new
+/// mount, and its manifest digest is not ZERO (research P17). The test
+/// prints one line `D15 ...` with the gate hold of each try.
+#[test]
+fn commit_retry_ends_with_success_while_writers_keep_the_slots_busy() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let clock = fs.clock();
+    m.slow.event.store(false, Ordering::SeqCst);
+    m.slow.hold(true);
+    let stop = Arc::new(AtomicBool::new(false));
+    let fillers: Vec<JoinHandle<()>> = (0..2u64)
+        .map(|f| {
+            let (fs, stop, clock) = (Arc::clone(&fs), Arc::clone(&stop), Arc::clone(&clock));
+            std::thread::spawn(move || {
+                let _hand_back = storage_engine::HandBack::enter(Some(Duration::ZERO));
+                let mut n = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = fs.content().put(&seeded(9000 * (f + 1) + n, 4 << 10));
+                    n += 1;
+                    clock.sleep(5 * LOOK);
+                }
+            })
+        })
+        .collect();
+    // The fillers sleep on the clock between their puts: move it.
+    m.manual.advance_until(LOOK, LIMIT, || m.slow.held() >= 2);
+    assert!(m.slow.held() >= 2, "the fillers hold both upload slots: {}", m.slow.state());
+    // The writer: a file of the mount, written as a FUSE write.
+    let (ino, fh) = fs.test_create(1, "sustained", 0o644, 0, 0, 0).unwrap();
+    let written = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = {
+        let (fs, stop, clock, written) = (Arc::clone(&fs), Arc::clone(&stop), Arc::clone(&clock), Arc::clone(&written));
+        std::thread::Builder::new()
+            .name(WRITER_THREAD.to_string())
+            .spawn(move || {
+                let _hand_back = storage_engine::HandBack::enter(Some(Duration::ZERO));
+                let mut n = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    let off = written.lock().unwrap().len() as u64;
+                    let data = seeded(7000 + n, 4 << 10);
+                    let admit = fs.throttle_write();
+                    let r = match fs.gate_shared_bounded() {
+                        Ok(_op) => crate::handlers::handle_write_admitted(&fs, fh, off, &data, 0, admit),
+                        Err(e) => WriteResult::Error(e),
+                    };
+                    match r {
+                        WriteResult::Ok(k) => {
+                            assert_eq!(k as usize, data.len(), "a short write");
+                            written.lock().unwrap().extend_from_slice(&data);
+                            n += 1;
+                        }
+                        // A busy store: the write applied nothing; it tries again.
+                        WriteResult::Error(libc::EIO) => {}
+                        WriteResult::Error(e) => panic!("the writer: errno {e}"),
+                    }
+                    clock.sleep(10 * LOOK);
+                }
+            })
+            .unwrap()
+    };
+    // The slots are full at the gate wait of the first try.
+    let slow = Arc::clone(&m.slow);
+    let seen = commit_hook(&fs, Some(crate::filesystem::Pause::CommitGateWait), Box::new(move |fs| {
+        slow.hold(true);
+        let done = Arc::new(AtomicBool::new(false));
+        let plugs: Vec<JoinHandle<()>> = (0..2u64)
+            .map(|p| {
+                let (fs, done) = (Arc::clone(fs), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    let _hand_back = storage_engine::HandBack::enter(Some(Duration::ZERO));
+                    let mut n = 0u64;
+                    while !done.load(Ordering::SeqCst) {
+                        let _ = fs.content().put(&seeded(8000 * (p + 1) + n, 4 << 10));
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+        rt::until_with("the plugs hold both upload slots", || slow.state(), || slow.held() >= 2);
+        done.store(true, Ordering::SeqCst);
+        // The open pack to its object count: the next put needs a slot.
+        let _hand_back = storage_engine::HandBack::enter(Some(Duration::ZERO));
+        for i in 0u64..64 {
+            if fs.content().put(&seeded(8500 + i, 4 << 10)).is_err() {
+                break;
+            }
+        }
+        // The plugs end at the next end of the held writes.
+        drop(plugs);
+    }));
+    // The held writes end for `UPLOAD_FREE` at the start of each interval.
+    // The intervals end with the commit (`rounds_on`): then the disk is free.
+    let t0 = m.manual.now();
+    let rounds_on = Arc::new(AtomicBool::new(true));
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> = Vec::new();
+    for k in 1..=20u32 {
+        let (on, off, run, run2) = (Arc::clone(&m.slow), Arc::clone(&m.slow), Arc::clone(&rounds_on), Arc::clone(&rounds_on));
+        events.push((t0 + UPLOAD_EVERY * k, Box::new(move || on.hold(!run.load(Ordering::SeqCst)))));
+        events.push((t0 + UPLOAD_EVERY * k + UPLOAD_FREE, Box::new(move || off.hold(run2.load(Ordering::SeqCst)))));
+    }
+    let script = script_on(&m.manual, events);
+    let wrote_before = written.lock().unwrap().len();
+    let retries = fs.store_busy_retries();
+    let reply = m.manual.drive(STEP, 10 * UPLOAD_EVERY, || root_commit(&m, &fs));
+    let took = m.manual.now() - t0;
+    let writer_ran = !writer.is_finished();
+    let wrote_during = written.lock().unwrap().len() - wrote_before;
+    let tries = fs.store_busy_retries() - retries;
+    let holds = seen.holds(&fs);
+    let slot_waits = seen.slot_waits_since_armed(&fs);
+    fs.test_set_pause_hook(None);
+    println!(
+        "D15 hand_back=ctl took_s={:.1} tries={} busy_tries={tries} holds_ms={:?} slot_waits_since_armed={slot_waits} writer_bytes_during={wrote_during}",
+        took.as_secs_f64(),
+        holds.len(),
+        holds.iter().map(Duration::as_millis).collect::<Vec<_>>()
+    );
+    // The end: the writer and the fillers stop, the disk is free.
+    rounds_on.store(false, Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
+    m.slow.hold(false);
+    m.manual.advance_until(STEP, LIMIT, || writer.is_finished() && fillers.iter().all(JoinHandle::is_finished));
+    writer.join().expect("the writer");
+    for f in fillers {
+        f.join().expect("a filler");
+    }
+    m.manual.advance_until(STEP, 30 * UPLOAD_EVERY, || script.ended());
+    script.join();
+    let model = written.lock().unwrap().clone();
+    let live = fs.test_read(ino, 0, model.len() as u32 + 1);
+    let released = fs.test_release(ino, fh);
+    let digest = fs.meta().manifest_digest(ino);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back_all(&["sustained"], model.len() + 1).remove(0);
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?} after {took:?}: it must end with success while writers keep the slots busy");
+    assert!(writer_ran, "the writer stopped before the commit ended");
+    assert!(wrote_during > 0, "the writer wrote nothing during the retry: it was starved");
+    for (i, h) in holds.iter().enumerate() {
+        assert!(*h < UPLOAD_EVERY, "try {i} held the exclusive gate for {h:?} (holds {holds:?}): not below one upload interval");
+    }
+    assert!(tries > 0, "the commit met no busy store: the test did not run the case");
+    assert!(slot_waits >= tries, "{tries} busy tries but {slot_waits} slot waits after the store was busy at the cut");
+    assert!(live.as_deref() == Ok(model.as_slice()), "the writer file does not read back after the commit");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(digest.is_some_and(|d| d != slicefs_traits::key::ObjectKey::ZERO), "the manifest digest of the writer file: {digest:?}");
+    assert!(committed, "the unmount commits");
+    assert!(content == model, "a new mount reads back every byte of the writer ({} of {} bytes)", content.len(), model.len());
 }

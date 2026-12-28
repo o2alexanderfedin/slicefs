@@ -50,3 +50,58 @@ failures:
     request::tests::patience_start_heedless_reads_the_count_and_the_clock_as_one_snapshot
 test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 905 filtered out; finished in 0.83s
 error: test failed, to rerun pass `-p slicefs --lib`
+
+# task 2
+# HEAD 72d00ca0665b1d1db6f08063abc93426cc1f2cb3 (the commit of Task 1) with the five tests of Task 2 and the test hook test_last_gate_hold (not committed)
+635 | pub(crate) struct cuse_init_in {
+644 | pub(crate) struct cuse_init_out {
+689 | pub(crate) struct fuse_ioctl_iovec {
+815 | pub(crate) struct fuse_notify_retrieve_out {
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.26s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 5 tests
+01a2beeb-45fe-7149-8d67-b5d22e403dfd base
+01a2beeb-45fe-7fa7-b256-06b7572cd000 base
+01a2beeb-45fe-7214-8d8f-0ecadb4776df base
+01a2beeb-45fe-705c-a343-7b2d5fd95752 base
+01a2beeb-45fe-7899-aaaf-890e081f29d5 base
+01a2beeb-460d-7ec2-9dd5-62ffe69009e9
+01a2beeb-460d-767c-9ec7-3174de51d2fc
+01a2beeb-460d-7927-a09a-4b320edb0627
+01a2beeb-460d-7630-afd1-cfc68fccb413
+01a2beeb-460d-71ab-be24-e1b0f733891c
+D15 hand_back=ctl took_s=11.0 tries=1 busy_tries=0 holds_ms=[4150] slot_waits_since_armed=20 writer_bytes_during=90112
+thread 'patient_wait_tests::rel03_a_root_commit_whose_cut_hands_back_is_retried' (124316458) panicked at crates/slicefs/src/patient_wait_tests.rs:5137:5:
+the first try held the exclusive gate for 4.85s (holds of the tries: [4.85s]): its cut must hand back at once
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test patient_wait_tests::rel03_a_root_commit_whose_cut_hands_back_is_retried ... FAILED
+[23:10:19.735][FUSE] commit: the chunk store stayed busy for 14.0 s (0 new tries); it gives up (Stalled) with the last error
+thread 'patient_wait_tests::rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit' (124316460) panicked at crates/slicefs/src/patient_wait_tests.rs:5084:5:
+assertion `left == right` failed: the commit asked for the exclusive gate: a busy pre-gate sync must end the try before the gate (Err(Busy { stall: Some(7s), source: None }) after 14s)
+  left: 1
+ right: 0
+test patient_wait_tests::rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit ... FAILED
+thread 'patient_wait_tests::commit_retry_ends_with_success_while_writers_keep_the_slots_busy' (124316456) panicked at crates/slicefs/src/patient_wait_tests.rs:5434:5:
+the commit met no busy store: the test did not run the case
+test patient_wait_tests::commit_retry_ends_with_success_while_writers_keep_the_slots_busy ... FAILED
+thread 'patient_wait_tests::rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits' (124316457) panicked at crates/slicefs/src/patient_wait_tests.rs:5172:5:
+assertion `left == right` failed: a read and a write of other files while the retry waits
+  left: ["in a retry pause: the reader is blocked behind the retry"]
+ right: []
+test patient_wait_tests::rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits ... FAILED
+rel03 rounds: the root commit got Ok(Committed { ref: "01a2beeb-460d-7ec2-9dd5-62ffe69009e9", commit: "1ef804950bcacd4724072c447b48bfd13518f7d44b8824a778a4d465602d824a7f", new: true, tag: None, existed: false }) at 277s; checks 1; failures ["one step after a gate wait of the commit: the reader is blocked behind the retry"]
+thread 'patient_wait_tests::rel03_root_commit_waits_outside_the_gate_while_the_store_makes_progress_and_succeeds' (124316459) panicked at crates/slicefs/src/patient_wait_tests.rs:5255:5:
+assertion `left == right` failed: reads and writes of other files while the commit waits
+  left: ["one step after a gate wait of the commit: the reader is blocked behind the retry"]
+ right: []
+test patient_wait_tests::rel03_root_commit_waits_outside_the_gate_while_the_store_makes_progress_and_succeeds ... FAILED
+failures:
+failures:
+    patient_wait_tests::commit_retry_ends_with_success_while_writers_keep_the_slots_busy
+    patient_wait_tests::rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits
+    patient_wait_tests::rel03_a_root_commit_whose_cut_hands_back_is_retried
+    patient_wait_tests::rel03_root_commit_waits_outside_the_gate_while_the_store_makes_progress_and_succeeds
+    patient_wait_tests::rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 910 filtered out; finished in 12.37s
+error: test failed, to rerun pass `-p slicefs --lib`

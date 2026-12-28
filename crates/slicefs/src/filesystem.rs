@@ -1477,6 +1477,10 @@ pub struct SliceFsFilesystem {
     rebase_count: AtomicU64,
     /// `Write` payload bytes the last commit logged again (for tests).
     last_relog_bytes: AtomicU64,
+    /// The time (ns of the clock of the mount) that the last commit of
+    /// `commit_timer` held the gate exclusively, also when its cut failed
+    /// (for tests).
+    last_gate_hold: AtomicU64,
     /// Run inside each rebase, after the new root is finished and before it
     /// is installed, with the cell unlocked unless the step holds it (for
     /// tests: online GC during a rebase, a parked rebase). A size change of
@@ -1664,6 +1668,7 @@ impl SliceFsFilesystem {
             final_step: AtomicUsize::new(FINAL_STEP),
             rebase_count: AtomicU64::new(0),
             last_relog_bytes: AtomicU64::new(0),
+            last_gate_hold: AtomicU64::new(0),
             rebase_hook: sync::Mutex::new(Rank::Short, None),
             read_hook: sync::Mutex::new(Rank::Short, None),
             read_bytes_hook: sync::Mutex::new(Rank::Short, None),
@@ -1790,6 +1795,19 @@ impl SliceFsFilesystem {
     /// Test hook: the `Write` payload bytes the last commit logged again.
     pub fn test_last_relog_bytes(&self) -> u64 {
         self.last_relog_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Note the exclusive gate hold of a commit of `commit_timer`.
+    pub(crate) fn note_gate_hold(&self, hold: Duration) {
+        self.last_gate_hold.store(u64::try_from(hold.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// Test hook: the time on the clock of the mount that the last commit of
+    /// `commit_timer` held the gate exclusively (each try of a retried
+    /// commit, also a try whose cut failed).
+    #[doc(hidden)]
+    pub fn test_last_gate_hold(&self) -> Duration {
+        Duration::from_nanos(self.last_gate_hold.load(Ordering::Relaxed))
     }
 
     /// Test hook: run `hook` inside each rebase, after the new root is
