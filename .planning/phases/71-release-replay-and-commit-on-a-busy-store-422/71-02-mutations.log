@@ -1,0 +1,257 @@
+# HEAD 11082ba224d409a46f681b8bc21ea381e31924be
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/mount.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# Mutation of plan 71-02 (reduced scope: the #842 fix of PR #860, commit b6539476). Applied in the working tree only, then restored with git checkout.
+# break: M22 crates/slicefs/src/patient_wait_tests.rs rig(): the store line goes back to the disk store
+#   - let mut store = storage_engine::Store::new(mem.clone(), mem.clone(), dir.path().join("scratch"));
+#   + let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+#   (the SlowBackend half of #860 stays in RAM)
+# 1. The guard test of the rig: cargo test -p slicefs --lib -- patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk
+
+running 1 test
+test patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk ... FAILED
+
+failures:
+
+---- patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk stdout ----
+
+thread 'patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk' panicked at crates/slicefs/src/patient_wait_tests.rs:1079:5:
+the commit wrote its packs to the RAM store of the rig
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 864 filtered out; finished in 0.42s
+
+RESULT M22: red
+# 2. The loop with M22: SC7_SKIP=rig_a_commit_writes_its_packs_to_ram_not_to_the_disk 71-sc7-loop.sh 30 6 (the module, 49 tests per run)
+RUN 1: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115393970) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+    no event: the commit waits for the gate (no new reader gets in)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    [t=1798443884.586][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 42.67s
+    
+RUN 2: ok
+RUN 3: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115394054) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+    no event: the commit waits for the gate (no new reader gets in)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    [t=1798443885.455][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 42.64s
+    
+RUN 4: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115394110) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+    no event: the commit waits for the gate (no new reader gets in)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    [t=1798443892.499][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 42.44s
+    
+RUN 5: ok
+RUN 6: ok
+RUN 7: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115404376) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+    no event: the commit waits for the gate (no new reader gets in)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    [t=1798443911.779][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 43.10s
+    
+RUN 8: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    [t=1798443911.687][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115404421) panicked at crates/slicefs/src/patient_wait_tests.rs:1123:5:
+    assertion `left == right` failed: the commit ran
+      left: Err(Timeout)
+     right: Ok(Ok(true))
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    [t=1798443928.049][commit-cut] finish_ms=0 commit=1e09c7f863373fc62207253f40bb51eb01e0382d76cf7291af5b57d51fe3181a86 parent=-
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 40.12s
+    
+RUN 9: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    [t=1798443906.557][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115404471) panicked at crates/slicefs/src/patient_wait_tests.rs:1123:5:
+    assertion `left == right` failed: the commit ran
+      left: Err(Timeout)
+     right: Ok(Ok(true))
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    [t=1798443926.831][commit-cut] finish_ms=0 commit=1e85abf76bef4ba8ffd508ef6c0fc6ae8895ca009d547093c6dd26c3c8d02ea64a parent=-
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 40.18s
+    
+RUN 10: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115404516) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+    no event: the commit waits for the gate (no new reader gets in)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 38.69s
+    
+RUN 11: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    [t=1798443912.749][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115404553) panicked at crates/slicefs/src/patient_wait_tests.rs:1123:5:
+    assertion `left == right` failed: the commit ran
+      left: Err(Timeout)
+     right: Ok(Ok(true))
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    [t=1798443925.592][commit-cut] finish_ms=0 commit=1ed255e4b405ed6368fdb08ea9b49c2b5b5abb7f36f2c025079282a48047015565 parent=-
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 40.82s
+    
+RUN 12: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115404590) panicked at crates/slicefs/src/patient_wait_tests.rs:60:13:
+    no event: the commit waits for the gate (no new reader gets in)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 38.25s
+    
+RUN 13: ok
+RUN 14: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    [t=1798443942.295][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115412471) panicked at crates/slicefs/src/patient_wait_tests.rs:1123:5:
+    assertion `left == right` failed: the commit ran
+      left: Err(Timeout)
+     right: Ok(Ok(true))
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 44.26s
+    
+RUN 15: ok
+RUN 16: ok
+RUN 17: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    [t=1798443950.319][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115413391) panicked at crates/slicefs/src/patient_wait_tests.rs:1123:5:
+    assertion `left == right` failed: the commit ran
+      left: Err(Timeout)
+     right: Ok(Ok(true))
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    [t=1798443972.923][commit-cut] finish_ms=0 commit=1e4bf953a03c1c9f56e253ec7912fdc7a7f97864bea870eabde64e3061725fb91b parent=-
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 37.06s
+    
+RUN 18: ok
+RUN 19: ok
+RUN 20: FAILED patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move 
+    failures:
+    
+    ---- patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move stdout ----
+    [t=1798443984.381][commit-cut] begin_ms=0 relog_bytes=0 relog_ms=0
+    
+    thread 'patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move' (115421797) panicked at crates/slicefs/src/patient_wait_tests.rs:1123:5:
+    assertion `left == right` failed: the commit ran
+      left: Err(Timeout)
+     right: Ok(Ok(true))
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    [t=1798444009.731][commit-cut] finish_ms=0 commit=1e1feecab37f9d4bac1e5fab2418325266e9e6d6e543160c2fcf3df756c6f239d2 parent=-
+    
+    
+    failures:
+        patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move
+    
+    test result: FAILED. 48 passed; 1 failed; 0 ignored; 0 measured; 816 filtered out; finished in 45.48s
+    
+RUN 21: ok
+RUN 22: ok
+RUN 23: ok
+RUN 24: ok
+RUN 25: ok
+RUN 26: ok
+RUN 27: ok
+RUN 28: ok
+RUN 29: ok
+RUN 30: ok
+SC7 runs=30 failed_runs=12 g839_failures=12 other_failures=0 load=71.24/54.35
+exit=1
+RESULT M22 loop: red (g839_failures=12 in 30 runs at 6 in parallel, load 71 to 54; with the fix: 0 in 120 runs, see 71-02-loop-proof.log)
+# restored: git checkout HEAD -- crates/slicefs/src/patient_wait_tests.rs; git status --porcelain -- crates prints nothing
