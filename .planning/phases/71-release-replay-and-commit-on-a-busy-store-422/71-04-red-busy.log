@@ -32,3 +32,77 @@ failures:
     store_busy_tests::a_hand_back_busy_error_has_no_stall_limit
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 92 filtered out; finished in 0.00s
 error: test failed, to rerun pass `-p chunk-store --lib`
+
+# task 2
+# HEAD a9b6ec2343dc3754820d44de898d5b288d479d62
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/lib.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/mount.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# the tests of task 2 run at the commit of task 1 (only the test files changed: store_busy_tests.rs, busy_map_tests.rs)
+# cargo test -p slicefs-cli --test store_busy_tests -- a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy an_object_sync_that_is_busy_gives_meta_error_busy a_commit_whose_content_sync_is_busy_gives_meta_error_busy an_xattr_put_on_a_busy_store_keeps_the_busy_type
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.13s
+     Running tests/store_busy_tests.rs (target/debug/deps/store_busy_tests-fd27e54056fcc8e5)
+running 4 tests
+test a_commit_whose_content_sync_is_busy_gives_meta_error_busy ... FAILED
+test an_object_sync_that_is_busy_gives_meta_error_busy ... FAILED
+test a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy ... FAILED
+test an_xattr_put_on_a_busy_store_keeps_the_busy_type ... FAILED
+failures:
+---- a_commit_whose_content_sync_is_busy_gives_meta_error_busy stdout ----
+content sync: took=10s res=Err(Corrupted("commit: content sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+thread 'a_commit_whose_content_sync_is_busy_gives_meta_error_busy' (114310840) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:691:9:
+the commit on a stalled store gave Err(Corrupted("commit: content sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- an_object_sync_that_is_busy_gives_meta_error_busy stdout ----
+---- a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy stdout ----
+node write: took=10s slot_waits=1 res=Err(Corrupted("commit: node write failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+thread 'a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy' (114310841) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:691:9:
+the commit on a stalled store gave Err(Corrupted("commit: node write failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+---- an_xattr_put_on_a_busy_store_keeps_the_busy_type stdout ----
+xattr spill: took=10s slot_waits=1 res=Err(Io(Custom { kind: Other, error: "chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)" }))
+thread 'an_xattr_put_on_a_busy_store_keeps_the_busy_type' (114310843) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:691:9:
+the xattr put on a stalled store gave Err(Io(Custom { kind: Other, error: "chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)" })): it must give MetaError::Busy
+failures:
+    a_commit_whose_content_sync_is_busy_gives_meta_error_busy
+    a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy
+    an_object_sync_that_is_busy_gives_meta_error_busy
+    an_xattr_put_on_a_busy_store_keeps_the_busy_type
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.31s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+# the first run of an_object_sync_that_is_busy_gives_meta_error_busy above had a rig fault (the raw page was a small object, so its put did not wait); the test was fixed and run again:
+# cargo test -p slicefs-cli --test store_busy_tests -- an_object_sync_that_is_busy_gives_meta_error_busy
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 9.05s
+     Running tests/store_busy_tests.rs (target/debug/deps/store_busy_tests-fd27e54056fcc8e5)
+running 1 test
+test an_object_sync_that_is_busy_gives_meta_error_busy ... FAILED
+failures:
+---- an_object_sync_that_is_busy_gives_meta_error_busy stdout ----
+a hot-path put: res=Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+a hot-path flush of a tree: res=Err(Corrupted("commit: object sync failed: I/O error: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+a put error kept in the node store: res=Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+thread 'an_object_sync_that_is_busy_gives_meta_error_busy' (114316080) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:842:5:
+a hot-path put on a stalled store gave Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+a hot-path flush of a tree on a stalled store gave Err(Corrupted("commit: object sync failed: I/O error: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+a put error kept in the node store on a stalled store gave Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    an_object_sync_that_is_busy_gives_meta_error_busy
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.82s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+# cargo test -p metadata --lib -- node_err_of_a_busy_store_error_is_busy tree_err_of_a_busy_store_error_is_busy
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.95s
+     Running unittests src/lib.rs (target/debug/deps/metadata-c544d03aaf264141)
+running 2 tests
+test busy_map_tests::node_err_of_a_busy_store_error_is_busy ... FAILED
+test busy_map_tests::tree_err_of_a_busy_store_error_is_busy ... FAILED
+failures:
+---- busy_map_tests::node_err_of_a_busy_store_error_is_busy stdout ----
+thread 'busy_map_tests::node_err_of_a_busy_store_error_is_busy' (114317664) panicked at crates/metadata/src/busy_map_tests.rs:61:51:
+a busy node error gave Io(Custom { kind: TimedOut, error: StoreWaitTimeout { msg: "no pack upload of the store ended for 10 s (the upload slots stay full)", limit: 10s, stall: true } })
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- busy_map_tests::tree_err_of_a_busy_store_error_is_busy stdout ----
+thread 'busy_map_tests::tree_err_of_a_busy_store_error_is_busy' (114317665) panicked at crates/metadata/src/busy_map_tests.rs:74:5:
+Io(Custom { kind: TimedOut, error: StoreWaitTimeout { msg: "the chunk store waited 10 s for a free upload slot of a pack", limit: 10s, stall: false } })
+failures:
+    busy_map_tests::node_err_of_a_busy_store_error_is_busy
+    busy_map_tests::tree_err_of_a_busy_store_error_is_busy
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 180 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p metadata --lib`

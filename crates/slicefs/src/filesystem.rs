@@ -334,8 +334,12 @@ fn note_store_busy(e: &(dyn std::error::Error + 'static)) {
 /// after a busy content put (#830). The caller installs no digest.
 fn manifest_err(e: MetaError) -> i32 {
     eprintln!("[{}][FUSE] manifest store error: {e}", ts());
-    if let MetaError::Io(e) = &e {
-        note_store_busy(e);
+    match &e {
+        // A busy page put (owner answer Q1 of Phase 71): the busy mark of
+        // this thread, so the caller that can wait tries again.
+        MetaError::Busy { .. } => chunk_store::mark_store_busy(),
+        MetaError::Io(e) => note_store_busy(e),
+        _ => {}
     }
     libc::EIO
 }

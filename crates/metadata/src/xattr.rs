@@ -156,7 +156,9 @@ impl TreeValue for XattrValue {
 /// Store `value` like file content (chunks and a manifest) and give its
 /// key. Run it with no store lock held.
 pub fn spill(cs: &ChunkStore, value: &[u8]) -> Result<ObjectKey, MetaError> {
-    let io = |e: chunk_store::Error| MetaError::Io(std::io::Error::other(e.to_string()));
+    // The error keeps its type: a busy store is `Busy`, any other error
+    // is `Io` with the store error as its source.
+    let io = |e: chunk_store::Error| crate::store_io::busy_or(e, |e| MetaError::Io(std::io::Error::other(e)));
     let mut w = FileWriter::new();
     w.write(cs, value).map_err(io)?;
     w.finish(cs).map(to_key).map_err(io)

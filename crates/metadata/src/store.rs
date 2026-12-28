@@ -278,6 +278,17 @@ fn lk<T>(v: T) -> sync::Mutex<T> {
 /// A sync run before a root is logged (see `DictMetadataStore::set_pre_root_sync`).
 pub type PreRootSync = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
+/// The error of a hot-path tree flush, as it is kept for the next commit
+/// (`begin_put_sync`). A busy store keeps its store error, so the commit
+/// gives `MetaError::Busy` (`busy_or`); any other error keeps its text, as
+/// before.
+fn kept_flush_error(e: MetaError) -> std::io::Error {
+    match e {
+        MetaError::Busy { source: Some(source), .. } => source,
+        e => std::io::Error::other(e.to_string()),
+    }
+}
+
 /// Why the write log cannot give back the requests since the last commit
 /// at the next mount (see [`DictMetadataStore::sync_for_replay`]).
 #[derive(Debug)]
@@ -456,6 +467,9 @@ impl DictMetadataStore {
         // hot-path put error does).
         let (empty, put_error) = match prolly::empty_root(&cs) {
             Ok(r) => (r, None),
+            // The store error itself (not the whole `prolly::Error`), so the
+            // commit that gets it back sees a busy store (`busy_or`).
+            Err(prolly::Error::Store(e)) => (chunk_store::ObjectId(ObjectKey::ZERO.0), Some(std::io::Error::other(e))),
             Err(e) => (chunk_store::ObjectId(ObjectKey::ZERO.0), Some(std::io::Error::other(e))),
         };
         // Use current process uid/gid so the mounting user can write to root.
@@ -1225,7 +1239,7 @@ impl DictMetadataStore {
                 Err(e) => {
                     let mut k = self.put_error.lock();
                     if k.is_none() {
-                        *k = Some(std::io::Error::other(e.to_string()));
+                        *k = Some(kept_flush_error(e));
                     }
                 }
             }
@@ -1407,7 +1421,7 @@ impl DictMetadataStore {
                 }
             }
         };
-        w.result().map_err(|e| MetaError::Corrupted(format!("commit: node write failed: {e}")))?;
+        w.result().map_err(|e| busy_or(e, |e| MetaError::Corrupted(format!("commit: node write failed: {e}"))))?;
         self.injected_fault(CommitFault::AfterCommitObject)?;
         self.injected_fault(CommitFault::BeforeSync)?;
 
@@ -1431,9 +1445,9 @@ impl DictMetadataStore {
         // a request since the last commit fails the commit too: hot-path puts
         // (kept in the store) and puts of other `StoreIo` users.
         self.begin_put_sync()
-            .map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
+            .map_err(|e| busy_or(e, |e| MetaError::Corrupted(format!("commit: object sync failed: {e}"))))?;
         lock_stats::lock(&self.io, Site::Io, &*self.clock).begin_commit_sync()
-            .map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
+            .map_err(|e| busy_or(e, |e| MetaError::Corrupted(format!("commit: object sync failed: {e}"))))?;
         cs.sync().map_err(|e| busy_or(e, |e| MetaError::Corrupted(format!("commit: object sync failed: {e}"))))?;
         let object_sync_ms = object_sync_started.elapsed().as_millis();
         self.injected_fault(CommitFault::BeforePreRootSync)?;
@@ -1441,7 +1455,7 @@ impl DictMetadataStore {
         let content_sync_started = std::time::Instant::now();
         let pre = self.pre_root_sync.lock().clone();
         if let Some(f) = pre {
-            f().map_err(|e| MetaError::Corrupted(format!("commit: content sync failed: {e}")))?;
+            f().map_err(|e| busy_or(e, |e| MetaError::Corrupted(format!("commit: content sync failed: {e}"))))?;
         }
         let content_sync_ms = content_sync_started.elapsed().as_millis();
 
@@ -1581,7 +1595,7 @@ impl DictMetadataStore {
     /// lock held (hash and put; the Phase B of a rebase step, D-02).
     ///
     /// A put error is returned as `MetaError::Io`, with the store error as
-    /// its source (so `chunk_store::is_store_busy` sees a busy store). It is
+    /// its source; a busy store gives `MetaError::Busy` (`busy_or`). It is
     /// not kept for the next commit: the caller gets no digest, so it
     /// installs nothing and keeps the file dirty. Before #830 the error was
     /// kept and the digest was `ObjectKey::ZERO`; the caller installed ZERO
@@ -1591,7 +1605,7 @@ impl DictMetadataStore {
         let mut w = self.writer();
         let digest = intern_manifest(&mut w, blocks);
         self.unsynced_puts.fetch_add(w.puts(), Ordering::Relaxed);
-        w.result()?;
+        w.result().map_err(|e| busy_or(e, MetaError::Io))?;
         Ok(digest)
     }
 

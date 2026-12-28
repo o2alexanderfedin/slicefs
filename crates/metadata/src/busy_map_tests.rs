@@ -51,3 +51,27 @@ fn busy_or_keeps_other_errors() {
         check(busy_or(busy, |_| panic!("a busy error took the old mapping")));
     }
 }
+
+/// `node_err` maps a busy store error to `MetaError::Busy` (before the old
+/// match takes the inner `io::Error` out of `chunk_store::Error::Io`, which
+/// `is_store_busy` does not know). Another I/O error stays `Io`.
+#[test]
+fn node_err_of_a_busy_store_error_is_busy() {
+    let e = node_err("node", &ObjectKey::ZERO, chunk_store::test_busy_error(LIMIT, true));
+    let MetaError::Busy { stall, .. } = &e else { panic!("a busy node error gave {e:?}") };
+    assert_eq!(*stall, Some(LIMIT));
+    assert!(chunk_store::is_store_busy(e.source().expect("the source")));
+    let e = node_err("node", &ObjectKey::ZERO, chunk_store::Error::Missing(chunk_store::ObjectId([7; chunk_store::ID_LEN])));
+    assert!(matches!(e, MetaError::Corrupted(_)), "{e:?}");
+}
+
+/// `tree_err` maps the store error inside `prolly::Error::Store` to
+/// `MetaError::Busy` when it is busy (a whole `prolly::Error` is never busy
+/// for `is_store_busy`).
+#[test]
+fn tree_err_of_a_busy_store_error_is_busy() {
+    let e = crate::pmap::tree_err("inode", prolly::Error::Store(chunk_store::test_busy_error(LIMIT, false)));
+    assert!(matches!(e, MetaError::Busy { stall: None, .. }), "{e:?}");
+    let e = crate::pmap::tree_err("inode", prolly::Error::Store(chunk_store::Error::Io(io::Error::other("disk gone"))));
+    assert!(matches!(e, MetaError::Io(_)), "{e:?}");
+}

@@ -141,10 +141,12 @@ where
 }
 
 pub fn node_err(what: &str, key: &ObjectKey, e: chunk_store::Error) -> MetaError {
-    match e {
+    // `busy_or` gets the whole store error: the inner `io::Error` of
+    // `Error::Io` is not busy for `is_store_busy`.
+    busy_or(e, |e| match e {
         chunk_store::Error::Io(io) => MetaError::Io(io),
         e => MetaError::Corrupted(format!("{what} {key:?}: {e}")),
-    }
+    })
 }
 
 /// Read-only node access on a shared chunk store, without the `StoreIo`
