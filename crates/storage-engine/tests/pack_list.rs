@@ -209,6 +209,9 @@ fn store(cfg: PackListCfg) -> (Store, Arc<MemShared>) {
 
 const SMALL: PackListCfg = PackListCfg { cut_one_in: 64, max_entries: 256 };
 
+// #854: reduce fixed per-page scratch work without increasing either memory bound.
+const LARGE_TRACER: PackListCfg = PackListCfg { cut_one_in: 1024, max_entries: SMALL.max_entries };
+
 /// `n` synthetic pack names (a counter, hashed), sorted. The packs are not
 /// written.
 fn names(s: &Store, n: u64, salt: u64) -> Vec<PackName> {
@@ -283,7 +286,7 @@ fn a_commit_names_more_than_453000_packs() {
     let counting = CountingStore::new(m.clone(), m);
     let mut s = Store::new(counting.clone(), counting.clone(), std::env::temp_dir());
     s.clock = ManualClock::new();
-    s.t.pack_list = SMALL;
+    s.t.pack_list = LARGE_TRACER;
     trace.step(1);
     trace.end_phase();
 
