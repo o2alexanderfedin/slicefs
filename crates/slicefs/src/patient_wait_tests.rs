@@ -3943,12 +3943,15 @@ fn sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress() {
 /// stall limit detaches nothing and parks its work: it replies `Ok` at the
 /// limit, with one item in the park that did not detach yet. The handle
 /// stays in the table and counts as a write handle, so no other release
-/// finalizes the cell, and its bytes stay in the dirty cell. After the hold
-/// ends, the item gets the gate, detaches the handle and stores the bytes;
-/// a new mount reads them back. Plan 71-05 had the one-try release here
-/// (EIO at the limit, the bytes stored by the unmount); Plan 71-06 parks
-/// the release (D-06), so the reply is `Ok` and the park holds the item.
-/// On the base the gate wait is a plain hold: no result at the stall limit.
+/// finalizes the cell, and its bytes stay in the dirty cell. Then the mount
+/// stops with the gate still held (the stop flag first, then the park
+/// close, as `destroy` does): the last attempt of the item meets the held
+/// gate and ends at once, so the handle stays. After the hold ends, the
+/// unmount (destroy) stores the bytes, and a new mount reads them back.
+/// Plan 71-05 had the one-try release here (EIO at the limit); Plan 71-06
+/// parks the release (D-06), so the reply is `Ok` and the park holds the
+/// item until the stop. On the base the gate wait is a plain hold: no
+/// result at the stall limit.
 #[test]
 fn sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte() {
     let m = slow_mount();
@@ -3972,28 +3975,25 @@ fn sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte() {
     m.manual.advance(limit);
     let got = rt::within(&rx);
     let after = (fs.handle(fh).is_some(), fs.test_cell_of(ino), fs.test_open_count(ino), park.len());
-    go.send(()).ok();
-    holder.join().expect("the holder of the gate ended");
     rt::until("the release thread ended", || waiter.is_finished());
     waiter.join().expect("the release thread ended with no panic");
-    m.manual.advance_until(STEP, LIMIT, || park.is_empty());
-    let detached = (fs.handle(fh).is_some(), fs.test_cell_of(ino), fs.test_open_count(ino));
-    let drained = park.close_and_drain(LIMIT);
+    fs.stop_flag().stop_own();
+    let drained = m.manual.drive(STEP, LIMIT, || park.close_and_drain(LIMIT));
+    let at_stop = (fs.handle(fh).is_some(), fs.test_cell_of(ino), fs.test_open_count(ino), park.len());
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
     drop(park);
     drop(fs);
     let committed = m.unmount(started);
     let content = m.read_back("gate.bin");
     let gave = got.map(|(r, at)| (matches!(r, EmptyResult::Ok), at - t0));
+    let kept = (true, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), 1);
     assert_eq!(gave, Ok((true, limit)), "no result at the stall limit: the release must park its work and reply Ok when its gate wait ends (it waited on the clock: {on_clock})");
-    assert_eq!(
-        after,
-        (true, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), 1, 1),
-        "the release detached nothing: the handle stays and counts as a write handle, and the park holds the item"
-    );
-    assert_eq!(detached, (false, None, 0), "the item got the gate, detached the handle once and stored the cell");
-    assert_eq!(drained, Ok(()), "the park drained");
+    assert_eq!(after, (kept.0, kept.1, kept.2, 1), "the release detached nothing: the handle stays and counts as a write handle, and the park holds the item");
+    assert_eq!(drained, Ok(()), "the park drained at the stop");
+    assert_eq!(at_stop, (kept.0, kept.1, kept.2, 0), "the last attempt at the stop met the held gate: the item ended and detached nothing");
     assert!(committed, "the unmount commits");
-    assert!(content == data, "the bytes of the open file are stored, and a new mount reads them back");
+    assert!(content == data, "the unmount stored the bytes of the open file, and a new mount reads them back");
 }
 
 /// A directory handle of the root of `fs` with a resume cursor: a file in
@@ -4530,4 +4530,43 @@ fn rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view() {
     assert_eq!(held_after, 0, "the release freed the slot of the inode in the view of its handle");
     assert_eq!(parked, 0, "nothing is parked");
     assert_eq!(drained, Ok(()), "the park drained");
+}
+
+/// D-06, D-28, T-71-11: a parked release that already detached its handle
+/// ends at a stop with no finalize. On a busy store (both upload slots
+/// wait, the open pack is full) the release parks its finalize. Then the
+/// mount stops (the stop flag first, then the park close, as `destroy`
+/// does): the item gets its last attempt, which meets the busy store, and
+/// ends. The dirty cell stays in the map with no write handle and no
+/// `Release` record. After the disk is free, the unmount (destroy) stores
+/// the cell, and a new mount reads the file back.
+#[test]
+fn rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh) = create_logged(&fs, "stopped.bin");
+    let data = seeded(78, CHUNK);
+    write_logged(&fs, fh, 0, &data);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r, _) = release_on(&m, &fs, &park, ino, fh, RELEASE_TIME);
+    let parked = (park.len(), fs.handle(fh).is_some(), fs.test_cell_of(ino));
+    fs.stop_flag().stop_own();
+    let drained = m.manual.drive(STEP, LIMIT, || park.close_and_drain(LIMIT));
+    let at_stop = (park.len(), fs.test_cell_of(ino), release_times(&fs, ino));
+    helpers.free();
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("stopped.bin");
+    let dirty = Some(crate::filesystem::CellView { write_handles: 0, dirty: true });
+    assert!(matches!(r, EmptyResult::Ok), "the release: {r:?}");
+    assert_eq!(parked, (1, false, dirty), "the release detached its handle and parked its finalize; the dirty cell stays");
+    assert_eq!(drained, Ok(()), "the park drained at the stop");
+    assert_eq!(at_stop, (0, dirty, Vec::new()), "the item ended at the stop with no finalize: the dirty cell stays, and no Release record");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "the unmount stored the dirty cell, and a new mount reads the file back");
 }

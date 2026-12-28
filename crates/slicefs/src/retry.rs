@@ -717,9 +717,11 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
                     let closed = st.closed;
                     let head = st.queues.get_mut(&ino).and_then(VecDeque::front_mut).expect("the running head");
                     let v = head.check();
-                    if head.endless && (closed || v == WaitVerdict::Stopped) {
-                        // The last attempt of an endless item at a close or
-                        // a stop: it ends, with no count.
+                    if head.endless && closed {
+                        // The last attempt of an endless item at a park
+                        // close: it ends, with no count. (A stop ends it in
+                        // the arm below, as any item: `Stopped` counts
+                        // nothing.)
                         st = give_up_head(s, st, ino, p);
                         continue;
                     }
