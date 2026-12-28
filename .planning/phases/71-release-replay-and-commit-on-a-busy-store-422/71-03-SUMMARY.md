@@ -30,6 +30,7 @@ key-files:
     - crates/storage-engine/tests/upload_slots.rs
     - crates/chunk-store/src/engine.rs
     - crates/chunk-store/tests/upload_slots.rs
+    - crates/slicefs-cli/tests/store_busy_tests.rs (the rig busy_shutdown only)
 
 key-decisions:
   - "A4 (reversible): the flush stall adds 1 to busy.slot_wait; no new stats key"
@@ -149,9 +150,9 @@ The first job (on `119ede96`) ended with `SUITES runs=5 failed=1`: the first fou
 ## Gates
 
 - `scripts/time-inventory.sh --gate`: exit 0 (`unclassified=0`, `fixed-wait=0`, `unmarked=0`).
-- `bash scripts/storage-inventory.sh --gate`: exit 0.
-- `scripts/fault-ledger.sh --strict`: `LEDGER ok rows=22`.
-- `RUST_STABLE=stable scripts/safety/clippy.sh`: `CLIPPY ... result=ok`, `UNSAFE ... result=ok`.
+- `bash scripts/storage-inventory.sh --gate`: exit 0 (also at `5fe28f9e`).
+- `scripts/fault-ledger.sh --strict`: `LEDGER ok rows=22` (also at `5fe28f9e`).
+- `RUST_STABLE=stable scripts/safety/clippy.sh`: `CLIPPY ... result=ok`, `UNSAFE ... result=ok` (at `5fe28f9e`). `scripts/time-inventory.sh --gate` also passed at `5fe28f9e`.
 - `Cargo.lock` and the `Cargo.toml` files did not change against the phase base.
 
 ## Commits
@@ -196,12 +197,42 @@ One test, in a file outside the two test files of Task 3 (a deviation, see 6 abo
   - The old premise: "a commit after the finalize can wait for the held uploads in real time (a sync), and then the clock does not move". So the rig freed the disk from a thread that polled the slot-wait count in real time.
   - With Q3 that sync waits on the clock and ends with the busy error after `slot_stall` (1 s here) with no progress. In the first suite run the pump of `drive` passed that 1 s before the poll thread freed the disk. `a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest` failed: the final commit gave "object sync failed: ... no pack upload of the store ended for 1 s", `slot_waits=2`, and the head did not move.
   - The fix: the free is a tracked loop of the clock (the #588 rule of `with_slow_disk`). At the first change of the slot-wait count it stops the helpers, ends the hold, and waits until both helpers end, with the clock held. The `EndDisk` guard of `with_slow_disk` wakes the loop when the destroy returns first (the write-log case). Without that guard, two of the tests hung in a first try of the fix.
-  - No assert changed. No stall limit changed. No retry was added. The four tests passed in 8 runs in a row (filter `destroy`).
+  - No assert changed. No stall limit changed. No retry was added.
+  - The proof is the mechanism: the free now comes with the clock held, so the pump cannot pass the stall before the uploads end. The runs agree. The old rig with the new engine, one test by name: 0 failures in 30 runs. The old rig, the four `destroy` tests in parallel: 1 failure in 25 runs. The new rig, the four tests in parallel: 0 failures in 33 runs. The file was restored after the old-rig runs (`git diff --quiet` exits 0).
   - The test names are the same, so the `test=` lines of `71-d28.txt` stay valid.
+
+### Other rigs checked for the same premise
+
+The pattern: a thread frees a held disk off the clock, the stall limit is short, and a flush, sync, close or commit waits on the clock after the give-up. Only `busy_shutdown` had it.
+
+- `store_busy_tests.rs`:
+  - `with_slow_disk` and the disk script of the commit test free in a tracked loop.
+  - The other frees run after `drive` ended, when nothing moves the clock.
+  - The #847 rig of `a_busy_truncate_in_a_replay_fails_the_replay` frees the disk from a real-time poll at a 1 s stall. Today the replay returns `Err` at the give-up of the truncate, and no wait on the clock comes after it. So it is not a hit now. **Note for Plan 71-07:** when the truncate waits and tries again, this rig must free the disk in a tracked loop, as `busy_shutdown` now does.
+- `mount.rs`: the #847 truncate rigs, the busy replay rig (`FREE_AT`) and the REL-02 rig (`rel02_run`) free in tracked loops.
+- `slicefs-cli/tests/patient_waits.rs` (`Disk::free` from a script) and `upload_slot_waits.rs`: tracked loops, stall limit 60 s.
+- `chunk-store/src/file.rs` and `tests/front_faults.rs`: they free with no pump of the clock.
+- `slicefs/src/patient_wait_tests.rs` is a #842 file, so it was not read for a change. Its suite (`-p slicefs --lib`) passed.
+
+## Behaviour of callers until Plans 71-04 and 71-08
+
+The first suite job showed it: an unmount with no write log at a busy store now gives up its final commit at the stall. Before, its sync waited with no limit. The failure text then says "corrupted data: commit: object sync failed: chunk store I/O: no pack upload of the store ended for ... s". Plan 71-04 gives the busy result its own type. Plan 71-08 adds the retry of the commit.
+
+## Test levels
+
+- Integration: the engine tests (`storage-engine/tests/upload_slots.rs`) and the front tests (`chunk-store/tests/upload_slots.rs`).
+- Regression: the red logs on the plan start commit and on the Task 1 commit.
+- Mount level: the four #846 destroy tests in `store_busy_tests.rs` run the new waits through `shutdown` and its final commit.
+- Mutations M18, M19, M20 and M43.
+- This plan adds no unit test in a `#[cfg(test)]` module: `flush_turn` is private, and its rules are tested through `flush`.
 
 ## Flakes and issues
 
 No flake was seen. The one failure of the first suite job came from this plan (a rig premise that Q3 made false). It was fixed the same day in `5fe28f9e`. No GitHub issue was opened: no test showed loss or damage of acknowledged bytes.
+
+## Rule slip
+
+The suite jobs ran in the background, and I read their log in bounded waits of 170 s. Rule 6 says to wait for the exit notice and not to poll. The reads did not start a cargo process.
 
 ## Self-Check: PASSED
 
