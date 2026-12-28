@@ -449,8 +449,14 @@ fn round(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) 
 /// maintenance against GC and other compactors. It does not advance the GC
 /// round, inspect pack tables, change live references, condemn or delete packs.
 pub fn compact_index(store: &Store) -> Result<store_index::IndexCompaction> {
+    compact_index_with(store, true)
+}
+
+/// The optional background pass never waits for a live collector. Only the
+/// explicit command or full GC waits out the normal remote-owner expiry.
+fn compact_index_with(store: &Store, wait: bool) -> Result<store_index::IndexCompaction> {
     let writer = Writer::open_bare(store)?;
-    let (mut gc, mut version) = match acquire(store, writer.id()) {
+    let (mut gc, mut version) = match acquire_with(store, writer.id(), wait, false) {
         Ok(owned) => owned,
         Err(e) => {
             let _ = writer.close();
@@ -487,10 +493,50 @@ pub fn compact_index(store: &Store) -> Result<store_index::IndexCompaction> {
     }
 }
 
+/// Opt-in index-only maintenance. One in-flight pass per process, no
+/// queued work, no writer locks, and no dependency of a commit on its
+/// outcome. A process shutdown may interrupt maintenance at any point.
+static INDEX_MAINTENANCE: AtomicBool = AtomicBool::new(false);
+static INDEX_MAINTENANCE_THRESHOLD: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+    std::env::var("SLICEFS_INDEX_COMPACT_AT").ok().and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 8).unwrap_or(0)
+});
+
+struct IndexMaintenance;
+impl Drop for IndexMaintenance {
+    fn drop(&mut self) {
+        INDEX_MAINTENANCE.store(false, Ordering::Release);
+    }
+}
+
+/// On open use the observed key count; after writes use a periodic check,
+/// including for a long-lived writer. No I/O is added to the default path.
+pub(crate) fn schedule_index_maintenance(store: &Store, observed: usize, writes: u64) {
+    let threshold = *INDEX_MAINTENANCE_THRESHOLD;
+    if threshold == 0 || !store.t.store_index
+        || (observed < threshold && (writes == 0 || !writes.is_multiple_of(threshold.min(64) as u64)))
+        || INDEX_MAINTENANCE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+    {
+        return;
+    }
+    let slot = IndexMaintenance;
+    let store = store.clone();
+    let _ = std::thread::Builder::new().name("slicefs-index-maintenance".into()).spawn(move || {
+        let _slot = slot;
+        let _ = compact_index_with(&store, false);
+    });
+}
+
 /// Step 1. Waits for a collector that shows no sign of life: for `expire`, or
 /// not at all when the lock file of its lease proves it dead (row 1). `me` is
 /// the lease of this collector.
 fn acquire(store: &Store, me: WriterId) -> Result<(Gc, Version)> {
+    acquire_with(store, me, true, true)
+}
+
+/// Maintenance keeps the entire interrupted GC state, including condemned
+/// packs and snapshots. Only a real new GC round resets those candidates.
+fn acquire_with(store: &Store, me: WriterId, wait: bool, full_round: bool) -> Result<(Gc, Version)> {
     let mut old = store.gc_state()?;
     if let Some((gc, version)) = &old
         && gc.owner != 0
@@ -498,6 +544,7 @@ fn acquire(store: &Store, me: WriterId) -> Result<(Gc, Version)> {
         let start = store.clock.now();
         let most = match owner_dead(store, gc.owner)? {
             true => Duration::ZERO,
+            false if !wait => return Err(Error::CollectorBusy),
             false => store.t.expire,
         };
         while store.clock.now() - start < most {
@@ -520,9 +567,9 @@ fn acquire(store: &Store, me: WriterId) -> Result<(Gc, Version)> {
         owner: me.0,
         seq: gc.seq + 1,
         round: gc.round,
-        condemned: Vec::new(),
+        condemned: if full_round { Vec::new() } else { gc.condemned },
         doomed: gc.doomed,
-        condemned_snaps: Vec::new(),
+        condemned_snaps: if full_round { Vec::new() } else { gc.condemned_snaps },
         doomed_snaps: gc.doomed_snaps,
         tombs: gc.tombs,
     };
@@ -2917,6 +2964,36 @@ mod tests {
     use crate::conformance::sim::{Fate, Sim};
     use crate::conformance::{TestRefs, blob};
     use crate::pack::{Origin, object_id};
+
+    #[test]
+    fn index_maintenance_preserves_gc_state_and_yields_to_a_live_owner() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let s = store(&sim.outside());
+        let pack = PackName { key: PackKey([3; PACK_KEY]), len: 2048 };
+        let snap = SnapName { key: PackKey([4; PACK_KEY]), len: 1024 };
+        let mut original = Gc::default();
+        original.round = 17;
+        original.condemned.push(pack);
+        original.condemned_snaps.push(snap);
+        swap_sure(&*s.values, Space::Gc, GC_KEY, None, &original.to_bytes()).unwrap();
+        // No manifest: an empty pass must retain the interrupted GC's exact
+        // exclusions and round, rather than acting as a new collector round.
+        compact_index_with(&s, false).unwrap();
+        let (after, v) = s.gc_state().unwrap().unwrap();
+        assert_eq!(after.owner, 0);
+        assert_eq!(after.round, original.round);
+        assert_eq!(after.condemned, original.condemned);
+        assert_eq!(after.condemned_snaps, original.condemned_snaps);
+        let w = Writer::open_bare(&s).unwrap();
+        let mut busy = after;
+        busy.owner = w.id().0;
+        busy.seq += 1;
+        let bytes = busy.to_bytes();
+        swap_sure(&*s.values, Space::Gc, GC_KEY, Some(&v), &bytes).unwrap();
+        assert!(matches!(compact_index_with(&s, false), Err(Error::CollectorBusy)));
+        assert_eq!(s.gc_state().unwrap().unwrap().0.to_bytes(), bytes);
+        w.close().unwrap();
+    }
 
     /// A collector that holds the state, as a round makes it.
     fn collector<'a>(s: &'a Store, o: &'a CollectOptions, stop: &'a AtomicBool) -> Collector<'a> {

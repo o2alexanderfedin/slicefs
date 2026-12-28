@@ -889,6 +889,14 @@ fn copied_deltas_keep_only_roots_and_cached_pages() {
     }
     assert_eq!(ix.delta_fetches(), 1);
     assert!(ix.delta_resident_bytes() < 4096, "retained metadata bytes {}", ix.delta_resident_bytes());
+    assert_eq!(ix.delta_filter_bytes(), 1024);
+    let before = ix.delta_filter_skips();
+    for k in 0..100 {
+        let id = s.object_id(format!("filter-negative {k}").as_bytes());
+        assert_eq!(ix.lookup(&id).unwrap(), Probe::Miss);
+    }
+    assert!(ix.delta_filter_skips() - before >= 80);
+    assert_eq!(ix.delta_fetches(), 1, "negative filters never add backend GETs");
 }
 
 /// Gets each of `ids` through `w` and gives the counts of the gets.

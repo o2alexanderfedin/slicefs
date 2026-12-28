@@ -858,6 +858,43 @@ struct Reads {
     delta_bytes: Arc<AtomicU64>,
 }
 
+/// A private in-memory filter for a small, locally copied delta. A
+/// negative answer is used only after walking all authenticated location
+/// pages successfully. It is never persisted and is not a pack proof.
+const DELTA_FILTER_WORDS: usize = 128;
+struct DeltaFilter(Box<[u64; DELTA_FILTER_WORDS]>);
+
+impl DeltaFilter {
+    fn positions(id: &ObjectId) -> [usize; 3] {
+        // Byte zero is the algorithm tag, not an independent hash byte.
+        let h = u64::from_le_bytes(id.0[1..9].try_into().unwrap());
+        let step = u64::from_le_bytes(id.0[9..17].try_into().unwrap()) | 1;
+        std::array::from_fn(|i| (h.wrapping_add(step.wrapping_mul(i as u64)) as usize) & (DELTA_FILTER_WORDS * 64 - 1))
+    }
+
+    fn insert(&mut self, id: &ObjectId) {
+        for bit in Self::positions(id) {
+            self.0[bit / 64] |= 1u64 << (bit % 64);
+        }
+    }
+
+    fn maybe(&self, id: &ObjectId) -> bool {
+        Self::positions(id).into_iter().all(|bit| self.0[bit / 64] & (1u64 << (bit % 64)) != 0)
+    }
+}
+
+struct DeltaFile {
+    file: SnapFile,
+    filter: Option<DeltaFilter>,
+}
+
+impl std::ops::Deref for DeltaFile {
+    type Target = SnapFile;
+    fn deref(&self) -> &SnapFile {
+        &self.file
+    }
+}
+
 /// An open store index: a manifest, and the runs that lookups opened.
 pub struct StoreIndex {
     store: Store,
@@ -888,7 +925,8 @@ pub struct StoreIndex {
     /// The delta objects that the open listed.
     delta_names: Vec<SnapName>,
     /// The deltas that read, newest first, after the first lookup.
-    deltas: Mutex<Option<Arc<[Arc<SnapFile>]>>>,
+    deltas: Mutex<Option<Arc<[Arc<DeltaFile>]>>>,
+    delta_filter_skips: AtomicU64,
     /// The lookups that waited for the fetch of another lookup.
     waits: Arc<AtomicU64>,
     /// Single flight of the opens of runs, by shard.
@@ -1328,6 +1366,7 @@ impl StoreIndex {
             run_lookups: AtomicU64::new(0),
             delta_names,
             deltas: Mutex::new(None),
+            delta_filter_skips: AtomicU64::new(0),
             run_opens: Flights::new(Arc::clone(&waits)),
             run_pages: Arc::new(Flights::new(Arc::clone(&waits))),
             filter_tails: Flights::new(Arc::clone(&waits)),
@@ -1345,6 +1384,16 @@ impl StoreIndex {
     /// for each delta, at the first lookup.
     pub fn delta_fetches(&self) -> u64 {
         self.reads.deltas.load(Ordering::Relaxed)
+    }
+
+    /// Local delta lookups skipped by completed negative filters.
+    pub fn delta_filter_skips(&self) -> u64 {
+        self.delta_filter_skips.load(Ordering::Relaxed)
+    }
+
+    /// The additional retained local delta filter bytes (not page caches).
+    pub fn delta_filter_bytes(&self) -> usize {
+        lock(&self.deltas).as_ref().map_or(0, |d| d.iter().filter(|f| f.filter.is_some()).count() * DELTA_FILTER_WORDS * 8)
     }
 
     /// The GETs of filter objects since the open: one ranged GET of the tail
@@ -1480,6 +1529,10 @@ impl StoreIndex {
         }
         let deltas = self.open_deltas()?;
         for delta in deltas.iter() {
+            if delta.filter.as_ref().is_some_and(|f| !f.maybe(id)) {
+                self.delta_filter_skips.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             match delta.reader.location(id) {
                 Ok(Some((key, len, loc))) => return Ok(Some(Probe::Found(PackName { key: PackKey(key.0), len }, loc))),
                 Ok(None) => {}
@@ -1497,7 +1550,7 @@ impl StoreIndex {
     /// first, then by the key: the numbers of one writer rise, and those of
     /// two writers do not say which is newer. An error of the backend is an
     /// error, and a later lookup tries again.
-    fn open_deltas(&self) -> Result<Arc<[Arc<SnapFile>]>> {
+    fn open_deltas(&self) -> Result<Arc<[Arc<DeltaFile>]>> {
         let mut state = lock(&self.deltas);
         if let Some(open) = &*state {
             return Ok(Arc::clone(open));
@@ -1584,14 +1637,14 @@ impl StoreIndex {
         }
         self.damaged.fetch_add(damaged, Ordering::Relaxed);
         open.sort_by(|a, b| b.0.num.cmp(&a.0.num).then(b.0.writer.cmp(&a.0.writer)).then(a.1.key.cmp(&b.1.key)));
-        let open: Arc<[Arc<SnapFile>]> = open.into_iter().map(|(_, _, f)| f).collect();
+        let open: Arc<[Arc<DeltaFile>]> = open.into_iter().map(|(_, _, f)| f).collect();
         *state = Some(Arc::clone(&open));
         Ok(open)
     }
 
     /// Opens one delta: a copy at its reserved offset in the shared scratch
     /// file, or ranged reads of a long one or one whose local copy fails.
-    fn open_delta(&self, scratch: &Arc<TempScratch>, at: Option<u64>, name: SnapName, cache: usize) -> Result<SnapFile> {
+    fn open_delta(&self, scratch: &Arc<TempScratch>, at: Option<u64>, name: SnapName, cache: usize) -> Result<DeltaFile> {
         let copied = self.copy_delta(scratch, at, name)?;
         let read: SnapRead = match copied {
             Some(base) => {
@@ -1605,7 +1658,18 @@ impl StoreIndex {
         } else {
             SnapshotReader::open_with(read, name.len, self.store.hasher, FIRST_READ)?
         };
-        Ok(SnapFile { reader: reader.with_cache(cache) })
+        // Bound extra filter storage to 1 MiB per handle; never scan a remote
+        // ranged delta to build a filter. A failed local walk disables only
+        // this accelerator and retains normal lookup/error handling.
+        let filter = if copied.is_some() && name.len <= 64 << 10
+            && self.delta_names.len() <= 1024 && reader.role() == ROLE_INDEX_RUN
+        {
+            let mut f = DeltaFilter(Box::new([0; DELTA_FILTER_WORDS]));
+            reader.each_location(|id, _| f.insert(id)).ok().map(|()| f)
+        } else {
+            None
+        };
+        Ok(DeltaFile { file: SnapFile { reader: reader.with_cache(cache) }, filter })
     }
 
     /// Copies the delta `name` whole (one GET) at its disjoint reserved
@@ -1659,7 +1723,7 @@ impl StoreIndex {
     }
 
     /// Drops a delta that gave damage at a lookup, and counts it.
-    fn drop_delta(&self, delta: &Arc<SnapFile>) {
+    fn drop_delta(&self, delta: &Arc<DeltaFile>) {
         let mut state = lock(&self.deltas);
         if let Some(open) = &*state
             && open.iter().any(|d| Arc::ptr_eq(d, delta))

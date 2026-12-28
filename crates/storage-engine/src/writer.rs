@@ -1017,6 +1017,7 @@ impl Writer {
             Opened::TooManyDeltas => {
                 self.core.delta_on.store(true, Ordering::Relaxed);
                 self.index_full_opens.fetch_add(1, Ordering::Relaxed);
+                crate::collect::schedule_index_maintenance(&self.store, usize::MAX, 0);
                 return self.refresh();
             }
             Opened::Index(index) => *index,
@@ -1028,8 +1029,10 @@ impl Writer {
         if let Some((gc, _)) = self.store.gc_state()? {
             self.state().see(&gc);
         }
+        let deltas = index.deltas();
         *lock(&self.sindex) = Some(Arc::new(index));
         self.lazy.store(true, Ordering::Relaxed);
+        crate::collect::schedule_index_maintenance(&self.store, deltas, 0);
         Ok(())
     }
 
@@ -1884,7 +1887,8 @@ impl Writer {
         self.release_origins(&origin);
         match done {
             Ok(Some(_)) => {
-                self.delta_writes.fetch_add(1, Ordering::Relaxed);
+                let writes = self.delta_writes.fetch_add(1, Ordering::Relaxed) + 1;
+                crate::collect::schedule_index_maintenance(&self.store, 0, writes);
             }
             Ok(None) => {}
             Err(_) => {

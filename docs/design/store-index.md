@@ -379,8 +379,17 @@ heartbeats on long operations. The merge is externally sorted, not a scan
 of all repository packs. Inputs too large for the bound and stores without
 a readable base are left to full GC. This is one maintenance primitive, not
 a guarantee that an arbitrarily large delta backlog will always stay below
-the branch-open cap. Operators must schedule passes at an adequate rate;
-automatic maintenance, lazy filtered delta pages and a scalable base
+the branch-open cap. Operators must schedule passes at an adequate rate. To opt in to
+best-effort automatic passes, set `SLICEFS_INDEX_COMPACT_AT=64` (or another
+threshold of at least eight keys). A branch open with at least that many
+keys or above the open cap, and every min(threshold, 64) successful delta
+writes of a long-lived writer, can start one background pass. At most one
+pass runs per process; contention never waits for a live collector, and
+the foreground open or commit does not depend on the maintenance outcome.
+An interrupted GC's condemned and doomed sets and its round are preserved.
+A full GC or manual maintenance command can recover a remote owner after
+the normal expiry interval. The switch is off by default to avoid changing
+existing request budgets; lazy filtered delta pages and a scalable base
 manifest remain follow-up work.
 
 The first lookup now opens the listed deltas with up to `Tuning::parallel`
@@ -424,4 +433,10 @@ additional calls. The actual per-hit lease protection and pack-table check
 stay in place; misses are sorted back into the original stream order before
 compression and acceptance. This is the bounded first step of the sorted
 read batch proposal in #715; it does not yet coalesce neighbor page ranges
-or parallelize the lookups of distinct shards.
+or parallelize the pack-table validation itself. When the adaptive task
+pool is enabled, a window of at most four index probes shares the existing
+process-wide READ admission limit; the coordinator consumes the results,
+rechecks lease/GC exclusions, and authenticates pack membership through
+the table as before. A lost run triggers the ordinary manifest-refresh
+path, and a changed index handle makes speculative results advisory misses
+that are looked up again.
