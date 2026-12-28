@@ -6,7 +6,7 @@ name: Storage S3
 # test keys of a local container.
 on:
   push:
-    branches: [main]
+    branches: [validation/index-compat-488edfbe]
   workflow_dispatch:
 
 permissions:
@@ -26,6 +26,9 @@ jobs:
         server: [versitygw, rustfs]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 488edfbe7c4f8a28d5b1404164bf0e894cec2bf3
+          persist-credentials: false
 
       # One entry for both servers (the same build) and for each state of the
       # dependencies. Only a run on develop or main saves.
@@ -84,6 +87,9 @@ jobs:
       BOOST_TAR_SHA256: fda716c965911f8609aa52764c940469020e30ceeb79311ddf65f8c69d67ff71
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 488edfbe7c4f8a28d5b1404164bf0e894cec2bf3
+          persist-credentials: false
 
       # One entry for both servers (the same build) and for each state of the
       # dependencies, not for each commit. Only a run on develop or main saves.
