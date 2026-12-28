@@ -1677,10 +1677,10 @@ impl Writer {
     /// [`State::hit`] (#719: a known bad copy that the index names gives no
     /// hit to a put).
     fn map_hit(&self, id: &ObjectId, any: bool) -> Result<bool> {
-        let Some(pack) = self.locate(id)? else {
+        let Some((pack, hint)) = self.locate(id)? else {
             return Ok(false);
         };
-        match self.load_pack(pack)? {
+        match self.load_pack_hint(pack, hint)? {
             Loaded::No => Ok(false),
             _ => self.state().hit(id, any),
         }
@@ -1694,7 +1694,7 @@ impl Writer {
     /// Lock rule: it runs with no lock of this writer held, so the sibling
     /// lookup never holds the own state lock while it takes the state lock of
     /// another writer.
-    fn locate(&self, id: &ObjectId) -> Result<Option<PackName>> {
+    fn locate(&self, id: &ObjectId) -> Result<Option<(PackName, Option<Loc>)>> {
         let found = match self.map.as_ref().and_then(|m| m.find(id)) {
             Some(pack) => Some(pack),
             // D-9: the base snapshots have objects of every size.
@@ -1704,15 +1704,15 @@ impl Writer {
             },
         };
         if let Some(pack) = found {
-            return Ok(Some(pack));
+            return Ok(Some((pack, None)));
         }
-        if let Some(pack) = self.index_find(id)? {
-            return Ok(Some(pack));
+        if let Some((pack, loc)) = self.index_find(id)? {
+            return Ok(Some((pack, Some(loc))));
         }
         // MULTI-01: a durable pack of another writer of this store in this
         // process. The caller holds no state lock here, and the lookup takes
         // the state lock of one other writer at a time (see [`Siblings`]).
-        Ok(self.sibling.as_ref().and_then(|m| m.set.find(&self.core, id)))
+        Ok(self.sibling.as_ref().and_then(|m| m.set.find(&self.core, id)).map(|pack| (pack, None)))
     }
 
     /// The pack that the store index names for the object. A run that is gone
@@ -1720,12 +1720,12 @@ impl Writer {
     /// are then listed again one time: a newer manifest (a round after the
     /// open) replaces the handle, and the lookup is made again on it. With no
     /// newer manifest the answer is a miss.
-    fn index_find(&self, id: &ObjectId) -> Result<Option<PackName>> {
+    fn index_find(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
         let Some(index) = lock(&self.sindex).clone() else {
             return Ok(None);
         };
         match index.lookup(id)? {
-            Probe::Found(pack, _) => Ok(Some(pack)),
+            Probe::Found(pack, loc) => Ok(Some((pack, loc))),
             Probe::Miss => Ok(None),
             Probe::Lost => {
                 self.index_lost.fetch_add(1, Ordering::Relaxed);
@@ -1736,7 +1736,7 @@ impl Writer {
                     return Ok(None);
                 };
                 match index.lookup(id)? {
-                    Probe::Found(pack, _) => Ok(Some(pack)),
+                    Probe::Found(pack, loc) => Ok(Some((pack, loc))),
                     Probe::Miss => Ok(None),
                     Probe::Lost => {
                         self.index_lost.fetch_add(1, Ordering::Relaxed);
@@ -1839,6 +1839,10 @@ impl Writer {
     /// entry unless this writer noted it, and a pack that is gone or damaged
     /// gives none either.
     fn load_pack(&self, pack: PackName) -> Result<Loaded> {
+        self.load_pack_hint(pack, None)
+    }
+
+    fn load_pack_hint(&self, pack: PackName, hint: Option<Loc>) -> Result<Loaded> {
         {
             let st = self.state();
             match st.mapped.get(&pack) {
@@ -1849,7 +1853,10 @@ impl Writer {
                 None => {}
             }
         }
-        let table = match self.store.table(pack) {
+        // Only use the short range when the advisory location would fill
+        // a one-entry pack. The table itself remains the proof of a hit.
+        let one = hint.is_some_and(|loc| loc.off == 0 && u64::from(loc.stored) + (pack::ENTRY + pack::TAIL) as u64 == pack.len);
+        let table = match self.store.table_hint(pack, one) {
             Ok(t) => t,
             // A pack that does not read gives no hits, as in a refresh.
             Err(Error::Store(e)) if e.kind == ErrorKind::Corrupt => None,
@@ -1905,8 +1912,8 @@ impl Writer {
     /// The place of an object through the store index: the pack that it names,
     /// and the table of that pack.
     fn via_index(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
-        if let Some(pack) = self.index_find(id)?
-            && !matches!(self.load_pack(pack)?, Loaded::No)
+        if let Some((pack, loc)) = self.index_find(id)?
+            && !matches!(self.load_pack_hint(pack, Some(loc))?, Loaded::No)
         {
             return self.local_place(id);
         }

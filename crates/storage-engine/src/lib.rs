@@ -47,7 +47,7 @@ pub use buffers::{Buffers, BUFFER_CLASSES, DEFAULT_BUFFER_BYTES};
 pub use busy::{BusyCounters, BusySnapshot};
 pub use stall::{HandBack, Stall, StallVerdict, StopFlag, progress_at};
 pub use codecs::{CodecStats, Codecs, DEFAULT_CODECS};
-pub use collect::{CollectOptions, Collected, IndexBuild, collect, collect_until};
+pub use collect::{CollectOptions, Collected, IndexBuild, collect, collect_until, compact_index};
 pub use dedup::DedupMap;
 pub use error::{Error, Result};
 pub use fetch::Fetched;

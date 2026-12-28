@@ -444,6 +444,49 @@ fn round(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) 
     }
 }
 
+/// Compact one bounded size-tier of store-index deltas, independently of a
+/// full garbage-collection round. The same collector ownership serializes this
+/// maintenance against GC and other compactors. It does not advance the GC
+/// round, inspect pack tables, change live references, condemn or delete packs.
+pub fn compact_index(store: &Store) -> Result<store_index::IndexCompaction> {
+    let writer = Writer::open_bare(store)?;
+    let (mut gc, mut version) = match acquire(store, writer.id()) {
+        Ok(owned) => owned,
+        Err(e) => {
+            let _ = writer.close();
+            return Err(e);
+        }
+    };
+    let origins = writer.take_origins(1);
+    let mut beaten = store.clock.now();
+    let done = store_index::compact_deltas(store, origins[0], &mut |force| {
+        if force || store.clock.now() - beaten >= store.t.renew {
+            gc.seq += 1;
+            version = match swap_sure(&*store.values, Space::Gc, GC_KEY, Some(&version), &gc.to_bytes()) {
+                Ok(v) => v,
+                Err(e) if e.kind == ErrorKind::CasConflict => return Err(Error::CollectorBusy),
+                Err(e) => return Err(e.into()),
+            };
+            beaten = store.clock.now();
+            writer.renew()?;
+        }
+        Ok(())
+    });
+    writer.release_origins(&origins);
+    // Release ownership even on a failed merge. A lost/ambiguous CAS cannot
+    // overwrite the next owner's state; normal GC can take over a crash.
+    gc.owner = 0;
+    gc.seq += 1;
+    let freed = swap_sure(&*store.values, Space::Gc, GC_KEY, Some(&version), &gc.to_bytes());
+    let closed = writer.close();
+    let result = done?;
+    freed?;
+    match closed {
+        Ok(()) | Err(Error::LeaseLost) => Ok(result),
+        Err(e) => Err(e),
+    }
+}
+
 /// Step 1. Waits for a collector that shows no sign of life: for `expire`, or
 /// not at all when the lock file of its lease proves it dead (row 1). `me` is
 /// the lease of this collector.

@@ -199,6 +199,16 @@ pub fn run_gc(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService 
     gc_with(app, store_path, opts, &mut |line| println!("{line}"))
 }
 
+/// Run delta-only index maintenance using the same checked store open as
+/// GC. Deliberately do not run expiry, pack listing, or a collector round.
+pub fn compact_index(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path) -> Result<storage_engine::store_index::IndexCompaction, Box<dyn std::error::Error>> {
+    crate::content::require_store(app, store_path)?;
+    crate::header::check(app, store_path, crate::header::Want::Write)?;
+    crate::header::refuse_beside_readers(app, store_path)?;
+    let store = crate::open::collector_store(app, store_path)?;
+    Ok(storage_engine::compact_index(&store)?)
+}
+
 /// [`run_gc`], and return the lines that it prints.
 ///
 /// # Errors

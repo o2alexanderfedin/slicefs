@@ -756,6 +756,70 @@ fn deltas_share_one_open_file() {
     }
 }
 
+/// #729: a bounded maintenance step reduces the delta fan-out without
+/// a pack scan. A reader that listed the old keys still reads their objects,
+/// and a concurrent writer's new delta is not removed.
+#[test]
+fn compact_index_reduces_fanout_and_keeps_concurrent_delta() {
+    let _dog = watchdog("compact_index_reduces_fanout_and_keeps_concurrent_delta", LIMIT);
+    let s = mem_store(Tuning::default());
+    let entries = synthetic_index(&s, 0, 10, 10, 1).unwrap();
+    let ids = absent(&s, 17);
+    let pack = entries[0].1;
+    let loc = Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 };
+    for (k, id) in ids[..16].iter().enumerate() {
+        write_delta(&s, storage_engine::Origin { writer: WriterId(4), num: k as u64 }, [(*id, pack, loc)]).unwrap();
+    }
+    let before = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    assert_eq!(before.deltas(), 16);
+    let old = delta_keys(&s);
+    let concurrent = s.clone();
+    let new_id = ids[16];
+    let mut once = true;
+    let with_hook = faulty(&s, 0, Some(Box::new(move || {
+        if once {
+            once = false;
+            write_delta(&concurrent, storage_engine::Origin { writer: WriterId(9), num: 1 }, [(new_id, pack, loc)]).unwrap();
+        }
+    })));
+    let report = storage_engine::compact_index(&with_hook).unwrap();
+    assert_eq!(report.merged, 16);
+    assert!(report.input_bytes > 0 && report.output_bytes > 0);
+    let after = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    assert_eq!(after.deltas(), 2);
+    assert!(old.is_disjoint(&delta_keys(&s)));
+    for id in &ids[..16] {
+        assert!(matches!(before.lookup(id).unwrap(), Probe::Found(p, _) if p == pack));
+    }
+    for id in &ids {
+        assert!(matches!(after.lookup(id).unwrap(), Probe::Found(p, _) if p == pack));
+    }
+    assert_eq!(after.delta_fetches(), 2);
+    assert_eq!(storage_engine::compact_index(&s).unwrap().merged, 0);
+}
+
+/// A failed replacement key publication must not remove any source key.
+#[test]
+fn compact_index_publication_failure_leaves_all_inputs() {
+    let _dog = watchdog("compact_index_publication_failure_leaves_all_inputs", LIMIT);
+    let s = mem_store(Tuning::default());
+    let entries = synthetic_index(&s, 0, 10, 10, 1).unwrap();
+    let ids = absent(&s, 16);
+    let pack = entries[0].1;
+    let loc = Loc { pack: 0, off: 0, stored: 10, raw: 10, kind: 0 };
+    for (k, id) in ids.iter().enumerate() {
+        write_delta(&s, storage_engine::Origin { writer: WriterId(4), num: k as u64 }, [(*id, pack, loc)]).unwrap();
+    }
+    let before = delta_keys(&s);
+    assert!(storage_engine::compact_index(&faulty(&s, 1, None)).is_err());
+    assert_eq!(delta_keys(&s), before);
+    let ix = StoreIndex::open(&s, IndexCfg::of(&s.t)).unwrap().unwrap();
+    for id in &ids {
+        assert!(matches!(ix.lookup(id).unwrap(), Probe::Found(p, _) if p == pack));
+    }
+    assert_eq!(storage_engine::compact_index(&s).unwrap().merged, 16);
+}
+
 /// Gets each of `ids` through `w` and gives the counts of the gets.
 fn get_all(p: &Packed, w: &Writer, ids: &[ObjectId]) -> Counts {
     p.counting.count(|| {

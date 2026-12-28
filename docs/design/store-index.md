@@ -101,7 +101,7 @@ The value: byte 0 is the version (1). Byte 1 is `bits` (at most 16). Then come `
 
 **Lookup.** The order is: the local index of the writer, then the deltas (the highest origin number first), then the run of the shard of the id.
 
-- The first lookup reads each listed delta whole, one GET each.
+- The first lookup reads each listed small delta whole, one GET each, with bounded parallelism; large deltas are read by ranges.
 - For the base, the filter page of the id says "no" with no read of the run. The first lookup in a shard reads the filter tail (68 bytes, 1 ranged GET), then the 4 KiB page of the id (1 ranged GET). Pages stay on the local disk.
 - On "maybe", the run opens with one ranged read of its tail and roots (a run of 64 KiB or less is whole in this read). A lookup then reads one 16 KiB page of locations and one page of the dictionary.
 - Lookups that need the same page share one GET.
@@ -342,3 +342,62 @@ A `rehash` of v2.6.0 without `--branch` stops with "no committed state found on 
 - [write-log.md](write-log.md) has the write log and its replay.
 - [roots.md](../user/roots.md) has the `store index:` line of `slicefs gc`.
 - Follow-up issues: #714 (a two-level manifest), #715 (a tree index and batched lookups), #717 (merged data reads), #729 (a merge of deltas with no full GC, and the RAM of each delta), #730 (a check by the object hash in place of the table read, and a scrub check of index objects).
+
+### Bounded delta maintenance (issue #729)
+
+`slicefs gc --index-only STORE` (or `storage_engine::compact_index`) runs one
+bounded, delta-only maintenance pass. It takes the same ownership CAS and
+writer lease as the full collector but does not run expiry, advance the GC
+round, list packs, inspect pack tables, or doom/delete packs. Run it between
+full GC rounds; it does not replace garbage collection or the coverage check
+for old writers.
+
+The pass examines up to 1,000 delta keys, picks 8–16 approximately equal-sized
+runs from a single power-of-two size tier (total serialized input at most
+64 MiB), reads their checked location and dictionary pages, and externally
+sorts the entries using the existing delta log. Like a commit delta, the
+replacement records one candidate per ID. No candidate is a proof of data:
+writers still check the actual pack table and the lease / GC exclusion rules,
+and a required read miss still refreshes. The replacement is a normal
+format-11 index run and a normal create-once `d-` key, not a new manifest
+version. After publishing the replacement durably and fencing collector
+ownership again, the maintainer removes only the input keys that it read.
+It leaves the input run objects for GC, including for readers that listed
+their keys before maintenance. A failed source read or replacement
+publication removes no input key; a crash after publication can leave both
+old and new keys and is harmless. Concurrent writers' keys are not selected
+for removal after the initial list. An old writer can still create an
+unindexed pack; full GC remains the repair path.
+
+One successful pass replaces K keys with one (K−1 fewer), where 8 ≤ K ≤ 16.
+It needs one bounded LIST, O(K) input reads (one GET per whole small run,
+additional range reads for longer ones), one replacement snapshot PUT and
+one key PUT, K key deletes, and O(1) lease/ownership requests, with additional
+heartbeats on long operations. The merge is externally sorted, not a scan
+of all repository packs. Inputs too large for the bound and stores without
+a readable base are left to full GC. This is one maintenance primitive, not
+a guarantee that an arbitrarily large delta backlog will always stay below
+the branch-open cap. Operators must schedule passes at an adequate rate;
+automatic maintenance, lazy filtered delta pages and a scalable base
+manifest remain follow-up work.
+
+The first lookup now opens the listed deltas with up to `Tuning::parallel`
+concurrent reads. A single unnamed scratch file is reserved before the reads;
+workers write non-overlapping offsets. The read count remains D GETs for D
+small deltas, but the idealized added-RTT contribution falls from D×RTT
+to ceil(D/parallel)×RTT: at D=640, parallel=16, RTT=40 ms that is 25.6 s vs
+1.6 s, excluding transfer, retries, scheduling, page processing and all
+other work. These are projections, not measured mount results.
+
+### Single-entry validation range (issue #730)
+
+An index hit now retains the location hint. If the candidate's offset is
+zero and its stored length plus the entry and tail equals the pack length,
+the first table range is exactly 102 bytes instead of up to 64 KiB.
+The table hash, count, origin and bounds are still verified; a wrong hint
+reads the actual table with a second range. No payload is accepted on the
+strength of the index. For a valid one-entry pack this remains one request
+and saves up to 65,434 transferred bytes (99.84% of the old 64 KiB range).
+This is a byte-volume optimization, not an RTT reduction. It does not
+introduce payload hashing on the dedup path or batched validation of many
+different packs.

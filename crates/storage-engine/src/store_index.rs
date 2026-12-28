@@ -952,6 +952,118 @@ fn write_delta_from(store: &Store, origin: Origin, entries: impl IntoIterator<It
     }
 }
 
+/// Maximum inputs and total serialized input bytes of one maintenance pass.
+/// Small deltas are merged in size tiers instead of rewriting a large run
+/// for each small commit.
+const COMPACT_FAN_IN: usize = 16;
+const COMPACT_MIN: usize = 8;
+const COMPACT_BYTES: u64 = 64 << 20;
+
+/// The result of one bounded delta-only maintenance pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexCompaction {
+    /// Delta keys removed after the replacement was published.
+    pub merged: usize,
+    /// Input object bytes (not actual transfer).
+    pub input_bytes: u64,
+    /// Serialized bytes of the replacement run.
+    pub output_bytes: u64,
+}
+
+/// Select one similarly sized group from a bounded list. Oversized inputs
+/// are left for a normal collector rebuild. No pack table is read.
+fn compact_group(names: impl IntoIterator<Item = SnapName>) -> Vec<SnapName> {
+    let mut tiers: std::collections::BTreeMap<u32, Vec<SnapName>> = std::collections::BTreeMap::new();
+    for name in names {
+        if name.len == 0 || name.len > COMPACT_BYTES / COMPACT_MIN as u64 {
+            continue;
+        }
+        let group = tiers.entry(name.len.ilog2()).or_default();
+        if group.len() < COMPACT_FAN_IN {
+            group.push(name);
+        }
+    }
+    for (_, mut group) in tiers {
+        group.sort_by_key(|n| n.len);
+        let mut bytes = 0u64;
+        group.retain(|n| {
+            if bytes + n.len > COMPACT_BYTES {
+                false
+            } else {
+                bytes += n.len;
+                true
+            }
+        });
+        if group.len() >= COMPACT_MIN {
+            return group;
+        }
+    }
+    Vec::new()
+}
+
+/// Merges one batch with the collector ownership held by the caller.
+/// Publication is create-once and precedes all input key removals. Old
+/// snapshot objects are deliberately left for GC: an open handle may
+/// still have listed them. Any input error leaves all source keys intact.
+pub(crate) fn compact_deltas(store: &Store, origin: Origin, beat: &mut dyn FnMut(bool) -> Result<()>) -> Result<IndexCompaction> {
+    if newest(store)?.is_none() {
+        return Ok(IndexCompaction::default());
+    }
+    let page = store.again(|| store.values.list(Space::Index, DELTA_PREFIX, None, DELTA_LIST))?;
+    let group = compact_group(page.into_iter().filter_map(|(key, _)| parse_delta_key(&key)));
+    if group.is_empty() {
+        return Ok(IndexCompaction::default());
+    }
+    let mut log = DeltaLog::default();
+    for &name in &group {
+        beat(false)?;
+        let f = SnapFile::open_with(store, name, RUN_PAGE_BYTES * 4, None)?;
+        if f.reader.role() != ROLE_INDEX_RUN {
+            return Err(corrupt("a delta key does not name a run"));
+        }
+        // Read only index pages. Errors in either the location or dictionary
+        // pages abort the entire batch; never publish a truncated merge.
+        let mut result = Ok(());
+        let mut entries = 0usize;
+        f.reader.each_location(|id, loc| {
+            if result.is_err() {
+                return;
+            }
+            result = (|| -> Result<()> {
+                if entries.is_multiple_of(1024) {
+                    beat(false)?;
+                }
+                entries += 1;
+                let (key, len) = f.reader.pack(loc.pack as u32)?;
+                let pack = PackName { key: PackKey(key.0), len };
+                log.add(store, pack, &[(*id, *loc)]);
+                Ok(())
+            })();
+        })?;
+        result?;
+        if entries == 0 {
+            return Err(corrupt("an empty index delta"));
+        }
+    }
+    beat(true)?;
+    let Some(replacement) = log.write(store, origin)? else {
+        return Err(corrupt("the compacted index delta is empty"));
+    };
+    // Fence again after publication. If the collector took over while the
+    // sort or upload was running, the replacement is merely an extra hint;
+    // the input keys are not removed by this process.
+    beat(true)?;
+    for name in &group {
+        beat(false)?;
+        store.again(|| store.values.remove(Space::Index, &delta_key(*name)))?;
+    }
+    Ok(IndexCompaction {
+        merged: group.len(),
+        input_bytes: group.iter().map(|n| n.len).sum(),
+        output_bytes: replacement.len,
+    })
+}
+
 /// The bytes of a record of a [`DeltaLog`]: id, pack key, pack length,
 /// offset, stored length, raw length, kind.
 const DREC: usize = ID + PACK_KEY + 8 + 4 + 4 + 4 + 1;
@@ -1312,18 +1424,71 @@ impl StoreIndex {
         }
         let cache = (self.cfg.delta_cache / self.delta_names.len()).max(RUN_PAGE_BYTES);
         let scratch = Arc::new(TempScratch::new(&self.store.scratch));
-        // `None` after an error of the local scratch file: the later deltas
-        // are read by ranges (WR-06).
-        let mut end = Some(0u64);
+        // Reserve disjoint offsets before starting any read. All workers
+        // use the same unnamed scratch file, so the descriptor count remains
+        // constant even with hundreds of delta keys.
+        let mut end = if self.delta_names.iter().any(|n| n.len <= self.store.t.snapshot_whole_max) {
+            match scratch.create(DELTAS) {
+                Ok(()) => Some(0u64),
+                Err(_) => {
+                    self.cache_errors.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let offsets: Vec<_> = self.delta_names.iter().map(|name| {
+            if name.len > self.store.t.snapshot_whole_max {
+                return None;
+            }
+            let at = end?;
+            end = at.checked_add(name.len);
+            end.map(|_| at)
+        }).collect();
+        let threads = self.store.t.parallel.max(1).min(self.delta_names.len());
+        let one = |name: SnapName, at: Option<u64>| {
+            match self.open_delta(&scratch, at, name, cache) {
+                Ok(f) if f.reader.role() == ROLE_INDEX_RUN => Ok(Some((f.reader.origin(), name, Arc::new(f)))),
+                Ok(_) => Ok(None),
+                Err(e) if is_damage(&e) => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
         let mut open = Vec::with_capacity(self.delta_names.len());
         let mut damaged = 0;
-        for name in &self.delta_names {
-            match self.open_delta(&scratch, &mut end, *name, cache) {
-                Ok(f) if f.reader.role() == ROLE_INDEX_RUN => open.push((f.reader.origin(), *name, Arc::new(f))),
-                Ok(_) => damaged += 1,
-                Err(e) if is_damage(&e) => damaged += 1,
-                Err(e) => return Err(e),
+        // A single flight still owns the initialization. The backend's
+        // parallel tuning bounds the outstanding copies, not the key count.
+        let mut accept = |found| {
+            match found {
+                Some(f) => open.push(f),
+                None => damaged += 1,
             }
+        };
+        if threads == 1 {
+            for (&name, &at) in self.delta_names.iter().zip(&offsets) {
+                accept(one(name, at)?);
+            }
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|sc| -> Result<()> {
+                let (send, recv) = std::sync::mpsc::sync_channel(threads);
+                for _ in 0..threads {
+                    let (one, next, offsets, send) = (&one, &next, &offsets, send.clone());
+                    sc.spawn(move || loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&name) = self.delta_names.get(i) else { return };
+                        if send.send(one(name, offsets[i])).is_err() {
+                            return;
+                        }
+                    });
+                }
+                drop(send);
+                for found in recv {
+                    accept(found?);
+                }
+                Ok(())
+            })?;
         }
         self.damaged.fetch_add(damaged, Ordering::Relaxed);
         open.sort_by(|a, b| b.0.num.cmp(&a.0.num).then(b.0.writer.cmp(&a.0.writer)).then(a.1.key.cmp(&b.1.key)));
@@ -1332,11 +1497,10 @@ impl StoreIndex {
         Ok(open)
     }
 
-    /// Opens one delta: a copy at `end` in the scratch file of the deltas,
-    /// or ranged reads of a long one. `end` is `None` when the scratch file
-    /// does not work: then each delta is read by ranges.
-    fn open_delta(&self, scratch: &Arc<TempScratch>, end: &mut Option<u64>, name: SnapName, cache: usize) -> Result<SnapFile> {
-        let read: SnapRead = match self.copy_delta(scratch, end, name)? {
+    /// Opens one delta: a copy at its reserved offset in the shared scratch
+    /// file, or ranged reads of a long one or one whose local copy fails.
+    fn open_delta(&self, scratch: &Arc<TempScratch>, at: Option<u64>, name: SnapName, cache: usize) -> Result<SnapFile> {
+        let read: SnapRead = match self.copy_delta(scratch, at, name)? {
             Some(base) => {
                 let scratch = Arc::clone(scratch);
                 Box::new(move |off, buf| Ok(scratch.read(DELTAS, base + off, buf)?))
@@ -1347,26 +1511,11 @@ impl StoreIndex {
         Ok(SnapFile { reader: reader.with_cache(cache) })
     }
 
-    /// Copies the delta `name` whole (one GET) to `end` in the scratch file of
-    /// the deltas, and gives its offset there. `None` for a delta longer than
-    /// `Tuning::snapshot_whole_max`, and when the local scratch file does not
-    /// work (WR-06 of the phase 57 review): a cache error is counted and sets
-    /// `end` to `None`, and the caller reads the delta by ranges. An error of
-    /// the backend is an error.
-    fn copy_delta(&self, scratch: &TempScratch, end: &mut Option<u64>, name: SnapName) -> Result<Option<u64>> {
-        let Some(at) = *end else { return Ok(None) };
-        if name.len > self.store.t.snapshot_whole_max {
-            return Ok(None);
-        }
-        let failed = |end: &mut Option<u64>| {
-            self.cache_errors.fetch_add(1, Ordering::Relaxed);
-            *end = None;
-            Ok(None)
-        };
-        if at == 0 && scratch.create(DELTAS).is_err() {
-            return failed(end);
-        }
-        *end = Some(at + name.len);
+    /// Copies the delta `name` whole (one GET) at its disjoint reserved
+    /// offset. No offset, or a local write error, falls back to ranges.
+    /// An error of the backend is an error.
+    fn copy_delta(&self, scratch: &TempScratch, at: Option<u64>, name: SnapName) -> Result<Option<u64>> {
+        let Some(at) = at else { return Ok(None) };
         let local = AtomicBool::new(false);
         let copied = self.store.again(|| {
             self.reads.deltas.fetch_add(1, Ordering::Relaxed);
@@ -1379,7 +1528,10 @@ impl StoreIndex {
         });
         match copied {
             Ok(()) => Ok(Some(at)),
-            Err(_) if local.load(Ordering::Relaxed) => failed(end),
+            Err(_) if local.load(Ordering::Relaxed) => {
+                self.cache_errors.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
             Err(e) => Err(e.into()),
         }
     }
