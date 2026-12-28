@@ -91,6 +91,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use storage::{ErrorKind, PACK_KEY, PackKey, PackName, Scratch, SnapName, Space, TempScratch, WriterId};
 
+/// Experimental directory layout for #714/#715; not a production manifest.
+#[cfg(feature = "index-internals")]
+pub mod radix;
+
 /// The raw bytes of a page of a run (D9): 327 entries of 50 bytes.
 pub const RUN_PAGE_BYTES: usize = 16 << 10;
 /// The format version of the value of a round manifest (the first byte).
