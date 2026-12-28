@@ -185,3 +185,29 @@ exit=101
 # revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
 RESULT M10: red
 
+# Guard mutations after commit 17654bb0 (the give-up test of each put arm, the truncate busy-read test).
+
+# break: X-write-gaveup crates/slicefs/src/oplog.rs: a give-up of the Write arm counts the record as applied
+# cmd: cargo test -p slicefs-cli --test store_busy_tests -- --exact a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit
+test a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit ... FAILED
+failures:
+thread 'a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit' (122587744) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1703:26:
+failures:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.71s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT X-write-gaveup: red
+
+# break: X-trunc-busyread crates/slicefs/src/oplog.rs: a busy read of the inode in a truncate try sets no busy mark
+# cmd: cargo test -p slicefs --lib oplog::tests::a_truncate_whose_inode_read_is_busy_is_tried_again
+test oplog::tests::a_truncate_whose_inode_read_is_busy_is_tried_again ... FAILED
+failures:
+thread 'oplog::tests::a_truncate_whose_inode_read_is_busy_is_tried_again' (122611015) panicked at crates/slicefs/src/oplog.rs:985:46:
+the busy read of the truncate must be tried again: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 2 }
+failures:
+    oplog::tests::a_truncate_whose_inode_read_is_busy_is_tried_again
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 900 filtered out; finished in 0.76s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT X-trunc-busyread: red
+
