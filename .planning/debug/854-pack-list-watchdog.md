@@ -103,3 +103,35 @@ Acceptance: exactly 500,000 names verified twice; identical order, lengths and c
 - The repository's time-inventory checker self-tests passed; the gate also passed against a scoped tree containing the changed pack_list.rs (not a full repo checkout).
 - Python benchmark harness compiled and passed smoke tests with dummy executables, including paired ABBA order, parallel runs, load worker and scratch cleanup, failure log retention and nonzero status. No performance data from those runs is attributed to SliceFS.
 - This execution host has no Rust toolchain or checkout and GitHub clone could not be completed. Actual debug compilation, Rust regression tests, full repository CI, and loaded-host measurements are unverified at submission. Normal PR CI and the prebuilt binary harness are the next steps.
+
+
+## Measured validation (December 28, 2026)
+
+The original candidate `bf806910aeeb9eacd430f887e6b6ff35b9462e53` passed the [GitHub-hosted CI run 52207642961](https://github.com/o2alexanderfedin/slicefs/actions/runs/52207642961): Linux tests/coverage gates, FUSE smoke and pjdfstest; macOS workspace tests and S3-feature tests; release-script self-tests. Native macOS desktop execution subsequently passed the isolated 500,000-name test in **5.24 s**. Two native desktop workflows were interrupted outside the test; the second log explicitly reported runner shutdown/SIGTERM (exit 143), not a pack-list watchdog abort. The first native run nevertheless passed the tracer with 2,212 pages and 9.820 s for the page-build phase.
+
+A controlled desktop Linux-container validation (private runner, run 52286707017, artifact 18046037535) was executed on December 28 using x86-64 Linux under OrbStack with 8 visible logical CPUs, a 4-CPU cgroup quota, 6 GiB memory limit, overlay filesystem, Rust/Cargo 1.100.0, GCC 13.3.0, and Python 3.12.3. The exact same pinned source revisions O/A/B/D from the plan were built with `cargo test --locked -p storage-engine --test pack_list --no-run` in the same source/target paths, copying each executable before the next build. Build time is excluded from the following measurements. O is original develop `fe9f9a66`; A is `7c3bf997`; B is `62ca5fa5`; D is `bf806910`. Each comparison used one ABBA block, two CPU load workers, one bounded scratch-metadata worker, and one or two concurrent same-variant test processes. All 20 individual measurements exited 0; the complete D binary separately passed **22/22 in 18.43 s**, including the actual stalled-child SIGABRT regression. Unloaded D tracer: 1.32 s (page build 0.970 s).
+
+| Comparison | Concurrent tests | n per variant | Raw elapsed seconds (first variant) | Raw elapsed seconds (second variant) | Median first / second | Speedup |
+|---|---:|---:|---|---|---|---:|
+| O vs D | 1 | 2 | 5.830, 6.458 | 2.009, 2.059 | 6.144 / 2.034 | 3.02x |
+| A vs B (page count only) | 1 | 2 | 6.328, 6.153 | 2.124, 1.985 | 6.241 / 2.055 | 3.04x |
+| B vs D (stall watchdog only) | 1 | 2 | 2.039, 2.200 | 1.986, 2.303 | 2.119 / 2.144 | 0.99x |
+| O vs D | 2 | 4 | 12.823, 13.033, 13.095, 13.173 | 4.090, 4.097, 4.048, 4.121 | 13.064 / 4.093 | 3.19x |
+
+The page-count-only comparison isolates the primary improvement; its median page-build phase fell from 5.832 s to 1.782 s. The watchdog-only comparison is too small to infer a meaningful overhead difference. Baseline vs candidate median per-process CPU time (user + system) was 5.024 vs 1.727 s in the single-process comparison, and 6.685 vs 2.198 s with two concurrent tests.
+
+| Deterministic tracer metric | O/A | B/D |
+|---|---:|---:|
+| Pack names, each complete verification pass | 500,000 | 500,000 |
+| List pages | 7,872 | 2,212 |
+| List pages + index objects (instrumented) | 7,873 | 2,213 |
+| Stored bytes (instrumented) | 23,491,783 | 21,340,853 |
+| Tag record | 152 B | 152 B |
+| Builder peak | 287 entries | 287 entries |
+| Reader peak | 256 entries | 256 entries |
+| Max measured process RSS, O/D single test | 50.80 MiB | 48.40 MiB |
+| Max measured process RSS, O/D concurrent tests | 50.92 MiB | 48.42 MiB |
+
+Actual reduction: 5,660 pages, **71.90%**, vs the earlier ~72% estimate. The full ordering/length/completeness checks, 16 MiB historical lower bound, tag cap, and entry bounds are unchanged. Actual object and phase metrics support the scratch-work explanation; syscall counts remain estimates pending tracing. This is a small paired experiment, not a p95/flake-rate certification or a reproduction of the original native macOS host load >100. The larger mixed-load matrix, original multi-target command and native heavily loaded validation remain outstanding.
+
+The prebuilt Linux runner image avoided toolchain installation. Its first build took 109 s and subsequent revisions built in 7.41, 6.99, and 6.93 s using Cargo's unchanged local artifacts. SliceCache reported 78 cold misses, zero hits, zero errors, and 41 MiB cached; no warm-cache speedup is claimed.
