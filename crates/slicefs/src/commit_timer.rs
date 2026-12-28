@@ -510,4 +510,39 @@ mod tests {
         fs.test_release(ino, fh).unwrap();
         assert_eq!(fs.test_read(ino, 0, 16).unwrap(), b"during", "the write during the commit is kept");
     }
+
+    /// D-18 and owner answer Q2: the result of a retried commit unit. `Done`
+    /// passes. A give-up at the stall is `MetaError::Busy` that names the
+    /// stall limit of the retry, also when the last try ended at a hand-back
+    /// (a busy error with no limit), and keeps the store error of the last
+    /// try. A stop and a shut down are not busy: `Interrupted`, with a text
+    /// that says why.
+    #[test]
+    fn a_retried_commit_gives_busy_with_the_stall_limit_and_a_stop_is_not_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = fs_on_disk(dir.path());
+        let limit = Duration::from_secs(7);
+        fs.test_set_stall_limit(limit);
+        let busy = || Err::<u32, _>(MetaError::busy(None, Some(std::io::Error::other("the hand-back of the cut"))));
+        let gave_up = |why| Retried::GaveUp { last: busy(), why, waited: limit };
+        assert!(matches!(retried_result(&fs, "commit", Retried::Done(Ok(7))), Ok(7)), "Done passes");
+        for why in [GiveUp::Stalled, GiveUp::Deadline] {
+            match retried_result(&fs, "commit", gave_up(why)) {
+                Err(MetaError::Busy { stall, source, .. }) => {
+                    assert_eq!(stall, Some(limit), "{why:?}: the busy error names the stall limit of the retry");
+                    assert_eq!(source.map(|e| e.to_string()), Some("the hand-back of the cut".to_string()), "{why:?}: the store error of the last try");
+                }
+                other => panic!("{why:?}: not MetaError::Busy: {other:?}"),
+            }
+        }
+        for (why, text) in [(GiveUp::Stopped, "a stop signal"), (GiveUp::ShutDown, "shut down")] {
+            match retried_result(&fs, "commit", gave_up(why)) {
+                Err(MetaError::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "{why:?}");
+                    assert!(e.to_string().contains(text) && e.to_string().contains("the commit was not made"), "{why:?}: {e}");
+                }
+                other => panic!("{why:?}: a stop is not busy: {other:?}"),
+            }
+        }
+    }
 }
