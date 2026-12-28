@@ -1,0 +1,121 @@
+# HEAD 2af4629a17e48048b06a7e08fa1b1802588aac26
+# Mutations of plan 71-04 (rule 2). Each one is applied to the committed code, the named tests run, and the file is reverted with git checkout.
+# Lines kept from the test output: the test names, the panics and the summary.
+# break: M12 crates/metadata/src/store.rs: the busy_or call at the store sync (cs.sync) of a commit is removed; the old Corrupted mapping comes back
+# cargo test -p slicefs-cli --test store_busy_tests a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy
+test a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy ... FAILED
+---- a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy stdout ----
+store sync: took=10s slot_waits=1 res=Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+thread 'a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy' (114484299) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:689:9:
+the commit on a stalled store gave Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+    a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.27s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+exit=101
+# reverted: git diff --quiet -- crates/metadata/src/store.rs exits 0
+RESULT M12: red
+# break: M32 crates/metadata/src/store_io.rs: busy_or always returns other(e): the shared mapping function never builds Busy
+# cargo test -p slicefs-cli --test store_busy_tests -- a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy a_commit_whose_content_sync_is_busy_gives_meta_error_busy a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy an_object_sync_that_is_busy_gives_meta_error_busy an_xattr_put_on_a_busy_store_keeps_the_busy_type
+test a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy ... FAILED
+test a_commit_whose_content_sync_is_busy_gives_meta_error_busy ... FAILED
+test a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy ... FAILED
+test an_xattr_put_on_a_busy_store_keeps_the_busy_type ... FAILED
+test an_object_sync_that_is_busy_gives_meta_error_busy ... FAILED
+---- a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy stdout ----
+store sync: took=10s slot_waits=1 res=Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+thread 'a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy' (114492205) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:689:9:
+the commit on a stalled store gave Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+---- a_commit_whose_content_sync_is_busy_gives_meta_error_busy stdout ----
+content sync: took=10s res=Err(Corrupted("commit: content sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+thread 'a_commit_whose_content_sync_is_busy_gives_meta_error_busy' (114492203) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:689:9:
+the commit on a stalled store gave Err(Corrupted("commit: content sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+---- a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy stdout ----
+node write: took=10s slot_waits=1 res=Err(Corrupted("commit: node write failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+thread 'a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy' (114492204) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:689:9:
+the commit on a stalled store gave Err(Corrupted("commit: node write failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+---- an_xattr_put_on_a_busy_store_keeps_the_busy_type stdout ----
+xattr spill: took=10s slot_waits=1 res=Err(Io(Custom { kind: Other, error: Io(Custom { kind: TimedOut, error: StoreWaitTimeout { msg: "no pack upload of the store ended for 10 s (the upload slots stay full)", limit: 10s, stall: true } }) }))
+thread 'an_xattr_put_on_a_busy_store_keeps_the_busy_type' (114492207) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:689:9:
+the xattr put on a stalled store gave Err(Io(Custom { kind: Other, error: Io(Custom { kind: TimedOut, error: StoreWaitTimeout { msg: "no pack upload of the store ended for 10 s (the upload slots stay full)", limit: 10s, stall: true } }) })): it must give MetaError::Busy
+---- an_object_sync_that_is_busy_gives_meta_error_busy stdout ----
+a hot-path put: res=Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+a hot-path flush of a tree: res=Err(Corrupted("commit: object sync failed: I/O error: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+a put error kept in the node store: res=Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+thread 'an_object_sync_that_is_busy_gives_meta_error_busy' (114492206) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:845:5:
+a hot-path put on a stalled store gave Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+a hot-path flush of a tree on a stalled store gave Err(Corrupted("commit: object sync failed: I/O error: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+a put error kept in the node store on a stalled store gave Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+    a_commit_whose_content_sync_is_busy_gives_meta_error_busy
+    a_commit_whose_node_write_meets_a_stalled_store_gives_meta_error_busy
+    a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy
+    an_object_sync_that_is_busy_gives_meta_error_busy
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.82s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+exit=101
+# reverted: git diff --quiet -- crates/metadata/src/store_io.rs exits 0
+RESULT M32: red
+# break: M32 crates/metadata/src/store_io.rs: the same break, run on the unit tests of the metadata crate
+# cargo test -p metadata --lib busy_map_tests
+test busy_map_tests::tree_err_of_a_busy_store_error_is_busy ... FAILED
+test busy_map_tests::node_err_of_a_busy_store_error_is_busy ... FAILED
+test busy_map_tests::busy_or_keeps_other_errors ... FAILED
+---- busy_map_tests::tree_err_of_a_busy_store_error_is_busy stdout ----
+thread 'busy_map_tests::tree_err_of_a_busy_store_error_is_busy' (114494769) panicked at crates/metadata/src/busy_map_tests.rs:74:5:
+Io(Custom { kind: TimedOut, error: StoreWaitTimeout { msg: "the chunk store waited 10 s for a free upload slot of a pack", limit: 10s, stall: false } })
+---- busy_map_tests::node_err_of_a_busy_store_error_is_busy stdout ----
+thread 'busy_map_tests::node_err_of_a_busy_store_error_is_busy' (114494768) panicked at crates/metadata/src/busy_map_tests.rs:61:51:
+a busy node error gave Io(Custom { kind: TimedOut, error: StoreWaitTimeout { msg: "no pack upload of the store ended for 10 s (the upload slots stay full)", limit: 10s, stall: true } })
+---- busy_map_tests::busy_or_keeps_other_errors stdout ----
+thread 'busy_map_tests::busy_or_keeps_other_errors' (114494767) panicked at crates/metadata/src/busy_map_tests.rs:44:61:
+chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full) gave Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")
+    busy_map_tests::busy_or_keeps_other_errors
+    busy_map_tests::node_err_of_a_busy_store_error_is_busy
+    busy_map_tests::tree_err_of_a_busy_store_error_is_busy
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 180 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p metadata --lib`
+exit=101
+# reverted: git diff --quiet -- crates/metadata/src/store_io.rs exits 0
+RESULT M32: red
+# break: M24 crates/slicefs/src/filesystem.rs: the explicit Busy arm of meta_error_to_errno is removed, so Busy falls into the wildcard arm
+# cargo test -p slicefs-cli --test coverage_boost_tests meta_error
+test test_meta_error_to_fuse_errno_all_variants ... ok
+test test_meta_error_to_errno_all_variants ... FAILED
+test every_meta_error_variant_has_its_own_errno_arm ... FAILED
+---- test_meta_error_to_errno_all_variants stdout ----
+thread 'test_meta_error_to_errno_all_variants' (114500100) panicked at crates/slicefs/src/filesystem.rs:2998:13:
+a MetaError variant with no arm: Busy { stall: None, source: None }
+---- every_meta_error_variant_has_its_own_errno_arm stdout ----
+thread 'every_meta_error_variant_has_its_own_errno_arm' (114500099) panicked at crates/slicefs/src/filesystem.rs:2998:13:
+a MetaError variant with no arm: Busy { stall: None, source: None }
+    every_meta_error_variant_has_its_own_errno_arm
+    test_meta_error_to_errno_all_variants
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 103 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs-cli --test coverage_boost_tests`
+exit=101
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+RESULT M24: red
+# break: P6-extra crates/slicefs/src/filesystem.rs: (extra, no plan number) the cut does not clear the busy mark before flush_cell, so a stale mark turns a real flush error into Busy
+# cargo test -p slicefs-cli --test store_busy_tests a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy
+test a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy ... FAILED
+---- a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy stdout ----
+[06:24:05.846][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)
+cut: took=10s slot_waits=1 res=Err(Busy { stall: None, source: None })
+[06:24:06.867][FUSE] content store error: chunk store I/O: write: Io: the test says so
+thread 'a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy' (114506840) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:893:5:
+a failed flush after a stale busy mark gave Err(Busy { stall: None, source: None }): it must stay Corrupted
+    a_cut_whose_flush_of_an_open_file_is_busy_gives_meta_error_busy
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 1.32s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+exit=101
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+RESULT P6-extra: red
+# break: oplog-mark-extra crates/slicefs/src/oplog.rs: (extra, no plan number) the Busy arm of the replay pre-check does not set the busy mark of the thread
+# cargo test -p slicefs --lib oplog::tests::a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark
+test oplog::tests::a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark ... FAILED
+---- oplog::tests::a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark stdout ----
+thread 'oplog::tests::a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark' (114532392) panicked at crates/slicefs/src/oplog.rs:731:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 861 filtered out; finished in 0.23s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+# reverted: git diff --quiet -- crates/slicefs/src/oplog.rs exits 0
+RESULT oplog-mark-extra: red
