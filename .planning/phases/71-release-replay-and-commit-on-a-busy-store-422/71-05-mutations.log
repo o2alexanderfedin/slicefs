@@ -1,0 +1,370 @@
+# HEAD 44071855fe596c3f11179a1f1a3e08e844164a16
+# Plan 71-05 mutations. Each: the break line, the diff, the output of the named tests, the RESULT, the revert check.
+# break: M1 crates/slicefs/src/filesystem.rs: release_detach reads the handle (handle(fh)) and does not take it from the table, so a second call finds it again
+# diff:
+#   diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+#   index 9d85fc88..c52f8c26 100644
+#   --- a/crates/slicefs/src/filesystem.rs
+#   +++ b/crates/slicefs/src/filesystem.rs
+#   @@ -4659,7 +4659,7 @@ impl SliceFsFilesystem {
+#        /// its dirty cell (`reclaim_inode`), with no store work. Not for a
+#        /// `follow` mount (`release_logged` ends a handle there).
+#        pub(crate) fn release_detach(&self, fh: u64) -> Option<Detached> {
+#   -        let h = self.take_handle(fh)?;
+#   +        let h = self.handle(fh)?;
+#            if h.write
+#                && let Some(cell) = self.cells.get(h.ino)
+#            {
+# cargo test -p slicefs --lib -- patient_wait_tests::rel01_a_second_detach_is_a_no_op
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.47s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 1 test
+test patient_wait_tests::rel01_a_second_detach_is_a_no_op ... FAILED
+
+failures:
+
+---- patient_wait_tests::rel01_a_second_detach_is_a_no_op stdout ----
+
+thread 'patient_wait_tests::rel01_a_second_detach_is_a_no_op' (116226772) panicked at crates/slicefs/src/patient_wait_tests.rs:3497:5:
+assertion `left == right` failed: a second detach of the same handle gives nothing
+  left: Some(Detached { ino: 2, write: true })
+ right: None
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::rel01_a_second_detach_is_a_no_op
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 876 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+RESULT M1: red
+
+# break: M2 (literal: the guard only) crates/slicefs/src/filesystem.rs: finalize_released drops its write_handles > 0 guard and calls finalize
+# diff:
+#   diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+#   index 9d85fc88..9d06e754 100644
+#   --- a/crates/slicefs/src/filesystem.rs
+#   +++ b/crates/slicefs/src/filesystem.rs
+#   @@ -4683,7 +4683,7 @@ impl SliceFsFilesystem {
+#        pub(crate) fn finalize_released(&self, ino: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
+#            let Some(cell) = self.cells.get(ino) else { return (Ok(()), None) };
+#            let mut g = self.lock_cell(&cell);
+#   -        if g.retired || g.write_handles > 0 {
+#   +        if g.retired {
+#                return (Ok(()), None);
+#            }
+#            let r = self.finalize(&cell, &mut g);
+# cargo test -p slicefs --lib -- patient_wait_tests::rel01_
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.96s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 4 tests
+test patient_wait_tests::rel01_a_second_detach_is_a_no_op ... ok
+test patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns ... ok
+01a2bc14-e716-7d38-8d0b-b113d34fa0d5
+01a2bc14-e717-7f86-b35e-7fa56ff12feb
+test patient_wait_tests::rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach ... ok
+test patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 873 filtered out; finished in 0.66s
+
+exit=0
+
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+RESULT M2 (literal: the guard only): survived. An equivalent mutant: with the guard gone, finalize_released calls finalize, whose steps (finalize_steps) return at once when write_handles > 0, and finalize retires a cell only when write_handles is 0. So the cell of the new writer stays (no change that a test can see). The rule has two layers; the next run removes the count check from the whole finalize path of finalize_released.
+
+# break: M2 crates/slicefs/src/filesystem.rs: finalize_released ignores write_handles > 0: no guard, and its finalize (the steps, then the retire) does not look at the count
+# diff:
+#   diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+#   index 9d85fc88..38bad764 100644
+#   --- a/crates/slicefs/src/filesystem.rs
+#   +++ b/crates/slicefs/src/filesystem.rs
+#   @@ -4683,10 +4683,15 @@ impl SliceFsFilesystem {
+#        pub(crate) fn finalize_released(&self, ino: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
+#            let Some(cell) = self.cells.get(ino) else { return (Ok(()), None) };
+#            let mut g = self.lock_cell(&cell);
+#   -        if g.retired || g.write_handles > 0 {
+#   +        if g.retired {
+#                return (Ok(()), None);
+#            }
+#   -        let r = self.finalize(&cell, &mut g);
+#   +        let r = self.finalize_steps(&mut g);
+#   +        g.no_drop_hook = false;
+#   +        if !g.retired && !(r.is_err() && !Self::is_clean(&g.file)) {
+#   +            g.retired = true;
+#   +            self.cells.remove(&cell);
+#   +        }
+#            let rec = |time| crate::oplog::Record { time, op: crate::oplog::Op::Release { ino: cell.ino } };
+#            let lsn = if g.retired { time.and_then(|t| self.log_append(rec(t))) } else { None };
+#            (r, lsn)
+# cargo test -p slicefs --lib -- patient_wait_tests::rel01_
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.61s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 4 tests
+test patient_wait_tests::rel01_a_second_detach_is_a_no_op ... ok
+test patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns ... FAILED
+01a2bc18-5332-7def-8580-cf5c0a1eb675
+01a2bc18-5332-7491-bf34-d0639869455e
+test patient_wait_tests::rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach ... ok
+test patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell ... ok
+
+failures:
+
+---- patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns stdout ----
+
+thread 'patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns' (116317255) panicked at crates/slicefs/src/patient_wait_tests.rs:3518:5:
+assertion `left == right` failed: the new writer owns the cell: not retired, dirty, one write handle
+  left: None
+ right: Some(CellView { write_handles: 1, dirty: true })
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 873 filtered out; finished in 0.51s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+RESULT M2: red
+
+# break: M6 crates/slicefs/src/filesystem.rs: gate_shared_bounded: the early return of a plain hold for no deadline is back
+# diff:
+#   diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+#   index 9d85fc88..177dd1e7 100644
+#   --- a/crates/slicefs/src/filesystem.rs
+#   +++ b/crates/slicefs/src/filesystem.rs
+#   @@ -2514,7 +2514,11 @@ impl SliceFsFilesystem {
+#        pub(crate) fn gate_shared_bounded(&self) -> Result<GateGuard<'_>, i32> {
+#            // `None` for a request with no deadline: the stall limit and the
+#            // stop flag still end the wait.
+#   -        let deadline = crate::request::deadline();
+#   +        let Some(deadline) = crate::request::deadline() else {
+#   +            // A plain wait: with no turn the hold never gives up.
+#   +            return hold_shared_until(&self.commit_gate, &self.gate_wake, None).ok_or(libc::EIO);
+#   +        };
+#   +        let deadline = Some(deadline);
+#            let mut wait: Option<Patience> = None;
+#            // The track of this wait on a clock that a test moves (made at the
+#            // first sleep, kept until the wait ends).
+# cargo test -p slicefs --lib -- patient_wait_tests::sc5_
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.33s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 7 tests
+01a2bc1d-01e3-7e92-826a-ce8a24c28e38
+test patient_wait_tests::sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress ... FAILED
+test patient_wait_tests::sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move ... FAILED
+test patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock ... FAILED
+test patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle ... FAILED
+test patient_wait_tests::sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress ... FAILED
+test patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall ... FAILED
+test patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte ... FAILED
+
+failures:
+
+---- patient_wait_tests::sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress stdout ----
+
+thread 'patient_wait_tests::sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress' (116352382) panicked at crates/slicefs/src/patient_wait_tests.rs:3849:5:
+the release gate wait waits on the clock with its stall limit
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- patient_wait_tests::sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move stdout ----
+
+thread 'patient_wait_tests::sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move' (116352380) panicked at crates/slicefs/src/patient_wait_tests.rs:1365:26:
+the wait did not end at the stop: Timeout
+
+---- patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock stdout ----
+
+thread 'patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock' (116352383) panicked at crates/slicefs/src/patient_wait_tests.rs:3821:5:
+assertion `left == right` failed: no result at the stall limit: the release gate wait must end with EIO at 60s (it waited on the clock: false)
+  left: Err(Timeout)
+ right: Ok((Err(5), 60s))
+
+---- patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle stdout ----
+
+thread 'patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle' (116352385) panicked at crates/slicefs/src/patient_wait_tests.rs:1365:26:
+the wait did not end at the stop: Timeout
+
+---- patient_wait_tests::sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress stdout ----
+
+thread 'patient_wait_tests::sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress' (116352381) panicked at crates/slicefs/src/patient_wait_tests.rs:3703:5:
+assertion `left == right` failed: no result at the stall limit: the release gate wait must end with EIO at 60s (it waited on the clock: false)
+  left: Err(Timeout)
+ right: Ok((Err(5), 60s))
+
+---- patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall stdout ----
+
+thread 'patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall' (116352386) panicked at crates/slicefs/src/patient_wait_tests.rs:3944:5:
+assertion `left == right` failed: the releasedir gives Ok when its gate wait ends at the stall limit 60s (it waited on the clock: false)
+  left: Err(Timeout)
+ right: Ok((Ok(()), 60s))
+
+---- patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte stdout ----
+01a2bc1d-01db-7942-accf-417dcfa6535c base
+
+thread 'patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte' (116352384) panicked at crates/slicefs/src/patient_wait_tests.rs:3892:5:
+assertion `left == right` failed: no result at the stall limit: the release must give EIO when its gate wait ends (it waited on the clock: false)
+  left: Err(Timeout)
+ right: Ok((true, 60s))
+
+
+failures:
+    patient_wait_tests::sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move
+    patient_wait_tests::sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress
+    patient_wait_tests::sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress
+    patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock
+    patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte
+    patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle
+    patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall
+
+test result: FAILED. 0 passed; 7 failed; 0 ignored; 0 measured; 870 filtered out; finished in 23.34s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+RESULT M6: red
+
+# break: M7 crates/slicefs/src/fuse_callbacks.rs: releasedir_request does not free the handle after its gate wait ended
+# diff:
+#   diff --git a/crates/slicefs/src/fuse_callbacks.rs b/crates/slicefs/src/fuse_callbacks.rs
+#   index 97ca7599..71e15e6e 100644
+#   --- a/crates/slicefs/src/fuse_callbacks.rs
+#   +++ b/crates/slicefs/src/fuse_callbacks.rs
+#   @@ -181,10 +181,7 @@ pub(crate) fn releasedir_request(fs: &SliceFsFilesystem, fh: u64) -> Result<(),
+#                fs.release_dir_handle(fh);
+#                Ok(())
+#            });
+#   -        if served.is_err() {
+#   -            // Only the gate wait can fail: the handler gives `Ok`.
+#   -            fs.release_dir_handle(fh);
+#   -        }
+#   +        let _ = served;
+#            Ok(())
+#        })
+#    }
+# cargo test -p slicefs --lib -- patient_wait_tests::sc5_releasedir_
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.82s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 2 tests
+test patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall ... FAILED
+test patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle ... FAILED
+
+failures:
+
+---- patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall stdout ----
+
+thread 'patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall' (116384350) panicked at crates/slicefs/src/patient_wait_tests.rs:3945:5:
+the releasedir frees the cursor of its handle when its gate wait ends
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle stdout ----
+
+thread 'patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle' (116384349) panicked at crates/slicefs/src/patient_wait_tests.rs:3971:5:
+the releasedir frees the cursor of its handle at the stop
+
+
+failures:
+    patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle
+    patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 875 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+
+# reverted: git diff --quiet -- crates/slicefs/src/fuse_callbacks.rs exits 0
+RESULT M7: red
+
+# break: M44 crates/slicefs/src/filesystem.rs, crates/slicefs/src/request.rs: the Patience of the gate wait starts through a local copy of Patience::start (start_plain, used only by gate_shared_bounded) that reads content.progress() and then clock.now() in two plain reads (no progress_at)
+# diff:
+#   diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+#   index 9d85fc88..70e7f4f1 100644
+#   --- a/crates/slicefs/src/filesystem.rs
+#   +++ b/crates/slicefs/src/filesystem.rs
+#   @@ -2522,7 +2522,7 @@ impl SliceFsFilesystem {
+#            let mut verdict = Verdict::Wait;
+#            let got = {
+#                let mut turn = |seen: u64| {
+#   -                let p = wait.get_or_insert_with(|| Patience::start(self.content(), self.stall_limit(), deadline.clone()));
+#   +                let p = wait.get_or_insert_with(|| Patience::start_plain(self.content(), self.stall_limit(), deadline.clone()));
+#                    // Store-wide progress keeps the wait and ticks the pool
+#                    // watchdog (review WR-01): the holder of the gate is a
+#                    // commit, and the commit waits for the uploads of the store.
+#   diff --git a/crates/slicefs/src/request.rs b/crates/slicefs/src/request.rs
+#   index 00cf9b65..4a9bf848 100644
+#   --- a/crates/slicefs/src/request.rs
+#   +++ b/crates/slicefs/src/request.rs
+#   @@ -321,6 +321,21 @@ impl Patience {
+#            count != self.count || self.part.is_some_and(|seen| seen != part)
+#        }
+#    
+#   +    /// M44: `start` with two plain reads (the count, then the clock).
+#   +    pub(crate) fn start_plain(content: &Content, limit: Duration, deadline: Option<Deadline>) -> Patience {
+#   +        let clock = content.clock();
+#   +        let count = content.progress();
+#   +        let now = clock.now();
+#   +        if let Some(d) = &deadline
+#   +            && d.saw(count)
+#   +        {
+#   +            d.extend(d.clock().now());
+#   +            crate::pool::tick();
+#   +        }
+#   +        let stall = Stall::new(0, now, limit);
+#   +        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), stall, deadline, part: None, count, epoch: 0 }
+#   +    }
+#   +
+#        /// One turn of the wait, with the part of the key of the wait
+#        /// ([`NO_PART`] for a wait with none). In this order: `Stopped` when the
+#        /// stop flag is set; a change of the key starts the time again and
+# cargo test -p slicefs --lib -- patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock request::tests::patience_
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.35s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 12 tests
+test patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock ... FAILED
+test request::tests::patience_extends_the_deadline_on_the_clock_of_the_deadline ... ok
+test request::tests::patience_deadline_wins_a_tie_with_the_stall ... ok
+test request::tests::patience_restarts_on_any_change_also_a_smaller_count ... ok
+test request::tests::patience_reads_the_stop_flag_first ... ok
+test request::tests::patience_stalls_at_exactly_the_limit_and_not_before ... ok
+test request::tests::patience_extends_the_deadline_on_progress ... ok
+test request::tests::patience_extends_the_deadline_before_it_reads_it ... ok
+test request::tests::patience_ticks_the_pool_once_per_progress_change ... ok
+test request::tests::patience_key_is_a_tuple_not_a_sum ... ok
+test request::tests::patience_sees_a_change_between_its_reads_of_the_key_and_the_clock ... ok
+test request::tests::patience_left_is_the_earlier_of_stall_and_deadline ... ok
+
+failures:
+
+---- patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock stdout ----
+
+thread 'patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock' (116417572) panicked at crates/slicefs/src/patient_wait_tests.rs:3823:5:
+assertion `left == right` failed: the change came between the reads of the start: it is not progress of the wait (no tick of the pool)
+  left: 1
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock
+
+test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 865 filtered out; finished in 1.23s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs crates/slicefs/src/request.rs exits 0
+RESULT M44: red
+# Note on M44: the red comes from the pool-tick assert (1 tick, want 0), not from the time. The wait still ends at exactly the stall limit (the time assert, which comes first in the test, passed). The reason: the gate wait runs Patience::check in the same turn, at once after Patience::start, at the same clock time; that check is a snapshot (progress_at) and sees the change, so the stall starts again at the same time. With two plain reads in the start, the change before the start counts as progress of the wait: one extra tick of the pool watchdog (and one more epoch), but no later end. The plan text "the wait ends one stall limit late" does not hold for this wait. The #857 unit tests of request::tests stayed green under M44 (the mutation is local to the gate wait).
+
