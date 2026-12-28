@@ -17,3 +17,37 @@ failures:
     patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 879 filtered out; finished in 12.85s
 error: test failed, to rerun pass `-p slicefs --lib`
+
+# task 2
+# HEAD 2a4d8f1e8427f3c75bb2ece90494fd99ff13cb15 (the Task 1 commit; the tree adds only the Task 2 tests)
+# all the Task 2 tests pass at the Task 1 commit: they are guards; Task 3 gives each a mutation
+running 9 tests
+test retry::tests::an_endless_item_gets_one_last_attempt_at_a_stop ... ok
+test request::tests::patience_restart_reads_the_count_and_the_clock_as_one_snapshot ... ok
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it ... ok
+test retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period ... ok
+test patient_wait_tests::rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view ... ok
+test patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file ... ok
+test patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order ... ok
+test patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back ... ok
+test patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 879 filtered out; finished in 6.73s
+
+# task 2, extra: the end-to-end tests of Task 2 with the body of release_request_parked put back to the one-try release of the plan start (the stub of Task 1); a temporary edit, reverted after the run
+running 5 tests
+test patient_wait_tests::rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view ... ok
+test patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back ... FAILED
+test patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate ... FAILED
+test patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file ... FAILED
+test patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order ... FAILED
+thread 'patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back' (117497843) panicked at crates/slicefs/src/patient_wait_tests.rs:2643:5:
+the release replied after 59s: the hand-back is at 10s
+thread 'patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate' (117497844) panicked at crates/slicefs/src/patient_wait_tests.rs:4411:5:
+assertion `left == right` failed: the release must reply Ok when its gate wait ends at the stall limit (it waited on the clock: true)
+  left: Ok((false, 60s))
+ right: Ok((true, 60s))
+thread 'patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file' (117497846) panicked at crates/slicefs/src/patient_wait_tests.rs:4350:5:
+the first release: Error(5)
+thread 'patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order' (117497847) panicked at crates/slicefs/src/patient_wait_tests.rs:4295:5:
+the first release: Error(5)
+test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 883 filtered out; finished in 2.40s

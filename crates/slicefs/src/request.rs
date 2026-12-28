@@ -874,6 +874,34 @@ mod tests {
         assert_eq!(p.check(NO_PART), Verdict::Stalled, "a change in the start is not a change after the start");
     }
 
+    /// #853, M45: `restart` reads the store count and the clock as one
+    /// snapshot. The wait saw one change before (its epoch is not 0) and
+    /// then stalled. In the restart the clock of the test adds 1 to the
+    /// store count inside `now()`: that change came before the time of the
+    /// restart, so with no later change the next check gives `Stalled` at
+    /// exactly the restart time + the limit, not one limit later.
+    #[test]
+    fn patience_restart_reads_the_count_and_the_clock_as_one_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual = ManualClock::new();
+        let bump = Arc::new(BumpClock { clock: manual.clone(), armed: std::sync::Mutex::new(None) });
+        let mut engine = chunk_store::engine::dir_store(dir.path()).unwrap();
+        engine.clock = bump.clone();
+        let progress = Arc::clone(&engine.progress);
+        let content: Content = Arc::new(chunk_store::ChunkStore::new(engine, metadata::refs::options()).unwrap());
+        let mut p = Patience::start(&content, LIMIT, None);
+        progress.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(p.check(NO_PART), Verdict::Wait, "the rig: one change before the stall");
+        manual.advance(LIMIT);
+        assert_eq!(p.check(NO_PART), Verdict::Stalled, "the rig: the stall");
+        *bump.armed.lock().unwrap() = Some(Arc::clone(&progress));
+        p.restart();
+        manual.advance(LIMIT - NS);
+        assert_eq!(p.check(NO_PART), Verdict::Wait, "no stall before the restart time + the limit");
+        manual.advance(NS);
+        assert_eq!(p.check(NO_PART), Verdict::Stalled, "a change in the restart is not a change after the restart: the stall is at exactly the restart time + the limit");
+    }
+
     #[test]
     fn patience_stalls_at_exactly_the_limit_and_not_before() {
         let st = store();

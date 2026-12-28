@@ -2654,24 +2654,29 @@ fn e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back() {
     assert!(content == data, "a new mount reads the file back");
 }
 
-/// ENG-01 / D-10 end to end: a release on a mount has no park, so it gets no
-/// hand-back. Both upload slots wait in the slow backend and the open pack is
-/// full; the release of a dirty file must put. At 59 s the held uploads end,
-/// the helpers stop, and the disk is free. The release gives Ok at or after
-/// that upload end (no error at 10 s), no put hands back, and a new mount
-/// reads the file back. On the base: an error at 10 s.
+/// ENG-03 / D-07 end to end (Phase 70 D-10, rewritten by Plan 71-06): a
+/// release now has a park, so it hands back like write, flush and fsync.
+/// Both upload slots wait in the slow backend and the open pack is full;
+/// the release of a dirty file must put. The release request runs with the
+/// park of the mount (`SLOT_YIELD`). Its first attempt hands back at 10 s:
+/// one put hands back, the release parks the rest of its work and replies
+/// `Ok` (no error, no wait for the uploads). At 59 s the held uploads end,
+/// the helpers stop, and the disk is free. The parked item then finalizes
+/// the file, and a new mount reads it back. Phase 70 had the one-try
+/// release here: no hand-back, `Ok` only after the upload end at 59 s.
 ///
 /// The event at 59 s does not wait for the release. While an event runs, the
 /// clock does not move. In one run of the full suite, an event that waited
 /// for the release reached its bound (10 s of real time), and the release
 /// returned only after the clock moved again. After this event no upload is
-/// held and no helper puts, so the release uploads its own pack on its
-/// thread with no wait off the clock.
+/// held and no helper puts, so the parked item uploads its own pack on the
+/// retry thread with no wait off the clock.
 #[test]
-fn e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end() {
+fn e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back() {
     let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
     let started = m.start();
     let fs = Arc::clone(&started.fs);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
     let (ino, fh) = fs.test_create(1, "released", 0o644, 0, 0, 0).unwrap();
     let data = seeded(8, CHUNK);
     assert_eq!(fs.test_write(fh, 0, &data), Ok(CHUNK as u32));
@@ -2683,17 +2688,29 @@ fn e2e_eng03_a_release_on_a_mount_gets_no_hand_back_and_waits_while_uploads_end(
     // Up to the event the helpers wait in their held uploads: only the
     // release can hand back.
     let yields = fs.content().slot_yields();
-    let r = m.manual.drive(STEP, 4 * LIMIT, || fs.test_release(ino, fh));
-    let at = m.manual.now() - t0;
+    let r = m.manual.drive(STEP, 4 * LIMIT, || crate::fuse_callbacks::release_request_parked(&fs, &park, ino, fh));
+    let handed = m.manual.now() - t0;
     let yielded = fs.content().slot_yields() - yields;
+    let parked = (park.len(), fs.handle(fh).is_some());
     m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
     script.join();
+    m.manual.advance_until(STEP, 4 * LIMIT, || park.is_empty());
+    let done_at = m.manual.now() - t0;
+    let cell = fs.test_cell_of(ino);
+    let drained = park.close_and_drain(LIMIT);
+    let slot_yield = park.slot_yield();
+    drop(park);
     drop(fs);
     let committed = m.unmount(started);
     let content = m.read_back("released");
-    assert_eq!(r, Ok(()), "the release gave {r:?} after {at:?}: with no park it gets no hand-back and waits while uploads end");
-    assert!(at >= ROUND, "the release ended after {at:?}, before the first upload end");
-    assert_eq!(yielded, 0, "a put handed back while the release waited: a release has no park");
+    assert_eq!(slot_yield, Some(SLOT_YIELD), "the park of a mount has the hand-back SLOT_YIELD");
+    assert!(matches!(r, EmptyResult::Ok), "the release gave {r:?} after {handed:?}: it must hand back, park and reply Ok");
+    assert!(handed >= SLOT_YIELD && handed <= SLOT_YIELD + STEP, "the release replied after {handed:?}: the hand-back is at {SLOT_YIELD:?}");
+    assert_eq!(yielded, 1, "one put of the release handed back");
+    assert_eq!(parked, (1, false), "the release parked the rest of its work and freed its handle");
+    assert!(done_at >= ROUND, "the parked item ended after {done_at:?}, before the upload end at {ROUND:?}");
+    assert_eq!(cell, None, "the parked item finalized the file");
+    assert_eq!(drained, Ok(()), "the park drained");
     assert!(committed, "the unmount commits");
     assert!(content == data, "a new mount reads the file back");
 }
@@ -2795,11 +2812,13 @@ fn e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back(
 /// ENG-01 / D-02 end to end (the tracer of Plan 70-03): `mount.stall_limit`
 /// of the config ends the slot wait of a put. The config sets 7 s. Both
 /// upload slots wait in the slow backend, the open pack is full, and no
-/// upload ends. The release of a dirty file must put; a release has no
-/// park, so it has no hand-back. It gives an error at exactly 7 s after its
-/// start (one step of the clock), and the stall counts once on
-/// `busy.slot_wait`, with no hand-back. The content of the failed release is
-/// not checked here (Phase 71, REL-01).
+/// upload ends. The release of a dirty file must put. The test runs the
+/// one-try `test_release` (D-04 of Phase 71 keeps it): it has no park, so
+/// it has no hand-back (the release request of a mount has a park and
+/// hands back since Plan 71-06, D-07). It gives an error at exactly 7 s
+/// after its start (one step of the clock), and the stall counts once on
+/// `busy.slot_wait`, with no hand-back. The content of the failed release
+/// is not checked here (the rel01 tests check it).
 #[test]
 fn e2e_eng01_the_stall_limit_of_the_config_ends_the_slot_wait_of_a_release_on_a_mount() {
     const STALL: Duration = Duration::from_secs(7);
@@ -2825,7 +2844,7 @@ fn e2e_eng01_the_stall_limit_of_the_config_ends_the_slot_wait_of_a_release_on_a_
     assert!(r.is_err(), "the release gave {r:?} after {at:?}: with no upload end it must end at the stall limit of the config");
     assert!(at >= STALL && at <= STALL + STEP, "the release ended after {at:?}: the stall limit of the config is {STALL:?}");
     assert_eq!(counted, 1, "the stall did not count once on busy.slot_wait");
-    assert_eq!(yielded, 0, "a release has no park: it must not hand back");
+    assert_eq!(yielded, 0, "the one-try release has no park: it must not hand back");
     assert!(committed, "the unmount commits");
 }
 
@@ -2849,7 +2868,9 @@ const RELEASE: &str = "the release of the test";
 /// ENG-02 end to end: a lost lease ends a release that waits for a slot. On
 /// a mount, file A is written, released and committed, and file B is dirty.
 /// Both upload slots wait in the slow backend and the open pack is full, so
-/// the release of B must wait for a slot. It has no park, so no hand-back.
+/// the release of B must wait for a slot. The test runs the one-try
+/// `test_release` (D-04 of Phase 71 keeps it): it has no park, so no
+/// hand-back.
 /// At 5 s another writer takes the branch by force. The renew thread of the
 /// mount sees the lost lease at its next renewal, and the release ends with
 /// an error then: at most `renew_every` and one step after the take-over,
@@ -4268,4 +4289,245 @@ fn rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later() {
     assert_eq!(drained, Ok(()), "the park drained");
     assert!(committed, "the unmount commits");
     assert!(content == data, "a new mount reads the file back");
+}
+
+/// The time of the second release request of a rel01 test.
+const RELEASE_TIME_2: (i64, u32) = (1_700_000_100, 9);
+
+/// A write handle of `ino` through the handler.
+fn open_rw(fs: &SliceFsFilesystem, ino: u64) -> u64 {
+    match crate::handlers::handle_open(fs, ino, libc::O_RDWR) {
+        crate::handlers::OpenResult::Ok(fh, _) => fh,
+        crate::handlers::OpenResult::Error(e) => panic!("open {ino}: errno {e}"),
+    }
+}
+
+/// A release request through the park `park`, with the oplog time `time`,
+/// on the calling thread while the clock moves (`drive`); the result and
+/// the clock time after `t0` at the reply.
+fn release_on(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u64, time: (i64, u32)) -> (EmptyResult, Duration) {
+    let t0 = m.manual.now();
+    let r = m.manual.drive(STEP, 2 * LIMIT, || {
+        let _time = crate::oplog::Clock::freeze_at(time);
+        crate::fuse_callbacks::release_request_parked(fs, park, ino, fh)
+    });
+    (r, m.manual.now() - t0)
+}
+
+/// D-06, D-09, M33: two releases of one inode finish in the order of the
+/// requests (the FIFO of the inode in the park). On a busy store (both
+/// upload slots wait, the open pack is full) the release of the first
+/// write handle parks its finalize. Then a second write handle of the file
+/// is opened and written, and released: the inode has a parked item, so the
+/// second release goes behind it with no attempt of its own and replies
+/// `Ok` at once (no clock move). Its handle stays in the table until its
+/// item runs. The first item then finds a write handle (the second one) and
+/// ends with no finalize and no record. The second item detaches its
+/// handle, finalizes when the disk is free, and appends the one `Release`
+/// record, with the time of the second request. A new mount reads both
+/// writes back. If the second release ran its own first attempt (M33), it
+/// would detach at once, and the first item would retire the cell with the
+/// time of the first request.
+#[test]
+fn rel01_two_releases_of_one_inode_finish_in_order() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh1) = create_logged(&fs, "order.bin");
+    let first = seeded(71, CHUNK);
+    write_logged(&fs, fh1, 0, &first);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r1, _) = release_on(&m, &fs, &park, ino, fh1, RELEASE_TIME);
+    let parked_first = park.len();
+    let fh2 = open_rw(&fs, ino);
+    let second = seeded(72, 1000);
+    write_logged(&fs, fh2, CHUNK as u64, &second);
+    let (r2, at2) = release_on(&m, &fs, &park, ino, fh2, RELEASE_TIME_2);
+    let after_second = (park.len(), fs.handle(fh1).is_some(), fs.handle(fh2).is_some());
+    helpers.free();
+    m.manual.advance_until(STEP, 4 * LIMIT, || park.is_empty());
+    let cell = fs.test_cell_of(ino);
+    let logged = release_times(&fs, ino);
+    let handles = (fs.handle(fh1).is_some(), fs.handle(fh2).is_some(), fs.test_open_count(ino));
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("order.bin");
+    assert!(matches!(r1, EmptyResult::Ok), "the first release: {r1:?}");
+    assert_eq!(parked_first, 1, "the first release parked its finalize");
+    assert!(matches!(r2, EmptyResult::Ok), "the second release: {r2:?}");
+    assert_eq!(at2, Duration::ZERO, "the second release replied with no clock move: it goes behind the item of its inode");
+    assert_eq!(after_second, (2, false, true), "both items are parked in order; the second handle stays until its item runs");
+    assert_eq!(cell, None, "the last item retired the cell");
+    assert_eq!(logged, vec![RELEASE_TIME_2], "one Release record, appended by the last item, with the time of the second request");
+    assert_eq!(handles, (false, false, 0), "both handles are freed once");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    let mut model = first;
+    model.extend_from_slice(&second);
+    assert!(content == model, "a new mount reads both writes back");
+}
+
+/// D-06, D-09, pitfall 3, M34: a release is parked on a busy store. While
+/// it waits, the file is opened again and written (a new writer owns the
+/// cell: one write handle). Then the disk is free. The parked item finds
+/// the new writer and ends with no finalize: the cell lives on with one
+/// write handle and no record. The new writer writes again and is
+/// released: its release stores the cell and appends the one `Release`
+/// record. A new mount reads back the bytes of all three writes. If the
+/// parked finalize retired the cell of the new writer (M34), the cell
+/// would be gone while the new handle is open.
+#[test]
+fn rel01_a_release_then_a_new_open_and_write_of_the_same_file() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, fh1) = create_logged(&fs, "again.bin");
+    let first = seeded(73, CHUNK);
+    write_logged(&fs, fh1, 0, &first);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r1, _) = release_on(&m, &fs, &park, ino, fh1, RELEASE_TIME);
+    let parked = (park.len(), fs.test_cell_of(ino));
+    let fh2 = open_rw(&fs, ino);
+    let second = seeded(74, 1000);
+    write_logged(&fs, fh2, CHUNK as u64, &second);
+    let opened = fs.test_cell_of(ino);
+    helpers.free();
+    m.manual.advance_until(STEP, 4 * LIMIT, || park.is_empty());
+    let after_item = (fs.test_cell_of(ino), release_times(&fs, ino));
+    let third = seeded(75, 1000);
+    write_logged(&fs, fh2, (CHUNK + second.len()) as u64, &third);
+    let (r2, _) = release_on(&m, &fs, &park, ino, fh2, RELEASE_TIME_2);
+    let after_release = (park.len(), fs.test_cell_of(ino), release_times(&fs, ino));
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("again.bin");
+    let view = |write_handles| Some(crate::filesystem::CellView { write_handles, dirty: true });
+    assert!(matches!(r1, EmptyResult::Ok), "the first release: {r1:?}");
+    assert_eq!(parked, (1, view(0)), "the first release parked its finalize; the dirty cell stays");
+    assert_eq!(opened, view(1), "the new writer owns the cell: one write handle");
+    assert_eq!(after_item, (view(1), Vec::new()), "the parked item left the cell of the new writer: not retired, one write handle, no record");
+    assert!(matches!(r2, EmptyResult::Ok), "the release of the new writer: {r2:?}");
+    assert_eq!(after_release, (0, None, vec![RELEASE_TIME_2]), "the release of the new writer retired the cell and appended the one Release record");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    let mut model = first;
+    model.extend_from_slice(&second);
+    model.extend_from_slice(&third);
+    assert!(content == model, "a new mount reads back the bytes of all three writes");
+}
+
+/// D-06, D-08, M29: a release whose gate wait ends (the gate is held
+/// exclusive past the stall limit, no progress) replies `Ok` and parks
+/// with its handle not detached. A second write handle of the file is
+/// open, so the detach shows in `write_handles` (2, then 1). Until the
+/// gate is free the handle stays in the table. Then the item gets the
+/// gate, detaches the handle once (`write_handles` goes down by one) and
+/// ends (the other handle owns the cell). The release of the other handle
+/// stores the file, and a new mount reads it back.
+#[test]
+fn rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = Arc::new(RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap());
+    let (ino, fh1) = create_logged(&fs, "gated.bin");
+    let data = seeded(76, CHUNK);
+    write_logged(&fs, fh1, 0, &data);
+    let fh2 = open_rw(&fs, ino);
+    let limit = fs.stall_limit();
+    let t0 = m.manual.now();
+    let (go, holder) = hold_gate_on(&fs);
+    let (tx, rx) = channel();
+    let (f, p, clock) = (Arc::clone(&fs), Arc::clone(&park), fs.clock());
+    let waiter = std::thread::spawn(move || {
+        let r = crate::fuse_callbacks::release_request_parked(&f, &p, ino, fh1);
+        tx.send((r, clock.now())).ok();
+    });
+    let on_clock = rt::seen(|| m.manual.describe().contains("a wait for the commit gate"));
+    m.manual.advance(limit);
+    let got = rt::within(&rx);
+    let held = (fs.handle(fh1).is_some(), fs.test_cell_of(ino), park.len());
+    go.send(()).ok();
+    holder.join().expect("the holder of the gate ended");
+    rt::until("the release thread ended", || waiter.is_finished());
+    waiter.join().expect("the release thread ended with no panic");
+    m.manual.advance_until(STEP, LIMIT, || park.is_empty());
+    let after_item = (fs.handle(fh1).is_some(), fs.test_cell_of(ino), fs.test_open_count(ino));
+    let (r2, _) = release_on(&m, &fs, &park, ino, fh2, RELEASE_TIME_2);
+    let after_release = (fs.test_cell_of(ino), release_times(&fs, ino));
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("gated.bin");
+    let view = |write_handles| Some(crate::filesystem::CellView { write_handles, dirty: true });
+    let gave = got.map(|(r, at)| (matches!(r, EmptyResult::Ok), at - t0));
+    assert_eq!(gave, Ok((true, limit)), "the release must reply Ok when its gate wait ends at the stall limit (it waited on the clock: {on_clock})");
+    assert_eq!(held, (true, view(2), 1), "until the gate is free the handle stays, both write handles count, and the park holds the item");
+    assert_eq!(after_item, (false, view(1), 1), "the item got the gate and detached its handle once: one write handle and one open handle left");
+    assert!(matches!(r2, EmptyResult::Ok), "the release of the other handle: {r2:?}");
+    assert_eq!(after_release, (None, vec![RELEASE_TIME_2]), "the release of the other handle retired the cell and appended the one Release record");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// D-06, a `follow` mount: a release request through the park frees the
+/// view of its handle as the one-try release does (`release_logged` on a
+/// `follow` mount): the decoded-chunk slot of the inode in that view is
+/// free after the reply, and nothing is parked. A release that took the
+/// path of a write cell (the detach and the finalize) would keep the view
+/// and its slot.
+#[test]
+fn rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view() {
+    let m = slow_mount();
+    let started = m.start();
+    let (ino, fh) = started.fs.test_create(1, "followed", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(77, CHUNK);
+    assert_eq!(started.fs.test_write(fh, 0, &data), Ok(CHUNK as u32));
+    assert_eq!(started.fs.test_release(ino, fh), Ok(()));
+    assert!(m.unmount(started), "the writer mount commits");
+    let args = crate::mount::StartArgs { read_only: true, follow_interval_secs: Some(60), ..crate::mount::StartArgs::default() };
+    let follower = m.start_args(&args);
+    let fs = Arc::clone(&follower.fs);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+    let ino = match crate::handlers::handle_lookup(&fs, 1, "followed") {
+        crate::handlers::EntryResult::Ok(ino, _) => ino,
+        crate::handlers::EntryResult::Error(e) => panic!("lookup: errno {e}"),
+    };
+    let fh = match crate::handlers::handle_open(&fs, ino, libc::O_RDONLY) {
+        crate::handlers::OpenResult::Ok(fh, _) => fh,
+        crate::handlers::OpenResult::Error(e) => panic!("open: errno {e}"),
+    };
+    // 1 KiB: every chunk of the default profile is larger, so its slot is kept.
+    let read = match crate::handlers::handle_read_fh(&fs, ino, fh, 0, 1024) {
+        crate::handlers::DataResult::Ok(d) => d,
+        crate::handlers::DataResult::Error(e) => panic!("read: errno {e}"),
+    };
+    let slots = Arc::clone(m.app.buffers().slots());
+    let held_before = slots.stats().held;
+    let r = crate::fuse_callbacks::release_request_parked(&fs, &park, ino, fh);
+    let held_after = slots.stats().held;
+    let parked = park.len();
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    follower.stop();
+    assert!(read == data[..1024], "the follower reads the file");
+    assert!(held_before >= 1, "the rig: the read keeps the slot of its chunk");
+    assert!(matches!(r, EmptyResult::Ok), "the release: {r:?}");
+    assert_eq!(held_after, 0, "the release freed the slot of the inode in the view of its handle");
+    assert_eq!(parked, 0, "nothing is parked");
+    assert_eq!(drained, Ok(()), "the park drained");
 }
