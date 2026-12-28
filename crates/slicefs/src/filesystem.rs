@@ -6311,6 +6311,12 @@ impl SliceFsFilesystem {
             // EIO: the replay must not take it for a gone inode (#846
             // review WR-03).
             if let Err(e) = self.meta.get_inode(ino) {
+                // A busy read (owner answer Q1 of Phase 71): the busy mark
+                // of this thread, as `manifest_err` sets it, so a caller
+                // that can wait (the replay) tries the open again.
+                if matches!(e, MetaError::Busy { .. }) {
+                    chunk_store::mark_store_busy();
+                }
                 return (Err(meta_error_to_errno(&e)), None);
             }
             self.open_handle(ino, is_write, flags & libc::O_APPEND != 0)

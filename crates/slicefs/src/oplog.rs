@@ -415,20 +415,27 @@ impl<'a> Replayer<'a> {
                 }
             }
             Op::Write { ino, offset, data } => {
+                // The open makes no put (no `O_TRUNC`), but its read of the
+                // inode can be busy (`open_logged` sets the busy mark), so it
+                // runs on the retry too (owner decision 3).
+                let open = || handlers::handle_open(fs, *ino, libc::O_RDWR);
                 let fh = match self.handles.get(ino) {
                     Some(&fh) => fh,
-                    None => match handlers::handle_open(fs, *ino, libc::O_RDWR) {
-                        handlers::OpenResult::Ok(fh, _) => { self.handles.insert(*ino, fh); fh }
-                        // A gone inode (replay reclaimed it) is skipped. Any
-                        // other error (a store read error is EIO) stops the
-                        // replay: the bytes must not be dropped (WR-03).
-                        handlers::OpenResult::Error(libc::ENOENT) => { self.stats.skipped += 1; return Ok(()); }
-                        handlers::OpenResult::Error(e) => return Err(bad("write", e)),
+                    None => match handlers::retry_busy(fs, "replay open", open, |r| r.errno().is_some()) {
+                        handlers::Retried::Done(r) => match r {
+                            handlers::OpenResult::Ok(fh, _) => { self.handles.insert(*ino, fh); fh }
+                            // A gone inode (replay reclaimed it) is skipped.
+                            // Any other error (a store read error is EIO)
+                            // stops the replay: the bytes must not be
+                            // dropped (WR-03).
+                            handlers::OpenResult::Error(libc::ENOENT) => { self.stats.skipped += 1; return Ok(()); }
+                            handlers::OpenResult::Error(e) => return Err(bad("write", e)),
+                        },
+                        handlers::Retried::GaveUp { last, why, .. } => return Err(fail("write", (last.errno().unwrap_or(libc::EIO), Some(why)))),
                     },
                 };
-                // The open makes no put (no `O_TRUNC`), so it is not
-                // retried. The write is: a busy write applied nothing, so
-                // it can run again (`handlers::handle_write_retrying`, in
+                // The write runs on the retry: a busy write applied nothing,
+                // so it can run again (`handlers::handle_write_retrying`, in
                 // its typed form for the give-up text).
                 match handlers::write_retried(fs, "replay write", || handlers::handle_write(fs, fh, *offset, data)) {
                     handlers::Retried::Done(r) => {
@@ -440,10 +447,19 @@ impl<'a> Replayer<'a> {
                 }
             }
             Op::Flush { ino } => {
-                if let Some(&fh) = self.handles.get(ino)
-                    && let Some(e) = handlers::handle_flush(fs, *ino, fh).errno()
-                {
-                    return Err(bad("flush", e));
+                // The retry of `handle_flush` (`busy_retrying`), typed, so a
+                // give-up names the reason (owner decision 2, D-11). A flush
+                // can run again: a failed try leaves the stream and the
+                // manifest as they were.
+                if let Some(&fh) = self.handles.get(ino) {
+                    match handlers::retry_busy(fs, "replay flush", || handlers::flush_once(fs, *ino, fh), |r| matches!(r, handlers::EmptyResult::Error(libc::EIO))) {
+                        handlers::Retried::Done(r) => {
+                            if let Some(e) = r.errno() {
+                                return Err(bad("flush", e));
+                            }
+                        }
+                        handlers::Retried::GaveUp { last, why, .. } => return Err(fail("flush", (last.errno().unwrap_or(libc::EIO), Some(why)))),
+                    }
                 }
             }
             Op::Release { ino } => {
@@ -632,7 +648,7 @@ macro_rules! errno_of {
     )*};
 }
 
-errno_of!(EntryResult, EmptyResult, AttrResult, WriteResult);
+errno_of!(EntryResult, EmptyResult, AttrResult, WriteResult, OpenResult);
 
 #[cfg(test)]
 mod tests {
