@@ -5663,27 +5663,31 @@ mod tests {
         assert!(waited >= FREE_AT, "the recovery ended at {waited:?}, before the disk was free at {FREE_AT:?}");
     }
 
-    /// D-10 (`Op::Write`): the replay of a write of 4 MiB of noise streams
-    /// its chunks to the store during the record, so the `Write` arm meets
-    /// the busy store before the release at the end of the log. The disk is
-    /// held past one hand-back and is free 59 s later (store progress under
-    /// the stall limit of 60 s). A busy write applied nothing, so the replay
+    /// D-10 (`Op::Write`): the replay of a write of 256 KiB of noise to a new
+    /// file streams its chunks to the store during the record, so the
+    /// `Write` arm meets the busy store before the release at the end of the
+    /// log. The disk is held past one hand-back and is free 6 s later (store
+    /// progress under the stall limit of the recovery, 7 s here). The small
+    /// write and the short limit keep the work of the test small: with 4 MiB
+    /// and 60 s (57 tries) it passed the 120 s real-time bound of its
+    /// watchdog in a parallel suite run. A busy write applied nothing, so the replay
     /// tries it again: the recovery must end `Ok` after the free, and the
     /// file must read back in full. Before Plan 71-07 the first busy result
     /// of the write failed the replay (`(write) did not replay`); the log
     /// stayed.
     #[test]
     fn a_busy_write_in_a_replay_is_tried_again() {
-        const FREE_AT: Duration = Duration::from_secs(59);
+        const STALL_LIMIT: Duration = Duration::from_secs(7);
+        const FREE_AT: Duration = Duration::from_secs(6);
         let dog = rel02_watchdog("a_busy_write_in_a_replay_is_tried_again");
         let clock = storage_engine::ManualClock::new();
         let hook = ReplayHook::new(&clock, Duration::ZERO, false);
         let app = rel02_app(&clock, &hook);
         let (_dir, store) = r4_store(&app);
-        let bytes = noise(4 << 20, 25);
+        let bytes = noise(256 << 10, 25);
         crash_with_an_open_file(&app, &store, &bytes);
 
-        let run = rel02_run(&app, &clock, &hook, &store, crate::config::STALL_LIMIT_DEFAULT, |disk| {
+        let run = rel02_run(&app, &clock, &hook, &store, STALL_LIMIT, |disk| {
             disk.sleep_until(FREE_AT);
         });
         let (content, _, ended) = rel02_read_back(&app, &clock, &store, "open.bin");
