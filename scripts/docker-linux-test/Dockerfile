@@ -29,8 +29,8 @@ RUN curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/nextest.tar.
  && rm /tmp/nextest.tar.gz
 # slicecache (a build cache) from its release tarball, pinned the same way. run.sh switches it on.
 # SLICECACHE_SHA256 is the SHA-256 of that tarball; change both together.
-ARG SLICECACHE_VERSION=0.2.0
-ARG SLICECACHE_SHA256=fc58a9f99c9c9faf3346cb3a33cb663d648db8ed21ab2277cabc49989da2762d
+ARG SLICECACHE_VERSION=0.5.1
+ARG SLICECACHE_SHA256=ff88505e3edb022c9701fe98f2392ad706ac6adece489d878d6223b50434e05c
 RUN curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/slicecache.tar.gz \
       "https://github.com/o2alexanderfedin/slicecache/releases/download/v${SLICECACHE_VERSION}/slicecache-x86_64-unknown-linux-gnu.tar.gz" \
  && echo "${SLICECACHE_SHA256}  /tmp/slicecache.tar.gz" | sha256sum -c - \
