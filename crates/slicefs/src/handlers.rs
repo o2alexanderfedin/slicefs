@@ -327,9 +327,12 @@ pub fn handle_open(fs: &SliceFsFilesystem, ino: u64, flags: i32) -> OpenResult {
     }
 }
 
-/// Handle `release`: finalize write state for `fh` of inode `ino`. Only the
-/// release that finalized the cell (the last write handle) appends a
-/// `Release` record, in its last cell hold; it is written out here.
+/// Handle `release`: finalize write state for `fh` of inode `ino`. One try
+/// of both steps of a release (`SliceFsFilesystem::release_logged`): the
+/// detach of the handle, then the finalize of its cell. A busy store gives
+/// EIO, and the dirty cell stays in the map. Only the release that
+/// finalized the cell (the last write handle) appends a `Release` record,
+/// in its last cell hold; it is written out here.
 pub fn handle_release(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
     let l = logged();
     let (r, lsn) = fs.release_logged(ino, fh, Some(l.time));

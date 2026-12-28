@@ -1,0 +1,61 @@
+# HEAD 53712a87bd6ac18f5e582ba272f81da6cbb99fc0
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/mount.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# task 1: the tests run on the plan start commit plus the Task 1 stubs (release_detach gives None, finalize_released gives (Ok, None)) and the cfg(test) seams test_cell_of and test_open_count. The base in 71-base.txt is fe9f9a66; the merge base of the branch is 8513ab7f (PR #860).
+# cargo test -p slicefs --lib -- rel01_ handle_release_on_a_busy_store_gives_eio_and_keeps_the_cell_dirty
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.26s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 5 tests
+test patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns ... FAILED
+test patient_wait_tests::rel01_a_second_detach_is_a_no_op ... FAILED
+01a2bbaf-936c-74c1-8629-0a568a7ffdc1
+01a2bbaf-936c-7c68-bbc9-c7c9c9ad14c5
+01a2bbaf-936c-7066-9d41-5de5855103bf
+test patient_wait_tests::rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach ... FAILED
+test patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell ... FAILED
+test patient_wait_tests::handle_release_on_a_busy_store_gives_eio_and_keeps_the_cell_dirty ... ok
+
+failures:
+
+---- patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns stdout ----
+
+thread 'patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns' (115603466) panicked at crates/slicefs/src/patient_wait_tests.rs:3488:5:
+assertion `left == right` failed: the detach gives the write handle
+  left: None
+ right: Some(Detached { ino: 2, write: true })
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- patient_wait_tests::rel01_a_second_detach_is_a_no_op stdout ----
+
+thread 'patient_wait_tests::rel01_a_second_detach_is_a_no_op' (115603464) panicked at crates/slicefs/src/patient_wait_tests.rs:3467:5:
+assertion `left == right` failed: the first detach gives the write handle
+  left: None
+ right: Some(Detached { ino: 2, write: true })
+
+---- patient_wait_tests::rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach stdout ----
+01a2bbaf-9361-7938-97ef-da969d503c53 base
+
+thread 'patient_wait_tests::rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach' (115603465) panicked at crates/slicefs/src/patient_wait_tests.rs:3578:5:
+assertion `left == right` failed: the detach gives the write handle
+  left: None
+ right: Some(Detached { ino: 3, write: true })
+
+---- patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell stdout ----
+01a2bbaf-9361-7ccd-8fd5-4e77d3c47ee8 base
+
+thread 'patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell' (115603467) panicked at crates/slicefs/src/patient_wait_tests.rs:3533:5:
+assertion `left == right` failed: the detach gives the write handle
+  left: None
+ right: Some(Detached { ino: 3, write: true })
+
+
+failures:
+    patient_wait_tests::rel01_a_second_detach_is_a_no_op
+    patient_wait_tests::rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach
+    patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns
+    patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell
+
+test result: FAILED. 1 passed; 4 failed; 0 ignored; 0 measured; 865 filtered out; finished in 0.73s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101

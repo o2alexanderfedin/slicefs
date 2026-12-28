@@ -3482,3 +3482,197 @@ fn e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits() {
     assert_ne!(n, usize::MAX, "the probe did not run in the finalize wait");
     assert!(n >= 2, "the journal must hold the create and the write before the finalize waits: {n} records");
 }
+
+// ── REL-01: the release in two steps (D-05) ─────────────────────────────────
+
+/// The time of the release request in the tests of the second step.
+const RELEASE_TIME: (i64, u32) = (1_700_000_000, 7);
+
+/// The times of the `Release` records of `ino` in the journal of the branch
+/// of `fs`.
+fn release_times(fs: &SliceFsFilesystem, ino: u64) -> Vec<(i64, u32)> {
+    let log = fs.meta().branch_log().expect("the write log of the branch");
+    let mut times = Vec::new();
+    metadata::wal::replay(&log, &mut |rec| {
+        match rec {
+            metadata::wal::Record::Op(bytes) => {
+                if let Some(crate::oplog::Record { time, op: crate::oplog::Op::Release { ino: of } }) = crate::oplog::Record::decode(bytes)
+                    && of == ino
+                {
+                    times.push(time);
+                }
+            }
+        }
+        Ok(())
+    })
+    .expect("read the journal");
+    times
+}
+
+/// D-05, D-09: the first step of a release takes the handle from the table
+/// once. A second write handle of the inode stays open, so each wrong
+/// decrement shows. The first detach gives the handle and takes one off the
+/// write handles of the cell and off the open count. A second detach of the
+/// same handle gives `None` and changes nothing. On the base the step does
+/// not exist (a stub that gives `None`).
+#[test]
+fn rel01_a_second_detach_is_a_no_op() {
+    let rig = rig();
+    let (ino, fh) = rig.fs.test_create(1, "detached", 0o644, 0, 0, 0).unwrap();
+    assert_eq!(rig.fs.test_write(fh, 0, &seeded(1, 100)), Ok(100));
+    let (other, _) = rig.fs.test_open(ino, libc::O_RDWR).unwrap();
+    let state = || (rig.fs.test_cell_of(ino), rig.fs.test_open_count(ino));
+    let before = state();
+    let first = rig.fs.release_detach(fh);
+    let after_first = state();
+    let second = rig.fs.release_detach(fh);
+    let after_second = state();
+    let cell = |write_handles| Some(crate::filesystem::CellView { write_handles, dirty: true });
+    assert_eq!(before, (cell(2), 2), "the rig: two write handles of one dirty file");
+    assert_eq!(first, Some(crate::filesystem::Detached { ino, write: true }), "the first detach gives the write handle");
+    assert_eq!(after_first, (cell(1), 1), "the first detach takes one off the write handles and off the open count");
+    assert_eq!(second, None, "a second detach of the same handle gives nothing");
+    assert_eq!(after_second, after_first, "a second detach of the same handle changes nothing");
+    assert_eq!(rig.fs.test_release(ino, other), Ok(()), "the release of the other handle");
+}
+
+/// D-05, pitfall 3: after the detach of the last write handle, a new writer
+/// opens the file before the second step runs. The second step gives `Ok`
+/// and leaves the cell to the new writer: not retired, still dirty, one
+/// write handle (its last release finalizes). On the base the detach does
+/// not take the handle off, so the cell has two write handles.
+#[test]
+fn rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns() {
+    let rig = rig();
+    let (ino, fh) = rig.fs.test_create(1, "owned", 0o644, 0, 0, 0).unwrap();
+    assert_eq!(rig.fs.test_write(fh, 0, &seeded(2, 100)), Ok(100));
+    let detached = rig.fs.release_detach(fh);
+    let (writer, _) = rig.fs.test_open(ino, libc::O_RDWR).unwrap();
+    let r = rig.fs.finalize_released(ino, None);
+    let cell = rig.fs.test_cell_of(ino);
+    assert_eq!(detached, Some(crate::filesystem::Detached { ino, write: true }), "the detach gives the write handle");
+    assert_eq!(r, (Ok(()), None), "the second step gives Ok and logs nothing");
+    assert_eq!(cell, Some(crate::filesystem::CellView { write_handles: 1, dirty: true }), "the new writer owns the cell: not retired, dirty, one write handle");
+    assert_eq!(rig.fs.test_release(ino, writer), Ok(()), "the release of the new writer");
+    assert_eq!(rig.fs.test_cell_of(ino), None, "the last release of the new writer finalized and retired the cell");
+}
+
+/// D-05, WR-04: the second step of a release can run again. The store is
+/// busy for it: both upload slots wait in the held backend, the open pack
+/// is full, and the test thread hands back after `RIG_HAND_BACK`. The first
+/// call gives EIO with the busy mark, logs nothing, and the dirty cell stays
+/// in the map. After the store is free, the second call gives `Ok`, retires
+/// the cell and appends the one `Release` record of the inode, with the
+/// time of the release request (both calls get that time, as the park of
+/// Plan 71-06 keeps it). A new mount reads the file back. On the base the
+/// steps do not exist (stubs).
+#[test]
+fn rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    // The flusher is not the subject: no pass of it stores the file.
+    fs.test_pause_flusher(true);
+    let (ino, fh) = create_logged(&fs, "again.bin");
+    let data = seeded(41, 16 << 10);
+    write_logged(&fs, fh, 0, &data);
+    let detached = fs.release_detach(fh);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (first, busy) = m.manual.drive(STEP, LIMIT, || {
+        let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+        crate::filesystem::clear_store_busy();
+        let r = fs.finalize_released(ino, Some(RELEASE_TIME));
+        (r, crate::filesystem::take_store_busy())
+    });
+    let after_first = fs.test_cell_of(ino);
+    let logged_first = release_times(&fs, ino);
+    helpers.free();
+    let (second, lsn) = m.manual.drive(STEP, LIMIT, || fs.finalize_released(ino, Some(RELEASE_TIME)));
+    fs.log_write_out(lsn);
+    let after_second = fs.test_cell_of(ino);
+    let logged = release_times(&fs, ino);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("again.bin");
+    assert_eq!(detached, Some(crate::filesystem::Detached { ino, write: true }), "the detach gives the write handle");
+    assert_eq!(first, (Err(libc::EIO), None), "the first finalize meets the busy store and logs nothing");
+    assert!(busy, "the first finalize sets the busy mark of its thread");
+    assert_eq!(after_first, Some(crate::filesystem::CellView { write_handles: 0, dirty: true }), "after the busy finalize the dirty cell stays in the map (WR-04)");
+    assert!(logged_first.is_empty(), "no Release record before the cell is retired: {logged_first:?}");
+    assert_eq!(second, Ok(()), "the second finalize stores the file");
+    assert!(lsn.is_some(), "the second finalize appends the Release record");
+    assert_eq!(after_second, None, "the second finalize retires the cell");
+    assert_eq!(logged, vec![RELEASE_TIME], "one Release record, with the time of the release request");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// D-05, research P8: the file is unlinked while it is open (an orphan).
+/// The detach of its last handle reclaims the orphan and drops its dirty
+/// cell: its bytes belong to a deleted inode, so no store work is due. The
+/// store is busy (both upload slots wait, the open pack is full, the test
+/// thread hands back), and the second step still gives `Ok` with no store
+/// call. On the base the detach does not exist (a stub): the orphan stays.
+#[test]
+fn rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let (ino, fh) = create_logged(&fs, "orphan.bin");
+    write_logged(&fs, fh, 0, &seeded(42, 16 << 10));
+    assert!(matches!(crate::handlers::handle_unlink(&fs, 1, "orphan.bin"), EmptyResult::Ok), "the unlink of the open file");
+    let orphans = fs.test_orphan_count();
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 2));
+    let busy_retries = fs.store_busy_retries();
+    let (detached, finalized, busy) = m.manual.drive(STEP, LIMIT, || {
+        let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+        crate::filesystem::clear_store_busy();
+        let d = fs.release_detach(fh);
+        let f = fs.finalize_released(ino, Some(RELEASE_TIME));
+        (d, f, crate::filesystem::take_store_busy())
+    });
+    let after = (fs.test_orphan_count(), fs.test_cell_of(ino), fs.test_open_count(ino));
+    let retried = fs.store_busy_retries() - busy_retries;
+    helpers.free();
+    drop(fs);
+    let committed = m.unmount(started);
+    assert_eq!(orphans, 1, "the rig: the unlinked open file is an orphan");
+    assert_eq!(detached, Some(crate::filesystem::Detached { ino, write: true }), "the detach gives the write handle");
+    assert_eq!(after, (0, None, 0), "the detach reclaims the orphan and drops its dirty cell");
+    assert_eq!(finalized, (Ok(()), None), "the second step of an orphan gives Ok and logs nothing");
+    assert!(!busy && retried == 0, "no store call met the busy store (busy mark {busy}, busy retries {retried})");
+    assert!(committed, "the unmount commits");
+}
+
+/// D-04 guard: `handle_release` keeps its meaning. One try of both steps,
+/// EIO on a busy store, the handle is gone and the dirty cell stays in the
+/// map (WR-04). The unmount (destroy) then stores it, and a new mount reads
+/// the file back. It passes on the base too.
+#[test]
+fn handle_release_on_a_busy_store_gives_eio_and_keeps_the_cell_dirty() {
+    let m = slow_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let (ino, fh) = create_logged(&fs, "kept.bin");
+    let data = seeded(43, 16 << 10);
+    write_logged(&fs, fh, 0, &data);
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 3));
+    let r = m.manual.drive(STEP, LIMIT, || {
+        let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+        crate::handlers::handle_release(&fs, ino, fh)
+    });
+    let after = (fs.test_cell_of(ino), fs.test_open_count(ino), fs.handle(fh).is_some());
+    helpers.free();
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("kept.bin");
+    assert!(matches!(r, EmptyResult::Error(libc::EIO)), "the release on a busy store gives EIO: {r:?}");
+    assert_eq!(after, (Some(crate::filesystem::CellView { write_handles: 0, dirty: true }), 0, false), "the handle is gone and the dirty cell stays in the map");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "the unmount stored the dirty cell, and a new mount reads the file back");
+}

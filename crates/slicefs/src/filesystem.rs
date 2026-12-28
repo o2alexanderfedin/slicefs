@@ -1296,6 +1296,24 @@ pub(crate) struct Handle {
     pub(crate) append: bool,
 }
 
+/// A handle that `SliceFsFilesystem::release_detach` took from the table:
+/// its inode, and whether it was a write handle (then the second step of
+/// the release, `finalize_released`, is due for the inode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Detached {
+    pub(crate) ino: u64,
+    pub(crate) write: bool,
+}
+
+/// What a test sees of a live cell (`SliceFsFilesystem::test_cell_of`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CellView {
+    pub(crate) write_handles: usize,
+    /// The cell holds bytes that are not stored (not `is_clean`).
+    pub(crate) dirty: bool,
+}
+
 /// The per-inode reader of `SliceFsFilesystem::readers`, its seed and the
 /// decoded-chunk slot of the inode. The seed is a fork of the reader, taken
 /// after its last READ. A READ that finds the reader busy forks the seed (the
@@ -2269,22 +2287,6 @@ impl SliceFsFilesystem {
             return Ok(());
         }
         self.finalize(cell, g)
-    }
-
-    /// A write handle of `ino` ends (see `leave`). With `time`, a release
-    /// that finalized and retired the cell appends its `Release` record in
-    /// that last hold (D-08): not the release of a write handle that was
-    /// not the last, nor one whose finalize a new writer stopped.
-    fn release_write(&self, ino: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
-        let Some(cell) = self.cells.get(ino) else { return (Ok(()), None) };
-        let mut g = self.lock_cell(&cell);
-        if g.retired {
-            return (Ok(()), None);
-        }
-        let r = self.leave(&cell, &mut g);
-        let rec = |time| crate::oplog::Record { time, op: crate::oplog::Op::Release { ino: cell.ino } };
-        let lsn = if g.retired { time.and_then(|t| self.log_append(rec(t))) } else { None };
-        (r, lsn)
     }
 
     /// The last write handle of the cell `g` is gone (D-03): store its
@@ -4636,15 +4638,78 @@ impl SliceFsFilesystem {
     ///
     /// Empty files (byte_count==0) set empty manifest without CAS push.
     ///
-    /// The handle leaves the table first, so a write handle is counted out
-    /// of its cell exactly once; only the last write handle of the inode
-    /// finalizes. An unknown handle is ignored.
+    /// One try of both steps of a release (`release_logged`): the handle
+    /// leaves the table first, so a write handle is counted out of its cell
+    /// exactly once; only the last write handle of the inode finalizes. An
+    /// unknown handle is ignored. A busy store gives EIO, and the dirty cell
+    /// stays in the map.
     pub fn test_release(&self, ino: u64, fh: u64) -> Result<(), i32> {
         self.release_logged(ino, fh, None).0
     }
 
-    /// `test_release` that logs (see `release_write`); returns the LSN of
-    /// the `Release` record, if one was appended.
+    /// Step 1 of a release (D-05): take the handle `fh` from the table, take
+    /// one off the write handles of its cell (a write handle), and take one
+    /// off the open count of its inode (`uncount`). It does no store work.
+    /// It runs once for a handle: only one caller gets the handle from the
+    /// table, so a second call for the same `fh` gives `None` and changes
+    /// nothing. The open count goes down before the finalize of step 2: the
+    /// last handle of an unlinked inode reclaims the inode here and drops
+    /// its dirty cell (`reclaim_inode`), with no store work. Not for a
+    /// `follow` mount (`release_logged` ends a handle there).
+    pub(crate) fn release_detach(&self, fh: u64) -> Option<Detached> {
+        let h = self.take_handle(fh)?;
+        if h.write
+            && let Some(cell) = self.cells.get(h.ino)
+        {
+            let mut g = self.lock_cell(&cell);
+            if !g.retired {
+                g.write_handles = g.write_handles.saturating_sub(1);
+            }
+        }
+        self.uncount(h.ino);
+        Some(Detached { ino: h.ino, write: h.write })
+    }
+
+    /// Step 2 of a release (D-05): finalize the cell of `ino` (see
+    /// `finalize`). No cell or a retired cell gives `Ok`. A cell with a
+    /// write handle gives `Ok` too: a new writer owns it, and its last
+    /// release finalizes. It can run again: after an error the dirty cell
+    /// stays in the map (WR-04), and the next call stores it. With `time`
+    /// (the time of the release request), the call that retires the cell
+    /// appends the `Release` record of the inode in that hold (D-08); a
+    /// call that does not retire it appends nothing.
+    pub(crate) fn finalize_released(&self, ino: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
+        let Some(cell) = self.cells.get(ino) else { return (Ok(()), None) };
+        let mut g = self.lock_cell(&cell);
+        if g.retired || g.write_handles > 0 {
+            return (Ok(()), None);
+        }
+        let r = self.finalize(&cell, &mut g);
+        let rec = |time| crate::oplog::Record { time, op: crate::oplog::Op::Release { ino: cell.ino } };
+        let lsn = if g.retired { time.and_then(|t| self.log_append(rec(t))) } else { None };
+        (r, lsn)
+    }
+
+    /// Test seam: the write handles and the dirty state of the live cell of
+    /// `ino` (`None`: the map has no live cell for `ino`).
+    #[cfg(test)]
+    pub(crate) fn test_cell_of(&self, ino: u64) -> Option<CellView> {
+        let cell = self.cells.get(ino)?;
+        let g = self.lock_cell(&cell);
+        (!g.retired).then(|| CellView { write_handles: g.write_handles, dirty: !Self::is_clean(&g.file) })
+    }
+
+    /// Test seam: the open handles of `ino` that the table counts.
+    #[cfg(test)]
+    pub(crate) fn test_open_count(&self, ino: u64) -> usize {
+        self.handles.lock().open_count.get(&ino).copied().unwrap_or(0) as usize
+    }
+
+    /// `test_release` that logs: one try of both steps of a release (D-05,
+    /// D-04), `release_detach` and then, for a write handle,
+    /// `finalize_released` with `time`. Returns the LSN of the `Release`
+    /// record, if one was appended. An error leaves the handle detached and
+    /// the dirty cell in the map (WR-04).
     pub(crate) fn release_logged(&self, ino: u64, fh: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
         if self.follow.is_some() {
             // The handle ends: the view that it kept loses one user. The last
@@ -4664,10 +4729,10 @@ impl SliceFsFilesystem {
             drop(bound);
             return (Ok(()), None);
         }
-        let Some(h) = self.take_handle(fh) else { return (Ok(()), None) };
-        let result = if h.write { self.release_write(h.ino, time) } else { (Ok(()), None) };
-        self.uncount(h.ino);
-        result
+        match self.release_detach(fh) {
+            Some(Detached { ino, write: true }) => self.finalize_released(ino, time),
+            Some(Detached { write: false, .. }) | None => (Ok(()), None),
+        }
     }
 
     /// Flush the write buffer for `fh` to CAS, then reset the buffer to empty.
