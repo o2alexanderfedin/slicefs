@@ -5935,6 +5935,105 @@ mod tests {
         );
     }
 
+    /// D-11 (M10), the rule of `replay_log` itself: a replay that gives up
+    /// at the end of the log (the release of `open.bin` meets a busy store
+    /// with no progress for the stall limit, 2 s here) marks nothing as
+    /// replayed (`note_replayed`). So a commit of the same file system after
+    /// the free of the store does not cover the log: both records stay. The
+    /// mount never makes that commit (`recover_pending` returns the error
+    /// and drops the file system: a commit would also put the half replay in
+    /// the head, and the next start could not replay the create again), so
+    /// only this test sees the mark. The busy store is the REL-02 rig: two
+    /// helpers keep both upload slots full in the held disk, and the replay
+    /// thread hands back after `REL02_HAND_BACK`.
+    #[test]
+    fn a_failed_replay_marks_nothing_as_replayed() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use storage_engine::Clock as _;
+        const STALL_LIMIT: Duration = Duration::from_secs(2);
+        let dog = rel02_watchdog("a_failed_replay_marks_nothing_as_replayed");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let app = rel02_app(&clock, &hook);
+        let (_dir, store) = r4_store(&app);
+        crash_with_an_open_file(&app, &store, &noise(3000, 28));
+
+        // The steps of `recover_pending` up to the replay.
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let opened = check_writable(&app, &store).unwrap();
+        let (io, log) = open_branch_io(&app, &store, "b", None, None, NODE_CACHE_BYTES, None).unwrap();
+        let cs = Arc::clone(io.lock().unwrap().store());
+        let state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap();
+        assert_eq!(state.pending, 2, "the log holds the create and the write");
+        let opts = crate::mount_target::RecoverOpts {
+            hash: None,
+            wal_config: WalConfig::PerOp,
+            meta_cache_size: NODE_CACHE_BYTES,
+            zstd_level: args.zstd_level,
+            dirty: &args.dirty,
+            header: opened.header.as_ref(),
+            message: None,
+            stall_limit: STALL_LIMIT,
+        };
+        let meta = open_meta(&store, &io, &log, state.head, state.note.clone(), opts.header, opts.wal_config.clone(), None).unwrap();
+        let fs = recovery_fs(meta, &io, &store, &opts);
+
+        // Ends the hold and stops the helpers, also on a panic.
+        struct EndHold<'a>(&'a ReplayHook, &'a AtomicBool);
+        impl Drop for EndHold<'_> {
+            fn drop(&mut self) {
+                self.1.store(true, SeqCst);
+                self.0.hold_writes(false);
+            }
+        }
+        let (stop, alive) = (AtomicBool::new(false), AtomicUsize::new(2));
+        let replayed = std::thread::scope(|s| {
+            let _end = EndHold(&hook, &stop);
+            hook.hold_writes(true);
+            for h in 0..2u64 {
+                let (cs, stop, alive) = (&cs, &stop, &alive);
+                s.spawn(move || {
+                    let _hand_back = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+                    let mut n = 0u64;
+                    while !stop.load(SeqCst) {
+                        // An error is a busy store: the loop looks at `stop`.
+                        let _ = cs.put(&noise(256 << 10, (h << 40) | n));
+                        n += 1;
+                    }
+                    alive.fetch_sub(1, SeqCst);
+                });
+            }
+            assert!(hook.wait_parked(2), "the two uploads of the helpers did not park");
+            clock.drive(REL02_STEP, Duration::from_secs(60), || {
+                let r = {
+                    let _hand_back = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+                    fill_to_the_cap(&cs).map(|()| crate::oplog::replay_log(&fs, &log))
+                };
+                // The free of the disk: the clock moves while the helpers end.
+                stop.store(true, SeqCst);
+                hook.hold_writes(false);
+                while alive.load(SeqCst) > 0 {
+                    clock.sleep(REL02_STEP);
+                }
+                r
+            })
+        });
+        let replayed = replayed.expect("the fill of the open packs");
+        let Err(e) = &replayed else { panic!("the replay must give up at the release: {replayed:?}") };
+        assert!(e.starts_with("the release of inode ") && e.contains("made no progress for 2s"), "the give-up of the release: {e}");
+        let committed = clock.drive(REL02_STEP, Duration::from_secs(60), || fs.meta().begin_commit_with(None).and_then(|p| fs.meta().finish_commit_outcome(p)));
+        assert!(committed.is_ok(), "the commit after the failed replay: {committed:?}");
+        let pending = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap().pending;
+        let _ = fs.meta().shutdown_wal();
+        drop(fs);
+        drop(log);
+        assert!(clock.drive(REL02_STEP, Duration::from_secs(60), || cs.close()).is_ok(), "the chunk store closes");
+        drop(cs);
+        drop(io);
+        drop(dog);
+        assert_eq!(pending, 2, "a failed replay must mark nothing as replayed: a commit after it covered the log");
+    }
+
     /// REL-02 (D-12, pitfall 5): a stop ends the replay at once and keeps
     /// the log. The disk is held. In the first pause of the recovery (after
     /// its first busy put) the script sets the process part of the stop flag
