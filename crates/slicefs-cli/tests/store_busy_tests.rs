@@ -1640,7 +1640,7 @@ fn a_busy_truncate_in_a_replay_fails_the_replay() {
 }
 
 /// D-10, D-11: a record of each kind that puts (a write, a symbolic link,
-/// a size change, and a release of a replay handle), on a store with no
+/// a size change, a release and a flush of a replay handle), on a store with no
 /// progress. Both upload slots wait in the held disk, the ordinary open pack
 /// is at its object count, and a put gives up at the slot stall (1 s). The
 /// replay waits on the retry and gives up at the stall limit of the file
@@ -1654,7 +1654,7 @@ fn a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit() {
     const STALL_LIMIT: Duration = Duration::from_secs(7);
     type Ops = fn(u64) -> Vec<Op>;
     let _dog = watchdog();
-    let cases: [(&str, Ops); 4] = [
+    let cases: [(&str, Ops); 5] = [
         // A new file (a write over stored bytes goes to an overlay in RAM)
         // and 4 MiB: the stream steps of the write put during the record.
         ("write", |_| {
@@ -1666,6 +1666,14 @@ fn a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit() {
         ("symlink", |_| vec![Op::Symlink { parent: 1, name: "l".into(), target: "the/target/of/a/busy/symlink".into(), uid: 501, gid: 20, ino: 1000 }]),
         ("setattr", |ino| vec![Op::Setattr { ino, mode: None, uid: None, gid: None, size: Some(3000), atime: None, mtime: None }]),
         ("release", |ino| vec![Op::Write { ino, offset: 0, data: vec![7; 3000] }, Op::Release { ino }]),
+        // A new file: the write of 3000 bytes makes no put, the flush does.
+        ("flush", |_| {
+            vec![
+                Op::Create { parent: 1, name: "f.bin".into(), mode: S_IFREG | 0o644, umask: 0o022, uid: 501, gid: 20, flags: libc::O_RDWR, ino: 1000 },
+                Op::Write { ino: 1000, offset: 0, data: vec![7; 3000] },
+                Op::Flush { ino: 1000 },
+            ]
+        }),
     ];
     assert!(LIMIT > STALL_LIMIT + slicefs_cli::retry::PAUSE_MAX);
     for (what, ops) in cases {
@@ -1679,7 +1687,7 @@ fn a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit() {
         assert!(matches!(h::handle_release(&r.fs, ino, fh), EmptyResult::Ok), "{what}: release");
         r.fs.meta().commit().expect("the commit of the file");
         let ops = ops(ino);
-        let (last, of) = (ops.len() - 1, if matches!(what, "write" | "symlink") { 1000 } else { ino });
+        let (last, of) = (ops.len() - 1, if matches!(what, "write" | "symlink" | "flush") { 1000 } else { ino });
         let records: Vec<_> = ops.into_iter().map(|op| Record { time: (1_700_000_000, 0), op }.encode()).collect();
         let stop = AtomicBool::new(false);
         let (replayed, counted, waited, ended) = thread::scope(|s| {

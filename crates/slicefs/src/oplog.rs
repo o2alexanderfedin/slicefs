@@ -990,6 +990,23 @@ mod tests {
         assert_eq!(fs.test_read(ino, 0, 4096), Ok(vec![9; 10]), "the truncate and the write applied");
     }
 
+    /// D-10 (owner decision 3): a busy read of the inode in the open of a
+    /// `Write` record is a busy store, not a failed open. The open sets the
+    /// busy mark, the retry tries again, and the write applies.
+    #[test]
+    fn a_write_whose_inode_read_is_busy_is_tried_again() {
+        let (fs, clock, _dir) = manual_fs(std::time::Duration::from_secs(60));
+        let ino = clock.drive(STEP, std::time::Duration::from_secs(60), || file_with_content(&fs));
+        fs.meta().test_busy_inode_reads(ino, 1);
+        let log = [Op::Write { ino, offset: 0, data: vec![1, 2, 3] }, Op::Release { ino }].map(|op| Record { time: (1_700_000_000, 0), op }.encode());
+        let stats = clock.drive(STEP, std::time::Duration::from_secs(60), || replay(&fs, &log));
+        let stats = stats.unwrap_or_else(|e| panic!("the busy read of the open must be tried again: {e}"));
+        assert_eq!((stats.applied, stats.skipped), (2, 0));
+        let mut want = vec![5u8; 100];
+        want[..3].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(fs.test_read(ino, 0, 4096), Ok(want), "the write applied");
+    }
+
     /// Records of an inode that replay cannot open or that is gone are
     /// skipped, not errors: a write and a truncate of a missing inode, and a
     /// setattr or xattr change of one.
