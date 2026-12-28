@@ -25,4 +25,8 @@ impl WalStrategy for NoWal {
     fn shutdown(&self) -> Result<(), WalError> {
         Ok(())
     }
+
+    fn records_ops(&self) -> bool {
+        false
+    }
 }

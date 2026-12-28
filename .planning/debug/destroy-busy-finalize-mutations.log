@@ -1,0 +1,960 @@
+# Mutation check of the fixes for #846 (destroy on a busy store) and #847 (replay truncate on a busy store), 2026-12-26
+# Each mutation replaces crates/slicefs/src/filesystem.rs and crates/slicefs/src/oplog.rs with a variant of the
+# fixed files (scratchpad script mutate2.py), runs the new tests, then restores the fixed files (checked with cmp).
+#   M0_revert_fix               : the whole #846 product fix undone (print + retire + commit, as on develop 254aba85) = revert-and-reconfirm
+#   M1_go_on_to_commit          : the `return false` after a finalize error removed (next cells, then the commit)
+#   M2_break_then_commit        : `break` in place of `return false` (stop the loop, still commit)
+#   M3_retire_on_error          : finalize_locked retires the cell also on error (old body)
+#   M4_no_log_sync              : the `self.meta.flush_wal()` of the abort path removed
+#   M5_finish_others_then_false : finalize the other files after the first error, then return false (no commit)
+#   M6_truncate_skips_errors    : the #847 fix undone (any failed O_TRUNC open is a skipped record) = revert-and-reconfirm
+#   M7_truncate_no_gone_guard   : the gone-inode guard of the Truncate arm removed (every failed open is an error)
+# Tests: slicefs lib (patient_wait_tests::e2e_a_busy_*, e2e_fsynced_overlay, filesystem::tests::a_failed_finalize_at_destroy,
+# mount::tests::a_busy_truncate_in_a_replay, oplog::tests) and slicefs-cli store_busy_tests (a_busy_finalize_at_destroy,
+# a_busy_truncate_in_a_replay). A mutation is killed when at least one test is red.
+# (An earlier run of M0-M4 against the first version of the tests is superseded by this one; its integration rig froze the
+# clock under M0-M2 and the watchdog aborted, so the rig now frees the disk at an event.)
+=== mutation fixed
+slicefs lib exit=0
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... ok
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: 65536 bytes, equal=true
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: 65536 bytes, equal=true, patch kept=true
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... ok
+busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... ok
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... ok
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 818 filtered out; finished in 6.86s
+slicefs-cli store_busy_tests exit=0
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+test a_busy_truncate_in_a_replay_fails_the_replay ... ok
+busy destroy: committed=false took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.43s
+=== mutation M0_revert_fix
+slicefs lib exit=101
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... FAILED
+busy destroy, flush-on-fsync: committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: read buffered.bin: errno 5
+busy release + busy destroy: release=Error(5) committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: 65536 bytes, equal=false, patch kept=false
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+busy destroy: committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: open.bin: read open.bin: errno 5; other.bin: 65536 bytes, equal=true
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... FAILED
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... ok
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test result: FAILED. 9 passed; 4 failed; 0 ignored; 0 measured; 818 filtered out; finished in 6.46s
+a destroy whose finalize failed must not report a commit
+the final commit was made after a finalize that failed
+[t=1798342652.259][commit-cut] finish_ms=0 commit=1e7573d9a5c428987aefaab319af5559ac0b1bf158b2f98a99b1c82ad05ae23f6b parent=1ecc24f1986f76e6bbd0f8adbba2e56a44b5b5d27b3be9dc3c210dd265e38ef79f
+the final commit was made after a finalize that failed: it covers the fsync'd bytes in the write log
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+the final commit was made after a finalize that failed: it covers the write log of the open file
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... FAILED
+slicefs-cli store_busy_tests exit=101
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+test a_busy_truncate_in_a_replay_fails_the_replay ... ok
+busy destroy: committed=true took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... FAILED
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.37s
+the final commit was made after a finalize that failed: it covers the write log of the open file
+=== mutation M1_go_on_to_commit
+slicefs lib exit=101
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... FAILED
+busy destroy, flush-on-fsync: committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: read buffered.bin: errno 5
+busy release + busy destroy: release=Error(5) committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: 65536 bytes, equal=false, patch kept=false
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... FAILED
+busy destroy: committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: open.bin: read open.bin: errno 5; other.bin: 65536 bytes, equal=true
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... ok
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test result: FAILED. 9 passed; 4 failed; 0 ignored; 0 measured; 818 filtered out; finished in 6.49s
+a destroy whose finalize failed must not report a commit
+the final commit was made after a finalize that failed
+[03:39:04.977][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+the final commit was made after a finalize that failed: it covers the fsync'd bytes in the write log
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+the final commit was made after a finalize that failed: it covers the write log of the open file
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+slicefs-cli store_busy_tests exit=101
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+test a_busy_truncate_in_a_replay_fails_the_replay ... ok
+busy destroy: committed=true took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... FAILED
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.41s
+the final commit was made after a finalize that failed: it covers the write log of the open file
+=== mutation M2_break_then_commit
+slicefs lib exit=101
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... FAILED
+busy destroy, flush-on-fsync: committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: read buffered.bin: errno 5
+busy destroy: committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: open.bin: read open.bin: errno 5; other.bin: read other.bin: errno 5
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+busy release + busy destroy: release=Error(5) committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false }; next mount: 65536 bytes, equal=false, patch kept=false
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... FAILED
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... ok
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test result: FAILED. 9 passed; 4 failed; 0 ignored; 0 measured; 818 filtered out; finished in 6.28s
+a destroy whose finalize failed must not report a commit
+the final commit was made after a finalize that failed
+[03:40:29.691][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+the final commit was made after a finalize that failed: it covers the write log of the open file
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+the final commit was made after a finalize that failed: it covers the fsync'd bytes in the write log
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+slicefs-cli store_busy_tests exit=101
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+test a_busy_truncate_in_a_replay_fails_the_replay ... ok
+busy destroy: committed=true took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... FAILED
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.40s
+the final commit was made after a finalize that failed: it covers the write log of the open file
+=== mutation M3_retire_on_error
+slicefs lib exit=101
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... FAILED
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: 65536 bytes, equal=true
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... ok
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: 65536 bytes, equal=true, patch kept=true
+busy destroy: committed=false slot_waits=1 took=7s; report=StopReport { temp: None, final_commit_failed: true }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... ok
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... ok
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 6.28s
+the file stays dirty after a failed finalize
+slicefs-cli store_busy_tests exit=101
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+test a_busy_truncate_in_a_replay_fails_the_replay ... ok
+busy destroy: committed=false took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... FAILED
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.39s
+the open file must stay dirty after a finalize that failed
+=== mutation M4_no_log_sync
+slicefs lib exit=101
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... ok
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: lookup buffered.bin: errno 2
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: 65536 bytes, equal=true, patch kept=true
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... ok
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... ok
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... ok
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 6.48s
+the next mount must replay the buffered log and read the file: lookup buffered.bin: errno 2
+slicefs-cli store_busy_tests exit=0
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+test a_busy_truncate_in_a_replay_fails_the_replay ... ok
+busy destroy: committed=false took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.53s
+=== mutation M5_finish_others_then_false
+slicefs lib exit=101
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... ok
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: 65536 bytes, equal=true
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: 65536 bytes, equal=true, patch kept=true
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... ok
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... ok
+busy destroy: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... ok
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.41s
+the destroy work took 11s: after the first error it must not finalize the other file
+slicefs-cli store_busy_tests exit=0
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+test a_busy_truncate_in_a_replay_fails_the_replay ... ok
+busy destroy: committed=false took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.48s
+=== mutation M6_truncate_skips_errors
+slicefs lib exit=101
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... FAILED
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... ok
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: 65536 bytes, equal=true
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: 65536 bytes, equal=true, patch kept=true
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... ok
+recovery with a busy truncate: Err("write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5"); slot waits 2; next start: 3000 bytes, new=true
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... ok
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... FAILED
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test result: FAILED. 11 passed; 2 failed; 0 ignored; 0 measured; 818 filtered out; finished in 6.45s
+called `Result::unwrap_err()` on an `Ok` value: ReplayStats { applied: 0, skipped: 1, last: None }
+the recovery must fail at the truncate of the replay: Err("write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5")
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... ok
+slicefs-cli store_busy_tests exit=101
+busy truncate in a replay: replay=Ok(ReplayStats { applied: 1, skipped: 1, last: None }) slot_waits=1 size=Ok(1048576)
+test a_busy_truncate_in_a_replay_fails_the_replay ... FAILED
+busy destroy: committed=false took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... ok
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.45s
+a truncate that did not replay must fail the replay: the log must stay: ReplayStats { applied: 1, skipped: 1, last: None }
+=== mutation M7_truncate_no_gone_guard
+slicefs lib exit=101
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... FAILED
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... ok
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: 65536 bytes, equal=true
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: 65536 bytes, equal=true, patch kept=true
+busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... ok
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... ok
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... ok
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... ok
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 5.43s
+Truncate { ino: 99 }: write log record 0 (truncate) did not replay: Truncate { ino: 99 }
+slicefs-cli store_busy_tests exit=0
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+test a_busy_truncate_in_a_replay_fails_the_replay ... ok
+busy destroy: committed=false took=1s slot_waits=1
+test a_busy_finalize_at_destroy_makes_no_final_commit ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.44s
+=== done
+
+# Summary: fixed 15/15 green; M0 killed (7 red), M1 killed, M2 killed, M3 killed (unit + integration), M4 killed (e2e flush-on-fsync),
+# M5 killed (e2e with two open files: took > stall + 2 steps), M6 killed (unit + integration + e2e), M7 killed (unit records_of_a_gone_inode_are_skipped).
+
+# Review fixes (destroy-busy-finalize-REVIEW.md), 2026-12-27. Same method: each mutation edits the fixed file (scratchpad
+# mutate.py, text swap), runs the tests, then restores the file (content check; new mtime so cargo rebuilds). No git stash.
+# Tests: slicefs lib (finalize_at_destroy, e2e_no_wal, e2e_a_busy*, e2e_fsynced_overlay, e2e_failed_log, oplog::tests,
+# a_busy_truncate_in_a_replay) and slicefs-cli store_busy_tests + temp_branch_tests (--no-fail-fast).
+#   CR01_no_log_check_undone      : test_destroy ignores whether the log keeps requests (old rule: never commit)
+#   WR01_failed_log_ignored       : sync_for_replay ignores the flush_wal error (old rule: a failed log counts as usable)
+#   CR02_any_read_error_is_gone   : the Truncate guard counts any getattr error as gone (is_err)
+#   WR03a_open_any_read_error_is_ENOENT, WR03b_write_arm_skips_any_open_error, WR03c_change_guard_any_read_error_is_gone
+#   WR02a_no_errno_in_replay_error, WR02b_no_log_stays_line (run with the #847 e2e + oplog tests only)
+#   IN01_no_early_log_sync        : no flush_wal before the first finalize
+#   M6 on the WR-04 e2e test (probe): the #847 fix undone
+# Then M1-M7 of the first session, ported to the final code (M0 = whole-fix revert is not ported: M1+M3 cover it).
+=== mutation CR01_no_log_check_undone
+exit=1
+thread 'filesystem::tests::with_no_write_log_a_failed_finalize_at_destroy_commits_the_rest_and_names_the_file' (102148246) panicked at crates/slicefs/src/filesystem.rs:8493:9:
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy destroy, no-wal: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 4 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: kept.bin: lookup kept.bin: errno 2; open.bin: lookup open.bin: errno 2
+thread 'patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file' (102148260) panicked at crates/slicefs/src/patient_wait_tests.rs:3160:5:
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file --- FAILED
+.busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+    patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file
+test result: FAILED. 13 passed; 2 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.01s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy: committed=false took=1s slot_waits=1
+..busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open file inode 2 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left")
+thread 'a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest' (102156591) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1165:5:
+a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest --- FAILED
+    a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest
+test result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.65s
+=== mutation WR01_failed_log_ignored
+exit=1
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy destroy, failed log: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 4 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: hole.bin: lookup hole.bin: errno 2
+thread 'patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file' (102200869) panicked at crates/slicefs/src/patient_wait_tests.rs:3206:5:
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+.busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file --- FAILED
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+    patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file
+test result: FAILED. 15 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.24s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+..busy destroy: committed=false took=1s slot_waits=1
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.74s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 24.19s
+=== mutation CR02_any_read_error_is_gone
+exit=1
+thread 'oplog::tests::a_truncate_whose_inode_read_fails_is_an_error' (102264361) panicked at crates/slicefs/src/oplog.rs:593:23:
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+busy destroy, failed log: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the write log is not complete (write log I/O error: an earlier write-log append failed; nothing is durable until the next commit); the final commit keeps all other changes of the mount") }; next mount: hole.bin: 65536 bytes, equal=true
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+test result: FAILED. 16 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.24s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy: committed=false took=1s slot_waits=1
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 23.78s
+=== mutation WR03a_open_any_read_error_is_ENOENT
+exit=1
+thread 'oplog::tests::a_write_whose_inode_read_fails_is_an_error' (102306483) panicked at crates/slicefs/src/oplog.rs:624:23:
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy destroy, failed log: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the write log is not complete (write log I/O error: an earlier write-log append failed; nothing is durable until the next commit); the final commit keeps all other changes of the mount") }; next mount: hole.bin: 65536 bytes, equal=true
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+test result: FAILED. 18 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.72s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+busy destroy: committed=false took=1s slot_waits=1
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.71s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 25.43s
+=== mutation WR03b_write_arm_skips_any_open_error
+exit=1
+thread 'oplog::tests::a_write_whose_inode_read_fails_is_an_error' (102341409) panicked at crates/slicefs/src/oplog.rs:624:23:
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=7s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+busy destroy, failed log: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the write log is not complete (write log I/O error: an earlier write-log append failed; nothing is durable until the next commit); the final commit keeps all other changes of the mount") }; next mount: hole.bin: 65536 bytes, equal=true
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+..busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+test result: FAILED. 18 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.87s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy: committed=false took=1s slot_waits=1
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.74s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 21.73s
+=== mutation WR03c_change_guard_any_read_error_is_gone
+exit=1
+thread 'oplog::tests::a_setattr_whose_inode_read_fails_is_an_error' (102365755) panicked at crates/slicefs/src/oplog.rs:649:27:
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy destroy, failed log: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the write log is not complete (write log I/O error: an earlier write-log append failed; nothing is durable until the next commit); the final commit keeps all other changes of the mount") }; next mount: hole.bin: 65536 bytes, equal=true
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+test result: FAILED. 18 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.31s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy: committed=false took=1s slot_waits=1
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.59s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 22.49s
+=== mutation WR02a_no_errno_in_replay_error
+exit=101
+thread 'oplog::tests::a_truncate_whose_inode_read_fails_is_an_error' (102451387) panicked at crates/slicefs/src/oplog.rs:645:9:
+thread 'oplog::tests::a_write_whose_inode_read_fails_is_an_error' (102451388) panicked at crates/slicefs/src/oplog.rs:662:9:
+thread 'oplog::tests::a_truncate_that_does_not_apply_is_an_error' (102451386) panicked at crates/slicefs/src/oplog.rs:618:9:
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }; the write log stays as it was, and the next mount replays it again"); slot waits 1; next start: 3000 bytes, new=true
+thread 'mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content' (102451382) panicked at crates/slicefs/src/mount.rs:5138:9:
+the recovery must fail at the truncate of the replay, with the errno: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }; the write log stays as it was, and the next mount replays it again")
+test result: FAILED. 8 passed; 4 failed; 0 ignored; 0 measured; 825 filtered out; finished in 4.71s
+=== mutation WR02b_no_log_stays_line
+exit=101
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }"); slot waits 1; next start: 3000 bytes, new=true
+thread 'mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content' (102454656) panicked at crates/slicefs/src/mount.rs:5138:9:
+the recovery must fail at the truncate of the replay, with the errno: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }")
+test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 825 filtered out; finished in 4.89s
+=== mutation IN01_no_early_log_sync
+exit=1
+busy destroy, flush-on-fsync: records in the journal in the finalize wait: 0; slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }
+thread 'patient_wait_tests::e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits' (102477486) panicked at crates/slicefs/src/patient_wait_tests.rs:3259:5:
+patient_wait_tests::e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits --- FAILED
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+busy destroy, failed log: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the write log is not complete (write log I/O error: an earlier write-log append failed; nothing is durable until the next commit); the final commit keeps all other changes of the mount") }; next mount: hole.bin: 65536 bytes, equal=true
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }; the write log stays as it was, and the next mount replays it again"); slot waits 1; next start: 3000 bytes, new=true
+    patient_wait_tests::e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits
+test result: FAILED. 19 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.25s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy: committed=false took=1s slot_waits=1
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 23.59s
+=== WR-04 probe: M6_truncate_skips_errors on the new #847 e2e test
+thread 'oplog::tests::a_truncate_whose_inode_read_fails_is_an_error' (102445311) panicked at crates/slicefs/src/oplog.rs:643:9:
+thread 'oplog::tests::a_truncate_that_does_not_apply_is_an_error' (102445310) panicked at crates/slicefs/src/oplog.rs:616:106:
+recovery with a busy truncate: Ok("Replayed 1 request(s) from the write log of the branch b (1 skipped)."); slot waits 1; next start: 65536 bytes, new=false
+thread 'mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content' (102445306) panicked at crates/slicefs/src/mount.rs:5135:24:
+test result: FAILED. 9 passed; 3 failed; 0 ignored; 0 measured; 825 filtered out; finished in 5.10s
+# --- final code: M1-M7 ported
+=== fixed (no mutation)
+exit=0
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.23s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.52s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 20.77s
+=== mutation M1_go_on_to_commit
+exit=1
+thread 'filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty' (102501680) panicked at crates/slicefs/src/filesystem.rs:8463:9:
+busy destroy, flush-on-fsync: records in the journal in the finalize wait: 2; slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false, failure: None }
+busy destroy, flush-on-fsync: committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false, failure: None }; next mount: read buffered.bin: errno 5
+thread 'patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log' (102501696) panicked at crates/slicefs/src/patient_wait_tests.rs:3125:5:
+.busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log --- FAILED
+busy release + busy destroy: release=Error(5) committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false, failure: None }; next mount: 65536 bytes, equal=false, patch kept=false
+thread 'patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy' (102501699) panicked at crates/slicefs/src/patient_wait_tests.rs:3091:5:
+busy destroy, failed log: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the write log is not complete (write log I/O error: an earlier write-log append failed; nothing is durable until the next commit); the final commit keeps all other changes of the mount") }; next mount: hole.bin: 65536 bytes, equal=true
+busy destroy: committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false, failure: None }; next mount: open.bin: read open.bin: errno 5; other.bin: 65536 bytes, equal=true
+thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (102501697) panicked at crates/slicefs/src/patient_wait_tests.rs:3035:5:
+patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy --- FAILED
+patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back --- FAILED
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }; the write log stays as it was, and the next mount replays it again"); slot waits 1; next start: 3000 bytes, new=true
+    patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log
+    patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back
+    patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy
+test result: FAILED. 16 passed; 4 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.42s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy: committed=true took=1s slot_waits=1
+thread 'a_busy_finalize_at_destroy_makes_no_final_commit' (102505732) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1137:5:
+a_busy_finalize_at_destroy_makes_no_final_commit --- FAILED
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+    a_busy_finalize_at_destroy_makes_no_final_commit
+test result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.64s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 22.36s
+=== mutation M2_break_then_commit
+exit=1
+thread 'filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty' (102513183) panicked at crates/slicefs/src/filesystem.rs:8464:9:
+busy destroy, flush-on-fsync: records in the journal in the finalize wait: 2; slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false, failure: None }
+busy destroy, flush-on-fsync: committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false, failure: None }; next mount: read buffered.bin: errno 5
+thread 'patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log' (102513199) panicked at crates/slicefs/src/patient_wait_tests.rs:3125:5:
+busy release + busy destroy: release=Error(5) committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false, failure: None }; next mount: 65536 bytes, equal=false, patch kept=false
+thread 'patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy' (102513202) panicked at crates/slicefs/src/patient_wait_tests.rs:3091:5:
+.busy destroy, failed log: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the write log is not complete (write log I/O error: an earlier write-log append failed; nothing is durable until the next commit); the final commit keeps all other changes of the mount") }; next mount: hole.bin: 65536 bytes, equal=true
+patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log --- FAILED
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, .failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+busy destroy: committed=true slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: false, failure: None }; next mount: open.bin: read open.bin: errno 5; other.bin: read other.bin: errno 5
+thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (102513200) panicked at crates/slicefs/src/patient_wait_tests.rs:3035:5:
+patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy --- FAILED
+patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back --- FAILED
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }; the write log stays as it was, and the next mount replays it again"); slot waits 1; next start: 3000 bytes, new=true
+    patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log
+    patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back
+    patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy
+test result: FAILED. 16 passed; 4 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.44s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+.busy destroy: committed=true took=1s slot_waits=1
+thread 'a_busy_finalize_at_destroy_makes_no_final_commit' (102516106) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1137:5:
+a_busy_finalize_at_destroy_makes_no_final_commit --- FAILED
+    a_busy_finalize_at_destroy_makes_no_final_commit
+test result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.66s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 22.52s
+=== mutation M3_retire_on_error
+exit=1
+thread 'filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty' (102520502) panicked at crates/slicefs/src/filesystem.rs:8466:9:
+busy destroy, flush-on-fsync: records in the journal in the finalize wait: 2; slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+busy destroy, failed log: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the write log is not complete (write log I/O error: an earlier write-log append failed; nothing is durable until the next commit); the final commit keeps all other changes of the mount") }; next mount: hole.bin: 65536 bytes, equal=true
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+..busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }; the write log stays as it was, and the next mount replays it again"); slot waits 1; next start: 3000 bytes, new=true
+test result: FAILED. 19 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.00s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy: committed=false took=1s slot_waits=1
+thread 'a_busy_finalize_at_destroy_makes_no_final_commit' (102525612) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1140:5:
+a_busy_finalize_at_destroy_makes_no_final_commit --- FAILED
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+    a_busy_finalize_at_destroy_makes_no_final_commit
+test result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.64s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 21.85s
+=== mutation M4_no_log_sync_at_failure
+exit=1
+busy destroy, flush-on-fsync: records in the journal in the finalize wait: 2; slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy destroy, failed log: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 4 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: hole.bin: lookup hole.bin: errno 2
+thread 'patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file' (102531154) panicked at crates/slicefs/src/patient_wait_tests.rs:3214:5:
+busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file --- FAILED
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }; the write log stays as it was, and the next mount replays it again"); slot waits 1; next start: 3000 bytes, new=true
+    patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file
+test result: FAILED. 19 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.67s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy: committed=false took=1s slot_waits=1
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.67s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 21.51s
+=== mutation M5_finish_others_then_false
+exit=1
+busy destroy, flush-on-fsync: records in the journal in the finalize wait: 2; slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy destroy, failed log: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the write log is not complete (write log I/O error: an earlier write-log append failed; nothing is durable until the next commit); the final commit keeps all other changes of the mount") }; next mount: hole.bin: 65536 bytes, equal=true
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+.....busy destroy: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (102541031) panicked at crates/slicefs/src/patient_wait_tests.rs:3038:5:
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }; the write log stays as it was, and the next mount replays it again"); slot waits 1; next start: 3000 bytes, new=true
+patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back --- FAILED
+    patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back
+test result: FAILED. 19 passed; 1 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.79s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+busy destroy: committed=false took=1s slot_waits=.1
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.70s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 25.67s
+=== mutation M6_truncate_skips_errors
+exit=1
+thread 'oplog::tests::a_truncate_that_does_not_apply_is_an_error' (102559726) panicked at crates/slicefs/src/oplog.rs:616:106:
+thread 'oplog::tests::a_truncate_whose_inode_read_fails_is_an_error' (102559727) panicked at crates/slicefs/src/oplog.rs:643:9:
+busy destroy, flush-on-fsync: records in the journal in the finalize wait: 2; slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy destroy, failed log: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the write log is not complete (write log I/O error: an earlier write-log append failed; nothing is durable until the next commit); the final commit keeps all other changes of the mount") }; next mount: hole.bin: 65536 bytes, equal=true
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+recovery with a busy truncate: Ok("Replayed 1 request(s) from the write log of the branch b (1 skipped)."); slot waits 1; next start: 65536 bytes, new=false
+thread 'mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content' (102559722) panicked at crates/slicefs/src/mount.rs:5135:24:
+t.bin must hold the 3000 new bytes after the truncate: 65536 bytes read; the recovery gave Ok("Replayed 1 request(s) from the write log of the branch b (1 skipped).")
+test result: FAILED. 17 passed; 3 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.73s
+busy truncate in a replay: replay=Ok(ReplayStats { applied: 1, skipped: 1, last: None }) slot_waits=1 size=Ok(1048576)
+thread 'a_busy_truncate_in_a_replay_fails_the_replay' (102565654) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1240:22:
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+.busy destroy: committed=false took=1s slot_waits=1
+test result: FAILED. 13 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.71s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 24.02s
+=== mutation M7_truncate_no_gone_guard
+exit=1
+thread 'oplog::tests::a_truncate_whose_inode_read_fails_is_an_error' (102572619) panicked at crates/slicefs/src/oplog.rs:639:9:
+thread 'oplog::tests::records_of_a_gone_inode_are_skipped' (102572625) panicked at crates/slicefs/src/oplog.rs:699:67:
+busy destroy, flush-on-fsync: records in the journal in the finalize wait: 2; slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }
+busy destroy, flush-on-fsync: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true
+busy destroy, failed log: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the write log is not complete (write log I/O error: an earlier write-log append failed; nothing is durable until the next commit); the final commit keeps all other changes of the mount") }; next mount: hole.bin: 65536 bytes, equal=true
+busy release + busy destroy: release=Error(5) committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: 65536 bytes, equal=true, patch kept=true
+busy destroy, no-wal: committed=false slot_waits=1 took=11s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open files failed at the unmount: inode 4 (errno 5); the bytes of these files that were not stored are lost: the mount keeps no write log of its requests (--wal-strategy no-wal); the final commit keeps all other changes of the mount") }; next mount: kept.bin: 65536 bytes, equal=true; open.bin: read open.bin: errno 5
+..busy destroy: committed=false slot_waits=1 took=8s; report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left") }; next mount: open.bin: 65536 bytes, equal=true; other.bin: 65536 bytes, equal=true
+recovery with a busy truncate: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }; the write log stays as it was, and the next mount replays it again"); slot waits 1; next start: 3000 bytes, new=true
+test result: FAILED. 18 passed; 2 failed; 0 ignored; 0 measured; 818 filtered out; finished in 7.37s
+busy truncate in a replay: replay=Err("write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 2 }") slot_waits=1 size=Ok(1048576)
+busy destroy: committed=false took=1s slot_waits=1
+busy destroy, no write log: committed=false took=1s slot_waits=1 failure=Some("the store of open files failed at the unmount: inode 2 (errno 5); the bytes of these files that were not stored are lost: the mount has no write log; the final commit keeps all other changes of the mount")
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.69s
+test result: ok. 17 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 25.11s
+=== done
+
+# Summary (review fixes): fixed code green; CR01 killed (unit + e2e + integration no-log twins), WR01 killed (e2e failed log),
+# CR02 killed (unit), WR03a/b killed (unit write), WR03c killed (unit setattr/xattr), WR02a killed (4 tests), WR02b killed (e2e),
+# IN01 killed (e2e journal probe). WR-04: under M6 the e2e test now fails on the data (next start: 65536 bytes, new=false).
+# M1, M2, M3, M4, M5, M6, M7 on the final code: all killed. M4 is now killed by the failed-log e2e test (the early sync of IN-01
+# already writes out the buffered records, so the flush-on-fsync e2e test no longer needs the late sync).
+
+# Session 3 (2026-12-27, from 89b85759): CR-02 / WR-03 at the integration and e2e levels
+# Tests: unit oplog::tests (existing), e2e mount::tests::a_store_read_error_* (3, new), integration store_busy_tests a_store_read_error_* (3, new).
+# Each mutation undoes one part of the fix; PRE_FIX_all_four is the code before the fix.
+=== fixed (no mutation)
+exit=0
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 827 filtered out; finished in 13.79s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 2.05s
+=== mutation CR02_any_read_error_is_gone
+exit=1
+read error in a replayed setattr: first=Err("write log replay failed: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 1503, mode: Some(384), uid: None, gid: None, size: None, atime: None, mtime: None }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start mode: Ok(Some(384))
+read error in a replayed truncate: first=Ok(()) reads_failed=2; next start: Ok((65536, false))
+thread 'mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content' (103634030) panicked at crates/slicefs/src/mount.rs:5308:9:
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... FAILED
+read error in a replayed setxattr: first=Err("write log replay failed: write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1503, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.n: Ok(Some([110, 101, 119]))
+read error in a replayed write: first=Err("write log replay failed: write log record 0 (write) did not replay: errno 5: Write { ino: 1503, offset: 0, len: 3000 }; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start: Ok((65536, true))
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... ok
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+thread 'oplog::tests::a_truncate_whose_inode_read_fails_is_an_error' (103635844) panicked at crates/slicefs/src/oplog.rs:644:23:
+test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+read error in a replayed removexattr: first=Err("write log replay failed: write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1503, name: \"user.k\" }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.k: Ok(None)
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test result: FAILED. 12 passed; 2 failed; 0 ignored; 0 measured; 827 filtered out; finished in 10.30s
+error: test failed, to rerun pass `-p slicefs --lib`
+read error in a setxattr: first=Err("write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1502, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.n=Some([110, 101, 119])
+read error in a removexattr: first=Err("write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1502, name: \"user.k\" }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.k=None
+read error in a truncate: first=Ok(ReplayStats { applied: 2, skipped: 1, last: None }) failed_reads=2 next: Ok(65536)
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay' (103653542) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1362:5:
+read error in a write: first=Err("write log record 0 (write) did not replay: errno 5: Write { ino: 1502, offset: 0, len: 3000 }") failed_reads=1 next: new bytes=Ok(true)
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 1.07s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation WR03a_open_maps_any_error_to_ENOENT
+exit=1
+read error in a replayed setattr: first=Err("write log replay failed: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 1503, mode: Some(384), uid: None, gid: None, size: None, atime: None, mtime: None }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start mode: Ok(Some(384))
+read error in a replayed truncate: first=Err("write log replay failed: write log record 0 (truncate) did not replay: errno 2: Truncate { ino: 1503 }; the write log stays as it was, and the next mount replays it again") reads_failed=2; next start: Ok((3000, true))
+thread 'mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content' (103669176) panicked at crates/slicefs/src/mount.rs:5286:9:
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... FAILED
+read error in a replayed setxattr: first=Err("write log replay failed: write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1503, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.n: Ok(Some([110, 101, 119]))
+read error in a replayed write: first=Ok(()) reads_failed=1; next start: Ok((65536, false))
+thread 'mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes' (103669329) panicked at crates/slicefs/src/mount.rs:5327:9:
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... FAILED
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+thread 'oplog::tests::a_truncate_whose_inode_read_fails_is_an_error' (103670057) panicked at crates/slicefs/src/oplog.rs:645:9:
+test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... FAILED
+thread 'oplog::tests::a_write_whose_inode_read_fails_is_an_error' (103670105) panicked at crates/slicefs/src/oplog.rs:666:23:
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+read error in a replayed removexattr: first=Err("write log replay failed: write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1503, name: \"user.k\" }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.k: Ok(None)
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test result: FAILED. 10 passed; 4 failed; 0 ignored; 0 measured; 827 filtered out; finished in 9.22s
+error: test failed, to rerun pass `-p slicefs --lib`
+read error in a setxattr: first=Err("write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1502, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.n=Some([110, 101, 119])
+read error in a removexattr: first=Err("write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1502, name: \"user.k\" }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.k=None
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay' (103684314) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1342:5:
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay' (103684387) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1381:5:
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 14 filtered out; finished in 1.17s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation WR03b_write_arm_skips_any_open_error
+exit=1
+read error in a replayed setattr: first=Err("write log replay failed: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 1503, mode: Some(384), uid: None, gid: None, size: None, atime: None, mtime: None }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start mode: Ok(Some(384))
+read error in a replayed truncate: first=Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 1503 }; the write log stays as it was, and the next mount replays it again") reads_failed=2; next start: Ok((3000, true))
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... ok
+read error in a replayed write: first=Ok(()) reads_failed=1; next start: Ok((65536, false))
+thread 'mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes' (103692603) panicked at crates/slicefs/src/mount.rs:5327:9:
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... FAILED
+read error in a replayed setxattr: first=Err("write log replay failed: write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1503, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.n: Ok(Some([110, 101, 119]))
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... ok
+thread 'oplog::tests::a_write_whose_inode_read_fails_is_an_error' (103694632) panicked at crates/slicefs/src/oplog.rs:666:23:
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+read error in a replayed removexattr: first=Err("write log replay failed: write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1503, name: \"user.k\" }; the read of inode 1503 failed: I/O error: packs.read: Io: the hook of the test fails this read; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start user.k: Ok(None)
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test result: FAILED. 12 passed; 2 failed; 0 ignored; 0 measured; 827 filtered out; finished in 10.42s
+error: test failed, to rerun pass `-p slicefs --lib`
+read error in a setxattr: first=Err("write log record 0 (setxattr) did not replay: errno 5: Setxattr { ino: 1502, name: \"user.n\", value: [110, 101, 119] }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.n=Some([110, 101, 119])
+read error in a removexattr: first=Err("write log record 0 (removexattr) did not replay: errno 5: Removexattr { ino: 1502, name: \"user.k\" }; the read of inode 1502 failed: I/O error: read: Io: the test says so") failed_reads=1 next user.k=None
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay' (103702735) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1381:5:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 1.07s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation WR03c_change_guard_is_err
+exit=1
+read error in a replayed setattr: first=Ok(()) reads_failed=1; next start mode: Ok(Some(420))
+thread 'mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it' (103712036) panicked at crates/slicefs/src/mount.rs:5351:9:
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... FAILED
+read error in a replayed truncate: first=Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 1503 }; the write log stays as it was, and the next mount replays it again") reads_failed=2; next start: Ok((3000, true))
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... ok
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+thread 'oplog::tests::a_setattr_whose_inode_read_fails_is_an_error' (103712672) panicked at crates/slicefs/src/oplog.rs:697:63:
+test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+read error in a replayed write: first=Err("write log replay failed: write log record 0 (write) did not replay: errno 5: Write { ino: 1503, offset: 0, len: 3000 }; the write log stays as it was, and the next mount replays it again") reads_failed=1; next start: Ok((65536, true))
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test result: FAILED. 12 passed; 2 failed; 0 ignored; 0 measured; 827 filtered out; finished in 7.30s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay' (103716741) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1402:5:
+read error in a write: first=Err("write log record 0 (write) did not replay: errno 5: Write { ino: 1502, offset: 0, len: 3000 }") failed_reads=1 next: new bytes=Ok(true)
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.60s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation PRE_FIX_all_four
+exit=1
+read error in a replayed setattr: first=Ok(()) reads_failed=1; next start mode: Ok(Some(420))
+thread 'mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it' (103723077) panicked at crates/slicefs/src/mount.rs:5351:9:
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... FAILED
+read error in a replayed truncate: first=Ok(()) reads_failed=2; next start: Ok((65536, false))
+thread 'mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content' (103723078) panicked at crates/slicefs/src/mount.rs:5308:9:
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... FAILED
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+thread 'oplog::tests::a_setattr_whose_inode_read_fails_is_an_error' (103723709) panicked at crates/slicefs/src/oplog.rs:697:63:
+test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+thread 'oplog::tests::a_truncate_whose_inode_read_fails_is_an_error' (103723775) panicked at crates/slicefs/src/oplog.rs:641:23:
+test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... FAILED
+thread 'oplog::tests::a_write_whose_inode_read_fails_is_an_error' (103723801) panicked at crates/slicefs/src/oplog.rs:663:23:
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... FAILED
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+read error in a replayed write: first=Ok(()) reads_failed=1; next start: Ok((65536, false))
+thread 'mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes' (103723389) panicked at crates/slicefs/src/mount.rs:5327:9:
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... FAILED
+test result: FAILED. 8 passed; 6 failed; 0 ignored; 0 measured; 827 filtered out; finished in 6.74s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay' (103727326) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1402:5:
+read error in a truncate: first=Ok(ReplayStats { applied: 2, skipped: 1, last: None }) failed_reads=2 next: Ok(65536)
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay' (103727360) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1362:5:
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay' (103727366) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1381:5:
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.60s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+# Summary (session 3, CR-02 / WR-03): fixed code green. Every mutation is killed at each level on the data, not only on a text:
+# CR02  -> e2e truncate: start Ok, next start 65536 old bytes (new=false); integration truncate: replay Ok, 65536 bytes; unit truncate.
+# WR03a -> e2e write: start Ok, next start 65536 old bytes; integration write (data); unit write. (Also kills the truncate e2e/integration on the errno text: errno 2.)
+# WR03b -> e2e write (data), integration write (data), unit write.
+# WR03c -> e2e change: setattr start Ok, next mode 0o644 (420); integration change (data); unit setattr.
+# PRE_FIX_all_four (the code before the fix) -> all 3 e2e, all 3 integration, 3 unit tests red.
+
+# Session 3: WR-01 / IN-01 at the unit and integration levels (e2e tests from the review fix session included)
+=== fixed (no mutation)
+exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 1.48s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 839 filtered out; finished in 2.11s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.71s
+=== mutation WR01_failed_log_ignored
+exit=1
+thread 'store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back' (103774111) panicked at crates/metadata/src/store.rs:2466:9:
+test store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 178 filtered out; finished in 1.12s
+error: test failed, to rerun pass `-p metadata --lib`
+test filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored ... write log append failed (fsync fails until the next commit): write log I/O error: a failed append (test hook)
+thread 'filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored' (103784393) panicked at crates/slicefs/src/filesystem.rs:8549:9:
+thread 'patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file' (103784616) panicked at crates/slicefs/src/patient_wait_tests.rs:3214:5:
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 839 filtered out; finished in 1.76s
+error: test failed, to rerun pass `-p slicefs --lib`
+test a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored ... write log append failed (fsync fails until the next commit): write log I/O error: a failed append (test hook)
+thread 'a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored' (103789445) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1446:5:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.66s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation IN01_no_early_log_sync
+exit=1
+test store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 178 filtered out; finished in 1.46s
+test filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored ... write log append failed (fsync fails until the next commit): write log I/O error: a failed append (test hook)
+thread 'filesystem::tests::the_destroy_work_syncs_the_write_log_before_the_first_finalize' (103796979) panicked at crates/slicefs/src/filesystem.rs:8615:9:
+thread 'patient_wait_tests::e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits' (103797020) panicked at crates/slicefs/src/patient_wait_tests.rs:3259:5:
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 839 filtered out; finished in 2.08s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_busy_destroy_syncs_the_write_log_before_the_finalize_waits' (103800913) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1518:5:
+test a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored ... write log append failed (fsync fails until the next commit): write log I/O error: a failed append (test hook)
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.77s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+# Summary (session 3, WR-01 / IN-01): fixed code green (unit metadata 1, unit + e2e slicefs 4, integration 2).
+# WR01_failed_log_ignored -> red: metadata unit sync_for_replay_says_when_the_log_can_give_the_requests_back, slicefs unit
+#   after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored, e2e e2e_failed_log_..., integration
+#   a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored (all on the missing final commit / the data).
+# IN01_no_early_log_sync -> red: slicefs unit the_destroy_work_syncs_the_write_log_before_the_first_finalize (first sync after
+#   the puts of the finalize), e2e e2e_a_busy_destroy_syncs_..., integration a_busy_destroy_syncs_the_write_log_before_the_finalize_waits
+#   (first sync after the slot wait).
+
+# Session 3: IN-05 (#849): the lease stays when the write log stays for the next mount. Tests: unit chunk-store
+# a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop, unit slicefs a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch,
+# e2e mount after_an_unmount_that_left_a_write_log_* (2) + a_failed_start_renews_nothing + join text, e2e patient_wait busy finalize (lease check),
+# integration temp_branch_tests a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays.
+=== fixed (no mutation)
+exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 840 filtered out; finished in 8.53s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.76s
+=== mutation IN05a_drop_ignores_keep
+exit=1
+thread 'engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop' (103902969) panicked at crates/chunk-store/src/engine.rs:1219:9:
+test engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p chunk-store --lib`
+thread 'filesystem::tests::a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch' (103911037) panicked at crates/slicefs/src/filesystem.rs:8676:13:
+thread 'mount::tests::a_failed_start_renews_nothing' (103912020) panicked at crates/slicefs/src/mount.rs:4765:9:
+thread 'mount::tests::after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease' (103912099) panicked at crates/slicefs/src/mount.rs:5486:9:
+thread 'mount::tests::after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays' (103912251) panicked at crates/slicefs/src/mount.rs:5520:9:
+thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (103912327) panicked at crates/slicefs/src/patient_wait_tests.rs:3048:5:
+test result: FAILED. 1 passed; 5 failed; 0 ignored; 0 measured; 840 filtered out; finished in 6.45s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays' (103935822) panicked at crates/slicefs-cli/tests/temp_branch_tests.rs:541:5:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.65s
+error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+=== mutation IN05b_destroy_keeps_nothing
+exit=1
+test engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.02s
+thread 'filesystem::tests::a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch' (103945806) panicked at crates/slicefs/src/filesystem.rs:8674:13:
+thread 'mount::tests::after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease' (103947981) panicked at crates/slicefs/src/mount.rs:5486:9:
+thread 'mount::tests::after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays' (103948110) panicked at crates/slicefs/src/mount.rs:5520:9:
+thread 'patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back' (103948199) panicked at crates/slicefs/src/patient_wait_tests.rs:3048:5:
+test result: FAILED. 2 passed; 4 failed; 0 ignored; 0 measured; 840 filtered out; finished in 7.55s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays' (103955001) panicked at crates/slicefs-cli/tests/temp_branch_tests.rs:541:5:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 6.77s
+error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+=== mutation IN05c_failed_replay_keeps_nothing
+exit=1
+test engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.00s
+thread 'mount::tests::a_failed_start_renews_nothing' (103966147) panicked at crates/slicefs/src/mount.rs:4764:9:
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 840 filtered out; finished in 7.55s
+error: test failed, to rerun pass `-p slicefs --lib`
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 6.29s
+# IN-05, the failed replay at a start: unit mount::tests::a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front, integration
+# temp_branch_tests a_start_whose_replay_fails_keeps_the_lease, e2e a_failed_start_renews_nothing (lease check).
+=== fixed (no mutation)
+exit=0
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 845 filtered out; finished in 1.34s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 1.61s
+=== mutation IN05c_failed_replay_keeps_nothing
+exit=1
+thread 'mount::tests::a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front' (104010189) panicked at crates/slicefs/src/mount.rs:4822:17:
+thread 'mount::tests::a_failed_start_renews_nothing' (104010238) panicked at crates/slicefs/src/mount.rs:4764:9:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 845 filtered out; finished in 0.53s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_start_whose_replay_fails_keeps_the_lease' (104013730) panicked at crates/slicefs-cli/tests/temp_branch_tests.rs:571:5:
+test a_start_whose_replay_fails_keeps_the_lease ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 19 filtered out; finished in 1.68s
+error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+=== mutation IN05a_drop_ignores_keep
+exit=1
+thread 'mount::tests::a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front' (104039637) panicked at crates/slicefs/src/mount.rs:4823:17:
+thread 'mount::tests::a_failed_start_renews_nothing' (104039688) panicked at crates/slicefs/src/mount.rs:4765:9:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 845 filtered out; finished in 0.65s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_start_whose_replay_fails_keeps_the_lease' (104046121) panicked at crates/slicefs-cli/tests/temp_branch_tests.rs:571:5:
+test a_start_whose_replay_fails_keeps_the_lease ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 19 filtered out; finished in 1.77s
+error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+# Summary (session 3, IN-05 / #849): fixed code green.
+# IN05a_drop_ignores_keep (Drop always closes the writer) -> red: chunk-store unit, slicefs unit, e2e x2 (another journal waits; this machine),
+#   e2e a_failed_start_renews_nothing, e2e patient_wait busy finalize, integration x2 (temp_branch_tests), unit recover_pending.
+# IN05b_destroy_keeps_nothing (test_destroy never keeps the lease) -> red: slicefs unit, e2e x2, e2e patient_wait, integration (failed final commit).
+#   Not red (not its target): a_failed_start_renews_nothing, the join text test, the chunk-store unit.
+# IN05c_failed_replay_keeps_nothing (recover_pending does not keep it) -> red: unit recover_pending, e2e a_failed_start_renews_nothing,
+#   integration a_start_whose_replay_fails_keeps_the_lease.
+
+# Session 3: WR03c with the setattr case (and then the setxattr case) taken out of the change tests (a text change of the tests,
+# mutation only), so the red result of setxattr and of removexattr shows too (the change tests stop at their first failed case).
+=== mutation WR03c_setxattr_first
+exit=1
+read error in a replayed setxattr: first=Ok(()) reads_failed=1; next start user.n: Ok(None)
+thread 'mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it' (104602662) panicked at crates/slicefs/src/mount.rs:5414:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 846 filtered out; finished in 0.77s
+error: test failed, to rerun pass `-p slicefs --lib`
+read error in a setxattr: first=Ok(ReplayStats { applied: 0, skipped: 1, last: None }) failed_reads=1 next user.n=None
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay' (104603649) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1403:5:
+test a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.20s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation WR03c_removexattr_first
+exit=1
+read error in a replayed removexattr: first=Ok(()) reads_failed=1; next start user.k: Ok(Some([111, 108, 100]))
+thread 'mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it' (104606285) panicked at crates/slicefs/src/mount.rs:5414:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 846 filtered out; finished in 0.80s
+error: test failed, to rerun pass `-p slicefs --lib`
+read error in a removexattr: first=Ok(ReplayStats { applied: 0, skipped: 1, last: None }) failed_reads=1 next user.k=Some([111, 108, 100])
+thread 'a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay' (104607841) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1403:5:
+test a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.19s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+# Summary: setxattr and removexattr are red too, at both levels, on the data: e2e setxattr start Ok, next start user.n None;
+# e2e removexattr start Ok, next start user.k still "old"; integration the same (replay Ok, 1 skipped).
+
+# Session 3b (coordinator): the two changes with no killing test. (1) the reset keep_lease_at_drop(false) at the start of
+# test_destroy: unit filesystem::tests::a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back, integration store_busy_tests
+# a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back (a mount calls shutdown once, so no e2e level). (2) the keep at
+# "commit after replay failed" in recover_pending: unit mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front,
+# integration temp_branch_tests a_start_whose_commit_after_the_replay_fails_keeps_the_lease, e2e mount::tests::a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays.
+=== fixed (no mutation)
+exit=0
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 845 filtered out; finished in 4.91s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.03s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 3.12s
+=== mutation RESET_keep_not_reset
+exit=1
+thread 'filesystem::tests::a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back' (104683114) panicked at crates/slicefs/src/filesystem.rs:8715:9:
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 845 filtered out; finished in 5.21s
+error: test failed, to rerun pass `-p slicefs --lib`
+thread 'a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back' (104685419) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1570:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.04s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+=== mutation COMMIT_KEEP_removed
+exit=1
+thread 'mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front' (104688048) panicked at crates/slicefs/src/mount.rs:4894:9:
+thread 'mount::tests::a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays' (104688136) panicked at crates/slicefs/src/mount.rs:4938:9:
+test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 845 filtered out; finished in 5.18s
+error: test failed, to rerun pass `-p slicefs --lib`
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.03s
+thread 'a_start_whose_commit_after_the_replay_fails_keeps_the_lease' (104690345) panicked at crates/slicefs-cli/tests/temp_branch_tests.rs:684:5:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 19 filtered out; finished in 2.93s
+error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+# Summary (session 3b): fixed code green (slicefs 5, store_busy_tests 1, temp_branch_tests 2).
+# RESET_keep_not_reset -> red on the lease assert: unit a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back
+#   (the branch stays leased after the drop), integration a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back
+#   (1 lease record after the drop, want 0). The other IN-05 tests stay green (not their change).
+# COMMIT_KEEP_removed -> red on the lease assert: unit a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front,
+#   e2e a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays, integration
+#   a_start_whose_commit_after_the_replay_fails_keeps_the_lease. The failed-replay tests stay green (their site keeps).
+# Gates of session 3b (tests only, slicefs and slicefs-cli; one cargo process at a time, each < 600 s): slicefs lib alone 850 passed,
+# slicefs integration 65, example 1, doc 2; slicefs-cli lib + bins + examples 167; store_busy_tests + temp_branch_tests 40 passed,
+# 1 ignored; clippy -p slicefs -p slicefs-cli --all-targets -D warnings: exit 0 (after `.err().expect` -> `expect_err` in the new
+# integration test); storage-inventory and time-inventory --gate: exit 0.
+
+# #850 CI flake (e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back stopped the clock at 118 s): the rig test
+# patient_wait_tests::the_slow_backend_does_not_count_a_write_that_left_the_hold. The mutation puts the old order back: the write
+# takes itself off the held count after it lets the hold lock go (and after the pause of the test hook).
+=== mutation RIG850_count_off_after_the_lock
+exit=101
+thread 'patient_wait_tests::the_slow_backend_does_not_count_a_write_that_left_the_hold' (105236985) panicked at crates/slicefs/src/patient_wait_tests.rs:1656:5:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 849 filtered out; finished in 1.69s
+error: test failed, to rerun pass `-p slicefs --lib`
+# Summary (#850 CI flake): fixed rig green (the rig test and the flush test). RIG850_count_off_after_the_lock (the old order: the write
+# takes itself off the held count after it lets the hold lock go) -> the rig test red: "a write that left the hold must not count as
+# held after the next hold" (counted 1, want 0). The other half of the old rig (the hold check before the lock) needs a write that is
+# slow between that check and its count; it is closed by the same lock and has no own test.

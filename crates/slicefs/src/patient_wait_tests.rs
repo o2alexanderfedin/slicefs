@@ -2957,3 +2957,383 @@ fn e2e_eng02_two_big_chunk_writes_on_a_mount_both_hand_back_at_10_s_and_read_bac
         assert!(content[i] == want, "a new mount reads file {} back", names[i]);
     }
 }
+
+// ── The final commit at destroy on a busy store (D-28) ──────────────────────
+
+/// The stall limit of the destroy tests (`mount.stall_limit` of the config):
+/// the slot wait of a put on the destroy thread ends after it.
+const DESTROY_STALL: Duration = Duration::from_secs(7);
+
+/// The time after the start of [`busy_destroy`] at which the disk is free:
+/// after the give-up of the first finalize (one stall limit and the first
+/// step of the drive), and long before a second finalize would give up.
+const DESTROY_FREE: Duration = Duration::from_secs(DESTROY_STALL.as_secs() + 4);
+
+/// A slow mount whose config stall limit is [`DESTROY_STALL`].
+fn destroy_mount() -> SlowMount {
+    let config = crate::Config::builder().mount_stall_limit(DESTROY_STALL.as_secs()).build().unwrap();
+    slow_mount_on(config, storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() })
+}
+
+/// What [`busy_destroy`] saw.
+struct BusyDestroy {
+    /// The result of `shutdown` (the final commit was made).
+    committed: bool,
+    /// The slot waits that ended at the stall limit in the destroy work.
+    slot_waits: u64,
+    /// The clock time of the destroy work.
+    took: Duration,
+}
+
+/// The destroy work of a mount: the FUSE `destroy` callback
+/// (`MountedFs::destroy`: the own stop flag, the drains, then `shutdown`),
+/// while both upload slots wait in the held backend of `helpers` and the
+/// open pack is full. The disk is free four steps after one stall limit
+/// ([`DESTROY_FREE`]): a put of the finalize of an open file gives up at the
+/// stall limit (no upload ends), and a put of the final commit after it
+/// waits for the free disk and succeeds (a slow upload), well within its
+/// own stall limit.
+fn busy_destroy(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, helpers: Helpers) -> BusyDestroy {
+    busy_destroy_with(m, fs, helpers, Vec::new())
+}
+
+/// `busy_destroy` with more events of the script: each runs at its time
+/// after the start of the destroy work (before [`DESTROY_FREE`]).
+fn busy_destroy_with(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> BusyDestroy {
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(fs, 7));
+    let before = fs.busy_counters().snapshot().slot_wait;
+    let t0 = m.manual.now();
+    let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> = events.into_iter().map(|(at, e)| (t0 + at, e)).collect();
+    events.push((t0 + DESTROY_FREE, Box::new(move || helpers.free())));
+    let script = script_on(&m.manual, events);
+    let committed = m.manual.drive(STEP, 4 * DESTROY_STALL, || {
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(fs), None));
+        fs.final_commit_ok()
+    });
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * DESTROY_STALL, || script.ended());
+    script.join();
+    BusyDestroy { committed, slot_waits: fs.busy_counters().snapshot().slot_wait - before, took }
+}
+
+/// A create through the handler (its record goes into the write log).
+fn create_logged(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
+    match crate::handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        crate::handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+        crate::handlers::CreateResult::Error(e) => panic!("create {name}: errno {e}"),
+    }
+}
+
+/// A write through the handler (its record goes into the write log).
+fn write_logged(fs: &SliceFsFilesystem, fh: u64, offset: u64, data: &[u8]) {
+    let r = crate::handlers::handle_write(fs, fh, offset, data);
+    assert!(matches!(r, WriteResult::Ok(n) if n as usize == data.len()), "write at {offset}: {r:?}");
+}
+
+impl SlowMount {
+    /// `mount::start` with the arguments `args` and no FUSE; the lines of
+    /// the start go nowhere.
+    fn start_args(&self, args: &crate::mount::StartArgs) -> crate::mount::Started {
+        let quiet: crate::lease::Sink = Arc::new(|_: &str| {});
+        crate::mount::start_with_lines(&self.app, &self.store, args, None, quiet).unwrap()
+    }
+
+    /// Mount again (the start replays a write log that a mount left) and
+    /// read the file `name` of the root, then unmount. An error is a text,
+    /// so the failure text of a test shows what the next mount saw.
+    fn try_read_back(&self, name: &str) -> Result<Vec<u8>, String> {
+        let quiet: crate::lease::Sink = Arc::new(|_: &str| {});
+        let args = crate::mount::StartArgs::default();
+        let started = self
+            .manual
+            .drive(STEP, LIMIT, || crate::mount::start_with_lines(&self.app, &self.store, &args, None, quiet))
+            .map_err(|e| format!("the next mount failed: {e}"))?;
+        let r = match crate::handlers::handle_lookup(&started.fs, 1, name) {
+            crate::handlers::EntryResult::Ok(ino, _) => started.fs.test_read(ino, 0, 1 << 20).map_err(|e| format!("read {name}: errno {e}")),
+            crate::handlers::EntryResult::Error(e) => Err(format!("lookup {name}: errno {e}")),
+        };
+        let committed = self.unmount(started);
+        if !committed {
+            return Err(format!("the unmount after the read of {name} did not commit (read: {r:?})"));
+        }
+        r
+    }
+}
+
+/// D-28 end to end: a program still has two written files open when the
+/// mount ends (a stop signal, a forced unmount). The destroy work finalizes
+/// the open files, and the put of the first one meets a busy store: both
+/// upload slots wait in the slow backend and no upload ends for the stall
+/// limit. The disk is free after that, so the final commit could be made.
+/// It must not be made: a commit covers the write log, and the bytes of the
+/// open file are in no commit. The destroy work stops at the first error
+/// (one stall limit, not one for each file). The mount must end with the
+/// final commit failed ("the next mount replays a write log"), and the next
+/// mount reads both whole files.
+#[test]
+fn e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back() {
+    let m = destroy_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    // The flusher is not the subject: with no pass it does not store the
+    // files before the destroy work, and its join in `shutdown` does not
+    // wait for a step of its own on the busy store.
+    fs.test_pause_flusher(true);
+    let files = [("open.bin", seeded(21, CHUNK)), ("other.bin", seeded(22, CHUNK))];
+    for (name, data) in &files {
+        let (_ino, fh) = create_logged(&fs, name);
+        write_logged(&fs, fh, 0, data);
+    }
+    // No release: the program still has the files open at the unmount.
+    let helpers = Helpers::start(&m, &fs);
+    let d = busy_destroy(&m, &fs, helpers);
+    drop(fs);
+    let report = started.stop();
+    // #846 review IN-05: the log stays for the next mount, and so does the
+    // lease of the branch, as after a crash.
+    let lease = lease_of_the_branch(&m);
+    let contents: Vec<_> = files.iter().map(|(name, _)| m.try_read_back(name)).collect();
+    let seen = |i: usize| match &contents[i] {
+        Ok(c) => format!("{}: {} bytes, equal={}", files[i].0, c.len(), *c == files[i].1),
+        Err(e) => format!("{}: {e}", files[i].0),
+    };
+    eprintln!("busy destroy: committed={} slot_waits={} took={:?}; report={report:?}; next mount: {}; {}", d.committed, d.slot_waits, d.took, seen(0), seen(1));
+    // The case ran: the finalize waited one stall limit and gave up.
+    assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit: the store was not busy for it ({} slot waits in {:?})", d.slot_waits, d.took);
+    assert!(!d.committed, "the final commit was made after a finalize that failed: it covers the write log of the open file");
+    // One stall limit and the first step of the drive; a second finalize
+    // would end at the free disk (`DESTROY_FREE`) or later.
+    assert!(d.took <= DESTROY_STALL + 2 * STEP, "the destroy work took {:?}: after the first error it must not finalize the other file", d.took);
+    assert!(report.final_commit_failed, "the stop must report the failed final commit (exit code 1): {report:?}");
+    let text = report.result().expect_err("a failed final commit is an error of the mount").to_string();
+    assert!(text.contains("the next mount replays a write log"), "{text}");
+    for (i, (_, data)) in files.iter().enumerate() {
+        assert!(contents[i].as_ref().is_ok_and(|c| c == data), "the next mount must read back the {} bytes of each open file: {}", data.len(), seen(i));
+    }
+    assert!(lease.is_some(), "an unmount that leaves the write log must keep the lease of the branch (#846 review IN-05)");
+    assert!(text.contains(crate::filesystem::LEASE_STAYS), "{text}");
+}
+
+/// The writer of the lease of the branch of the mounts of `m` now (`None`:
+/// no lease).
+fn lease_of_the_branch(m: &SlowMount) -> Option<String> {
+    let branch = crate::HostPlaces::branch(&m.app).unwrap();
+    let refs = crate::open::ref_map(&m.app, &m.store).unwrap();
+    let info = refs.list(&[metadata::names::RefKind::Branch]).unwrap().into_iter().find(|i| i.engine_name == branch)?;
+    refs.writer(&info).map(|w| format!("{w:?}"))
+}
+
+/// D-28 end to end, fsync'd bytes: a program changes the start of an
+/// existing file (an overlay), fsyncs (the bytes are durable only through
+/// the write log: an fsync puts no overlay into the manifest), and closes.
+/// The release meets a busy store and fails, so the dirty file stays in the
+/// map (WR-04) for the destroy work. The finalize at destroy meets the busy
+/// store too. The final commit must not be made, and the next mount reads
+/// the fsync'd bytes.
+#[test]
+fn e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy() {
+    const PATCH: usize = 4 << 10;
+    let m = destroy_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    // The flusher is not the subject (see the test above): no pass of it
+    // stores the dirty file that the failed release leaves.
+    fs.test_pause_flusher(true);
+    let base = seeded(31, CHUNK);
+    let (ino, fh) = create_logged(&fs, "db.bin");
+    write_logged(&fs, fh, 0, &base);
+    assert!(matches!(crate::handlers::handle_release(&fs, ino, fh), EmptyResult::Ok), "the release of the first version");
+    let crate::handlers::OpenResult::Ok(fh, true) = crate::handlers::handle_open(&fs, ino, libc::O_RDWR) else { panic!("open db.bin for write") };
+    let patch = seeded(32, PATCH);
+    write_logged(&fs, fh, 0, &patch);
+    let synced = crate::handlers::handle_fsync(&fs, ino, fh);
+    assert!(matches!(synced, EmptyResult::Ok), "the fsync: {synced:?}");
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    // The close of the program: the release waits one stall limit for a slot.
+    let released = m.manual.drive(STEP, 4 * DESTROY_STALL, || crate::handlers::handle_release(&fs, ino, fh));
+    let d = busy_destroy(&m, &fs, helpers);
+    drop(fs);
+    let report = started.stop();
+    let content = m.try_read_back("db.bin");
+    let mut model = base;
+    model[..PATCH].copy_from_slice(&patch);
+    eprintln!(
+        "busy release + busy destroy: release={released:?} committed={} slot_waits={} took={:?}; report={report:?}; next mount: {}",
+        d.committed,
+        d.slot_waits,
+        d.took,
+        match &content { Ok(c) => format!("{} bytes, equal={}, patch kept={}", c.len(), *c == model, c.get(..PATCH) == Some(&patch[..])), Err(e) => e.clone() }
+    );
+    assert!(matches!(released, EmptyResult::Error(_)), "the release must meet the busy store: the test did not run the case ({released:?})");
+    assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit ({} slot waits in {:?})", d.slot_waits, d.took);
+    assert!(!d.committed, "the final commit was made after a finalize that failed: it covers the fsync'd bytes in the write log");
+    assert!(report.final_commit_failed, "the stop must report the failed final commit: {report:?}");
+    assert!(content.as_ref().is_ok_and(|c| *c == model), "the next mount must read the fsync'd bytes: {}", match &content { Ok(c) => format!("{} bytes, patch kept={}", c.len(), c.get(..PATCH) == Some(&patch[..])), Err(e) => e.clone() });
+}
+
+/// D-28 end to end, a buffered write log (`--wal-strategy flush-on-fsync`):
+/// the records of the create and of the write are in RAM, not in the
+/// journal, until a sync or a commit. The destroy work meets the busy store
+/// as in the first test and makes no final commit. It must write out and
+/// sync the log: else the records go with the process, and the next mount
+/// does not even find the file.
+#[test]
+fn e2e_a_busy_destroy_writes_out_a_buffered_write_log() {
+    let m = destroy_mount();
+    let args = crate::mount::StartArgs { wal_strategy: Some("flush-on-fsync".into()), ..crate::mount::StartArgs::default() };
+    let started = m.start_args(&args);
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let data = seeded(41, CHUNK);
+    let (_ino, fh) = create_logged(&fs, "buffered.bin");
+    write_logged(&fs, fh, 0, &data);
+    let helpers = Helpers::start(&m, &fs);
+    let d = busy_destroy(&m, &fs, helpers);
+    drop(fs);
+    let report = started.stop();
+    let content = m.try_read_back("buffered.bin");
+    eprintln!(
+        "busy destroy, flush-on-fsync: committed={} slot_waits={} took={:?}; report={report:?}; next mount: {}",
+        d.committed,
+        d.slot_waits,
+        d.took,
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit ({} slot waits in {:?})", d.slot_waits, d.took);
+    assert!(!d.committed, "the final commit was made after a finalize that failed");
+    assert!(report.final_commit_failed, "the stop must report the failed final commit: {report:?}");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "the next mount must replay the buffered log and read the file: {}", match &content { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
+}
+
+/// CR-01 of the #846 review, `--wal-strategy no-wal`: the write log keeps no
+/// requests, so only a commit keeps the changes of the mount. A program
+/// wrote `kept.bin` and closed it (the release stored it; no commit timer
+/// runs), and it still has `open.bin` open at the unmount. The finalize of
+/// `open.bin` meets the busy store. The unmount must make the final commit
+/// of all that is stored, name the inode of `open.bin` and exit with code 1.
+/// It must not say that the next mount replays a write log: there is none.
+/// Before the fix the unmount made no commit, so the next mount had none of
+/// the changes of the session.
+#[test]
+fn e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file() {
+    let m = destroy_mount();
+    let args = crate::mount::StartArgs { wal_strategy: Some("no-wal".into()), ..crate::mount::StartArgs::default() };
+    let started = m.start_args(&args);
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let kept = seeded(51, CHUNK);
+    let (kept_ino, fh) = create_logged(&fs, "kept.bin");
+    write_logged(&fs, fh, 0, &kept);
+    assert!(matches!(crate::handlers::handle_release(&fs, kept_ino, fh), EmptyResult::Ok), "the release of kept.bin");
+    let (open_ino, fh) = create_logged(&fs, "open.bin");
+    write_logged(&fs, fh, 0, &seeded(52, CHUNK));
+    let helpers = Helpers::start(&m, &fs);
+    let d = busy_destroy(&m, &fs, helpers);
+    drop(fs);
+    let report = started.stop();
+    let kept_back = m.try_read_back("kept.bin");
+    let open_back = m.try_read_back("open.bin");
+    let text = report.result().err().map(|e| e.to_string());
+    eprintln!(
+        "busy destroy, no-wal: committed={} slot_waits={} took={:?}; report={report:?}; next mount: kept.bin: {}; open.bin: {}",
+        d.committed,
+        d.slot_waits,
+        d.took,
+        match &kept_back { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == kept), Err(e) => e.clone() },
+        match &open_back { Ok(c) => format!("{} bytes", c.len()), Err(e) => e.clone() }
+    );
+    assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit ({} slot waits in {:?})", d.slot_waits, d.took);
+    assert!(kept_back.as_ref().is_ok_and(|c| *c == kept), "no-wal: the final commit must keep the stored file: {}", match &kept_back { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
+    assert!(report.final_commit_failed, "the stop must report the bytes that were not stored (exit code 1): {report:?}");
+    let text = text.expect("a file whose bytes were not stored is an error of the mount");
+    assert!(text.contains(&format!("inode {open_ino}")) && text.contains("no-wal"), "the error must name the file and the mode: {text}");
+    assert!(!text.contains("replay"), "no-wal keeps no write log: the error must not promise a replay: {text}");
+    // The commit keeps the name and the size of the file, but none of its
+    // bytes were stored: a read of it fails (EIO), as the docs say.
+    assert_eq!(open_back.as_ref().err().map(String::as_str), Some("read open.bin: errno 5"), "the file whose bytes were not stored");
+}
+
+/// WR-01 of the #846 review: an append of the write log failed earlier in
+/// the session (here the create record of `hole.bin`), so the log has a
+/// hole, and the commit is the only way back for the changes after it.
+/// Then `open.bin` is still open at the unmount, and its finalize meets the
+/// busy store. The unmount must make the final commit of all that is stored
+/// (`hole.bin` is stored: its release wrote it), name the inode of
+/// `open.bin`, say that the write log is not complete, and exit with code 1.
+/// Before the fix the unmount made no commit and promised a replay, and the
+/// replay of the log with the hole lost `hole.bin`.
+#[test]
+fn e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file() {
+    let m = destroy_mount();
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let hole = seeded(61, CHUNK);
+    fs.meta().test_fail_next_log_append();
+    let (hole_ino, fh) = create_logged(&fs, "hole.bin");
+    write_logged(&fs, fh, 0, &hole);
+    assert!(matches!(crate::handlers::handle_release(&fs, hole_ino, fh), EmptyResult::Ok), "the release of hole.bin");
+    let (open_ino, fh) = create_logged(&fs, "open.bin");
+    write_logged(&fs, fh, 0, &seeded(62, CHUNK));
+    let helpers = Helpers::start(&m, &fs);
+    let d = busy_destroy(&m, &fs, helpers);
+    drop(fs);
+    let report = started.stop();
+    let hole_back = m.try_read_back("hole.bin");
+    let text = report.result().err().map(|e| e.to_string());
+    eprintln!(
+        "busy destroy, failed log: committed={} slot_waits={} took={:?}; report={report:?}; next mount: hole.bin: {}",
+        d.committed,
+        d.slot_waits,
+        d.took,
+        match &hole_back { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == hole), Err(e) => e.clone() }
+    );
+    assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit ({} slot waits in {:?})", d.slot_waits, d.took);
+    assert!(hole_back.as_ref().is_ok_and(|c| *c == hole), "a log with a hole: the final commit must keep the stored file: {}", match &hole_back { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
+    assert!(report.final_commit_failed, "the stop must report the bytes that were not stored (exit code 1): {report:?}");
+    let text = text.expect("a file whose bytes were not stored is an error of the mount");
+    assert!(text.contains(&format!("inode {open_ino} (errno")) && text.contains("the write log is not complete"), "the error must name the file and the log: {text}");
+    assert!(!text.contains("replay"), "a log with a hole: the error must not promise a replay: {text}");
+}
+
+/// IN-01 of the #846 review, a buffered write log (`flush-on-fsync`): the
+/// destroy work writes out and syncs the log before the first finalize,
+/// which can wait one stall limit on a busy store. A stop that kills the
+/// process in that wait (for example, a container stop with a 10 s grace
+/// time) then keeps the records. The test reads the journal of the branch
+/// in the middle of that wait: it must hold the records of the create and
+/// of the write. Before, they were only in RAM until the finalize gave up.
+#[test]
+fn e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits() {
+    let m = destroy_mount();
+    let args = crate::mount::StartArgs { wal_strategy: Some("flush-on-fsync".into()), ..crate::mount::StartArgs::default() };
+    let started = m.start_args(&args);
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let (_ino, fh) = create_logged(&fs, "buffered.bin");
+    write_logged(&fs, fh, 0, &seeded(71, CHUNK));
+    let log = fs.meta().branch_log().expect("the write log of the branch");
+    let in_journal = Arc::new(AtomicUsize::new(usize::MAX));
+    let probe = {
+        let in_journal = Arc::clone(&in_journal);
+        Box::new(move || {
+            let mut n = 0usize;
+            log.replay(&mut |_, _| {
+                n += 1;
+                Ok(())
+            })
+            .expect("read the journal");
+            in_journal.store(n, Ordering::SeqCst);
+        }) as Box<dyn FnOnce() + Send>
+    };
+    let helpers = Helpers::start(&m, &fs);
+    let d = busy_destroy_with(&m, &fs, helpers, vec![(DESTROY_STALL / 2, probe)]);
+    drop(fs);
+    let report = started.stop();
+    let n = in_journal.load(Ordering::SeqCst);
+    eprintln!("busy destroy, flush-on-fsync: records in the journal in the finalize wait: {n}; slot_waits={} took={:?}; report={report:?}", d.slot_waits, d.took);
+    assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit ({} slot waits in {:?})", d.slot_waits, d.took);
+    assert_ne!(n, usize::MAX, "the probe did not run in the finalize wait");
+    assert!(n >= 2, "the journal must hold the create and the write before the finalize waits: {n} records");
+}

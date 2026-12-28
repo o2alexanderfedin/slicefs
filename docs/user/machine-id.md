@@ -1,6 +1,6 @@
 # The machine id
 
-A mount holds its branch with a lease. A lease is a record in the store that names the writer of the branch. When a mount is killed, its lease stays in the store. The next mount of the same branch must know that the old writer is dead. SliceFS keeps a proof of this in the lease. This page tells you what the machine id does in that proof and how to set it.
+A mount holds its branch with a lease. A lease is a record in the store that names the writer of the branch. When a mount is killed, its lease stays in the store. The lease also stays when an unmount or a mount start leaves the write log for the next mount ([#849](https://github.com/o2alexanderfedin/slicefs/issues/849)). The next mount of the same branch must know that the old writer is dead. SliceFS keeps a proof of this in the lease. This page tells you what the machine id does in that proof and how to set it.
 
 ## What the machine id does
 
