@@ -268,3 +268,18 @@ exit=101
 # revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
 RESULT M35: red
 
+# M8 again after commit 1aa40f42 (the busy write test now writes 256 KiB with a 7 s stall limit).
+
+# break: M8 crates/slicefs/src/oplog.rs: the Write arm calls handle_write once, with no retry (the smaller busy write test)
+# cmd: cargo test -p slicefs --lib mount::tests::a_busy_write_in_a_replay_is_tried_again
+test mount::tests::a_busy_write_in_a_replay_is_tried_again ... FAILED
+failures:
+thread 'mount::tests::a_busy_write_in_a_replay_is_tried_again' (123551841) panicked at crates/slicefs/src/mount.rs:5707:9:
+the recovery must wait for the busy write and end Ok: Err("write log replay failed: write log record 1 (write) did not replay: errno 5: Write { ino: 3, offset: 0, len: 262144 }; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+failures:
+    mount::tests::a_busy_write_in_a_replay_is_tried_again
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 901 filtered out; finished in 0.57s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT M8: red
+
