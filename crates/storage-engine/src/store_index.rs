@@ -105,6 +105,17 @@ const SHARD_BYTES: usize = 2 * NAME_BYTES;
 pub const MANIFEST_PREFIX: &str = "m-";
 /// The prefix of the keys of the commit deltas.
 pub const DELTA_PREFIX: &str = "d-";
+/// Create-once advisory repair requests from scrub. Older builds ignore
+/// these keys; a new collector removes only requests included in its cut.
+pub(crate) const REPAIR_PREFIX: &str = "r-";
+
+/// Recognize only this version's immutable repair request keys.
+pub(crate) fn is_repair_key(key: &str) -> bool {
+    key.strip_prefix(REPAIR_PREFIX).is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// The most delta keys that one round of the collector merges: one LIST
 /// page. (A branch open reads at most `Tuning::index_keys_max` keys.)
 pub const DELTA_LIST: usize = 1000;
@@ -1086,6 +1097,111 @@ pub(crate) fn compact_deltas(store: &Store, origin: Origin, beat: &mut dyn FnMut
         input_bytes: group.iter().map(|n| n.len).sum(),
         output_bytes: replacement.len,
     })
+}
+
+/// Result of checking the current base and listed delta objects by their
+/// content-addressed names. The diagnostic list is bounded by the caller.
+#[derive(Debug, Default)]
+pub struct IndexScrub {
+    /// Number of referenced index objects checked.
+    pub checked: u64,
+    /// Damaged or missing objects, or a malformed current manifest.
+    pub damaged: u64,
+    /// At most the caller's requested number of diagnostic messages.
+    pub messages: Vec<String>,
+    /// A newer manifest version or concurrent maintenance made the cut
+    /// unsuitable. No damage is reported for objects that may have moved.
+    pub deferred: bool,
+    /// A repair request was durably published for the next full collector.
+    pub repair_requested: bool,
+}
+
+/// Recompute the whole object's tagged hash with bounded memory, including
+/// bytes not otherwise reached by a location lookup (such as filter pages).
+/// The store's hasher, not a hard-coded hash algorithm, names each object.
+fn verify_index_object(store: &Store, name: SnapName) -> Result<()> {
+    if name.len == 0 {
+        return Err(corrupt("an empty store index object"));
+    }
+    let mut hasher = store.hasher.stream();
+    let mut offset = 0u64;
+    let mut buf = vec![0u8; name.len.min(8 << 20) as usize];
+    while offset < name.len {
+        let n = (name.len - offset).min(buf.len() as u64) as usize;
+        let got = store.again(|| store.packs.snap_read(name, offset, &mut buf[..n]))?;
+        if got != n {
+            return Err(corrupt(format_args!("short index object {name}")));
+        }
+        hasher.update(&buf[..n]);
+        offset += n as u64;
+    }
+    if hasher.finish().0 != name.key.0 {
+        return Err(corrupt(format_args!("store index object {name} does not match its key")));
+    }
+    Ok(())
+}
+
+/// Scrub only the current base and the commit deltas. This is advisory
+/// metadata: a concurrent GC or compactor can remove the objects we listed.
+/// Compare the ownership state before and after and discard such a raced
+/// scan instead of reporting false corruption. A writable scrub requests a
+/// rebuild; a read-only scrub reports the damage without writing anything.
+pub fn scrub_index(store: &Store, repair: bool, max_messages: usize) -> Result<IndexScrub> {
+    let before = store.gc_state()?;
+    if before.as_ref().is_some_and(|(gc, _)| gc.owner != 0) {
+        return Ok(IndexScrub { deferred: true, ..IndexScrub::default() });
+    }
+    let mut report = IndexScrub::default();
+    let Some((key, _)) = newest_key(store)? else {
+        return Ok(report);
+    };
+    let Some((value, _)) = store.get(Space::Index, &key)? else {
+        return Ok(IndexScrub { deferred: true, ..IndexScrub::default() });
+    };
+    if Manifest::is_unknown_version(&value) {
+        return Ok(IndexScrub { deferred: true, ..IndexScrub::default() });
+    }
+    if let Some(manifest) = Manifest::from_bytes(&value) {
+        let mut check = |name: SnapName| -> Result<()> {
+            report.checked += 1;
+            match verify_index_object(store, name) {
+                Ok(()) => Ok(()),
+                Err(e) if is_damage(&e) => {
+                    report.damaged += 1;
+                    if report.messages.len() < max_messages {
+                        report.messages.push(format!("store index {name}: {e}"));
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        };
+        for name in manifest.objects() {
+            check(name)?;
+        }
+        // Page through delta keys rather than retaining all names in memory.
+        store.keys(Space::Index, DELTA_PREFIX, &mut |key, _| {
+            if let Some(name) = parse_delta_key(&key) {
+                check(name)?;
+            }
+            Ok(())
+        })?;
+    } else {
+        report.damaged += 1;
+        if max_messages > 0 {
+            report.messages.push(format!("store index manifest {key}: invalid value"));
+        }
+    }
+    let after = store.gc_state()?;
+    if before.as_ref().map(|(_, v)| v) != after.as_ref().map(|(_, v)| v) {
+        return Ok(IndexScrub { deferred: true, ..IndexScrub::default() });
+    }
+    if repair && report.damaged != 0 {
+        let key = format!("{REPAIR_PREFIX}{:032x}", store.random()?);
+        storage::swap_sure(&*store.values, Space::Index, &key, None, &[])?;
+        report.repair_requested = true;
+    }
+    Ok(report)
 }
 
 /// The bytes of a record of a [`DeltaLog`]: id, pack key, pack length,

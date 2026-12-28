@@ -602,6 +602,31 @@ fn scrub_with(
         findings.error(format!("the records of bad copies: {e}"));
     }
 
+    // #730: the store-wide index is advisory, separate from the reachable
+    // file objects above. Check its named bytes, and request a rebuild
+    // without changing refs or any pack. A concurrent collector defers this
+    // part rather than reporting its removed index objects as damaged.
+    match storage_engine::store_index::scrub_index(
+        refs.store(), opened.access == crate::header::Access::ReadWrite, caps.errors,
+    ) {
+        Ok(index) if index.deferred => warn("store index scrub deferred (concurrent maintenance or unknown version)", json),
+        Ok(index) => {
+            let reported = index.messages.len() as u64;
+            for message in index.messages {
+                findings.error(message);
+            }
+            findings.errors_total += index.damaged.saturating_sub(reported);
+            if index.damaged > 0 {
+                findings.error(if index.repair_requested {
+                    "store index damage: requested a rebuild on the next full gc".to_owned()
+                } else {
+                    "store index damage: run scrub with a writer-compatible release, then full gc to rebuild it".to_owned()
+                });
+            }
+        }
+        Err(e) => findings.error(format!("store index scrub: {e}")),
+    }
+
     // Step 3: the path pass of each root, only after damage, each through a
     // front that holds the commit that its ref names now (the head tree through
     // the front of the start). When the report holds all the uses that it

@@ -682,6 +682,9 @@ struct IndexKeys {
     /// The delta keys (at most [`store_index::DELTA_LIST`]) and the objects
     /// that they name. Empty when the build is off.
     deltas: Vec<(String, SnapName)>,
+    /// Repair requests listed before the pack list, removed only after a
+    /// replacement manifest is durable.
+    repairs: Vec<String>,
 }
 
 impl IndexKeys {
@@ -944,6 +947,8 @@ impl Collector<'_> {
                 .into_iter()
                 .filter_map(|(key, _)| store_index::parse_delta_key(&key).map(|name| (key, name)))
                 .collect();
+            keys.repairs = store.again(|| store.values.list(Space::Index, store_index::REPAIR_PREFIX, None, store_index::DELTA_LIST))?
+                .into_iter().filter_map(|(key, _)| store_index::is_repair_key(&key).then_some(key)).collect();
         }
         self.index_keys = keys;
         Ok(())
@@ -1013,7 +1018,7 @@ impl Collector<'_> {
         self.out.index_deltas = keys.deltas.len() as u64;
         let rebuild = match keys.base() {
             None => true,
-            Some(base) if !doomed.is_empty() || keys.past_limit(self.o, base) => true,
+            Some(base) if !doomed.is_empty() || !keys.repairs.is_empty() || keys.past_limit(self.o, base) => true,
             Some(base) => match self.uncovered(packs, sorted, base, &keys.deltas)? {
                 // A base run is gone or damaged (WR-04 of the phase 57
                 // review): rebuild without the coverage count.
@@ -1045,7 +1050,12 @@ impl Collector<'_> {
         let manifest = self.build_index(packs, sorted, doomed, number)?;
         self.out.index = IndexBuild::Built;
         self.out.index_shards = manifest.shards.iter().filter(|s| s.run.is_some()).count() as u64;
-        self.drop_merged(&keys, true, None, Some(&manifest), kept)
+        self.drop_merged(&keys, true, None, Some(&manifest), kept)?;
+        for key in &keys.repairs {
+            self.beat()?;
+            self.store.again(|| self.store.values.remove(Space::Index, key))?;
+        }
+        Ok(())
     }
 
     /// D7, owner answer of 2026-12-20 (finding F1 of plan 57-10): the packs

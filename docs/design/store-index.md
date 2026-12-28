@@ -425,3 +425,29 @@ stay in place; misses are sorted back into the original stream order before
 compression and acceptance. This is the bounded first step of the sorted
 read batch proposal in #715; it does not yet coalesce neighbor page ranges
 or parallelize the lookups of distinct shards.
+
+
+### Scrub and repair requests (#730)
+
+Scrub now checks the full content hash of each run, filter and listed delta
+referenced by the current v1 index. It uses the store's configured hash and
+bounded 8 MiB ranges. It does not trust just the tail or the pages previously
+looked up. A concurrent full collector or delta compactor can legitimately
+remove old index objects; if the ownership state changes during the scan,
+the index check is deferred, not reported as false data damage.
+
+On a writable-compatible store, a damaged index creates a unique immutable
+`r-<32 hex digits>` repair request in the existing advisory index namespace.
+A full collector lists these requests before it lists packs, rebuilds even
+below the normal delta threshold, publishes the replacement manifest, and
+only then removes the requests it listed. New requests survive the cut.
+Old clients ignore the keys, and no new data format version or required
+format flag is introduced. A read-only scrub reports without writing a
+request. An unknown manifest version defers the check. Missing or damaged
+index metadata is distinct from file-data damage.
+
+For R referenced run/filter/delta objects of serialized sizes b_i, a stable
+index scrub adds sum(ceil(b_i / 8 MiB)) ranged reads, plus the bounded LISTs
+and manifest/ownership reads. This is an intentional scrub-time cost, not a
+mount-open cost. The repair path adds one bounded LIST to each full index
+maintenance round, not to normal writes or indexed branch opens.

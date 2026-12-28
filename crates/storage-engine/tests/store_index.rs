@@ -258,6 +258,37 @@ fn relocate_with_no_record_falls_back_to_the_full_refresh() {
     w.close().unwrap();
 }
 
+/// #730: scrub sees a missing advisory filter even though all pack data
+/// and the run are intact. Read-only scrub writes no marker; writable scrub
+/// requests a full base rebuild, even below the usual delta threshold.
+#[test]
+fn scrub_index_requests_rebuild_of_missing_filter() {
+    let _dog = watchdog("scrub_index_requests_rebuild_of_missing_filter", LIMIT);
+    let (p, clock) = indexed(40);
+    let before = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    let filter = before.manifest().shards[0].filter.unwrap();
+    assert_eq!(storage_engine::store_index::scrub_index(&p.store, false, 8).unwrap().damaged, 0);
+    p.store.packs.snap_remove(&[filter]).unwrap();
+    let readonly = storage_engine::store_index::scrub_index(&p.store, false, 8).unwrap();
+    assert_eq!(readonly.damaged, 1);
+    assert!(!readonly.repair_requested);
+    assert!(p.store.values.list(Space::Index, "r-", None, 10).unwrap().is_empty());
+    let report = storage_engine::store_index::scrub_index(&p.store, true, 8).unwrap();
+    assert_eq!(report.damaged, 1);
+    assert!(report.repair_requested);
+    assert_eq!(p.store.values.list(Space::Index, "r-", None, 10).unwrap().len(), 1);
+    let packs = p.counting.pack_count().unwrap();
+    gc(&p, &clock, true);
+    let after = StoreIndex::open(&p.store, IndexCfg::default()).unwrap().unwrap();
+    assert!(after.number() > before.number());
+    assert_eq!(storage_engine::store_index::scrub_index(&p.store, false, 8).unwrap().damaged, 0);
+    assert!(p.store.values.list(Space::Index, "r-", None, 10).unwrap().is_empty());
+    assert_eq!(p.counting.pack_count().unwrap(), packs);
+    let w = open_branch(&p, "main");
+    assert_eq!(w.get(&p.ids[7]).unwrap(), blob_bytes(7, BLOB));
+    w.close().unwrap();
+}
+
 /// A run object that is gone: the lookup is lost, counted, and the read still
 /// gives the right bytes through the fallback; a put stores a copy.
 #[test]
