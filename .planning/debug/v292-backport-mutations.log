@@ -1,0 +1,516 @@
+# v2.9.2 backport of #846, #847, #849: mutation check (2026-12-27)
+#
+# Head under test: a51cc02b (the fix and its tests on v2.9.1).
+# Each mutant undoes one part of the fix (a hand mutation: no mutation tool for Rust).
+# The script applies the mutant (the anchor text must be in the file exactly once), runs the
+# tests that must kill it (each cargo command alone, under timeout 590 s, CARGO_TARGET_DIR =
+# the build folder of the worktree), then restores the file with git checkout and checks that
+# git status --porcelain (tracked files) is clean. No git stash.
+# KILLED: at least one of the tests failed. The whole fix undone is the red run of
+# .planning/debug/v292-backport-red.log (v2.9.1).
+
+## M1_go_on_to_commit (#846)
+  mutant in crates/slicefs/src/filesystem.rs:
+    -             if log.is_ok() {
+    -                 // No final commit (#846)
+    +             if false {
+    +                 // No final commit (#846)
+  $ cargo test -p slicefs --lib -- filesystem::tests::a_failed_finalize_at_destroy mount::tests::e2e_a_busy_finalize_at_destroy mount::tests::e2e_fsynced_overlay mount::tests::e2e_a_busy_destroy_writes_out  -> exit 101 (81 s)
+    test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... FAILED
+    test mount::tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... FAILED
+    test mount::tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... FAILED
+    test mount::tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+    test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 734 filtered out; finished in 2.06s
+      panicked: a destroy whose finalize failed must not report a commit
+      panicked: the final commit was made after a store of an open file failed: it covers the fsync'd bytes in the write log
+      panicked: the final commit was made after a store of an open file failed
+      panicked: the final commit was made after a store of an open file failed: it covers the write log of the file
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_busy_finalize_at_destroy_makes_no_final_commit  -> exit 101 (46 s)
+    test a_busy_finalize_at_destroy_makes_no_final_commit ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.27s
+      panicked: the final commit was made after the store of an open file failed: it covers the write log of the file
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## M3_retire_on_error (#846)
+  mutant in crates/slicefs/src/filesystem.rs:
+    -         self.destroy_steps(g)?;
+    -         g.retired = true;
+    -         self.cells.remove(cell);
+    -         Ok(())
+    +         let r = self.destroy_steps(g);
+    +         g.retired = true;
+    +         self.cells.remove(cell);
+    +         r
+  $ cargo test -p slicefs --lib -- filesystem::tests::a_failed_finalize_at_destroy mount::tests::e2e_a_busy_finalize_at_destroy  -> exit 101 (94 s)
+    test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... FAILED
+    test mount::tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... ok
+    test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 736 filtered out; finished in 40.33s
+      panicked: the file stays dirty after a failed finalize
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_busy_finalize_at_destroy_makes_no_final_commit  -> exit 101 (42 s)
+    test a_busy_finalize_at_destroy_makes_no_final_commit ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.31s
+      panicked: the open file must stay dirty after a store that failed
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## M5_store_the_other_files_then_return_false (#846)
+  mutant in crates/slicefs/src/filesystem.rs:
+    -                 self.content.keep_lease_at_drop(true);
+    -                 return false;
+    -             }
+    -             // No write log can give
+    +                 self.content.keep_lease_at_drop(true);
+    +                 not_stored.push((cell.ino, e));
+    +                 continue;
+    +             }
+    +             // No write log can give
+  mutant in crates/slicefs/src/filesystem.rs:
+    -         // No handle survives unmount: unlinked-but-open inodes go away now.
+    -         self.reclaim_all_orphans();
+    +         if log.is_ok() && !not_stored.is_empty() {
+    +             return false;
+    +         }
+    +         // No handle survives unmount: unlinked-but-open inodes go away now.
+    +         self.reclaim_all_orphans();
+  $ cargo test -p slicefs --lib -- mount::tests::e2e_a_busy_finalize_at_destroy  -> exit 101 (41 s)
+    test mount::tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 737 filtered out; finished in 0.63s
+      panicked: the destroy work took 11s: after the first error it must not store the other file
+      error: test failed, to rerun pass `-p slicefs --lib`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## CR01_no_log_check (#846)
+  mutant in crates/metadata/src/store.rs:
+    -         match self.wal_handle() {
+    -             Some(w) if w.records_ops() => {}
+    -             Some(_) => return Err(NoReplay::NoRequests),
+    -             None => return Err(NoReplay::NoLog),
+    -         }
+    -         self.flush_wal()
+    +         self.flush_wal()
+  $ cargo test -p metadata --lib -- store::tests::sync_for_replay  -> exit 101 (10 s)
+    test store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 178 filtered out; finished in 0.25s
+      panicked: no write log
+      error: test failed, to rerun pass `-p metadata --lib`
+  $ cargo test -p slicefs --lib -- filesystem::tests::with_no_write_log mount::tests::e2e_no_wal  -> exit 101 (32 s)
+    test filesystem::tests::with_no_write_log_a_failed_finalize_at_destroy_commits_the_rest_and_names_the_file ... FAILED
+    test mount::tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 736 filtered out; finished in 0.89s
+      panicked: with no write log the final commit must be made
+      panicked: no-wal: the final commit must keep the stored file: lookup kept.bin failed
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_busy_finalize_at_destroy_with_no_write_log  -> exit 101 (18 s)
+    test a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.14s
+      panicked: with no write log the final commit must be made
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## WR01_failed_log_ignored (#846)
+  mutant in crates/metadata/src/store.rs:
+    -         self.flush_wal().map_err(NoReplay::Failed)
+    -     }
+    +         let _ = self.flush_wal();
+    +         Ok(())
+    +     }
+  $ cargo test -p metadata --lib -- store::tests::sync_for_replay  -> exit 101 (8 s)
+    test store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 178 filtered out; finished in 1.11s
+      panicked: a failed append: the log has a hole
+      error: test failed, to rerun pass `-p metadata --lib`
+  $ cargo test -p slicefs --lib -- filesystem::tests::after_a_failed_log_append mount::tests::e2e_failed_log  -> exit 101 (34 s)
+    test filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored ... FAILED
+    test mount::tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 736 filtered out; finished in 1.28s
+      panicked: a log with a hole: the final commit must be made
+      panicked: a log with a hole: the final commit must keep the stored file: lookup hole.bin failed
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_busy_finalize_at_destroy_after_a_failed_log_append  -> exit 101 (19 s)
+    test a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.18s
+      panicked: a log with a hole: the final commit must be made
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## IN01_no_early_log_sync (#846)
+  mutant in crates/slicefs/src/filesystem.rs:
+    -             let _ = self.meta.flush_wal();
+    -         }
+    -         for cell in cells {
+    +         }
+    +         for cell in cells {
+  $ cargo test -p slicefs --lib -- filesystem::tests::the_destroy_work_syncs mount::tests::e2e_a_busy_destroy_syncs  -> exit 101 (34 s)
+    test filesystem::tests::the_destroy_work_syncs_the_write_log_before_the_first_finalize ... FAILED
+    test mount::tests::e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits ... FAILED
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 736 filtered out; finished in 0.84s
+      panicked: assertion `left == right` failed: the first sync of the destroy work must come before the puts of the finalize: syncs saw [14], puts 11 -> 14
+      panicked: the journal must hold the create and the write before the store of the open file waits: 0 records
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_busy_destroy_syncs_the_write_log  -> exit 101 (31 s)
+    test a_busy_destroy_syncs_the_write_log_before_the_finalize_waits ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.21s
+      panicked: assertion `left == right` failed: the first sync of the destroy work must come before the store of the open file waits for a slot: [3s]
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## M6_truncate_skips_errors (#847)
+  mutant in crates/slicefs/src/oplog.rs:
+    -                         if matches!(fs.test_getattr(*ino), Err(MetaError::NotFound(_))) {
+    +                         if true {
+  $ cargo test -p slicefs --lib -- oplog::tests::a_truncate_that_does_not_apply oplog::tests::a_truncate_whose_inode_read_fails mount::tests::a_busy_truncate_in_a_replay mount::tests::a_store_read_error_in_a_replayed_truncate  -> exit 101 (108 s)
+    test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... FAILED
+    test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... FAILED
+    test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... FAILED
+    test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... FAILED
+    test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 734 filtered out; finished in 42.98s
+      panicked: a truncate whose inode read failed must fail the replay: ReplayStats { applied: 0, skipped: 1, last: None }
+      panicked: called `Result::unwrap_err()` on an `Ok` value: ReplayStats { applied: 0, skipped: 1, last: None }
+      panicked: t.bin must hold the 3000 new bytes after the truncate: 65536 bytes, equal=false; the recovery gave Ok("Replayed 1 request(s) from the write log of the branch b (1 skipped).")
+      panicked: a later start must read the 3000 new bytes only: 65536 bytes, equal=false
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_busy_truncate_in_a_replay a_store_read_error_of_the_inode_does_not_drop_a_truncate  -> exit 101 (49 s)
+    test a_busy_truncate_in_a_replay_fails_the_replay ... FAILED
+    test a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay ... FAILED
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.41s
+      panicked: a truncate that did not replay must fail the replay: the log must stay: ReplayStats { applied: 1, skipped: 1, last: None }
+      panicked: the next mount must read the 3000 new bytes only: Ok(65536) bytes
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## M7_no_gone_inode_guard (#847)
+  mutant in crates/slicefs/src/oplog.rs:
+    -                         if matches!(fs.test_getattr(*ino), Err(MetaError::NotFound(_))) {
+    +                         if false {
+  $ cargo test -p slicefs --lib -- oplog::tests::  -> exit 101 (69 s)
+    test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+    test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+    test oplog::tests::borrowed_write_matches_replay_format ... ok
+    test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+    test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... ok
+    test oplog::tests::records_of_a_gone_inode_are_skipped ... FAILED
+    test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+    test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+    test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... FAILED
+    test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... ok
+    test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+    test result: FAILED. 9 passed; 2 failed; 0 ignored; 0 measured; 727 filtered out; finished in 13.72s
+      panicked: Truncate { ino: 99 }: write log record 0 (truncate) did not replay: errno 2: Truncate { ino: 99 }
+      panicked: the reads work again: the inode is there
+      error: test failed, to rerun pass `-p slicefs --lib`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## CR02_any_read_error_is_gone (#847)
+  mutant in crates/slicefs/src/oplog.rs:
+    -                         if matches!(fs.test_getattr(*ino), Err(MetaError::NotFound(_))) {
+    +                         if fs.test_getattr(*ino).is_err() {
+  $ cargo test -p slicefs --lib -- oplog::tests::a_truncate_whose_inode_read_fails mount::tests::a_store_read_error_in_a_replayed_truncate  -> exit 101 (41 s)
+    test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... FAILED
+    test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... FAILED
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 736 filtered out; finished in 0.92s
+      panicked: a truncate whose inode read failed must fail the replay: ReplayStats { applied: 0, skipped: 1, last: None }
+      panicked: a later start must read the 3000 new bytes only: 65536 bytes, equal=false
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_store_read_error_of_the_inode_does_not_drop_a_truncate  -> exit 101 (20 s)
+    test a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.14s
+      panicked: the next mount must read the 3000 new bytes only: Ok(65536) bytes
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## WR03a_open_gives_enoent (#847)
+  mutant in crates/slicefs/src/filesystem.rs:
+    -             if let Err(e) = self.meta.get_inode(ino) {
+    -                 return (Err(meta_error_to_errno(&e)), None);
+    +             if let Err(_e) = self.meta.get_inode(ino) {
+    +                 return (Err(libc::ENOENT), None);
+  $ cargo test -p slicefs --lib -- oplog::tests::a_write_whose_inode_read_fails mount::tests::a_store_read_error_in_a_replayed_write  -> exit 101 (34 s)
+    test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... FAILED
+    test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... FAILED
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 736 filtered out; finished in 0.96s
+      panicked: a write whose inode read failed must fail the replay: ReplayStats { applied: 0, skipped: 1, last: None }
+      panicked: a later start must read the written bytes: 65536 bytes, equal=false
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_store_read_error_of_the_inode_does_not_drop_a_write  -> exit 101 (20 s)
+    test a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.20s
+      panicked: the next mount must read the written bytes
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## WR03b_write_skips_any_open_error (#847)
+  mutant in crates/slicefs/src/oplog.rs:
+    -                         handlers::OpenResult::Error(libc::ENOENT) => { self.stats.skipped += 1; return Ok(()); }
+    -                         handlers::OpenResult::Error(e) => return Err(bad("write", e)),
+    +                         handlers::OpenResult::Error(_) => { self.stats.skipped += 1; return Ok(()); }
+  $ cargo test -p slicefs --lib -- oplog::tests::a_write_whose_inode_read_fails mount::tests::a_store_read_error_in_a_replayed_write  -> exit 101 (34 s)
+    test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... FAILED
+    test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... FAILED
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 736 filtered out; finished in 0.93s
+      panicked: a write whose inode read failed must fail the replay: ReplayStats { applied: 0, skipped: 1, last: None }
+      panicked: a later start must read the written bytes: 65536 bytes, equal=false
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_store_read_error_of_the_inode_does_not_drop_a_write  -> exit 101 (18 s)
+    test a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.16s
+      panicked: the next mount must read the written bytes
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## WR03c_change_guard_is_err (#847)
+  mutant in crates/slicefs/src/oplog.rs:
+    -                 Err(MetaError::NotFound(_)) => {
+    -                     self.stats.skipped += 1;
+    -                     return Ok(());
+    -                 }
+    -                 Err(e) => return Err(
+    +                 Err(_) => {
+    +                     self.stats.skipped += 1;
+    +                     return Ok(());
+    +                 }
+    +                 #[allow(unreachable_patterns)]
+    +                 Err(e) => return Err(
+  $ cargo test -p slicefs --lib -- oplog::tests::a_setattr_whose_inode_read_fails mount::tests::a_store_read_error_in_a_replayed_change  -> exit 101 (34 s)
+    test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... FAILED
+    test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... FAILED
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 736 filtered out; finished in 1.04s
+      panicked: setattr: ReplayStats { applied: 0, skipped: 1, last: None }
+      panicked: assertion `left == right` failed: a later start must see the new mode
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_store_read_error_of_the_inode_does_not_drop_a_change  -> exit 101 (18 s)
+    test a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.16s
+      panicked: assertion `left == right` failed: the next mount must see the new mode
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## WR02_no_errno_in_replay_error (#847)
+  mutant in crates/slicefs/src/oplog.rs:
+    - format!("write log record {i} ({what}) did not replay: errno {e}: {}", brief(&rec.op))
+    + format!("write log record {i} ({what}) did not replay: {}", brief(&rec.op))
+  $ cargo test -p slicefs --lib -- oplog::tests::a_truncate_that_does_not_apply mount::tests::a_busy_truncate_in_a_replay  -> exit 101 (35 s)
+    test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... FAILED
+    test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... FAILED
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 736 filtered out; finished in 0.79s
+      panicked: assertion `left == right` failed
+      panicked: the recovery must fail at the truncate of the replay, with the errno: Err("write log replay failed: write log record 0 (truncate) did not replay: Truncate { ino: 3 }; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount o
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_busy_truncate_in_a_replay  -> exit 101 (19 s)
+    test a_busy_truncate_in_a_replay_fails_the_replay ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.19s
+      panicked: the error must name the truncate and the errno: write log record 0 (truncate) did not replay: Truncate { ino: 2 }
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## IN05a_drop_ignores_keep (#849)
+  mutant in crates/chunk-store/src/engine.rs:
+    -                     if !self.is_failed() && !self.keep_lease.load(Ordering::SeqCst) {
+    +                     if !self.is_failed() {
+  $ cargo test -p chunk-store --lib -- engine::tests::a_front_that_keeps_its_lease  -> exit 101 (4 s)
+    test engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 76 filtered out; finished in 0.00s
+      panicked: a front that keeps its lease leaves it in the store at the drop
+      error: test failed, to rerun pass `-p chunk-store --lib`
+  $ cargo test -p slicefs --lib -- filesystem::tests::a_destroy_that_leaves_the_write_log mount::tests::after_an_unmount_that_left mount::tests::a_failed_start_renews_nothing mount::tests::e2e_a_busy_finalize_at_destroy  -> exit 101 (44 s)
+    test mount::tests::a_failed_start_renews_nothing ... FAILED
+    test mount::tests::after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays ... FAILED
+    test mount::tests::after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease ... FAILED
+    test mount::tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+    test filesystem::tests::a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch ... FAILED
+    test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 733 filtered out; finished in 5.07s
+      panicked: a start whose replay failed must keep the lease of the branch
+      panicked: an unmount that leaves a write log must keep the lease of the branch
+      panicked: an unmount that leaves a write log must keep the lease of the branch
+      panicked: an unmount that leaves the write log must keep the lease of the branch
+      panicked: assertion `left == right` failed: CommitFails: the lease stays only when the write log stays for the next mount: [(Clean, true, false, None), (CommitFails, false, false, None), (FinalizeFails, false, false, Some("the store of open file inode 2 failed at the unmount (errno 5); the mount made no final
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test temp_branch_tests -- a_failed_final_commit_with_a_write_log a_start_whose  -> exit 101 (26 s)
+    test a_start_whose_commit_after_the_replay_fails_keeps_the_lease ... FAILED
+    test a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays ... FAILED
+    test a_start_whose_replay_fails_keeps_the_lease ... FAILED
+    test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 18 filtered out; finished in 3.91s
+      panicked: a start whose commit after the replay failed must keep the lease of the branch: commit after replay failed: corrupted data: commit: object sync failed: chunk store I/O: packs.write: Io: the hook of the test fails this write; the lease of the branch stays, as after a crash: the next mount on this mac
+      panicked: the lease of the branch must stay after a failed final commit that left the write log
+      panicked: a start whose replay failed must keep the lease of the branch: write log replay failed: write log record 0 (link) did not replay: errno 2: Link { ino: 1, newparent: 999999, newname: "x" }; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a c
+      error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## IN05b_destroy_does_not_keep (#849)
+  mutant in crates/slicefs/src/filesystem.rs:
+    -                 self.content.keep_lease_at_drop(true);
+    -                 return false;
+    -             }
+    -             // No write log
+    +                 return false;
+    +             }
+    +             // No write log
+  mutant in crates/slicefs/src/filesystem.rs:
+    -                     Ok(()) => {
+    -                         self.content.keep_lease_at_drop(true);
+    -                         return false;
+    +                     Ok(()) => {
+    +                         return false;
+  $ cargo test -p slicefs --lib -- filesystem::tests::a_destroy_that_leaves_the_write_log mount::tests::after_an_unmount_that_left mount::tests::e2e_a_busy_finalize_at_destroy  -> exit 101 (35 s)
+    test mount::tests::after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays ... FAILED
+    test mount::tests::after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease ... FAILED
+    test mount::tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... FAILED
+    test filesystem::tests::a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch ... FAILED
+    test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 734 filtered out; finished in 4.53s
+      panicked: an unmount that leaves a write log must keep the lease of the branch
+      panicked: an unmount that leaves a write log must keep the lease of the branch
+      panicked: an unmount that leaves the write log must keep the lease of the branch
+      panicked: assertion `left == right` failed: CommitFails: the lease stays only when the write log stays for the next mount: [(Clean, true, false, None), (CommitFails, false, false, None), (FinalizeFails, false, false, Some("the store of open file inode 2 failed at the unmount (errno 5); the mount made no final
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test temp_branch_tests -- a_failed_final_commit_with_a_write_log  -> exit 101 (18 s)
+    test a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.58s
+      panicked: the lease of the branch must stay after a failed final commit that left the write log
+      error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## IN05c_recovery_does_not_keep (#849)
+  mutant in crates/slicefs/src/mount.rs:
+    -         stop(fs);
+    -         fs.content().keep_lease_at_drop(true);
+    -     };
+    +         stop(fs);
+    +     };
+  $ cargo test -p slicefs --lib -- mount::tests::a_failed_recovery_keeps mount::tests::a_failed_commit_after_a_replay mount::tests::a_start_whose_commit_after mount::tests::a_failed_start_renews_nothing  -> exit 101 (75 s)
+    test mount::tests::a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front ... FAILED
+    test mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front ... FAILED
+    test mount::tests::a_failed_start_renews_nothing ... FAILED
+    test mount::tests::a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays ... FAILED
+    test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 734 filtered out; finished in 0.92s
+      panicked: a failed recovery must keep the lease of the branch at the drop: write log replay failed: write log record 0 (link) did not replay: errno 2: Link { ino: 1, newparent: 999999, newname: "x" }; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a
+      panicked: a failed commit after a replay must keep the lease of the branch at the drop
+      panicked: a start whose replay failed must keep the lease of the branch
+      panicked: a start whose commit after the replay failed must keep the lease of the branch
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test temp_branch_tests -- a_start_whose  -> exit 101 (27 s)
+    test a_start_whose_commit_after_the_replay_fails_keeps_the_lease ... FAILED
+    test a_start_whose_replay_fails_keeps_the_lease ... FAILED
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 19 filtered out; finished in 3.29s
+      panicked: a start whose commit after the replay failed must keep the lease of the branch: commit after replay failed: corrupted data: commit: object sync failed: chunk store I/O: packs.write: Io: the hook of the test fails this write; the lease of the branch stays, as after a crash: the next mount on this mac
+      panicked: a start whose replay failed must keep the lease of the branch: write log replay failed: write log record 0 (link) did not replay: errno 2: Link { ino: 1, newparent: 999999, newname: "x" }; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a c
+      error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## COMMIT_KEEP_removed (#849)
+  mutant in crates/slicefs/src/mount.rs:
+    -         Err(e) => {
+    -             keep(&fs);
+    -             return Err(format!("commit after replay failed
+    +         Err(e) => {
+    +             stop(&fs);
+    +             return Err(format!("commit after replay failed
+  $ cargo test -p slicefs --lib -- mount::tests::a_failed_commit_after_a_replay mount::tests::a_start_whose_commit_after  -> exit 101 (39 s)
+    test mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front ... FAILED
+    test mount::tests::a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays ... FAILED
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 736 filtered out; finished in 0.58s
+      panicked: a failed commit after a replay must keep the lease of the branch at the drop
+      panicked: a start whose commit after the replay failed must keep the lease of the branch
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test temp_branch_tests -- a_start_whose_commit_after  -> exit 101 (21 s)
+    test a_start_whose_commit_after_the_replay_fails_keeps_the_lease ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.40s
+      panicked: a start whose commit after the replay failed must keep the lease of the branch: commit after replay failed: corrupted data: commit: object sync failed: chunk store I/O: packs.write: Io: the hook of the test fails this write; the lease of the branch stays, as after a crash: the next mount on this mac
+      error: test failed, to rerun pass `-p slicefs-cli --test temp_branch_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## RESET_keep_not_reset (#849)
+  mutant in crates/slicefs/src/filesystem.rs:
+    -         *self.final_failure.lock() = None;
+    -         self.content.keep_lease_at_drop(false);
+    +         *self.final_failure.lock() = None;
+  $ cargo test -p slicefs --lib -- filesystem::tests::a_second_destroy  -> exit 101 (39 s)
+    test filesystem::tests::a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 737 filtered out; finished in 0.62s
+      panicked: no usable log and no commit stay: the drop must give the lease back
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_second_shutdown  -> exit 101 (19 s)
+    test a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.02s
+      panicked: assertion `left == right` failed: no usable log and no commit stay: the drop must give the lease back
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+# Two more mutants, run after a review of the first 18 (same head of the code, a51cc02b):
+
+## M4_no_log_sync_in_sync_for_replay (#846)
+  mutant in crates/metadata/src/store.rs:
+    -         self.flush_wal().map_err(NoReplay::Failed)
+    -     }
+    +         Ok(())
+    +     }
+  $ cargo test -p metadata --lib -- store::tests::sync_for_replay  -> exit 101 (65 s)
+    test store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 178 filtered out; finished in 1.22s
+      panicked: a failed append: the log has a hole
+      error: test failed, to rerun pass `-p metadata --lib`
+  $ cargo test -p slicefs --lib -- filesystem::tests::after_a_failed_log_append mount::tests::e2e_failed_log mount::tests::e2e_a_busy_destroy_writes_out  -> exit 101 (63 s)
+    test filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored ... FAILED
+    test mount::tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... ok
+    test mount::tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+    test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 735 filtered out; finished in 1.70s
+      panicked: a log with a hole: the final commit must be made
+      panicked: a log with a hole: the final commit must keep the stored file: lookup hole.bin failed
+      error: test failed, to rerun pass `-p slicefs --lib`
+  $ cargo test -p slicefs-cli --test store_busy_tests -- a_busy_finalize_at_destroy_after_a_failed_log_append  -> exit 101 (28 s)
+    test a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.25s
+      panicked: a log with a hole: the final commit must be made
+      error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+## STAYS_text_removed (#847)
+  mutant in crates/slicefs/src/mount.rs:
+    - write log replay failed: {e}; the write log stays as it was, and the next mount replays it again; {}
+    + write log replay failed: {e}; {}
+  $ cargo test -p slicefs --lib -- mount::tests::a_busy_truncate_in_a_replay  -> exit 101 (66 s)
+    test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 737 filtered out; finished in 0.59s
+      panicked: the recovery must fail at the truncate of the replay, with the errno: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) t
+      error: test failed, to rerun pass `-p slicefs --lib`
+  restored with git checkout; git status --porcelain (tracked): clean
+  verdict: KILLED
+
+
+## Summary
+20 mutants, 20 KILLED, 0 SURVIVED; each one by a failed test (no build error), and the tree
+was clean after each restore.
+  #846: M1 (commit after a failed store), M3 (retire the cell on error), M5 (store the other
+        files, then return false), CR01 (no-wal and no log taken as a usable log), WR01 (a
+        failed log append ignored), M4 (no flush in sync_for_replay), IN01 (no log sync
+        before the first store)
+  #847: M6 (a failed truncate skipped), M7 (a gone inode not skipped), CR02 (any read error
+        taken as a gone inode), WR03a (open gives ENOENT for a read error), WR03b (the write arm
+        skips any open error), WR03c (the change check skips any read error), WR02 (no errno
+        in the replay error), STAYS (no "the write log stays" in the error of the start)
+  #849: IN05a (the drop ignores the keep), IN05b (the destroy work does not keep), IN05c (the
+        recovery does not keep), COMMIT_KEEP (the commit failure after a replay does not keep),
+        RESET (the keep of a first destroy is not reset)
+The levels: each #846, #847 and #849 rule is killed at the unit, integration and e2e levels
+where such a test exists (see the commands of each mutant above). The whole fix undone is
+v2.9.1: see v292-backport-red.log.
