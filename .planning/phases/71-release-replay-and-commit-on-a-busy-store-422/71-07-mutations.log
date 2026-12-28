@@ -1,0 +1,172 @@
+# HEAD f8fef6065212a1de294eadb15b69ef2724dbf91c
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/reply_after_locks.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/mount.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/pool.rs crates/slicefs/src/request.rs crates/slicefs/src/retry.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# Plan 71-07 mutations. Each one: apply, run the named test, revert, check git diff --quiet.
+
+# break: M8 crates/slicefs/src/oplog.rs: the Write arm calls handle_write once, with no retry
+# cmd: cargo test -p slicefs --lib mount::tests::a_busy_write_in_a_replay_is_tried_again
+test mount::tests::a_busy_write_in_a_replay_is_tried_again ... FAILED
+failures:
+thread 'mount::tests::a_busy_write_in_a_replay_is_tried_again' (121584806) panicked at crates/slicefs/src/mount.rs:5703:9:
+the recovery must wait for the busy write and end Ok: Err("write log replay failed: write log record 1 (write) did not replay: errno 5: Write { ino: 3, offset: 0, len: 4194304 }; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+failures:
+    mount::tests::a_busy_write_in_a_replay_is_tried_again
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 897 filtered out; finished in 1.17s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT M8: red
+
+# break: M9 crates/slicefs/src/oplog.rs: the Truncate open has one try, with no retry_busy (the #847 rule of the base)
+# cmd: cargo test -p slicefs --lib mount::tests::replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits
+test mount::tests::replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits ... FAILED
+failures:
+thread 'mount::tests::replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits' (121594764) panicked at crates/slicefs/src/mount.rs:5303:9:
+the recovery must wait for the busy truncate and end Ok: Err("write log replay failed: write log record 0 (truncate) did not replay: errno 5: Truncate { ino: 3 }; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+failures:
+    mount::tests::replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 897 filtered out; finished in 0.59s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT M9: red
+
+# break: M35 crates/slicefs/src/oplog.rs: the Write arm counts every failed open as skipped (the rule before 222152d3)
+# cmd: cargo test -p slicefs --lib -- oplog::tests::a_write_whose_inode_read_fails_is_an_error mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... FAILED
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... FAILED
+failures:
+thread 'oplog::tests::a_write_whose_inode_read_fails_is_an_error' (121607101) panicked at crates/slicefs/src/oplog.rs:797:23:
+a write whose inode read failed must fail the replay: ReplayStats { applied: 0, skipped: 1, last: None }
+thread 'mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes' (121607100) panicked at crates/slicefs/src/mount.rs:6186:9:
+a later start must read the written bytes: Ok(65536)
+failures:
+    mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes
+    oplog::tests::a_write_whose_inode_read_fails_is_an_error
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 896 filtered out; finished in 1.02s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT M35: red
+
+# break: M10 crates/slicefs/src/oplog.rs: replay_log calls note_replayed also when finish returned an error
+# cmd: cargo test -p slicefs --lib mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log
+test mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 897 filtered out; finished in 0.57s
+exit=0
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT M10: NOT RED
+
+# break: M11 crates/slicefs/src/mount.rs: recovery_fs passes the default stall limit, not opts.stall_limit
+# cmd: cargo test -p slicefs --lib mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit
+test mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit ... FAILED
+failures:
+thread 'mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit' (121636785) panicked at crates/slicefs/src/mount.rs:6031:9:
+failures:
+    mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 897 filtered out; finished in 0.98s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/mount.rs: exit 0
+RESULT M11: red
+
+# break: X-finish crates/slicefs/src/oplog.rs: finish runs the whole retry for each handle after the first failure
+# cmd: cargo test -p slicefs --lib mount::tests::rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit
+test mount::tests::rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit ... FAILED
+failures:
+thread 'mount::tests::rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit' (121651521) panicked at crates/slicefs/src/mount.rs:5932:9:
+the recovery must fail at one stall limit 7s (within one pause), not one for each handle: it failed after 14s
+failures:
+    mount::tests::rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 897 filtered out; finished in 0.64s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT X-finish: red
+
+# break: X-release crates/slicefs/src/oplog.rs: the release helper makes one try of finalize_released, with no retry
+# cmd: cargo test -p slicefs --lib -- mount::tests::a_busy_store_at_the_last_release_of_a_replay_loses_no_data mount::tests::rel02_a_replay_waits_on_a_busy_store_through_five_rounds
+test mount::tests::rel02_a_replay_waits_on_a_busy_store_through_five_rounds ... FAILED
+test mount::tests::a_busy_store_at_the_last_release_of_a_replay_loses_no_data ... FAILED
+failures:
+thread 'mount::tests::rel02_a_replay_waits_on_a_busy_store_through_five_rounds' (121665416) panicked at crates/slicefs/src/mount.rs:5831:9:
+the recovery must wait while the store makes progress and end Ok: Err("write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+thread 'mount::tests::a_busy_store_at_the_last_release_of_a_replay_loses_no_data' (121665415) panicked at crates/slicefs/src/mount.rs:5050:9:
+the release must wait for the busy store and the recovery must end Ok: Err("write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+failures:
+    mount::tests::a_busy_store_at_the_last_release_of_a_replay_loses_no_data
+    mount::tests::rel02_a_replay_waits_on_a_busy_store_through_five_rounds
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 896 filtered out; finished in 1.03s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT X-release: red
+
+# break: X-change crates/slicefs/src/oplog.rs: change() makes one attempt, with no retry
+# cmd: cargo test -p slicefs --lib -- mount::tests::a_busy_setattr_size_in_a_replay_waits oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies
+test oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies ... FAILED
+test mount::tests::a_busy_setattr_size_in_a_replay_waits ... FAILED
+failures:
+thread 'oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies' (121710148) panicked at crates/slicefs/src/oplog.rs:883:50:
+setattr: the busy read must be tried again: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 2, mode: Some(384), uid: None, gid: None, size: None, atime: None, mtime: None }; the store is busy at the read of inode 2: the store is busy; try the call again
+thread 'mount::tests::a_busy_setattr_size_in_a_replay_waits' (121710147) panicked at crates/slicefs/src/mount.rs:5662:9:
+the recovery must wait for the busy size change and end Ok: Err("write log replay failed: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 3, mode: None, uid: None, gid: None, size: Some(3000), atime: None, mtime: None }; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+failures:
+    mount::tests::a_busy_setattr_size_in_a_replay_waits
+    oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 896 filtered out; finished in 0.97s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT X-change: red
+
+# break: X-symlink crates/slicefs/src/oplog.rs: the Symlink arm has one try, with no retry
+# cmd: cargo test -p slicefs --lib mount::tests::a_busy_symlink_in_a_replay_is_tried_again
+test mount::tests::a_busy_symlink_in_a_replay_is_tried_again ... FAILED
+failures:
+thread 'mount::tests::a_busy_symlink_in_a_replay_is_tried_again' (121757976) panicked at crates/slicefs/src/mount.rs:5771:9:
+the recovery must wait for the busy symlink and end Ok: Err("write log replay failed: write log record 0 (symlink) did not replay: errno 5: Symlink { parent: 1, name: \"l\", target: \"the/target/of/the/busy/symlink/of/the/replay\", uid: 501, gid: 20, ino: 1000 }; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+failures:
+    mount::tests::a_busy_symlink_in_a_replay_is_tried_again
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 897 filtered out; finished in 0.61s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT X-symlink: red
+
+# break: X-text crates/slicefs/src/oplog.rs: the Stalled give-up text does not name the stall
+# cmd: cargo test -p slicefs --lib -- mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log oplog::tests::a_change_whose_inode_read_stays_busy_gives_up_at_the_stall_limit
+test oplog::tests::a_change_whose_inode_read_stays_busy_gives_up_at_the_stall_limit ... FAILED
+test mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log ... FAILED
+failures:
+thread 'oplog::tests::a_change_whose_inode_read_stays_busy_gives_up_at_the_stall_limit' (121787953) panicked at crates/slicefs/src/oplog.rs:906:13:
+thread 'mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log' (121787952) panicked at crates/slicefs/src/mount.rs:5884:9:
+the error must name the stall: write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the replay was stopped; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+failures:
+    mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log
+    oplog::tests::a_change_whose_inode_read_stays_busy_gives_up_at_the_stall_limit
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 896 filtered out; finished in 0.83s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT X-text: red
+
+# break: X-busyread crates/slicefs/src/oplog.rs: a busy read of the inode before a change sets no busy mark
+# cmd: cargo test -p slicefs --lib oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies
+test oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies ... FAILED
+failures:
+thread 'oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies' (121820524) panicked at crates/slicefs/src/oplog.rs:880:50:
+setattr: the busy read must be tried again: write log record 0 (setattr) did not replay: errno 5: Setattr { ino: 2, mode: Some(384), uid: None, gid: None, size: None, atime: None, mtime: None }; the store is busy at the read of inode 2: the store is busy; try the call again
+failures:
+    oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 897 filtered out; finished in 0.27s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT X-busyread: red
+
+# M10 again, after commit abe8901b: the first M10 run above is not red. M10 is an equivalent mutant at the mount: recover_pending returns the error of a failed replay with no commit and drops the file system, and note_replayed acts only at the next cut. The strongest killing form is a commit of the same file system after the failed replay: mount::tests::a_failed_replay_marks_nothing_as_replayed (pending stays 2).
+
+# break: M10 crates/slicefs/src/oplog.rs: replay_log calls note_replayed also when finish returned an error (killing form: a commit after the failed replay)
+# cmd: cargo test -p slicefs --lib -- mount::tests::a_failed_replay_marks_nothing_as_replayed mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log
+test mount::tests::a_failed_replay_marks_nothing_as_replayed ... FAILED
+test mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log ... ok
+failures:
+thread 'mount::tests::a_failed_replay_marks_nothing_as_replayed' (122013354) panicked at crates/slicefs/src/mount.rs:6034:9:
+assertion `left == right` failed: a failed replay must mark nothing as replayed: a commit after it covered the log
+failures:
+    mount::tests::a_failed_replay_marks_nothing_as_replayed
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 897 filtered out; finished in 0.74s
+exit=101
+# revert: git diff --quiet -- crates/slicefs/src/oplog.rs: exit 0
+RESULT M10: red
+
