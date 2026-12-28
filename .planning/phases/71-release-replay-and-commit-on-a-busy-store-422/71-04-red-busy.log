@@ -1,0 +1,34 @@
+# HEAD adc7ea3909d2ce01cf27ca8c761e8c99b896f7d9
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/mount.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# task 1: the tests run at the stub state (MetaError::Busy, its constructors, the non_exhaustive marks, the Busy and wildcard arms of the two errno functions, StoreWaitTimeout with its limit and exit kind, store_busy_limit as a stub that gives None, test_busy_error). No busy_or: no site maps a busy error to Busy.
+# cargo test -p slicefs-cli --test store_busy_tests a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 13s
+     Running tests/store_busy_tests.rs (target/debug/deps/store_busy_tests-fd27e54056fcc8e5)
+running 1 test
+test a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy ... FAILED
+failures:
+---- a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy stdout ----
+store sync: took=10s slot_waits=1 res=Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)"))
+thread 'a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy' (114237176) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:664:9:
+the commit on a stalled store gave Err(Corrupted("commit: object sync failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)")): it must give MetaError::Busy
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.29s
+error: test failed, to rerun pass `-p slicefs-cli --test store_busy_tests`
+# cargo test -p chunk-store --lib a_hand_back_busy_error_has_no_stall_limit
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.82s
+     Running unittests src/lib.rs (target/debug/deps/chunk_store-4c352c2873c82c24)
+running 1 test
+test store_busy_tests::a_hand_back_busy_error_has_no_stall_limit ... FAILED
+failures:
+---- store_busy_tests::a_hand_back_busy_error_has_no_stall_limit stdout ----
+thread 'store_busy_tests::a_hand_back_busy_error_has_no_stall_limit' (114243450) panicked at crates/chunk-store/src/lib.rs:322:13:
+assertion `left == right` failed: chunk store I/O: no pack upload of the store ended for 10 s (the upload slots stay full)
+  left: None
+ right: Some(10s)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    store_busy_tests::a_hand_back_busy_error_has_no_stall_limit
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 92 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p chunk-store --lib`

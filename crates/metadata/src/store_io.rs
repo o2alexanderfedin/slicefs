@@ -117,6 +117,29 @@ pub fn get_object(cs: &ChunkStore, key: &ObjectKey) -> chunk_store::Result<Vec<u
 /// The metadata error for a node `what` that could not be read: an I/O error
 /// stays an I/O error; a missing, damaged or unknown-hash node is corrupt
 /// metadata (every node that a root refers to must be there).
+/// The one mapping of a store error to a [`MetaError`] at the metadata
+/// boundary (owner answer Q1 of Phase 71). A busy store error
+/// ([`chunk_store::is_store_busy`]) becomes [`MetaError::Busy`], with the
+/// stall limit of a stall exit ([`chunk_store::store_busy_limit`]) and the
+/// error as its source (inside `io::Error::other`, where `is_store_busy`
+/// still finds it). Any other error gets the old mapping of the site:
+/// `other(e)`, with the same value.
+///
+/// Give it the value that `is_store_busy` knows: a `chunk_store::Error`, or
+/// an `io::Error` that wraps one. The bare inner `io::Error` of
+/// `chunk_store::Error::Io` and a whole `prolly::Error` are never busy for
+/// it.
+pub fn busy_or<E>(e: E, other: impl FnOnce(E) -> MetaError) -> MetaError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    if chunk_store::is_store_busy(&e) {
+        let stall = chunk_store::store_busy_limit(&e);
+        return MetaError::busy(stall, Some(io::Error::other(e)));
+    }
+    other(e)
+}
+
 pub fn node_err(what: &str, key: &ObjectKey, e: chunk_store::Error) -> MetaError {
     match e {
         chunk_store::Error::Io(io) => MetaError::Io(io),

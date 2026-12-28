@@ -2961,6 +2961,16 @@ pub fn meta_error_to_fuse_errno(e: &MetaError) -> Errno {
         MetaError::NameTooLong(_) => Errno::ENAMETOOLONG,
         MetaError::Corrupted(_) => Errno::EIO,
         MetaError::Io(_) => Errno::EIO,
+        // A1 of Phase 71: no errno means "busy"; EAGAIN is wrong for a
+        // blocking write(2). The caller tells busy by the type, not by the
+        // errno.
+        MetaError::Busy { .. } => Errno::EIO,
+        // `MetaError` is non-exhaustive. Each variant has its own arm
+        // above; a test of every variant checks that none comes here.
+        e => {
+            debug_assert!(false, "a MetaError variant with no arm: {e:?}");
+            Errno::EIO
+        }
     }
 }
 
@@ -2977,6 +2987,14 @@ pub fn meta_error_to_errno(e: &MetaError) -> i32 {
         MetaError::NameTooLong(_) => libc::ENAMETOOLONG,
         MetaError::Corrupted(_) => libc::EIO,
         MetaError::Io(_) => libc::EIO,
+        // A1 of Phase 71: see `meta_error_to_fuse_errno`. Never ENOENT: the
+        // replay and the FUSE open take ENOENT as a gone inode.
+        MetaError::Busy { .. } => libc::EIO,
+        // See `meta_error_to_fuse_errno`.
+        e => {
+            debug_assert!(false, "a MetaError variant with no arm: {e:?}");
+            libc::EIO
+        }
     }
 }
 

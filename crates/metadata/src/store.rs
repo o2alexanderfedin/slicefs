@@ -54,7 +54,7 @@ use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
 use crate::commit::{Commit, View, MAX_MESSAGE, write_commit};
-use crate::store_io::StoreIo;
+use crate::store_io::{busy_or, StoreIo};
 use crate::pmap::{MapTree, Taken, TreeIo};
 use crate::wal::{Lsn, WalCut, WalEntry, WalError, WalStrategy};
 
@@ -1434,7 +1434,7 @@ impl DictMetadataStore {
             .map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
         lock_stats::lock(&self.io, Site::Io, &*self.clock).begin_commit_sync()
             .map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
-        cs.sync().map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
+        cs.sync().map_err(|e| busy_or(e, |e| MetaError::Corrupted(format!("commit: object sync failed: {e}"))))?;
         let object_sync_ms = object_sync_started.elapsed().as_millis();
         self.injected_fault(CommitFault::BeforePreRootSync)?;
         // The file content that the root refers to must be durable too.

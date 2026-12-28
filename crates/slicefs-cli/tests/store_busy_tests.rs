@@ -627,6 +627,77 @@ fn a_commit_that_meets_a_busy_store_keeps_the_busy_mark() {
     assert!(took >= STORE_WAIT, "the commit did not wait for a slot: it took {took:?} on the clock ({res:?})");
 }
 
+/// The stall limit of the tests of `MetaError::Busy` (Phase 71, owner
+/// answer Q1).
+const STALL: Duration = Duration::from_secs(10);
+
+/// Run `body` on the test thread in `drive`, with no hand-back, while both
+/// upload slots wait in the held disk (`slow_disk`: the uploads of its two
+/// helpers are parked in the held backend write). The open pack is not
+/// filled to its cap, so the puts of `body` go into it and pass. Returns the
+/// result of `body`, the clock time that it took and how much
+/// `busy.slot_wait` grew during it. The disk stays held until `body` has
+/// returned: no upload ends during `body`.
+fn on_a_stalled_store<R: Send>(r: &Rig, body: impl FnOnce() -> R + Send) -> (R, Duration, u64) {
+    let stop = AtomicBool::new(false);
+    let got = thread::scope(|s| {
+        let _helpers = slow_disk(r, s, &stop);
+        // The helpers stop and the disk is freed also when an assert fails.
+        let _end = FreeDisk(r, &stop);
+        let waits = r.fs.busy_counters().snapshot().slot_wait;
+        let t0 = r.manual.now();
+        r.manual.drive(STEP, LIMIT, || {
+            let got = body();
+            (got, r.manual.now() - t0, r.fs.busy_counters().snapshot().slot_wait - waits)
+        })
+    });
+    assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
+    got
+}
+
+/// Check that `res` is `MetaError::Busy` of a stall exit at `STALL`, with
+/// a source that `is_store_busy` knows and the text of owner answer Q1.
+fn assert_stall_busy<T: std::fmt::Debug>(res: &Result<T, slicefs_traits::metadata::MetaError>, what: &str) {
+    use slicefs_traits::metadata::MetaError;
+    use std::error::Error as _;
+    let Err(e @ MetaError::Busy { stall, .. }) = res else {
+        panic!("{what} on a stalled store gave {res:?}: it must give MetaError::Busy");
+    };
+    assert_eq!(*stall, Some(STALL), "{what}: the stall limit of the busy error: {e}");
+    let source = e.source().unwrap_or_else(|| panic!("{what}: the busy error has no source: {e:?}"));
+    assert!(chunk_store::is_store_busy(source), "{what}: the source is not the busy error of the store: {source:?}");
+    let text = e.to_string();
+    assert!(text.contains("made no progress for 10 s") && text.contains("try"), "{what}: the text: {text}");
+}
+
+/// Owner answer Q1 of Phase 71: a commit whose store sync (`cs.sync()`)
+/// meets a stalled store gives `MetaError::Busy` with the stall limit, not
+/// `Corrupted("commit: object sync failed: ..")`.
+///
+/// The rig: both upload slots wait in the held disk (`slow_disk`), and the
+/// open pack is under its object cap. The puts of the commit go into the
+/// open pack and pass. Nodes and file content share one chunk store, so the
+/// store sync is the first flush of the commit: it finds no free slot and
+/// waits in `flush_wait_slot` (Plan 71-03). No upload ends, so the wait ends
+/// busy at the stall limit and counts one `busy.slot_wait`. The head does
+/// not move.
+#[test]
+fn a_commit_whose_store_sync_meets_a_stalled_store_gives_meta_error_busy() {
+    let _dog = watchdog();
+    let r = rig_with(|t| t.slot_stall = STALL);
+    // A new entry, made before the disk is held: the commit must put nodes.
+    create(&r.fs, "dirty", 0);
+    let head = r.fs.meta().head_commit();
+    let (res, took, waits) = on_a_stalled_store(&r, || r.fs.meta().commit());
+    eprintln!("store sync: took={took:?} slot_waits={waits} res={res:?}");
+    assert_stall_busy(&res, "the commit");
+    let Err(e) = &res else { unreachable!() };
+    assert!(!e.to_string().contains("object sync failed"), "{e}");
+    assert_eq!(waits, 1, "the commit did not end in one stall wait of the store sync ({took:?})");
+    assert!(took >= STALL, "the commit did not wait the stall limit: {took:?}");
+    assert_eq!(r.fs.meta().head_commit(), head, "the head moved after a busy commit");
+}
+
 /// One round of real uploads on the clock (for a script thread that is a
 /// tracked loop of the clock): first it waits until a busy attempt of the
 /// retry has ended (the count of busy retries moved), so the retry now
