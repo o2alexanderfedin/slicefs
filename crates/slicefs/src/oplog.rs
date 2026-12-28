@@ -306,14 +306,21 @@ impl<'a> Replayer<'a> {
     }
 
     /// Releases every replay handle and gives the counts. A release that
-    /// fails (a store error, such as a busy store) fails the replay: the
-    /// bytes of that file are then only in RAM, and the commit after the
-    /// replay does not store them, so the log must stay (#792).
+    /// fails (a store error, or a busy store with no progress for the stall
+    /// limit, D-10) fails the replay: the bytes of that file are then only in
+    /// RAM, and the commit after the replay does not store them, so the log
+    /// must stay (#792). After the first failure the other handles are only
+    /// detached: the replay fails anyway and commits nothing, and a store
+    /// with no progress then costs one stall limit, not one for each handle.
     fn finish(mut self) -> Result<ReplayStats, String> {
         let mut failed = None;
         for (ino, fh) in std::mem::take(&mut self.handles) {
-            if let handlers::EmptyResult::Error(e) = handlers::handle_release(self.fs, ino, fh) {
-                failed.get_or_insert_with(|| format!("the release of inode {ino} at the end of the write log did not replay: errno {e}"));
+            if failed.is_some() {
+                self.fs.release_detach(fh);
+                continue;
+            }
+            if let Err(f) = release(self.fs, fh) {
+                failed = Some(failed_text(self.fs, |e| format!("the release of inode {ino} at the end of the write log did not replay: errno {e}"), f));
             }
         }
         match failed {
@@ -445,16 +452,16 @@ impl<'a> Replayer<'a> {
             }
             Op::Release { ino } => {
                 if let Some(fh) = self.handles.remove(ino)
-                    && let Some(e) = handlers::handle_release(fs, *ino, fh).errno()
+                    && let Err(f) = release(fs, fh)
                 {
-                    return Err(bad("release", e));
+                    return Err(failed_text(fs, |e| bad("release", e), f));
                 }
             }
             Op::Truncate { ino } => {
                 if let Some(fh) = self.handles.remove(ino)
-                    && let Some(e) = handlers::handle_release(fs, *ino, fh).errno()
+                    && let Err(f) = release(fs, fh)
                 {
-                    return Err(bad("truncate", e));
+                    return Err(failed_text(fs, |e| bad("truncate", e), f));
                 }
                 match handlers::handle_open(fs, *ino, libc::O_RDWR | libc::O_TRUNC) {
                     handlers::OpenResult::Ok(fh, _) => { self.handles.insert(*ino, fh); }
@@ -480,6 +487,43 @@ impl<'a> Replayer<'a> {
         self.stats.applied += 1;
         Ok(())
     }
+}
+
+/// A replay step that did not work: its errno, and why the blocking retry
+/// gave up on a busy store (`None`: an error that is not busy, which the
+/// retry gives back at once).
+type Failed = (i32, Option<handlers::GiveUp>);
+
+/// The release of a replay handle (D-10): step 1 (`release_detach`) runs
+/// once, step 2 (`finalize_released`) runs on the blocking retry while the
+/// store makes progress (a failed step 2 keeps the dirty cell, so it can run
+/// again). A handle that is not in the table, or that is not a write handle,
+/// has nothing to store. A store error is EIO, as in `handle_release`.
+fn release(fs: &SliceFsFilesystem, fh: u64) -> Result<(), Failed> {
+    let Some(crate::filesystem::Detached { ino, write: true }) = fs.release_detach(fh) else { return Ok(()) };
+    match handlers::retry_busy(fs, "replay release", || fs.finalize_released(ino, None), |r| r.0.is_err()) {
+        handlers::Retried::Done((Ok(()), _)) => Ok(()),
+        handlers::Retried::Done((Err(_), _)) => Err((libc::EIO, None)),
+        handlers::Retried::GaveUp { why, .. } => Err((libc::EIO, Some(why))),
+    }
+}
+
+/// The error text of a replay step that failed (D-11). `text` gives the
+/// text of the step from its errno: the record, its kind and its inode
+/// (`brief`), or the release of an inode at the end of the log. An error
+/// that is not busy has only that text. A give-up of the retry adds the
+/// reason, so the text names the inode and why the replay did not wait
+/// longer.
+fn failed_text(fs: &SliceFsFilesystem, text: impl FnOnce(i32) -> String, (e, why): Failed) -> String {
+    let Some(why) = why else { return text(e) };
+    let reason = match why {
+        handlers::GiveUp::Stalled => format!("the store made no progress for {:?}", fs.stall_limit()),
+        handlers::GiveUp::Stopped => "the replay was stopped; the write log replays at the next mount".to_owned(),
+        // The replay runs in no request, so it has no deadline.
+        handlers::GiveUp::Deadline => "the deadline of the request passed".to_owned(),
+        handlers::GiveUp::ShutDown => "the file system shut down".to_owned(),
+    };
+    format!("{}; {reason}", text(e))
 }
 
 /// A short text of a record for an error: a write shows the length of its
