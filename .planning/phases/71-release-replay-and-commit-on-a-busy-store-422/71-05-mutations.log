@@ -368,3 +368,65 @@ exit=101
 RESULT M44: red
 # Note on M44: the red comes from the pool-tick assert (1 tick, want 0), not from the time. The wait still ends at exactly the stall limit (the time assert, which comes first in the test, passed). The reason: the gate wait runs Patience::check in the same turn, at once after Patience::start, at the same clock time; that check is a snapshot (progress_at) and sees the change, so the stall starts again at the same time. With two plain reads in the start, the change before the start counts as progress of the wait: one extra tick of the pool watchdog (and one more epoch), but no later end. The plan text "the wait ends one stall limit late" does not hold for this wait. The #857 unit tests of request::tests stayed green under M44 (the mutation is local to the gate wait).
 
+# HEAD 776dae7dc1e410416c82d0adac4b91a8cab75c80 (the review fix)
+# break: X1 crates/slicefs/src/filesystem.rs: finalize_released appends the Release record whenever the cell is retired after its finalize (the rule before the review fix), not only when this call retired it
+# diff:
+#   diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+#   index cb59a7d6..e9341c12 100644
+#   --- a/crates/slicefs/src/filesystem.rs
+#   +++ b/crates/slicefs/src/filesystem.rs
+#   @@ -4694,7 +4694,8 @@ impl SliceFsFilesystem {
+#            }
+#            let (r, retired) = self.finalize(&cell, &mut g);
+#            let rec = |time| crate::oplog::Record { time, op: crate::oplog::Op::Release { ino: cell.ino } };
+#   -        let lsn = if retired { time.and_then(|t| self.log_append(rec(t))) } else { None };
+#   +        let _ = retired;
+#   +        let lsn = if g.retired { time.and_then(|t| self.log_append(rec(t))) } else { None };
+#            (r, lsn)
+#        }
+#    
+# cargo test -p slicefs --lib -- patient_wait_tests::rel01_
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.27s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 6 tests
+test patient_wait_tests::rel01_a_second_detach_is_a_no_op ... ok
+test patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns ... ok
+01a2bc5c-a653-7995-bf03-2d4cf18a49a6
+01a2bc5c-a653-7211-aaf7-8619ae6ce860
+01a2bc5c-a654-7403-b444-0ceaf84c0314
+01a2bc5c-a655-7e2e-8332-2cef0ab80a13
+test patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release ... FAILED
+test patient_wait_tests::rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach ... ok
+test patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell ... ok
+test patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record ... FAILED
+
+failures:
+
+---- patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release stdout ----
+01a2bc5c-a644-7dee-b09e-2de846e68df7 base
+
+thread 'patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release' (116980870) panicked at crates/slicefs/src/patient_wait_tests.rs:4087:5:
+a finalize that did not retire the cell appends no Release record: [(1700000000, 7)]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record stdout ----
+01a2bc5c-a644-773c-b6f5-685e503d31bb base
+
+thread 'patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record' (116980873) panicked at crates/slicefs/src/patient_wait_tests.rs:4047:5:
+assertion `left == right` failed: only the finalize that retired the cell appends the Release record
+  left: [(1700000000, 7), (1700000000, 7)]
+ right: [(1700000000, 7)]
+
+
+failures:
+    patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release
+    patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record
+
+test result: FAILED. 4 passed; 2 failed; 0 ignored; 0 measured; 873 filtered out; finished in 0.87s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+RESULT X1: red
