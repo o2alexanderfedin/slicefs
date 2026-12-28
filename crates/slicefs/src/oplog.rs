@@ -336,35 +336,8 @@ impl<'a> Replayer<'a> {
         // The error names the record, its kind, the errno and the inode
         // (#846 review WR-02).
         let bad = |what: &str, e: i32| format!("write log record {i} ({what}) did not replay: errno {e}: {}", brief(&rec.op));
-        // A change of an inode that replay has already reclaimed (an orphan
-        // whose open is not in the log) is skipped, as a write of a gone
-        // inode is: the setattr and xattr calls refuse a missing inode. Only
-        // `NotFound` says that the inode is gone; another read error (the
-        // store) stops the replay, so the log stays (#846 review WR-03).
-        let change = match &rec.op {
-            Op::Setattr { ino, .. } => Some(("setattr", *ino)),
-            Op::Setxattr { ino, .. } => Some(("setxattr", *ino)),
-            Op::Removexattr { ino, .. } => Some(("removexattr", *ino)),
-            _ => None,
-        };
-        if let Some((what, ino)) = change {
-            match fs.test_getattr(ino) {
-                Ok(_) => {}
-                Err(MetaError::NotFound(_)) => {
-                    self.stats.skipped += 1;
-                    return Ok(());
-                }
-                // A busy store (owner answer Q1 of Phase 71) is not a gone
-                // inode: the record stops. The busy mark of this thread is
-                // set (and not cleared), so a retry of the record sees a
-                // busy store and tries the record again.
-                Err(e @ MetaError::Busy { .. }) => {
-                    chunk_store::mark_store_busy();
-                    return Err(format!("{}; the store is busy at the read of inode {ino}: {e}", bad(what, crate::filesystem::meta_error_to_errno(&e))));
-                }
-                Err(e) => return Err(format!("{}; the read of inode {ino} failed: {e}", bad(what, crate::filesystem::meta_error_to_errno(&e)))),
-            }
-        }
+        // A step on the blocking retry that failed (D-11).
+        let fail = |what: &str, f: Failed| failed_text(fs, |e| bad(what, e), f);
         match &rec.op {
             // A create takes the inode number it logged (D-08): records of
             // creates in different directories can be in any inode order,
@@ -387,8 +360,17 @@ impl<'a> Replayer<'a> {
                 }
             }
             Op::Symlink { parent, name, target, uid, gid, ino } => {
-                if let Some(e) = handlers::handle_symlink_at(fs, *parent, name, target, *uid, *gid, Some(*ino)).errno() {
-                    return Err(bad("symlink", e));
+                // The target is stored like file content (a chunk and a
+                // manifest page), so the symlink can meet a busy store. The
+                // puts come before the entry (#830): a busy try made no
+                // entry, so it can run again (D-10).
+                match handlers::retry_busy(fs, "replay symlink", || handlers::handle_symlink_at(fs, *parent, name, target, *uid, *gid, Some(*ino)), |r| r.errno().is_some()) {
+                    handlers::Retried::Done(r) => {
+                        if let Some(e) = r.errno() {
+                            return Err(bad("symlink", e));
+                        }
+                    }
+                    handlers::Retried::GaveUp { last, why, .. } => return Err(fail("symlink", (last.errno().unwrap_or(libc::EIO), Some(why)))),
                 }
             }
             Op::Link { ino, newparent, newname } => {
@@ -412,19 +394,24 @@ impl<'a> Replayer<'a> {
                 }
             }
             Op::Setattr { ino, mode, uid, gid, size, atime, mtime } => {
+                // A size change puts the new tail chunk (D-10 check 2).
                 let fh = self.handles.get(ino).copied();
-                if let Some(e) = handlers::handle_setattr(fs, *ino, *mode, *uid, *gid, *size, fh, *atime, *mtime).errno() {
-                    return Err(bad("setattr", e));
+                if !change(fs, "setattr", *ino, &bad, || handlers::handle_setattr(fs, *ino, *mode, *uid, *gid, *size, fh, *atime, *mtime))? {
+                    self.stats.skipped += 1;
+                    return Ok(());
                 }
             }
             Op::Setxattr { ino, name, value } => {
-                if let Some(e) = handlers::handle_setxattr(fs, *ino, name, value).errno() {
-                    return Err(bad("setxattr", e));
+                // A large value is stored like file content (`xattr::spill`).
+                if !change(fs, "setxattr", *ino, &bad, || handlers::handle_setxattr(fs, *ino, name, value))? {
+                    self.stats.skipped += 1;
+                    return Ok(());
                 }
             }
             Op::Removexattr { ino, name } => {
-                if let Some(e) = handlers::handle_removexattr(fs, *ino, name).errno() {
-                    return Err(bad("removexattr", e));
+                if !change(fs, "removexattr", *ino, &bad, || handlers::handle_removexattr(fs, *ino, name))? {
+                    self.stats.skipped += 1;
+                    return Ok(());
                 }
             }
             Op::Write { ino, offset, data } => {
@@ -439,8 +426,17 @@ impl<'a> Replayer<'a> {
                         handlers::OpenResult::Error(e) => return Err(bad("write", e)),
                     },
                 };
-                if let Some(e) = handlers::handle_write(fs, fh, *offset, data).errno() {
-                    return Err(bad("write", e));
+                // The open makes no put (no `O_TRUNC`), so it is not
+                // retried. The write is: a busy write applied nothing, so
+                // it can run again (`handlers::handle_write_retrying`, in
+                // its typed form for the give-up text).
+                match handlers::write_retried(fs, "replay write", || handlers::handle_write(fs, fh, *offset, data)) {
+                    handlers::Retried::Done(r) => {
+                        if let Some(e) = r.errno() {
+                            return Err(bad("write", e));
+                        }
+                    }
+                    handlers::Retried::GaveUp { last, why, .. } => return Err(fail("write", (last.errno().unwrap_or(libc::EIO), Some(why)))),
                 }
             }
             Op::Flush { ino } => {
@@ -454,38 +450,121 @@ impl<'a> Replayer<'a> {
                 if let Some(fh) = self.handles.remove(ino)
                     && let Err(f) = release(fs, fh)
                 {
-                    return Err(failed_text(fs, |e| bad("release", e), f));
+                    return Err(fail("release", f));
                 }
             }
             Op::Truncate { ino } => {
                 if let Some(fh) = self.handles.remove(ino)
                     && let Err(f) = release(fs, fh)
                 {
-                    return Err(failed_text(fs, |e| bad("truncate", e), f));
+                    return Err(fail("truncate", f));
                 }
-                match handlers::handle_open(fs, *ino, libc::O_RDWR | libc::O_TRUNC) {
-                    handlers::OpenResult::Ok(fh, _) => { self.handles.insert(*ino, fh); }
-                    handlers::OpenResult::Error(e) => {
+                // The open with `O_TRUNC` puts the empty manifest page, so
+                // it can meet a busy store: it runs on the retry while the
+                // store makes progress (D-10 check 1).
+                let open = || match handlers::handle_open(fs, *ino, libc::O_RDWR | libc::O_TRUNC) {
+                    handlers::OpenResult::Ok(fh, _) => Truncated::Open(fh),
+                    handlers::OpenResult::Error(e) => match fs.test_getattr(*ino) {
                         // An inode that replay has already reclaimed is
-                        // skipped. Only `NotFound` says that: another read
-                        // error (the store) does not, and it stops the
-                        // replay below.
-                        if matches!(fs.test_getattr(*ino), Err(MetaError::NotFound(_))) {
-                            self.stats.skipped += 1;
-                            return Ok(());
+                        // skipped. Only `NotFound` says that.
+                        Err(MetaError::NotFound(_)) => Truncated::Gone,
+                        // A busy read of the inode is a busy store: the
+                        // retry keys on the busy mark (Plan 71-04).
+                        Err(MetaError::Busy { .. }) => {
+                            chunk_store::mark_store_busy();
+                            Truncated::Failed(e)
                         }
-                        // The truncate did not replay (it puts the empty
-                        // manifest page: a busy store, a store error). Later
-                        // writes would go on the old bytes, and the commit
-                        // after the replay covers the log: stop the replay,
-                        // so the log stays (#847).
-                        return Err(bad("truncate", e));
+                        _ => Truncated::Failed(e),
+                    },
+                };
+                match handlers::retry_busy(fs, "replay truncate", open, |t| matches!(t, Truncated::Failed(_))) {
+                    handlers::Retried::Done(Truncated::Open(fh)) => { self.handles.insert(*ino, fh); }
+                    handlers::Retried::Done(Truncated::Gone) => {
+                        self.stats.skipped += 1;
+                        return Ok(());
+                    }
+                    // The truncate did not replay (a store error, or a busy
+                    // store with no progress for the stall limit). Later
+                    // writes would go on the old bytes, and the commit after
+                    // the replay covers the log: stop the replay, so the log
+                    // stays (#847).
+                    handlers::Retried::Done(Truncated::Failed(e)) => return Err(bad("truncate", e)),
+                    handlers::Retried::GaveUp { last, why, .. } => {
+                        let e = match last {
+                            Truncated::Failed(e) => e,
+                            Truncated::Open(_) | Truncated::Gone => libc::EIO,
+                        };
+                        return Err(fail("truncate", (e, Some(why))));
                     }
                 }
             }
         }
         self.stats.applied += 1;
         Ok(())
+    }
+}
+
+/// One try of the open with `O_TRUNC` of a `Truncate` record.
+enum Truncated {
+    /// The open worked: the replay handle.
+    Open(u64),
+    /// The inode is gone (replay reclaimed it).
+    Gone,
+    /// The open failed with this errno, and the inode is there or its read
+    /// failed.
+    Failed(i32),
+}
+
+/// One try of a change of an inode (`Setattr`, `Setxattr`, `Removexattr`).
+enum Change<R> {
+    /// The inode is gone: the change is skipped.
+    Gone,
+    /// The read of the inode failed (not `NotFound`).
+    Read(MetaError),
+    /// The handler ran with this result.
+    Ran(R),
+}
+
+/// A change of the inode `ino` in replay: the read of the inode
+/// (`222152d3`) and `handler` run as one attempt of the blocking retry
+/// (D-10), so a busy read and a busy handler (a size change, a large xattr
+/// value) are tried again while the store makes progress. A change of an
+/// inode that replay has already reclaimed (an orphan whose open is not in
+/// the log) is skipped, as a write of a gone inode is: the setattr and xattr
+/// calls refuse a missing inode. Only `NotFound` says that the inode is gone
+/// (false); another read error (the store) stops the replay at once, so the
+/// log stays (#846 review WR-03). True when the change applied.
+fn change<R: Errno>(fs: &SliceFsFilesystem, what: &str, ino: u64, bad: &dyn Fn(&str, i32) -> String, mut handler: impl FnMut() -> R) -> Result<bool, String> {
+    let attempt = || match fs.test_getattr(ino) {
+        Ok(_) => Change::Ran(handler()),
+        Err(MetaError::NotFound(_)) => Change::Gone,
+        Err(e) => {
+            // A busy store (owner answer Q1 of Phase 71) is not a gone
+            // inode. The retry keys on the busy mark of the thread, so the
+            // read sets it (Plan 71-04).
+            if matches!(e, MetaError::Busy { .. }) {
+                chunk_store::mark_store_busy();
+            }
+            Change::Read(e)
+        }
+    };
+    let failed = |c: &Change<R>| match c {
+        Change::Gone => false,
+        Change::Read(_) => true,
+        Change::Ran(r) => r.errno().is_some(),
+    };
+    let errno = crate::filesystem::meta_error_to_errno;
+    let text = |c: &Change<R>| match c {
+        Change::Read(e @ MetaError::Busy { .. }) => format!("{}; the store is busy at the read of inode {ino}: {e}", bad(what, errno(e))),
+        Change::Read(e) => format!("{}; the read of inode {ino} failed: {e}", bad(what, errno(e))),
+        Change::Ran(r) => bad(what, r.errno().unwrap_or(libc::EIO)),
+        Change::Gone => bad(what, libc::ENOENT),
+    };
+    match handlers::retry_busy(fs, &format!("replay {what}"), attempt, failed) {
+        handlers::Retried::Done(Change::Gone) => Ok(false),
+        handlers::Retried::Done(c) if !failed(&c) => Ok(true),
+        handlers::Retried::Done(c) => Err(text(&c)),
+        handlers::Retried::GaveUp { last, why, .. } => Err(failed_text(fs, |_| text(&last), (libc::EIO, Some(why)))),
     }
 }
 
@@ -757,25 +836,110 @@ mod tests {
         }
     }
 
-    /// Owner answer Q1 of Phase 71: a busy read of the inode in the
-    /// pre-check of a change stops the replay. The record is not skipped as a
-    /// record of a gone inode. The text says that the store is busy, and the
-    /// busy mark of the thread is set, so the record retry sees a busy store.
-    /// The log stays: the next replay applies the record.
+    /// A file system on an empty store on `clock` (only the root, inode 1),
+    /// with the stall limit `limit`: the pauses of the replay retry are on
+    /// the clock of the test.
+    fn manual_fs(limit: std::time::Duration) -> (SliceFsFilesystem, std::sync::Arc<storage_engine::ManualClock>, tempfile::TempDir) {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let clock = storage_engine::ManualClock::new();
+        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        store.clock = clock.clone();
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(metadata::store_io::StoreIo::new(dir.path(), Arc::new(cs))));
+        let fs = SliceFsFilesystem::new(metadata::store::DictMetadataStore::new(io.clone()), io, None);
+        fs.test_set_stall_limit(limit);
+        (fs, clock, dir)
+    }
+
+    /// The step of the drive pump of the retry tests.
+    const STEP: std::time::Duration = std::time::Duration::from_millis(50);
+
+    /// The records of a change of `ino` for each kind of change (the
+    /// removexattr needs the xattr `user.k`).
+    fn changes(ino: u64) -> [(&'static str, Op); 3] {
+        [
+            ("setattr", Op::Setattr { ino, mode: Some(0o600), uid: None, gid: None, size: None, atime: None, mtime: None }),
+            ("setxattr", Op::Setxattr { ino, name: "user.n".into(), value: vec![1] }),
+            ("removexattr", Op::Removexattr { ino, name: "user.k".into() }),
+        ]
+    }
+
+    /// Owner answer Q1 of Phase 71 and D-10: a busy read of the inode before
+    /// a change is a busy store, not a gone inode. The read and the change
+    /// run as one attempt of the retry: after three busy reads the record
+    /// applies (it is not skipped), with no error.
     #[test]
-    fn a_change_whose_inode_read_is_busy_stops_the_replay_and_keeps_the_busy_mark() {
-        let (fs, _dir) = empty_fs();
-        let ino = file_with_content(&fs);
-        let op = Op::Setattr { ino, mode: Some(0o600), uid: None, gid: None, size: None, atime: None, mtime: None };
-        fs.meta().test_busy_inode_reads(ino, 1);
-        chunk_store::clear_store_busy();
-        let rec = Record { time: (1_700_000_000, 0), op }.encode();
-        let err = replay(&fs, std::slice::from_ref(&rec)).expect_err("a busy read of the inode");
-        let busy = chunk_store::take_store_busy();
-        assert!(err.starts_with("write log record 0 (setattr) did not replay") && err.contains("the store is busy"), "{err}");
-        assert!(busy, "the replay stopped on a busy store with no busy mark: {err}");
-        let stats = replay(&fs, &[rec]).unwrap_or_else(|e| panic!("the replay of the kept log: {e}"));
-        assert_eq!((stats.applied, stats.skipped), (1, 0));
+    fn a_change_whose_inode_read_is_busy_is_tried_again_and_applies() {
+        for what in ["setattr", "setxattr", "removexattr"] {
+            let (fs, clock, _dir) = manual_fs(std::time::Duration::from_secs(60));
+            let ino = clock.drive(STEP, std::time::Duration::from_secs(60), || file_with_content(&fs));
+            // The removexattr needs the name.
+            assert!(matches!(handlers::handle_setxattr(&fs, ino, "user.k", &[0]), handlers::EmptyResult::Ok));
+            let op = changes(ino).into_iter().find(|(w, _)| *w == what).unwrap().1;
+            fs.meta().test_busy_inode_reads(ino, 3);
+            let rec = Record { time: (1_700_000_000, 0), op }.encode();
+            let stats = clock.drive(STEP, std::time::Duration::from_secs(60), || replay(&fs, std::slice::from_ref(&rec)));
+            let stats = stats.unwrap_or_else(|e| panic!("{what}: the busy read must be tried again: {e}"));
+            assert_eq!((stats.applied, stats.skipped), (1, 0), "{what}");
+        }
+    }
+
+    /// D-11: a read of the inode before a change that stays busy with no
+    /// store progress gives up at the stall limit (2 s here). The text keeps
+    /// the record, its kind and the busy read, and adds the reason.
+    #[test]
+    fn a_change_whose_inode_read_stays_busy_gives_up_at_the_stall_limit() {
+        for what in ["setattr", "setxattr", "removexattr"] {
+            let limit = std::time::Duration::from_secs(2);
+            let (fs, clock, _dir) = manual_fs(limit);
+            let ino = clock.drive(STEP, std::time::Duration::from_secs(60), || file_with_content(&fs));
+            assert!(matches!(handlers::handle_setxattr(&fs, ino, "user.k", &[0]), handlers::EmptyResult::Ok));
+            let op = changes(ino).into_iter().find(|(w, _)| *w == what).unwrap().1;
+            fs.meta().test_busy_inode_reads(ino, u64::MAX);
+            let rec = Record { time: (1_700_000_000, 0), op }.encode();
+            let start = storage_engine::Clock::now(&*clock);
+            let err = clock.drive(STEP, std::time::Duration::from_secs(60), || replay(&fs, std::slice::from_ref(&rec))).expect_err(what);
+            let waited = storage_engine::Clock::now(&*clock) - start;
+            assert!(err.starts_with(&format!("write log record 0 ({what}) did not replay: errno {}", libc::EIO)), "{what}: {err}");
+            assert!(err.contains(&format!("the store is busy at the read of inode {ino}")), "{what}: {err}");
+            assert!(err.ends_with("; the store made no progress for 2s"), "{what}: {err}");
+            assert!(waited >= limit && waited < limit + crate::retry::PAUSE_MAX, "{what}: gave up after {waited:?}");
+        }
+    }
+
+    /// D-11, D-12 (pitfall 5): a stop of the store ends the retry of a busy
+    /// change at once, and the text says that the log replays at the next
+    /// mount. The stop is set before the replay: the first attempt runs,
+    /// then the retry gives up with no pause.
+    #[test]
+    fn a_stop_ends_the_retry_of_a_busy_change_at_once() {
+        let (fs, clock, _dir) = manual_fs(std::time::Duration::from_secs(60));
+        let ino = clock.drive(STEP, std::time::Duration::from_secs(60), || file_with_content(&fs));
+        fs.meta().test_busy_inode_reads(ino, u64::MAX);
+        fs.stop_flag().stop_own();
+        let rec = Record { time: (1_700_000_000, 0), op: changes(ino)[0].1.clone() }.encode();
+        let start = storage_engine::Clock::now(&*clock);
+        let err = clock.drive(STEP, std::time::Duration::from_secs(60), || replay(&fs, std::slice::from_ref(&rec))).expect_err("a stopped retry");
+        assert_eq!(storage_engine::Clock::now(&*clock), start, "the stop must end the retry with no pause");
+        assert!(err.starts_with("write log record 0 (setattr) did not replay"), "{err}");
+        assert!(err.contains("; the replay was stopped; the write log replays"), "{err}");
+    }
+
+    /// D-10: a store read error of the inode before a change is not busy:
+    /// the retry gives it back at once (no pause), with the text of the base
+    /// (`222152d3`).
+    #[test]
+    fn a_change_whose_inode_read_fails_is_not_tried_again() {
+        let (fs, clock, _dir) = manual_fs(std::time::Duration::from_secs(60));
+        let ino = clock.drive(STEP, std::time::Duration::from_secs(60), || file_with_content(&fs));
+        fs.meta().test_fail_inode_reads(ino, 1);
+        let rec = Record { time: (1_700_000_000, 0), op: changes(ino)[0].1.clone() }.encode();
+        let start = storage_engine::Clock::now(&*clock);
+        let err = clock.drive(STEP, std::time::Duration::from_secs(60), || replay(&fs, std::slice::from_ref(&rec))).expect_err("a read error");
+        assert_eq!(storage_engine::Clock::now(&*clock), start, "a read error is not busy: no pause");
+        assert!(err.contains(&format!("; the read of inode {ino} failed: ")), "{err}");
+        assert!(!err.contains("made no progress"), "{err}");
     }
 
     /// Owner answer Q1 of Phase 71: a size change of a closed file whose

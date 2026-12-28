@@ -1565,21 +1565,25 @@ fn a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest() {
 /// The `Truncate` arm of the replay of a write log (D-10 (1) of Phase 71,
 /// the same shape as #846 and #792). The open with `O_TRUNC` of the arm puts
 /// the empty manifest page (`setattr_size_open` to 0), so it can meet a busy
-/// store. Before the fix the arm counted a failed open as a skipped record
-/// and went on: the later write of the log went on the old bytes, the
-/// replay ended Ok, and the commit after a replay covers the log. The file
-/// then kept the old tail and the old size for good.
+/// store. Before #847 the arm counted a failed open as a skipped record and
+/// went on: the later write of the log went on the old bytes, the replay
+/// ended Ok, and the commit after a replay covers the log. The file then
+/// kept the old tail and the old size for good.
 ///
 /// Here the file holds 1 MiB. The log has a truncate and a write of 3000
 /// bytes. Both upload slots wait in the held disk and the ordinary open pack
 /// is at its object count, so the new empty manifest page finds no slot and
-/// its put gives up at the stall limit. At that event the disk is free (the
-/// later puts of the replay work). A truncate that did not replay must fail
-/// the replay, so the log stays for the next mount.
+/// its put gives up at the slot stall (1 s). Since Phase 71 the open waits
+/// on the retry while the store makes progress (D-10). The disk stays held
+/// for the whole replay (no progress), so the open gives up at the stall
+/// limit of the file system (7 s here). A truncate that did not replay must
+/// fail the replay, so the log stays for the next mount. The disk is free
+/// after the replay.
 #[test]
 fn a_busy_truncate_in_a_replay_fails_the_replay() {
     use slicefs_cli::oplog::{self, Op, Record};
     const STALL: Duration = Duration::from_secs(1);
+    const STALL_LIMIT: Duration = Duration::from_secs(7);
     let _dog = watchdog();
     // The ordinary open pack is at its object count when `fill_to_the_cap`
     // ends: a new small node (the empty manifest page) finds no slot.
@@ -1587,6 +1591,7 @@ fn a_busy_truncate_in_a_replay_fails_the_replay() {
         t.pack_objects = 64;
         t.slot_stall = STALL;
     });
+    r.fs.test_set_stall_limit(STALL_LIMIT);
     let (ino, fh) = create(&r.fs, "t.bin", 0);
     match request_write(&r.fs, fh, 0, &piece(0), 0) {
         WriteResult::Ok(n) => assert_eq!(n as usize, MIB),
@@ -1601,38 +1606,37 @@ fn a_busy_truncate_in_a_replay_fails_the_replay() {
         Record { time, op: Op::Write { ino, offset: 0, data: short.clone() } }.encode(),
     ];
     let stop = AtomicBool::new(false);
-    let (replayed, counted) = thread::scope(|s| {
-        let helpers = slow_disk(&r, s, &stop);
-        // The helpers stop and the disk is freed also when an assert fails.
+    let (replayed, counted, waited, ended) = thread::scope(|s| {
+        slow_disk(&r, s, &stop);
+        // The helpers stop and the disk is freed when the scope ends, also
+        // when an assert fails.
         let _end = FreeDisk(&r, &stop);
         r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
         // After the fill: its hand-back counts on `slot_wait` too.
         let slot_waits = r.fs.busy_counters().snapshot().slot_wait;
-        let (r, stop) = (&r, &stop);
-        // The disk is free at an event: the put of the truncate gave up (it
-        // counts one slot wait). The end of the scope joins the helpers.
-        s.spawn(move || {
-            let _helpers = helpers;
-            let t = Instant::now();
-            while r.fs.busy_counters().snapshot().slot_wait == slot_waits && t.elapsed() < HELD_WAIT {
-                // real time: event poll: the slot-wait count of the store (no event)
-                thread::sleep(Duration::from_millis(2));
-            }
-            stop.store(true, Ordering::SeqCst);
-            r.mem.hold_writes(false);
-        });
+        let ended_before = r.fs.content().progress();
+        // The bound is above the stall limit plus one pause.
+        assert!(LIMIT > STALL_LIMIT + slicefs_cli::retry::PAUSE_MAX);
         r.manual.drive(STEP, LIMIT, || {
+            let start = r.manual.now();
             // No hand-back: the replay runs before the park of a mount.
             let replayed = oplog::replay(&r.fs, &records);
-            (replayed, r.fs.busy_counters().snapshot().slot_wait - slot_waits)
+            let waited = r.manual.now() - start;
+            (replayed, r.fs.busy_counters().snapshot().slot_wait - slot_waits, waited, r.fs.content().progress() - ended_before)
         })
     });
     let size = r.fs.test_getattr(ino).map(|m| m.size);
-    eprintln!("busy truncate in a replay: replay={replayed:?} slot_waits={counted} size={size:?}");
+    eprintln!("busy truncate in a replay: replay={replayed:?} slot_waits={counted} waited={waited:?} size={size:?}");
     assert!(r.mem.fired(Switch::HoldWrites) > 0, "no pack write was held: the disk was not slow");
-    assert!(counted >= 1, "no put of the replay waited the stall limit for a slot: the store was not busy for the truncate");
+    assert!(counted >= 1, "no put of the replay waited the slot stall: the store was not busy for the truncate");
+    assert_eq!(ended, 0, "an upload ended while the disk was held: the store made progress");
     let e = replayed.expect_err("a truncate that did not replay must fail the replay: the log must stay");
-    assert!(e.contains("truncate"), "the error must name the truncate: {e}");
+    assert!(e.starts_with(&format!("write log record 0 (truncate) did not replay: errno 5: Truncate {{ ino: {ino} }}")), "the error must name the truncate and its inode: {e}");
+    assert!(e.contains("; the store made no progress for 7s"), "the error must name the stall: {e}");
+    assert!(
+        waited >= STALL_LIMIT && waited < STALL_LIMIT + slicefs_cli::retry::PAUSE_MAX,
+        "the replay must fail at the stall limit {STALL_LIMIT:?} (within one pause), not at the first busy result: {waited:?}"
+    );
 }
 
 // ── A store read error of the inode in a replay (#846 review CR-02, WR-03) ──

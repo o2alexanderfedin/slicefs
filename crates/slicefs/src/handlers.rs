@@ -692,9 +692,15 @@ fn pause_ends(p: &Patience) -> bool {
 /// up (see `retry_busy`), the last EIO goes to the caller. Any other result
 /// goes to the caller at once.
 pub fn handle_write_retrying(fs: &SliceFsFilesystem, attempt: impl FnMut() -> WriteResult) -> WriteResult {
-    match retry_busy(fs, "write", attempt, |r| matches!(r, WriteResult::Error(libc::EIO))) {
+    match write_retried(fs, "write", attempt) {
         Retried::Done(r) | Retried::GaveUp { last: r, .. } => r,
     }
+}
+
+/// [`handle_write_retrying`] that keeps the typed outcome: the replay of a
+/// `Write` record names the reason of a give-up (D-11).
+pub(crate) fn write_retried(fs: &SliceFsFilesystem, what: &str, attempt: impl FnMut() -> WriteResult) -> Retried<WriteResult> {
+    retry_busy(fs, what, attempt, |r| matches!(r, WriteResult::Error(libc::EIO)))
 }
 
 /// [`retry_busy`] for a request with an `EmptyResult` (`handle_flush`, so
