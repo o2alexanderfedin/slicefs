@@ -257,3 +257,33 @@ error: test failed, to rerun pass `-p slicefs --lib`
 # guard of rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount: with the break the busy first attempt retires the dirty cell, and the file cannot be read after a new mount (the panic is the unwrap of test_read in SlowMount::read_back at line 1872; the log filter dropped its message line)
 RESULT X-wr04: red
 
+
+# loop (second run, after the review; PD/71-sc7-loop.sh 120 6, no build while it ran)
+# HEAD 543e144e221ad75fd826a825792091ef9bfe399e
+RUN 57: FAILED patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy 
+RUN 58: FAILED patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell 
+RUN 60: FAILED patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log 
+RUN 62: FAILED patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file 
+RUN 63: FAILED patient_wait_tests::e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back 
+RUN 68: FAILED patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later 
+RUN 86: FAILED patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back 
+RUN 87: FAILED patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back 
+RUN 104: FAILED patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release 
+RUN 105: FAILED patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back 
+# each failure text (25):
+   3 ManualClock::advance: after 60s of real time, at 0ns: loop the closure of drive (thread patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 0ns: loop the closure of drive (thread patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log) has not finished its pass
+   2 ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 12s: loop the closure of drive (thread patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file) has not finished its pass
+   4 ManualClock::advance: after 60s of real time, at 130.05s: loop the closure of drive (thread patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 151s: loop the closure of drive (thread patient_wait_tests::e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 151s: loop the closure of drive (thread patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back) has not finished its pass
+   3 ManualClock::advance: after 60s of real time, at 151s: loop the closure of drive (thread patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back) has not finished its pass
+   2 ManualClock::advance: after 60s of real time, at 20s: loop the closure of drive (thread patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 2s: loop the closure of drive (thread patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell) has not finished its pass
+   2 ManualClock::advance: after 60s of real time, at 342s: loop the closure of drive (thread patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later) has not finished its pass
+   1 ManualClock::advance: after 60s of real time, at 3s: loop the closure of drive (thread patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file) has not finished its pass
+   2 ManualClock::advance: after 60s of real time, at 3s: loop the closure of drive (thread patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order) has not finished its pass
+SC7 runs=120 failed_runs=10 g839_failures=0 other_failures=25 load=363.58/119.27
+# other failures: 25 in 10 runs, all at the 60 s real-time limit of ManualClock (no assert, no g839), at a load of up to 363; the class of issue #862; the data is in a comment on #862 the same day
