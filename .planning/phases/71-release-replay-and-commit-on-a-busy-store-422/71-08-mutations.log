@@ -71,3 +71,17 @@ RESULT X-stop: red
 # loop
 # 71-sc7-loop.sh 120 6 (the whole patient_wait_tests module, with the rel03 tests and the D-15 sustained-writes test), on HEAD c6e34d4b3401cb22fe90a09d1ca3e84b07af3475
 SC7 runs=120 failed_runs=0 g839_failures=0 other_failures=0 load=51.46/56.44
+# break: X-replay-retry crates/slicefs/src/mount.rs: the commit after replay makes one try (no retry)
+test mount::tests::rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log ... FAILED
+test mount::tests::rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds ... FAILED
+branch b was held by writer c7b65db1a4a9007a6cfe7f5b9552d7a5, a process of this kernel that ended (same boot, same journal lock); taking it at once
+busy commit after a replay with no progress: Err("commit after replay failed: the store is busy; try the call again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") after 100ms; slot waits 1; pending Ok(1); leas
+thread 'mount::tests::rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log' (124923026) panicked at crates/slicefs/src/mount.rs:6476:9:
+the commit after the replay must fail at the stall limit 7s (within one pause): it failed after 100ms
+busy commit after a replay with rounds: Err("commit after replay failed: the store is busy; try the call again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") after 100ms; rounds 0; slot waits 1; pending Ok(1);
+thread 'mount::tests::rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds' (124923025) panicked at crates/slicefs/src/mount.rs:6435:9:
+the commit after the replay must wait while the store makes progress and end Ok: Err("commit after replay failed: the store is busy; try the call again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 916 filtered out; finished in 0.93s
+RESULT X-replay-retry: red
+# reverted: git diff --quiet -- crates/slicefs/src/mount.rs exits 0
+
