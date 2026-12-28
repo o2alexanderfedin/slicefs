@@ -287,3 +287,44 @@ RUN 105: FAILED patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims
    2 ManualClock::advance: after 60s of real time, at 3s: loop the closure of drive (thread patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order) has not finished its pass
 SC7 runs=120 failed_runs=10 g839_failures=0 other_failures=25 load=363.58/119.27
 # other failures: 25 in 10 runs, all at the 60 s real-time limit of ManualClock (no assert, no g839), at a load of up to 363; the class of issue #862; the data is in a comment on #862 the same day
+# M3 and M5 again at HEAD dc0adbfd326c0351714df36aafe00223a300461d (after 332dc9a5 changed the busy arm of retry_loop)
+
+# break: M3 crates/slicefs/src/retry.rs: an endless item gives up at Stalled like other items (before and after an attempt), at HEAD
+# HEAD dc0adbfd326c0351714df36aafe00223a300461d
+# diff of the break:
+#   -            if before == WaitVerdict::Stalled && head.endless {
+#   +            if false && before == WaitVerdict::Stalled && head.endless {
+#   -                    let stays = v == WaitVerdict::Stalled && head.endless;
+#   +                    let stays = false && v == WaitVerdict::Stalled && head.endless;
+running 2 tests
+test retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period ... FAILED
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... FAILED
+---- retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period stdout ----
+thread 'retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period' (119024381) panicked at crates/slicefs/src/retry.rs:1819:9:
+assertion `left == right` failed: one busy_limit for each stall period, no other count
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 1 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 3 }
+thread 'patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later' (119024380) panicked at crates/slicefs/src/patient_wait_tests.rs:4220:5:
+the item finished at 312s, before the disk was free at 340s
+    retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 887 filtered out; finished in 8.35s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed again at HEAD (the busy arm changed in 332dc9a5)
+RESULT M3: red
+
+# break: M5 crates/slicefs/src/retry.rs: a park close does not make an endless item due (pick), at HEAD
+# HEAD dc0adbfd326c0351714df36aafe00223a300461d
+# diff of the break:
+#   -            let closed = h.endless && st.closed;
+#   +            let closed = false && h.endless && st.closed;
+running 1 test
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it has been running for over 60 seconds
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it ... FAILED
+thread 'retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it' (119063499) panicked at crates/slicefs/src/retry.rs:968:13:
+no event: close_and_drain did not end: the close must make the endless item due
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 60.35s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed again at HEAD (the busy arm changed in 332dc9a5)
+RESULT M5: red

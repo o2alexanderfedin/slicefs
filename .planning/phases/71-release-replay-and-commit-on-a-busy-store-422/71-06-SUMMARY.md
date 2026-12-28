@@ -113,7 +113,7 @@ plan_head_after: 9b481161ca4b95bdb1862383474884f0b4ee1abc
 
 ## Mutations (71-06-mutations.log)
 
-All seven ran at `a0007d2c` (the code of the plan; the commits after it change a lint test and logs). Each revert was checked with `git diff --quiet -- <file>`.
+All seven ran at `a0007d2c`. `332dc9a5` (the review) changed the busy arm of `retry_loop` next to the second break of M3, so M3 and M5 ran again at `dc0adbfd` (the code of `332dc9a5`): both red again, with the same texts. The other five break code that `332dc9a5` did not change. Each revert was checked with `git diff --quiet -- <file>`.
 
 | Mutation | Break | Killing test | Note |
 |----------|-------|--------------|------|
@@ -147,6 +147,7 @@ Extra mutations (after the review: each guard gets one), at `332dc9a5`:
   - at `3974d6a2`: `SC7 runs=120 failed_runs=1 g839_failures=0 other_failures=3 load=131.27/106.99`. Run 102: three tests failed in the same minute at the 60 s real-time limit of `ManualClock` ("the closure of drive ... has not finished its pass"); one of them is new in this plan (`rel01_a_parked_release_after_a_gate_wait_...`). Issue #862.
   - at `543e144e` (after the review): `SC7 runs=120 failed_runs=10 g839_failures=0 other_failures=25 load=363.58/119.27`. All 25 failures have the same text (no assert failed); they come in two groups at the time of the highest load, and most of the 14 tests are older than this plan (two of them from 71-05 fail in the drive of the unmount at clock time 0 s). The data is in a comment on #862.
   - The SC7 check of the plan passes (each loop has 120 runs and `g839_failures=0`).
+  - Baseline: the two loops of Plan 71-05 had `other_failures=0` at loads of 218 and 94. So the load alone does not explain the failures. This plan adds six `rel01_` tests and one rewritten `e2e_eng03_` test on the slow-mount rig, so each process has more slow-mount tests at the same time, and the plan can have raised the rate. I made no A/B run. The next step (in #862): the same loop with `SC7_SKIP=rel01_a_` at about the same load, and a stack sample at the first watchdog failure.
 - Suite job (`PD/71-suites.sh PD/71-06-suites.log 60 "-p slicefs --lib"`): the saved log is at `543e144e` (the final code): 883 passed, 0 failed, 6 ignored, `SUITES runs=1 failed=0`; the suite check of the plan passes. Runs before it: at `3974d6a2` 882 passed (before the review tests); at `543e144e` two runs failed in `report::tests::the_helper_probe_has_the_order_of_fuser_and_a_time_limit` only (#863, load 180 to 400); a plain `cargo test -p slicefs --lib` at `543e144e` between them passed (883), and the test passed 3 of 3 times alone and with the `patient_wait_tests` module.
 
 ## Task commits
@@ -193,12 +194,15 @@ Extra mutations (after the review: each guard gets one), at `332dc9a5`:
 ## Flakes and issues
 
 - #862 (opened): the `patient_wait_tests` failures at the 60 s real-time limit of `ManualClock` under load (loop 1: 3 failures, loop 2: 25 failures with the data in a comment). The cause is not known. Nearly each failure is just after the disk of the test is free again or at the unmount, where the closure stores data and writes the write log on the real disk; there is no stack sample. Related: #842.
-- #863 (opened): `report::tests::the_helper_probe_has_the_order_of_fuser_and_a_time_limit` failed once in the first suite job after the review (at `543e144e`, load 150 to 360): a fake helper (a shell script that runs `echo`) gave no version within its 20 s real-time limit. The plan does not change `report.rs`.
+- #863 (opened): `report::tests::the_helper_probe_has_the_order_of_fuser_and_a_time_limit` failed in 2 of 4 runs of the suite runner (both at `543e144e`, load 180 to 400) and passed in 5 of 5 plain runs. The probe of a fake helper (a shell script that runs `echo`) gave no version. A timeout at the 20 s real-time limit is an inference: a reader thread that did not start, or output with no version, gives the same result. The plan does not change `report.rs`.
 - No assert of a test of this plan failed in the loops or the suite jobs.
 
 ## Owner and planner notes
 
+- **Owner question: a request that queues behind a parked release waits with no end while the store makes no progress.** `retry_loop` checks only the head of a queue. Before this plan each head ended at the stall limit, so an item behind it got its turn (and its own stall check) after at most one stall limit. A parked release is endless: while the store makes no progress it stays the head until a stop or a park close. So a later write, flush or fsync of the same inode (for example the flush of each `close` of a reader of that file) waits in the park until the store makes progress again or the mount stops. Its reply does not come at the stall limit. D-06 says that a later write waits behind the release (the order per inode), but not that this wait has no end. I confirmed this by a read of `pick` and `retry_loop`, not with a test. I did not change it. Options: (a) keep it (the order per inode wins; the program waits as long as the store is stalled); (b) items behind an endless head get their own stall check and end at the limit with EIO, while the release stays parked; (c) the release item does not block its queue (it leaves the FIFO while it waits), which breaks the order per inode that D-06 asks for.
+
 - M4, M33 and M34 are red at other asserts than the plan text says (see Mutations). M34 shows a worse symptom than "write_handles is wrong": the new writer loses its cell, and its next write fails with EBADF.
+- Gaps (no test): no test sends a read handle through `release_request_parked` on a normal mount (the most frequent path in production; the follow test and the gate test use write handles or a follow mount). The `Error` arm of `ReleaseItem::attempt` (a parked attempt that fails for another reason than a busy store) has no test and no mutation; the `take_over_branch` rig of `eng02` could drive it, and would also show whether a parked release ends after a lease loss or stays parked until the unmount.
 - `docs/design/request-handling.md` still says that release and releasedir have no deadline and lists the hand-back callers of Phase 70. Plan 71-13 must add release to the callers with a park.
 
 ## Known Stubs
