@@ -328,3 +328,120 @@ error: test failed, to rerun pass `-p slicefs --lib`
 # reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
 # killed again at HEAD (the busy arm changed in 332dc9a5)
 RESULT M5: red
+# decision (b) mutations: HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+
+# break: X-behind crates/slicefs/src/retry.rs: the items behind an endless head are not checked (no expire_behind_endless)
+# HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+# diff of the break:
+#   -        let ended = expire_behind_endless(s, &mut st);
+#   +        let ended = if std::hint::black_box(false) { expire_behind_endless(s, &mut st) } else { Vec::new() };
+running 2 tests
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress has been running for over 60 seconds
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit has been running for over 60 seconds
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... FAILED
+---- retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit stdout ----
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119225558) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+---- patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress stdout ----
+thread 'patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress' (119225557) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+    patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress
+    retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 890 filtered out; finished in 61.30s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# red, but by a spin of the retry thread (see the next line), not by the asserts of the tests
+RESULT X-behind: red
+
+# break: X-behind-all crates/slicefs/src/retry.rs: every item behind an endless head ends at once, whatever its wait says
+# HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+# diff of the break:
+#   -            if matches!(v, WaitVerdict::Deadline | WaitVerdict::Stalled) {
+#   +            if v != WaitVerdict::Stopped {
+running 2 tests
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free ... FAILED
+---- retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit stdout ----
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119256920) panicked at crates/slicefs/src/retry.rs:1935:9:
+assertion `left == right` failed: no attempt; give_up at exactly its stall limit
+  left: [("give_up", 3s)]
+ right: [("give_up", 13s)]
+thread 'patient_wait_tests::rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free' (119256919) panicked at crates/slicefs/src/patient_wait_tests.rs:4652:5:
+the flush behind the release got Error(5) at 2s
+    retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 890 filtered out; finished in 0.93s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed by both named tests: the item behind ends at once (3 s, not 13 s), and with progress the flush gets EIO at 2 s instead of running after the release
+RESULT X-behind-all: red
+
+# break: X-behind-wake crates/slicefs/src/retry.rs: next_due looks at the heads only (the retry thread does not wake at the limit of an item behind)
+# HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+# diff of the break:
+#   -    heads.chain(behind).min()
+#   +    let _ = behind;
+#   +    heads.min()
+running 2 tests
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... ok
+---- retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit stdout ----
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119295141) panicked at crates/slicefs/src/retry.rs:1936:9:
+assertion `left == right` failed: no attempt; give_up at exactly its stall limit
+  left: [("give_up", 13.55s)]
+ right: [("give_up", 13s)]
+    retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 890 filtered out; finished in 1.73s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed by the unit test only: the item behind ends at the next pass of the head (13.55 s, not 13 s). The end-to-end test allows one clock step (at_limit), so it stays green under this break
+RESULT X-behind-wake: red
+# X-behind again (the first run above hit the 60 s real-time settle limit of ManualClock in both tests at once at a load of about 300: the #862 class, not the red of the break; the log filter dropped the message lines)
+
+# break: X-behind crates/slicefs/src/retry.rs: the items behind an endless head are not checked (no expire_behind_endless), again
+# HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+# diff of the break:
+#   -        let ended = expire_behind_endless(s, &mut st);
+#   +        let ended = if std::hint::black_box(false) { expire_behind_endless(s, &mut st) } else { Vec::new() };
+running 2 tests
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress has been running for over 60 seconds
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit has been running for over 60 seconds
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... FAILED
+---- retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit stdout ----
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119301446) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+ManualClock::advance: after 60s of real time, at 13s: loop slicefs-retry-0 (thread slicefs-retry-0) has not finished its pass
+---- patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress stdout ----
+thread 'patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress' (119301445) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+ManualClock::advance: after 60s of real time, at 62s: loop slicefs-retry-0 (thread slicefs-retry-0) has not finished its pass
+    patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress
+    retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 890 filtered out; finished in 61.70s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# red, but by a spin of the retry thread (see the next line), not by the asserts of the tests
+RESULT X-behind: red
+# The X-behind run above is red by a spin of the retry thread: with no expiry but with the wake of next_due, the thread wakes at the limit of the item behind and finds the time left 0 again and again, so the clock does not settle. The full form below (no expiry and no wake, the code before decision (b)) is red at the asserts.
+
+# break: X-behind-full crates/slicefs/src/retry.rs: the code before decision (b): no expire_behind_endless and next_due looks at the heads only
+# HEAD 4d23110dafe4d2dd0be312209bf298805582ba45
+# diff of the break:
+#   -    heads.chain(behind).min()
+#   +    let _ = behind;
+#   +    heads.min()
+#   -        let ended = expire_behind_endless(s, &mut st);
+#   +        let ended = if std::hint::black_box(false) { expire_behind_endless(s, &mut st) } else { Vec::new() };
+running 2 tests
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... FAILED
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... FAILED
+---- retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit stdout ----
+thread 'retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit' (119325761) panicked at crates/slicefs/src/retry.rs:1935:9:
+the item behind the endless head did not end by its stall limit
+---- patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress stdout ----
+thread 'patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress' (119325760) panicked at crates/storage-engine/src/manual_clock.rs:429:17:
+ManualClock::advance_until: the condition is still false after 120s of virtual time (limit 120s)
+    patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress
+    retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 890 filtered out; finished in 2.67s
+error: test failed, to rerun pass `-p slicefs --lib`
+# reverted: git diff --quiet -- crates/slicefs/src/retry.rs exits 0
+# killed by both named tests at their asserts: the item behind the endless head never ends while the store makes no progress
+RESULT X-behind-full: red
