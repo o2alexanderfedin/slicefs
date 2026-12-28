@@ -3713,7 +3713,7 @@ fn handle_release_on_a_busy_store_gives_eio_and_keeps_the_cell_dirty() {
 /// `releasedir_request` run it). It sends the result and the time of the
 /// clock at the result.
 struct ReleaseGateWaiter {
-    rx: Receiver<(Result<(), i32>, Duration)>,
+    rx: Timed<Result<(), i32>>,
     h: JoinHandle<()>,
 }
 
@@ -3970,9 +3970,13 @@ fn dir_handle_with_a_cursor(fs: &SliceFsFilesystem) -> u64 {
     fh
 }
 
+/// The results of a request thread, each with the time of the clock at
+/// the result.
+type Timed<R> = Receiver<(R, Duration)>;
+
 /// A `releasedir_request` of `fh` on its own thread, which the clock does
 /// not track. It sends the result and the time of the clock at the result.
-fn releasedir_waiter(fs: &Arc<SliceFsFilesystem>, fh: u64) -> (Receiver<(Result<(), i32>, Duration)>, JoinHandle<()>) {
+fn releasedir_waiter(fs: &Arc<SliceFsFilesystem>, fh: u64) -> (Timed<Result<(), i32>>, JoinHandle<()>) {
     let (tx, rx) = channel();
     let fs = Arc::clone(fs);
     let h = std::thread::spawn(move || {
