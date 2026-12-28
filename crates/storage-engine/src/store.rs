@@ -314,14 +314,18 @@ pub struct Tuning {
     /// backend: a test that makes `pack_bytes` small makes the small packs
     /// small too. It must hold an object of `small_object_max` with its table.
     pub small_pack_bytes: usize,
-    /// The stall limit of a put that waits for a free upload slot. The put
-    /// gives [`crate::Error::Busy`] only when no pack upload of the store
-    /// ends for this time. An upload of any writer of the store counts. So a
-    /// put on a slow disk or link waits while uploads end. Default 60 s, the
-    /// same as `mount.stall_limit` of slicefs. In a slicefs `App`, a store
-    /// takes `mount.stall_limit`, unless the program set another value here.
-    /// This value replaces the fixed wait of `slot_wait` of earlier releases.
-    /// `flush` does not use it: it waits until its packs are durable.
+    /// The stall limit of every wait of the engine for uploads: a put that
+    /// waits for a free upload slot, and the waits of `Writer::flush` for a
+    /// free slot and for its sealed packs. So the limit also applies to
+    /// `sync` and `close` of a chunk-store front, and to each commit that
+    /// flushes. Such a wait gives [`crate::Error::Busy`] only when no pack
+    /// upload of the store ends for this time. An upload of any writer of the
+    /// store counts. So a wait on a slow disk or link goes on while uploads
+    /// end. Default 60 s, the same as `mount.stall_limit` of slicefs. In a
+    /// slicefs `App`, a store takes `mount.stall_limit`, unless the program
+    /// set another value here. This value replaces the fixed wait of
+    /// `slot_wait` of earlier releases. The limit does not apply to one
+    /// backend call: a write that never returns is not bounded by it.
     pub slot_stall: Duration,
     /// The zstd level of the stored objects. A level that zstd does not know
     /// makes each put fail with `BadInput`.

@@ -475,7 +475,9 @@ impl Uploads {
 
     /// Ends the threads: each one ends the upload that it runs, and takes no
     /// new job. A queued pack stays sealed; what no commit has goes with the
-    /// writer.
+    /// writer. This wait has no stall limit ([`Tuning::slot_stall`] bounds
+    /// only the waits for uploads to end): a backend call that never returns
+    /// keeps it.
     fn stop(&self) {
         lock(&self.core.flight).stop = true;
         self.core.work.notify_all();
@@ -496,7 +498,8 @@ impl Drop for Uploads {
 /// Ends an upload whose write panicked (a backend client, an `expect`) as a
 /// failed upload (WR-01 of the phase 57 review): the pack is no longer busy,
 /// an upload thread keeps an error in `Flight::failed`, and the waiters wake.
-/// Without it a flush, a commit and the unmount wait for the pack for ever.
+/// Without it the pack stays busy for ever: each flush, commit and unmount
+/// waits for it until the stall limit and then gives `Busy`.
 /// It does nothing when the upload ends with no panic. `counted` is set when
 /// `Core::upload` counted its end: then a later unwind of the thread, which
 /// has no link to this upload, must not count the end again.
@@ -2337,17 +2340,13 @@ impl Writer {
     }
 
     /// The wait of `flush` for a slot of a pack of many objects: all those
-    /// slots are taken. Uploads again such a pack that failed, or waits
-    /// until an upload ends, with no time limit: it reads no stall, no
-    /// hand-back and no clock (the unbounded waits of `flush` are for a
-    /// later phase). The caller tests the slots again after it.
-    fn flush_wait_slot(&self, mut fl: MutexGuard<'_, Flight>) -> Result<()> {
-        if let Some(job) = Self::claim(&mut fl, |s| !s.large) {
-            drop(fl);
-            return self.upload(job);
-        }
-        drop(self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner()));
-        Ok(())
+    /// slots are taken. One turn of the flush wait ([`Writer::flush_turn`]):
+    /// it uploads again such a pack that failed, or waits until an upload
+    /// ends. It gives `Busy` after [`Tuning::slot_stall`] with no store
+    /// progress, and `LeaseLost` at a lost lease; it does not read the close
+    /// flag. The caller tests the slots again after `Ok`.
+    fn flush_wait_slot<'s>(&'s self, w: &mut FlushWait<'s>, fl: MutexGuard<'_, Flight>) -> Result<()> {
+        self.flush_turn(w, fl, Some(&|s: &Sealed| !s.large))
     }
 
     /// One turn of the wait of a put for a free slot of one kind (`large`:
@@ -2606,8 +2605,21 @@ impl Writer {
     /// threads, and makes again an upload that failed. After an upload thread
     /// failed, it gives that first error (once), when the other uploads of its
     /// packs have ended; the failed pack stays sealed for the next flush.
+    ///
+    /// Its waits for uploads (for a free slot, and for the packs sealed
+    /// before the call) end by the stall rule of a put: `Busy(slot_stall)`
+    /// when no pack upload of the store ends for [`Tuning::slot_stall`], and
+    /// `LeaseLost` at a lost lease. A slow store that makes progress never
+    /// gives `Busy`. One stall counts for the whole call, and it adds 1 to
+    /// `busy.slot_wait`. A busy flush drops nothing: the open pack stays in
+    /// RAM and the sealed packs stay for the next flush. The close flag of
+    /// the front ([`Writer::set_closing`]) is not read: the close of a front
+    /// sets it before its own flush. The hand-back of the thread is not read
+    /// either.
     pub fn flush(&self) -> Result<()> {
         let limit = self.store.t.seals_in_flight.max(1);
+        // The stall and the wait scope of the whole call (see `flush_turn`).
+        let mut w = FlushWait { stall: None, scope: None };
         let mut upto = 0;
         for class in [Class::Small, Class::Ordinary] {
             upto = loop {
@@ -2622,9 +2634,12 @@ impl Writer {
                 if fl.packs.iter().filter(|s| !s.large).count() >= limit {
                     drop(opens);
                     self.slot_waits.fetch_add(1, Ordering::Relaxed);
-                    self.flush_wait_slot(fl)?;
+                    self.flush_wait_slot(&mut w, fl)?;
                     continue;
                 }
+                // A slot is free: the wait has ended, and an upload is work
+                // that a clock that a test moves must not wait for.
+                drop(w.scope.take());
                 let job = self.detach(open, &mut fl);
                 let upto = fl.next;
                 drop(fl);
@@ -2633,7 +2648,6 @@ impl Writer {
                 break upto;
             };
         }
-        let mut w = FlushWait { stall: None, scope: None };
         let mut fl = lock(&self.core.flight);
         let before = |s: &Sealed| s.seq < upto;
         while fl.packs.iter().any(before) {
@@ -3411,7 +3425,10 @@ impl Writer {
         Ok(None)
     }
 
-    /// Ends the writer. What it did not publish goes.
+    /// Ends the writer. What it did not publish goes. It first ends the
+    /// upload threads, and waits for each thread to end the upload that it
+    /// runs. That wait has no stall limit: a backend call that never returns
+    /// keeps it.
     pub fn close(mut self) -> Result<()> {
         // No other writer of the set asks this one any more.
         drop(self.sibling.take());

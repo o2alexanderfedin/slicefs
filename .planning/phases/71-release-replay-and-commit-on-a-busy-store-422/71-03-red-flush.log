@@ -66,3 +66,78 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 8 filtered out; 
 
 error: test failed, to rerun pass `-p chunk-store --test upload_slots`
 exit=101
+
+# task 2
+# HEAD 0270ec788f20e7e4d2f13bd0fb4e505771e2ae7b
+# changed vs base: crates/chunk-store/tests/upload_slots.rs crates/slicefs/src/mount.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# the tests run on the commit of task 1 (only the test files changed)
+# cargo test -p storage-engine --test upload_slots -- --test-threads=1 flush_
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 19.44s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-a17824b66f02d75e)
+
+running 9 tests
+test eng01_a_flush_waits_while_uploads_end_and_gives_busy_at_the_stall ... FAILED
+test eng02_flush_does_not_read_the_close_flag ... ok
+test flush_a_lost_lease_ends_the_waiting_flush ... FAILED
+test flush_ends_at_an_upload_failure_and_uploads_the_pack_again ... ok
+test flush_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock ... ok
+test flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress ... FAILED
+test flush_upload_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress ... ok
+test flush_waits_through_ten_rounds_of_store_progress ... ok
+test flush_wakes_at_an_upload_end_with_no_clock_move ... ok
+
+failures:
+
+---- eng01_a_flush_waits_while_uploads_end_and_gives_busy_at_the_stall stdout ----
+
+thread 'eng01_a_flush_waits_while_uploads_end_and_gives_busy_at_the_stall' (113227109) panicked at crates/storage-engine/tests/upload_slots.rs:1352:9:
+no Busy at the stall limit after the last upload end: the flush wait has no limit
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- flush_a_lost_lease_ends_the_waiting_flush stdout ----
+
+thread 'flush_a_lost_lease_ends_the_waiting_flush' (113229189) panicked at crates/storage-engine/tests/upload_slots.rs:1658:9:
+the waiting flush did not end at the lost lease
+
+---- flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress stdout ----
+
+thread 'flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress' (113231391) panicked at crates/storage-engine/tests/upload_slots.rs:1564:9:
+no Busy at the stall limit: the flush wait has no limit
+
+
+failures:
+    eng01_a_flush_waits_while_uploads_end_and_gives_busy_at_the_stall
+    flush_a_lost_lease_ends_the_waiting_flush
+    flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress
+
+test result: FAILED. 6 passed; 3 failed; 0 ignored; 0 measured; 29 filtered out; finished in 80.14s
+
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+exit=101
+# cargo test -p chunk-store --test upload_slots -- --test-threads=1 close_
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.33s
+     Running tests/upload_slots.rs (target/debug/deps/upload_slots-c3b8d980b947df61)
+
+running 4 tests
+test close_gives_busy_at_the_stall_and_leaves_the_front_usable ... FAILED
+test close_with_held_uploads_waits_while_uploads_end_and_returns_ok ... ok
+test sc2_a_failed_close_does_not_leave_the_front_closing ... ok
+test sc2_close_wakes_a_waiting_put_and_returns ... ok
+
+failures:
+
+---- close_gives_busy_at_the_stall_and_leaves_the_front_usable stdout ----
+
+thread 'close_gives_busy_at_the_stall_and_leaves_the_front_usable' (113235053) panicked at crates/chunk-store/tests/upload_slots.rs:926:9:
+no Busy at the stall limit: the flush wait of close() has no limit
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    close_gives_busy_at_the_stall_and_leaves_the_front_usable
+
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 30.04s
+
+error: test failed, to rerun pass `-p chunk-store --test upload_slots`
+exit=101

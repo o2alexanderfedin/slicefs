@@ -868,3 +868,78 @@ fn sync_ends_with_busy_at_the_stall_and_is_store_busy() {
     assert_eq!(r.s.busy.snapshot().slot_wait, 1, "the stall of the sync did not count once on busy.slot_wait");
     r.reads_back(&[]);
 }
+
+/// Q3 on a front: `close()` waits while the uploads of front A end, one every
+/// 59 s, past the stall limit (118 s in all), and gives Ok. Both slots of
+/// front A hold uploads and its open pack has an object (row 1). Each round
+/// ends its upload with `end_one_upload` (the #851 rule: the engine counted
+/// it), and only then the clock moves. Every object that front A put reads
+/// back through a new reader.
+#[test]
+fn close_with_held_uploads_waits_while_uploads_end_and_returns_ok() {
+    let _dog = watchdog("close_with_held_uploads_waits_while_uploads_end_and_returns_ok", DOG);
+    let mut r = Fronts::case1();
+    r.fill_a();
+    let c = r.call_a("close", |a| a.close());
+    r.waits_on_clock(c.id);
+    let start = r.manual.now();
+    let progress = r.s.progress.clone();
+    for k in 1..=2u32 {
+        r.manual.advance(ROUND);
+        if let Some((got, at)) = c.now() {
+            panic!("close() gave {got:?} at {at:?} (round {k}) while the uploads of front A ended every {ROUND:?}");
+        }
+        end_one_upload(&r.gate, &progress);
+    }
+    let Some((got, at)) = c.wait() else {
+        panic!("close() did not return after the held uploads ended");
+    };
+    got.unwrap_or_else(|e| panic!("close() gave {e:?} at {at:?} while the uploads of front A ended every {ROUND:?}"));
+    assert!(at >= start + 2 * ROUND, "close() returned at {at:?}, before the last round");
+    for f in r.fillers_done() {
+        f.unwrap();
+    }
+    let reader = ChunkStore::new(r.s.clone(), Options { read_only: true, ..Options::default() }).unwrap();
+    for d in &r.filled {
+        assert_eq!(&reader.read(&storage_engine::object_id(d)).unwrap(), d);
+    }
+}
+
+/// Q3 on a front: with no upload end, `close()` gives the busy error at
+/// exactly the stall limit (`is_store_busy`). A busy close leaves the front
+/// usable and drops nothing: after the holds end, a put and a second
+/// `close()` give Ok, and every object reads back through a new reader.
+#[test]
+fn close_gives_busy_at_the_stall_and_leaves_the_front_usable() {
+    let _dog = watchdog("close_gives_busy_at_the_stall_and_leaves_the_front_usable", DOG);
+    let mut r = Fronts::case1();
+    r.fill_a();
+    let c = r.call_a("close", |a| a.close());
+    let sliced = r.waits_on_clock(c.id);
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - Duration::from_secs(1));
+    if let Some((got, at)) = c.now() {
+        panic!("close() gave {got:?} at {at:?}, before the stall limit");
+    }
+    r.manual.advance(Duration::from_secs(1));
+    let Some((got, at)) = c.wait() else {
+        panic!("no Busy at the stall limit: the flush wait of close() has no limit");
+    };
+    assert!(sliced, "close() did not wait on the clock before the clock moved");
+    let e = got.expect_err("close() gave Ok with no upload end");
+    assert!(chunk_store::is_store_busy(&e), "{e}");
+    assert_eq!(at, start + LIMIT, "the busy error came at {at:?}");
+    r.gate.open();
+    for f in r.fillers_done() {
+        f.unwrap();
+    }
+    // The close flag is clear and the front is open: a put works, and a second
+    // close gives Ok.
+    let more = noise(50, OBJECT);
+    r.a.put(&more).unwrap();
+    r.a.close().unwrap();
+    let reader = ChunkStore::new(r.s.clone(), Options { read_only: true, ..Options::default() }).unwrap();
+    for d in r.filled.iter().chain(std::iter::once(&more)) {
+        assert_eq!(&reader.read(&storage_engine::object_id(d)).unwrap(), d);
+    }
+}

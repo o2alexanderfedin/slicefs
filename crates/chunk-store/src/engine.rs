@@ -841,7 +841,12 @@ impl ChunkStore {
         self.read(id).ok().map(|b| b.len() as u32)
     }
 
-    /// After Ok each earlier put is in a durable pack. In a mount daemon
+    /// After Ok each earlier put is in a durable pack. The wait for uploads
+    /// gives the busy error (see [`crate::is_store_busy`]) when no pack upload
+    /// of the store ends for the stall limit (`Tuning::slot_stall`), and the
+    /// error of a lost lease when the lease is lost. A slow store that makes
+    /// progress does not fail. A busy sync drops nothing: a later sync makes
+    /// the same objects durable. In a mount daemon
     /// (`LOG_SYNCS`) each sync prints one `[pack]` line on stderr: the
     /// bytes that were put since the last one and its duration (#108: match
     /// slow writes to their cause).
@@ -940,6 +945,17 @@ impl ChunkStore {
     /// upload slot: such a put ends with an error, so `close` does not wait
     /// behind it. When the flush fails, the front stays usable: puts wait
     /// for slots again.
+    ///
+    /// The flush gives the busy error (see [`crate::is_store_busy`]) when no
+    /// pack upload of the store ends for the stall limit
+    /// (`Tuning::slot_stall`). A busy close also leaves the front usable, and
+    /// it drops nothing: a later `close` or `sync` makes the objects durable.
+    ///
+    /// The limit of this bound: after its flush, the close waits for each
+    /// upload thread of the writer to end the upload that it runs. A backend
+    /// call that never returns keeps that wait. The stall limit bounds the
+    /// waits for uploads to end; it does not bound one backend call that
+    /// hangs.
     pub fn close(&self) -> Result<()> {
         assert_none_at_least(Rank::Store);
         let slot = match &self.engine {

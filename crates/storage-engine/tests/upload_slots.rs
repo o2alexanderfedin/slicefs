@@ -100,6 +100,11 @@ impl Spy {
         self.reads.lock().unwrap().get(&id)?.iter().copied().find(|r| *r >= t)
     }
 
+    /// The number of clock reads of `id` so far.
+    fn reads_of(&self, id: ThreadId) -> usize {
+        self.reads.lock().unwrap().get(&id).map_or(0, Vec::len)
+    }
+
     /// True when `id` has waited in slices.
     fn has_sliced(&self, id: ThreadId) -> bool {
         self.slices_of(id) > 0
@@ -1307,42 +1312,50 @@ fn eng03_a_large_put_and_a_backpressure_put_hand_back_in_a_scope() {
     hands_back(r, &noise(54, OBJECT), 3);
 }
 
-/// Deferred (Phase 71/73): `flush` keeps its wait with no limit. Writer A
-/// has two held uploads and an open pack; its flush waits for a slot while
-/// the clock goes to three stall limits with no progress. When the holds
-/// end, the flush gives Ok and each object reads back.
+/// Owner answer Q3 of Phase 71 (before, the Deferred rule: `flush` waited
+/// with no limit). Writer A has two held uploads and an open pack; its flush
+/// waits for a slot (row 1). While writer B ends an upload every 59 s for 10
+/// rounds (590 s), the flush waits on, past many stall limits. After the last
+/// round no upload ends, and the flush gives `Busy(LIMIT)` at exactly one
+/// stall limit after the last upload end. After the holds end, each object
+/// reads back.
 #[test]
-fn eng01_a_flush_waits_past_the_stall_limit_for_its_uploads() {
-    let _dog = watchdog("eng01_a_flush_waits_past_the_stall_limit_for_its_uploads", DOG);
+fn eng01_a_flush_waits_while_uploads_end_and_gives_busy_at_the_stall() {
+    let _dog = watchdog("eng01_a_flush_waits_while_uploads_end_and_gives_busy_at_the_stall", DOG);
     let mut r = Two::case1();
     r.fill_a();
-    let (tx, rx) = mpsc::channel();
-    let (a, manual) = (r.a.clone(), r.manual.clone());
     assert_eq!(r.a.slot_waits(), 0);
-    let flusher = std::thread::Builder::new()
-        .name("flush".to_string())
-        .spawn(move || {
-            let got = a.flush();
-            tx.send((got, manual.now())).ok();
-        })
-        .unwrap();
-    // The flush is at its wait for a slot before the clock moves.
+    let f = r.flush_a();
+    // The flush is at its wait for a slot, on the clock, before the clock
+    // moves.
     until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() >= 1);
-    // Three stall limits pass from the start, and from the first read of the
-    // clock by the flush if it reads it (its wait reads no clock, but a wait
-    // on the stall turn does, and maybe late).
-    let (fid, start) = (flusher.thread().id(), r.manual.now());
-    while r.manual.now() < r.spy.first_read_from(fid, start).unwrap_or(start) + 3 * LIMIT {
+    let sliced = r.waits_on_clock(f.id);
+    let start = r.manual.now();
+    let script = r.rounds_b(start);
+    for k in 1..=ROUNDS {
+        r.manual.advance(ROUND);
+        if let Some((got, at)) = f.now() {
+            panic!("the flush gave {got:?} at {at:?} (round {k}) while writer B ended an upload every {ROUND:?}");
+        }
+    }
+    script.join().expect("the rounds of writer B");
+    // A clock read of the flush after the last round: the turn of that read
+    // has the count of the last upload end in its snapshot (#853), so the
+    // stall counts from the time of the last round.
+    let last = r.manual.now();
+    let reads = r.spy.reads_of(f.id);
+    let read_after = soon(|| r.spy.reads_of(f.id) > reads);
+    for _ in 0..(LIMIT + STEP).as_secs() {
         r.manual.advance(STEP);
     }
-    if let Ok((got, at)) = rx.try_recv() {
-        panic!("the flush gave {got:?} at {at:?}: it must wait for its uploads with no limit");
-    }
-    r.gate.open();
-    // real time: watchdog: the bound of the result of the flush on its own thread; a flush that does not return fails the test
-    let (got, at) = rx.recv_timeout(EVENT).expect("the flush did not return after the held uploads ended");
-    got.unwrap_or_else(|e| panic!("the flush gave {e:?} at {at:?}"));
-    flusher.join().unwrap();
+    let Some((got, at)) = f.wait() else {
+        panic!("no Busy at the stall limit after the last upload end: the flush wait has no limit");
+    };
+    assert!(sliced, "the flush did not wait on the clock before the clock moved");
+    assert!(read_after, "the flush did not read the clock after the last round");
+    assert!(matches!(got, Err(Error::Busy(d)) if d == LIMIT), "the flush gave {got:?} at {at:?}; it must give Busy({LIMIT:?}) one stall limit after the last upload end");
+    assert_eq!(r.spy.first_read_from(f.id, last + LIMIT), Some(last + LIMIT), "the flush did not read the clock at the stall limit");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
     r.reads_back(&[], 0);
 }
 
@@ -1602,5 +1615,143 @@ fn flush_waits_through_ten_rounds_of_store_progress() {
     got.unwrap_or_else(|e| panic!("the flush gave {e:?} at {at:?} while writer B ended an upload every {ROUND:?}"));
     assert!(at >= start + ROUND * ROUNDS, "the flush returned at {at:?}, before the last round");
     assert_eq!(r.s.busy.snapshot(), BusySnapshot::default(), "a busy source counted");
+    r.reads_back(&[], 0);
+}
+
+/// Q3, row 1: the wait of `flush` for a slot of a pack of many objects. Both
+/// slots hold uploads of the helper threads, and the open pack of writer A
+/// has an object, so the flush must seal it and finds no slot. With no
+/// upload end, F gives `Busy(LIMIT)` at exactly the stall limit, from its
+/// slot wait.
+#[test]
+fn flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress() {
+    let _dog = watchdog("flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let waits = r.a.slot_waits();
+    let f = r.flush_a();
+    until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() > waits);
+    let sliced = r.waits_on_clock(f.id);
+    let start = r.manual.now();
+    flush_stall(&r, &f, sliced, start);
+    assert!(r.a.slot_waits() > waits, "the flush made no slot wait: the test must reach the slot wait of flush");
+    r.reads_back(&[], 0);
+}
+
+/// Q3: a lost lease ends a waiting flush with `LeaseLost` (before, the flush
+/// waited again). F waits for a slot (row 1). Another writer takes branch
+/// "a" by force, and the renewal of writer A finds the lost lease. The rig
+/// is the one of the notify tests: with no notify the slice lasts an hour.
+/// F ends within the event bound, with no move of the clock.
+#[test]
+fn flush_a_lost_lease_ends_the_waiting_flush() {
+    let _dog = watchdog("flush_a_lost_lease_ends_the_waiting_flush", DOG);
+    let mut r = notify_rig();
+    r.fill_a();
+    let f = r.flush_a();
+    until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() >= 1);
+    r.waits_on_clock(f.id);
+    let t = r.manual.now();
+    let other = take_a(&r);
+    assert!(matches!(r.a.renew(), Err(Error::LeaseLost)));
+    let Some((got, at)) = f.wait() else {
+        panic!("the waiting flush did not end at the lost lease");
+    };
+    assert!(matches!(got, Err(Error::LeaseLost)), "the flush gave {got:?} at {at:?}");
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    r.gate.open();
+    r.fillers_done();
+    drop(other);
+}
+
+/// Q3, a guard: an upload end wakes the flush that waits for the pack that a
+/// helper thread sealed (row 2), with no move of the clock. The rig is the
+/// one of the notify tests, so only the notify of the upload end can end the
+/// wait in time. F gives Ok, and the object reads back.
+#[test]
+fn flush_wakes_at_an_upload_end_with_no_clock_move() {
+    let _dog = watchdog("flush_wakes_at_an_upload_end_with_no_clock_move", DOG);
+    let mut r = notify_rig();
+    r.seal_a(1);
+    let f = r.flush_a();
+    assert!(r.waits_on_clock(f.id), "the flush does not wait on the clock");
+    let t = r.manual.now();
+    r.gate.release_one();
+    let Some((got, at)) = f.wait() else {
+        panic!("the waiting flush did not end at the upload end");
+    };
+    got.unwrap_or_else(|e| panic!("the flush gave {e:?} at {at:?}"));
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    r.reads_back(&[], 0);
+}
+
+/// Q3, a guard: an upload failure wakes the flush that waits for the pack
+/// (row 2). The flush takes the failed pack and uploads it again on its own
+/// thread (no hold is armed then), with no move of the clock, and gives Ok.
+/// The helper flush whose upload failed gives the error.
+#[test]
+fn flush_ends_at_an_upload_failure_and_uploads_the_pack_again() {
+    let _dog = watchdog("flush_ends_at_an_upload_failure_and_uploads_the_pack_again", DOG);
+    let mut r = notify_rig();
+    r.seal_a(1);
+    let f = r.flush_a();
+    assert!(r.waits_on_clock(f.id), "the flush does not wait on the clock");
+    let t = r.manual.now();
+    let before = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
+    r.gate.fail_one();
+    let Some((got, at)) = f.wait() else {
+        panic!("the waiting flush did not end at the upload failure");
+    };
+    got.unwrap_or_else(|e| panic!("the flush gave {e:?} at {at:?}"));
+    assert_eq!(r.manual.now(), t, "the clock moved");
+    let after = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
+    // The failed upload and the upload again of its pack.
+    assert!(after >= before + 2, "progress went from {before} to {after}");
+    r.reads_back(&[], 1);
+}
+
+/// #853 for the flush wait: each turn reads the progress count and the
+/// clock as one snapshot. F waits for the packs that the helper threads
+/// sealed (row 2). In the turn at its stall deadline, an upload of the store
+/// ends between its read of the count and its read of the clock (the clock
+/// of the test adds 1 to the count inside that `now()`). The change came
+/// before the time that the turn reads, so F must wait on, and give
+/// `Busy(LIMIT)` one stall limit after that change. With two plain reads the
+/// turn pairs the old count with the new time: a false `Busy` at the first
+/// deadline.
+#[test]
+fn flush_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock() {
+    let _dog = watchdog("flush_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock", DOG);
+    let mut r = Two::case1();
+    r.seal_a(2);
+    let f = r.flush_a();
+    assert!(r.waits_on_clock(f.id), "the flush does not wait on the clock");
+    let start = r.manual.now();
+    r.spy.bump_at(f.id, start + LIMIT, r.s.progress.clone());
+    r.manual.advance(LIMIT);
+    assert!(r.spy.bumped(), "the upload end in the turn at the deadline did not come: the test did not run the case");
+    // The turn at the deadline has read the clock. It returns (a false
+    // `Busy`) or waits again (one more slice).
+    let slices = r.spy.slices_of(f.id);
+    let mut early = None;
+    let waits_on = soon(|| {
+        if early.is_none() {
+            early = f.now();
+        }
+        early.is_some() || r.spy.slices_of(f.id) > slices
+    });
+    if let Some((got, at)) = early {
+        panic!("the flush gave {got:?} at {at:?}: at its stall deadline it missed the upload end that came before the time it read");
+    }
+    assert!(waits_on, "the flush did not return and did not wait again after its stall deadline");
+    for _ in 0..(LIMIT + STEP).as_secs() {
+        r.manual.advance(STEP);
+    }
+    let Some((got, at)) = f.wait() else {
+        panic!("no Busy one stall limit after the upload end");
+    };
+    assert!(matches!(got, Err(Error::Busy(d)) if d == LIMIT), "the flush gave {got:?} at {at:?}; it must give Busy({LIMIT:?})");
+    assert_eq!(r.spy.first_read_from(f.id, start + 2 * LIMIT), Some(start + 2 * LIMIT), "the flush did not read the clock one stall limit after the upload end");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
     r.reads_back(&[], 0);
 }
