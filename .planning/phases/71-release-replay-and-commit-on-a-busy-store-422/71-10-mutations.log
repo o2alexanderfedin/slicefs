@@ -31,3 +31,25 @@ assertion `left == right` failed: seed 7110000000000001: a rig fault
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 19.05s
 RESULT X-commit-start-race: red
 # reverted: git diff --quiet -- crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0
+
+# control (not a mutation): crates/slicefs-cli/tests/crash_inproc/fault.rs: a helper write that leaves the hold waits 300 ms of real time before it leaves the hold function (an OS that runs it late); the fix is in place; HEAD 21c02f580fe84025679a379b91bf6337620adbb5; rc=0
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 1.48s
+
+# break: X-helper-untracked crates/slicefs-cli/tests/crash_inproc/commit_retry.rs: the helpers have no clock track (with the same 300 ms late helper of the control); HEAD 21c02f580fe84025679a379b91bf6337620adbb5
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... FAILED
+thread 'commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data' (128428551) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:495:9:
+  left: ["the held writes did not end after the hold (held [\"commit-retry-helper-1\", \"commit-retry-helper-0\"])"]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.57s
+RESULT X-helper-untracked: red
+# reverted: git diff --quiet -- crates/slicefs-cli/tests/crash_inproc/fault.rs crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0
+
+# M25 again at the final rig (HEAD 21c02f580fe84025679a379b91bf6337620adbb5):
+
+# break: M25 crates/slicefs-cli/tests/crash_inproc/commit_retry.rs: the load calls the one-try path (commit_timer::commit_now) in place of commit_retrying
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... FAILED
+thread 'commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data' (128433329) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:497:9:
+seed 7110000000000001: no visit of a second try: the commit made 1 cut(s) and gave Some(Err(("the store is busy: it made no progress for 7 s (no pack upload ended); try the call again", true))) (busy tries 0)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.14s
+RESULT M25: red
+# reverted: git diff --quiet -- crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0
