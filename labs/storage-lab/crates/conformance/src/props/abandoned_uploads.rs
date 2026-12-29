@@ -60,7 +60,11 @@ fn script(s: &dyn Session, calls: usize, _: &mut ()) -> Result<()> {
 /// ended process; the real server remains alive and retains the upload.
 fn crash_inside_real_upload(lab: &Lab, model: CrashModel) -> Check<Option<String>> {
     let world = lab.new_world(model);
-    if world.faults().is_some() || world.blobs().is_none() {
+    if model != CrashModel::AckDurable
+        || world.crash_model(lab_facade::Space::Blob) != CrashModel::AckDurable
+        || world.faults().is_some()
+        || world.blobs().is_none()
+    {
         return Ok(Some("no crash left an upload behind".into()));
     }
     let view = View::of(&world);
