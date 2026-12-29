@@ -342,10 +342,40 @@ fn locked_step_done(r: Result<bool, i32>, notes: &mut Vec<String>, what: &str) -
         Ok(true) => Ok(()),
         Err(e) => Err(e),
         Ok(false) => {
-            debug_assert!(false, "a locked {what} step was dropped");
             notes.push(format!("[{}][FUSE] a locked {what} step was dropped, which must not happen", ts()));
+            debug_assert!(false, "a locked {what} step was dropped");
             Err(libc::EIO)
         }
+    }
+}
+
+#[cfg(test)]
+mod locked_step_tests {
+    use super::locked_step_done;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn a_published_locked_step_is_ok_and_a_store_error_is_passed_on() {
+        let mut notes = Vec::new();
+        assert_eq!(locked_step_done(Ok(true), &mut notes, "stream"), Ok(()));
+        assert_eq!(locked_step_done(Err(libc::ENOSPC), &mut notes, "stream"), Err(libc::ENOSPC));
+        assert!(notes.is_empty(), "no note for a normal result");
+    }
+
+    /// A locked step that returns `Ok(false)` is a bug. It gives EIO with a
+    /// note (a debug build panics at its `debug_assert!` first), and the
+    /// caller never goes on with its loop.
+    #[test]
+    fn a_dropped_locked_step_is_an_error_never_a_retry() {
+        let mut notes = Vec::new();
+        let r = catch_unwind(AssertUnwindSafe(|| locked_step_done(Ok(false), &mut notes, "stream")));
+        if cfg!(debug_assertions) {
+            assert!(r.is_err(), "a debug build panics at the bug");
+        } else {
+            assert_eq!(r.unwrap(), Err(libc::EIO), "a release build gives EIO");
+        }
+        assert_eq!(notes.len(), 1, "one note names the bug");
+        assert!(notes[0].contains("a locked stream step was dropped"), "{notes:?}");
     }
 }
 

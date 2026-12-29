@@ -1,0 +1,122 @@
+# 72-01 Task 3: red runs of the policy tests. Each run has one break of the Task 1 code; the break was undone after the run.
+
+# break: After::decide always returns Unlocked
+# run: cargo test -p slicefs --lib step_policy::
+# exit: 101
+test step_policy::tests::the_default_is_three ... ok
+test step_policy::tests::off_gives_up_at_sixteen ... ok
+test step_policy::tests::after_twenty_is_valid_and_never_gives_up ... FAILED
+test step_policy::tests::after_three_locks_from_the_third_drop ... FAILED
+test step_policy::tests::after_one_locks_at_the_first_drop ... FAILED
+thread 'step_policy::tests::after_twenty_is_valid_and_never_gives_up' (140672629) panicked at crates/slicefs/src/step_policy.rs:106:9:
+assertion `left == right` failed
+  left: Unlocked
+ right: Locked
+thread 'step_policy::tests::after_three_locks_from_the_third_drop' (140672628) panicked at crates/slicefs/src/step_policy.rs:89:13:
+assertion `left == right` failed: n=3
+  left: Unlocked
+ right: Locked
+thread 'step_policy::tests::after_one_locks_at_the_first_drop' (140672627) panicked at crates/slicefs/src/step_policy.rs:96:9:
+assertion `left == right` failed
+  left: Unlocked
+ right: Locked
+test result: FAILED. 2 passed; 3 failed; 0 ignored; 0 measured; 862 filtered out; finished in 0.00s
+# restored, tree under crates/ clean: True
+
+# break: Off::decide never gives up
+# run: cargo test -p slicefs --lib step_policy::
+# exit: 101
+test step_policy::tests::after_twenty_is_valid_and_never_gives_up ... ok
+test step_policy::tests::the_default_is_three ... ok
+test step_policy::tests::after_one_locks_at_the_first_drop ... ok
+test step_policy::tests::after_three_locks_from_the_third_drop ... ok
+test step_policy::tests::off_gives_up_at_sixteen ... FAILED
+thread 'step_policy::tests::off_gives_up_at_sixteen' (140675464) panicked at crates/slicefs/src/step_policy.rs:78:13:
+assertion `left == right` failed: n=16
+  left: Unlocked
+ right: GiveUp
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 862 filtered out; finished in 0.00s
+# restored, tree under crates/ clean: True
+
+# break: set_step_policy ignores the policy it is given (the injected policy is not used)
+# run: cargo test -p slicefs-cli --test step_fallback policy_
+# exit: 101
+test policy_always_locked_runs_the_in_order_step_locked ... FAILED
+test policy_counting_fake_is_asked_and_its_decision_is_used ... FAILED
+test policy_off_in_order_drop_16_gives_eio ... FAILED
+test policy_fallback_is_per_call ... ok
+thread 'policy_always_locked_runs_the_in_order_step_locked' (140677903) panicked at crates/slicefs-cli/tests/step_fallback.rs:248:5:
+assertion `left == right` failed: one fallback step, no dropped step, no step_tries
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 0 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 1 }
+thread 'policy_counting_fake_is_asked_and_its_decision_is_used' (140677904) panicked at crates/slicefs-cli/tests/step_fallback.rs:215:5:
+thread 'policy_off_in_order_drop_16_gives_eio' (140677906) panicked at crates/slicefs-cli/tests/step_fallback.rs:274:5:
+assertion `left == right` failed
+  left: Ok(16384)
+ right: Err(5)
+test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.66s
+# restored, tree under crates/ clean: True
+
+# break: locked_step_done goes on with Ok(()) for a dropped locked step (no EIO, no panic)
+# run: cargo test -p slicefs --lib locked_step_tests
+# exit: 101
+test filesystem::locked_step_tests::a_published_locked_step_is_ok_and_a_store_error_is_passed_on ... ok
+test filesystem::locked_step_tests::a_dropped_locked_step_is_an_error_never_a_retry ... FAILED
+thread 'filesystem::locked_step_tests::a_dropped_locked_step_is_an_error_never_a_retry' (140679843) panicked at crates/slicefs/src/filesystem.rs:372:13:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 865 filtered out; finished in 0.00s
+# restored, tree under crates/ clean: True
+
+# break: After::decide always returns Locked (a sticky pessimistic mode: no optimistic step, no call starts optimistic)
+# run: cargo test -p slicefs-cli --test step_fallback policy_fallback_is_per_call
+# exit: 101
+test policy_fallback_is_per_call ... FAILED
+thread 'policy_fallback_is_per_call' (140685999) panicked at crates/slicefs-cli/tests/step_fallback.rs:183:5:
+assertion `left == right` failed: 3 dropped steps, then one fallback
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 2 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 3, step_fallbacks: 2 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.22s
+# restored, tree under crates/ clean: True
+
+# break: the default policy of with_stall_limit is Off (not After(3))
+# run: cargo test -p slicefs-cli --test lock_free_io sixteen_dropped_stream_steps_fall_back_by_default
+# exit: 101
+test sixteen_dropped_stream_steps_fall_back_by_default ... FAILED
+thread 'sixteen_dropped_stream_steps_fall_back_by_default' (140825273) panicked at crates/slicefs-cli/tests/lock_free_io.rs:747:5:
+assertion `left == right` failed: the write goes in
+  left: Err(5)
+ right: Ok(16384)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 32 filtered out; finished in 0.36s
+# restored, tree under crates/ clean: True
+
+# break: set_step_policy ignores the policy it is given (the default After(3) stays, so `off` does not give EIO)
+# run: cargo test -p slicefs-cli --test lock_free_io sixteen_dropped_stream_steps_give_eio
+# exit: 101
+test sixteen_dropped_stream_steps_give_eio ... FAILED
+thread 'sixteen_dropped_stream_steps_give_eio' (140827026) panicked at crates/slicefs-cli/tests/lock_free_io.rs:716:5:
+assertion `left == right` failed
+  left: Ok(16384)
+ right: Err(5)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 32 filtered out; finished in 0.38s
+# restored, tree under crates/ clean: True
+
+# break: STEP_FALLBACK_AFTER_DEFAULT is 4
+# run: cargo test -p slicefs --lib step_policy::tests::the_default_is_three
+# exit: 101
+test step_policy::tests::the_default_is_three ... FAILED
+thread 'step_policy::tests::the_default_is_three' (140835679) panicked at crates/slicefs/src/step_policy.rs:112:9:
+assertion `left == right` failed
+  left: 4
+ right: 3
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 866 filtered out; finished in 0.00s
+# restored, tree under crates/ clean: True
+
+# break: locked_step_done gives EIO for every store error (it drops the errno)
+# run: cargo test -p slicefs --lib locked_step_tests::a_published_locked_step_is_ok_and_a_store_error_is_passed_on
+# exit: 101
+test filesystem::locked_step_tests::a_published_locked_step_is_ok_and_a_store_error_is_passed_on ... FAILED
+thread 'filesystem::locked_step_tests::a_published_locked_step_is_ok_and_a_store_error_is_passed_on' (140838370) panicked at crates/slicefs/src/filesystem.rs:361:9:
+assertion `left == right` failed
+  left: Err(5)
+ right: Err(28)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 866 filtered out; finished in 0.00s
+# restored, tree under crates/ clean: True

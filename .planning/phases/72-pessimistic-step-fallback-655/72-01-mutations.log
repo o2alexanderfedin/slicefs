@@ -6,7 +6,9 @@ restored with git checkout. "RESULT Mn: red" is written only when the build
 worked, exactly one test ran, that test is FAILED with a panic, and the exit
 is not 0.
 Harness: a script in the session scratchpad (not in the repo).
-Base: d04e3fe45b5de6dc1609836acc1734a1e12877fb
+Note: "clean" means no unstaged change under crates/ (`git diff --quiet -- crates/`). M19 ran with the Task 2 test staged and its
+commit not yet made (the commit is aab4bb3d, the next one after the base); the nine mutations of Task 3 (M1, M2, M3, M8-M11, M18, M20) ran with the Task 3 tests staged, before the Task 3 commit.
+Base (HEAD when M19 ran): d04e3fe45b5de6dc1609836acc1734a1e12877fb
 
 ## M19: the locked fallback step holds the `readers` lock (every read of any file takes it, rank Short, legal after Cell) across its I/O -> patient_wait_tests::step_fallback_spike_b_a_parked_locked_step_blocks_only_its_own_file (-p slicefs --lib)
 
@@ -82,4 +84,468 @@ error: test failed, to rerun pass `-p slicefs --lib`
 ```
 
 RESULT M19: red
+tree under crates/ clean after restore: True
+
+## M1: After::decide uses `>` for `>=` -> sites_a_in_order_drop_16 (-p slicefs-cli --test step_fallback)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/step_policy.rs b/crates/slicefs/src/step_policy.rs
+index 478729e3..57da7cb3 100644
+--- a/crates/slicefs/src/step_policy.rs
++++ b/crates/slicefs/src/step_policy.rs
+@@ -61,7 +61,7 @@ pub struct After(pub u32);
+ 
+ impl StepPolicy for After {
+     fn decide(&self, dropped: usize) -> StepDecision {
+-        if dropped >= self.0 as usize { StepDecision::Locked } else { StepDecision::Unlocked }
++        if dropped > self.0 as usize { StepDecision::Locked } else { StepDecision::Unlocked }
+     }
+ }
+ 
+```
+
+$ cargo test -p slicefs-cli --test step_fallback -- --exact sites_a_in_order_drop_16
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 20.82s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+
+running 1 test
+test sites_a_in_order_drop_16 ... FAILED
+
+failures:
+
+---- sites_a_in_order_drop_16 stdout ----
+
+thread 'sites_a_in_order_drop_16' (140688034) panicked at crates/slicefs-cli/tests/step_fallback.rs:89:5:
+assertion `left == right` failed: 3 steps_dropped, 1 step_fallbacks, and no step_tries (no EIO exit)
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 4, step_fallbacks: 1 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 3, step_fallbacks: 1 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sites_a_in_order_drop_16
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.37s
+
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+```
+
+RESULT M1: red
+tree under crates/ clean after restore: True
+
+## M2: the Locked decision is ignored by the in-order arm (the step runs unlocked) -> sites_a_in_order_drop_16 (-p slicefs-cli --test step_fallback)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 02ed1026..e6a83858 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -4358,7 +4358,7 @@ impl SliceFsFilesystem {
+ 
+             if fresh && offset == next && !overlaps_pending {
+                 // In order: push, then the pending writes that now line up.
+-                if decision == StepDecision::Locked {
++                if false && decision == StepDecision::Locked {
+                     // The policy asks for the fallback (#655, D-01): this
+                     // step runs with the cell locked, takes no token and
+                     // cannot be dropped. A stream writer waited for the
+```
+
+$ cargo test -p slicefs-cli --test step_fallback -- --exact sites_a_in_order_drop_16
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 21.32s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+
+running 1 test
+test sites_a_in_order_drop_16 ... FAILED
+
+failures:
+
+---- sites_a_in_order_drop_16 stdout ----
+[23:32:11.606][FUSE] write: fh=1 ino=2: 16 steps in a row were dropped
+
+thread 'sites_a_in_order_drop_16' (140689577) panicked at crates/slicefs-cli/tests/step_fallback.rs:87:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(16384)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sites_a_in_order_drop_16
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.33s
+
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+```
+
+RESULT M2: red
+tree under crates/ clean after restore: True
+
+## M3: Off::decide returns Locked at 3 drops (Off mapped to After(3)) -> policy_off_in_order_drop_16_gives_eio (-p slicefs-cli --test step_fallback)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/step_policy.rs b/crates/slicefs/src/step_policy.rs
+index 478729e3..f9b01818 100644
+--- a/crates/slicefs/src/step_policy.rs
++++ b/crates/slicefs/src/step_policy.rs
+@@ -49,7 +49,7 @@ pub struct Off;
+ 
+ impl StepPolicy for Off {
+     fn decide(&self, dropped: usize) -> StepDecision {
+-        if dropped >= STEP_TRIES { StepDecision::GiveUp } else { StepDecision::Unlocked }
++        if dropped >= STEP_TRIES { StepDecision::GiveUp } else if dropped >= 3 { StepDecision::Locked } else { StepDecision::Unlocked }
+     }
+ }
+ 
+```
+
+$ cargo test -p slicefs-cli --test step_fallback -- --exact policy_off_in_order_drop_16_gives_eio
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 17.65s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+
+running 1 test
+test policy_off_in_order_drop_16_gives_eio ... FAILED
+
+failures:
+
+---- policy_off_in_order_drop_16_gives_eio stdout ----
+
+thread 'policy_off_in_order_drop_16_gives_eio' (140690945) panicked at crates/slicefs-cli/tests/step_fallback.rs:274:5:
+assertion `left == right` failed
+  left: Ok(16384)
+ right: Err(5)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    policy_off_in_order_drop_16_gives_eio
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.23s
+
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+```
+
+RESULT M3: red
+tree under crates/ clean after restore: True
+
+## M8: Tries::dropped does not count steps_dropped -> sites_a_in_order_drop_17 (-p slicefs-cli --test step_fallback)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 02ed1026..1609a263 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -296,7 +296,6 @@ impl<'a> Tries<'a> {
+ 
+     /// An unlocked step was dropped.
+     fn dropped(&mut self) {
+-        self.counters.steps_dropped.fetch_add(1, Ordering::Relaxed);
+         self.in_a_row += 1;
+     }
+ 
+```
+
+$ cargo test -p slicefs-cli --test step_fallback -- --exact sites_a_in_order_drop_17
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.66s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+
+running 1 test
+test sites_a_in_order_drop_17 ... FAILED
+
+failures:
+
+---- sites_a_in_order_drop_17 stdout ----
+
+thread 'sites_a_in_order_drop_17' (140692089) panicked at crates/slicefs-cli/tests/step_fallback.rs:89:5:
+assertion `left == right` failed: 3 steps_dropped, 1 step_fallbacks, and no step_tries (no EIO exit)
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 1 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 3, step_fallbacks: 1 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sites_a_in_order_drop_17
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.35s
+
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+```
+
+RESULT M8: red
+tree under crates/ clean after restore: True
+
+## M9: Tries::fell_back does not count step_fallbacks -> sites_a_in_order_drop_1000 (-p slicefs-cli --test step_fallback)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 02ed1026..c7c7bf68 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -307,7 +307,6 @@ impl<'a> Tries<'a> {
+ 
+     /// A locked fallback step is about to run.
+     fn fell_back(&self) {
+-        self.counters.step_fallbacks.fetch_add(1, Ordering::Relaxed);
+     }
+ 
+     /// The call ends with EIO because of its dropped steps.
+```
+
+$ cargo test -p slicefs-cli --test step_fallback -- --exact sites_a_in_order_drop_1000
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 20.51s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+
+running 1 test
+test sites_a_in_order_drop_1000 ... FAILED
+
+failures:
+
+---- sites_a_in_order_drop_1000 stdout ----
+
+thread 'sites_a_in_order_drop_1000' (140695598) panicked at crates/slicefs-cli/tests/step_fallback.rs:89:5:
+assertion `left == right` failed: 3 steps_dropped, 1 step_fallbacks, and no step_tries (no EIO exit)
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 3, step_fallbacks: 0 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 3, step_fallbacks: 1 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sites_a_in_order_drop_1000
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.53s
+
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+```
+
+RESULT M9: red
+tree under crates/ clean after restore: True
+
+## M10: the locked path counts step_tries -> sites_a_in_order_drop_16 (-p slicefs-cli --test step_fallback)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 02ed1026..bd7e9e43 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -4368,6 +4368,7 @@ impl SliceFsFilesystem {
+                         continue;
+                     }
+                     tries.fell_back();
++                    tries.gave_up();
+                     let r = self.stream_step_fallback(&mut g, next, data, None);
+                     locked_step_done(r, &mut g.notes, "stream")?;
+                 } else if !self.stream_step(&mut g, next, data, None)? {
+```
+
+$ cargo test -p slicefs-cli --test step_fallback -- --exact sites_a_in_order_drop_16
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 21.30s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+
+running 1 test
+test sites_a_in_order_drop_16 ... FAILED
+
+failures:
+
+---- sites_a_in_order_drop_16 stdout ----
+
+thread 'sites_a_in_order_drop_16' (140699959) panicked at crates/slicefs-cli/tests/step_fallback.rs:89:5:
+assertion `left == right` failed: 3 steps_dropped, 1 step_fallbacks, and no step_tries (no EIO exit)
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 1, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 3, step_fallbacks: 1 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 3, step_fallbacks: 1 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sites_a_in_order_drop_16
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.27s
+
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+```
+
+RESULT M10: red
+tree under crates/ clean after restore: True
+
+## M11: the locked stream step consults forced_drop -> sites_a_in_order_drop_1000 (-p slicefs-cli --test step_fallback)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 02ed1026..f7753868 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -3455,7 +3455,7 @@ impl SliceFsFilesystem {
+             eprintln!("[{}][FUSE] stream: content store error: {e}", ts());
+             return Err(libc::EIO);
+         }
+-        if g.retired || (mode == StepMode::Unlocked && self.forced_drop(g.no_drop_hook)) {
++        if g.retired || (mode != StepMode::Settle && self.forced_drop(g.no_drop_hook)) {
+             return Ok(false);
+         }
+         let s = &mut g.file;
+```
+
+$ cargo test -p slicefs-cli --test step_fallback -- --exact sites_a_in_order_drop_1000
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.75s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+
+running 1 test
+test sites_a_in_order_drop_1000 ... FAILED
+
+failures:
+
+---- sites_a_in_order_drop_1000 stdout ----
+
+thread 'sites_a_in_order_drop_1000' (140709752) panicked at crates/slicefs/src/filesystem.rs:346:13:
+a locked stream step was dropped
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+[23:34:00.165][FUSE] a locked stream step was dropped, which must not happen
+
+
+failures:
+    sites_a_in_order_drop_1000
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.22s
+
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+```
+
+RESULT M11: red
+tree under crates/ clean after restore: True
+
+## M18: the helper for a locked Ok(false) returns Ok(()) (the caller goes on as if published) instead of giving EIO -> filesystem::locked_step_tests::a_dropped_locked_step_is_an_error_never_a_retry (-p slicefs --lib)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 02ed1026..9dfd2ff8 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -343,8 +343,7 @@ fn locked_step_done(r: Result<bool, i32>, notes: &mut Vec<String>, what: &str) -
+         Err(e) => Err(e),
+         Ok(false) => {
+             notes.push(format!("[{}][FUSE] a locked {what} step was dropped, which must not happen", ts()));
+-            debug_assert!(false, "a locked {what} step was dropped");
+-            Err(libc::EIO)
++            Ok(())
+         }
+     }
+ }
+```
+
+$ cargo test -p slicefs --lib -- --exact filesystem::locked_step_tests::a_dropped_locked_step_is_an_error_never_a_retry
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.41s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 1 test
+test filesystem::locked_step_tests::a_dropped_locked_step_is_an_error_never_a_retry ... FAILED
+
+failures:
+
+---- filesystem::locked_step_tests::a_dropped_locked_step_is_an_error_never_a_retry stdout ----
+
+thread 'filesystem::locked_step_tests::a_dropped_locked_step_is_an_error_never_a_retry' (140710020) panicked at crates/slicefs/src/filesystem.rs:372:13:
+a debug build panics at the bug
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    filesystem::locked_step_tests::a_dropped_locked_step_is_an_error_never_a_retry
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 866 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+
+RESULT M18: red
+tree under crates/ clean after restore: True
+
+## M20: Tries starts each call with the count at K = 3 (a sticky pessimistic mode) -> policy_fallback_is_per_call (-p slicefs-cli --test step_fallback)
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 02ed1026..152d4d9b 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -286,7 +286,7 @@ struct Tries<'a> {
+ 
+ impl<'a> Tries<'a> {
+     fn new(policy: &'a dyn StepPolicy, counters: &'a storage_engine::BusyCounters) -> Self {
+-        Tries { policy, counters, in_a_row: 0 }
++        Tries { policy, counters, in_a_row: 3 }
+     }
+ 
+     /// What the policy says about the next step, for the drops in a row now.
+```
+
+$ cargo test -p slicefs-cli --test step_fallback -- --exact policy_fallback_is_per_call
+exit: 101
+
+```
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 20.72s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+
+running 1 test
+test policy_fallback_is_per_call ... FAILED
+
+failures:
+
+---- policy_fallback_is_per_call stdout ----
+
+thread 'policy_fallback_is_per_call' (140711930) panicked at crates/slicefs-cli/tests/step_fallback.rs:183:5:
+assertion `left == right` failed: 3 dropped steps, then one fallback
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 2 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 3, step_fallbacks: 2 }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    policy_fallback_is_per_call
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.24s
+
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+```
+
+RESULT M20: red
 tree under crates/ clean after restore: True
