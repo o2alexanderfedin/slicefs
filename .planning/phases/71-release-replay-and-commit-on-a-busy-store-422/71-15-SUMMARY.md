@@ -45,33 +45,34 @@ metrics:
 actuals:
   tokens: 28842    # chars/4 of the crates and docs diff (187308 with the logs and the planning files)
   tasks: 9
-  commits: 12      # git rev-list --count b1196de5..219e77dc; the summary commit adds one
-plan_head_before: b1196de5bc646749f912272e53ec06fe32f820e6
-plan_head_after: 219e77dc0e33ffa7ee05924b5b0e582d0277dd79
+  commits: 14      # git rev-list --count 9bac5b94..HEAD after the last rebase, with this summary fix; measured before the rebase: 12 up to the coverage head
+plan_head_before: 9bac5b9444e1aae7494f08eca49ef1caf765c841
+plan_head_after: bb06c08b41d9b256a9aa635675ee6796ce91822a    # the summary commit; one later commit fixes the hashes of this summary
 ---
 
 # Phase 71 Plan 15: review fixes, verification gaps and the gate again
 
 **The two critical findings and the three warnings of the review are fixed, each with a red test first and a mutation that turns it red again (X1-X13, 13 of 13 red). WR-01 found a real livelock: a `root commit` cut never got a slot while writers filled the slots again, so D-15 changes. WR-03 found that `seed` and `import` lost the busy type (exit 1, not 75). A DI hook closes the verification gap: a busy replay at `mount::start` fails with the typed busy error and keeps the log.**
 
-## Commits (after the rebase onto develop `dd8aba51`)
+## Commits (after the last rebase, onto develop `6bec6f9e`)
 
 | Commit | What |
 |--------|------|
-| `da3fea26` | the plan |
-| `7e03015a` | CR-01: a busy head write gives `MetaError::Busy` |
-| `1c32feb9` | CR-02: a release behind a parked release stays parked |
-| `2eafae97` | `App::recovery_hook`; WR-02 close after an offline replay; the start test (gap) |
-| `86cba441` | WR-02, WR-03: seed and import keep the busy type; command-level tests |
-| `d5a6d18a` | item 7: guard of the flush stall start |
-| `0804a47f` | WR-01: the cut hand-back doubles after each busy try; IN-06 and D-15 docs |
-| `19c55e3f` | IN-01, IN-02 |
-| `39227b08` | the mutation log |
-| `ce4c1620` | a clippy lint in a test doc (found by the gate) |
-| `86793ce4` | the suite and gate logs |
-| `219e77dc` | the Linux log (the coverage head) |
+| `405f6300` | the plan |
+| `3e53d476` | CR-01: a busy head write gives `MetaError::Busy` |
+| `3e3929da` | CR-02: a release behind a parked release stays parked |
+| `445373d3` | `App::recovery_hook`; WR-02 close after an offline replay; the start test (gap) |
+| `9f143f8d` | WR-02, WR-03: seed and import keep the busy type; command-level tests |
+| `6a1b46eb` | item 7: guard of the flush stall start |
+| `23656594` | WR-01: the cut hand-back doubles after each busy try; IN-06 and D-15 docs |
+| `1992d0a5` | IN-01, IN-02 |
+| `c4e4a4ca` | the mutation log |
+| `6910732d` | a clippy lint in a test doc (found by the gate) |
+| `e3794160` | the suite and gate logs |
+| `d359d6c2` | the Linux log |
+| `bb06c08b` | this summary |
 
-The branch was rebased two times in this plan: develop moved from `593aacc9` to `806e0ad4` and then to `dd8aba51` (only `docs/research` and benchmark data). After the second rebase `git diff eedd1722 HEAD -- crates scripts Cargo.toml Cargo.lock` is empty, so the suites and the fast gates of `eedd1722` hold for the crates of HEAD.
+The branch was rebased three times in this plan: develop moved from `593aacc9` to `806e0ad4`, to `dd8aba51` and to `6bec6f9e` (each time only `docs/research` and benchmark data). The gates ran on the heads of the second rebase: suites and fast gates on `eedd1722`, Linux on `86793ce4`, coverage on `219e77dc`. These heads have the same `crates`, `scripts`, `Cargo.*` and user and design docs as HEAD (`git diff` of these paths is empty after each rebase), so their results hold for HEAD. The hashes in the gate table are the tested heads, from before the last rebase.
 
 ## Fixes, red evidence and mutations
 
@@ -109,9 +110,9 @@ Notes:
 
 | Gate | Head | Result |
 |------|------|--------|
-| holds origin/develop | `86793ce4`, `219e77dc` | develop `dd8aba51` is an ancestor (checked after each rebase and before coverage) |
+| holds origin/develop | HEAD | develop `6bec6f9e` is an ancestor (checked after each rebase and before coverage) |
 | D-28 merge `28afd524` and its 39 tests | `eedd1722` | ancestor; 39 passed, 0 failed |
-| clippy (`scripts/safety/clippy.sh`, 1.100.0, `-D warnings`, reason rule) | `eedd1722` | `CLIPPY result=ok`, `UNSAFE files=38 tokens=184 result=ok`. The first run (on `05767bd5`) found one lint in a test doc; fixed in `ce4c1620` |
+| clippy (`scripts/safety/clippy.sh`, 1.100.0, `-D warnings`, reason rule) | `eedd1722` | `CLIPPY result=ok`, `UNSAFE files=38 tokens=184 result=ok`. The first run (on `05767bd5`) found one lint in a test doc; fixed in `6910732d` |
 | `cargo check --workspace --all-targets` | `eedd1722` | exit 0 |
 | loom (`scripts/safety/model.sh`) | `eedd1722` | `MODEL ok`: chunk-store 1, slicefs 15 (with the new `loom_close_runs_an_endless_item_behind_an_endless_head`) |
 | time-inventory `--gate` | `eedd1722` | exit 0, `unclassified=0` |
@@ -137,7 +138,7 @@ Logs: `71-15-gates.log`, `71-15-suites.log`, `71-15-linux.log`, `71-15-coverage.
 3. **[Rule 3] Two test seams (DI, default none):** `App::recovery_hook` (item 6 and the close of WR-02) and `SeedHooks::on_store` (seed and import). Both are `doc(hidden)` / test seams; `SeedHooks` is already the struct of the seed test seams.
 4. **No command-level busy test for `store create`** (see the notes): a held disk blocks its own upload in the backend write; it has no slot wait to end busy.
 5. **IN-03, IN-04, IN-05 not done** (see the table).
-6. **Two rebases** during the plan (develop moved two times, docs and benchmark data only). The commit hashes of the earlier plans changed again.
+6. **Three rebases** during the plan (develop moved three times, docs and benchmark data only). The commit hashes of the earlier plans changed again.
 7. **ROADMAP.md, REQUIREMENTS.md and STATE.md are not changed**, as the task says.
 
 ## Flakes and issues
@@ -153,5 +154,5 @@ Logs: `71-15-gates.log`, `71-15-suites.log`, `71-15-linux.log`, `71-15-coverage.
 ## Self-Check: PASSED
 
 - The logs `71-15-gates.log`, `71-15-suites.log`, `71-15-linux.log`, `71-15-coverage.log`, `71-15-mutations.log` and `71-15-red-{cr01,cr02,wr01,wr02-close,wr03}.log` exist and have no home or tmp paths and no e-mail address (grep).
-- Commits `7e03015a`, `1c32feb9`, `2eafae97`, `86cba441`, `d5a6d18a`, `0804a47f`, `19c55e3f`, `ce4c1620` are ancestors of HEAD.
+- Commits `3e53d476`, `3e3929da`, `445373d3`, `9f143f8d`, `6a1b46eb`, `23656594`, `1992d0a5`, `6910732d` are ancestors of HEAD.
 - No mutation is left in the tree (`git status --porcelain -- crates` is empty).
