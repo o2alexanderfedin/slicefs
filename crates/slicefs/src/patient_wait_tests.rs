@@ -5373,6 +5373,9 @@ struct Refill {
     holds: Arc<Mutex<Vec<Duration>>>,
     /// The helpers of the last arm, until the thread frees them.
     slot: HelperSlot,
+    /// The made cuts that still had a slot reservation at the gate release
+    /// (a made cut releases it, plan 71-16).
+    kept_after_cut: Arc<AtomicUsize>,
     /// Set by the test: the thread ends.
     done: Arc<AtomicBool>,
     /// Set by the thread before its track ends.
@@ -5392,12 +5395,16 @@ fn refill_at_every_cut(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> Refill {
     let slot: HelperSlot = Arc::new(Mutex::new(None));
     let arms = Arc::new(AtomicUsize::new(0));
     let holds = Arc::new(Mutex::new(Vec::new()));
-    let (h_slot, slow, weak, a, kept) = (Arc::clone(&slot), Arc::clone(&m.slow), Arc::downgrade(fs), Arc::clone(&arms), Arc::clone(&holds));
+    let kept_after_cut = Arc::new(AtomicUsize::new(0));
+    let (h_slot, slow, weak, a, kept, after) = (Arc::clone(&slot), Arc::clone(&m.slow), Arc::downgrade(fs), Arc::clone(&arms), Arc::clone(&holds), Arc::clone(&kept_after_cut));
     fs.test_set_pause_hook(Some(Arc::new(move |p| {
+        let Some(fs) = weak.upgrade() else { return };
+        if p == crate::filesystem::Pause::CommitGateReleased && fs.content().slot_reserved(false) {
+            after.fetch_add(1, Ordering::SeqCst);
+        }
         if p != crate::filesystem::Pause::CommitGateWait {
             return;
         }
-        let Some(fs) = weak.upgrade() else { return };
         let n = a.load(Ordering::SeqCst);
         if n > 0 {
             kept.lock().unwrap().push(fs.test_last_gate_hold());
@@ -5434,14 +5441,15 @@ fn refill_at_every_cut(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> Refill {
         })
         .unwrap();
     rt::within(&ready).expect("the thread that frees the helpers is tracked");
-    Refill { arms, holds, slot, done, ended, h }
+    Refill { arms, holds, slot, kept_after_cut, done, ended, h }
 }
 
 impl Refill {
     /// End the thread (the clock moves until it ends its track) and free
-    /// the helpers that are left. It gives the busy cuts and the gate hold
-    /// of each try (the last one from `fs`).
-    fn end(self, m: &SlowMount, fs: &SliceFsFilesystem) -> (usize, Vec<Duration>) {
+    /// the helpers that are left. It gives the busy cuts, the gate hold of
+    /// each try (the last one from `fs`), and the made cuts that kept a
+    /// reservation.
+    fn end(self, m: &SlowMount, fs: &SliceFsFilesystem) -> (usize, Vec<Duration>, usize) {
         let mut holds = self.holds.lock().unwrap().clone();
         holds.push(fs.test_last_gate_hold());
         self.done.store(true, Ordering::SeqCst);
@@ -5453,7 +5461,7 @@ impl Refill {
         if let Some(mut helpers) = left {
             helpers.free();
         }
-        (self.arms.load(Ordering::SeqCst), holds)
+        (self.arms.load(Ordering::SeqCst), holds, self.kept_after_cut.load(Ordering::SeqCst))
     }
 }
 
@@ -5479,7 +5487,7 @@ fn root_commit_on_the_cut_thread(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, lim
 /// never gets a slot: the commit would try again while the store makes
 /// progress, with the head lock held. With the reservation (plan 71-16),
 /// the first busy cut keeps the next free slot for the commit: the second
-/// try gets it. No try holds the gate for a wait (each hold is below
+/// try gets it, and the made cut releases it. No try holds the gate for a wait (each hold is below
 /// `PAUSE_MIN` on the clock; the doubled hand-back of 71-15 held it for up
 /// to 10 s). Then a timer commit works (the head lock is free), and a new
 /// mount reads the file back.
@@ -5494,7 +5502,7 @@ fn wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_pr
     let refill = refill_at_every_cut(&m, &fs);
     let reply = root_commit_on_the_cut_thread(&m, &fs, 8 * LIMIT);
     fs.test_set_pause_hook(None);
-    let (arms, holds) = refill.end(&m, &fs);
+    let (arms, holds, kept_after_cut) = refill.end(&m, &fs);
     let timed = m.manual.drive(STEP, LIMIT, || crate::commit_timer::timed_commit(&fs, &fs.commit_gate()));
     let released = fs.test_release(ino, fh);
     drop(fs);
@@ -5503,6 +5511,7 @@ fn wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_pr
     assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?} after {arms} busy cuts");
     assert!(holds.iter().all(|h| *h < PAUSE_MIN), "a try held the exclusive gate for a wait (holds of the tries: {holds:?}): the cut must not wait for a slot under the gate");
     assert_eq!(arms, 2, "the root commit needed {arms} tries with full slots at each cut (holds {holds:?}): the second try must get the slot that the first busy cut reserved");
+    assert_eq!(kept_after_cut, 0, "a made cut kept its slot reservation: the finish must keep no slot from the writers");
     assert!(matches!(timed, Ok(Some(_))), "a timer commit after the root commit: {timed:?}");
     assert_eq!(released, Ok(()), "the release");
     assert!(committed, "the unmount commits");
