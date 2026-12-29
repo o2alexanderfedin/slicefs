@@ -27,7 +27,10 @@
 //! blocking busy retry ([`commit_retrying`], D-14): a busy try is followed by
 //! a new whole commit after a pause with no gate held, while the store makes
 //! progress. Its cut hands back at once when the upload slots are full
-//! (D-15), so requests do not wait behind a slot wait of the cut.
+//! (D-15), so requests do not wait behind a slot wait of the cut. After a
+//! busy cut, the retry keeps the next free upload slot for its next cut
+//! (`storage_engine::SlotReservation`, plan 71-16): writers that fill the
+//! slots again cannot keep the cut busy while the store makes progress.
 
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
@@ -71,7 +74,7 @@ pub struct CommitTimes {
 /// can take the gate before the woken writer runs (issue #332).
 pub fn timed_commit(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<Option<CommitTimes>, MetaError> {
     let head = fs.hold_head();
-    Ok(commit(fs, gate, None, &head, None)?.map(|(t, _)| t))
+    Ok(commit(fs, gate, None, &head, None, None)?.map(|(t, _)| t))
 }
 
 /// The commit of `root commit` on a mounted store (ROOT-06): the commit of
@@ -89,7 +92,7 @@ pub fn commit_now(
     message: Option<String>,
     head: &MutexGuard<'_, ()>,
 ) -> Result<Option<CommitOutcome>, MetaError> {
-    Ok(commit(fs, gate, message, head, None)?.map(|(_, o)| o))
+    Ok(commit(fs, gate, message, head, None, None)?.map(|(_, o)| o))
 }
 
 /// [`commit_now`] on the blocking busy retry (D-14, REL-03): `root commit`
@@ -101,14 +104,16 @@ pub fn commit_now(
 /// retry goes on while the store makes progress
 /// ([`crate::handlers::retry_busy_with`]); `opts` gives its options, and
 /// busy is always the type of the result (`busy_by_result`), not the busy
-/// mark of the thread. `hand_back` is the hand-back of the cut of the first
-/// try (D-15). After each busy try the hand-back of the next cut doubles,
-/// from `PAUSE_MIN` up to `SLOT_YIELD` ([`next_cut_hand_back`]; review
-/// WR-01): with writers that fill both upload slots again before each cut,
-/// a cut that hands back at once never gets a slot while the store makes
-/// progress, so the retry would never end, with the head lock held. A
-/// give-up gives the error of [`retried_result`]. The caller holds the head
-/// lock `head`; `opts.allow_ranks` must allow it in a pause.
+/// mark of the thread. `hand_back` is the hand-back of the cut of each try
+/// (D-15). The retry has one slot reservation
+/// (`storage_engine::SlotReservation`, plan 71-16, review WR-01): a cut that
+/// hands back registers it, so the next upload slot that frees stays free
+/// for the next try, and writers that fill the slots again before each cut
+/// cannot keep the commit busy while the store makes progress. A made cut
+/// releases it, and the drop at the return ends it on every path (success,
+/// give-up, stop, error). A give-up gives the error of [`retried_result`].
+/// The caller holds the head lock `head`; `opts.allow_ranks` must allow it in
+/// a pause.
 pub fn commit_retrying(
     fs: &SliceFsFilesystem,
     gate: &RwLock<()>,
@@ -117,23 +122,8 @@ pub fn commit_retrying(
     hand_back: Option<Duration>,
     opts: RetryOpts,
 ) -> Result<Option<CommitOutcome>, MetaError> {
-    let mut cut = hand_back;
-    retried_unit(fs, "commit", opts, || {
-        let r = commit(fs, gate, message.clone(), head, cut);
-        if is_busy(&r) {
-            cut = cut.map(next_cut_hand_back);
-        }
-        r.map(|o| o.map(|(_, o)| o))
-    })
-}
-
-/// The hand-back of the cut of the next try of [`commit_retrying`] after a
-/// busy try with the hand-back `h`: two times `h`, at least `PAUSE_MIN` and
-/// at most `SLOT_YIELD` (the hand-back of a request). A cut that waits
-/// under the exclusive gate holds the writers back, so they cannot fill the
-/// slots again, and the first upload that ends gives the cut its slot.
-pub(crate) fn next_cut_hand_back(h: Duration) -> Duration {
-    h.saturating_mul(2).clamp(crate::retry::PAUSE_MIN, crate::retry::SLOT_YIELD)
+    let reserve = storage_engine::SlotReservation::new();
+    retried_unit(fs, "commit", opts, || commit(fs, gate, message.clone(), head, hand_back, Some(&reserve)).map(|o| o.map(|(_, o)| o)))
 }
 
 /// One commit unit on the blocking busy retry (D-14): `unit` makes one try,
@@ -189,12 +179,16 @@ fn busy_source<T>(last: Result<T, MetaError>) -> Option<std::io::Error> {
 /// commit runs after the final commit. `_head` is the head lock, which the
 /// caller holds. `hand_back` is the hand-back scope of the cut (D-15; `None`:
 /// no scope, the cut waits for a slot by the stall rule, Phase 70).
+/// `reserve` is the slot reservation of a retry ([`commit_retrying`]): the
+/// pre-gate sync and the cut run in its owner scope (the pause hook between
+/// them does not), and a made cut releases it.
 fn commit(
     fs: &SliceFsFilesystem,
     gate: &RwLock<()>,
     message: Option<String>,
     _head: &MutexGuard<'_, ()>,
     hand_back: Option<Duration>,
+    reserve: Option<&storage_engine::SlotReservation>,
 ) -> Result<Option<(CommitTimes, CommitOutcome)>, MetaError> {
     if fs.is_shut_down() {
         return Ok(None);
@@ -208,8 +202,14 @@ fn commit(
     // the store ended for the stall limit) ends the commit here, before
     // the gate, with `MetaError::Busy` (research P4): with the slots full,
     // the cut would meet the same busy store under the gate. Another error
-    // is seen again by that sync, which fails the commit.
-    if let Err(e) = fs.content().sync()
+    // is seen again by that sync, which fails the commit. The owner of a
+    // reservation may use its kept slot here: with one slot, a sync that
+    // could not would wait for its own reservation.
+    let synced = {
+        let _own = reserve.map(storage_engine::SlotReservation::enter);
+        fs.content().sync()
+    };
+    if let Err(e) = synced
         && chunk_store::is_store_busy(&e)
     {
         return Err(metadata::store_io::busy_or(e, |e| MetaError::Io(std::io::Error::other(e))));
@@ -234,15 +234,21 @@ fn commit(
     // hand-back (D-15, a commit that retries), a put of the cut that finds
     // the upload slots full ends busy after the hand-back, so the retry
     // waits outside the gate. Only the cut is in the scope: the finish
-    // after the gate waits by the stall rule.
+    // after the gate waits by the stall rule. A cut that hands back
+    // registers the reservation of a retry (plan 71-16); a made cut releases
+    // it, so the finish keeps no slot from the writers.
     let cut = {
         let _hand_back = hand_back.map(|d| storage_engine::HandBack::enter(Some(d)));
+        let _own = reserve.map(storage_engine::SlotReservation::enter);
         fs.commit_cut_begin_with(message)
     };
     drop(all);
     let hold = clock.now().saturating_sub(t);
     fs.note_gate_hold(hold);
     let cut = cut?;
+    if let Some(r) = reserve {
+        r.release();
+    }
     fs.pause(Pause::CommitGateReleased);
     let outcome = fs.commit_cut_finish_outcome(cut)?;
     Ok(Some((CommitTimes { gate_wait, hold, total: clock.now().saturating_sub(w) }, outcome)))
@@ -322,18 +328,6 @@ mod tests {
     // and a test thread that did not run for one interval (200 ms) before
     // its gate hold let the timer commit the create first. The timer waits
     // on a manual clock: its interval passes only by `advance`.
-    /// Review WR-01: the hand-back of the cut after a busy try doubles,
-    /// from `PAUSE_MIN`, and stops at `SLOT_YIELD`.
-    #[test]
-    fn the_cut_hand_back_doubles_from_pause_min_up_to_slot_yield() {
-        use crate::retry::{PAUSE_MIN, SLOT_YIELD};
-        assert_eq!(super::next_cut_hand_back(Duration::ZERO), PAUSE_MIN);
-        assert_eq!(super::next_cut_hand_back(PAUSE_MIN), 2 * PAUSE_MIN);
-        assert_eq!(super::next_cut_hand_back(Duration::from_secs(4)), Duration::from_secs(8));
-        assert_eq!(super::next_cut_hand_back(Duration::from_secs(8)), SLOT_YIELD);
-        assert_eq!(super::next_cut_hand_back(SLOT_YIELD), SLOT_YIELD);
-    }
-
     #[test]
     fn timer_commits_changes_and_waits_for_the_gate() {
         let interval = Duration::from_millis(200);

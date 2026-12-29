@@ -677,12 +677,12 @@ fn commit(
         // The head lock is the one lock that the retry may hold in a pause
         // (D-03): it keeps the commit the head of the branch up to the tag.
         let opts = crate::handlers::RetryOpts { allow_ranks: &[chunk_store::sync::Rank::Head], ..crate::handlers::RetryOpts::default() };
-        // D-15: the cut of the first try hands back at once (zero): the
+        // D-15: the cut of each try hands back at once (zero): the
         // sustained-writes test ends with success in 3 of 3 runs with a gate
         // hold of 0 for each try, and `SLOT_YIELD` would block all requests
-        // for up to 10 s. Each later try waits longer under the gate (review
-        // WR-01, `commit_timer::next_cut_hand_back`), so writers that fill the
-        // slots again before each cut cannot keep the commit busy for ever.
+        // for up to 10 s. The retry keeps the next free slot for its next cut
+        // (review WR-01, plan 71-16: `storage_engine::SlotReservation`), so
+        // writers that fill the slots again cannot keep the commit busy.
         let hand_back = Some(std::time::Duration::ZERO);
         match commit_timer::commit_retrying(fs, &fs.commit_gate(), message, &head, hand_back, opts).map_err(CommitFailed)? {
             None => return Err(ENDING.into()),

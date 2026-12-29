@@ -114,18 +114,26 @@ progress. When no pack upload of the store ends for `Tuning::slot_stall`,
 the commit gives up with `MetaError::Busy`, and the error names the stall
 limit. The CLI then exits with code 75.
 
-The cut of the first try of `root commit` hands back at once when the
-upload slots are full (D-15: the hand-back is zero, `Some(Duration::ZERO)`
-in `ctl.rs`). The reason: the readers and the writers of the mount do not
-wait behind a slot wait under the exclusive gate. The slot wait comes in
-the pause of the retry, with no gate held. After each busy try, the
-hand-back of the next cut is two times larger, from 50 ms
-(`retry::PAUSE_MIN`) up to 10 s (`retry::SLOT_YIELD`)
-(`commit_timer::next_cut_hand_back`). The reason: writers can fill both
-upload slots again before each cut. A cut with a hand-back of zero then
-never gets a slot, and the retry does not end while the store makes
-progress. A cut that waits under the gate stops the writers, so the first
-upload that ends gives the cut its slot. The values are reversible.
+The cut of each try of `root commit` hands back at once when the upload
+slots are full (D-15: the hand-back is zero, `Some(Duration::ZERO)` in
+`ctl.rs`). The hand-back is the time after which a put that waits for a
+slot stops and gives the busy result. The reason for zero: the readers and
+the writers of the mount must not wait behind a slot wait under the
+exclusive gate. The slot wait occurs in the pause of the retry, when no
+gate is held. But writers can fill the upload slots again before each cut.
+A cut with a hand-back of zero can then get no slot while the store makes
+progress, and the retry does not end. Thus the retry has one slot
+reservation (`storage_engine::SlotReservation`, plan 71-16). The first cut
+that hands back registers the reservation in the writer. It does this in
+the same hold of the slot lock. After that, the next slot that frees stays
+free for the commit: a put or a flush of another thread sees one slot
+fewer of that kind. The sync before the gate and the cut can use the kept
+slot. A made cut releases the reservation. The retry drops the reservation
+at each end: success, busy end, stop and error. The close of the front
+also ends it. With two slots or more, the other writers keep at least one
+slot. With one slot, they wait until the reservation ends. The reservation
+adds no wait and no timer. The give-up rule of the stall does not change.
+This choice is reversible.
 
 The final commit at the unmount is one unit: the store of the open files,
 the final commit and the close. The unit does not stop at the stop flag or
