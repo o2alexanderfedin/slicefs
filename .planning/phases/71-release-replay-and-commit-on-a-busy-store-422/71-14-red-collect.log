@@ -1,0 +1,69 @@
+# Plan 71-14 Task 0: the Busy(60s) of collect_index in the Linux run
+# <repo> = the phase worktree. Phase head before the fix: 4375b48b.
+
+## The failure (first Linux run of 71-14, at 4375b48b)
+storage-engine --test collect_index:
+a_commit_between_the_key_list_and_the_pack_list_makes_no_build --- FAILED
+panicked at crates/storage-engine/tests/collect_index.rs:812:45:
+called `Result::unwrap()` on an `Err` value: Busy(60s)
+test result: FAILED. 12 passed; 1 failed; ... finished in 0.47s
+
+## The hypothesis of the coordinator: refuted
+"The flush waits of 71-03 count the stall from a progress time older than
+the wait start." Writer::flush_turn makes its Stall at its own first turn,
+from the progress_at snapshot of that turn (Stall::new(progress, now, limit)).
+Each upload end (background or on the flushing thread) adds 1 to
+Store::progress in Core::upload. The other Phase 71 waits start their stall
+at their own snapshot too: Patience::begin (start, start_heedless) uses
+Stall::new(0, now, limit) after progress_at; Patience::restart observes a new
+epoch at its own progress_at snapshot; the release gate wait uses Patience.
+
+## The cause: a rig race of the test, made possible by 71-03
+- round() runs collect() in ManualClock::drive. The pump of drive moves the
+  clock (1 s steps) each time the closure thread waits on the clock.
+- The hook (after the LIST of the d- keys) opens a Writer on the same store
+  and clock and puts 4 blobs of 2 KiB. With one_entry_tuning these are large
+  objects: with background uploads on, upload threads of the writer write
+  them. Those threads are not threads of the clock.
+- publish() flushes. Since 71-03 (49464d87, 0e0c9be5 before the rebase) the
+  flush wait for the sealed packs is a slice wait on the clock. So the closure
+  thread waits on the clock for an upload of another thread, and the pump
+  moves the clock while that upload runs in real time. When the upload is
+  slower than 60 pump steps (a loaded Linux container), the flush gives
+  Busy(slot_stall = 60 s). Before 71-03 that wait was a plain condvar wait:
+  the closure stayed "running" and the pump waited for it.
+- This breaks the contract of drive ("f must block only in clock waits; for a
+  condition that another thread makes true, use advance_until").
+- No wrong result on a real clock: there the wait gives Busy only when no
+  upload of the store ends for 60 s of real time.
+
+## Reproduction (instrument: a real sleep at the start of a background upload
+## in Core::upload, `if background { sleep(200 ms) }`; never committed)
+- macOS, no instrument, phase head: 50 single runs and 30 runs of the whole
+  target, 0 failures (not reproduced without load).
+- phase head 4375b48b + instrument: FAILED, Busy(60s) at collect_index.rs:812,
+  finished in 0.63s.
+- develop 00e301e9 (scratch worktree, own target dir, removed after) +
+  instrument: ok, 1 passed.
+- So Phase 71 (71-03) caused it; it is not on develop. No issue.
+
+## Sweep for the same class (instrument 30 ms, every target of
+## storage-engine and chunk-store, and the slicefs-cli targets that call
+## ManualClock::drive: lock_free_io, gc_clock_tests, lease_tests,
+## seed_existing_tests, pool_tests)
+- 57 storage-engine and chunk-store runs: 56 rc=0, 1 rc=101 (this test only).
+- 5 slicefs-cli runs: 5 rc=0.
+
+## The fix (test only)
+The writer of the hook uses a copy of the store with
+`t.background_uploads = false`: it uploads each pack on the thread of the
+hook, so the hook never waits on the clock for another thread, and the clock
+does not move while the hook runs. The hook also asserts that
+ManualClock::stops() did not change across its body (the drive contract).
+Upload threads stay off the clock on purpose: the Turnstile tests of
+upload_slots.rs hold uploads and move the clock to see Busy.
+
+## Green after the fix
+- fix, no instrument: 50 single runs, 0 failed; 30 runs of the whole target,
+  0 failed; `cargo test -p storage-engine --test collect_index`: 13 passed.
+- fix + 200 ms instrument: ok, 1 passed (0.44s).

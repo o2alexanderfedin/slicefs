@@ -794,7 +794,19 @@ fn a_commit_between_the_key_list_and_the_pack_list_makes_no_build() {
     let _dog = watchdog("a_commit_between_the_key_list_and_the_pack_list_makes_no_build", LIMIT);
     let (p, clock) = packed(50);
     assert_eq!(round(&p.store, &clock, &low()).index, IndexBuild::Built);
-    let s = p.store.clone();
+    // The hook runs inside `round`, on the thread of the closure of
+    // `ManualClock::drive`: the pump of `drive` moves the clock each time
+    // that thread waits on the clock. An upload thread of the writer is not
+    // a thread of the clock. So with background uploads, the flush of
+    // `publish` waits on the clock for an upload of another thread, the pump
+    // moves the clock in real time while that upload runs, and on a slow
+    // machine the flush gives `Busy` at `slot_stall` with no fault of the
+    // store (the 71-14 Linux run). With no background uploads, the writer
+    // uploads each pack on the thread of the hook: the hook never waits on
+    // the clock, and the clock does not move while it runs.
+    let mut s = p.store.clone();
+    s.t.background_uploads = false;
+    let pump = clock.clone();
     let mut done = false;
     let hs = hooked(
         &p,
@@ -803,6 +815,7 @@ fn a_commit_between_the_key_list_and_the_pack_list_makes_no_build() {
                 return;
             }
             done = true;
+            let stops = pump.stops();
             // A tag writer on an indexed store writes a delta at its tag.
             let w = Writer::open(&s).unwrap();
             assert!(w.writes_deltas());
@@ -812,6 +825,7 @@ fn a_commit_between_the_key_list_and_the_pack_list_makes_no_build() {
             w.publish("late", root, 1, b"").unwrap();
             assert_eq!(w.delta_writes(), 1);
             w.close().unwrap();
+            assert_eq!(pump.stops(), stops, "the clock moved while the hook ran: the writer of the hook waited on the clock");
         }),
     );
     let c = round(&hs, &clock, &low());
