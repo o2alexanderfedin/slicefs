@@ -8,6 +8,7 @@
 use super::common::{Check, Say, Script, outcome_or_not_run, writer};
 use super::workload::Work;
 use crate::{ACK, Backend, Lab, Outcome, Property};
+use crate::gate::View;
 use lab_facade::{CrashModel, Result, SeededSource, Session, World};
 use std::cell::Cell;
 
@@ -52,6 +53,52 @@ fn script(s: &dyn Session, calls: usize, _: &mut ()) -> Result<()> {
     Ok(())
 }
 
+/// The scripted real-storage crashes occur between calls. A stream that
+/// completes or aborts its multipart upload within one call therefore needs
+/// a deterministic process cut *inside* that call, after parts have been sent
+/// but before completion. The view denies subsequent cleanup requests by the
+/// ended process; the real server remains alive and retains the upload.
+fn crash_inside_real_upload(lab: &Lab, model: CrashModel) -> Check<Option<String>> {
+    let world = lab.new_world(model);
+    if world.faults().is_some() || world.blobs().is_none() {
+        return Ok(Some("no crash left an upload behind".into()));
+    }
+    let view = View::of(&world);
+    let s = writer(lab, &view.world())?;
+    let (stopped, ran) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            view.watch_ops(&["upload_complete"]);
+            s.write_stream(&mut SeededSource::new(1, STREAM))?;
+            // A candidate may retain an open pack until its barrier.
+            s.barrier()
+        });
+        let stopped = view.wait(&|| worker.is_finished());
+        if stopped {
+            view.end();
+        }
+        worker.join().map(|ran| (stopped, ran))
+            .map_err(|_| "upload worker panicked".to_string())
+    })?;
+    if !stopped {
+        ran.say("the uninterrupted stream")?;
+        return Ok(Some("no upload completion was reached to cut".into()));
+    }
+    if ran.is_ok() {
+        return Err("the cut upload reported success".into());
+    }
+    drop(s);
+    world.crash();
+    let before = uploads(&*world)?;
+    if before == 0 {
+        return Err("cut before upload completion left no upload on the server".into());
+    }
+    let _s = writer(lab, &world)?;
+    match uploads(&*world)? {
+        0 => Ok(None),
+        n => Err(format!("{n} of {before} uploads are there after the open")),
+    }
+}
+
 fn check(lab: &Lab, model: CrashModel) -> Check<Option<String>> {
     let left = Cell::new(0);
     let script = Script {
@@ -70,7 +117,7 @@ fn check(lab: &Lab, model: CrashModel) -> Check<Option<String>> {
     };
     script.crash_everywhere(lab, model)?;
     if left.get() == 0 {
-        return Ok(Some("no crash left an upload behind".into()));
+        return crash_inside_real_upload(lab, model);
     }
     Ok(None)
 }
