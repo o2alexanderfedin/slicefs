@@ -57,7 +57,7 @@ Exit status:
        packs that it chose, and the next gc tries the index step again.
        The code is 3 also when the store is busy
   75   the store is busy: no pack upload ended for the time of the
-       stall limit (--stall-limit); run gc again later";
+       stall limit; run gc again later";
 
 /// The exit status block of each command that can end on a busy store
 /// (owner answer Q2 of Phase 71): `mount`, `seed`, `import`, `rehash`,
@@ -69,9 +69,9 @@ Exit status:
   1    the command failed
   2    the command line is wrong
   75   the store is busy: no pack upload ended for the time of the
-       stall limit (--stall-limit). Nothing is lost; run the command
-       again later. A mount that exits 75 keeps its write log, and the
-       next mount replays it";
+       stall limit. Nothing is lost; run the command again later. A
+       mount that exits 75 keeps its write log, and the next mount
+       replays it";
 
 /// The strategies of `--wal-strategy` and of the key `mount.wal_strategy`.
 pub const WAL_STRATEGIES: [&str; 4] = ["per-op", "flush-on-fsync", "periodic", "no-wal"];
