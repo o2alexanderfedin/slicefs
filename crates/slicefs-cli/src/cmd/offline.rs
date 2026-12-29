@@ -158,4 +158,47 @@ mod tests {
         let e = seed().unwrap_err();
         assert_eq!(super::super::exit_code(&*e, 1), 75, "{e}");
     }
+
+    /// A collector that ignores its step and gives the next scripted result
+    /// (a round or an error), then empty rounds.
+    struct Results(std::sync::Mutex<std::collections::VecDeque<storage_engine::Result<storage_engine::Collected>>>);
+
+    impl crate::collector::Collector for Results {
+        fn collect(&self, _step: &crate::collector::CollectStep<'_>, _opts: &storage_engine::CollectOptions) -> storage_engine::Result<storage_engine::Collected> {
+            self.0.lock().unwrap().pop_front().unwrap_or_else(|| Ok(storage_engine::Collected::default()))
+        }
+    }
+
+    /// The exit status of `slicefs gc` for the error that `gc_report` gives
+    /// on a new seeded store whose collector gives `rounds`. On a manual clock.
+    fn gc_exit_of(rounds: Vec<storage_engine::Result<storage_engine::Collected>>) -> i32 {
+        let clock = storage_engine::ManualClock::new();
+        let collector = std::sync::Arc::new(Results(std::sync::Mutex::new(rounds.into_iter().collect())));
+        let app = crate::App::builder(crate::Config::default()).clock(clock.clone()).collector(collector).build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"a").unwrap();
+        let store = dir.path().join("store");
+        crate::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+        let poll = storage_engine::Tuning::default().poll;
+        let e = clock.drive(poll, Duration::from_secs(600), || crate::gc::gc_report(&app, &store, &crate::gc::GcOptions::default())).unwrap_err();
+        gc_exit_code(&*e)
+    }
+
+    /// Owner answer Q2 and the gc decision of Plan 71-12, through the real
+    /// gc run: a round that gives up on a busy store (the engine error
+    /// `Busy`) gives 75; the same busy round after a round that failed the
+    /// store-index step gives 3 (3 wins over 75); a round error that is not
+    /// busy gives 1.
+    #[test]
+    fn gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step() {
+        use storage_engine::{Collected, Error, IndexBuild};
+        let worked = Collected { packs: 1, ..Collected::default() };
+        let index_failed = Collected { packs: 1, index: IndexBuild::Failed, index_errors: 1, ..Collected::default() };
+        let busy = || Error::Busy(Duration::from_secs(60));
+        assert_eq!(gc_exit_of(vec![Ok(worked), Err(busy())]), 75, "a busy gc round");
+        assert_eq!(gc_exit_of(vec![Ok(index_failed), Err(busy())]), 3, "a busy gc round after a failed index step");
+        assert_eq!(gc_exit_of(vec![Ok(worked), Err(Error::Corrupt("a test pack".to_owned()))]), 1, "a failed gc round");
+    }
 }

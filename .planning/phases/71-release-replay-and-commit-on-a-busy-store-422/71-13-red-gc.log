@@ -1,0 +1,26 @@
+# Task A red tests, tree = HEAD 1a7b136c + the red tests (no fix)
+# cargo test -p slicefs --lib -- an_engine_busy_error gc::tests::a_
+test tests::an_engine_busy_error_is_busy_and_the_other_engine_kinds_are_not ... FAILED
+test gc::tests::a_busy_round_after_a_failed_index_step_ends_with_the_index_error ... FAILED
+test gc::tests::a_gc_round_that_gives_up_on_a_busy_store_keeps_the_busy_type ... FAILED
+test gc::tests::a_failed_round_after_a_failed_index_step_keeps_the_round_error ... ok
+test gc::tests::a_failed_index_step_ends_gc_with_its_own_error_after_the_report ... ok
+test gc::tests::a_run_with_a_failed_index_step_in_any_round_ends_with_the_index_error ... ok
+thread 'tests::an_engine_busy_error_is_busy_and_the_other_engine_kinds_are_not' (133088763) panicked at crates/slicefs/src/lib.rs:159:9:
+thread 'gc::tests::a_busy_round_after_a_failed_index_step_ends_with_the_index_error' (133088758) panicked at crates/slicefs/src/gc.rs:576:9:
+  left: None
+ right: Some(IndexStepFailed { report: "" })
+thread 'gc::tests::a_gc_round_that_gives_up_on_a_busy_store_keeps_the_busy_type' (133088761) panicked at crates/slicefs/src/gc.rs:559:9:
+test result: FAILED. 3 passed; 3 failed; 0 ignored; 0 measured; 941 filtered out; finished in 7.94s
+# cargo test -p slicefs-cli --lib -- gc_exit_code
+test cmd::offline::tests::gc_exit_code_tells_the_index_step_from_other_errors ... ok
+test cmd::offline::tests::gc_exit_code_index_step_wins_over_busy ... ok
+test cmd::offline::tests::gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step ... FAILED
+thread 'cmd::offline::tests::gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step' (133090437) panicked at crates/slicefs-cli/src/cmd/offline.rs:200:9:
+  left: 1
+ right: 75
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 94 filtered out; finished in 1.33s
+# cargo test -p slicefs-cli --test collector_wiring_tests -- gc_whose_round
+test gc_whose_round_gives_up_on_a_busy_store_exits_75 ... FAILED
+thread 'gc_whose_round_gives_up_on_a_busy_store_exits_75' (133090799) panicked at crates/slicefs-cli/tests/collector_wiring_tests.rs:362:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.06s

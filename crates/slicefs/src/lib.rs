@@ -137,3 +137,30 @@ pub fn is_busy_error(e: &(dyn std::error::Error + 'static)) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use storage_engine::Error;
+
+    use super::is_busy_error;
+
+    /// A busy error of the storage engine (`storage_engine::Error::Busy`: a
+    /// put or a flush gave up on its upload wait) is busy, also as the source
+    /// of another error and inside an `io::Error`. The other kinds of the
+    /// engine that have "busy" in their name are not: another collector
+    /// (`CollectorBusy`), another writer of the branch (`BranchBusy`), a stop
+    /// and a lost lease. A gc round gives its error as an engine error, so
+    /// `slicefs gc` exits 75 only through this rule.
+    #[test]
+    fn an_engine_busy_error_is_busy_and_the_other_engine_kinds_are_not() {
+        let busy = Error::Busy(Duration::from_secs(60));
+        assert!(is_busy_error(&busy), "{busy}");
+        let wrapped = std::io::Error::other(Error::Busy(Duration::from_secs(10)));
+        assert!(is_busy_error(&wrapped), "{wrapped}");
+        for other in [Error::CollectorBusy, Error::BranchBusy, Error::Stopped, Error::LeaseLost, Error::NotFound] {
+            assert!(!is_busy_error(&other), "{other} is not busy");
+        }
+    }
+}
