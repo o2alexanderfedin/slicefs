@@ -5,6 +5,13 @@ scenario has a stated workload, comparison boundary, data-integrity checks and
 limitations. See [#880](https://github.com/o2alexanderfedin/slicefs/issues/880)
 for the broader qualification plan. Results do not imply one universal speedup.
 
+> **Scope:** The measured archive/backup and full-materialization workflows below
+> are supplemental application-level comparisons, not filesystem benchmarks.
+> The primary SliceFS performance comparison is live POSIX access through
+> mounted FUSE filesystems, described in the
+> [mounted filesystem qualification](mounted-filesystem-benchmarks.md).
+> No mounted filesystem competitor measurements have been completed yet.
+
 ## Local version retention and full restore: Go SDK patch releases
 
 **Measured 2026-12-29 UTC.** Completed all four arms in four interleaved rounds;
