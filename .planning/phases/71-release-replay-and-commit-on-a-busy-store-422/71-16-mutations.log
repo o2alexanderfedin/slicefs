@@ -107,3 +107,46 @@ $ cargo test -p slicefs --lib wr01_with_one_slot  -> exit 101
   the root commit got Err("commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again") after 8s: with one slot the owner sync must use the kept slot
   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 957 filtered out; finished in 0.11s
 RESULT Y8: red
+# res06-res08 added in d52a296d; Y11-Y13
+## Y11: a claim registers in a second writer (crates/storage-engine/src/reserve.rs)
+$ cargo test -p storage-engine --test upload_slots res07  -> exit 101
+  thread 'res07_a_reservation_kept_by_one_writer_does_not_register_in_another' (140231852) panicked at crates/storage-engine/tests/upload_slots.rs:2015:5:
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.01s
+RESULT Y11: red
+## Y12: a second owner takes over a registered kind (crates/storage-engine/src/writer.rs)
+$ cargo test -p storage-engine --test upload_slots res06  -> exit 0
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.01s
+RESULT Y12: GREEN
+## Y13: the reservation ignores the kind of the put (crates/storage-engine/src/writer.rs)
+$ cargo test -p storage-engine --test upload_slots res08  -> exit 101
+  thread 'res08_a_large_put_of_the_owner_reserves_a_large_slot' (140234539) panicked at crates/storage-engine/tests/upload_slots.rs:2037:5:
+  no reservation of the large slots
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.00s
+RESULT Y13: red
+# Y12 above stayed green (res06 used try_put, which never hands back); res06 changed in 5674d5e8; Y12 again
+## Y12: a second owner takes over a registered kind (crates/storage-engine/src/writer.rs)
+$ cargo test -p storage-engine --test upload_slots res06  -> exit 101
+  thread 'res06_a_second_owner_does_not_register_and_does_not_get_the_kept_slot' (140236355) panicked at crates/storage-engine/tests/upload_slots.rs:1974:5:
+  the first owner gave Err(Busy(0ns)): the hand-back of the second owner took its reservation
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.01s
+RESULT Y12: red
+# earlier mutations on lines that 71-16 changed or calls: M13 (71-08) and M20 (71-03) again on HEAD 5674d5e8; X13 (71-15, the cut hand-back stays zero) is retired: zero is the design again, and Y1/Y6/Y10 kill its new cause
+## M13: (71-08 M13 on the 71-16 code) the pre-gate sync is swallowed (crates/slicefs/src/commit_timer.rs)
+$ cargo test -p slicefs --lib rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit  -> exit 101
+  error[E0282]: type annotations needed
+RESULT M13: red
+## M20: (71-03 M20 on the 71-16 code) flush_turn makes a new Stall at each turn (crates/storage-engine/src/writer.rs)
+$ cargo test -p storage-engine --test upload_slots flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress  -> exit 101
+  thread 'flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress' (140240531) panicked at crates/storage-engine/tests/upload_slots.rs:1564:9:
+  no Busy at the stall limit: the flush wait has no limit
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 47 filtered out; finished in 20.02s
+RESULT M20: red
+# M13 above was a compile error (not a valid red); M13 again with the busy check of the sync off
+## M13: (71-08 M13 on the 71-16 code) the pre-gate sync is swallowed (crates/slicefs/src/commit_timer.rs)
+$ cargo test -p slicefs --lib rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit  -> exit 101
+  thread 'patient_wait_tests::rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit' (140243613) panicked at crates/slicefs/src/patient_wait_tests.rs:5302:5:
+  assertion `left == right` failed: the commit asked for the exclusive gate: a busy pre-gate sync must end the try before the gate (Err(Busy { stall: Some(7s), source: None }) after 7s)
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 957 filtered out; finished in 0.13s
+RESULT M13: red
+# 20-run loop on HEAD 5674d5e8: slicefs --lib (wr01_ rel03_ commit_retry_ends) and storage-engine upload_slots res0, 20 times each
+loop: 40 of 40 runs ok; run 1 slicefs: test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 937 filtered out; finished in 3.00s
