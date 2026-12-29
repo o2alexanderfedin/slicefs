@@ -162,4 +162,15 @@ error: test failed, to rerun pass `-p slicefs-cli --lib`
 exit=101
 revert: git diff --quiet -- crates/slicefs-cli/src/cmd/mount.rs: exit=0
 RESULT X-exit-mount: red
+
+# round 2 (after the review): one more mutation for the guard of the mount start
+# HEAD 5e20a6195c3c7e76819376e581a0a9f78a78de68
+# break: X-start-text crates/slicefs/src/mount.rs: the mount start turns the error of recover_pending into text
+test mount::tests::a_mount_start_keeps_the_typed_error_of_its_recovery ... FAILED
+thread 'mount::tests::a_mount_start_keeps_the_typed_error_of_its_recovery' (132519617) panicked at crates/slicefs/src/mount.rs:5040:77:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 942 filtered out; finished in 0.42s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs/src/mount.rs: exit=0
+RESULT X-start-text: red
 MUTATIONS done
