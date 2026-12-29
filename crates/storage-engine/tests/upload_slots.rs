@@ -1967,8 +1967,11 @@ fn res06_a_second_owner_does_not_register_and_does_not_get_the_kept_slot() {
     reserved_with_one_free_slot(&mut r, &first);
     let second = Arc::new(SlotReservation::new());
     let a = r.a.clone();
-    let got = as_owner(&second, Some(Duration::ZERO), move || a.try_put(&noise(700, OBJECT))).expect("the try of the second owner returns");
-    assert!(matches!(got, Ok(Put::NoSlot { large: false })), "the second owner got {got:?}: the kept slot is for the first owner");
+    let got = as_owner(&second, Some(Duration::ZERO), move || a.put(&noise(700, OBJECT))).expect("the put of the second owner returns");
+    assert!(matches!(got, Err(Error::Busy(_))), "the second owner got {got:?}: the kept slot is for the first owner");
+    let (a, mine) = (r.a.clone(), noise(701, OBJECT));
+    let got = as_owner(&first, Some(Duration::ZERO), move || a.put(&mine)).expect("the put of the first owner returns");
+    assert!(got.is_ok(), "the first owner gave {got:?}: the hand-back of the second owner took its reservation");
     drop(first);
     assert!(!r.a.slot_reserved(false), "the drop of the first reservation did not end it");
     r.gate.release_one();
@@ -1987,7 +1990,7 @@ fn res06_a_second_owner_does_not_register_and_does_not_get_the_kept_slot() {
     drop(second);
     r.filled.extend(held);
     r.filled.push(noise(713, OBJECT));
-    r.reads_back(&[], 0);
+    r.reads_back(&[noise(701, OBJECT)], 0);
 }
 
 /// One writer for each reservation: a reservation that writer A keeps does
