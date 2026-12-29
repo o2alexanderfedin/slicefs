@@ -5551,21 +5551,27 @@ fn free_slot(slot: &HelperSlot) {
     }
 }
 
-/// A script that frees the helpers of `slot` at the give-up of a busy retry
-/// (the `busy_limit` count moved), with the clock held: a commit after the
-/// give-up would then find a free store and move the head (M36). It waits on
-/// the clock for at most `bound`.
-fn free_at_give_up(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, slot: &HelperSlot, bound: Duration) -> Script {
+/// A script that frees the helpers of `slot` (with the clock held) when the
+/// count `count` of the busy counters of `fs` moves. It waits on the clock
+/// for at most `bound`.
+fn free_at_count(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, slot: &HelperSlot, bound: Duration, count: fn(&BusySnapshot) -> u64) -> Script {
     let (manual, fs, slot) = (Arc::clone(&m.manual), Arc::clone(fs), Arc::clone(slot));
-    let seen = fs.busy_counters().snapshot().busy_limit;
+    let seen = count(&fs.busy_counters().snapshot());
     let event: Box<dyn FnOnce() + Send> = Box::new(move || {
         let start = manual.now();
-        while fs.busy_counters().snapshot().busy_limit == seen && manual.now() - start < bound {
+        while count(&fs.busy_counters().snapshot()) == seen && manual.now() - start < bound {
             manual.sleep(LOOK);
         }
         free_slot(&slot);
     });
     script_on(&m.manual, vec![(m.manual.now(), event)])
+}
+
+/// [`free_at_count`] at the give-up of a busy retry (the `busy_limit` count
+/// moved): a commit after the give-up would then find a free store and move
+/// the head (M36).
+fn free_at_give_up(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, slot: &HelperSlot, bound: Duration) -> Script {
+    free_at_count(m, fs, slot, bound, |b| b.busy_limit)
 }
 
 /// SC3 / D-17 / D-18: the final commit on a store with no progress. The
@@ -5626,8 +5632,9 @@ fn rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_w
 /// live at the destroy. Its finalize meets the busy store (helpers hold both
 /// upload slots, the open pack is at its object count) and ends busy at
 /// `SHORT_SLOT_STALL`. The try ends there with no commit and no keep of the
-/// lease. The store is free in the pause of the retry; the next try
-/// finalizes the cell and commits. The final commit is made, there is no
+/// lease. The store is free at the end of that slot wait (the `slot_wait`
+/// count moved), so a commit in the same try would be made with the cell not
+/// stored (M28). The next try of the retry finalizes the cell and commits. The final commit is made, there is no
 /// failure text, and the drop gives the lease back (a success after a busy
 /// try resets the keep of #849). A new mount reads the bytes with nothing
 /// to replay. On the commit of Task 1 (#850 rule) the busy finalize gives up
@@ -5647,7 +5654,7 @@ fn rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together() {
     let slot = busy_store(&m, &fs, 93);
     let slot_waits = fs.busy_counters().snapshot().slot_wait;
     let retries = fs.store_busy_retries();
-    let script = free_at_first_retry(&m, &fs, &slot, Box::new(|| {}));
+    let script = free_at_count(&m, &fs, &slot, 2 * FIRST_RETRY_BOUND, |b| b.slot_wait);
     let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
     m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
     script.join();

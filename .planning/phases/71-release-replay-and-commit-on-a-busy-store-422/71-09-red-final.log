@@ -91,3 +91,53 @@ failures:
 test result: FAILED. 2 passed; 3 failed; 0 ignored; 0 measured; 918 filtered out; finished in 0.19s
 
 error: test failed, to rerun pass `-p slicefs --lib`
+
+# task 2, rig revision (before the mutations): the give-up test frees the store at the give-up (M36), the busy-cell test frees it at the end of the slot wait (M28)
+# HEAD 77dca1ac617572e95894a354a11a84b6f6025795; state: filesystem.rs of the Task 1 commit 29e90ed9 plus the pause point Pause::FinalCommitMade and the const FINAL_COMMIT_FAILED (uncommitted), the tests of the working tree
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 2 tests
+01a2bf3d-9190-7fcc-ae6f-78118ce46bc4
+01a2bf3d-9190-7f98-b65c-994abb42c785
+test patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together ... FAILED
+test patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log ... FAILED
+
+failures:
+
+---- patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together stdout ----
+01a2bf3d-9185-7a81-a430-065a72b745f9 base
+[00:40:12.973][FUSE] destroy: ENTRY
+[00:40:12.985][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 2 s (the upload slots stay full)
+[00:40:12.985][FUSE] destroy: could not store open file inode 3: errno 5; no final commit: the next mount replays the write log
+[00:40:12.985][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:40:12.985][FUSE] destroy: pools: compress hits=22 misses=2 returns=24 dropped=0 held=2 decompress hits=17 misses=1 returns=18 dropped=0 held=1 buffers hits=43 misses=2 returns=45 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:40:12.985][FUSE] destroy: EXIT — commit_ok=false
+branch <host> was held by writer 9ef6cec45270a8c9626418170440b7c1, a process of this kernel that ended (same boot, same journal lock); taking it at once
+final unit with a busy cell: committed=false slot_waits=1 busy_tries=0 open_writes=true failure=Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires"); report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") }; lease=Some("WriterId(211299522091828448124939152309199353793)"); next mount: 65536 bytes, equal=true replayed=["Replayed 2 request(s) from the write log of the branch <host> (0 skipped)."]
+
+thread 'patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together' (125706107) panicked at crates/slicefs/src/patient_wait_tests.rs:5672:5:
+a busy finalize at the destroy must be tried again with its commit while the store makes progress: Some("the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log stdout ----
+01a2bf3d-9185-79d9-a1e5-6be2732b851f base
+[00:40:12.973][FUSE] destroy: ENTRY
+[00:40:12.985][FUSE] final commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[00:40:13.018][FUSE] final commit: the chunk store stayed busy for 8.3 s (3 new tries); it gives up (Stalled) with the last error
+[00:40:13.018][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:40:13.018][FUSE] destroy: pools: compress hits=29 misses=2 returns=31 dropped=0 held=2 decompress hits=17 misses=1 returns=18 dropped=0 held=1 buffers hits=44 misses=2 returns=46 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:40:13.018][FUSE] destroy: EXIT — commit_ok=false
+branch <host> was held by writer 873a97bd214de157b25a184e864805d3, a process of this kernel that ended (same boot, same journal lock); taking it at once
+final unit with no progress: committed=false took=9s slot_waits=4 busy=false head_moved=false failure=None; report=StopReport { temp: None, final_commit_failed: true, failure: None }; lease=Some("WriterId(179750010277038686205054248149160822227)"); next mount: 65536 bytes, equal=true replayed=["Replayed 3 request(s) from the write log of the branch <host> (0 skipped)."]
+
+thread 'patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log' (125706106) panicked at crates/slicefs/src/patient_wait_tests.rs:5615:5:
+the record of the final failure must be busy after a give-up on a busy store: None
+
+
+failures:
+    patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log
+    patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 923 filtered out; finished in 0.13s
+
+error: test failed, to rerun pass `-p slicefs --lib`
