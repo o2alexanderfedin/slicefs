@@ -176,11 +176,11 @@ mod tests {
     /// are not in these files.
     #[test]
     fn every_fail_site_passes_exit_code() {
-        assert_eq!(literal_codes("if x { fail(json, \"seed\", &e, 1); }").len(), 1, "a literal code");
+        assert_eq!(literal_codes("if x { fail(j, \"seed\", &e, 1); }").len(), 1, "a literal code");
         assert_eq!(literal_codes("Err(e) => fail(\n    json,\n    \"import\",\n    &format!(\"{}: {e}\", p),\n    1,\n),").len(), 1, "a call over lines");
         assert!(literal_codes("fail(json, \"seed\", &e, exit_code(&*e, 1));").is_empty(), "exit_code passes");
         assert!(literal_codes("pub fn fail(json: bool, name: &str, e: &dyn Display, code: i32) -> ! {").is_empty(), "the item is not a call");
-        assert_eq!(literal_codes("fail(json, \"stats\", &e, gc_exit_code(&*e));").len(), 0);
+        assert!(literal_codes("fail(json, \"stats\", &e, gc_exit_code(&*e));").is_empty(), "gc_exit_code passes");
         let files = [
             ("mount.rs", include_str!("mount.rs")),
             ("offline.rs", include_str!("offline.rs")),
