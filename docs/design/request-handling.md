@@ -186,7 +186,7 @@ for them, and a release that stops at the deadline would leave the handle
 and its write state open. Their wait for the commit gate has a limit: it
 ends when the store makes no progress for `stall_limit` (it counts
 `gate_deadline`), and it ends at the stop flag (no count). A release whose
-gate wait ends did nothing. On a mount, it is a busy attempt, and the
+gate wait ends does nothing. On a mount, it is a busy attempt, and the
 release is parked (see [The retry park](#the-retry-park)). A `releasedir`
 whose gate wait ends frees its handle with no gate.
 
