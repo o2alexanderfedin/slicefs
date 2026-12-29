@@ -33,11 +33,11 @@ metrics:
   duration: "about 5 h (with the stop for the rebase)"
   completed: 2026-12-29
 actuals:
-  tokens: 9000
+  tokens: 167388    # chars/4 of git diff 45e0c03c..822ec192 (logs included; crates part 561)
   tasks: 4
-  commits: 6
+  commits: 7
 plan_head_before: 45e0c03c8abb4f12afc7195687293f4ce513037c
-plan_head_after: c2a22e51c79996f923d3705037854c8a6ba53cc6
+plan_head_after: 822ec192    # the summary commit; one later commit corrects this summary
 ---
 
 # Phase 71 Plan 14: the final gate Summary
@@ -85,8 +85,15 @@ Coverage per crate (tests): chunk-store 95.26, metadata 96.32, object-core 95.77
 2. **[Approved] Suites: one set per test target (214 sets: lib, doc, bin and each test target of all 15 packages, `crash_inproc` included), CARGO = `timeout 590 cargo`, cap 360 min (orchestrator answer).** The record is `SUITES runs=214 failed=0` and not `runs=6`.
 3. **[Stop, answered] Develop moved during step 0** (5 commits, `docs/research` and `benchmarks` only). I stopped, and the orchestrator rebased to e9bb365a. Develop did not move again during the run (593aacc9 at the end).
 4. **Linux ran `run.sh all`** (as the coordinator asked). It holds `run.sh test` and adds the mount scripts.
-5. **The tally is 46, not 47** (M31 equivalent, see above).
-6. **Rule slip:** the bounded polls read the logs of background jobs (each poll ≤ 170 s). This is not a wait for the exit notice only.
+5. **The tally is 46, not 47** (M31 equivalent, see above). The plan verify (`-eq 47`) and its must-have fail; see Owner questions.
+6. **Rule slips:** the bounded polls read the logs of background jobs (each poll ≤ 170 s), not only the exit notice. `cargo metadata` ran two times while the step 0 `cargo test` ran (read-only, no build). The loom models ran on toolchain 1.100.0, where the plan says `stable`.
+7. **STATE.md, ROADMAP.md and REQUIREMENTS.md are not updated**, as for Plans 71-01 to 71-13 (the orchestrator does it).
+
+## Limits of the Task 0 evidence
+
+- The `stops()` assert of the hook has no red run: with the mutation and the instrument, the test fails at `publish().unwrap()` before the assert.
+- The hypothesis is refuted by a read of `flush_turn` and `Core::upload`, not by a test. The unit test that the coordinator named (a ManualClock moved past `slot_stall` before the flush starts) was not written, because it cannot be red on this code.
+- The sweep outside storage-engine and chunk-store covers the targets that call `drive`. Rigs that use only `advance` or `advance_until` in the other crates were not swept with the instrument.
 
 ## Flakes and issues
 
@@ -133,8 +140,10 @@ This plan ran no `git push`, no `gh pr` and no `gh workflow run`. The orchestrat
 
 ## Owner questions
 
-- None new that block. The open questions of earlier plans stay: a typed busy field in `StopReport` (71-09, 71-12), and gc exit order 3 before 75 (71-13).
+- **The mutation gate gives 46, not 47.** M31 is equivalent (71-12), also on the final head. Accept M31 as equivalent with its two red killing forms, or change the plan check?
+- **Guard test for the flush stall start?** A storage-engine unit test (ManualClock moved past `slot_stall` before the flush starts) would pass today. Add it as a guard? It changes `crates`, so every gate must run again.
+- The open questions of earlier plans stay: a typed busy field in `StopReport` (71-09, 71-12), and gc exit order 3 before 75 (71-13).
 
 ## Self-Check: PASSED
 
-The logs `71-14-gates.log`, `71-14-suites.log`, `71-14-linux.log`, `71-14-sc7-final.log`, `71-14-coverage.log`, `71-14-red-collect.log` and `71-14-mutations.log` exist and have no home, tmp or e-mail paths. Commits `13f6c5df`, `e9bb365a`, `2323ffba`, `c52558d4`, `348e7ac0` and `c2a22e51` are ancestors of HEAD. No mutation and no instrument are left in the tree (`git status --porcelain -- crates` is empty).
+The logs `71-14-gates.log`, `71-14-suites.log`, `71-14-linux.log`, `71-14-sc7-final.log`, `71-14-coverage.log`, `71-14-red-collect.log` and `71-14-mutations.log` exist and have no home or tmp paths and no e-mail address (grep of all 71-14 files; the only address is the trailer line in the PLAN). Commits `13f6c5df`, `e9bb365a`, `2323ffba`, `c52558d4`, `348e7ac0` and `c2a22e51` are ancestors of HEAD. No mutation and no instrument are left in the tree (`git status --porcelain -- crates` is empty).
