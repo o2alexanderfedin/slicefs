@@ -67,6 +67,8 @@ const FIRST_TRY: Duration = Duration::from_secs(3 * 7);
 const EVENT: Duration = Duration::from_secs(60);
 /// The bytes of one object of a helper (an ordinary pack, as a tree node).
 const HELPER_OBJECT: usize = 4 << 10;
+/// The start of the thread names of the helpers.
+const HELPER: &str = "commit-retry-helper-";
 /// The name of the threads that make the writes of the load in a hook.
 const LOAD: &str = "host-a-load";
 
@@ -217,7 +219,7 @@ impl Helpers {
             .map(|i| {
                 let (fs, stop, ended) = (Arc::clone(fs), Arc::clone(&stop), Arc::clone(&ended));
                 std::thread::Builder::new()
-                    .name(format!("commit-retry-helper-{i}"))
+                    .name(format!("{HELPER}{i}"))
                     .spawn(move || {
                         let mut n = 0u64;
                         let mut buf = vec![0u8; HELPER_OBJECT];
@@ -268,6 +270,8 @@ struct Hooked {
     at_arm: Mutex<Option<BTreeMap<String, u64>>>,
     /// The helpers that the hook started.
     helpers: Mutex<Option<Helpers>>,
+    /// The threads of the held pack writes when the busy hook returned.
+    held_at_return: Mutex<Vec<String>>,
 }
 
 impl Hooked {
@@ -339,20 +343,35 @@ fn hook(fs: &Arc<SliceFsFilesystem>, clock: &Arc<ManualClock>, fault: &Arc<HostF
 fn make_busy(s: &Hooked, fs: &Arc<SliceFsFilesystem>, clock: &ManualClock, fault: &HostFault, seed: u64) {
     fault.hold_packs(true);
     *s.helpers.lock().unwrap() = Some(Helpers::start(fs, seed));
-    if !until(|| fault.held() >= 2) {
-        s.rig_fault(format!("the helpers did not fill both upload slots (held {})", fault.held()));
+    let slots_held = || fault.held_on(HELPER) >= 2;
+    if !until(slots_held) {
+        s.rig_fault(format!("the helpers did not fill both upload slots (held {:?})", fault.held_threads()));
         return;
     }
-    let before = fs.content().progress();
+    // The engine counts the end of an upload after the backend write
+    // returned, off the clock (#851). First each earlier end (the pack of
+    // the pre-gate sync) is counted, so the count below is of the one write
+    // that `let_one` lets go.
+    let counted = || fs.content().progress() == fault.ended_writes();
+    if !until(counted) {
+        s.rig_fault(format!("the store progress {} is not the count of ended pack writes {}", fs.content().progress(), fault.ended_writes()));
+        return;
+    }
+    let before = fault.ended_writes();
     fault.let_one();
     // One poll of the clock: the held writes wake, and one goes on. The
     // commit thread is a tracked loop, so the clock stays at this time after
-    // the sleep until the hook returns (the #851 rule: the engine counts the
-    // end of the upload off the clock).
+    // the sleep until the hook returns.
     clock.sleep(POLL);
-    if !until(|| fs.content().progress() != before && fault.held() >= 2) {
-        s.rig_fault(format!("no counted upload end and full slots after let_one (held {})", fault.held()));
+    if !until(|| fault.ended_writes() == before + 1 && counted() && slots_held()) {
+        s.rig_fault(format!(
+            "after let_one: ended pack writes {} (before {before}), progress {}, held {:?}",
+            fault.ended_writes(),
+            fs.content().progress(),
+            fault.held_threads()
+        ));
     }
+    *s.held_at_return.lock().unwrap() = fault.held_threads();
     s.slot_wait_armed.store(fs.busy_counters().snapshot().slot_wait, Ordering::SeqCst);
 }
 
@@ -386,6 +405,12 @@ pub struct RetrySeen {
     pub head_at_first_wait: Option<u64>,
     /// The slot waits that ended in the first try after the store was busy.
     pub first_slot_waits: u64,
+    /// The virtual time of the first try (from the start of the commit).
+    pub first_try_used: Duration,
+    /// The visits of each label at the end of the first try.
+    pub first_try_labels: BTreeMap<String, u64>,
+    /// The threads of the held pack writes when the busy hook returned.
+    pub held_at_return: Vec<String>,
     /// The busy tries of the retry.
     pub retries: u64,
     pub rig: Vec<String>,
@@ -419,6 +444,10 @@ impl RetrySeen {
         eprintln!(
             "{name} seed {:016x} stop {:?}: commit {:?}; gate waits {}; cuts {}; relogs {:?}; busy tries {}; first-try slot waits {}; head {:?} -> {:?}; label {:?}; rig {:?}",
             self.seed, self.stop, self.committed, self.gate_waits, self.made, self.relogs, self.retries, self.first_slot_waits, self.head_before, self.head_at_first_wait, self.label, self.rig
+        );
+        eprintln!(
+            "{name} seed {:016x}: first try {:?} of virtual time; held at the hook return {:?}; visits {:?}",
+            self.seed, self.first_try_used, self.held_at_return, self.first_try_labels
         );
         eprintln!(
             "{name} seed {:016x}: second finish visits: pack writes {}, commit swaps {}",
@@ -567,7 +596,12 @@ pub fn round(seed: u64, stop: Option<(Class, u64)>) -> RetrySeen {
 
     // The first try: until the retry counted a busy try (it pauses now), or
     // the commit ended.
-    advance_while_not(&clock, LOOK, FIRST_TRY, || done() || a.fs.store_busy_retries() != retries_before);
+    let t0 = clock.now();
+    if !advance_while_not(&clock, LOOK, FIRST_TRY, || done() || a.fs.store_busy_retries() != retries_before) {
+        hooked.rig_fault(format!("the first try did not end in {FIRST_TRY:?} of virtual time (held {:?})", fault.held_threads()));
+    }
+    let first_try_used = clock.now() - t0;
+    let first_try_labels = fault.per_label();
     let first_slot_waits = a.fs.busy_counters().snapshot().slot_wait.saturating_sub(hooked.slot_wait_armed.load(Ordering::SeqCst));
     // In the pause: the helpers stop and the hold ends.
     if let Some(helpers) = hooked.helpers.lock().unwrap().as_ref() {
@@ -592,6 +626,9 @@ pub fn round(seed: u64, stop: Option<(Class, u64)>) -> RetrySeen {
         head_before,
         head_at_first_wait: *hooked.head_at_first_wait.lock().unwrap(),
         first_slot_waits,
+        first_try_used,
+        first_try_labels,
+        held_at_return: hooked.held_at_return.lock().unwrap().clone(),
         retries: a.fs.store_busy_retries() - retries_before,
         rig: hooked.rig.lock().unwrap().clone(),
         at_arm: hooked.at_arm.lock().unwrap().clone(),

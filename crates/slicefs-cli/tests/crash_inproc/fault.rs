@@ -117,8 +117,13 @@ pub struct HostFault {
     holding: AtomicBool,
     /// The count of the pack writes that are in the hold now.
     held: AtomicUsize,
+    /// The thread names of the pack writes that are in the hold now.
+    held_by: Mutex<Vec<String>>,
     /// The count of held writes that may go on (`let_one`).
     let_go: AtomicUsize,
+    /// The count of the pack writes that returned (ok or error): the engine
+    /// counts one store progress for each such end of an upload.
+    ended: AtomicU64,
     /// While clear, the calls of the class of a `StopAt::Visit` stop do not
     /// count (`disarm`, `arm`).
     armed: AtomicBool,
@@ -146,7 +151,9 @@ impl HostFault {
             released: AtomicBool::new(false),
             holding: AtomicBool::new(false),
             held: AtomicUsize::new(0),
+            held_by: Mutex::new(Vec::new()),
             let_go: AtomicUsize::new(0),
+            ended: AtomicU64::new(0),
             armed: AtomicBool::new(true),
         })
     }
@@ -170,6 +177,23 @@ impl HostFault {
         self.held.load(Ordering::SeqCst)
     }
 
+    /// The count of the pack writes of host A that returned, ok or error.
+    /// When the engine has counted each of these ends, its store progress
+    /// (`ChunkStore::progress`) is equal to it.
+    pub fn ended_writes(&self) -> u64 {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// The count of the held pack writes whose thread name starts with `prefix`.
+    pub fn held_on(&self, prefix: &str) -> usize {
+        self.held_threads().iter().filter(|t| t.starts_with(prefix)).count()
+    }
+
+    /// The thread names of the held pack writes.
+    pub fn held_threads(&self) -> Vec<String> {
+        self.held_by.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// From now, the calls of the class of a `StopAt::Visit` stop do not
     /// count, until `arm`.
     pub fn disarm(&self) {
@@ -188,6 +212,8 @@ impl HostFault {
         if !self.holding.load(Ordering::SeqCst) {
             return false;
         }
+        let me = std::thread::current().name().unwrap_or("unnamed").to_string();
+        self.held_by.lock().unwrap_or_else(PoisonError::into_inner).push(me.clone());
         self.held.fetch_add(1, Ordering::SeqCst);
         while self.holding.load(Ordering::SeqCst) && self.fired.get().is_none() {
             if self.let_go.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
@@ -196,6 +222,12 @@ impl HostFault {
             self.clock.sleep(self.poll);
         }
         self.held.fetch_sub(1, Ordering::SeqCst);
+        {
+            let mut by = self.held_by.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(i) = by.iter().position(|t| *t == me) {
+                by.remove(i);
+            }
+        }
         true
     }
 
@@ -354,13 +386,15 @@ impl SharedPacks for FaultPacks {
     }
 
     fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
-        self.fault.before_pack_write("packs.write")?;
-        self.inner.write(name, data)
+        let r = self.fault.before_pack_write("packs.write").and_then(|()| self.inner.write(name, data));
+        self.fault.ended.fetch_add(1, Ordering::SeqCst);
+        r
     }
 
     fn write_shared(&self, name: PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
-        self.fault.before_pack_write("packs.write_shared")?;
-        self.inner.write_shared(name, data)
+        let r = self.fault.before_pack_write("packs.write_shared").and_then(|()| self.inner.write_shared(name, data));
+        self.fault.ended.fetch_add(1, Ordering::SeqCst);
+        r
     }
 
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
