@@ -2142,6 +2142,12 @@ impl Helpers {
     /// [`Helpers::spawn`] on the slow backend `slow` (for a pause hook of a
     /// commit, which has no `SlowMount`).
     fn spawn_on(slow: &Arc<SlowBackend>, fs: &Arc<SliceFsFilesystem>, len: usize, hand_back: Option<Duration>) -> Helpers {
+        Helpers::spawn_slots(slow, fs, len, hand_back, 2)
+    }
+
+    /// [`Helpers::spawn_on`] on a store with `slots` upload slots of the
+    /// packs of many objects (`Tuning::seals_in_flight`).
+    fn spawn_slots(slow: &Arc<SlowBackend>, fs: &Arc<SliceFsFilesystem>, len: usize, hand_back: Option<Duration>, slots: usize) -> Helpers {
         slow.event.store(true, Ordering::SeqCst);
         slow.hold(true);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2162,7 +2168,7 @@ impl Helpers {
             .collect();
         // A slot reservation of a `root commit` (plan 71-16) keeps one slot
         // from the helpers: they then hold the other one.
-        rt::until("each upload slot open to the helpers waits in the held backend", || slow.held() >= 2 - usize::from(fs.content().slot_reserved(false)));
+        rt::until("each upload slot open to the helpers waits in the held backend", || slow.held() >= slots - usize::from(fs.content().slot_reserved(false)));
         Helpers { slow: Arc::clone(slow), stop, threads }
     }
 
@@ -5634,6 +5640,75 @@ fn wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot() {
     assert!(yields >= 1, "the cut did not hand back: the test did not run the case");
     assert!(!left, "the stop of the retry left its slot reservation");
     assert_eq!(filled, 2, "helpers filled {filled} upload slots after the stop: the reservation leaked a slot");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// Plan 71-16, one upload slot: the reservation of a `root commit` keeps the
+/// only slot, so the owner must be able to use it in its own pre-gate sync
+/// (else that sync waits for its own reservation, with no upload in flight,
+/// and the commit ends busy at the stall limit). Helpers fill the slot and
+/// the open pack at the gate wait of the first try; the cut hands back and
+/// registers the reservation; the helpers are freed in the pause. The second
+/// try seals the full open pack in its pre-gate sync and succeeds, with no
+/// stall wait.
+#[test]
+fn wr01_with_one_slot_the_pre_gate_sync_of_the_owner_uses_its_kept_slot() {
+    let config = crate::Config::builder().mount_stall_limit(REL03_STALL.as_secs()).build().unwrap();
+    let m = slow_mount_on(config, storage_engine::Tuning { pack_objects: 4, seals_in_flight: 1, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "one-slot", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(95, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    let (h, slow) = (Arc::clone(&slot), Arc::clone(&m.slow));
+    let seen = commit_hook(&fs, Some(crate::filesystem::Pause::CommitGateWait), Box::new(move |fs| {
+        let helpers = Helpers::spawn_slots(&slow, fs, 4 << 10, Some(RIG_HAND_BACK), 1);
+        fill_open_pack(fs, 96);
+        *h.lock().unwrap() = Some(helpers);
+    }));
+    // In the pause after the busy cut: the held upload ends (store
+    // progress), and the helpers stop. The helper that waits for the kept
+    // slot waits on the clock, so the helpers are joined after the commit.
+    let (manual, f2, slot2, seen_retries) = (Arc::clone(&m.manual), Arc::clone(&fs), Arc::clone(&slot), fs.store_busy_retries());
+    let event: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let start = manual.now();
+        while f2.store_busy_retries() == seen_retries && manual.now() - start < FIRST_RETRY_BOUND {
+            manual.sleep(LOOK);
+        }
+        let g = slot2.lock().unwrap();
+        let Some(helpers) = g.as_ref() else { return };
+        let before = f2.content().progress();
+        helpers.stop.store(true, Ordering::SeqCst);
+        helpers.slow.hold(false);
+        rt::until_with("the held upload ended", || helpers.slow.state(), || f2.content().progress() != before);
+    });
+    let script = script_on(&m.manual, vec![(m.manual.now(), event)]);
+    let t0 = m.manual.now();
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    let waited = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    let helpers = slot.lock().unwrap().take();
+    if let Some(mut helpers) = helpers {
+        // A helper put that still waits for the kept slot ends at its
+        // hand-back (`RIG_HAND_BACK`, below one step); the helpers then see
+        // the stop and end.
+        m.manual.advance(STEP);
+        helpers.free();
+    }
+    let yields = fs.content().slot_yields();
+    fs.test_set_pause_hook(None);
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("one-slot");
+    assert!(matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })), "the root commit got {reply:?} after {waited:?}: with one slot the owner sync must use the kept slot");
+    assert!(yields >= 1, "the cut did not hand back: the test did not run the case");
+    assert_eq!(seen.gate_waits(), 2, "two tries: the busy cut and the made one");
+    assert!(waited < REL03_STALL, "the root commit took {waited:?}: a sync waited for the stall limit");
     assert_eq!(released, Ok(()), "the release");
     assert!(committed, "the unmount commits");
     assert!(content == data, "a new mount reads the file back");
