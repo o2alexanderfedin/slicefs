@@ -296,12 +296,17 @@ and lists affected files; it does not scan every physical pack or copy. See [Che
   not try it again. This applies to each mount of the store process. It also
   applies while the mount still serves other requests. The journal of the write log has no
   write-behind. On a slow disk, the kernel can keep many unsynced bytes of the
-  journal. The next sync then waits for all of them. A release or a commit that
-  meets a busy store loses no data. The file stays in memory and in the write
-  log, and a later commit stores it. An unmount that cannot store an open file
-  makes no final commit when the write log keeps the requests, and the next
-  mount replays the log. Before v2.9.2, the final commit covered the log, and
-  the bytes of the file were lost
+  journal. The next sync then waits for all of them. A release on a busy
+  store does not fail. SliceFS stores the file later, and no data is lost.
+  The replay of the write log at the mount start waits while the store makes
+  progress. A commit tries again while the store makes progress. When the
+  store makes no progress for `mount.stall_limit`, `slicefs root commit` and
+  the mount exit with code 75, and the write log stays. On a busy store, the
+  unmount first tries again while the store makes progress. An unmount that
+  cannot store an open file makes no final commit when the write log keeps
+  the requests, and the next mount replays the log. When the unmount gave up
+  on a busy store, the mount exits with code 75. Before v2.9.2, the final
+  commit covered the log, and the bytes of the file were lost
   ([#846](https://github.com/o2alexanderfedin/slicefs/issues/846)). On a disk
   that stops, the daemon can stop.
   The mount then gives `ENOTCONN`.
@@ -314,8 +319,9 @@ and lists affected files; it does not scan every physical pack or copy. See [Che
   of 60 s, a full pack of 32 MiB needs a link of about 550 KiB/s
   (32 MiB / 60 s). On a slower link, no pack upload ends within the limit. Then a request of a mount fails
   with `EIO`, and `slicefs seed` stops with the busy error of the store.
-  Other waits for a free upload slot (the flusher, a commit, a release, the
-  replay of the write log and the collector) also end at this limit.
+  Other waits for a free upload slot (the flusher, a commit, the replay of
+  the write log and the collector) also end at this limit. A release stops
+  its wait after 10 s, as a write does, and SliceFS tries it again later.
 - [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
   container or a systemd unit with a low memory limit, the daemon can be
   stopped by the OOM killer. The defaults do not read that limit.
