@@ -1,9 +1,11 @@
 //! The peak RSS is of the whole process, so this file has one test for a
-//! commit. The other one is long and runs by hand, alone.
+//! commit. The long one runs separately in the extended-tests CI lane.
 
 mod common;
 
-use lab_conformance::{Outcome, Scale, all};
+use lab_conformance::Outcome;
+#[cfg(feature = "extended-tests")]
+use lab_conformance::{Scale, all};
 use lab_proto_a::Place;
 
 #[test]
