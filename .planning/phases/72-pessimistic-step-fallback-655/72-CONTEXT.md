@@ -123,3 +123,17 @@ Not in this phase: the wait case of `wait_step` (done in Phase 69: `STEP_WAIT_MA
 
 *Phase: 72-pessimistic-step-fallback-655*
 *Context gathered: 2026-12-29*
+
+## Planning decisions (2026-12-29, after research)
+
+Reversible choices, decided from the research open questions (72-RESEARCH.md "Open Questions"):
+
+1. **D-10 is amended (research finding).** A real fsync install drops a step at most once per file state (it moves only `last_committed_root` / `last_published_gen`, which only `to_overlay` and the size-0 truncate check), so a real contender cannot reach 16 drops in a row. The real-contender test proves: a real fsync inside `to_overlay` Phase B (a new test seam: `run_push_hook()` at the end of `overlay_base`, with a recursion guard) gives one counted drop, no EIO and correct content; with policy `After(1)` it drives the locked path (one fallback). The red-on-old-code evidence for the EIO comes from `test_drop_steps` (16, 17, 1000) at each site and from the stress harness with `drop_every` 1 and 3 (one file, writer plus fsync loop, debug build). Consequence for the report: in production the fallback is mostly a safety net; the owner hears this in the phase report.
+2. **D-09 is amended.** The append size read and `has_content` check only `generation`, which a flush does not move. Their locked twins are covered by an injected test policy `AlwaysLocked`; it also runs the existing `lock_free_io` write shapes as a broad regression.
+3. **Counter home.** `steps_dropped` and `step_fallbacks` are two new fields at the end of `BusyCounters` / `BusySnapshot` (one shared counter struct through `App`, small merge with Phase 71), shown as flat keys in `LiveStats` (not inside `busy_sources`, which keeps its 7 keys), two text rows and `steps_line`.
+4. **Names (owner questions in the report).** Key `write.step_fallback`; env `SLICEFS_WRITE_STEP_FALLBACK`; flag `--step-fallback` on `slicefs mount`; JSON `live.steps_dropped`, `live.step_fallbacks`; text rows `Steps dropped`, `Step fallbacks`.
+5. **K bound.** `u32`, only 0 is refused.
+6. **Locked step returns `Ok(false)`.** It must not happen (nothing can drop it); if it does, it is an error (EIO with a note), never a loop.
+7. **Locked cap step.** Reuse `rebase_step`, but it must also count `save_steps`, `freed_bytes` and `WRITE_MAX_COPY` as `rebase_unlocked` does; the "never on a request path" doc comments are updated.
+8. **Site 3 (post-apply loop).** The research shape (empty overlay plus one write bigger than the hard cap) is ASSUMED; the executor probes it first and records the red observable on old code (`step_tries` +1 and dirty cost above the cap on return).
+9. **Spike (D-02).** No lock cycle found (storage-engine and chunk-store do not depend on slicefs; rank Gate 1 < Cell 4 < Store 7; `serve` holds the gate for the whole callback). The spike stays as wave-1 task 1, as tests; the P7 token option is not needed unless those tests fail.
