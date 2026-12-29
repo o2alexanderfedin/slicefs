@@ -1,0 +1,152 @@
+{"arm": "slice-2.9.2", "elapsed_ns": 1014127487, "phase": "mount_to_stat", "position": 0, "round": 0, "stage": "populate"}
+{"arm": "slice-2.9.2", "direct_reference": false, "filesystem": "fuse", "phase": "mount_identity", "position": 0, "round": 0}
+{"arm": "slice-2.9.2", "logical_bytes": 237212974, "phase": "posix_copy", "position": 0, "round": 0, "seconds": 15.036747539998032, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "file_directory_fsync", "position": 0, "round": 0, "seconds": 5.2838320750015555, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "logical_bytes": 237214752, "phase": "posix_copy", "position": 0, "round": 0, "seconds": 11.746165134994953, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "file_directory_fsync", "position": 0, "round": 0, "seconds": 5.108597291000478, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "logical_bytes": 237264163, "phase": "posix_copy", "position": 0, "round": 0, "seconds": 11.7453390390001, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "file_directory_fsync", "position": 0, "round": 0, "seconds": 6.402808237995487, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "elapsed_ns": 392573008, "phase": "clean_unmount", "position": 0, "round": 0, "stage": "populate"}
+{"arm": "slice-2.9.2", "elapsed_ns": 1014201864, "phase": "mount_to_stat", "position": 0, "round": 0, "stage": "read"}
+{"arm": "slice-2.9.2", "direct_reference": false, "filesystem": "fuse", "phase": "mount_identity", "position": 0, "round": 0}
+{"arm": "slice-2.9.2", "phase": "mounted_tool_first_use", "position": 0, "round": 0, "seconds": 0.11895943099807482, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_first", "position": 0, "round": 0, "seconds": 3.218623797998589, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_repeat", "position": 0, "round": 0, "seconds": 1.451620167994406, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "logical_bytes": 13397287, "phase": "binary_read_after_execution", "position": 0, "round": 0, "seconds": 0.11133341200184077, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "logical_bytes": 13397287, "phase": "binary_read_repeat", "position": 0, "round": 0, "seconds": 0.1151220430037938, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "compile_run_first", "position": 0, "round": 0, "seconds": 18.948831167996104, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "compile_run_warm_local_build_cache", "position": 0, "round": 0, "seconds": 1.217123319998791, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "verified_manifest", "position": 0, "round": 0, "verified_paths": 14738, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "mounted_tool_first_use", "position": 0, "round": 0, "seconds": 0.10927246399660362, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_first", "position": 0, "round": 0, "seconds": 1.2489148980021127, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_repeat", "position": 0, "round": 0, "seconds": 1.033399093998014, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "logical_bytes": 13397287, "phase": "binary_read_after_execution", "position": 0, "round": 0, "seconds": 0.11673714700009441, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "logical_bytes": 13397287, "phase": "binary_read_repeat", "position": 0, "round": 0, "seconds": 0.11097272299957694, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "compile_run_first", "position": 0, "round": 0, "seconds": 18.858290935000696, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "compile_run_warm_local_build_cache", "position": 0, "round": 0, "seconds": 1.3238576369985822, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "verified_manifest", "position": 0, "round": 0, "verified_paths": 14738, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "mounted_tool_first_use", "position": 0, "round": 0, "seconds": 0.08655808599723969, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_first", "position": 0, "round": 0, "seconds": 2.419799735995184, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_repeat", "position": 0, "round": 0, "seconds": 1.4569324539988884, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "logical_bytes": 13405575, "phase": "binary_read_after_execution", "position": 0, "round": 0, "seconds": 0.11368288299854612, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "logical_bytes": 13405575, "phase": "binary_read_repeat", "position": 0, "round": 0, "seconds": 0.11236145900329575, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "compile_run_first", "position": 0, "round": 0, "seconds": 17.40419412000483, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "compile_run_warm_local_build_cache", "position": 0, "round": 0, "seconds": 1.2588530009961687, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "verified_manifest", "position": 0, "round": 0, "verified_paths": 14740, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "elapsed_ns": 147093287, "phase": "clean_unmount", "position": 0, "round": 0, "stage": "read"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1005433280, "phase": "server_start_to_socket", "position": 1, "round": 0, "stage": "populate"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1014209707, "phase": "mount_to_stat", "position": 1, "round": 0, "stage": "populate"}
+{"arm": "zerofs-1.2.5", "direct_reference": false, "filesystem": "fuse", "phase": "mount_identity", "position": 1, "round": 0}
+{"arm": "zerofs-1.2.5", "logical_bytes": 237212974, "phase": "posix_copy", "position": 1, "round": 0, "seconds": 25.87651612800255, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "file_directory_fsync", "position": 1, "round": 0, "seconds": 12.877366396998696, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 237214752, "phase": "posix_copy", "position": 1, "round": 0, "seconds": 27.94598879700061, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "file_directory_fsync", "position": 1, "round": 0, "seconds": 13.916737945000932, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 237264163, "phase": "posix_copy", "position": 1, "round": 0, "seconds": 27.468803324001783, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "file_directory_fsync", "position": 1, "round": 0, "seconds": 13.15318253300211, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1010322955, "phase": "clean_unmount", "position": 1, "round": 0, "stage": "populate"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1006910994, "phase": "server_shutdown", "position": 1, "round": 0, "stage": "populate"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1006101479, "phase": "server_start_to_socket", "position": 1, "round": 0, "stage": "read"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1018125315, "phase": "mount_to_stat", "position": 1, "round": 0, "stage": "read"}
+{"arm": "zerofs-1.2.5", "direct_reference": false, "filesystem": "fuse", "phase": "mount_identity", "position": 1, "round": 0}
+{"arm": "zerofs-1.2.5", "phase": "mounted_tool_first_use", "position": 1, "round": 0, "seconds": 0.20513022699742578, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_first", "position": 1, "round": 0, "seconds": 4.671377833998122, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_repeat", "position": 1, "round": 0, "seconds": 4.00408301599964, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13397287, "phase": "binary_read_after_execution", "position": 1, "round": 0, "seconds": 0.14916953400097555, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13397287, "phase": "binary_read_repeat", "position": 1, "round": 0, "seconds": 0.10105992000171682, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_first", "position": 1, "round": 0, "seconds": 17.32921472199814, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_warm_local_build_cache", "position": 1, "round": 0, "seconds": 1.8048161070037168, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "verified_manifest", "position": 1, "round": 0, "verified_paths": 14738, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "mounted_tool_first_use", "position": 1, "round": 0, "seconds": 0.44886519399733515, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_first", "position": 1, "round": 0, "seconds": 4.199357893994602, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_repeat", "position": 1, "round": 0, "seconds": 3.74383872999897, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13397287, "phase": "binary_read_after_execution", "position": 1, "round": 0, "seconds": 0.22613429400371388, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13397287, "phase": "binary_read_repeat", "position": 1, "round": 0, "seconds": 0.11050436500227079, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_first", "position": 1, "round": 0, "seconds": 16.887979933002498, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_warm_local_build_cache", "position": 1, "round": 0, "seconds": 1.7343975420008064, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "verified_manifest", "position": 1, "round": 0, "verified_paths": 14738, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "mounted_tool_first_use", "position": 1, "round": 0, "seconds": 0.2589072409973596, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_first", "position": 1, "round": 0, "seconds": 3.9630577249990893, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_repeat", "position": 1, "round": 0, "seconds": 3.5347000550027587, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13405575, "phase": "binary_read_after_execution", "position": 1, "round": 0, "seconds": 0.11798487100168131, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13405575, "phase": "binary_read_repeat", "position": 1, "round": 0, "seconds": 0.0914152489931439, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_first", "position": 1, "round": 0, "seconds": 17.401827677000256, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_warm_local_build_cache", "position": 1, "round": 0, "seconds": 2.4451300199943944, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "verified_manifest", "position": 1, "round": 0, "verified_paths": 14740, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1011210331, "phase": "clean_unmount", "position": 1, "round": 0, "stage": "read"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1015374370, "phase": "server_shutdown", "position": 1, "round": 0, "stage": "read"}
+{"arm": "slice-2.9.2", "elapsed_ns": 1014523203, "phase": "mount_to_stat", "position": 1, "round": 1, "stage": "populate"}
+{"arm": "slice-2.9.2", "direct_reference": false, "filesystem": "fuse", "phase": "mount_identity", "position": 1, "round": 1}
+{"arm": "slice-2.9.2", "logical_bytes": 237212974, "phase": "posix_copy", "position": 1, "round": 1, "seconds": 14.17509677700582, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "file_directory_fsync", "position": 1, "round": 1, "seconds": 3.3781630999947083, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "logical_bytes": 237214752, "phase": "posix_copy", "position": 1, "round": 1, "seconds": 8.539421108005627, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "file_directory_fsync", "position": 1, "round": 1, "seconds": 2.6248941160010872, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "logical_bytes": 237264163, "phase": "posix_copy", "position": 1, "round": 1, "seconds": 8.61571389099845, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "file_directory_fsync", "position": 1, "round": 1, "seconds": 2.773186471000372, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "elapsed_ns": 568513004, "phase": "clean_unmount", "position": 1, "round": 1, "stage": "populate"}
+{"arm": "slice-2.9.2", "elapsed_ns": 1016313975, "phase": "mount_to_stat", "position": 1, "round": 1, "stage": "read"}
+{"arm": "slice-2.9.2", "direct_reference": false, "filesystem": "fuse", "phase": "mount_identity", "position": 1, "round": 1}
+{"arm": "slice-2.9.2", "phase": "mounted_tool_first_use", "position": 1, "round": 1, "seconds": 0.13945920799596934, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_first", "position": 1, "round": 1, "seconds": 1.6021396159994765, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_repeat", "position": 1, "round": 1, "seconds": 1.265902459002973, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "logical_bytes": 13397287, "phase": "binary_read_after_execution", "position": 1, "round": 1, "seconds": 0.12204370599647518, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "logical_bytes": 13397287, "phase": "binary_read_repeat", "position": 1, "round": 1, "seconds": 0.13463825999497203, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "compile_run_first", "position": 1, "round": 1, "seconds": 19.72887613000057, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "compile_run_warm_local_build_cache", "position": 1, "round": 1, "seconds": 1.3087211099991691, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "verified_manifest", "position": 1, "round": 1, "verified_paths": 14738, "version": "1.23.5"}
+{"arm": "slice-2.9.2", "phase": "mounted_tool_first_use", "position": 1, "round": 1, "seconds": 0.09646975099894917, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_first", "position": 1, "round": 1, "seconds": 1.4939651280001272, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_repeat", "position": 1, "round": 1, "seconds": 1.5343812819992309, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "logical_bytes": 13397287, "phase": "binary_read_after_execution", "position": 1, "round": 1, "seconds": 0.1618756099996972, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "logical_bytes": 13397287, "phase": "binary_read_repeat", "position": 1, "round": 1, "seconds": 0.13488597400282742, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "compile_run_first", "position": 1, "round": 1, "seconds": 18.685681848000968, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "compile_run_warm_local_build_cache", "position": 1, "round": 1, "seconds": 1.2739097890007542, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "verified_manifest", "position": 1, "round": 1, "verified_paths": 14738, "version": "1.23.6"}
+{"arm": "slice-2.9.2", "phase": "mounted_tool_first_use", "position": 1, "round": 1, "seconds": 0.09856207399570849, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_first", "position": 1, "round": 1, "seconds": 3.0320020740036853, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "metadata_walk_repeat", "position": 1, "round": 1, "seconds": 3.0237189680046868, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "logical_bytes": 13405575, "phase": "binary_read_after_execution", "position": 1, "round": 1, "seconds": 0.1129025999980513, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "logical_bytes": 13405575, "phase": "binary_read_repeat", "position": 1, "round": 1, "seconds": 0.11807711100118468, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "compile_run_first", "position": 1, "round": 1, "seconds": 18.107755901000928, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "compile_run_warm_local_build_cache", "position": 1, "round": 1, "seconds": 1.5995766780033591, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "phase": "verified_manifest", "position": 1, "round": 1, "verified_paths": 14740, "version": "1.23.7"}
+{"arm": "slice-2.9.2", "elapsed_ns": 286601556, "phase": "clean_unmount", "position": 1, "round": 1, "stage": "read"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1005990853, "phase": "server_start_to_socket", "position": 0, "round": 1, "stage": "populate"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1031451665, "phase": "mount_to_stat", "position": 0, "round": 1, "stage": "populate"}
+{"arm": "zerofs-1.2.5", "direct_reference": false, "filesystem": "fuse", "phase": "mount_identity", "position": 0, "round": 1}
+{"arm": "zerofs-1.2.5", "logical_bytes": 237212974, "phase": "posix_copy", "position": 0, "round": 1, "seconds": 26.301812054000038, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "file_directory_fsync", "position": 0, "round": 1, "seconds": 12.524965718999738, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 237214752, "phase": "posix_copy", "position": 0, "round": 1, "seconds": 26.60830784200516, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "file_directory_fsync", "position": 0, "round": 1, "seconds": 14.270708584001113, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 237264163, "phase": "posix_copy", "position": 0, "round": 1, "seconds": 27.543993596998916, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "file_directory_fsync", "position": 0, "round": 1, "seconds": 11.77467954599706, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1009325454, "phase": "clean_unmount", "position": 0, "round": 1, "stage": "populate"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1008467730, "phase": "server_shutdown", "position": 0, "round": 1, "stage": "populate"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1004098811, "phase": "server_start_to_socket", "position": 0, "round": 1, "stage": "read"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1019872344, "phase": "mount_to_stat", "position": 0, "round": 1, "stage": "read"}
+{"arm": "zerofs-1.2.5", "direct_reference": false, "filesystem": "fuse", "phase": "mount_identity", "position": 0, "round": 1}
+{"arm": "zerofs-1.2.5", "phase": "mounted_tool_first_use", "position": 0, "round": 1, "seconds": 0.16289019100076985, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_first", "position": 0, "round": 1, "seconds": 3.8032625030027702, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_repeat", "position": 0, "round": 1, "seconds": 3.658803551996243, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13397287, "phase": "binary_read_after_execution", "position": 0, "round": 1, "seconds": 0.11168078899936518, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13397287, "phase": "binary_read_repeat", "position": 0, "round": 1, "seconds": 0.09302908399695298, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_first", "position": 0, "round": 1, "seconds": 17.118987255998945, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_warm_local_build_cache", "position": 0, "round": 1, "seconds": 1.8555981690005865, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "verified_manifest", "position": 0, "round": 1, "verified_paths": 14738, "version": "1.23.5"}
+{"arm": "zerofs-1.2.5", "phase": "mounted_tool_first_use", "position": 0, "round": 1, "seconds": 0.17631457700190367, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_first", "position": 0, "round": 1, "seconds": 3.896829390003404, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_repeat", "position": 0, "round": 1, "seconds": 3.525845708005363, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13397287, "phase": "binary_read_after_execution", "position": 0, "round": 1, "seconds": 0.13232905400218442, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13397287, "phase": "binary_read_repeat", "position": 0, "round": 1, "seconds": 0.0969271750000189, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_first", "position": 0, "round": 1, "seconds": 15.756896291000885, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_warm_local_build_cache", "position": 0, "round": 1, "seconds": 1.81029541099997, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "verified_manifest", "position": 0, "round": 1, "verified_paths": 14738, "version": "1.23.6"}
+{"arm": "zerofs-1.2.5", "phase": "mounted_tool_first_use", "position": 0, "round": 1, "seconds": 0.40911136499926215, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_first", "position": 0, "round": 1, "seconds": 4.101778062002268, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "metadata_walk_repeat", "position": 0, "round": 1, "seconds": 3.699392871996679, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13405575, "phase": "binary_read_after_execution", "position": 0, "round": 1, "seconds": 0.13169527200079756, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "logical_bytes": 13405575, "phase": "binary_read_repeat", "position": 0, "round": 1, "seconds": 0.10295226599555463, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_first", "position": 0, "round": 1, "seconds": 16.875542154004506, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "compile_run_warm_local_build_cache", "position": 0, "round": 1, "seconds": 2.1632070609994116, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "phase": "verified_manifest", "position": 0, "round": 1, "verified_paths": 14740, "version": "1.23.7"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1009387743, "phase": "clean_unmount", "position": 0, "round": 1, "stage": "read"}
+{"arm": "zerofs-1.2.5", "elapsed_ns": 1006553204, "phase": "server_shutdown", "position": 0, "round": 1, "stage": "read"}
