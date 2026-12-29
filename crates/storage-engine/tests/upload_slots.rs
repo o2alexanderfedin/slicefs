@@ -1810,9 +1810,16 @@ fn as_owner<T: Send + 'static>(res: &Arc<SlotReservation>, hand: Option<Duration
     std::thread::Builder::new()
         .name("the owner".to_string())
         .spawn(move || {
-            let _hand = HandBack::enter(hand);
-            let _own = res.enter();
-            tx.send(f()).ok();
+            let got = {
+                let _hand = HandBack::enter(hand);
+                let _own = res.enter();
+                f()
+            };
+            // The handle of this thread goes before the result: a drop of
+            // the reservation by the test after the result is then the last
+            // drop.
+            drop(res);
+            tx.send(got).ok();
         })
         .unwrap();
     // real time: watchdog: the bound of the result of the owner call on its own thread
@@ -1828,7 +1835,19 @@ fn reserved_with_one_free_slot(r: &mut Two, res: &Arc<SlotReservation>) {
     let got = as_owner(res, Some(Duration::ZERO), move || a.put(&noise(500, OBJECT))).expect("the put of the owner returns at its hand-back");
     assert!(matches!(got, Err(Error::Busy(d)) if d == Duration::ZERO), "the put of the owner gave {got:?}: it must hand back at once");
     assert!(r.a.slot_reserved(false), "the hand-back of the owner did not register the reservation");
+    release_one_freed(r);
+}
+
+/// One held upload of writer A ends, and its slot is free: the turnstile
+/// says that the backend write ended, but the writer frees the slot (and
+/// counts the event) after that, on the thread of the upload. So the call
+/// waits for the event of writer A (a real-time event poll). Before, a try
+/// right after `release_one` could still find the slot taken (#71-16, a
+/// flake of res03 in the suites).
+fn release_one_freed(r: &Two) {
+    let events = r.a.slot_events();
     r.gate.release_one();
+    until(&|| "the upload end of writer A did not free its slot".to_string(), || r.a.slot_events() > events);
 }
 
 /// The next free slot is kept for the owner: after one held upload ends, a
@@ -1887,7 +1906,7 @@ fn res03_with_two_slots_other_puts_still_store_while_a_reservation_waits() {
     let mut r = Two::case1();
     let res = Arc::new(SlotReservation::new());
     reserved_with_one_free_slot(&mut r, &res);
-    r.gate.release_one();
+    release_one_freed(&r);
     let data = noise(504, OBJECT);
     let progress = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
     assert!(matches!(r.a.try_put(&data).unwrap(), Put::Stored(_)), "a put that is not the owner found no slot: the reservation keeps more than one slot");
@@ -1946,7 +1965,7 @@ fn res05_a_flush_waits_for_the_kept_slot_unless_it_is_the_owner() {
     let got = as_owner(&res, Some(Duration::ZERO), move || a.put(&noise(610, OBJECT))).expect("the put of the owner returns");
     assert!(matches!(got, Err(Error::Busy(_))), "the put of the owner gave {got:?}");
     assert!(one.a.slot_reserved(false), "no reservation: the test did not run the case");
-    one.gate.release_one();
+    release_one_freed(&one);
     let (a, waits) = (one.a.clone(), one.a.slot_waits());
     let got = as_owner(&res, None, move || a.flush()).expect("the flush of the owner did not return: it waited for its own reservation");
     assert!(got.is_ok(), "the flush of the owner gave {got:?}");
