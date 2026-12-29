@@ -1954,3 +1954,94 @@ fn res05_a_flush_waits_for_the_kept_slot_unless_it_is_the_owner() {
     drop(res);
     one.reads_back(&[], 0);
 }
+
+/// One reservation of a kind for each writer: a second owner whose put
+/// hands back does not register. It is not the owner of the kept slot, so
+/// it finds no slot; after the drop of the first reservation its next
+/// hand-back registers its own.
+#[test]
+fn res06_a_second_owner_does_not_register_and_does_not_get_the_kept_slot() {
+    let _dog = watchdog("res06_a_second_owner_does_not_register_and_does_not_get_the_kept_slot", DOG);
+    let mut r = Two::case1();
+    let first = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &first);
+    let second = Arc::new(SlotReservation::new());
+    let a = r.a.clone();
+    let got = as_owner(&second, Some(Duration::ZERO), move || a.try_put(&noise(700, OBJECT))).expect("the try of the second owner returns");
+    assert!(matches!(got, Ok(Put::NoSlot { large: false })), "the second owner got {got:?}: the kept slot is for the first owner");
+    drop(first);
+    assert!(!r.a.slot_reserved(false), "the drop of the first reservation did not end it");
+    r.gate.release_one();
+    // Both slots are free: fill one, then the hand-back of the second owner
+    // on a full writer registers its own reservation.
+    r.gate.hold_next(2);
+    let held: Vec<Vec<u8>> = (1..=2).map(|n| noise(710 + n, OBJECT)).collect();
+    r.fillers.push(r.spawn_puts("held-3", held.clone()));
+    r.gate.wait_held(1);
+    r.fillers.push(r.spawn_puts("held-4", vec![noise(713, OBJECT)]));
+    r.gate.wait_held(2);
+    let a = r.a.clone();
+    let got = as_owner(&second, Some(Duration::ZERO), move || a.put(&noise(714, OBJECT))).expect("the put of the second owner returns");
+    assert!(matches!(got, Err(Error::Busy(_))), "the put of the second owner gave {got:?}");
+    assert!(r.a.slot_reserved(false), "the second owner did not register after the first one ended");
+    drop(second);
+    r.filled.extend(held);
+    r.filled.push(noise(713, OBJECT));
+    r.reads_back(&[], 0);
+}
+
+/// One writer for each reservation: a reservation that writer A keeps does
+/// not register in writer B when a put of the owner on B hands back.
+#[test]
+fn res07_a_reservation_kept_by_one_writer_does_not_register_in_another() {
+    let _dog = watchdog("res07_a_reservation_kept_by_one_writer_does_not_register_in_another", DOG);
+    let mut r = Two::case1();
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    // Fill both slots of writer B with held uploads (one upload of writer A
+    // is still held).
+    r.gate.hold_next(2);
+    let mut fill_b = Vec::new();
+    for (k, data) in [vec![noise(801, OBJECT), noise(802, OBJECT)], vec![noise(803, OBJECT)]].into_iter().enumerate() {
+        let b = r.b.clone();
+        fill_b.push(std::thread::Builder::new().name(format!("b-held-{k}")).spawn(move || data.iter().map(|d| b.put(d)).collect::<Vec<_>>()).unwrap());
+        r.gate.wait_held(k + 2);
+    }
+    r.gate.wait_held(3);
+    let b = r.b.clone();
+    let got = as_owner(&res, Some(Duration::ZERO), move || b.put(&noise(804, OBJECT))).expect("the put of the owner on writer B returns");
+    assert!(matches!(got, Err(Error::Busy(_))), "the put of the owner on writer B gave {got:?}");
+    assert!(r.a.slot_reserved(false), "writer A lost the reservation");
+    assert!(!r.b.slot_reserved(false), "writer B registered a reservation that writer A keeps");
+    drop(res);
+    r.gate.open();
+    for h in fill_b {
+        assert!(h.join().unwrap().iter().all(Result::is_ok), "a put of writer B failed");
+    }
+    r.reads_back(&[], 0);
+}
+
+/// The kind of the reservation comes from the put that handed back: a large
+/// put (case 2: the large slots, held by the upload threads) registers a
+/// reservation of the large slots only. When a large upload ends, the
+/// owner gets the freed large slot.
+#[test]
+fn res08_a_large_put_of_the_owner_reserves_a_large_slot() {
+    let _dog = watchdog("res08_a_large_put_of_the_owner_reserves_a_large_slot", DOG);
+    let mut r = Two::case2();
+    r.fill_large();
+    let res = Arc::new(SlotReservation::new());
+    let a = r.a.clone();
+    let got = as_owner(&res, Some(Duration::ZERO), move || a.put(&noise(900, LARGE))).expect("the large put of the owner returns");
+    assert!(matches!(got, Err(Error::Busy(d)) if d == Duration::ZERO), "the large put of the owner gave {got:?}");
+    assert!(r.a.slot_reserved(true), "no reservation of the large slots");
+    assert!(!r.a.slot_reserved(false), "a large put reserved a slot of the packs of many objects");
+    r.gate.release_one();
+    // The owner waits (no hand-back) until the upload thread frees its
+    // large slot: the event wakes it, and the clock does not move.
+    let (a, mine) = (r.a.clone(), noise(902, LARGE));
+    let got = as_owner(&res, None, move || a.put(&mine)).expect("the large put of the owner did not get the freed large slot");
+    assert!(got.is_ok(), "the large put of the owner gave {got:?}: the kept large slot is for it");
+    drop(res);
+    r.reads_back(&[noise(902, LARGE)], 0);
+}
