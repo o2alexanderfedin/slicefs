@@ -232,7 +232,7 @@ fn one_change_in_every_tree_grows_with_height() {
 /// The same check at 1,000,000 files (by hand: `cargo test --release -p
 /// metadata --test commit_counter_tests -- --ignored`).
 #[test]
-#[ignore = "large: run by hand in a release build"]
+#[cfg(feature = "extended-tests")]
 fn one_change_at_one_million_files() {
     one_change_in_every_tree([10_000, 1_000_000]);
 }

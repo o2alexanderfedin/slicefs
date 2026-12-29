@@ -64,7 +64,7 @@ fn payload_on_disk_64mib() {
 }
 
 #[test]
-#[ignore = "long: see LONG-TESTS.md"]
+#[cfg(feature = "extended-tests")]
 fn payload_on_disk_1gib() {
     let n = growth(CrashModel::AckDurable, 1024 * MIB);
     println!("the peak RSS rose by {} KiB", n >> 10);

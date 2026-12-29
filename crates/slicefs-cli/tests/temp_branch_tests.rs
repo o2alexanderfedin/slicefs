@@ -698,10 +698,9 @@ fn a_start_whose_commit_after_the_replay_fails_keeps_the_lease() {
 /// The child: a temp mount that writes and commits, says `READY`, and waits to
 /// be killed. It ends by itself when its parent is gone or after `LIMIT`.
 #[test]
-#[ignore = "runs as the child of a_crashed_temp_mount_is_removed_by_the_expiry_sweep, with TEMP_CHILD set"]
 fn temp_child() {
-    let app = common::app(None);
     let Ok(spec) = std::env::var("TEMP_CHILD") else { return };
+    let app = common::app(None);
     let (store, hash) = spec.split_once('|').expect("store|hash");
     let started = start(&app, Path::new(store), &temp_args(hash), None).unwrap();
     write_file(&started.fs, "t.txt", b"before the kill");
@@ -722,7 +721,7 @@ fn temp_child() {
 fn spawn_temp_mount(dir: &Path, store: &Path, hash: &str) -> Child {
     let out = dir.join("child.out");
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "temp_child", "--ignored", "--nocapture", "--test-threads", "1"])
+        .args(["--exact", "temp_child", "--nocapture", "--test-threads", "1"])
         .env("TEMP_CHILD", format!("{}|{hash}", store.display()))
         // A child that is killed leaves a profile that the coverage merge refuses.
         .env("LLVM_PROFILE_FILE", "/dev/null")

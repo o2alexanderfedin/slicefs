@@ -117,7 +117,7 @@ fn the_bugs_that_need_no_crash_are_found() {
 }
 
 #[test]
-#[ignore = "long: many real syncs"]
+#[cfg(feature = "extended-tests")]
 fn with_real_syncs() {
     let lab = lab(StubBug::None, TempWorld::new);
     let mut bad = Vec::new();

@@ -28,6 +28,8 @@ path = "examples/gen_assets.rs"
 test = true
 
 [features]
+extended-tests = []
+live-s3-tests = ["s3"]
 # Lock hold and wait times in the stress harness report.
 lock-stats = ["slicefs/lock-stats"]
 # Lock cycle detection and the harness watchdog (stress builds).
@@ -80,3 +82,13 @@ hdrhistogram = { version = "7.6", default-features = false }
 # example `gen_assets` uses them; they are not in the binary `slicefs`.
 clap_complete = "4.6"
 clap_mangen   = "0.3"
+
+[[test]]
+name = "s3_front_tests"
+path = "tests/s3_front_tests.rs"
+required-features = ["live-s3-tests"]
+
+[[test]]
+name = "small_file_bench"
+path = "tests/small_file_bench.rs"
+required-features = ["extended-tests"]

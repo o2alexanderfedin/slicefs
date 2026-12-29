@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[test]
-#[ignore]
 fn small_file_cost() {
     let dir = tempfile::tempdir().unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
@@ -35,7 +34,6 @@ fn small_file_cost() {
 
 /// pjdfstest open/25: one byte at 2 GiB + 1. Run with --ignored --nocapture.
 #[test]
-#[ignore]
 fn sparse_2gib_write_cost() {
     let dir = tempfile::tempdir().unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
@@ -51,7 +49,6 @@ fn sparse_2gib_write_cost() {
 
 /// Memory of a small read in the middle of a large file. Run with --ignored --nocapture.
 #[test]
-#[ignore]
 fn mid_file_read_cost() {
     let dir = tempfile::tempdir().unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
@@ -72,7 +69,6 @@ fn mid_file_read_cost() {
 
 /// Memory around a 200 MiB zero gap. Run with --ignored --nocapture.
 #[test]
-#[ignore]
 fn zero_gap_memory() {
     let dir = tempfile::tempdir().unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));

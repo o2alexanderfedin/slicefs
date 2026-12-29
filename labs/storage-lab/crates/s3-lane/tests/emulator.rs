@@ -30,7 +30,6 @@ fn setting(name: &str, default: u64) -> u64 {
 
 /// One thread, one pass over every call of the client.
 #[test]
-#[ignore = "needs an S3 emulator: scripts/emulator.sh smoke <server>"]
 fn smoke() {
     let lane = lane();
     let dir = new_prefix("smoke");
@@ -103,7 +102,6 @@ fn smoke() {
 /// some rounds with large bodies. With a large body, a server that checks the
 /// key first and writes later lets several threads win.
 #[test]
-#[ignore = "long; needs an S3 emulator: scripts/emulator.sh race <server>"]
 fn create_race() {
     let lane = lane();
     for (name, cfg) in [

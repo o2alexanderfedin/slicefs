@@ -26,7 +26,7 @@
 #        scripts/docker-linux-test/run.sh s1   (spike S1 control: the probe shows request overlap on Linux; by hand)
 #        scripts/docker-linux-test/run.sh s4   (spike S4: FUSE queue depth during random writes and readahead; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh s6 [files]   (spike S6: small fsynced files per WAL strategy; by hand, not in CI)
-#        scripts/docker-linux-test/run.sh harness <test-name>   (one ignored test of the stress harness in release, no mount: s3_store_lock, s5_gate_fairness, s7_budget_baseline (S7_SERIALIZE=0 for the parallel form, S7_FLUSHER=1 for the flusher form, S7_THREADS=n writers, default 4; S7_STORE_WAIT_MS=n is read, printed and ignored: the engine front has no such wait); HARNESS_FEATURES=lock-stats for lock rows; by hand, not in CI)
+#        scripts/docker-linux-test/run.sh harness <test-name>   (one extended test of the stress harness in release, no mount: s3_store_lock, s5_gate_fairness, s7_budget_baseline (S7_SERIALIZE=0 for the parallel form, S7_FLUSHER=1 for the flusher form, S7_THREADS=n writers, default 4; S7_STORE_WAIT_MS=n is read, printed and ignored: the engine front has no such wait); HARNESS_FEATURES=lock-stats for lock rows; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh pool-bench   (POOL-05 bench: 16 clients at 1-16 workers, release; POOL_BENCH_QUICK=1, POOL_BENCH_N, POOL_BENCH_ROUNDS, POOL_BENCH_EXTRA; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh coverage   (TSAFE-05: line coverage of the tests and the FUSE smoke; COVERAGE_FLOOR gates the tests number; see coverage.sh)
 #        scripts/docker-linux-test/run.sh crash kill|stop   (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml; see crash-host.sh)
@@ -129,7 +129,7 @@ case "${1:-all}" in
   pool-bench) "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/pool-bench.sh /target/release/slicefs' ;;
   s6) shift; "${RUN[@]}" bash -c 'cargo build -q --release -p slicefs-cli && { case $(uname -r) in *orbstack*) w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w;; esac; } && /dk/s6-smallfsync.sh /target/release/slicefs "$@"' _ ${@+"$@"} ;;
   harness)
-    # One ignored test of the stress harness (spikes S3, S5, S6, S7), in release.
+    # One extended test of the stress harness (spikes S3, S5, S6, S7), in release.
     # This mode does not mount anything: no FUSE device, no SYS_ADMIN, no unshare.
     # HARNESS_FEATURES (for example lock-stats) is passed to cargo only when set;
     # the STRESS_*, S3_*, S5_*, S6_* and S7_* variables pass through from the host.
@@ -142,7 +142,7 @@ case "${1:-all}" in
       -e S6_FILES -e S7_FILE_MIB -e S7_WRITE_MIB -e S7_COMMIT_SECS -e S7_SERIALIZE -e S7_FLUSHER -e S7_THREADS -e S7_STORE_WAIT_MS \
       slicefs-fusetest bash -c '
         rustc -V
-        cargo test -q --release -p slicefs-cli ${HARNESS_FEATURES:+--features "$HARNESS_FEATURES"} --test stress_harness -- --ignored --exact --nocapture "$@"' harness ${@+"$@"} ;;
+        cargo test -q --release -p slicefs-cli --features "extended-tests${HARNESS_FEATURES:+,$HARNESS_FEATURES}" --test stress_harness -- --exact --nocapture "$@"' harness ${@+"$@"} ;;
   limits) shift; exec "$HERE/limits.sh" "$@" ;;
   index-bench) shift; exec "$HERE/index-bench.sh" "$@" ;;
   crash) exec "$HERE/crash-host.sh" "$@" ;;

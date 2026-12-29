@@ -49,14 +49,14 @@ fn some_properties_with_scratch_in_a_directory() {
 }
 
 #[test]
-#[ignore = "3 minutes"]
+#[cfg(feature = "extended-tests")]
 fn whole_suite_with_scratch_in_a_directory() {
     in_a_directory("all", |p| !SLOW.contains(&p.name));
 }
 
 /// A GC waits 2 s at each call that can park the writer.
 #[test]
-#[ignore = "50 s of waits"]
+#[cfg(feature = "extended-tests")]
 fn gc_parked_writer_with_tiny_sizes() {
     common::run(TINY, common::world, |p| p.name == "gc_parked_writer");
 }

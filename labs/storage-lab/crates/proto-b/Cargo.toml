@@ -15,3 +15,11 @@ lab-conformance = { path = "../conformance" }
 lab-devices = { path = "../devices" }
 lab-s3-world = { path = "../s3-world" }
 lab-world = { path = "../world" }
+
+[features]
+extended-tests = []
+
+[[test]]
+name = "full"
+path = "tests/full.rs"
+required-features = ["extended-tests"]

@@ -37,6 +37,7 @@ use metadata::wal::WalConfig;
 use slicefs::stop::StopSignal;
 use slicefs_cli::commit_timer::timed_commit;
 use slicefs_cli::filesystem::{Admit, SliceFsFilesystem, DIRTY_BUDGET};
+#[cfg(feature = "extended-tests")]
 use slicefs_cli::flusher;
 use slicefs_cli::handlers::{
     self as h, retry_busy, AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, OpenResult,
@@ -170,6 +171,7 @@ struct Config {
 /// A number from the environment, with a range. Out of range panics with the
 /// variable name; the value is only ever used as a number (never a path or a
 /// command).
+#[cfg(feature = "extended-tests")]
 fn env_num(name: &str, default: u64, lo: u64, hi: u64) -> u64 {
     let Ok(s) = std::env::var(name) else { return default };
     let v: u64 = s.trim().parse().unwrap_or_else(|_| panic!("{name} must be a number in {lo}..={hi}"));
@@ -177,6 +179,7 @@ fn env_num(name: &str, default: u64, lo: u64, hi: u64) -> u64 {
     v
 }
 
+#[cfg(feature = "extended-tests")]
 impl Config {
     /// The long run (by hand): `STRESS_THREADS` (1..=64, default 8),
     /// `STRESS_SECS` (1..=3600, default 60), `STRESS_FILE_MIB` (1..=4096,
@@ -207,6 +210,7 @@ impl Config {
 
 /// `STRESS_MODE`: `one-file`, `many-files`, `multi-handle` or `both`
 /// (default: one-file and many-files).
+#[cfg(feature = "extended-tests")]
 fn modes_from_env() -> Vec<Mode> {
     match std::env::var("STRESS_MODE").as_deref() {
         Err(_) | Ok("both") => vec![Mode::OneFile, Mode::ManyFiles],
@@ -220,6 +224,7 @@ fn modes_from_env() -> Vec<Mode> {
 /// No unbounded wait: if the run does not end in `limit`, print the seed and
 /// abort the process. Dropping the sender (the end of a run) stops the thread,
 /// so it never fires in a later test of the same binary.
+#[cfg(feature = "extended-tests")]
 fn watchdog(limit: Duration, seed: u64) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
@@ -1718,7 +1723,6 @@ const CHILD_LIMIT: Duration = Duration::from_secs(60);
 /// so it aborts the process at once. The child runs under the output
 /// capture of the test harness, as the suite does.
 #[test]
-#[ignore = "runs as the child of a_watchdog_abort_prints_its_line_on_stderr, with STRESS_WATCHDOG_CHILD set"]
 fn watchdog_child() {
     if std::env::var_os("STRESS_WATCHDOG_CHILD").is_none() {
         return;
@@ -1744,7 +1748,7 @@ fn a_watchdog_abort_prints_its_line_on_stderr() {
     let (out, err) = (out_dir.path().join("out"), out_dir.path().join("err"));
     let start = Instant::now();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "watchdog_child", "--ignored", "--test-threads", "1"])
+        .args(["--exact", "watchdog_child", "--test-threads", "1"])
         .env("STRESS_WATCHDOG_CHILD", "1")
         .env("RUST_BACKTRACE", "0")
         .stdin(std::process::Stdio::null())
@@ -1777,7 +1781,7 @@ fn a_watchdog_abort_prints_its_line_on_stderr() {
 
 /// The long run, by hand (use `--release`). Env vars: see `Config::from_env`.
 #[test]
-#[ignore = "long run by hand: STRESS_THREADS STRESS_SECS STRESS_FILE_MIB STRESS_SEED STRESS_SERIALIZE STRESS_MODE STRESS_DROP_EVERY STRESS_DIRTY_LIMIT_KIB; use --release"]
+#[cfg(feature = "extended-tests")]
 fn long_run() {
     for mode in modes_from_env() {
         let cfg = Config::from_env(Config { mode, ..short_cfg(mode) });
@@ -1903,10 +1907,13 @@ fn crash_replay_matches_apply() {
 // (`-- --ignored --exact <name>`) and calls `lock_stats::reset()` before it
 // measures. All of them are ignored tests, so the suite and CI never run them.
 
+#[cfg(feature = "extended-tests")]
 const MIB: usize = 1 << 20;
+#[cfg(feature = "extended-tests")]
 const MIB_BLOCKS: usize = MIB / BLOCK;
 
 /// A comma list from the environment, every value in `lo..=hi`.
+#[cfg(feature = "extended-tests")]
 fn env_list(name: &str, default: &str, lo: u64, hi: u64) -> Vec<u64> {
     let s = std::env::var(name).unwrap_or_else(|_| default.to_string());
     let v: Vec<u64> = s
@@ -1922,11 +1929,13 @@ fn env_list(name: &str, default: &str, lo: u64, hi: u64) -> Vec<u64> {
 
 /// A context for the spike tests: no mode, no models; the file system, the
 /// gate and the harness mutex only.
+#[cfg(feature = "extended-tests")]
 fn spike_ctx(serialize: bool, seed: u64, threads: usize, wal: WalConfig) -> Ctx {
     spike_ctx_with(serialize, seed, threads, wal, metadata::refs::options())
 }
 
 /// `spike_ctx` with chunk store options.
+#[cfg(feature = "extended-tests")]
 fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, opts: chunk_store::Options) -> Ctx {
     let dir = TempDir::new().unwrap();
     let fs = common::new_fs_with_options(dir.path(), wal.clone(), opts);
@@ -1968,6 +1977,7 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
 }
 
 /// Create an empty file; the inode and the open handle.
+#[cfg(feature = "extended-tests")]
 fn create_file(fs: &SliceFsFilesystem, parent: u64, name: &str, seed: u64) -> (u64, u64) {
     match h::handle_create(fs, parent, name, S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR) {
         CreateResult::Ok(ino, fh, _) => (ino, fh),
@@ -1977,6 +1987,7 @@ fn create_file(fs: &SliceFsFilesystem, parent: u64, name: &str, seed: u64) -> (u
 
 /// Peak resident set of this process in MiB. `ru_maxrss` is KiB on Linux and
 /// bytes on macOS; this is the one place that knows.
+#[cfg(feature = "extended-tests")]
 fn peak_rss_mib() -> u64 {
     // SAFETY: getrusage writes one rusage struct; zeroed is a valid value for it.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
@@ -1992,6 +2003,7 @@ fn peak_rss_mib() -> u64 {
 
 /// Peak resident set of this process in MiB from the `VmHWM:` line of
 /// `/proc/self/status` (kB). Linux only; `None` on other systems.
+#[cfg(feature = "extended-tests")]
 fn vmhwm_mib() -> Option<u64> {
     if !cfg!(target_os = "linux") {
         return None;
@@ -2006,6 +2018,7 @@ fn vmhwm_mib() -> Option<u64> {
 /// `alloc_tune::stats` (live heap and free kept by malloc) and `VmRSS`,
 /// `RssAnon`, `RssFile` of `/proc/self/status` (0 where there is none), all
 /// in MiB. `None` where the allocator gives no numbers.
+#[cfg(feature = "extended-tests")]
 mod s7mem {
     use slicefs_cli::alloc_tune;
 
@@ -2065,10 +2078,12 @@ mod s7mem {
     }
 }
 
+#[cfg(any(feature = "extended-tests", feature = "lock-stats"))]
 fn ms(v: u64) -> f64 {
     v as f64 / 1_000_000.0
 }
 
+#[cfg(feature = "extended-tests")]
 fn print_first(label: &str, seed: u64, found: &[Mismatch]) {
     for m in found.iter().take(20) {
         println!("{label} MISMATCH seed={seed} op={} block={:?} {}", m.op, m.block, m.detail);
@@ -2078,6 +2093,7 @@ fn print_first(label: &str, seed: u64, found: &[Mismatch]) {
 // ---- S3: store lock contention ----------------------------------------------
 
 /// 1 MiB of seeded bytes for thread `t`, the base of every write of that thread.
+#[cfg(feature = "extended-tests")]
 fn s3_base(seed: u64, t: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(MIB);
     for b in 0..MIB_BLOCKS as u64 {
@@ -2089,6 +2105,7 @@ fn s3_base(seed: u64, t: usize) -> Vec<u8> {
 /// The 1 MiB of write `i` of thread `t`: the base with an 8-byte stamp in each
 /// 4 KiB, so every chunk of every write differs (no dedup shortcut) and the
 /// read phase can rebuild the expected bytes without holding the file.
+#[cfg(feature = "extended-tests")]
 fn s3_fill(base: &[u8], seed: u64, t: usize, i: u64, buf: &mut Vec<u8>) {
     buf.clear();
     buf.extend_from_slice(base);
@@ -2099,6 +2116,7 @@ fn s3_fill(base: &[u8], seed: u64, t: usize, i: u64, buf: &mut Vec<u8>) {
     }
 }
 
+#[cfg(feature = "extended-tests")]
 struct S3Out {
     write_mb_s: f64,
     read_mb_s: f64,
@@ -2111,6 +2129,7 @@ struct S3Out {
 /// phase and a read phase. Throughput is the bytes of a phase over the
 /// longest time any thread spent inside the wrapped calls (the buffer fill and
 /// the compare are not counted).
+#[cfg(feature = "extended-tests")]
 fn s3_one(n: usize, file_mib: u64, serialize: bool, seed: u64) -> S3Out {
     // Safe subset: every file keeps at most 4 MiB dirty, and N x 4 MiB stays
     // below the dirty budget, so no write takes another file's state out.
@@ -2202,7 +2221,7 @@ fn s3_one(n: usize, file_mib: u64, serialize: bool, seed: u64) -> S3Out {
 /// `--features lock-stats`; the MB/s of the second pass include the cost of
 /// the recorder, so take MB/s from the first pass and lock rows from the second.
 #[test]
-#[ignore = "spike S3, by hand: S3_THREADS S3_FILE_MIB S3_SERIALIZE; use --release; run once without and once with --features lock-stats"]
+#[cfg(feature = "extended-tests")]
 fn s3_store_lock() {
     let threads = env_list("S3_THREADS", "1,2,4,8", 1, 15);
     let file_mib = env_num("S3_FILE_MIB", 256, 1, 4096);
@@ -2249,6 +2268,7 @@ fn s3_store_lock() {
 // ---- S5: commit gate fairness -------------------------------------------------
 
 /// The p50, p99 and max of a histogram in ms, as `max=<x> p99=<x> p50=<x> n=<n>`.
+#[cfg(feature = "extended-tests")]
 fn tail_ms(h: &Histogram<u64>) -> String {
     format!(
         "max={:.1} p99={:.1} p50={:.1} n={}",
@@ -2264,7 +2284,7 @@ fn tail_ms(h: &Histogram<u64>) -> String {
 /// What counts is the wait of a NEW shared holder while a commit is active: the
 /// std `RwLock` queues readers behind a waiting writer.
 #[test]
-#[ignore = "spike S5, by hand: S5_FILES S5_SECS S5_HOLD_MS; use --release"]
+#[cfg(feature = "extended-tests")]
 fn s5_gate_fairness() {
     let files = env_num("S5_FILES", 78_000, 1, 1_000_000) as usize;
     let secs = env_num("S5_SECS", 30, 1, 600);
@@ -2424,7 +2444,7 @@ fn s5_gate_fairness() {
 /// the three WAL strategies, two interleaved passes. No FUSE: the cost of
 /// SliceFS only.
 #[test]
-#[ignore = "spike S6 in process (macOS numbers, no mount), by hand: S6_FILES; use --release"]
+#[cfg(feature = "extended-tests")]
 fn s6_small_fsync() {
     let files = env_num("S6_FILES", 2000, 10, 20_000) as usize;
     let seed = seed_from_env();
@@ -2483,7 +2503,7 @@ fn s6_small_fsync() {
 /// counts that the default worker count can give, phase 21 [Step limit]).
 /// Above that count the S7 line shows the result and nothing is asserted.
 #[test]
-#[ignore = "spike S7 baseline: S7_THREADS S7_FILE_MIB S7_WRITE_MIB S7_COMMIT_SECS S7_SERIALIZE S7_FLUSHER S7_STORE_WAIT_MS; use --release"]
+#[cfg(feature = "extended-tests")]
 fn s7_budget_baseline() {
     // As the daemon does at start (`run_mount`), before the threads of S7 start.
     let mmap_threshold = slicefs_cli::alloc_tune::tune_at_start();
@@ -2733,8 +2753,10 @@ fn s7_budget_baseline() {
 }
 
 /// Stops the signal when it drops (also on a panic).
+#[cfg(feature = "extended-tests")]
 struct StopOnDrop<'a>(&'a StopSignal);
 
+#[cfg(feature = "extended-tests")]
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
         self.0.stop();
@@ -2743,8 +2765,10 @@ impl Drop for StopOnDrop<'_> {
 
 /// Stops the flusher of the S7 flusher form when it drops (also on a panic):
 /// throttled writers then write and pay, and the scope join does not wait.
+#[cfg(feature = "extended-tests")]
 struct StopFlusher<'a>(&'a SliceFsFilesystem);
 
+#[cfg(feature = "extended-tests")]
 impl Drop for StopFlusher<'_> {
     fn drop(&mut self) {
         self.0.stop_flusher();

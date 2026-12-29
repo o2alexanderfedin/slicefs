@@ -18,3 +18,7 @@ lab-proto-c = { path = "../proto-c" }
 lab-s3-world = { path = "../s3-world" }
 lab-world = { path = "../world" }
 tempfile = "3"
+
+[features]
+extended-tests = []
+live-s3-tests = []

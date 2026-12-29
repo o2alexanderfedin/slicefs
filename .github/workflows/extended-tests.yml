@@ -1,0 +1,44 @@
+name: Explicit extended tests
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: extended-tests-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/no-ignored-tests.sh
+  extended:
+    name: Extended (${{ matrix.lane }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [product, lab]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+      - run: bash scripts/extended-tests.sh "${{ matrix.lane }}"
+  live-s3:
+    name: Product live S3 (${{ matrix.server }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [versitygw, rustfs]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
+      - run: bash scripts/storage-s3/emulator.sh test "${{ matrix.server }}"

@@ -15,7 +15,7 @@ fn bounded_memory() {
 
 /// Gate G2: 1 GiB. See LONG-TESTS.md.
 #[test]
-#[ignore = "long: writes 1 GiB under each crash model"]
+#[cfg(feature = "extended-tests")]
 fn bounded_memory_1gib() {
     let mut lab = common::lab(Place::Auto);
     lab.scale = Scale::Full;

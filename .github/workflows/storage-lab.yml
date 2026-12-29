@@ -5,15 +5,13 @@ name: Storage lab
 #
 # - lab: the tests with the fault mocks, on each pull request that changes the
 #   lab. It needs no Docker and no server.
-# - emulator: the S3 servers in Docker, started by hand only. D10 also wants it
-#   on a push to main. The coordinator adds that trigger after the first race by
-#   hand has passed, because a long test needs the permission of the owner.
+# - emulator: the S3 servers in Docker, run on lab changes and manual dispatch.
 #
 # No job has a secret. The keys of the servers are test keys of a local
 # container.
 on:
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, perf/index-compat-integration-729-730]
     paths:
       - "labs/storage-lab/**"
       - ".github/workflows/storage-lab.yml"
@@ -63,9 +61,8 @@ jobs:
 
   emulator:
     name: S3 emulator (${{ matrix.server }})
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -100,7 +97,7 @@ jobs:
         run: labs/storage-lab/scripts/emulator.sh race "${{ matrix.server }}"
 
       - name: Build the tests of the S3 world
-        run: cargo test --manifest-path labs/storage-lab/Cargo.toml -p lab-s3-world --test emulator --no-run
+        run: cargo test --manifest-path labs/storage-lab/Cargo.toml -p lab-s3-world --features live-s3-tests --test emulator --no-run
 
       # The script stops the server by its name.
       - name: The S3 world
@@ -108,7 +105,8 @@ jobs:
           settings=$(labs/storage-lab/scripts/emulator.sh start "${{ matrix.server }}")
           trap 'labs/storage-lab/scripts/emulator.sh stop "${{ matrix.server }}"' EXIT
           eval "$settings"
-          cargo test --manifest-path labs/storage-lab/Cargo.toml -p lab-s3-world --test emulator -- --ignored
+          cargo test --manifest-path labs/storage-lab/Cargo.toml -p lab-s3-world --features live-s3-tests --test emulator -- --test-threads=1
+          cargo test --release --locked --manifest-path labs/storage-lab/Cargo.toml -p lab-matrix --features live-s3-tests --test matrix -- --exact s3_server --nocapture --test-threads=1
 
       # Keep the compiled dependencies, drop the build output of the lab
       # crates and the unpacked registry sources (scripts/ci/cache-prune.py).

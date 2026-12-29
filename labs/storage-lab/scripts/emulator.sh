@@ -81,15 +81,15 @@ stop() {
     docker rm -f -v "$name" >/dev/null
 }
 
-# Runs one ignored test on one server. The caller gives it a subshell, so each
+# Runs one live S3 test on one server. The caller gives it a subshell, so each
 # server has its own EXIT trap.
 run_test() {
     select_server "$1"
     cd "$lab"
     # Build first, so no server waits for the compiler.
-    cargo test --locked -p s3-lane --test emulator --no-run
+    cargo test --locked -p s3-lane --features live-s3-tests --test emulator --no-run
     start "$1"
-    cargo test --locked -p s3-lane --test emulator -- --ignored --exact --nocapture "$2"
+    cargo test --locked -p s3-lane --features live-s3-tests --test emulator -- --exact --nocapture "$2"
 }
 
 [ $# -ge 1 ] && [ $# -le 2 ] || usage

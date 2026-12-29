@@ -11,6 +11,7 @@ sha2.workspace = true
 fastcdc.workspace = true
 
 [features]
+extended-tests = []
 # A second, test-only hasher (`hash::TestKeyedBlake3`) in the registry, for
 # tests of hash changes in the crates that use the store.
 test-hasher = []

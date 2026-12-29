@@ -425,7 +425,7 @@ fn in_own_process(name: &str, f: impl FnOnce()) {
         return f();
     }
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--include-ignored"])
+        .args(["--exact", name, "--nocapture"])
         .env("BIGMEM_CHILD", "1")
         .output()
         .unwrap();
@@ -468,7 +468,7 @@ fn big_objects_memory_256mib_of_4mib_chunks_upload_on_put() {
 
 /// The long run: 1 GiB of 16 MiB objects, 256 MiB read back.
 #[test]
-#[ignore = "long: see LONG-TESTS.md"]
+#[cfg(feature = "extended-tests")]
 fn big_objects_memory_1gib() {
     in_own_process("big_objects_memory_1gib", || stream_and_read(16, 1024, Tuning::default().background_uploads));
 }

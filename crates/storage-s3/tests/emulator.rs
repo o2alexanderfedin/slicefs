@@ -30,7 +30,6 @@ fn server() -> S3Config {
 
 /// One page has the most items of S3, so the limits of the server count too.
 #[test]
-#[ignore = "needs an S3 server"]
 fn full_pages() {
     let mut s = server();
     s.page = 1000;
@@ -59,7 +58,6 @@ fn full_pages() {
 }
 
 #[test]
-#[ignore = "needs an S3 server"]
 fn shared_store() {
     let s = server();
     c::shared(&|| shared(&s), true);
@@ -69,7 +67,6 @@ fn shared_store() {
 /// (the stub tests put the names of another form), and one object of 20 MiB
 /// that goes up as a multipart upload, once.
 #[test]
-#[ignore = "needs an S3 server"]
 fn snapshot_objects() {
     let s = server();
     let (p, _) = shared(&s);
@@ -142,7 +139,6 @@ fn raw_keys(c: &S3Config) -> Vec<String> {
 /// bytes to a pack key gives `AlreadyExists` and the first bytes read back;
 /// a snapshot object above one part goes up once as a multipart upload.
 #[test]
-#[ignore = "needs an S3 server"]
 fn pack_layout_on_a_server() {
     let c = server();
     let (p, v) = shared(&c);
@@ -217,7 +213,6 @@ fn round(s: &Store) -> Collected {
 /// it. Then it publishes, and two more rounds run. The object must read back
 /// (S3-04: `a_hit_is_saved` of the engine, on a real server and clock).
 #[test]
-#[ignore = "needs an S3 server"]
 fn a_parked_writer_loses_nothing() {
     let c = server();
     let (p, v) = shared(&c);
@@ -359,7 +354,6 @@ impl SharedPacks for Counted {
 /// object make one GET of the snapshot object and no GET of a pack table.
 /// The test prints the counts of the calls of the backend (see `Counted`).
 #[test]
-#[ignore = "needs an S3 server"]
 fn fixed_commit_one_get() {
     let c = server();
     let (p, v) = shared(&c);

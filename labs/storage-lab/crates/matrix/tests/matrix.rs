@@ -56,14 +56,14 @@ fn directory_with_no_syncs() {
 }
 
 #[test]
-#[ignore = "by hand: real syncs"]
+#[cfg(feature = "extended-tests")]
 fn directory_with_real_syncs() {
     check(&plan(Place::Local, 1, 300), 16, &[]);
 }
 
 /// It needs `S3_LANE_ENDPOINT`, and fails without it.
 #[test]
-#[ignore = "by hand: needs an S3 emulator"]
+#[cfg(feature = "live-s3-tests")]
 fn s3_server() {
     check(&plan(Place::S3, 1, 1800), 18, &[]);
 }

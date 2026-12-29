@@ -139,7 +139,7 @@ done
 if [ "$TSAN_STRESS" = 1 ]; then
   # A short stress run of the real write path with a fixed seed (D-16).
   STRESS_SECS=10 STRESS_THREADS=4 STRESS_FILE_MIB=8 STRESS_SERIALIZE=0 STRESS_MODE=both STRESS_SEED=2102 \
-    run_entry long_run --release -p slicefs-cli --test stress_harness -- --ignored --exact long_run --nocapture
+    run_entry long_run --release -p slicefs-cli --features extended-tests --test stress_harness -- --exact long_run --nocapture
 fi
 
 if [ "$FAILED" -ne 0 ]; then

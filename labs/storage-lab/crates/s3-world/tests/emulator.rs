@@ -12,14 +12,12 @@ fn endpoint() -> String {
 
 /// Every call of the world: put, conditions, range, list, refs, uploads.
 #[test]
-#[ignore = "needs an S3 emulator: see LONG-TESTS.md of the lab"]
 fn s3_world_smoke() {
     check_world(&endpoint());
 }
 
 /// The property `root_after_objects`, with the stub.
 #[test]
-#[ignore = "needs an S3 emulator: see LONG-TESTS.md of the lab"]
 fn stub_root_after_objects_on_s3() {
     check_stub(&endpoint());
 }

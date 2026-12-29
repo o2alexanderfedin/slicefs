@@ -7,7 +7,7 @@
 #          Make the detached worktree <dir> of tag v2.3.0 (if it does not exist)
 #          and copy the bench file and the flat report module into it.
 #        pmap07.sh commit <src-dir> <label> <n> <samples> <out-file>
-#          Run the ignored test one_change_commit_at_scale of the tree <src-dir>
+#          Run the scale test one_change_commit_at_scale of the tree <src-dir>
 #          (mounted read-only) in Docker, release build, with the store and the
 #          temp files on the disk-backed volume slicefs-pmap07-work. Stdout and
 #          stderr go to <out-file>. Exit code: that of the container.
@@ -66,7 +66,7 @@ case "$MODE" in
         rustc -V
         grep MemAvailable /proc/meminfo
         df -h /work
-        cd /src && cargo test --release --locked -p metadata --test commit_bench -- --ignored --exact one_change_commit_at_scale --nocapture
+        cd /src && if grep -q "^extended-tests" crates/metadata/Cargo.toml; then cargo test --release --locked -p metadata --features extended-tests --test commit_bench -- --exact one_change_commit_at_scale --nocapture; else cargo test --release --locked -p metadata --test commit_bench -- --ignored --exact one_change_commit_at_scale --nocapture; fi
       ' </dev/null > "$OUT" 2>&1 || rc=$?
     exit "$rc"
     ;;

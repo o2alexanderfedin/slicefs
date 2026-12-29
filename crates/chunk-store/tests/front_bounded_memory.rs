@@ -115,7 +115,7 @@ fn front_streams_64mib_with_bounded_memory() {
 }
 
 #[test]
-#[ignore = "long: see LONG-TESTS.md"]
+#[cfg(feature = "extended-tests")]
 fn front_streams_1gib_with_bounded_memory() {
     let pack = storage_engine::Tuning::default().pack_bytes as u64;
     let seals = storage_engine::Tuning::default().seals_in_flight as u64;

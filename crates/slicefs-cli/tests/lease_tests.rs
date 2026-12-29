@@ -447,7 +447,6 @@ fn file_name(i: usize) -> String {
 /// `READY`, and waits to be killed. It ends by itself when its parent is gone
 /// or after `LIMIT`.
 #[test]
-#[ignore = "runs as the child of a_killed_writer_..., with LEASE_CHILD set"]
 fn lease_child() {
     let Ok(spec) = std::env::var("LEASE_CHILD") else { return };
     let (store, local) = spec.split_once('|').expect("store|local");
@@ -510,7 +509,7 @@ fn spawn_writer_with(dir: &Path, store: &Path, local: &Path, extra: &Extra) -> C
         cmd.env("LEASE_CHILD_MACHINE_FILE", file);
     }
     let mut child = cmd
-        .args(["--exact", "lease_child", "--ignored", "--nocapture", "--test-threads", "1"])
+        .args(["--exact", "lease_child", "--nocapture", "--test-threads", "1"])
         .env("LEASE_CHILD", format!("{}|{}", store.display(), local.display()))
         // A child that is killed leaves a profile that the coverage merge refuses.
         .env("LLVM_PROFILE_FILE", "/dev/null")

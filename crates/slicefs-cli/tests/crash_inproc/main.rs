@@ -455,7 +455,7 @@ const ROUNDS: u64 = 20;
 fn a_halted_host_settles_the_clock_and_ends() {
     let _dog = watchdog("a_halted_host_settles_the_clock_and_ends", WATCHDOG);
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "halted_host_rounds_child", "--ignored", "--nocapture", "--test-threads", "1"])
+        .args(["--exact", "halted_host_rounds_child", "--nocapture", "--test-threads", "1"])
         .env(HALTED_CHILD, "1")
         .output()
         .unwrap();
@@ -471,7 +471,6 @@ const HALTED_CHILD: &str = "CRASH_INPROC_HALTED_CHILD";
 /// The rounds of [`a_halted_host_settles_the_clock_and_ends`], in a process
 /// with no other test (#756).
 #[test]
-#[ignore = "runs as the child of a_halted_host_settles_the_clock_and_ends, with CRASH_INPROC_HALTED_CHILD set"]
 fn halted_host_rounds_child() {
     if std::env::var_os(HALTED_CHILD).is_none() {
         return;

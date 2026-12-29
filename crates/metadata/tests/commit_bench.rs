@@ -41,7 +41,6 @@ fn na<T: std::fmt::Display>(v: Option<T>, prec: usize) -> String {
 }
 
 #[test]
-#[ignore]
 fn commit_time_vs_file_count() {
     for &n in &[1_000u64, 10_000, 78_000] {
         let dir = tempfile::tempdir().unwrap();
@@ -76,7 +75,6 @@ fn commit_time_vs_file_count() {
 /// change each. Env: `PMAP07_N` (default 1,000,000), `PMAP07_SAMPLES` (11),
 /// `PMAP07_LABEL` (`this`). Lines: `seed ...`, `sample ...`, `summary ...`.
 #[test]
-#[ignore]
 fn one_change_commit_at_scale() {
     let n = env_or("PMAP07_N", 1_000_000);
     let samples = env_or("PMAP07_SAMPLES", 11);

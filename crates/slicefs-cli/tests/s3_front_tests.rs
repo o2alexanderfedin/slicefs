@@ -1,5 +1,5 @@
 //! SliceFS on an S3 store (plan 41-25), on the S3 emulators only: VersityGW and
-//! RustFS. The tests are ignored unless `scripts/storage-s3/emulator.sh` runs
+//! RustFS. The live-s3-tests feature enables the tests; `scripts/storage-s3/emulator.sh` runs
 //! them: it starts a server, sets `S3_LANE_ENDPOINT`, `S3_LANE_ACCESS_KEY` and
 //! `S3_LANE_SECRET_KEY`, and exports the login of the standard chain of AWS
 //! (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), which is the only login of
@@ -332,7 +332,6 @@ fn source(dir: &Path) -> PathBuf {
 /// another machine (a fresh local directory) opens the branch read-only and
 /// reads every file. The header is the tag `sys/format`, as in a directory store.
 #[test]
-#[ignore = "needs an S3 emulator: scripts/storage-s3/emulator.sh"]
 fn seed_write_commit_reopen_on_s3() {
     let _one = one_at_a_time();
     let lane = Lane::from_env();
@@ -436,7 +435,6 @@ fn stream_and_check(pack_bytes: usize, total: u64, back: u64, most: u64) {
 /// INT-07 on S3: the memory of the front does not depend on the size of the
 /// data (the rules and the bounds of `front_streams_64mib_with_bounded_memory`).
 #[test]
-#[ignore = "needs an S3 emulator: scripts/storage-s3/emulator.sh"]
 fn front_streams_64mib_on_s3_with_bounded_memory() {
     let pack = 4 * MIB;
     let seals = storage_engine::Tuning::default().seals_in_flight as u64;
@@ -449,7 +447,6 @@ fn front_streams_64mib_on_s3_with_bounded_memory() {
 /// The long twin: 1 GiB through a front on S3 with the default packs (see
 /// `LONG-TESTS.md`).
 #[test]
-#[ignore = "long: see LONG-TESTS.md"]
 fn front_streams_1gib_on_s3_with_bounded_memory() {
     let pack = storage_engine::Tuning::default().pack_bytes;
     let seals = storage_engine::Tuning::default().seals_in_flight as u64;
@@ -463,7 +460,6 @@ fn front_streams_1gib_on_s3_with_bounded_memory() {
 /// directory and read back. Every id of the files has the tag of SHA-256, and
 /// on Linux the peak of the process stays below 512 MiB.
 #[test]
-#[ignore = "needs an S3 emulator: scripts/storage-s3/emulator.sh"]
 fn sha256_16mib_chunks_on_s3_stay_below_512mib() {
     let _one = one_at_a_time();
     let lane = Lane::from_env();
@@ -595,7 +591,6 @@ fn works(lane: &Lane, local: &Path, args: &[&str], want: Option<&str>) -> String
 /// `rehash` from a directory to S3 and from S3 to a directory. (`mount` and
 /// `unmount` need FUSE: the two-machine test of plan 41-26 runs them.)
 #[test]
-#[ignore = "needs an S3 emulator: scripts/storage-s3/emulator.sh"]
 fn every_command_runs_on_s3() {
     let _one = one_at_a_time();
     let lane = Lane::from_env();
@@ -647,7 +642,6 @@ fn every_command_runs_on_s3() {
 /// is refused with the `store create` advice (exit 1), and the prefix has no
 /// object after it.
 #[test]
-#[ignore = "needs an S3 emulator: scripts/storage-s3/emulator.sh"]
 fn seed_and_import_refuse_an_s3_prefix_with_no_store() {
     let _one = one_at_a_time();
     let lane = Lane::from_env();

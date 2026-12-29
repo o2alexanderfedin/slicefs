@@ -8,3 +8,6 @@ publish = false
 lab-facade = { path = "../facade" }
 libc = "0.2"
 tempfile = "3"
+
+[features]
+extended-tests = []

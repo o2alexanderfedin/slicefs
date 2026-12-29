@@ -400,11 +400,10 @@ const CHILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// `content::store_io_read_ref`, as `rehash` (its live refs), `scrub` and
 /// `stats` do.
 #[test]
-#[ignore = "runs as the child of the gc tests of a killed hold, with GC_HOLD_CHILD set"]
 fn gc_hold_child() {
+    let Ok(store) = std::env::var("GC_HOLD_CHILD") else { return };
     let app = common::app(None);
     use std::io::Write;
-    let Ok(store) = std::env::var("GC_HOLD_CHILD") else { return };
     let store = Path::new(&store);
     let refs = slicefs_cli::open::ref_map(&app, store).unwrap();
     let branch = refs.list(&[metadata::names::RefKind::Branch]).unwrap().into_iter().next().expect("the branch of the seed");
@@ -466,7 +465,7 @@ fn gc_after_a_killed_hold(via: &str) {
 
     let out = dir.path().join("child.out");
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "gc_hold_child", "--ignored", "--nocapture", "--test-threads", "1"])
+        .args(["--exact", "gc_hold_child", "--nocapture", "--test-threads", "1"])
         .env("GC_HOLD_CHILD", &store)
         .env("GC_HOLD_VIA", via)
         // A child that is killed leaves a profile that the coverage merge refuses.

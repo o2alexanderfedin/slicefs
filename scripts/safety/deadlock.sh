@@ -2,7 +2,7 @@
 # The deadlock-detect stress gate (Phase 21.2, TSAFE-01, D-30): the command of
 # job `deadlock` in .github/workflows/safety.yml, and the same run for a
 # developer. It builds tests/stress_harness.rs in release with
-# --features deadlock-detect and runs `long_run` (8 workers, no serialize, both
+# --features deadlock-detect,extended-tests and runs `long_run` (8 workers, no serialize, both
 # modes, a fixed seed), then `serialize_off_target`. With the feature, the
 # harness asks parking_lot for a lock cycle every second and aborts on one.
 # What the detector cannot see: std locks (the commit gate, Mutex<StoreIo>, the
@@ -33,7 +33,7 @@ for kv in $DEFAULTS; do
 done
 echo "DEADLOCK STRESS_SECS=$STRESS_SECS STRESS_THREADS=$STRESS_THREADS STRESS_SERIALIZE=$STRESS_SERIALIZE STRESS_MODE=$STRESS_MODE STRESS_FILE_MIB=$STRESS_FILE_MIB STRESS_SEED=$STRESS_SEED"
 
-TEST=(cargo +"$RUST_STABLE" test --locked --release -p slicefs-cli --features deadlock-detect --test stress_harness)
+TEST=(cargo +"$RUST_STABLE" test --locked --release -p slicefs-cli --features deadlock-detect,extended-tests --test stress_harness)
 t0=$(date +%s); rc=0
 timeout 1800 "${TEST[@]}" --no-run </dev/null || rc=$?
 echo "DEADLOCK build secs=$(( $(date +%s) - t0 )) exit=$rc"
@@ -63,7 +63,7 @@ run_one() {
   if [ "${passed:-0}" -eq 0 ]; then echo "DEADLOCK fail $name: no test passed"; exit 1; fi
 }
 
-run_one long_run --ignored --exact long_run --nocapture
+run_one long_run --exact long_run --nocapture
 inflight=$(sed -n -E 's/^max_inflight=([0-9]+)$/\1/p' "$LOG" | sort -n | head -n 1)
 if [ -z "$inflight" ] || [ "$inflight" -le 1 ]; then
   echo "DEADLOCK fail long_run: the operations did not overlap (max_inflight=${inflight:-none})"; exit 1

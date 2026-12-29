@@ -76,7 +76,7 @@ fn run_child(mode: &str, store: &Path) -> Child {
     let (out, err) = (out_dir.path().join("out"), out_dir.path().join("err"));
     let start = Instant::now();
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "panic_child", "--ignored", "--nocapture", "--test-threads", "1"])
+        .args(["--exact", "panic_child", "--nocapture", "--test-threads", "1"])
         .env("POOL_PANIC_CHILD", format!("{mode}:{}", store.display()))
         .env("RUST_BACKTRACE", "0")
         .stdin(Stdio::null())
@@ -171,7 +171,6 @@ fn a_panic_on_another_thread_does_not_abort() {
 
 /// The child side. Returns at once when `POOL_PANIC_CHILD` is not set.
 #[test]
-#[ignore]
 fn panic_child() {
     let Ok(arg) = std::env::var("POOL_PANIC_CHILD") else { return };
     let (mode, store) = arg.split_once(':').expect("POOL_PANIC_CHILD=<mode>:<store dir>");
