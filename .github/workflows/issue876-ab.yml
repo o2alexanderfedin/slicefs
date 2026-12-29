@@ -1,0 +1,49 @@
+name: Issue 876 self-hosted A/B
+on:
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: issue876-ab-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    # Never run arbitrary forks/branches on the owner's personal runner.
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'perf/876-reclamation-streaming-refs-lru'
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      RUSTUP_TOOLCHAIN: "1.100.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify toolchain
+        run: |
+          if command -v rustup >/dev/null; then
+            rustup toolchain install 1.100.0 --profile minimal
+          fi
+          rustc -V
+          rustc -V | grep -q '^rustc 1.100.0 '
+      - name: A/B release build and benchmarks
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          CANDIDATE: ${{ github.event.pull_request.head.sha }}
+        run: scripts/bench/issue876/run.sh "$BASE" "$CANDIDATE" "$RUNNER_TEMP/issue876"
+      - name: Keep measurements and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: issue876-ab
+          path: ${{ runner.temp }}/issue876
+          if-no-files-found: error
+      - name: Workspace tests on the same runner
+        run: cargo test --locked --workspace
