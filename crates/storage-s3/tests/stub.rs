@@ -596,7 +596,9 @@ fn a_big_snapshot_object_goes_up_in_parts() {
     let (s, _) = paused_store(cfg.clone());
     let (f, name, data) = spool(1, 40 * MIB);
     SharedPacks::snap_write(&s, name, &f).unwrap();
-    assert_eq!(stub.parts(), [16 * MIB, 16 * MIB, 8 * MIB]);
+    let mut sizes = stub.parts();
+    sizes.sort_unstable();
+    assert_eq!(sizes, [8 * MIB, 16 * MIB, 16 * MIB]);
     assert_eq!(stub.completes(), [Some("*".to_string())]);
     assert_eq!(stub.open_uploads(), 0);
     let key = format!("{}/snap/{}", cfg.prefix, name.key.path());
@@ -681,4 +683,47 @@ fn a_failed_part_aborts_the_upload() {
     };
     fails(SharedPacks::snap_write(&s, name, &big), ErrorKind::Unsupported);
     assert_eq!(stub.seen(), Vec::<String>::new(), "no request");
+}
+
+// An ordinary deterministic regression and a timed A/B harness. The delay is
+// injected outside the emulator mutex: concurrent requests can overlap it.
+// Actual S3 SDK calls and bytes are used, with an in-process test HTTP server.
+#[test]
+fn s3_multipart_backend_ab() {
+    let delay = std::env::var("SLICEFS_S3_AB_DELAY_MS")
+        .ok().map(|v| v.parse::<u64>().unwrap()).unwrap_or(40);
+    let mib = std::env::var("SLICEFS_S3_AB_MIB")
+        .ok().map(|v| v.parse::<usize>().unwrap()).unwrap_or(40);
+    assert!((17..=128).contains(&mib));
+    let (stub, peak) = Stub::start_with_part_delay(Duration::from_millis(delay));
+    let cfg = config(&stub.url, "a", "b");
+    let store = S3Store::connect(cfg.clone()).unwrap();
+    let (f, name, data) = spool(41, mib * MIB);
+    let start = std::time::Instant::now();
+    store.snap_write(name, &f).unwrap();
+    let elapsed = start.elapsed();
+    let requests = stub.seen();
+    let puts = requests.iter().filter(|r| r.starts_with("PUT ")).count();
+    assert_eq!(puts, data.len().div_ceil(16 * MIB));
+    assert_eq!(stub.completes(), [Some("*".to_string())]);
+    assert_eq!(stub.open_uploads(), 0);
+    // Verify all bytes, rather than just timing a successful status response.
+    assert_eq!(stub.object(&format!("{}/snap/{}", cfg.prefix, name.key.path())).unwrap(), data);
+    println!("BACKEND_AB s3 server=stub delay_ms={delay} mib={mib} ns={} requests={} parts={puts} peak={}",
+        elapsed.as_nanos(), requests.len(), peak.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn a_failed_concurrent_part_drains_before_abort() {
+    let (stub, _) = Stub::start_with_part_delay(Duration::from_millis(30));
+    let cfg = config(&stub.url, "a", "b");
+    let store = S3Store::connect(cfg.clone()).unwrap();
+    let (f, name, _) = spool(42, 40 * MIB);
+    stub.fault("PUT ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
+    fails(store.snap_write(name, &f), ErrorKind::Io);
+    assert_eq!(stub.open_uploads(), 0);
+    assert!(stub.completes().is_empty());
+    assert!(!stub.objects_have(&format!("{}/snap/{}", cfg.prefix, name.key.path())));
+    let requests = stub.seen();
+    assert!(requests.last().unwrap().starts_with("DELETE "), "{requests:?}");
 }

@@ -6,6 +6,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 const MIN_PART: usize = 5 << 20;
 
@@ -358,11 +360,20 @@ fn read_request(input: &mut BufReader<TcpStream>) -> Option<Request> {
     })
 }
 
-fn serve(conn: TcpStream, store: &Mutex<Store>) {
+fn serve(
+    conn: TcpStream, store: &Mutex<Store>, delay: Duration,
+    active: &AtomicUsize, peak: &AtomicUsize,
+) {
     let mut input = BufReader::new(conn);
     let Some(r) = read_request(&mut input) else {
         return;
     };
+    let part = r.method == "PUT" && r.query.contains_key("uploadId");
+    if part {
+        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(count, Ordering::SeqCst);
+        std::thread::sleep(delay);
+    }
     let answer = {
         let mut s = store.lock().unwrap();
         let what = format!("{} {}", r.method, r.key);
@@ -375,6 +386,9 @@ fn serve(conn: TcpStream, store: &Mutex<Store>) {
             None => Some(s.answer(&r)),
         }
     };
+    if part {
+        active.fetch_sub(1, Ordering::SeqCst);
+    }
     let Some(answer) = answer else { return };
     let mut head = format!("HTTP/1.1 {}\r\nconnection: close\r\n", answer.status);
     if !answer.headers.iter().any(|h| h.0 == "content-length") {
@@ -397,17 +411,26 @@ pub struct Stub {
 
 impl Stub {
     pub fn start() -> Stub {
+        Self::start_with_part_delay(Duration::ZERO).0
+    }
+
+    pub fn start_with_part_delay(delay: Duration) -> (Stub, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let store = Arc::new(Mutex::new(Store::default()));
         let shared = store.clone();
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak_shared = peak.clone();
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let store = shared.clone();
-                std::thread::spawn(move || serve(conn.unwrap(), &store));
+                let active = active.clone();
+                let peak = peak_shared.clone();
+                std::thread::spawn(move || serve(conn.unwrap(), &store, delay, &active, &peak));
             }
         });
-        Stub { url, store }
+        (Stub { url, store }, peak)
     }
 
     /// The next request whose `method key` starts with `what` goes wrong.

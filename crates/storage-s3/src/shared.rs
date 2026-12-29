@@ -16,11 +16,49 @@ use storage::{
 const PART: u64 = 16 << 20;
 /// The most parts of one upload on S3.
 const MAX_PARTS: u32 = 10_000;
+// At most four requests and 64 MiB of payload per parallel batch. Oversize
+// parts retain the existing one-part-at-a-time path.
+const MAX_WORKERS: usize = 4;
+const MAX_BATCH_BYTES: u64 = 64 << 20;
+
+pub(crate) fn multipart_workers() -> usize {
+    std::env::var("SLICEFS_S3_MULTIPART_WORKERS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, MAX_WORKERS)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Part {
+    off: u64,
+    size: u64,
+    number: u32,
+}
+
+fn plan_batch(len: u64, off: &mut u64, number: &mut u32, workers: usize) -> Result<Vec<Part>> {
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    while *off < len && batch.len() < workers {
+        if *number > MAX_PARTS {
+            return Err(StoreError::unsupported("snap_write", "too many parts"));
+        }
+        let size = (len - *off).min(part_size(*number));
+        if !batch.is_empty() && bytes + size > MAX_BATCH_BYTES {
+            break;
+        }
+        batch.push(Part { off: *off, size, number: *number });
+        *off += size;
+        *number += 1;
+        bytes += size;
+    }
+    Ok(batch)
+}
 
 /// The bytes of part `n` (from 1) of the upload of a snapshot object: 16 MiB
 /// for the parts 1 to 1,000, and two times more after each 1,000 parts. So
 /// 10,000 parts hold more than 5 TiB, and an object of at most 5 TiB has no
-/// part above 4 GiB (the S3 limit is 5 GiB). The RAM of an upload is one part.
+/// part above 4 GiB (the S3 limit is 5 GiB).
 fn part_size(n: u32) -> u64 {
     PART << ((n.max(1) - 1) / 1000)
 }
@@ -142,7 +180,7 @@ impl S3Store {
 
 impl S3Store {
     /// Sends a snapshot object above one part as a multipart upload from its
-    /// file, one part at a time. On an error it aborts the upload (best
+    /// file, in bounded batches. On an error it aborts the upload (best
     /// effort; a lifecycle rule takes away an upload that stays).
     fn upload_snap(&self, key: &str, name: SnapName, from: &std::fs::File) -> Result<()> {
         let op = "snap_write";
@@ -182,28 +220,43 @@ impl S3Store {
         let op = "snap_write";
         let mut parts = Vec::new();
         let (mut off, mut n) = (0, 1);
+        // Other uploads can continue serially without waiting. This bounds
+        // the additional payload memory per handle, not just per upload.
+        let permit = self.multipart_parallel.try_lock().ok();
+        let workers = if permit.is_some() { self.multipart_workers } else { 1 };
         while off < name.len {
-            if n > MAX_PARTS {
-                return Err(StoreError::unsupported(op, "too many parts"));
+            let batch = plan_batch(name.len, &mut off, &mut n, workers)?;
+            if batch.len() == 1 {
+                parts.push(self.send_part(key, id, from, batch[0])?);
+                continue;
             }
-            let size = (name.len - off).min(part_size(n));
-            let mut buf = vec![0; size as usize];
-            read_snap(from, off, &mut buf)?;
-            // A new try sends the same bytes with no copy.
-            let data = Bytes::from(buf);
-            let number = n as i32;
-            let part = || {
-                let part = self.client.upload_part().bucket(&self.bucket).key(key);
-                let part = part.upload_id(id).part_number(number);
-                let sent = self.rt.block_on(part.body(ByteStream::from(data.clone())).send());
-                let tag = sent.map_err(failed)?.e_tag;
-                tag.ok_or_else(|| Failed::strange("no ETag"))
-            };
-            let tag = again(self, part).map_err(|e| e.of_read(op))?;
-            parts.push(CompletedPart::builder().part_number(number).e_tag(tag).build());
-            off += size;
-            n += 1;
+            // Join every started worker before returning any error, so abort
+            // and complete cannot race an active UploadPart. In particular,
+            // leave the completion list in part-number order, not wire order.
+            let results = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let mut results = Vec::new();
+                for part in batch {
+                    match std::thread::Builder::new().spawn_scoped(scope, move || self.send_part(key, id, from, part)) {
+                        Ok(worker) => handles.push(worker),
+                        Err(e) => {
+                            results.push(Err(StoreError::with(ErrorKind::Io, op, e)));
+                            break;
+                        }
+                    }
+                }
+                results.extend(handles.into_iter().map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(StoreError::with(ErrorKind::Io, op, "multipart worker panicked"))
+                    })
+                }));
+                results
+            });
+            for result in results {
+                parts.push(result?);
+            }
         }
+        drop(permit);
         let parts = CompletedMultipartUpload::builder().set_parts(Some(parts)).build();
         let send = || {
             let end = self.client.complete_multipart_upload().bucket(&self.bucket);
@@ -213,6 +266,23 @@ impl S3Store {
         };
         let look = || self.look_pack(op, key, mark);
         settle(self, op, ErrorKind::AlreadyExists, send, look)
+    }
+
+    fn send_part(&self, key: &str, id: &str, from: &std::fs::File, p: Part) -> Result<CompletedPart> {
+        let mut buf = vec![0; p.size as usize];
+        read_snap(from, p.off, &mut buf)?;
+        // A retry uses the identical part number and payload, without copying.
+        let data = Bytes::from(buf);
+        let number = p.number as i32;
+        let part = || {
+            let part = self.client.upload_part().bucket(&self.bucket).key(key);
+            let part = part.upload_id(id).part_number(number);
+            let sent = self.rt.block_on(part.body(ByteStream::from(data.clone())).send());
+            let tag = sent.map_err(failed)?.e_tag;
+            tag.ok_or_else(|| Failed::strange("no ETag"))
+        };
+        let tag = again(self, part).map_err(|e| e.of_read("snap_write"))?;
+        Ok(CompletedPart::builder().part_number(number).e_tag(tag).build())
     }
 }
 
@@ -432,6 +502,29 @@ impl Values for S3Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planned_batches_bound_payload_and_preserve_offsets() {
+        let len = 9 * PART + 13;
+        let (mut off, mut number) = (0, 1);
+        let mut all = Vec::new();
+        while off < len {
+            let batch = plan_batch(len, &mut off, &mut number, MAX_WORKERS).unwrap();
+            assert!(!batch.is_empty() && batch.len() <= MAX_WORKERS);
+            assert!(batch.iter().map(|p| p.size).sum::<u64>() <= MAX_BATCH_BYTES);
+            all.extend(batch);
+        }
+        assert_eq!(all.len(), 10);
+        assert_eq!(all.last().unwrap().size, 13);
+        for (i, p) in all.iter().enumerate() {
+            assert_eq!(p.number, i as u32 + 1);
+            assert_eq!(p.off, i as u64 * PART);
+        }
+        let (mut off, mut number) = (0, 3001);
+        let batch = plan_batch(256 << 20, &mut off, &mut number, MAX_WORKERS).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].size, 128 << 20);
+    }
 
     /// D-18: 16 MiB parts that double every 1,000 parts reach the 5 TiB of
     /// one object in 10,000 parts, and no part of such an object is above
