@@ -6546,6 +6546,68 @@ mod tests {
     /// `Send`, so the client thread sends these.
     type SentError = (String, bool, Option<String>);
 
+    /// The parse of a `Duration` in its `Debug` form ("7s", "7.05s", "150ms",
+    /// "3µs", "0ns"), as `ManualClock::describe` prints it.
+    fn debug_duration(s: &str) -> Option<Duration> {
+        let s = s.trim();
+        let (num, scale) = if let Some(n) = s.strip_suffix("ns") {
+            (n, 1e-9)
+        } else if let Some(n) = s.strip_suffix("µs") {
+            (n, 1e-6)
+        } else if let Some(n) = s.strip_suffix("ms") {
+            (n, 1e-3)
+        } else if let Some(n) = s.strip_suffix('s') {
+            (n, 1.0)
+        } else {
+            return None;
+        };
+        num.parse::<f64>().ok().map(|v| Duration::from_secs_f64(v * scale))
+    }
+
+    /// True when the thread `name` waits on `clock` now: a sleep or a slice
+    /// wait of it whose deadline is after the time of the clock, in one read of
+    /// `ManualClock::describe`. A slice record whose deadline passed stays
+    /// until the next slice of the thread, and the thread can run then, so it
+    /// does not count. A test moves the clock for a thread that is not a clock
+    /// thread only while this is true (else the clock can run past the thread).
+    fn waits_on_clock(clock: &storage_engine::ManualClock, name: &str) -> bool {
+        let d = clock.describe();
+        let Some(now) = d.strip_prefix("clock at ").and_then(|r| r.split(';').next()).and_then(debug_duration) else { return false };
+        let key = format!("{name} until ");
+        d.match_indices(&key).any(|(i, _)| {
+            let rest = &d[i + key.len()..];
+            let end = rest.find([';', ']']).unwrap_or(rest.len());
+            debug_duration(&rest[..end]).is_some_and(|deadline| deadline > now)
+        })
+    }
+
+    /// The rig check of [`waits_on_clock`]: the `Debug` forms of a
+    /// `Duration`, and a thread that sleeps on the clock counts only until
+    /// its deadline passed.
+    #[test]
+    fn waits_on_clock_sees_a_sleep_of_the_named_thread_only_before_its_deadline() {
+        assert_eq!(debug_duration("7s"), Some(Duration::from_secs(7)));
+        assert_eq!(debug_duration("7.25s"), Some(Duration::from_millis(7250)));
+        assert_eq!(debug_duration("150ms"), Some(Duration::from_millis(150)));
+        assert_eq!(debug_duration("3µs"), Some(Duration::from_micros(3)));
+        assert_eq!(debug_duration("0ns"), Some(Duration::ZERO));
+        assert_eq!(debug_duration("soon"), None);
+        let clock = storage_engine::ManualClock::new();
+        assert!(!waits_on_clock(&clock, "rig-sleeper"));
+        let c = Arc::clone(&clock);
+        let t = std::thread::Builder::new().name("rig-sleeper".into()).spawn(move || storage_engine::Clock::sleep(&*c, Duration::from_secs(5))).unwrap();
+        let start = std::time::Instant::now();
+        // real time: event-wait: the sleeper thread starts its sleep on the clock
+        while !waits_on_clock(&clock, "rig-sleeper") {
+            assert!(start.elapsed() < Duration::from_secs(10), "the sleep is not seen: {}", clock.describe());
+            std::thread::yield_now();
+        }
+        assert!(!waits_on_clock(&clock, "rig"), "only the whole name before ' until' counts as the same thread here");
+        clock.advance(Duration::from_secs(5));
+        t.join().unwrap();
+        assert!(!waits_on_clock(&clock, "rig-sleeper"), "{}", clock.describe());
+    }
+
     /// The [`SentError`] of the error `e`.
     fn sent_error(e: &(dyn std::error::Error + 'static)) -> SentError {
         let source = e.source().and_then(|s| s.downcast_ref::<slicefs_traits::metadata::MetaError>()).map(|m| format!("{m:?}"));
@@ -6587,9 +6649,16 @@ mod tests {
             let op = crate::ctl::Op::Commit { sel: None, message: None, snapshot: false, name: None };
             let _ = tx.send(crate::ctl::send(&app, &store, op).map(|(r, _)| r).map_err(|e| sent_error(&*e)));
         });
-        // real time: event-wait: the request thread of the mount waits on the clock (the slot wait of its pre-gate sync)
-        rt::until_with("the request thread of the mount waits on the clock", || m.manual.describe(), || m.manual.describe().contains("slicefs-ctl until"));
-        m.manual.advance_until(STEP, 4 * REL03_STALL, || fs.busy_counters().snapshot().busy_limit > before.busy_limit);
+        // The request thread (`slicefs-ctl`) is not a clock thread. Before
+        // each step the clock waits (real time) until that thread waits on
+        // the clock (the slot wait of its pre-gate sync, or a pause of the
+        // retry) or its retry gave up (`busy_limit`).
+        let gave_up = || fs.busy_counters().snapshot().busy_limit > before.busy_limit;
+        m.manual.advance_until(STEP, 4 * REL03_STALL, || {
+            // real time: event-wait: the request thread waits on the clock again, or it gave up
+            rt::until_with("the request thread of the mount waits on the clock or gave up", || m.manual.describe(), || gave_up() || waits_on_clock(&m.manual, "slicefs-ctl"));
+            gave_up()
+        });
         let waited = m.manual.now() - t0;
         // real time: event-wait: the reply goes through the spool files and the 200 ms poll of the client, with no clock wait
         let reply = rt::within(&rx).expect("the client got the reply of the mount");

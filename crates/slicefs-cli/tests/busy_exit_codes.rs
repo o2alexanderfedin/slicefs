@@ -163,6 +163,41 @@ fn until(what: &str, detail: impl Fn() -> String, mut cond: impl FnMut() -> bool
     }
 }
 
+/// The parse of a `Duration` in its `Debug` form ("7s", "7.05s", "150ms",
+/// "3µs", "0ns"), as `ManualClock::describe` prints it.
+fn debug_duration(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let (num, scale) = if let Some(n) = s.strip_suffix("ns") {
+        (n, 1e-9)
+    } else if let Some(n) = s.strip_suffix("µs") {
+        (n, 1e-6)
+    } else if let Some(n) = s.strip_suffix("ms") {
+        (n, 1e-3)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1.0)
+    } else {
+        return None;
+    };
+    num.parse::<f64>().ok().map(|v| Duration::from_secs_f64(v * scale))
+}
+
+/// True when the thread `name` waits on `clock` now: a sleep or a slice
+/// wait of it whose deadline is after the time of the clock, in one read of
+/// `ManualClock::describe`. A slice record whose deadline passed stays
+/// until the next slice of the thread, and the thread can run then, so it
+/// does not count. A test moves the clock for a thread that is not a clock
+/// thread only while this is true (else the clock can run past the thread).
+fn waits_on_clock(clock: &ManualClock, name: &str) -> bool {
+    let d = clock.describe();
+    let Some(now) = d.strip_prefix("clock at ").and_then(|r| r.split(';').next()).and_then(debug_duration) else { return false };
+    let key = format!("{name} until ");
+    d.match_indices(&key).any(|(i, _)| {
+        let rest = &d[i + key.len()..];
+        let end = rest.find([';', ']']).unwrap_or(rest.len());
+        debug_duration(&rest[..end]).is_some_and(|deadline| deadline > now)
+    })
+}
+
 /// Two helper threads that put until each one waits in a held pack write,
 /// so both upload slots of the store wait. They block on a std condvar, not
 /// on the clock.
@@ -280,9 +315,15 @@ fn root_commit_on_a_busy_mount_exits_75() {
         .spawn()
         .expect("run slicefs");
     let stderr = || std::fs::read_to_string(&err).unwrap_or_default();
-    // The request thread of the mount (`slicefs-ctl`) runs the commit and waits on the clock (the slot wait of its pre-gate sync).
-    until("the request thread of the mount waits on the clock", || format!("{}; stderr of the child: {}", clock.describe(), stderr()), || clock.describe().contains("slicefs-ctl until"));
-    clock.advance_until(STEP, 4 * STALL, || fs.busy_counters().snapshot().busy_limit > before.busy_limit);
+    // The request thread of the mount (`slicefs-ctl`) runs the commit; it
+    // is not a clock thread. Before each step the clock waits (real time)
+    // until that thread waits on the clock (the slot wait of its pre-gate
+    // sync, or a pause of the retry) or its retry gave up (`busy_limit`).
+    let gave_up = || fs.busy_counters().snapshot().busy_limit > before.busy_limit;
+    clock.advance_until(STEP, 4 * STALL, || {
+        until("the request thread of the mount waits on the clock or gave up", || format!("{}; stderr of the child: {}", clock.describe(), stderr()), || gave_up() || waits_on_clock(&clock, "slicefs-ctl"));
+        gave_up()
+    });
     let waited = clock.now() - t0;
     let mut status: Option<ExitStatus> = None;
     until("the child process exits", || format!("stderr of the child: {}", stderr()), || {
