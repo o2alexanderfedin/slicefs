@@ -5008,6 +5008,41 @@ mod tests {
         assert!(lease.is_some(), "a failed commit after a replay must keep the lease of the branch at the drop");
     }
 
+    /// Owner answer Q2, D-12 (Plan 71-12, a guard): the mount start passes
+    /// the typed error of `recover_pending` on, so a busy replay or a busy
+    /// commit after it reaches the CLI with `MetaError::Busy` in its chain
+    /// (exit 75). A busy start cannot be made in a test (the start opens its
+    /// own writer, whose upload slots no helper can hold), so the rig of
+    /// `a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays`
+    /// fails the commit after the replay with a store error. The error of
+    /// `start` is the `RecoveryFailed` of the recovery, and its source is the
+    /// `MetaError` of the commit: the start did not turn it into text.
+    #[test]
+    fn a_mount_start_keeps_the_typed_error_of_its_recovery() {
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, true);
+        let app = r4_app(&clock, &hook, &Arc::default());
+        let (_dir, store) = r4_store(&app);
+        crash_with_a_root_xattr_in_the_log(&app, &store);
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let failed = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || {
+            hook.arm();
+            start(&app, &store, &args, None)
+        });
+        let e = match failed {
+            Ok(s) => {
+                r4_end(&clock, s);
+                panic!("a commit after the replay that fails fails the start");
+            }
+            Err(e) => e,
+        };
+        assert_eq!(hook.fired(), 1, "the hook failed one pack write");
+        let recovery = e.downcast_ref::<RecoveryFailed>().unwrap_or_else(|| panic!("the start error is not the typed error of the recovery: {e:?}"));
+        assert!(recovery.text.starts_with("commit after replay failed: "), "{}", recovery.text);
+        let source = std::error::Error::source(recovery).expect("the recovery error has a source");
+        assert!(source.downcast_ref::<slicefs_traits::metadata::MetaError>().is_some(), "the source is not the MetaError of the commit: {source:?}");
+    }
+
     /// IN-05 of the #846 review, end to end: the mount start replays the log
     /// of a crash, and the commit after the replay fails (its pack write
     /// fails). The start fails, says that the log and the lease stay, and the
