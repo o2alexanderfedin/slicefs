@@ -7252,12 +7252,12 @@ mod join_tests {
         let mut serve = Some(serve);
         ctl::serve_once(&ctl_dir, || false, |_, r| {
             if end.is_some() {
-                lock = Some(ctl::take_mount_lock(&app(), &store, &ctl::tests::mid('g'), Path::new("/m/b")).unwrap());
+                lock = Some(ctl::take_mount_lock(&app(), &store, &ctl::tests::mid('a'), Path::new("/m/b")).unwrap());
             }
             (serve.take().unwrap())(r);
         });
         if let Some(end) = &end {
-            ctl::write_mount_end(&app(), &store, &ctl::tests::mid('g'), end).unwrap();
+            ctl::write_mount_end(&app(), &store, &ctl::tests::mid('a'), end).unwrap();
         }
         if let Some(l) = lock {
             l.release();
@@ -7317,7 +7317,7 @@ mod join_tests {
         let report = StopReport { temp: None, final_commit_failed: true, failure: Some(text.clone()) };
         for busy in [true, false] {
             let end = ctl::MountEnd::new(end_failure(Ok(()), end_result(&report, busy)), vec![out(UNMOUNTED_LINE)]);
-            let mounted = |r: ctl::Responder| r.answer(Ok(ctl::Reply::Mounted { mount_id: ctl::tests::mid('g'), lines: Vec::new() }), Vec::new());
+            let mounted = |r: ctl::Responder| r.answer(Ok(ctl::Reply::Mounted { mount_id: ctl::tests::mid('a'), lines: Vec::new() }), Vec::new());
             let joined = join_served(mounted, Some(end)).expect("the join reads its end");
             assert_eq!(joined.lines, vec![out(UNMOUNTED_LINE)]);
             let e = joined_result(joined).expect_err("a failed final commit is an error");
