@@ -153,13 +153,23 @@ pub(crate) struct Rig {
 }
 
 pub(crate) fn rig() -> Rig {
-    rig_on(|manual, _| manual)
+    rig_with(None)
+}
+
+/// `rig` with the step policy `policy` (a test fake), or the default.
+pub(crate) fn rig_with(policy: Option<Arc<dyn crate::step_policy::StepPolicy>>) -> Rig {
+    rig_on_with(|manual, _| manual, policy)
 }
 
 /// [`rig`] whose store has the clock that `clock` makes from the manual
 /// clock of the rig and the progress count of the store (a clock of a
 /// test that wraps the manual clock).
 fn rig_on(clock: impl FnOnce(Arc<ManualClock>, &Arc<AtomicU64>) -> Arc<dyn Clock>) -> Rig {
+    rig_on_with(clock, None)
+}
+
+/// [`rig_on`] with the step policy `policy` (a test fake), or the default.
+fn rig_on_with(clock: impl FnOnce(Arc<ManualClock>, &Arc<AtomicU64>) -> Arc<dyn Clock>, policy: Option<Arc<dyn crate::step_policy::StepPolicy>>) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
     let mem = Arc::new(storage::mem_shared::MemShared::new());
@@ -168,7 +178,11 @@ fn rig_on(clock: impl FnOnce(Arc<ManualClock>, &Arc<AtomicU64>) -> Arc<dyn Clock
     let progress = Arc::clone(&store.progress);
     let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
     let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
-    let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None));
+    let mut fs = SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None);
+    if let Some(p) = policy {
+        fs.set_step_policy(p);
+    }
+    let fs = Arc::new(fs);
     Rig { fs, progress, manual, mem, dir }
 }
 
@@ -6632,4 +6646,138 @@ fn rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up
     assert_eq!(lease, None, "the final commit is made: the drop must give the lease back (the keep of a busy try must not stay)");
     assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the bytes: {:?}", content.as_ref().map(Vec::len));
     assert!(replayed.is_empty(), "nothing to replay after the final commit: {replayed:?}");
+}
+
+// ── Phase 72 (#655): the fallback step holds the cell lock ───────────────────
+
+/// A test policy that asks for the locked fallback step at every step
+/// (`StepDecision::Locked`), so a write runs its in-order stream step locked
+/// with no drop hook.
+#[derive(Debug)]
+struct AlwaysLocked;
+
+impl crate::step_policy::StepPolicy for AlwaysLocked {
+    fn decide(&self, _dropped: usize) -> crate::step_policy::StepDecision {
+        crate::step_policy::StepDecision::Locked
+    }
+}
+
+/// D-02 part (b): a locked fallback step of file A, parked in its I/O with the
+/// cell lock of A held, blocks only file A. A read of file B ends at once and
+/// the clock does not move. A reader of A waits on the cell lock, and a queued
+/// commit (`gate_exclusive`) waits on the gate that the write request holds
+/// shared. Both are seen as waiters, and both end after the release.
+///
+/// This is a design check: there is no locked step on the code base, so the
+/// test cannot be red there. Its red evidence is mutation M19 (the locked step
+/// also holds the `readers` lock that every read of any file takes).
+#[test]
+fn step_fallback_spike_b_a_parked_locked_step_blocks_only_its_own_file() {
+    let rig = rig_with(Some(Arc::new(AlwaysLocked)));
+    let fs = Arc::clone(&rig.fs);
+    let t0 = rig.manual.now();
+
+    // File B: 64 KiB, closed. File A: one chunk in order (a locked step; no
+    // hook is set yet).
+    let b_data = seeded(11, CHUNK);
+    let (ino_b, fh_b) = fs.test_create(1, "b", 0o644, 0, 0, 0).unwrap();
+    assert_eq!(fs.test_write(fh_b, 0, &b_data), Ok(CHUNK as u32));
+    fs.test_release(ino_b, fh_b).unwrap();
+    let a_first = seeded(12, CHUNK);
+    let (ino_a, fh_a) = fs.test_create(1, "a", 0o644, 0, 0, 0).unwrap();
+    assert_eq!(fs.test_write(fh_a, 0, &a_first), Ok(CHUNK as u32));
+    assert!(fs.test_is_streaming(fh_a), "file A is a stream");
+
+    // Controls (a failure here is a fault of the rig, not of D-02): with no
+    // step parked, a read of A and a read of B end at once and wait for no
+    // cell lock.
+    for (ino, want) in [(ino_a, &a_first), (ino_b, &b_data)] {
+        let (tx, rx) = channel();
+        let f = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            tx.send(f.test_read(ino, 0, 1 << 20)).ok();
+        });
+        assert_eq!(&rt::within(&rx).expect("control read ends").unwrap(), want, "control read of ino {ino}");
+        assert_eq!(fs.test_cell_waiters(), 0, "control: no cell waiter");
+    }
+
+    // The hook parks the first locked step (after its I/O, cell locked).
+    let (parked_tx, parked) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    let (once, go_rx, parked_tx) = (AtomicBool::new(true), Mutex::new(go_rx), Mutex::new(parked_tx));
+    fs.test_set_push_hook(Some(Arc::new(move || {
+        if once.swap(false, Ordering::SeqCst) {
+            parked_tx.lock().unwrap().send(()).ok();
+            rt::hold(&go_rx.lock().unwrap());
+        }
+    })));
+
+    let before = rig.counters();
+    let more = seeded(13, CHUNK);
+    // The writer holds the gate shared for its whole request, as `serve` does.
+    let (write_tx, write_rx) = channel();
+    {
+        let (f, data) = (Arc::clone(&fs), more.clone());
+        std::thread::Builder::new()
+            .name("the writer of file A".to_string())
+            .spawn(move || {
+                let _gate = f.gate_shared();
+                let r = f.test_write(fh_a, CHUNK as u64, &data);
+                write_tx.send(r).ok();
+            })
+            .unwrap();
+    }
+    rt::within(&parked).expect("the locked step reached its I/O with the cell held");
+    assert_eq!(fs.test_cell_waiters(), 0, "no waiter yet");
+
+    // A read of another file ends at once, with no move of the clock.
+    let (b_tx, b_rx) = channel();
+    {
+        let f = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            b_tx.send(f.test_read(ino_b, 0, 1 << 20)).ok();
+        });
+    }
+    assert_eq!(rt::within(&b_rx).expect("the read of B ends while A is parked").unwrap(), b_data);
+    assert_eq!(rig.manual.now(), t0, "the read of B did not move the clock");
+
+    // A reader of A waits on the cell lock. A queued commit waits on the gate.
+    let (a_tx, a_rx) = channel();
+    {
+        let f = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            a_tx.send(f.test_read(ino_a, 0, 1 << 20)).ok();
+        });
+    }
+    let (commit_tx, commit_rx) = channel::<()>();
+    {
+        let f = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            let _gate = f.gate_exclusive();
+            commit_tx.send(()).ok();
+        });
+    }
+    rt::until("the reader of A waits on the cell lock", || fs.test_cell_waiters() >= 1);
+    rt::until("the commit waits on the gate", || fs.test_gate_exclusive_waiters() == 1);
+    assert!(a_rx.try_recv().is_err(), "the reader of A is still blocked");
+    assert!(commit_rx.try_recv().is_err(), "the commit is still queued");
+    assert!(write_rx.try_recv().is_err(), "the write is still parked");
+
+    // Release: everything ends.
+    go.send(()).ok();
+    assert_eq!(rt::within(&write_rx).expect("the write ends").unwrap(), CHUNK as u32);
+    let mut model = a_first.clone();
+    model.extend_from_slice(&more);
+    assert!(rt::within(&a_rx).expect("the reader of A ends").unwrap() == model, "the reader of A sees both chunks");
+    rt::within(&commit_rx).expect("the commit got the gate");
+    rt::until("the reader of A was released", || fs.test_cell_waiters() == 0);
+    rt::until("the commit left the queue", || fs.test_gate_exclusive_waiters() == 0);
+    assert_eq!(rig.manual.now(), t0, "no move of the clock in the whole test");
+    let after = rig.counters();
+    assert_eq!(
+        after,
+        BusySnapshot { step_fallbacks: before.step_fallbacks + 1, ..before },
+        "one fallback step; no step_wait, slot_wait or step_tries"
+    );
+    fs.test_set_push_hook(None);
 }

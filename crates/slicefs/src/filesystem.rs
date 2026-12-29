@@ -1928,7 +1928,8 @@ impl SliceFsFilesystem {
 
     /// Test hook: run `hook` in the I/O phase of each stream step (a push,
     /// a settle of pending writes, the end of a flush snapshot), with the
-    /// cell unlocked (`None`: no hook).
+    /// cell unlocked (`None`: no hook). In a locked fallback step of a write
+    /// (`stream_step_fallback`, #655) the hook runs with the cell locked.
     pub fn test_set_push_hook(&self, hook: Option<RebaseHook>) {
         *self.push_hook.lock() = hook;
     }
