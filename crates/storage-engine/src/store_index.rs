@@ -75,6 +75,9 @@
 //! handle, and reads its pages through a page cache with a byte budget. A
 //! filter that is gone or damaged is no filter: the lookup reads the run.
 
+/// Experimental sparse v2 directory codec and builder, not yet published.
+pub mod directory;
+
 use crate::error::{Error, Result, bad, corrupt};
 use crate::index::{BITS, HASH, PAGE, PART_BITS, part_of, probes};
 use crate::pack::{ID, Loc, short_hash, u64_at};
