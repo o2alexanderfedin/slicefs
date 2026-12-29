@@ -1,0 +1,54 @@
+# HEAD 9561f639c1b3b3ae1c3d76f6fce9d49363d95efc
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/crash_inproc/fault.rs crates/slicefs-cli/tests/crash_inproc/hosts.rs crates/slicefs-cli/tests/crash_inproc/main.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/reply_after_locks.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-cli/tests/stress_harness.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/app.rs crates/slicefs/src/commit_timer.rs crates/slicefs/src/ctl.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/mount.rs crates/slicefs/src/open.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/pool.rs crates/slicefs/src/request.rs crates/slicefs/src/retry.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# commit path: commit_now (one try, the root commit path before 71-08)
+# state: HEAD + the Task 1 code (HostFault::hold_packs/let_one/held/disarm/arm, the commit_retry module, HostA::start_on with the stall limit of its App), not committed; the load calls commit_timer::commit_now once
+    |
+    |
+
+    |
+
+    |
+
+    |
+
+    |
+
+   Compiling slicefs-cli v2.9.2 (<repo>/crates/slicefs-cli)
+warning: unused import: `chunk_store::sync::Rank`
+  --> crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:41:5
+   |
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `RetryOpts`
+  --> crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:44:67
+   |
+
+warning: `slicefs-cli` (test "crash_inproc") generated 2 warnings (run `cargo fix --test "crash_inproc" -p slicefs-cli` to apply 2 suggestions)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.58s
+     Running tests/crash_inproc/main.rs (target/debug/deps/crash_inproc-e0c8dfba5ad030f8)
+
+running 1 test
+01a2bfaa-8bb7-7f75-90b8-37e7d91422e2
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... FAILED
+
+failures:
+
+---- commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data stdout ----
+01a2bfaa-8ba7-70e7-a843-c76888a9426f base
+[02:39:14.914][FUSE] write: fh=4 ino=4 switches to overlay (offset=40000 len=40000 expected=160000 pending=0 fresh=true overlap=false)
+[t=1798511954.916][commit-cut] begin_ms=0 relog_bytes=40000 relog_ms=0
+sc4 seed 7110000000000001 stop Some((PackWrite, 1)): commit Some(Err(("the store is busy: it made no progress for 7 s (no pack upload ended); try the call again", true))); gate waits 1; cuts 1; relogs [40000]; busy tries 0; first-try slot waits 1; head Some(1) -> Some(1); label None; rig []
+sc4 seed 7110000000000001: second finish visits: pack writes 0, commit swaps 0
+
+thread 'commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data' (127650553) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:440:9:
+seed 7110000000000001: no visit of a second try: the commit made 1 cut(s) and gave Some(Err(("the store is busy: it made no progress for 7 s (no pack upload ended); try the call again", true))) (busy tries 0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.12s
+
+error: test failed, to rerun pass `-p slicefs-cli --test crash_inproc`
