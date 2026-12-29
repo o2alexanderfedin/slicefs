@@ -2980,8 +2980,7 @@ mod tests {
         let s = store(&sim.outside());
         let pack = PackName { key: PackKey(s.object_id(b"condemned pack").0), len: 2048 };
         let snap = SnapName { key: PackKey(s.object_id(b"condemned snapshot").0), len: 1024 };
-        let mut original = Gc::default();
-        original.round = 17;
+        let mut original = Gc { round: 17, ..Gc::default() };
         original.condemned.push(pack);
         original.condemned_snaps.push(snap);
         swap_sure(&*s.values, Space::Gc, GC_KEY, None, &original.to_bytes()).unwrap();
