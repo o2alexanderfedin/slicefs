@@ -387,7 +387,8 @@ A pin keeps its commit through every collector run, also when the branch that ma
 | 0 | gc worked, and the index step did not fail in a round. |
 | 1 | The command was refused or failed. The code is also 1 when a pack does not read or a live object has no pack. Then the message is `gc: <n> packs do not read and <m> live objects have no pack: run slicefs scrub`, and you must run `slicefs scrub`. When the index step also failed, the code is 1, not 3. |
 | 2 | The command line is wrong. |
-| 3 | The store-index step failed in one or more rounds. gc still deleted the packs that it chose. The report on stdout says what gc freed. The next gc tries the index step again. The message is `gc: the store-index step failed; the report on stdout says what gc freed, and the next gc tries the index step again`. |
+| 3 | The store-index step failed in one or more rounds. gc still deleted the packs that it chose. The report on stdout says what gc freed. The next gc tries the index step again. The message is `gc: the store-index step failed; the report on stdout says what gc freed, and the next gc tries the index step again`. When the store-index step fails and the store is also busy, the code is 3, not 75. If a later round gave up on the busy store, the report on stdout has the line of that round. |
+| 75 | The store is busy: a round of gc gave up, because no pack upload of the store ended for the stall limit (`mount.stall_limit`). Nothing is lost. Run gc again later. The message is `gc: all upload slots stayed busy for <n> ms`. |
 
 With `--json`, the message is one JSON object `{"error": "..."}` on stderr.
 
@@ -405,5 +406,6 @@ A crash of a mount leaves a journal on this machine. The next mount of that bran
 | 1 | The command was refused or failed. The message on stderr says why. |
 | 2 | The command line is wrong: an unknown option, a missing argument or a bad value of `--kind`. |
 | 3 | Only `slicefs gc` uses this code. The store-index step failed. See [Exit status of `slicefs gc`](#exit-status-of-slicefs-gc). |
+| 75 | The store is busy: no pack upload of the store ended for the stall limit (`mount.stall_limit`). Nothing is lost. Run the same command again later. `slicefs gc`, `slicefs root commit` and `slicefs root keep` can end with this code. |
 
 A closed stdout is not an error. If the reader of stdout stops, for example in `slicefs root list <store> | head -1`, the command ends its output and exits with code 0.
