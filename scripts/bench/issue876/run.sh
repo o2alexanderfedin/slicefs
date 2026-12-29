@@ -18,6 +18,8 @@ trap cleanup EXIT
 export CARGO_INCREMENTAL=0
 PROFILE=${ISSUE876_PROFILE:-release}
 case "$PROFILE" in release|dev) ;; *) echo "invalid profile: $PROFILE" >&2; exit 2;; esac
+GC_ONLY=${ISSUE876_GC_ONLY:-0}
+export ISSUE876_GC_SAMPLES=${ISSUE876_GC_SAMPLES:-100}
 PROFILE_ARGS=()
 [ "$PROFILE" != release ] || PROFILE_ARGS+=(--release)
 {
@@ -26,7 +28,7 @@ PROFILE_ARGS=()
     cargo -V
     uname -a
     if [ -r /proc/cpuinfo ]; then grep -m1 'model name' /proc/cpuinfo || :; fi
-    printf 'cpus=%s\n' "$(getconf _NPROCESSORS_ONLN)"
+    printf 'cpus=%s\ngc_only=%s\ngc_samples=%s\n' "$(getconf _NPROCESSORS_ONLN)" "$GC_ONLY" "$ISSUE876_GC_SAMPLES"
     printf 'batch-percentiles are percentiles of mean ns/op per batch; ops=1 is operation latency\n'
 } | tee "$OUT/environment.txt"
 for mode in base candidate; do
@@ -56,24 +58,56 @@ assert s.count(old) == 1
 p.write_text(s.replace(old, "    for (id, k) in SliceRefs.refs(kind, bytes)? { visit(id, k)?; }\n    Ok(())"))
 PY
     fi
-    # Separate targets: never use another checkout's cached workspace binary.
-    # An external compiler cache (e.g. SliceCache) can still be shared.
-    (cd "$tree" && export CARGO_TARGET_DIR="$WORK/target-$mode" &&
-        cargo test --locked "${PROFILE_ARGS[@]}" -p storage-engine -p prolly --lib --no-run &&
-        cargo test --locked "${PROFILE_ARGS[@]}" -p metadata --test issue876_refs --no-run) >"$OUT/build-$mode.log" 2>&1 || {
-        tail -80 "$OUT/build-$mode.log"; exit 1;
+    # Compile each exact test target and resolve its executable now. Running
+    # the binaries directly below prevents Cargo feature-unification changes
+    # from triggering compilation during the benchmark phase.
+    build_test() {
+        local label=$1
+        shift
+        local json="$OUT/build-$mode-$label.json"
+        if ! (cd "$tree" && export CARGO_TARGET_DIR="$WORK/target-$mode" &&
+            cargo test --locked "${PROFILE_ARGS[@]}" "$@" --no-run --message-format=json) \
+            >"$json" 2>"$OUT/build-$mode-$label.log"; then
+            tail -80 "$OUT/build-$mode-$label.log"
+            exit 1
+        fi
+        python3 - "$json" <<'PYJSON' >"$WORK/$mode-$label.bin"
+import json, sys
+paths = []
+for line in open(sys.argv[1]):
+    msg = json.loads(line)
+    if msg.get("reason") == "compiler-artifact" and msg.get("executable") and msg.get("profile", {}).get("test"):
+        paths.append(msg["executable"])
+assert len(paths) == 1, paths
+print(paths[0])
+PYJSON
     }
+    if [ "$GC_ONLY" != 1 ]; then
+        build_test index -p storage-engine --lib
+        build_test cache -p prolly --lib
+    fi
+    build_test refs -p metadata --test issue876_refs
 done
-# Compile both before timing; alternate execution order on the second pass.
+# Both versions are built before timing. Alternate execution order on the
+# second pass. No compiler, other test process or build runs during timing.
 ORDER=(base candidate candidate base)
 if [ "${ISSUE876_SINGLE_PASS:-0}" = 1 ]; then ORDER=(base candidate); fi
+run_test() {
+    local label=$1 filter=$2
+    local binary
+    binary=$(cat "$WORK/$mode-$label.bin")
+    "$binary" "$filter" --nocapture --test-threads=1
+}
 for i in "${!ORDER[@]}"; do
     mode=${ORDER[$i]}
     tree="$WORK/$mode"
-    (cd "$tree" && export CARGO_TARGET_DIR="$WORK/target-$mode" &&
-        cargo test --locked "${PROFILE_ARGS[@]}" -p storage-engine --lib issue876_index_reclaim -- --nocapture --test-threads=1 &&
-        cargo test --locked "${PROFILE_ARGS[@]}" -p prolly --lib issue876_node_cache -- --nocapture --test-threads=1 &&
-        cargo test --locked "${PROFILE_ARGS[@]}" -p metadata --test issue876_refs -- --nocapture --test-threads=1) 2>&1 | tee "$OUT/$mode-$i.log"
+    (cd "$tree" &&
+        if [ "$GC_ONLY" != 1 ]; then
+            run_test index issue876_index_reclaim &&
+            run_test cache issue876_node_cache &&
+            run_test refs issue876_refs || exit 1
+        fi
+        run_test refs issue876_gc) 2>&1 | tee "$OUT/$mode-$i.log"
     grep -o 'ISSUE876 .*' "$OUT/$mode-$i.log" > "$OUT/$mode-$i.metrics"
 done
 python3 - "$OUT" <<'PY'
@@ -105,4 +139,33 @@ for name in names:
 result = "\n".join(lines) + "\n"
 (out / "summary.csv").write_text(result)
 print(result)
+# Pool the raw GC latency observations instead of averaging quantiles.
+# Keep the individual arm results too, to expose drift/outliers.
+import math, re
+gc = {}
+pattern = re.compile(r"ISSUE876_SAMPLE (gc_\S+) \d+ ([0-9.]+)")
+for file in sorted(out.glob("*.log")):
+    match = re.fullmatch(r"(base|candidate)-(\d+)\.log", file.name)
+    if not match:
+        continue
+    mode, arm = match.groups()
+    for name, ns in pattern.findall(file.read_text()):
+        gc.setdefault((mode, arm, name), []).append(float(ns))
+if gc:
+    rows = ["mode,arm,workload,samples,mean_ns,p50_ns,p95_ns,p99_ns,max_ns"]
+    def gc_row(mode, arm, name, ns):
+        ns = sorted(ns)
+        p = lambda percentile: ns[math.ceil(percentile * len(ns) / 100)-1]
+        return ",".join([mode, arm, name, str(len(ns)), *[f"{x:.2f}" for x in
+                       (statistics.mean(ns), p(50), p(95), p(99), ns[-1])]])
+    for (mode, arm, name), ns in sorted(gc.items()):
+        assert len(ns) == int(next(r["samples"] for r in data[(mode, name)]))
+        rows.append(gc_row(mode, arm, name, ns))
+    for mode in ("base", "candidate"):
+        for name in sorted({k[2] for k in gc}):
+            ns = [v for (m, a, n), values in gc.items() if m == mode and n == name for v in values]
+            rows.append(gc_row(mode, "pooled", name, ns))
+    gc_report = "\n".join(rows) + "\n"
+    (out / "gc-summary.csv").write_text(gc_report)
+    print(gc_report)
 PY

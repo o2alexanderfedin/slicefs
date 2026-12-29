@@ -48,7 +48,7 @@ fn leaf(n: usize, xattr: bool) -> Vec<u8> {
 }
 
 #[test]
-fn issue876_refs_and_gc() {
+fn issue876_refs() {
     for n in [16usize, 512, 4096] {
         let ids: Vec<_> = (0..n).map(id).collect();
         let mut cases = vec![(K_SFM, sfm(&ids), n, "sfm")];
@@ -85,11 +85,16 @@ fn issue876_refs_and_gc() {
             }, |_| ());
         }
     }
+}
 
+#[test]
+fn issue876_gc() {
+    let samples = std::env::var("ISSUE876_GC_SAMPLES").map_or(100, |s| s.parse::<usize>().unwrap());
+    assert!(samples >= 5);
     // Local in-memory storage with a shared DAG: every node has 64 links
     // chosen from 256 chunks. Many different nodes point at the same chunk.
     // This measures a full GC round, including sorting/compaction work.
-    measure::measure("gc_shared_dag_1024_nodes", 5, 1, |_| {
+    measure::measure_warmed("gc_shared_dag_1024_nodes", samples, 1, 5, |_| {
         let dir = tempfile::TempDir::new().unwrap();
         let mem = Arc::new(MemShared::new());
         let store = Store::new(mem.clone(), mem, dir.path().to_path_buf());
@@ -113,6 +118,7 @@ fn issue876_refs_and_gc() {
         let result = storage_engine::collect(store, &SliceRefs, &opts).unwrap();
         assert_eq!(result.missing, 0);
         assert_eq!(result.damaged, 0);
+        assert_eq!(result.skipped, 0);
     }, |(_, store, opts, root, roots, chunks)| {
         let reader = ChunkStore::new(store.clone(), Options { read_only: true, ..opts.clone() }).unwrap();
         assert!(reader.contains(root));

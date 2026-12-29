@@ -13,10 +13,27 @@ pub fn measure<T>(
     label: &str,
     samples: usize,
     ops: usize,
+    setup: impl FnMut(usize) -> T,
+    work: impl FnMut(&mut T, usize),
+    check: impl FnMut(&mut T),
+) {
+    measure_warmed(label, samples, ops, 0, setup, work, check)
+}
+
+pub fn measure_warmed<T>(
+    label: &str,
+    samples: usize,
+    ops: usize,
+    warmups: usize,
     mut setup: impl FnMut(usize) -> T,
     mut work: impl FnMut(&mut T, usize),
     mut check: impl FnMut(&mut T),
 ) {
+    for i in 0..warmups {
+        let mut state = setup(i);
+        work(&mut state, i);
+        check(&mut state);
+    }
     let mut timings = Vec::with_capacity(samples);
     let (mut alloc_calls, mut alloc_bytes, mut peak_heap) = (0usize, 0usize, 0usize);
     for sample in 0..samples {
@@ -35,6 +52,13 @@ pub fn measure<T>(
         check(&mut state);
     }
     let mean_ns = timings.iter().sum::<f64>() / samples as f64;
+    // Retain every GC latency in acquisition order for pooled percentiles,
+    // outlier analysis and comparison between the two balanced passes.
+    if label.starts_with("gc_") {
+        for (i, ns) in timings.iter().enumerate() {
+            println!("ISSUE876_SAMPLE {label} {i} {ns:.2}");
+        }
+    }
     timings.sort_by(f64::total_cmp);
     let p = |percent: usize| timings[(samples * percent).div_ceil(100) - 1];
     let rss_kib = std::fs::read_to_string("/proc/self/status").ok()

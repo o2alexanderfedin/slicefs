@@ -27,7 +27,8 @@
 
 Run with Rust 1.100.0 on one idle Linux machine. The script creates separate
 detached worktrees and build targets, inserts identical benchmark-only modules,
-builds both before measuring and runs A/B/B/A. Only the baseline reference
+builds both before measuring and runs A/B/B/A using the compiled test binaries
+directly (no Cargo invocation or recompilation during timing). Only the baseline reference
 consumer is adapted to the old owned API. It records raw logs, allocation
 counts, requested allocation bytes, peak additional live heap, process
 VmHWM RSS, mean throughput and p50/p95/p99 of *batch-average* ns/op
@@ -39,7 +40,16 @@ are descriptive, not a CI timing threshold. Pure single-thread reclamation,
 hits and streaming-reference cases gate on zero allocator calls.
 
 The GC case uses the same local MemShared workload with shared chunks, data
-survival assertions and damage/missing checks. It is not an S3 latency or HTTP
+survival assertions and damage/missing/skipped checks. By default each arm
+runs five untimed warm-up rounds and 100 measured fresh-store rounds (200
+per version). Raw per-round timings are in the logs, and `gc-summary.csv`
+contains per-arm and pooled mean, p50, p95, p99 and maximum latency. Pooled
+percentiles are computed from the raw observations, not averaged percentiles.
+To isolate GC without running the microbenchmarks:
+
+    ISSUE876_GC_ONLY=1 ISSUE876_GC_SAMPLES=100 scripts/bench/issue876/run.sh BASE CANDIDATE /absolute/output
+
+Use a fresh output directory for each run. It is not an S3 latency or HTTP
 GET measurement. To claim production-scale improvements, also run the existing
 S3/emulator and mounted workload on both commits with request/lock instrumentation;
 these microbenchmarks alone do not establish those numbers.
