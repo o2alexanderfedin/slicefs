@@ -51,6 +51,8 @@ struct HeldDisk {
     /// (the writes wait, the writes that wait now).
     state: Mutex<(bool, usize)>,
     changed: Condvar,
+    /// The pack writes in flight now: held ones and ones that write.
+    inflight: std::sync::atomic::AtomicUsize,
 }
 
 impl HeldDisk {
@@ -63,6 +65,23 @@ impl HeldDisk {
     /// The pack writes that wait now.
     fn parked(&self) -> usize {
         self.state.lock().unwrap().1
+    }
+
+    /// True when no pack write runs now that the hold does not hold: the
+    /// clock of a test can move with no upload in flight (an upload thread
+    /// is not a thread of the clock).
+    fn quiet(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        self.inflight.load(Ordering::SeqCst) == st.1
+    }
+
+    /// A pack write: it waits while the disk is held, then `write` runs.
+    fn write<T>(&self, write: impl FnOnce() -> T) -> T {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        self.wait_if_held();
+        let r = write();
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        r
     }
 
     /// A pack write waits here while the disk is held.
@@ -106,12 +125,10 @@ impl SharedPacks for HeldPacks {
         self.inner.max_pack()
     }
     fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
-        self.disk.wait_if_held();
-        self.inner.write(name, data)
+        self.disk.write(|| self.inner.write(name, data))
     }
     fn write_shared(&self, name: PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
-        self.disk.wait_if_held();
-        self.inner.write_shared(name, data)
+        self.disk.write(|| self.inner.write_shared(name, data))
     }
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
         self.inner.read(name, off, buf)
@@ -383,6 +400,8 @@ struct Front {
     /// `busy.slot_wait` of the store when the hook made the front busy
     /// (`u64::MAX`: not yet).
     armed_at: std::sync::atomic::AtomicU64,
+    /// The clock time when the hook made the front busy.
+    armed_clock: Mutex<Option<Duration>>,
 }
 
 /// The store hook of a seed or an import (`SeedHooks::on_store`): it makes
@@ -393,7 +412,7 @@ struct Front {
 /// pack. So the next put of the command that needs a slot waits in the slot
 /// wait until the stall limit, and no upload ends.
 fn busy_front(disk: &Arc<HeldDisk>, app: &slicefs::App, front: &Arc<Front>) -> slicefs_cli::seed::StoreHook {
-    let (disk, busy, front) = (Arc::clone(disk), app.busy_counters(), Arc::clone(front));
+    let (disk, busy, front, clock) = (Arc::clone(disk), app.busy_counters(), Arc::clone(front), app.clock());
     front.armed_at.store(u64::MAX, Ordering::SeqCst);
     Arc::new(move |cs: &Arc<chunk_store::ChunkStore>| {
         disk.hold(true);
@@ -419,62 +438,77 @@ fn busy_front(disk: &Arc<HeldDisk>, app: &slicefs::App, front: &Arc<Front>) -> s
                 break;
             }
         }
+        *front.armed_clock.lock().unwrap() = Some(clock.now());
         front.armed_at.store(busy.snapshot().slot_wait, Ordering::SeqCst);
     })
 }
 
-/// True when a thread waits on `clock` now: a sleep or a slice wait whose
-/// deadline is after the time of the clock (see [`waits_on_clock`]).
-fn any_waits_on_clock(clock: &ManualClock) -> bool {
+/// True when a thread of the command waits on `clock` now: a sleep or a
+/// slice wait whose deadline is after the time of the clock (see
+/// [`waits_on_clock`]). The lease renew thread of the command
+/// (`lease-renew`) does not count: it always waits on the clock, so with it
+/// the test would move the clock while the command does real work.
+fn command_waits_on_clock(clock: &ManualClock) -> bool {
     let d = clock.describe();
     let Some(now) = d.strip_prefix("clock at ").and_then(|r| r.split(';').next()).and_then(debug_duration) else { return false };
     d.match_indices(" until ").any(|(i, _)| {
+        let start = d[..i].rfind(['[', ';']).map_or(0, |s| s + 1);
+        let name = d[start..i].trim();
         let rest = &d[i + " until ".len()..];
         let end = rest.find([';', ']']).unwrap_or(rest.len());
-        debug_duration(&rest[..end]).is_some_and(|deadline| deadline > now)
+        !name.starts_with("lease-renew") && debug_duration(&rest[..end]).is_some_and(|deadline| deadline > now)
     })
 }
 
 /// Run the command `run` (the function that `cmd::run` calls for it) on a
 /// thread of its own. A seed spreads its work over worker threads that are
 /// not threads of the clock, so the test thread moves the clock one step at
-/// a time, each time only when a thread waits on the clock. The store hook
-/// of the command ([`busy_front`]) makes its front busy. A watcher ends the
-/// hold of the disk as soon as a put of the command has given up at a slot
-/// wait (`busy.slot_wait` grew after the hook): the command then ends with
-/// the error of that put, and the uploads of the helpers end. The exit code
+/// a time, each time only when a thread of the command waits on the clock
+/// ([`command_waits_on_clock`]: the hand-back of the hook, a slot wait). The store hook
+/// of the command ([`busy_front`]) makes its front busy. The test thread
+/// ends the hold of the disk as soon as a put of the command has given up
+/// at a slot wait (`busy.slot_wait` grew after the hook), before it moves
+/// the clock again: the command then ends with the error of that put, and
+/// the uploads of the helpers end. The exit code
 /// that the CLI gives for the error (`cmd::exit_code`, as `cmd::run` calls
-/// it), the error text, and the clock time of the run.
+/// it), the error text, and the clock time from the arm of the hook to the
+/// end of the command (before the arm, the waits of the helpers move the
+/// clock too).
 fn on_a_busy_front<T: std::fmt::Debug + Send>(clock: &Arc<ManualClock>, disk: &Arc<HeldDisk>, app: &slicefs::App, front: &Arc<Front>, run: impl FnOnce() -> Result<T, Box<dyn std::error::Error>> + Send) -> (i32, String, Duration) {
-    let done = Arc::new(AtomicBool::new(false));
-    let watcher = {
-        let (disk, busy, front, done) = (Arc::clone(disk), app.busy_counters(), Arc::clone(front), Arc::clone(&done));
-        std::thread::spawn(move || {
-            let gave_up = || {
-                let armed = front.armed_at.load(Ordering::SeqCst);
-                armed != u64::MAX && busy.snapshot().slot_wait > armed
-            };
-            until("a put of the command gave up at a slot wait, or the command ended", String::new, || gave_up() || done.load(Ordering::SeqCst));
-            disk.hold(false);
-        })
+    let busy = app.busy_counters();
+    let gave_up = || {
+        let armed = front.armed_at.load(Ordering::SeqCst);
+        armed != u64::MAX && busy.snapshot().slot_wait > armed
     };
     let t0 = clock.now();
     let r = std::thread::scope(|s| {
         // The error as text: a `Box<dyn Error>` is not `Send`.
         let cmd = s.spawn(move || run().map_err(|e| (slicefs_cli::cmd::exit_code(&*e, 1), e.to_string())));
+        let mut freed = false;
         while !cmd.is_finished() {
-            until("a thread waits on the clock, or the command ended", || clock.describe(), || cmd.is_finished() || any_waits_on_clock(clock));
+            // The clock moves only when a thread of the command waits on it
+            // and no pack write that the hold does not hold runs (an upload
+            // thread is not a thread of the clock: the 71-14 rig race).
+            until("a thread of the command waits on the clock with no upload in flight, a put gave up, or the command ended", || format!("{}; {} writes in flight, {} held", clock.describe(), disk.inflight.load(Ordering::SeqCst), disk.parked()), || cmd.is_finished() || (!freed && gave_up()) || (disk.quiet() && command_waits_on_clock(clock)));
+            // A put gave up: free the disk before the clock moves again,
+            // and wait until the held writes ended (real time), so no
+            // later wait of the command meets a second stall.
+            if !freed && gave_up() {
+                disk.hold(false);
+                until("the held pack writes ended", || format!("{} parked", disk.parked()), || disk.parked() == 0);
+                freed = true;
+                continue;
+            }
             if cmd.is_finished() {
                 break;
             }
-            assert!(clock.now() - t0 < 20 * STALL, "the command did not end by {:?} of the clock: {}", 20 * STALL, clock.describe());
+            assert!(clock.now() - t0 < 10 * STALL, "the command did not end by {:?} of the clock: {}", 10 * STALL, clock.describe());
             clock.advance(STEP);
         }
         cmd.join().expect("the command panicked")
     });
-    let took = clock.now() - t0;
-    done.store(true, Ordering::SeqCst);
-    watcher.join().unwrap();
+    let armed = front.armed_clock.lock().unwrap().expect("the hook made the front busy");
+    let took = clock.now() - armed;
     disk.hold(false);
     let threads = std::mem::take(&mut *front.threads.lock().unwrap());
     until("the helpers ended", String::new, || threads.iter().all(JoinHandle::is_finished));
@@ -510,7 +544,7 @@ fn seed_on_a_busy_store_exits_75() {
     let (code, text, took) = on_a_busy_front(&clock, &disk, &app, &front, || slicefs_cli::seed::run_seed_opts(&app, &store, &src, &opts));
     eprintln!("seed on a busy store: exit {code} after {took:?}: {text}");
     assert_eq!(code, 75, "seed on a store with no progress: {text}");
-    assert!(took >= STALL, "the seed gave up after {took:?}, before the stall limit {STALL:?}");
+    assert!(took >= STALL && took <= 2 * STALL, "the seed gave up after {took:?}, not at the stall limit {STALL:?}");
 }
 
 /// The tar of `files` (name, bytes), by the canonical writer. A name that
@@ -554,7 +588,7 @@ fn import_on_a_busy_store_exits_75() {
         let (code, text, took) = import_on_a_busy_store(&files, tar_view);
         eprintln!("import (tar view {tar_view}) on a busy store: exit {code} after {took:?}: {text}");
         assert_eq!(code, 75, "import (tar view {tar_view}) on a store with no progress: {text}");
-        assert!(took >= STALL, "the import (tar view {tar_view}) gave up after {took:?}, before the stall limit {STALL:?}");
+        assert!(took >= STALL && took <= 2 * STALL, "the import (tar view {tar_view}) gave up after {took:?}, before the stall limit {STALL:?}");
     }
 }
 
@@ -570,5 +604,5 @@ fn import_whose_tar_view_finish_meets_a_busy_store_exits_75() {
     eprintln!("import --tar-view of one directory on a busy store: exit {code} after {took:?}: {text}");
     assert!(text.starts_with("import: the tar view: "), "the busy put is not the one of the tar view finish: {text}");
     assert_eq!(code, 75, "the busy finish of the tar view lost its type: {text}");
-    assert!(took >= STALL, "the import gave up after {took:?}, before the stall limit {STALL:?}");
+    assert!(took >= STALL && took <= 2 * STALL, "the import gave up after {took:?}, before the stall limit {STALL:?}");
 }
