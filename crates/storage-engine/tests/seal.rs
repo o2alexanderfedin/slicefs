@@ -451,19 +451,29 @@ fn a_writer_that_waits_for_slots_waits_while_uploads_end_and_gives_busy_at_the_s
         let id = c.thread().id();
         until(&|| "the put does not wait on the clock".to_string(), || spy.has_sliced(id));
         // An upload of the store ends before each step of 9 s: 90 s in all.
+        // Do not advance the clock until the waiter has observed the upload.
+        // Otherwise an OS scheduling delay can postpone the start of its
+        // stall interval until after the test's last advance.
         for n in 0..10 {
             store_progress(&s, &b, 700 + n);
+            spy.wait_for_fresh_slices(id);
             manual.advance(wait - Duration::from_secs(1));
         }
         assert!(!c.is_finished(), "the put gave up while uploads of the store ended");
-        // No upload ends now: the put gives `Busy` at the stall limit.
+        // Publish one final upload and let the waiter observe it at a known
+        // virtual time. With both of its own slots still held, it must wait
+        // just short of the deadline and give Busy at the deadline.
+        store_progress(&s, &b, 710);
+        spy.wait_for_fresh_slices(id);
         let last = manual.now();
-        for _ in 0..(wait.as_secs() + 1) {
-            manual.advance(Duration::from_secs(1));
-        }
+        manual.advance(wait - Duration::from_secs(1));
+        spy.wait_for_fresh_slices(id);
+        assert!(!c.is_finished(), "the put gave up before the stall limit");
+        manual.advance(Duration::from_secs(1));
+        until(&|| "the put did not give Busy at the stall limit".to_string(), || c.is_finished());
         let got = c.join().unwrap();
         assert!(matches!(got, Err(Error::Busy(d)) if d == wait), "{got:?}");
-        assert!(manual.now() - last >= wait, "the clock moved {:?}", manual.now() - last);
+        assert_eq!(spy.first_read_from(id, last + wait), Some(last + wait), "the put did not read its stall deadline");
         assert_eq!(s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
         assert_eq!(gate.parked(), 2, "the held uploads did not end");
         gate.hold(false);
@@ -517,7 +527,7 @@ fn a_slot_wait_ends_on_the_store_clock() {
 struct Spy {
     clock: Arc<ManualClock>,
     reads: std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, Vec<Duration>>>,
-    sliced: std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+    sliced: std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, usize>>,
 }
 
 impl Spy {
@@ -530,9 +540,24 @@ impl Spy {
         self.reads.lock().unwrap().get(&id)?.iter().copied().find(|r| *r >= t)
     }
 
+    /// The number of slice registrations by `id`.
+    fn slice_count(&self, id: std::thread::ThreadId) -> usize {
+        self.sliced.lock().unwrap().get(&id).copied().unwrap_or(0)
+    }
+
     /// True when `id` has waited in slices.
     fn has_sliced(&self, id: std::thread::ThreadId) -> bool {
-        self.sliced.lock().unwrap().contains(&id)
+        self.slice_count(id) != 0
+    }
+
+    /// Wait for a full new wait-loop turn, without moving the manual clock.
+    /// One registration may still belong to a turn that sampled progress
+    /// before the caller published it. Two guarantee a subsequent turn.
+    fn wait_for_fresh_slices(&self, id: std::thread::ThreadId) {
+        let before = self.slice_count(id);
+        until(&|| format!("the waiter did not register two new slices (before {before}, now {})", self.slice_count(id)), || {
+            self.slice_count(id) >= before + 2
+        });
     }
 }
 
@@ -551,7 +576,7 @@ impl Clock for Spy {
         let got = self.clock.slice(left, s);
         // Mark only after the clock has the record of the wait: a test that
         // sees the mark moves the clock at once.
-        self.sliced.lock().unwrap().insert(std::thread::current().id());
+        *self.sliced.lock().unwrap().entry(std::thread::current().id()).or_default() += 1;
         got
     }
 
