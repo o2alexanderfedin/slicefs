@@ -114,11 +114,18 @@ progress. When no pack upload of the store ends for `Tuning::slot_stall`,
 the commit gives up with `MetaError::Busy`, and the error names the stall
 limit. The CLI then exits with code 75.
 
-The cut of `root commit` hands back at once when the upload slots are full
-(D-15: the hand-back is zero, `Some(Duration::ZERO)` in `ctl.rs`). The
-reason: the readers and the writers of the mount do not wait behind a slot
-wait under the exclusive gate. The slot wait comes in the pause of the
-retry, with no gate held. The value is reversible.
+The cut of the first try of `root commit` hands back at once when the
+upload slots are full (D-15: the hand-back is zero, `Some(Duration::ZERO)`
+in `ctl.rs`). The reason: the readers and the writers of the mount do not
+wait behind a slot wait under the exclusive gate. The slot wait comes in
+the pause of the retry, with no gate held. After each busy try, the
+hand-back of the next cut is two times larger, from 50 ms
+(`retry::PAUSE_MIN`) up to 10 s (`retry::SLOT_YIELD`)
+(`commit_timer::next_cut_hand_back`). The reason: writers can fill both
+upload slots again before each cut. A cut with a hand-back of zero then
+never gets a slot, and the retry does not end while the store makes
+progress. A cut that waits under the gate stops the writers, so the first
+upload that ends gives the cut its slot. The values are reversible.
 
 The final commit at the unmount is one unit: the store of the open files,
 the final commit and the close. The unit does not stop at the stop flag or
@@ -244,8 +251,9 @@ error at the hand-back. The hand-back comes after 10 s
 (`storage_engine::HandBack`). `retry_or_park` enters this scope around the
 first attempt and around each parked attempt. A release also has a park
 (see below). Only these four requests have a park. They and the cut of
-`root commit` hand back. The cut of `root commit` hands back at once (D-15,
-see [the commit retry](#the-deadline-of-a-request)). These other callers
+`root commit` hand back. The cut of the first try of `root commit` hands
+back at once, and the cut of each later try waits longer (D-15, see
+[the commit retry](#the-deadline-of-a-request)). These other callers
 have no hand-back: the flusher, a commit of the timer, the
 commit after the replay, the final commit, a `setattr` with a truncate,
 the replay of the write log, the seed and the collector. Their slot wait ends when a slot is free.

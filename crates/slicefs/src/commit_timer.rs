@@ -101,7 +101,12 @@ pub fn commit_now(
 /// retry goes on while the store makes progress
 /// ([`crate::handlers::retry_busy_with`]); `opts` gives its options, and
 /// busy is always the type of the result (`busy_by_result`), not the busy
-/// mark of the thread. `hand_back` is the hand-back of the cut (D-15). A
+/// mark of the thread. `hand_back` is the hand-back of the cut of the first
+/// try (D-15). After each busy try the hand-back of the next cut doubles,
+/// from `PAUSE_MIN` up to `SLOT_YIELD` ([`next_cut_hand_back`]; review
+/// WR-01): with writers that fill both upload slots again before each cut,
+/// a cut that hands back at once never gets a slot while the store makes
+/// progress, so the retry would never end, with the head lock held. A
 /// give-up gives the error of [`retried_result`]. The caller holds the head
 /// lock `head`; `opts.allow_ranks` must allow it in a pause.
 pub fn commit_retrying(
@@ -112,7 +117,23 @@ pub fn commit_retrying(
     hand_back: Option<Duration>,
     opts: RetryOpts,
 ) -> Result<Option<CommitOutcome>, MetaError> {
-    retried_unit(fs, "commit", opts, || commit(fs, gate, message.clone(), head, hand_back).map(|o| o.map(|(_, o)| o)))
+    let mut cut = hand_back;
+    retried_unit(fs, "commit", opts, || {
+        let r = commit(fs, gate, message.clone(), head, cut);
+        if is_busy(&r) {
+            cut = cut.map(next_cut_hand_back);
+        }
+        r.map(|o| o.map(|(_, o)| o))
+    })
+}
+
+/// The hand-back of the cut of the next try of [`commit_retrying`] after a
+/// busy try with the hand-back `h`: two times `h`, at least `PAUSE_MIN` and
+/// at most `SLOT_YIELD` (the hand-back of a request). A cut that waits
+/// under the exclusive gate holds the writers back, so they cannot fill the
+/// slots again, and the first upload that ends gives the cut its slot.
+pub(crate) fn next_cut_hand_back(h: Duration) -> Duration {
+    h.saturating_mul(2).clamp(crate::retry::PAUSE_MIN, crate::retry::SLOT_YIELD)
 }
 
 /// One commit unit on the blocking busy retry (D-14): `unit` makes one try,
@@ -301,6 +322,18 @@ mod tests {
     // and a test thread that did not run for one interval (200 ms) before
     // its gate hold let the timer commit the create first. The timer waits
     // on a manual clock: its interval passes only by `advance`.
+    /// Review WR-01: the hand-back of the cut after a busy try doubles,
+    /// from `PAUSE_MIN`, and stops at `SLOT_YIELD`.
+    #[test]
+    fn the_cut_hand_back_doubles_from_pause_min_up_to_slot_yield() {
+        use crate::retry::{PAUSE_MIN, SLOT_YIELD};
+        assert_eq!(super::next_cut_hand_back(Duration::ZERO), PAUSE_MIN);
+        assert_eq!(super::next_cut_hand_back(PAUSE_MIN), 2 * PAUSE_MIN);
+        assert_eq!(super::next_cut_hand_back(Duration::from_secs(4)), Duration::from_secs(8));
+        assert_eq!(super::next_cut_hand_back(Duration::from_secs(8)), SLOT_YIELD);
+        assert_eq!(super::next_cut_hand_back(SLOT_YIELD), SLOT_YIELD);
+    }
+
     #[test]
     fn timer_commits_changes_and_waits_for_the_gate() {
         let interval = Duration::from_millis(200);
