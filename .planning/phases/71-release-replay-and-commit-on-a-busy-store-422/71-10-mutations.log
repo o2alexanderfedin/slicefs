@@ -66,3 +66,16 @@ RESULT X-replay-drops-last-record: red
 test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 4.57s
 # reverted: git diff --quiet -- crates/storage-engine/src/branch_log.rs crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0
+
+# M25 at the final test (HEAD 7ce3c3168ae8b35a78e29c64b59c32b2539ffbfc):
+
+# break: M25 crates/slicefs-cli/tests/crash_inproc/commit_retry.rs: the load calls the one-try path (commit_timer::commit_now) in place of commit_retrying
+test commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try ... FAILED
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... FAILED
+thread 'commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try' (128790751) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:511:9:
+seed 7110000000000002: no visit of a second try: the commit made 1 cut(s) and gave Some(Err(("the store is busy: it made no progress for 7 s (no pack upload ended); try the call again", true))) (busy tries 0)
+thread 'commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data' (128790750) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:511:9:
+seed 7110000000000001: no visit of a second try: the commit made 1 cut(s) and gave Some(Err(("the store is busy: it made no progress for 7 s (no pack upload ended); try the call again", true))) (busy tries 0)
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.15s
+RESULT M25: red
+# reverted: git diff --quiet -- crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0
