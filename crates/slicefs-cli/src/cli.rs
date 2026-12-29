@@ -55,7 +55,8 @@ Exit status:
   2    the command line is wrong
   3    the store-index step failed in a round; gc still deleted the
        packs that it chose, and the next gc tries the index step again.
-       The code is 3 also when the store is busy
+       When the index step fails and the store is also busy, the code
+       is 3
   75   the store is busy: no pack upload ended for the time of the
        stall limit; run gc again later";
 
@@ -1629,6 +1630,10 @@ mod tests {
             assert!(help.contains(text), "no {text:?} in:\n{help}");
         }
         assert!(!help.contains("Exit status 1 when"), "{help}");
+        // 3 wins over 75 (the gc decision of Plan 71-12): the help says it
+        // as one rule, with no line that reads as a second meaning of 3.
+        assert!(help.contains("When the index step fails and the store is also busy, the code\n       is 3"), "{help}");
+        assert!(!help.contains("The code is 3 also when the store is busy"), "{help}");
     }
 
     /// Owner answer Q2 of Phase 71 (Plan 71-12): the help of each command
