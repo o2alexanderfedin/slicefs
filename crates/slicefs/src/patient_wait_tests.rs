@@ -5679,6 +5679,108 @@ fn rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together() {
     assert!(replayed.is_empty(), "nothing to replay after the final commit: {replayed:?}");
 }
 
+/// Owner answer Q2, D-17 (Plan 71-12): the rig of
+/// `rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log`
+/// (helpers hold both upload slots, the open pack is at its object count,
+/// the disk is free from the give-up on). The final commit of the unmount
+/// gives up at the stall limit. The stop of the mount gives the busy kind
+/// (read before the drop of the file system); `StopReport` keeps its v2.9.2
+/// fields, and its `failure` has the busy text. The end result of the mount
+/// process has `MetaError::Busy` in its chain (the CLI exits 75) and the
+/// text of `StopReport::result`.
+#[test]
+fn a_mount_whose_final_commit_gives_up_busy_reports_it() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let data = seeded(95, CHUNK);
+    released_file(&fs, "busy-end", &data);
+    let slot = busy_store(&m, &fs, 95);
+    let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let waits = fs.busy_counters().snapshot().slot_wait - slot_waits;
+    free_slot(&slot);
+    drop(fs);
+    let (report, busy) = started.stop_with_busy();
+    let end = crate::mount::end_result(&report, busy);
+    let (content, replayed) = read_back_replayed(&m, "busy-end");
+    eprintln!("a busy final commit at the stop: committed={committed} slot_waits={waits} busy={busy} report={report:?} end={end:?} replayed={replayed:?}");
+    assert!(!committed && waits >= 1, "the final commit must give up on a store with no progress ({waits} slot waits)");
+    assert!(busy, "the stop must give the busy kind of a final unit that gave up on a busy store: {report:?}");
+    let crate::mount::StopReport { temp, final_commit_failed, failure } = &report;
+    assert!(temp.is_none() && *final_commit_failed, "{report:?}");
+    let text = failure.as_deref().expect("a busy give-up keeps a failure text");
+    assert!(text.contains("made no progress for") && text.contains("the next mount replays a write log that the mount left"), "{text}");
+    let e = end.expect_err("a busy give-up ends the mount with an error");
+    assert!(crate::is_busy_error(&*e), "the end result of a busy give-up has no busy type: {e:?}");
+    assert_eq!(e.to_string(), report.result().expect_err("the same failure").to_string(), "the end keeps the text of StopReport::result");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount replays the log and reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(!replayed.is_empty(), "the next mount must replay the write log that the give-up left");
+}
+
+/// The gap of Plan 71-09 (closed in Plan 71-12): a file is still open at the
+/// unmount, so the first busy step of the final unit is the finalize of
+/// its cell, not the commit (the rig of
+/// `rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together`, with
+/// no progress: the disk is free only from the give-up on). The final unit
+/// gives up at the stall limit. Its record is busy and names the busy
+/// reason, the open file, the replay and `LEASE_STAYS`; the lease stays; the
+/// stop gives the busy kind and the end result is busy (exit 75). A new
+/// mount replays the log and reads every byte of the open file.
+#[test]
+fn a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    // The flusher is not the subject: with no pass it does not store the
+    // open file before the destroy work.
+    fs.test_pause_flusher(true);
+    let data = seeded(96, CHUNK);
+    let (ino, fh) = create_logged(&fs, "open-busy.bin");
+    write_logged(&fs, fh, 0, &data);
+    // No release: the program still has the file open at the unmount.
+    let head = fs.meta().head_commit();
+    let slot = busy_store(&m, &fs, 96);
+    let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
+    let (waits, record_busy, failure) = (fs.busy_counters().snapshot().slot_wait - slot_waits, fs.final_failure_is_busy(), fs.final_failure());
+    let moved = fs.meta().head_commit() != head;
+    free_slot(&slot);
+    drop(fs);
+    let (report, busy) = started.stop_with_busy();
+    let end = crate::mount::end_result(&report, busy);
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "open-busy.bin");
+    eprintln!(
+        "a busy finalize at the unmount with no progress: committed={committed} took={took:?} slot_waits={waits} record_busy={record_busy} busy={busy} head_moved={moved} failure={failure:?}; report={report:?}; end={end:?}; lease={lease:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(!committed && waits >= 1, "the final unit must fail on a store with no progress ({waits} slot waits)");
+    assert!(record_busy, "the record of the final failure must be busy after a busy finalize gave up: {failure:?}");
+    let text = failure.expect("a busy give-up keeps a failure text");
+    assert!(text.contains("made no progress for"), "the text names the busy reason: {text}");
+    assert!(text.contains(&format!("the store of open file inode {ino} failed at the unmount")), "the text names the open file: {text}");
+    assert!(text.contains("the next mount replays a write log that the mount left"), "{text}");
+    assert!(text.contains(crate::filesystem::LEASE_STAYS), "{text}");
+    assert!(took >= REL03_STALL && took <= REL03_STALL + SHORT_SLOT_STALL + STEP, "the give-up must come at the stall limit {REL03_STALL:?}, not at {took:?}");
+    assert!(!moved, "no final commit after a give-up: the head moved");
+    assert!(busy, "the stop must give the busy kind: {report:?}");
+    assert!(report.final_commit_failed && report.failure.as_deref() == Some(text.as_str()), "{report:?}");
+    let e = end.expect_err("a busy give-up ends the mount with an error");
+    assert!(crate::is_busy_error(&*e), "the end result has no busy type: {e:?}");
+    assert!(lease.is_some(), "a give-up that leaves the write log must keep the lease of the branch");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount replays the log and reads the open file: {:?}", content.as_ref().map(Vec::len));
+    assert!(!replayed.is_empty(), "the next mount must replay the write log that the give-up left");
+}
+
 /// A pause hook on `fs`: at `Pause::FinalCommitMade` (the first one), on the
 /// destroy thread, the close of the chunk store is made busy. Helpers hold
 /// both upload slots, and one small object goes into the open pack (with a

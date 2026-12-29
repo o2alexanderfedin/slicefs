@@ -1063,6 +1063,18 @@ impl StopReport {
     }
 }
 
+/// The result of a mount process after its unmount: [`StopReport::result`],
+/// and with `busy` (the final unit gave up on a busy store and left the
+/// write log, `SliceFsFilesystem::final_failure_is_busy`) an error with the
+/// same text whose source is `MetaError::Busy`, so the CLI exits 75 (owner
+/// answer Q2 of Phase 71, D-17). `StopReport` keeps its v2.9.2 shape.
+#[doc(hidden)]
+pub fn end_result(report: &StopReport, busy: bool) -> Result<(), Box<dyn std::error::Error>> {
+    // Stub of Plan 71-12 Task 1: the busy kind is not used yet.
+    let _ = busy;
+    report.result()
+}
+
 /// The end of the temp ref of a temp mount (TMP-01).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TempEnd {
@@ -1742,6 +1754,15 @@ impl Started {
     /// after the FUSE session ended (`destroy` ran), also when the mount
     /// failed. A stop with no shutdown of the file system before it is a crash.
     pub fn stop(self) -> StopReport {
+        self.stop_with_busy().0
+    }
+
+    /// [`Started::stop`], and the busy kind of the final failure
+    /// (`SliceFsFilesystem::final_failure_is_busy`, read before the drop of
+    /// the file system): true when the final unit gave up on a busy store
+    /// and left the write log. `run_mount` and the joined end give it to
+    /// [`end_result`].
+    pub(crate) fn stop_with_busy(self) -> (StopReport, bool) {
         let Started {
             fs,
             config: _,
@@ -1816,7 +1837,8 @@ impl Started {
         if let Some(link) = host {
             link.host.leave(link.key);
         }
-        StopReport { temp, final_commit_failed: shut_down && !committed, failure }
+        // Stub of Plan 71-12 Task 1: the busy kind is always false.
+        (StopReport { temp, final_commit_failed: shut_down && !committed, failure }, false)
     }
 }
 
@@ -2114,7 +2136,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     // mount failed. The line of a removed temp ref comes before the error of
     // the mount, so its final commit is printed in both cases.
     let host = started.host().cloned();
-    let report = started.stop();
+    let (report, busy) = started.stop_with_busy();
     if let Some(lock) = own_lock {
         lock.release();
     }
@@ -2140,8 +2162,9 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
     println!("{UNMOUNTED_LINE}");
 
     // A failed final commit keeps every step above (the ref stays, the
-    // lines are printed), and the process exits with code 1.
-    report.result()
+    // lines are printed), and the process exits with code 1, or 75 when the
+    // final unit gave up on a busy store (owner answer Q2).
+    end_result(&report, busy)
 }
 
 /// What the end of the session of a `--tar` mount runs (WR-03 of the
@@ -2594,9 +2617,36 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
     // The lines of the end are the lines of a single mount: the temp line,
     // then "SliceFS unmounted." when the session was served.
     print_lines(&joined.lines);
+    joined_result(joined)
+}
+
+/// The result of a joined mount from its end record: the error of the
+/// record, typed busy when the record says so (`MountEnd::busy`), so the
+/// client exits 75 as the first mount does (owner answer Q2 of Phase 71).
+fn joined_result(joined: crate::ctl::Joined) -> Result<(), Box<dyn std::error::Error>> {
+    // Stub of Plan 71-12 Task 1: the busy fact of the record is not used.
     match joined.error {
         Some(e) => Err(e.into()),
         None => Ok(()),
+    }
+}
+
+/// The failure of the start of a joined root for its client: busy when the
+/// start gave up on a busy store (a replay or a commit after it, typed by
+/// `recover_pending`), so the client exits 75 (owner answer Q2).
+fn start_failure(e: &(dyn std::error::Error + 'static)) -> crate::ctl::Failed {
+    // Stub of Plan 71-12 Task 1: the busy fact of the error is not kept.
+    crate::ctl::Failed::from(e.to_string())
+}
+
+/// The failure of the end of a joined root: an error of the session first
+/// (never busy), then the end result of its stop ([`end_result`], typed
+/// busy when the final unit gave up on a busy store). `None`: a clean end.
+fn end_failure(served: std::io::Result<()>, ended: Result<(), Box<dyn std::error::Error>>) -> Option<crate::ctl::Failed> {
+    match (served, ended) {
+        (Err(e), _) => Some(crate::ctl::Failed::from(e.to_string())),
+        (Ok(()), Err(e)) => Some(crate::ctl::Failed::of(&*e)),
+        (Ok(()), Ok(())) => None,
     }
 }
 
@@ -2689,13 +2739,14 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         let (out, kept) = collect_sink();
         // A start that fails: the lines that it made go with the error, as
         // notes (on stderr), so the client shows what a single mount shows.
-        let failed = |responder: crate::ctl::Responder, e: String| {
+        // A busy start (owner answer Q2) goes to the client as a busy reply.
+        let failed = |responder: crate::ctl::Responder, e: crate::ctl::Failed| {
             let notes = take_lines(&kept).into_iter().map(|l| l.text).collect();
-            responder.answer(Err(e), notes);
+            responder.answer_failed(Err(e), notes);
         };
         let mut args = match self.args_of(root) {
             Ok(a) => a,
-            Err(e) => return failed(responder, e),
+            Err(e) => return failed(responder, e.into()),
         };
         let tag = format!("[{}]", mountpoint.display());
         args.lease.sink = Arc::new(move |line: &str| eprintln!("{tag} {line}"));
@@ -2705,17 +2756,17 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         let started = start_in(&self.app, &self.store, &args, None, HostRole::Joined(host), &out);
         let mut started = match started {
             Ok(s) => s,
-            Err(e) => return failed(responder, e.to_string()),
+            Err(e) => return failed(responder, start_failure(&*e)),
         };
         let (Some(id), Some(key)) = (started.mount_id().map(str::to_owned), started.host_key()) else {
             started.stop();
-            return failed(responder, "the joined root has no entry in the store process".to_owned());
+            return failed(responder, "the joined root has no entry in the store process".to_owned().into());
         };
         let lock = match crate::ctl::take_mount_lock(&self.app, &self.store, &id, &mountpoint) {
             Ok(l) => l,
             Err(e) => {
                 started.stop();
-                return failed(responder, format!("cannot take the lock of the mount in ctl/: {e}"));
+                return failed(responder, format!("cannot take the lock of the mount in ctl/: {e}").into());
             }
         };
         // R1 of Phase 61: the ref link beside the lock, before the answer.
@@ -2735,7 +2786,7 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             Err(e) => {
                 started.stop();
                 lock.release();
-                return failed(responder, format!("cannot make the stop of the FUSE session: {e}"));
+                return failed(responder, format!("cannot make the stop of the FUSE session: {e}").into());
             }
         };
         // A signal stops the store process (WR-04): this root ends before its
@@ -2743,7 +2794,7 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         if !host.set_session(key, mountpoint.clone(), stop.clone()) {
             started.stop();
             lock.release();
-            return failed(responder, crate::store_host::ending_text(&self.store));
+            return failed(responder, crate::store_host::ending_text(&self.store).into());
         }
         // One answer for the client: when the mount is made (Linux: the
         // session exists; macOS: the volume appeared), or the error after
@@ -2846,7 +2897,7 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
             watch_stop.stop();
             let _ = h.join();
         }
-        let report = started.stop();
+        let (report, busy) = started.stop_with_busy();
         // The lines of the end, in the order of `run_mount`: the notes of the
         // stop, the line of a removed temp ref, and "SliceFS unmounted." when
         // the session was served; then the error.
@@ -2857,11 +2908,7 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
         if served.is_ok() {
             lines.push(Line { stream: Stream::Out, text: UNMOUNTED_LINE.to_owned() });
         }
-        let error = match (served, report.result()) {
-            (Err(e), _) => Some(e.to_string()),
-            (Ok(()), Err(e)) => Some(e.to_string()),
-            (Ok(()), Ok(())) => None,
-        };
+        let error = end_failure(served, end_result(&report, busy));
         // No answer was given (no session was made, or the client is gone):
         // the answer is the error; no `.end`.
         if let Some(r) = take(&responder) {
@@ -2871,12 +2918,12 @@ impl<A: MountServices> Joiner for MountJoiner<A> {
                 true => crate::store_host::ending_text(&self.store),
                 false => format!("the client of this mount (pid {client_pid}) ended before the mount was made; the store process ended the mount"),
             };
-            return r.answer(Err(error.unwrap_or_else(gone)), notes);
+            return r.answer_failed(Err(error.unwrap_or_else(|| gone().into())), notes);
         }
         // WR-05: the client is gone; nobody reads a `.end`. The end goes to
         // the log of the store process.
         if client_left.load(std::sync::atomic::Ordering::SeqCst) {
-            let how = error.map_or_else(|| "with its final commit".to_owned(), |e| format!("with an error: {e}"));
+            let how = error.map_or_else(|| "with its final commit".to_owned(), |e| format!("with an error: {}", e.text()));
             eprintln!("[{}] the client of the mount at {} (pid {client_pid}) ended; the store process unmounted it, {how}", ts(), mountpoint.display());
             lock.release();
             return;
@@ -2987,6 +3034,36 @@ mod tests {
 
     const S_IFREG: u32 = 0o100_000;
     const S_IFDIR: u32 = 0o040_000;
+
+    /// The text of a final unit that gave up on a busy store (the busy
+    /// record of `SliceFsFilesystem::final_failure`, Plan 71-09).
+    fn busy_end_text() -> String {
+        format!(
+            "the store is busy: it made no progress for 7 s (no pack upload ended); {}; {}",
+            crate::filesystem::FINAL_COMMIT_FAILED,
+            crate::filesystem::LEASE_STAYS
+        )
+    }
+
+    /// Owner answer Q2, D-17 (Plan 71-12): the end of a mount whose final
+    /// unit gave up on a busy store is an error with the text of
+    /// `StopReport::result` and `MetaError::Busy` in its chain (the CLI exits
+    /// 75). With no busy kind the same text has no busy type (exit 1). A
+    /// report with no failed final commit is Ok, also with the busy kind.
+    #[test]
+    fn the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error() {
+        let r = StopReport { temp: None, final_commit_failed: true, failure: Some(busy_end_text()) };
+        let text = r.result().expect_err("a failed final commit is an error").to_string();
+        let busy = end_result(&r, true).expect_err("a busy end is an error");
+        assert!(crate::is_busy_error(&*busy), "the end of a busy give-up has no busy type: {busy:?}");
+        assert_eq!(busy.to_string(), text, "the busy end keeps the text of StopReport::result");
+        let plain = end_result(&r, false).expect_err("a failed final commit is an error");
+        assert!(!crate::is_busy_error(&*plain), "an end with no busy kind must not be busy: {plain:?}");
+        assert_eq!(plain.to_string(), text);
+        let clean = StopReport { temp: None, final_commit_failed: false, failure: None };
+        assert!(end_result(&clean, true).is_ok(), "a clean end is Ok");
+        assert!(end_result(&clean, false).is_ok());
+    }
 
     /// Write a valid seeded store in segment format (new format only).
     fn write_seeded_store_segments(store_dir: &TempDir) {
@@ -7155,6 +7232,101 @@ mod join_tests {
         assert_eq!(end.error, Some(final_commit_failed()));
         destroy(&a);
         a.stop();
+    }
+
+    /// `ctl::join` of a mount at `/m/b` against a store process of the test
+    /// (`ctl::tests::held_server`): `serve` answers the request; then `end`
+    /// (when it is given) becomes the `.end` record of the mount, and the
+    /// lock of the mount is freed. The result of the client.
+    fn join_served(serve: impl FnOnce(ctl::Responder), end: Option<ctl::MountEnd>) -> Result<ctl::Joined, Box<dyn std::error::Error + Send>> {
+        let (tmp, ctl_dir, server) = ctl::tests::held_server();
+        let store = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = store.clone();
+        std::thread::spawn(move || {
+            let r = ctl::join(&app(), &s, Path::new("/m/b"), MountRoot::default(), Vec::new(), |_, _| {}).map_err(|e| SendError(e.to_string(), crate::is_busy_error(&*e)));
+            let _ = tx.send(r);
+        });
+        ctl::tests::wait_for_request(&ctl_dir);
+        let mut lock = None;
+        let mut serve = Some(serve);
+        ctl::serve_once(&ctl_dir, || false, |_, r| {
+            if end.is_some() {
+                lock = Some(ctl::take_mount_lock(&app(), &store, &ctl::tests::mid('g'), Path::new("/m/b")).unwrap());
+            }
+            (serve.take().unwrap())(r);
+        });
+        if let Some(end) = &end {
+            ctl::write_mount_end(&app(), &store, &ctl::tests::mid('g'), end).unwrap();
+        }
+        if let Some(l) = lock {
+            l.release();
+        }
+        // real time: watchdog: the client thread polls the lock of the mount on real time
+        let r = rx.recv_timeout(Duration::from_secs(10)).expect("the join ended");
+        drop(server);
+        r.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send>)
+    }
+
+    /// The error of the client of [`join_served`], with its busy fact read
+    /// on the client thread.
+    #[derive(Debug)]
+    struct SendError(String, bool);
+
+    impl std::fmt::Display for SendError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for SendError {}
+
+    /// Owner answer Q2, D-12 (Plan 71-12): the start of a joined root that
+    /// gave up on a busy store (the typed error of `recover_pending`) goes
+    /// to the client as a busy reply, so its error has `MetaError::Busy` in
+    /// its chain (the client exits 75) and the text of the store process. A
+    /// start error that is not busy stays a plain error. The unit form of
+    /// the plan: a join rig whose replay meets a held disk needs a
+    /// `ChunkStore` of the test in the store process.
+    #[test]
+    fn a_joined_mount_whose_start_gives_up_busy_returns_a_typed_busy_error() {
+        let text = "write log replay failed: the store made no progress for 7 s; the write log stays as it was, and the next mount replays it again";
+        let busy: Box<dyn std::error::Error> = Box::new(RecoveryFailed { text: text.to_owned(), source: Box::new(slicefs_traits::metadata::MetaError::busy(Some(Duration::from_secs(7)), None)) });
+        let f = start_failure(&*busy);
+        let e = join_served(move |r| r.answer_failed(Err(f), Vec::new()), None).expect_err("a failed start is an error");
+        let got = e.downcast_ref::<SendError>().expect("the error of the client");
+        assert_eq!(got.0, text, "the client prints the text of the store process");
+        assert!(got.1, "the error of a busy joined start has no busy type: {got:?}");
+        let plain: Box<dyn std::error::Error> = "cannot open the branch".into();
+        let f = start_failure(&*plain);
+        let e = join_served(move |r| r.answer_failed(Err(f), Vec::new()), None).expect_err("a failed start is an error");
+        let got = e.downcast_ref::<SendError>().expect("the error of the client");
+        assert!(!got.1, "a start error that is not busy must not be busy: {got:?}");
+    }
+
+    /// Owner answer Q2, D-17 (Plan 71-12): a joined root whose final unit
+    /// gave up on a busy store. The store process builds the end failure from
+    /// its stop (`end_result` with the busy kind), the `.end` record says
+    /// busy, and the client (`joined_result`, what `run_joined` returns)
+    /// gives an error with `MetaError::Busy` in its chain and the text of the
+    /// stop report. The same end with no busy kind gives a plain error. The
+    /// unit form of the plan (see the start test above).
+    #[test]
+    fn a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error() {
+        let text = format!("the store is busy: it made no progress for 7 s (no pack upload ended); {}", final_commit_failed());
+        let report = StopReport { temp: None, final_commit_failed: true, failure: Some(text.clone()) };
+        for busy in [true, false] {
+            let end = ctl::MountEnd::new(end_failure(Ok(()), end_result(&report, busy)), vec![out(UNMOUNTED_LINE)]);
+            let mounted = |r: ctl::Responder| r.answer(Ok(ctl::Reply::Mounted { mount_id: ctl::tests::mid('g'), lines: Vec::new() }), Vec::new());
+            let joined = join_served(mounted, Some(end)).expect("the join reads its end");
+            assert_eq!(joined.lines, vec![out(UNMOUNTED_LINE)]);
+            let e = joined_result(joined).expect_err("a failed final commit is an error");
+            assert_eq!(e.to_string(), text, "the client prints the text of the stop report");
+            assert_eq!(crate::is_busy_error(&*e), busy, "busy kind {busy}: the error of the joined mount: {e:?}");
+        }
+        // A session error is never busy, also with a busy stop.
+        let served = end_failure(Err(std::io::Error::other("the session failed")), end_result(&report, true)).expect("an error");
+        assert_eq!(ctl::MountEnd::new(Some(served), Vec::new()).busy, false, "a session error is not busy");
     }
 
     fn given(name: &str, value: &str) -> ctl::StoreOption {

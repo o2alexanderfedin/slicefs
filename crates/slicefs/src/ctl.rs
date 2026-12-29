@@ -551,8 +551,13 @@ pub(crate) struct Failed {
 impl Failed {
     /// The failure of the error `e`: its text, and busy when its chain says
     /// that the store is busy (`crate::is_busy_error`).
-    fn of(e: &(dyn Error + 'static)) -> Failed {
+    pub(crate) fn of(e: &(dyn Error + 'static)) -> Failed {
         Failed { text: e.to_string(), busy: crate::is_busy_error(e) }
+    }
+
+    /// The text of this failure.
+    pub(crate) fn text(&self) -> &str {
+        &self.text
     }
 
     /// The reply value of this failure.
@@ -1733,12 +1738,17 @@ pub(crate) struct MountEnd {
     pub error: Option<String>,
     /// The lines of the end (the line of a removed temp ref).
     pub lines: Vec<Line>,
+    /// The error of the end is a final unit that gave up on a busy store and
+    /// left the write log (owner answer Q2 of Phase 71: the client exits
+    /// 75).
+    pub busy: bool,
 }
 
 impl MountEnd {
-    /// An end with `error` and `lines`.
-    pub(crate) fn new(error: Option<String>, lines: Vec<Line>) -> Self {
-        MountEnd { schema: END_SCHEMA, error, lines }
+    /// An end with the failure `error` and `lines`.
+    pub(crate) fn new(error: Option<Failed>, lines: Vec<Line>) -> Self {
+        // Stub of Plan 71-12 Task 1: the busy fact is not written yet.
+        MountEnd { schema: END_SCHEMA, error: error.map(|f| f.text), lines, busy: false }
     }
 }
 
@@ -1761,6 +1771,8 @@ pub(crate) struct Joined {
     pub lines: Vec<Line>,
     /// The error of the end (a failed final commit).
     pub error: Option<String>,
+    /// The error of the end is busy ([`MountEnd::busy`]).
+    pub busy: bool,
 }
 
 /// The client of a later `slicefs mount` (D1, D2 of Phase 60): send
@@ -1826,7 +1838,7 @@ pub(crate) fn join(
     if read.schema != END_SCHEMA {
         return Err(format!("{} has schema {}; this client takes schema {END_SCHEMA}", end.display(), read.schema).into());
     }
-    Ok(Joined { mount_id, lines: read.lines, error: read.error })
+    Ok(Joined { mount_id, lines: read.lines, error: read.error, busy: read.busy })
 }
 
 /// The error of [`join`] when the server of the store is not a store process
@@ -2065,6 +2077,13 @@ struct BusyReply {
     busy: slicefs_traits::metadata::MetaError,
 }
 
+/// A busy error with the text `text` ([`BusyReply`]): its source is
+/// `MetaError::Busy`. The end of a mount that gave up on a busy store
+/// (`mount::end_result`, the `.end` record of a joined mount) uses it.
+pub(crate) fn busy_error(text: String) -> Box<dyn Error + Send + Sync> {
+    Box::new(BusyReply { text, busy: slicefs_traits::metadata::MetaError::busy_unknown() })
+}
+
 impl std::fmt::Display for BusyReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
@@ -2087,7 +2106,7 @@ fn parse_response(body: &[u8], id: &RefId) -> Result<Response, Box<dyn Error>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -2352,7 +2371,7 @@ mod tests {
 
     /// A store with a `ctl/` folder whose `server.lock` the test holds (a
     /// live server that serves only when the test calls `serve_once`).
-    fn held_server() -> (tempfile::TempDir, PathBuf, File) {
+    pub(crate) fn held_server() -> (tempfile::TempDir, PathBuf, File) {
         let tmp = tempfile::TempDir::new().unwrap();
         let ctl = tmp.path().join(CTL_DIR);
         std::fs::create_dir(&ctl).unwrap();
@@ -2373,7 +2392,7 @@ mod tests {
     }
 
     /// Wait until `ctl` has a request file; fail after 10 s.
-    fn wait_for_request(ctl: &Path) {
+    pub(crate) fn wait_for_request(ctl: &Path) {
         let t = Instant::now();
         while !std::fs::read_dir(ctl).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "req")) {
             assert!(t.elapsed() < Duration::from_secs(10), "the client wrote no request");
@@ -2502,7 +2521,7 @@ mod tests {
     }
 
     /// A mount ID made of the digit `c`.
-    fn mid(c: char) -> String {
+    pub(crate) fn mid(c: char) -> String {
         c.to_string().repeat(32)
     }
 
@@ -2602,11 +2621,52 @@ mod tests {
         });
         assert_eq!(started_rx.recv_timeout(Duration::from_secs(10)).expect("the mount started"), (mid('c'), start));
         let end = vec![Line { stream: Stream::Out, text: "temp branch x removed".into() }];
-        write_mount_end(&app(), &store, &mid('c'), &MountEnd::new(Some("the final commit failed".into()), end.clone())).unwrap();
+        write_mount_end(&app(), &store, &mid('c'), &MountEnd::new(Some(Failed::from("the final commit failed".to_owned())), end.clone())).unwrap();
         lock.unwrap().release();
         let joined = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap();
-        assert_eq!(joined, Joined { mount_id: mid('c'), lines: end, error: Some("the final commit failed".into()) });
+        assert_eq!(joined, Joined { mount_id: mid('c'), lines: end, error: Some("the final commit failed".into()), busy: false });
         assert_eq!(listing(&ctl), vec![(SERVER_LOCK.to_owned(), false)], "join removed .end");
+        drop(server);
+    }
+
+    /// Owner answer Q2 (Plan 71-12): the `.end` record of a joined mount
+    /// carries the busy fact. A busy failure writes `busy: true`, and the
+    /// record round-trips. A record of the old shape (no `busy` field, schema
+    /// 1) parses as not busy. The client (`join`) gives the busy fact of the
+    /// record it reads.
+    #[test]
+    fn a_mount_end_record_carries_the_busy_fact() {
+        let text = "the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed";
+        let busy = Failed::of(&slicefs_traits::metadata::MetaError::busy(Some(Duration::from_secs(7)), None));
+        let end = MountEnd::new(Some(Failed { text: text.to_owned(), busy: busy.busy }), Vec::new());
+        assert!(end.busy, "a busy failure must give a busy record: {end:?}");
+        assert_eq!(end.error.as_deref(), Some(text));
+        let body = serde_json::to_vec(&end).unwrap();
+        assert_eq!(serde_json::from_slice::<MountEnd>(&body).unwrap(), end, "the busy record round-trips");
+        let plain = MountEnd::new(Some(Failed::from(text.to_owned())), Vec::new());
+        assert!(!plain.busy, "a failure that is not busy gives no busy record");
+        let old = br#"{"schema":1,"error":"the final commit failed","lines":[]}"#;
+        let read: MountEnd = serde_json::from_slice(old).expect("a record of the old shape (no busy field) must parse");
+        assert_eq!(read, MountEnd { schema: END_SCHEMA, error: Some("the final commit failed".to_owned()), lines: Vec::new(), busy: false });
+
+        // The client reads the busy fact from the `.end` of its mount.
+        let (tmp, ctl, server) = held_server();
+        let store = tmp.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = store.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(join(&app(), &s, Path::new("/m/b"), MountRoot::default(), Vec::new(), |_, _| {}).map_err(|e| e.to_string()));
+        });
+        wait_for_request(&ctl);
+        let mut lock = None;
+        serve_once(&ctl, || false, |_, r| {
+            lock = Some(take_mount_lock(&app(), &store, &mid('f'), Path::new("/m/b")).unwrap());
+            r.answer(Ok(Reply::Mounted { mount_id: mid('f'), lines: Vec::new() }), Vec::new());
+        });
+        write_mount_end(&app(), &store, &mid('f'), &end).unwrap();
+        lock.unwrap().release();
+        let joined = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap();
+        assert_eq!(joined, Joined { mount_id: mid('f'), lines: Vec::new(), error: Some(text.to_owned()), busy: true });
         drop(server);
     }
 
@@ -2635,7 +2695,7 @@ mod tests {
         write_mount_end(&app(), &store, &mid('e'), &MountEnd::new(None, Vec::new())).unwrap();
         drop(server);
         let joined = rx.recv_timeout(Duration::from_secs(10)).expect("join ended").unwrap();
-        assert_eq!(joined, Joined { mount_id: mid('e'), lines: Vec::new(), error: None });
+        assert_eq!(joined, Joined { mount_id: mid('e'), lines: Vec::new(), error: None, busy: false });
         drop(lock);
     }
 

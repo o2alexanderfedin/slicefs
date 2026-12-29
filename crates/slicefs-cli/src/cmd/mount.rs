@@ -124,6 +124,19 @@ mod tests {
         Cli::try_parse_from(args).unwrap().command
     }
 
+    /// Owner answer Q2, D-17, R3-W18: `slicefs mount` exits 75 when its final
+    /// unit gave up on a busy store (the end result with the busy kind), and
+    /// 1 for the same failure with no busy kind.
+    #[test]
+    fn exit_code_of_a_busy_mount_end_is_75() {
+        let text = "the store is busy: it made no progress for 60 s (no pack upload ended); the final commit at the unmount failed; the next mount replays a write log that the mount left";
+        let report = crate::mount::StopReport { temp: None, final_commit_failed: true, failure: Some(text.to_owned()) };
+        let busy = crate::mount::end_result(&report, true).unwrap_err();
+        assert_eq!(super::super::exit_code(&*busy, 1), 75, "{busy}");
+        let plain = crate::mount::end_result(&report, false).unwrap_err();
+        assert_eq!(super::super::exit_code(&*plain, 1), 1, "{plain}");
+    }
+
     /// No key: the values of clap stay.
     #[test]
     fn no_key_keeps_the_values_of_clap() {
