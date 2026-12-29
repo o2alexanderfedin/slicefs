@@ -1740,15 +1740,17 @@ pub(crate) struct MountEnd {
     pub lines: Vec<Line>,
     /// The error of the end is a final unit that gave up on a busy store and
     /// left the write log (owner answer Q2 of Phase 71: the client exits
-    /// 75).
+    /// 75). An additive field: the schema stays 1, and a record with no
+    /// such field (an older store process) reads as not busy.
+    #[serde(default)]
     pub busy: bool,
 }
 
 impl MountEnd {
     /// An end with the failure `error` and `lines`.
     pub(crate) fn new(error: Option<Failed>, lines: Vec<Line>) -> Self {
-        // Stub of Plan 71-12 Task 1: the busy fact is not written yet.
-        MountEnd { schema: END_SCHEMA, error: error.map(|f| f.text), lines, busy: false }
+        let busy = error.as_ref().is_some_and(|f| f.busy);
+        MountEnd { schema: END_SCHEMA, error: error.map(|f| f.text), lines, busy }
     }
 }
 

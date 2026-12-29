@@ -1070,9 +1070,10 @@ impl StopReport {
 /// answer Q2 of Phase 71, D-17). `StopReport` keeps its v2.9.2 shape.
 #[doc(hidden)]
 pub fn end_result(report: &StopReport, busy: bool) -> Result<(), Box<dyn std::error::Error>> {
-    // Stub of Plan 71-12 Task 1: the busy kind is not used yet.
-    let _ = busy;
-    report.result()
+    match report.result() {
+        Err(e) if busy => Err(crate::ctl::busy_error(e.to_string())),
+        other => other,
+    }
 }
 
 /// The end of the temp ref of a temp mount (TMP-01).
@@ -1821,6 +1822,7 @@ impl Started {
         let shut_down = fs.is_shut_down();
         let committed = fs.final_commit_ok();
         let failure = if shut_down && !committed { fs.final_failure() } else { None };
+        let busy = shut_down && !committed && fs.final_failure_is_busy();
         let final_commit = fs.meta().head_commit();
         drop(fs);
         // The temporary branch ends after the writer gave the lease back, while
@@ -1837,8 +1839,7 @@ impl Started {
         if let Some(link) = host {
             link.host.leave(link.key);
         }
-        // Stub of Plan 71-12 Task 1: the busy kind is always false.
-        (StopReport { temp, final_commit_failed: shut_down && !committed, failure }, false)
+        (StopReport { temp, final_commit_failed: shut_down && !committed, failure }, busy)
     }
 }
 
@@ -2624,8 +2625,8 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
 /// record, typed busy when the record says so (`MountEnd::busy`), so the
 /// client exits 75 as the first mount does (owner answer Q2 of Phase 71).
 fn joined_result(joined: crate::ctl::Joined) -> Result<(), Box<dyn std::error::Error>> {
-    // Stub of Plan 71-12 Task 1: the busy fact of the record is not used.
     match joined.error {
+        Some(e) if joined.busy => Err(crate::ctl::busy_error(e)),
         Some(e) => Err(e.into()),
         None => Ok(()),
     }
@@ -2635,8 +2636,7 @@ fn joined_result(joined: crate::ctl::Joined) -> Result<(), Box<dyn std::error::E
 /// start gave up on a busy store (a replay or a commit after it, typed by
 /// `recover_pending`), so the client exits 75 (owner answer Q2).
 fn start_failure(e: &(dyn std::error::Error + 'static)) -> crate::ctl::Failed {
-    // Stub of Plan 71-12 Task 1: the busy fact of the error is not kept.
-    crate::ctl::Failed::from(e.to_string())
+    crate::ctl::Failed::of(e)
 }
 
 /// The failure of the end of a joined root: an error of the session first

@@ -6,7 +6,7 @@ use crate::lease::LeaseSetup;
 use crate::mount::{MountOptions, StartArgs};
 use crate::{mount, unmount};
 
-use super::fail;
+use super::{exit_code, fail};
 
 /// Runs `mount` or `unmount` on the services of `app`. The mount takes the
 /// keys of `config.mount` for the flags that the user did not give
@@ -16,12 +16,15 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
     match with_config(command, &config.mount) {
         Cmd::Unmount { mountpoint, store } => {
             if let Err(e) = unmount::run_unmount(app, &mountpoint, store.as_deref()) {
-                fail(json, "unmount", &e, 1);
+                // The unmount client reads no final-commit result: its
+                // errors are never busy, so its codes stay. The daemon
+                // (`slicefs mount`) exits 75 for a busy final commit.
+                fail(json, "unmount", &e, exit_code(&*e, 1));
             }
         }
         command @ Cmd::Mount { .. } => {
             if let Err(e) = mount::run_mount(app, &options(command, config, json)) {
-                fail(json, "mount", &e, 1);
+                fail(json, "mount", &e, exit_code(&*e, 1));
             }
         }
         other => unreachable!("not a mount command: {other:?}"),
