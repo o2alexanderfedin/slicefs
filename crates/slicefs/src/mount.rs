@@ -7326,7 +7326,7 @@ mod join_tests {
         }
         // A session error is never busy, also with a busy stop.
         let served = end_failure(Err(std::io::Error::other("the session failed")), end_result(&report, true)).expect("an error");
-        assert_eq!(ctl::MountEnd::new(Some(served), Vec::new()).busy, false, "a session error is not busy");
+        assert!(!ctl::MountEnd::new(Some(served), Vec::new()).busy, "a session error is not busy");
     }
 
     fn given(name: &str, value: &str) -> ctl::StoreOption {

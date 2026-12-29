@@ -2633,9 +2633,9 @@ pub(crate) mod tests {
 
     /// Owner answer Q2 (Plan 71-12): the `.end` record of a joined mount
     /// carries the busy fact. A busy failure writes `busy: true`, and the
-    /// record round-trips. A record of the old shape (no `busy` field, schema
-    /// 1) parses as not busy. The client (`join`) gives the busy fact of the
-    /// record it reads.
+    /// record round-trips. A record of the old shape (schema 1 with no
+    /// `busy` field) parses as not busy. The client (`join`) gives the busy
+    /// fact of the record it reads.
     #[test]
     fn a_mount_end_record_carries_the_busy_fact() {
         let text = "the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed";
