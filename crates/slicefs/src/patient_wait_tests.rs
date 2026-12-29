@@ -3255,11 +3255,16 @@ impl SlowMount {
     /// read the file `name` of the root, then unmount. An error is a text,
     /// so the failure text of a test shows what the next mount saw.
     fn try_read_back(&self, name: &str) -> Result<Vec<u8>, String> {
-        let quiet: crate::lease::Sink = Arc::new(|_: &str| {});
+        self.try_read_back_to(name, Arc::new(|_: &str| {}))
+    }
+
+    /// [`SlowMount::try_read_back`] that gives each line of the start to
+    /// `lines` (for example the `Replayed` line of a replay).
+    fn try_read_back_to(&self, name: &str, lines: crate::lease::Sink) -> Result<Vec<u8>, String> {
         let args = crate::mount::StartArgs::default();
         let started = self
             .manual
-            .drive(STEP, LIMIT, || crate::mount::start_with_lines(&self.app, &self.store, &args, None, quiet))
+            .drive(STEP, LIMIT, || crate::mount::start_with_lines(&self.app, &self.store, &args, None, lines))
             .map_err(|e| format!("the next mount failed: {e}"))?;
         let r = match crate::handlers::handle_lookup(&started.fs, 1, name) {
             crate::handlers::EntryResult::Ok(ino, _) => started.fs.test_read(ino, 0, 1 << 20).map_err(|e| format!("read {name}: errno {e}")),
@@ -5449,4 +5454,83 @@ fn commit_retry_ends_with_success_while_writers_keep_the_slots_busy() {
     assert!(digest.is_some_and(|d| d != slicefs_traits::key::ObjectKey::ZERO), "the manifest digest of the writer file: {digest:?}");
     assert!(committed, "the unmount commits");
     assert!(content == model, "a new mount reads back every byte of the writer ({} of {} bytes)", content.len(), model.len());
+}
+
+// ── Phase 71 (#422, REL-03): the final unit at the unmount (Plan 71-09) ─────
+
+/// The FUSE `destroy` of a mount (`MountedFs::destroy`: the own stop flag,
+/// the drains, then `shutdown`), with the clock moved for at most `bound`.
+/// It gives `final_commit_ok` after the destroy.
+fn destroy_on(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, bound: Duration) -> bool {
+    m.manual.drive(STEP, bound, || {
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(fs), None));
+        fs.final_commit_ok()
+    })
+}
+
+/// A new mount of `m` reads the file `name` (see
+/// [`SlowMount::try_read_back`]); also the `Replayed` lines of its start (a
+/// replay of a write log that the last mount left).
+fn read_back_replayed(m: &SlowMount, name: &str) -> (Result<Vec<u8>, String>, Vec<String>) {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let keep = Arc::clone(&lines);
+    let r = m.try_read_back_to(name, Arc::new(move |l: &str| keep.lock().unwrap().push(l.to_string())));
+    let replayed = lines.lock().unwrap().iter().filter(|l| l.starts_with("Replayed ")).cloned().collect();
+    (r, replayed)
+}
+
+/// Helpers that hold both upload slots of `m` and an open pack at its
+/// object count, so the next put of a thread needs a slot. The helpers go
+/// into the slot that it returns.
+fn busy_store(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, seed: u64) -> HelperSlot {
+    let slot: HelperSlot = Arc::new(Mutex::new(Some(Helpers::start(m, fs))));
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(fs, seed));
+    slot
+}
+
+/// REL-03 / D-14 / D-17 (the tracer of Plan 71-09): a file is written and
+/// released before the unmount, so no cell is live at the destroy and the
+/// first busy step of the final unit is the final commit. The store is busy
+/// (helpers hold both upload slots, the open pack is at its object count),
+/// so the commit waits in a stall wait of the engine and ends busy at
+/// `SHORT_SLOT_STALL` with no upload end. The destroy set the own stop flag
+/// first. The final unit must try again in spite of the flag: the store is
+/// free in the pause of the retry, the next try commits, and a new mount
+/// reads the file with no replay to do. On the plan start the final commit
+/// fails at the first busy result.
+#[test]
+fn rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let data = seeded(91, CHUNK);
+    let (ino, fh) = create_logged(&fs, "final");
+    write_logged(&fs, fh, 0, &data);
+    assert!(matches!(crate::handlers::handle_release(&fs, ino, fh), EmptyResult::Ok), "the release before the unmount");
+    let slot = busy_store(&m, &fs, 91);
+    let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let retries = fs.store_busy_retries();
+    let script = free_at_first_retry(&m, &fs, &slot, Box::new(|| {}));
+    let t0 = m.manual.now();
+    let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
+    let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    let stopped = fs.stop_flag().is_set();
+    let (waits, tries) = (fs.busy_counters().snapshot().slot_wait - slot_waits, fs.store_busy_retries() - retries);
+    let failure = fs.final_failure();
+    drop(fs);
+    let report = started.stop();
+    let (content, replayed) = read_back_replayed(&m, "final");
+    eprintln!(
+        "final unit with progress: committed={committed} took={took:?} slot_waits={waits} busy_tries={tries} stop={stopped} failure={failure:?}; report={report:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(committed, "the final commit failed after {took:?} ({waits} slot waits): a busy final commit must be tried again after the stop flag while the store makes progress");
+    assert!(waits >= 1 && tries >= 1, "the final commit met no busy store: the test did not run the case ({waits} slot waits, {tries} busy tries)");
+    assert!(stopped, "the destroy sets the own stop flag before the final commit");
+    assert_eq!(failure, None, "a final unit that succeeds has no failure text");
+    assert!(!report.final_commit_failed, "{report:?}");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the file: {:?}", content.as_ref().map(Vec::len));
+    assert!(replayed.is_empty(), "the final commit covers the write log: the next mount must replay nothing: {replayed:?}");
 }

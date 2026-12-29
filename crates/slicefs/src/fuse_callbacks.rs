@@ -551,8 +551,10 @@ impl Filesystem for MountedFs {
         // It is set before the pool drain and the park drain (not in
         // `shutdown`, whose `is_shut_down` comes after both drains). Only the
         // own part is set, so the other mounts of the store process go on.
-        // The final commit after the drains runs with the flag set; Phase 70
-        // decides how it waits.
+        // The final commit after the drains runs with the flag set. Its retry
+        // does not read the flag: on a busy store it tries again while the
+        // store makes progress and ends after the stall limit with no
+        // progress (D-17 of Phase 71). A second stop signal ends the process.
         self.fs.stop_flag().stop_own();
         // The reader has ended, so no new job comes. Run every queued job and
         // join the workers first: the destroy work assumes that no request

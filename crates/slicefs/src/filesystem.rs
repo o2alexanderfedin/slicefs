@@ -1531,10 +1531,11 @@ pub struct SliceFsFilesystem {
     /// only when `test_destroy` committed. The stop of a temp mount reads it
     /// as the clean-unmount flag.
     final_commit_ok: AtomicBool,
-    /// Why the last `shutdown()` did not end clean, in words for the user:
-    /// what the unmount kept and what it lost (#846). `None` after a clean
-    /// shutdown and before one. `Rank::Short`.
-    final_failure: sync::Mutex<Option<String>>,
+    /// Why the last `shutdown()` did not end clean: the words for the user
+    /// (what the unmount kept and what it lost, #846) and the busy kind of
+    /// the record (Plan 71-09). `None` after a clean shutdown and before one.
+    /// `Rank::Short`.
+    final_failure: sync::Mutex<Option<FinalFailure>>,
     /// Threads that wait for the exclusive commit gate now (a test hook;
     /// see `ExclusiveWait`).
     gate_xwaiters: raw::atomic::AtomicUsize,
@@ -4539,14 +4540,60 @@ impl SliceFsFilesystem {
     /// before this hold (#332). Returns the result of
     /// `test_destroy` (true if the commit succeeded), and keeps it for
     /// [`Self::final_commit_ok`].
+    ///
+    /// The final unit (the finalize of the open files, the final commit and
+    /// the close of the chunk store, see `final_try`) runs on the blocking
+    /// busy retry (D-14, D-17 of Phase 71): a try that meets a busy store
+    /// ends with its busy result, and the retry tries the unit again while
+    /// the store makes progress. The retry does not read the stop flag (the
+    /// FUSE `destroy` sets it before this call) and does not end at the shut
+    /// down flag (this call sets it first): it ends only after the stall
+    /// limit with no progress of the store. A second stop signal still ends
+    /// the process at once. Each try takes the gate shared for its own span,
+    /// so no lock is held in a pause. A step that a try made (the final
+    /// commit) is not made again. At a give-up the per-WAL branch of #846
+    /// runs once with the busy result as its error (`final_gave_up`).
     pub fn shutdown(&self) -> bool {
         self.shut_down.store(true, Ordering::SeqCst);
         self.stop_flusher();
         self.stop_ctl();
-        let _op = self.gate_shared();
-        let ok = self.test_destroy();
+        let ok = self.final_unit();
         self.final_commit_ok.store(ok, Ordering::SeqCst);
         ok
+    }
+
+    /// The final unit of `shutdown` on the busy retry (see `shutdown`).
+    fn final_unit(&self) -> bool {
+        if self.read_only {
+            return true;
+        }
+        let mut done = FinalDone::default();
+        let opts = crate::handlers::RetryOpts { heed_stop: false, heed_shutdown: false, busy_by_result: true, ..crate::handlers::RetryOpts::default() };
+        let tried = crate::handlers::retry_busy_with(
+            self,
+            "final commit",
+            opts,
+            || {
+                let _op = self.gate_shared();
+                self.final_try(&mut done, FinalMode::Retried)
+            },
+            Result::is_err,
+        );
+        match tried {
+            crate::handlers::Retried::Done(Ok(end)) => end == FinalEnd::Clean,
+            // Busy is the type of the result: an `Err` is busy, so `Done`
+            // has none. The arm keeps the match whole.
+            crate::handlers::Retried::Done(Err(busy)) | crate::handlers::Retried::GaveUp { last: Err(busy), .. } => self.final_gave_up(&mut done, &busy),
+            crate::handlers::Retried::GaveUp { last: Ok(end), .. } => end == FinalEnd::Clean,
+        }
+    }
+
+    /// The end of a final unit whose retry gave up on a busy store: the
+    /// per-WAL branch of #846 runs once with the busy result `busy` as the
+    /// error of its step. No step runs again.
+    fn final_gave_up(&self, done: &mut FinalDone, busy: &FinalBusy) -> bool {
+        let _op = self.gate_shared();
+        matches!(self.final_try(done, FinalMode::GaveUp(busy)), Ok(FinalEnd::Clean))
     }
 
     /// True after `shutdown()` started.
@@ -4564,7 +4611,20 @@ impl SliceFsFilesystem {
     /// and what it lost, true for the WAL strategy of the mount (#846).
     /// `None` after a clean shutdown, and before one.
     pub fn final_failure(&self) -> Option<String> {
-        self.final_failure.lock().clone()
+        self.final_failure.lock().as_ref().map(|f| f.text.clone())
+    }
+
+    /// True when the record of [`Self::final_failure`] is busy: the final
+    /// unit of the last `shutdown()` gave up on a busy store (no progress for
+    /// the stall limit) and left the write log for the next mount. False
+    /// after a clean shutdown, before one, and after any other failure.
+    pub fn final_failure_is_busy(&self) -> bool {
+        self.final_failure.lock().as_ref().is_some_and(|f| f.busy)
+    }
+
+    /// Keep `text` as the record of [`Self::final_failure`] (not busy).
+    fn set_final_failure(&self, text: String) {
+        *self.final_failure.lock() = Some(FinalFailure { text, busy: false });
     }
 
     /// The flush control block.
@@ -6754,9 +6814,45 @@ impl SliceFsFilesystem {
         if self.read_only {
             return true;
         }
+        matches!(self.final_try(&mut FinalDone::default(), FinalMode::Once), Ok(FinalEnd::Clean))
+    }
+
+    /// One try of the final unit (D-14 of Phase 71): the finalize of the
+    /// open files, the final commit and the shut down of the WAL (once: a
+    /// try after a made commit skips them, `done`), then the close of the
+    /// chunk store. See `test_destroy` for the per-WAL branches of a failed
+    /// step (#846). `mode` says what a busy step does: `Once` runs its
+    /// branch at once; `Retried` ends the try with the busy result (before
+    /// that, the write log is written out and synced for the next mount, so
+    /// a stop in the pause of the retry keeps its records); `GaveUp` runs
+    /// the branch with the busy result of the last try and runs no step of
+    /// it again.
+    fn final_try(&self, done: &mut FinalDone, mode: FinalMode<'_>) -> Result<FinalEnd, FinalBusy> {
         debug_assert!(!self.flush_ctl.running.load(Ordering::Acquire), "test_destroy while a flusher runs");
         *self.final_failure.lock() = None;
         self.content.keep_lease_at_drop(false);
+        let lost = match &done.committed {
+            Some(lost) => lost.clone(),
+            None => match self.final_commit_step(mode)? {
+                FinalStep::Committed(lost) => {
+                    done.committed = Some(lost.clone());
+                    lost
+                }
+                FinalStep::Ended(end) => return Ok(end),
+            },
+        };
+        // Seal the active pack (sync, index), so the next open needs no scan.
+        if let Err(e) = self.content.close() {
+            eprintln!("[{}][FUSE] destroy: content store close failed: {}", ts(), e);
+        }
+        let Some(failure) = lost else { return Ok(FinalEnd::Clean) };
+        eprintln!("[{}][FUSE] destroy: {failure}", ts());
+        self.set_final_failure(failure);
+        Ok(FinalEnd::Lost)
+    }
+
+    /// The finalize of the open files and the final commit of `final_try`.
+    fn final_commit_step(&self, mode: FinalMode<'_>) -> Result<FinalStep, FinalBusy> {
         // Write the content of handles that are still open (e.g. a forced
         // unmount), so the commit below keeps it.
         let mut not_stored: Vec<(u64, i32)> = Vec::new();
@@ -6778,75 +6874,147 @@ impl SliceFsFilesystem {
             // No request runs now: the steps keep the cell locked.
             let Err(e) = self.finalize_locked(&cell, &mut g) else { continue };
             drop(g);
-            if not_stored.is_empty() {
-                log = self.meta.sync_for_replay();
+            if let Some(end) = self.finalize_failed(cell.ino, e, &mut not_stored, &mut log) {
+                return Ok(FinalStep::Ended(end));
             }
-            if log.is_ok() {
-                // No final commit (#846): it would cover the write log, and
-                // the bytes of this file are in no commit (a busy store, a
-                // store error). The log is now their only copy, and
-                // `sync_for_replay` wrote it out and synced it, so the next
-                // mount replays it, as after a crash. The other files wait
-                // for that replay too: one more finalize can wait one more
-                // stall limit and gives nothing.
-                eprintln!(
-                    "[{}][FUSE] destroy: could not store open file inode {}: errno {}; no final commit: the next mount replays the write log",
-                    ts(),
-                    cell.ino,
-                    e
-                );
-                *self.final_failure.lock() = Some(format!(
-                    "the store of open file inode {} failed at the unmount (errno {e}); the mount made no final commit; the next mount replays a write log that the mount left; {LEASE_STAYS}",
-                    cell.ino
-                ));
-                self.content.keep_lease_at_drop(true);
-                return false;
-            }
-            // No write log can give the bytes back: only the commit keeps
-            // the changes of the mount. Store the other files too, then
-            // commit all that is stored.
-            eprintln!("[{}][FUSE] destroy: could not store open file inode {}: errno {}; its bytes that are not stored are lost", ts(), cell.ino, e);
-            not_stored.push((cell.ino, e));
         }
         // No handle survives unmount: unlinked-but-open inodes go away now.
         self.reclaim_all_orphans();
-        // The files whose bytes were not stored, for the message.
-        let lost = || {
-            let files: Vec<String> = not_stored.iter().map(|(ino, e)| format!("inode {ino} (errno {e})")).collect();
-            format!("the store of open files failed at the unmount: {}; the bytes of these files that were not stored are lost", files.join(", "))
+        // At a give-up the commit is not made again: its busy result is the
+        // error of the branch below.
+        let given = match mode {
+            FinalMode::GaveUp(FinalBusy::Commit(e)) => Some(e),
+            _ => None,
         };
-        let failure = match self.meta.commit() {
-            Ok(_root) => {
+        let made = if given.is_some() { None } else { Some(self.meta.commit()) };
+        let e = match (&made, given) {
+            (Some(Ok(_)), _) => {
                 let _ = self.meta.shutdown_wal();
-                // Seal the active pack (sync, index), so the next open needs no scan.
-                if let Err(e) = self.content.close() {
-                    eprintln!("[{}][FUSE] destroy: content store close failed: {}", ts(), e);
-                }
-                let Err(why) = &log else { return true };
-                format!("{}: {why}; the final commit keeps all other changes of the mount", lost())
+                let lost = log.err().map(|why| format!("{}: {why}; the final commit keeps all other changes of the mount", lost_text(&not_stored)));
+                return Ok(FinalStep::Committed(lost));
             }
-            Err(e) => {
-                if not_stored.is_empty() {
-                    log = self.meta.sync_for_replay();
-                }
-                match &log {
-                    // The log stays for the next mount (the default text
-                    // of the stop report says so), and so does the lease.
-                    Ok(()) => {
-                        self.content.keep_lease_at_drop(true);
-                        return false;
-                    }
-                    Err(why) if not_stored.is_empty() => {
-                        format!("the final commit at the unmount failed ({e}); the changes since the last commit are lost: {why}")
-                    }
-                    Err(why) => format!("{}: {why}; the final commit failed too ({e}), so all changes since the last commit are lost", lost()),
-                }
+            (Some(Err(e)), _) | (None, Some(e)) => e,
+            (None, None) => unreachable!("no commit and no given error"),
+        };
+        if matches!(mode, FinalMode::Retried) && matches!(e, MetaError::Busy { .. }) {
+            // The retry pauses next: write out and sync the log first
+            // (IN-01), so a stop in the pause keeps its records.
+            let _ = self.meta.sync_for_replay();
+            let Some(Err(busy)) = made else { unreachable!("a busy commit is an error") };
+            return Err(FinalBusy::Commit(busy));
+        }
+        if not_stored.is_empty() {
+            log = self.meta.sync_for_replay();
+        }
+        let failure = match &log {
+            // The log stays for the next mount (the default text of the
+            // stop report says so), and so does the lease.
+            Ok(()) => {
+                self.content.keep_lease_at_drop(true);
+                return Ok(FinalStep::Ended(FinalEnd::LogKept));
             }
+            Err(why) if not_stored.is_empty() => {
+                format!("the final commit at the unmount failed ({e}); the changes since the last commit are lost: {why}")
+            }
+            Err(why) => format!("{}: {why}; the final commit failed too ({e}), so all changes since the last commit are lost", lost_text(&not_stored)),
         };
         eprintln!("[{}][FUSE] destroy: {failure}", ts());
-        *self.final_failure.lock() = Some(failure);
-        false
+        self.set_final_failure(failure);
+        Ok(FinalStep::Ended(FinalEnd::Lost))
     }
+
+    /// The per-WAL branch of #846 for the open file `ino` whose finalize
+    /// failed with `e`. `Some` ends the destroy work with its end; `None`
+    /// goes on with the other files (no usable log: the file is noted in
+    /// `not_stored`).
+    fn finalize_failed(&self, ino: u64, e: i32, not_stored: &mut Vec<(u64, i32)>, log: &mut Result<(), metadata::store::NoReplay>) -> Option<FinalEnd> {
+        if not_stored.is_empty() {
+            *log = self.meta.sync_for_replay();
+        }
+        if log.is_ok() {
+            // No final commit (#846): it would cover the write log, and
+            // the bytes of this file are in no commit (a busy store, a
+            // store error). The log is now their only copy, and
+            // `sync_for_replay` wrote it out and synced it, so the next
+            // mount replays it, as after a crash. The other files wait
+            // for that replay too: one more finalize can wait one more
+            // stall limit and gives nothing.
+            eprintln!("[{}][FUSE] destroy: could not store open file inode {}: errno {}; no final commit: the next mount replays the write log", ts(), ino, e);
+            self.set_final_failure(format!(
+                "the store of open file inode {ino} failed at the unmount (errno {e}); the mount made no final commit; the next mount replays a write log that the mount left; {LEASE_STAYS}"
+            ));
+            self.content.keep_lease_at_drop(true);
+            return Some(FinalEnd::LogKept);
+        }
+        // No write log can give the bytes back: only the commit keeps
+        // the changes of the mount. Store the other files too, then
+        // commit all that is stored.
+        eprintln!("[{}][FUSE] destroy: could not store open file inode {}: errno {}; its bytes that are not stored are lost", ts(), ino, e);
+        not_stored.push((ino, e));
+        None
+    }
+}
+
+/// The files whose bytes were not stored at the destroy, for the message.
+fn lost_text(not_stored: &[(u64, i32)]) -> String {
+    let files: Vec<String> = not_stored.iter().map(|(ino, e)| format!("inode {ino} (errno {e})")).collect();
+    format!("the store of open files failed at the unmount: {}; the bytes of these files that were not stored are lost", files.join(", "))
+}
+
+/// The record of [`SliceFsFilesystem::final_failure`]: the words for the
+/// user and the busy kind (Plan 71-09).
+#[derive(Debug)]
+struct FinalFailure {
+    /// What the unmount kept and what it lost.
+    text: String,
+    /// The final unit gave up on a busy store and left the write log.
+    busy: bool,
+}
+
+/// The steps of the final unit that a try made (D-14 of Phase 71): a later
+/// try does not make them again.
+#[derive(Default)]
+struct FinalDone {
+    /// `Some` when the final commit is made and the WAL is shut down. The
+    /// inner text names the files whose bytes were lost (no usable log).
+    committed: Option<Option<String>>,
+}
+
+/// What a busy step of a try of the final unit does (see `final_try`).
+#[derive(Clone, Copy)]
+enum FinalMode<'a> {
+    /// The rule of #846 (`test_destroy`): the per-WAL branch at once.
+    Once,
+    /// A try of the retry of `shutdown`: the try ends with the busy result.
+    Retried,
+    /// The retry gave up: the per-WAL branch with this busy result.
+    GaveUp(&'a FinalBusy),
+}
+
+/// The busy step of a try of the final unit.
+#[derive(Debug)]
+enum FinalBusy {
+    /// The final commit met a busy store.
+    Commit(MetaError),
+}
+
+/// How a try of the final unit ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinalEnd {
+    /// The final commit is made and nothing was lost.
+    Clean,
+    /// No final commit: the write log and the lease stay for the next mount.
+    LogKept,
+    /// Bytes or changes were lost (no usable log); the record says which.
+    Lost,
+}
+
+/// The end of the finalize and commit steps of a try.
+enum FinalStep {
+    /// The final commit is made (and the lost files, if any).
+    Committed(Option<String>),
+    /// The destroy work ended with no final commit.
+    Ended(FinalEnd),
 }
 
 
