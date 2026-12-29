@@ -1601,10 +1601,28 @@ mod tests {
         use clap::CommandFactory;
         let mut cmd = Cli::command();
         let help = cmd.find_subcommand_mut("gc").expect("a gc command").render_long_help().to_string();
-        for text in ["Exit status:", "\n  0    gc worked", "\n  1    gc was refused or failed", "\n  2    the command line is wrong", "\n  3    the store-index step failed"] {
+        for text in ["Exit status:", "\n  0    gc worked", "\n  1    gc was refused or failed", "\n  2    the command line is wrong", "\n  3    the store-index step failed", "\n  75   the store is busy"] {
             assert!(help.contains(text), "no {text:?} in:\n{help}");
         }
         assert!(!help.contains("Exit status 1 when"), "{help}");
+    }
+
+    /// Owner answer Q2 of Phase 71 (Plan 71-12): the help of each command
+    /// that can end on a busy store lists the exit status 75.
+    #[test]
+    fn busy_exit_help_is_on_each_command_that_can_be_busy() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        for path in [&["mount"][..], &["seed"], &["import"], &["rehash"], &["root", "commit"], &["root", "keep"], &["store", "create"]] {
+            let mut sub = &mut cmd;
+            for name in path {
+                sub = sub.find_subcommand_mut(name).unwrap_or_else(|| panic!("no command {path:?}"));
+            }
+            let help = sub.render_long_help().to_string();
+            for text in ["Exit status:", "\n  0    ", "\n  1    ", "\n  75   the store is busy"] {
+                assert!(help.contains(text), "slicefs {}: no {text:?} in:\n{help}", path.join(" "));
+            }
+        }
     }
 
     #[test]
