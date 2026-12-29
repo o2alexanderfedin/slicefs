@@ -228,20 +228,61 @@ pub struct ReplayStats {
     pub last: Option<metadata::wal::JournalLsn>,
 }
 
+/// The error of a replay ([`replay_log_typed`]). It prints the text of the
+/// failed step (the record, its kind, the errno and the inode, and the
+/// reason of a give-up, D-11). When the replay gave up because the store
+/// made no progress for the stall limit, its source is `MetaError::Busy`
+/// with that limit, so a caller tells "the store is busy, try again" from a
+/// real failure (owner answer Q2 of Phase 71: exit code 75). A stop has no
+/// busy source.
+#[derive(Debug)]
+pub struct ReplayError {
+    text: String,
+    busy: Option<MetaError>,
+}
+
+impl std::fmt::Display for ReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for ReplayError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.busy.as_ref().map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
+
+impl From<String> for ReplayError {
+    /// An error that is not busy.
+    fn from(text: String) -> ReplayError {
+        ReplayError { text, busy: None }
+    }
+}
+
 /// Replay the write log (the journal of the branch) on `fs`, which holds the
 /// last committed head: what a mount does before it commits.
 ///
 /// It streams the journal: each record is applied before the next is read,
 /// so memory does not grow with the log (#106). After it the write log of `fs`
 /// covers the records that it read (`DictMetadataStore::note_replayed`).
+/// [`replay_log_typed`] gives the error with its type.
 pub fn replay_log(fs: &SliceFsFilesystem, log: &storage_engine::BranchLog) -> Result<ReplayStats, String> {
+    replay_log_typed(fs, log).map_err(|e| e.to_string())
+}
+
+/// [`replay_log`] with a typed error: a give-up on a busy store keeps
+/// `MetaError::Busy` as the source of its [`ReplayError`]. The text is the
+/// same as the text of [`replay_log`].
+pub fn replay_log_typed(fs: &SliceFsFilesystem, log: &storage_engine::BranchLog) -> Result<ReplayStats, ReplayError> {
     use metadata::wal::Record as Journal;
     let mut replayer = Replayer::new(fs);
     let mut failed = None;
     let r = metadata::wal::replay(log, &mut |rec| match rec {
         Journal::Op(bytes) => replayer.feed(bytes).map_err(|e| {
-            failed = Some(e.clone());
-            metadata::wal::WalError::Io(std::io::Error::other(e))
+            let text = e.text.clone();
+            failed = Some(e);
+            metadata::wal::WalError::Io(std::io::Error::other(text))
         }),
     });
     if let Some(e) = failed {
@@ -276,9 +317,9 @@ pub fn replay_stream<B: AsRef<[u8]>>(
 ) -> Result<ReplayStats, String> {
     let mut replayer = Replayer::new(fs);
     for bytes in records {
-        replayer.feed(bytes?.as_ref())?;
+        replayer.feed(bytes?.as_ref()).map_err(|e| e.to_string())?;
     }
-    replayer.finish()
+    replayer.finish().map_err(|e| e.to_string())
 }
 
 /// The state of a replay between two records: the replay handles, the counts
@@ -299,7 +340,7 @@ impl<'a> Replayer<'a> {
     }
 
     /// Applies the next record.
-    fn feed(&mut self, bytes: &[u8]) -> Result<(), String> {
+    fn feed(&mut self, bytes: &[u8]) -> Result<(), ReplayError> {
         let r = self.step(bytes);
         self.i += 1;
         r
@@ -312,7 +353,7 @@ impl<'a> Replayer<'a> {
     /// must stay (#792). After the first failure the other handles are only
     /// detached: the replay fails anyway and commits nothing, and a store
     /// with no progress then costs one stall limit, not one for each handle.
-    fn finish(mut self) -> Result<ReplayStats, String> {
+    fn finish(mut self) -> Result<ReplayStats, ReplayError> {
         let mut failed = None;
         for (ino, fh) in std::mem::take(&mut self.handles) {
             if failed.is_some() {
@@ -320,7 +361,7 @@ impl<'a> Replayer<'a> {
                 continue;
             }
             if let Err(f) = release(self.fs, fh) {
-                failed = Some(failed_text(self.fs, |e| format!("the release of inode {ino} at the end of the write log did not replay: errno {e}"), f));
+                failed = Some(failed_error(self.fs, |e| format!("the release of inode {ino} at the end of the write log did not replay: errno {e}"), f));
             }
         }
         match failed {
@@ -329,7 +370,7 @@ impl<'a> Replayer<'a> {
         }
     }
 
-    fn step(&mut self, bytes: &[u8]) -> Result<(), String> {
+    fn step(&mut self, bytes: &[u8]) -> Result<(), ReplayError> {
         let (fs, i) = (self.fs, self.i);
         let rec = Record::decode(bytes).ok_or_else(|| format!("write log record {i}: cannot decode"))?;
         let _clock = Clock::freeze_at(rec.time);
@@ -337,7 +378,7 @@ impl<'a> Replayer<'a> {
         // (#846 review WR-02).
         let bad = |what: &str, e: i32| format!("write log record {i} ({what}) did not replay: errno {e}: {}", brief(&rec.op));
         // A step on the blocking retry that failed (D-11).
-        let fail = |what: &str, f: Failed| failed_text(fs, |e| bad(what, e), f);
+        let fail = |what: &str, f: Failed| failed_error(fs, |e| bad(what, e), f);
         match &rec.op {
             // A create takes the inode number it logged (D-08): records of
             // creates in different directories can be in any inode order,
@@ -346,17 +387,17 @@ impl<'a> Replayer<'a> {
             Op::Create { parent, name, mode, umask, uid, gid, flags, ino } => {
                 match handlers::handle_create_at(fs, *parent, name, *mode, *umask, *uid, *gid, *flags, Some(*ino)) {
                     handlers::CreateResult::Ok(_, fh, _) => { self.handles.insert(*ino, fh); }
-                    handlers::CreateResult::Error(e) => return Err(bad("create", e)),
+                    handlers::CreateResult::Error(e) => return Err(bad("create", e).into()),
                 }
             }
             Op::Mkdir { parent, name, mode, umask, uid, gid, ino } => {
                 if let Some(e) = handlers::handle_mkdir_at(fs, *parent, name, *mode, *umask, *uid, *gid, Some(*ino)).errno() {
-                    return Err(bad("mkdir", e));
+                    return Err(bad("mkdir", e).into());
                 }
             }
             Op::Mknod { parent, name, mode, umask, rdev, uid, gid, ino } => {
                 if let Some(e) = handlers::handle_mknod_at(fs, *parent, name, *mode, *umask, *rdev, *uid, *gid, Some(*ino)).errno() {
-                    return Err(bad("mknod", e));
+                    return Err(bad("mknod", e).into());
                 }
             }
             Op::Symlink { parent, name, target, uid, gid, ino } => {
@@ -367,7 +408,7 @@ impl<'a> Replayer<'a> {
                 match handlers::retry_busy(fs, "replay symlink", || handlers::handle_symlink_at(fs, *parent, name, target, *uid, *gid, Some(*ino)), |r| r.errno().is_some()) {
                     handlers::Retried::Done(r) => {
                         if let Some(e) = r.errno() {
-                            return Err(bad("symlink", e));
+                            return Err(bad("symlink", e).into());
                         }
                     }
                     handlers::Retried::GaveUp { last, why, .. } => return Err(fail("symlink", (last.errno().unwrap_or(libc::EIO), Some(why)))),
@@ -375,22 +416,22 @@ impl<'a> Replayer<'a> {
             }
             Op::Link { ino, newparent, newname } => {
                 if let Some(e) = handlers::handle_link(fs, *ino, *newparent, newname).errno() {
-                    return Err(bad("link", e));
+                    return Err(bad("link", e).into());
                 }
             }
             Op::Unlink { parent, name } => {
                 if let Some(e) = handlers::handle_unlink(fs, *parent, name).errno() {
-                    return Err(bad("unlink", e));
+                    return Err(bad("unlink", e).into());
                 }
             }
             Op::Rmdir { parent, name } => {
                 if let Some(e) = handlers::handle_rmdir(fs, *parent, name).errno() {
-                    return Err(bad("rmdir", e));
+                    return Err(bad("rmdir", e).into());
                 }
             }
             Op::Rename { parent, name, newparent, newname, flags } => {
                 if let Some(e) = handlers::handle_rename(fs, *parent, name, *newparent, newname, *flags).errno() {
-                    return Err(bad("rename", e));
+                    return Err(bad("rename", e).into());
                 }
             }
             Op::Setattr { ino, mode, uid, gid, size, atime, mtime } => {
@@ -429,7 +470,7 @@ impl<'a> Replayer<'a> {
                             // stops the replay: the bytes must not be
                             // dropped (WR-03).
                             handlers::OpenResult::Error(libc::ENOENT) => { self.stats.skipped += 1; return Ok(()); }
-                            handlers::OpenResult::Error(e) => return Err(bad("write", e)),
+                            handlers::OpenResult::Error(e) => return Err(bad("write", e).into()),
                         },
                         handlers::Retried::GaveUp { last, why, .. } => return Err(fail("write", (last.errno().unwrap_or(libc::EIO), Some(why)))),
                     },
@@ -440,7 +481,7 @@ impl<'a> Replayer<'a> {
                 match handlers::write_retried(fs, "replay write", || handlers::handle_write(fs, fh, *offset, data)) {
                     handlers::Retried::Done(r) => {
                         if let Some(e) = r.errno() {
-                            return Err(bad("write", e));
+                            return Err(bad("write", e).into());
                         }
                     }
                     handlers::Retried::GaveUp { last, why, .. } => return Err(fail("write", (last.errno().unwrap_or(libc::EIO), Some(why)))),
@@ -455,7 +496,7 @@ impl<'a> Replayer<'a> {
                     match handlers::retry_busy(fs, "replay flush", || handlers::flush_once(fs, *ino, fh), |r| matches!(r, handlers::EmptyResult::Error(libc::EIO))) {
                         handlers::Retried::Done(r) => {
                             if let Some(e) = r.errno() {
-                                return Err(bad("flush", e));
+                                return Err(bad("flush", e).into());
                             }
                         }
                         handlers::Retried::GaveUp { last, why, .. } => return Err(fail("flush", (last.errno().unwrap_or(libc::EIO), Some(why)))),
@@ -504,7 +545,7 @@ impl<'a> Replayer<'a> {
                     // writes would go on the old bytes, and the commit after
                     // the replay covers the log: stop the replay, so the log
                     // stays (#847).
-                    handlers::Retried::Done(Truncated::Failed(e)) => return Err(bad("truncate", e)),
+                    handlers::Retried::Done(Truncated::Failed(e)) => return Err(bad("truncate", e).into()),
                     handlers::Retried::GaveUp { last, why, .. } => {
                         let e = match last {
                             Truncated::Failed(e) => e,
@@ -550,7 +591,7 @@ enum Change<R> {
 /// calls refuse a missing inode. Only `NotFound` says that the inode is gone
 /// (false); another read error (the store) stops the replay at once, so the
 /// log stays (#846 review WR-03). True when the change applied.
-fn change<R: Errno>(fs: &SliceFsFilesystem, what: &str, ino: u64, bad: &dyn Fn(&str, i32) -> String, mut handler: impl FnMut() -> R) -> Result<bool, String> {
+fn change<R: Errno>(fs: &SliceFsFilesystem, what: &str, ino: u64, bad: &dyn Fn(&str, i32) -> String, mut handler: impl FnMut() -> R) -> Result<bool, ReplayError> {
     let attempt = || match fs.test_getattr(ino) {
         Ok(_) => Change::Ran(handler()),
         Err(MetaError::NotFound(_)) => Change::Gone,
@@ -579,8 +620,8 @@ fn change<R: Errno>(fs: &SliceFsFilesystem, what: &str, ino: u64, bad: &dyn Fn(&
     match handlers::retry_busy(fs, &format!("replay {what}"), attempt, failed) {
         handlers::Retried::Done(Change::Gone) => Ok(false),
         handlers::Retried::Done(c) if !failed(&c) => Ok(true),
-        handlers::Retried::Done(c) => Err(text(&c)),
-        handlers::Retried::GaveUp { last, why, .. } => Err(failed_text(fs, |_| text(&last), (libc::EIO, Some(why)))),
+        handlers::Retried::Done(c) => Err(text(&c).into()),
+        handlers::Retried::GaveUp { last, why, .. } => Err(failed_error(fs, |_| text(&last), (libc::EIO, Some(why)))),
     }
 }
 
@@ -603,14 +644,17 @@ fn release(fs: &SliceFsFilesystem, fh: u64) -> Result<(), Failed> {
     }
 }
 
-/// The error text of a replay step that failed (D-11). `text` gives the
-/// text of the step from its errno: the record, its kind and its inode
-/// (`brief`), or the release of an inode at the end of the log. An error
-/// that is not busy has only that text. A give-up of the retry adds the
-/// reason, so the text names the inode and why the replay did not wait
-/// longer.
-fn failed_text(fs: &SliceFsFilesystem, text: impl FnOnce(i32) -> String, (e, why): Failed) -> String {
-    let Some(why) = why else { return text(e) };
+/// The error of a replay step that failed (D-11). `text` gives the text of
+/// the step from its errno: the record, its kind and its inode (`brief`),
+/// or the release of an inode at the end of the log. An error that is not
+/// busy has only that text. A give-up of the retry adds the reason, so the
+/// text names the inode and why the replay did not wait longer. A give-up
+/// at the stall (no store progress for the stall limit) has
+/// `MetaError::Busy` with that limit as its source (owner answer Q2); the
+/// other reasons (a stop, a shutdown) are not busy.
+fn failed_error(fs: &SliceFsFilesystem, text: impl FnOnce(i32) -> String, (e, why): Failed) -> ReplayError {
+    let Some(why) = why else { return text(e).into() };
+    let busy = matches!(why, handlers::GiveUp::Stalled).then(|| MetaError::busy(Some(fs.stall_limit()), None));
     let reason = match why {
         handlers::GiveUp::Stalled => format!("the store made no progress for {:?}", fs.stall_limit()),
         handlers::GiveUp::Stopped => "the replay was stopped; the write log replays at the next mount".to_owned(),
@@ -618,7 +662,7 @@ fn failed_text(fs: &SliceFsFilesystem, text: impl FnOnce(i32) -> String, (e, why
         handlers::GiveUp::Deadline => "the deadline of the request passed".to_owned(),
         handlers::GiveUp::ShutDown => "the file system shut down".to_owned(),
     };
-    format!("{}; {reason}", text(e))
+    ReplayError { text: format!("{}; {reason}", text(e)), busy }
 }
 
 /// A short text of a record for an error: a write shows the length of its
@@ -977,15 +1021,36 @@ mod tests {
     fn the_text_of_a_failed_step_names_the_reason_of_a_give_up() {
         let (fs, _clock, _dir) = manual_fs(std::time::Duration::from_secs(7));
         let text = |e: i32| format!("step: errno {e}");
-        assert_eq!(failed_text(&fs, text, (5, None)), "step: errno 5");
+        assert_eq!(failed_error(&fs, text, (5, None)).to_string(), "step: errno 5");
         for (why, reason) in [
             (handlers::GiveUp::Stalled, "the store made no progress for 7s"),
             (handlers::GiveUp::Stopped, "the replay was stopped; the write log"),
             (handlers::GiveUp::Deadline, "the deadline of the request passed"),
             (handlers::GiveUp::ShutDown, "the file system shut down"),
         ] {
-            let got = failed_text(&fs, text, (5, Some(why)));
+            let got = failed_error(&fs, text, (5, Some(why))).to_string();
             assert!(got.starts_with("step: errno 5; ") && got.contains(reason), "{why:?}: {got}");
+        }
+    }
+
+    /// Owner answer Q2, T-71-21: only a give-up at the stall is busy. Its
+    /// error has `MetaError::Busy` with the stall limit as its source (so
+    /// the CLI exits 75); a stop, a shutdown, a deadline and an error with no
+    /// give-up have no source.
+    #[test]
+    fn only_a_give_up_at_the_stall_is_a_busy_replay_error() {
+        use std::error::Error as _;
+        let (fs, _clock, _dir) = manual_fs(std::time::Duration::from_secs(7));
+        let text = |e: i32| format!("step: errno {e}");
+        let stalled = failed_error(&fs, text, (5, Some(handlers::GiveUp::Stalled)));
+        match stalled.source().and_then(|s| s.downcast_ref::<MetaError>()) {
+            Some(MetaError::Busy { stall, .. }) => assert_eq!(*stall, Some(std::time::Duration::from_secs(7))),
+            other => panic!("the source of a stall give-up is not MetaError::Busy: {other:?}"),
+        }
+        assert!(crate::is_busy_error(&stalled));
+        for why in [None, Some(handlers::GiveUp::Stopped), Some(handlers::GiveUp::ShutDown), Some(handlers::GiveUp::Deadline)] {
+            let e = failed_error(&fs, text, (5, why));
+            assert!(e.source().is_none() && !crate::is_busy_error(&e), "{why:?} is not busy: {e:?}");
         }
     }
 
