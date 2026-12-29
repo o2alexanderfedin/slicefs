@@ -1,0 +1,121 @@
+# HEAD 23c8c6f490609a42a06673d9918f54803d933c2e
+## X1-journal-text: crates/metadata/src/wal/journal.rs
+# cmd: cargo test -q -p metadata --lib busy_map_tests
+busy_map_tests::a_busy_head_write_of_a_commit_is_busy --- FAILED
+thread 'busy_map_tests::a_busy_head_write_of_a_commit_is_busy' (137075090) panicked at crates/metadata/src/busy_map_tests.rs:88:51:
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 180 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p metadata --lib`
+RESULT X1-journal-text: red (exit 101)
+
+## X1-journal-text-e2e: crates/metadata/src/wal/journal.rs
+# cmd: cargo test -q -p slicefs --lib cr01_
+patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit --- FAILED
+patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_stalled_store_gives_meta_error_busy --- FAILED
+thread 'patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit' (137094025) panicked at crates/slicefs/src/patient_wait_tests.rs:5101:5:
+thread 'patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_stalled_store_gives_meta_error_busy' (137094026) panicked at crates/slicefs/src/patient_wait_tests.rs:5158:18:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 947 filtered out; finished in 0.10s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT X1-journal-text-e2e: red (exit 101)
+
+## X2-head-err-no-busy-or: crates/metadata/src/store.rs
+# cmd: cargo test -q -p slicefs --lib cr01_
+patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_stalled_store_gives_meta_error_busy --- FAILED
+patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit --- FAILED
+thread 'patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_stalled_store_gives_meta_error_busy' (137124757) panicked at crates/slicefs/src/patient_wait_tests.rs:5158:18:
+thread 'patient_wait_tests::cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit' (137124756) panicked at crates/slicefs/src/patient_wait_tests.rs:5101:5:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 947 filtered out; finished in 0.10s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT X2-head-err-no-busy-or: red (exit 101)
+
+## X3-expire-endless-behind: crates/slicefs/src/retry.rs
+# cmd: cargo test -q -p slicefs --lib -- cr02_ an_endless_item_behind_an_endless_head
+retry::tests::an_endless_item_behind_an_endless_head_does_not_end_at_its_stall_limit --- FAILED
+patient_wait_tests::cr02_a_read_handle_released_behind_a_parked_release_is_freed_and_its_orphan_reclaimed --- FAILED
+thread 'retry::tests::an_endless_item_behind_an_endless_head_does_not_end_at_its_stall_limit' (137160283) panicked at crates/slicefs/src/retry.rs:1975:9:
+thread 'patient_wait_tests::cr02_a_read_handle_released_behind_a_parked_release_is_freed_and_its_orphan_reclaimed' (137160282) panicked at crates/slicefs/src/patient_wait_tests.rs:4453:5:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 949 filtered out; finished in 1.66s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT X3-expire-endless-behind: red (exit 101)
+
+## X4-next-due-endless-behind: crates/slicefs/src/retry.rs
+# cmd: cargo test -q -p slicefs --lib -- an_endless_item_behind_an_endless_head
+retry::tests::an_endless_item_behind_an_endless_head_does_not_end_at_its_stall_limit --- FAILED
+thread 'retry::tests::an_endless_item_behind_an_endless_head_does_not_end_at_its_stall_limit' (137166106) panicked at crates/storage-engine/src/manual_clock.rs:335:17:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 950 filtered out; finished in 60.42s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT X4-next-due-endless-behind: red (exit 101)
+
+## X5-start-recovery-text: crates/slicefs/src/mount.rs
+# cmd: cargo test -q -p slicefs --lib -- a_mount_start_whose_own_replay
+mount::tests::a_mount_start_whose_own_replay_meets_a_stalled_store_fails_busy_and_keeps_the_log --- FAILED
+thread 'mount::tests::a_mount_start_whose_own_replay_meets_a_stalled_store_fails_busy_and_keeps_the_log' (137259401) panicked at crates/slicefs/src/mount.rs:6779:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 952 filtered out; finished in 0.54s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT X5-start-recovery-text: red (exit 101)
+
+## X6-close-text: crates/slicefs/src/mount_target.rs
+# cmd: cargo test -q -p slicefs --lib -- a_command_recovery_whose_close
+mount::tests::a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type --- FAILED
+thread 'mount::tests::a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type' (137274093) panicked at crates/slicefs/src/mount.rs:6820:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 952 filtered out; finished in 0.54s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT X6-close-text: red (exit 101)
+
+## X7-seed-file-text: crates/slicefs/src/seed.rs
+# cmd: cargo test -q -p slicefs-cli --test busy_exit_codes -- seed_on
+seed_on_a_busy_store_exits_75 --- FAILED
+thread 'seed_on_a_busy_store_exits_75' (137494700) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:512:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.13s
+error: test failed, to rerun pass `-p slicefs-cli --test busy_exit_codes`
+RESULT X7-seed-file-text: red (exit 101)
+
+## X8-import-view-finish-text: crates/slicefs/src/import.rs
+# cmd: cargo test -q -p slicefs-cli --test busy_exit_codes -- import_whose_tar_view_finish
+import_whose_tar_view_finish_meets_a_busy_store_exits_75 --- FAILED
+thread 'import_whose_tar_view_finish_meets_a_busy_store_exits_75' (137504753) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:572:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.07s
+error: test failed, to rerun pass `-p slicefs-cli --test busy_exit_codes`
+RESULT X8-import-view-finish-text: red (exit 101)
+
+## X9-import-member-data-text: crates/slicefs/src/import.rs
+# cmd: cargo test -q -p slicefs-cli --test busy_exit_codes -- import_on
+import_on_a_busy_store_exits_75 --- FAILED
+thread 'import_on_a_busy_store_exits_75' (137515773) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:556:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.13s
+error: test failed, to rerun pass `-p slicefs-cli --test busy_exit_codes`
+RESULT X9-import-member-data-text: red (exit 101)
+
+## X10-is-busy-no-tar-error: crates/slicefs/src/lib.rs
+# cmd: cargo test -q -p slicefs-cli --test busy_exit_codes -- import_whose_tar_view_finish
+import_whose_tar_view_finish_meets_a_busy_store_exits_75 --- FAILED
+thread 'import_whose_tar_view_finish_meets_a_busy_store_exits_75' (137517108) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:572:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.16s
+error: test failed, to rerun pass `-p slicefs-cli --test busy_exit_codes`
+RESULT X10-is-busy-no-tar-error: red (exit 101)
+
+## X11-gc-busy-before-index-step: crates/slicefs/src/gc.rs
+# cmd: cargo test -q -p slicefs-cli --lib -- gc_exit_code
+cmd::offline::tests::gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step --- FAILED
+thread 'cmd::offline::tests::gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step' (137518829) panicked at crates/slicefs-cli/src/cmd/offline.rs:186:9:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 93 filtered out; finished in 2.38s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+RESULT X11-gc-busy-before-index-step: red (exit 101)
+
+## X12-flush-stall-from-clock-zero: crates/storage-engine/src/writer.rs
+# cmd: cargo test -q -p storage-engine --test upload_slots -- counts_its_stall_from_its_own_start
+a_flush_upload_wait_counts_its_stall_from_its_own_start --- FAILED
+a_flush_slot_wait_counts_its_stall_from_its_own_start --- FAILED
+thread 'a_flush_upload_wait_counts_its_stall_from_its_own_start' (137521046) panicked at crates/storage-engine/tests/upload_slots.rs:1566:5:
+thread 'a_flush_slot_wait_counts_its_stall_from_its_own_start' (137521045) panicked at crates/storage-engine/tests/upload_slots.rs:1566:5:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 38 filtered out; finished in 5.01s
+error: test failed, to rerun pass `-p storage-engine --test upload_slots`
+RESULT X12-flush-stall-from-clock-zero: red (exit 101)
+
+## X13-cut-hand-back-stays-zero: crates/slicefs/src/commit_timer.rs
+# cmd: cargo test -q -p slicefs --lib -- wr01_ the_cut_hand_back
+patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends --- FAILED
+thread 'patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends' (137590215) panicked at crates/slicefs/src/patient_wait_tests.rs:5470:5:
+test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 952 filtered out; finished in 0.35s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT X13-cut-hand-back-stays-zero: red (exit 101)
+
