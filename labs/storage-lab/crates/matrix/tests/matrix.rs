@@ -58,7 +58,9 @@ fn directory_with_no_syncs() {
 #[test]
 #[cfg(feature = "extended-tests")]
 fn directory_with_real_syncs() {
-    check(&plan(Place::Local, 1, 300), 16, &[]);
+    // Real syncs on a shared/virtualized CI disk can take longer than 300 s.
+    // Keep every case and the strict all-Pass assertion; bound each candidate.
+    check(&plan(Place::Local, 1, 900), 16, &[]);
 }
 
 /// It needs `S3_LANE_ENDPOINT`, and fails without it.

@@ -1632,7 +1632,7 @@ impl StoreIndex {
             // All helpers are scoped and joined before the handle publishes
             // the opened deltas or releases their process-wide reservations.
             std::thread::scope(|sc| -> Result<()> {
-                let jobs: Vec<_> = (0..helpers.0).map(|_| sc.spawn(&work)).collect();
+                let jobs: Vec<_> = (0..helpers.0).map(|_| sc.spawn(work)).collect();
                 for f in work()? {
                     accept(f);
                 }
