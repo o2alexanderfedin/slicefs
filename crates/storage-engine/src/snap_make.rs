@@ -123,14 +123,16 @@ impl Walk<'_> {
             let kind = rec[ID];
             self.b.add_node(*id, kind, data)?;
             self.nodes += 1;
-            for (to, k) in self.refs.refs(kind, data)? {
+            let refs = self.refs;
+            refs.visit_refs(kind, data, &mut |to, k| {
                 self.ids.push(to.0)?;
                 self.ids_n += 1;
                 if k != 0 {
                     found.push(node(&to, k))?;
                     *found_n += 1;
                 }
-            }
+                Ok(())
+            })?;
         }
         todo.clear();
         (self.beat)()

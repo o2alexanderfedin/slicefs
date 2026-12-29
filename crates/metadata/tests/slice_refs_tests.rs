@@ -489,6 +489,52 @@ fn a_real_node_under_a_wrong_kind_is_ok_or_corrupt() {
     }
 }
 
+/// An independently built leaf with a valid first entry and a malformed
+/// later one: no speculative callback may escape before the later error.
+#[test]
+fn streamed_links_validate_the_whole_leaf_before_visiting() {
+    let fx = Fixture::new();
+    let front = fx.front();
+    for kind in [K_MAP_MANIFEST, K_MAP_XATTR] {
+        let good_key = if kind == K_MAP_MANIFEST { vec![1; 8] } else { vec![1; 9] };
+        let bad_key = if kind == K_MAP_MANIFEST { vec![2; 8] } else { vec![2; 9] };
+        let good_value = if kind == K_MAP_MANIFEST { vec![3; 33] } else {
+            [vec![metadata::xattr::TAG_SPILLED], vec![3; 33]].concat()
+        };
+        let (id, _) = prolly::build(&front, prolly::Config::DEFAULT,
+            [(good_key, good_value), (bad_key, vec![255])]).unwrap();
+        let data = front.read(&id).unwrap();
+        assert_eq!(prolly::parse_view(&data).unwrap().level(), 0);
+        assert!(matches!(SliceRefs.visit_refs(kind, &data,
+            &mut |_, _| panic!("a corrupt leaf emitted a link")), Err(storage_engine::Error::Corrupt(_))));
+    }
+}
+
+#[test]
+fn streamed_refs_match_owned_sequences_and_propagate_callback_errors() {
+    let fx = Fixture::new();
+    let front = fx.front();
+    let nodes = real_nodes(&front);
+    for (kind, data) in nodes {
+        let expected = SliceRefs.refs(kind, &data).unwrap();
+        let mut collected = Vec::new();
+        SliceRefs.visit_refs(kind, &data, &mut |id, k| {
+            collected.push((id, k));
+            Ok(())
+        }).unwrap();
+        assert_eq!(collected, expected);
+        if !expected.is_empty() {
+            let mut calls = 0;
+            let err = SliceRefs.visit_refs(kind, &data, &mut |_, _| {
+                calls += 1;
+                Err(storage_engine::Error::Corrupt("visitor".into()))
+            });
+            assert!(matches!(err, Err(storage_engine::Error::Corrupt(msg)) if msg == "visitor"));
+            assert_eq!(calls, 1);
+        }
+    }
+}
+
 #[test]
 fn an_unknown_kind_is_corrupt() {
     // 5 was the kind of the reference-count map (#165): it is not used again.
@@ -531,7 +577,23 @@ proptest! {
     #[test]
     fn refs_never_panics_on_random_bytes(data in node_like(BASE.with(|b| b.clone()))) {
         for kind in (0u8..=12).chain([255]) {
-            prop_assert!(ok_or_corrupt(SliceRefs.refs(kind, &data)), "kind {}", kind);
+            let owned = SliceRefs.refs(kind, &data);
+            let mut streamed = Vec::new();
+            let result = SliceRefs.visit_refs(kind, &data, &mut |id, k| {
+                streamed.push((id, k));
+                Ok(())
+            });
+            match owned {
+                Ok(v) => {
+                    prop_assert!(result.is_ok(), "kind {}", kind);
+                    prop_assert_eq!(streamed, v, "kind {}", kind);
+                }
+                Err(storage_engine::Error::Corrupt(_)) => {
+                    prop_assert!(matches!(result, Err(storage_engine::Error::Corrupt(_))), "kind {}", kind);
+                    prop_assert!(streamed.is_empty(), "a bad object emitted links (kind {})", kind);
+                }
+                Err(e) => prop_assert!(false, "unexpected error for kind {}: {}", kind, e),
+            }
         }
     }
 }

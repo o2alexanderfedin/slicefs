@@ -87,21 +87,31 @@ struct Node {
     len: u64,
 }
 
-fn decode_node(b: &[u8]) -> Option<Node> {
+/// The shape of a node, shared by the file reader and the reference visitor.
+fn node_parts(b: &[u8]) -> Option<(u8, &[[u8; ENTRY]])> {
     if b.len() < 9 || &b[..4] != NODE_MAGIC {
         return None;
     }
     let level = b[4];
     let n = u32::from_le_bytes(b[5..9].try_into().unwrap()) as usize;
-    if b.len() != 9 + n * ENTRY || n > LEAF_ENTRIES {
+    if n > LEAF_ENTRIES || b.len() != 9 + n * ENTRY {
         return None;
     }
-    let mut entries = Vec::with_capacity(n);
-    let mut starts = Vec::with_capacity(n);
+    Some((level, b[9..].as_chunks::<ENTRY>().0))
+}
+
+fn entry_len(e: &[u8; ENTRY]) -> u64 {
+    u64::from_le_bytes(e[ID_LEN..].try_into().unwrap())
+}
+
+fn decode_node(b: &[u8]) -> Option<Node> {
+    let (level, body) = node_parts(b)?;
+    let mut entries = Vec::with_capacity(body.len());
+    let mut starts = Vec::with_capacity(body.len());
     let mut pos = 0u64;
-    for e in b[9..].as_chunks::<ENTRY>().0 {
+    for e in body {
         let id = ObjectId(e[..ID_LEN].try_into().unwrap());
-        let len = u64::from_le_bytes(e[ID_LEN..].try_into().unwrap());
+        let len = entry_len(e);
         starts.push(pos);
         pos = pos.checked_add(len)?;
         entries.push(Entry { id, len });
@@ -114,9 +124,29 @@ fn decode_node(b: &[u8]) -> Option<Node> {
 /// are no node are `Corrupt`, and the count of entries is checked against the
 /// length before anything is allocated.
 pub fn sfm_refs(data: &[u8]) -> storage_engine::Result<Vec<(ObjectId, u8)>> {
-    let node = decode_node(data).ok_or_else(|| storage_engine::Error::Corrupt("an object of kind 1 is no SFM1 node".into()))?;
-    let kind = if node.level == 0 { K_CHUNK } else { K_SFM };
-    Ok(node.entries.iter().map(|e| (e.id, kind)).collect())
+    let (kind, body) = sfm_link_parts(data)?;
+    Ok(body.iter().map(|e| (ObjectId(e[..ID_LEN].try_into().unwrap()), kind)).collect())
+}
+
+/// Streams the references directly from a validated SFM1 node. The
+/// cumulative length check is the same as in `decode_node`, and completes
+/// before any callbacks. No decoded node, offset table or link Vec is needed.
+pub fn visit_sfm_refs(
+    data: &[u8],
+    visit: &mut dyn FnMut(ObjectId, u8) -> storage_engine::Result<()>,
+) -> storage_engine::Result<()> {
+    let (kind, body) = sfm_link_parts(data)?;
+    for e in body {
+        visit(ObjectId(e[..ID_LEN].try_into().unwrap()), kind)?;
+    }
+    Ok(())
+}
+
+fn sfm_link_parts(data: &[u8]) -> storage_engine::Result<(u8, &[[u8; ENTRY]])> {
+    let bad = || storage_engine::Error::Corrupt("an object of kind 1 is no SFM1 node".into());
+    let (level, body) = node_parts(data).ok_or_else(bad)?;
+    body.iter().try_fold(0u64, |pos, e| pos.checked_add(entry_len(e))).ok_or_else(bad)?;
+    Ok((if level == 0 { K_CHUNK } else { K_SFM }, body))
 }
 
 /// The links of the objects that this crate writes: chunks (kind 0, none) and
@@ -132,6 +162,19 @@ impl storage_engine::Refs for SfmRefs {
         match kind {
             K_CHUNK => Ok(Vec::new()),
             K_SFM => sfm_refs(data),
+            _ => Err(storage_engine::Error::Corrupt(format!("kind {kind} is unknown to the Refs of chunk-store"))),
+        }
+    }
+
+    fn visit_refs(
+        &self,
+        kind: u8,
+        data: &[u8],
+        visit: &mut dyn FnMut(ObjectId, u8) -> storage_engine::Result<()>,
+    ) -> storage_engine::Result<()> {
+        match kind {
+            K_CHUNK => Ok(()),
+            K_SFM => visit_sfm_refs(data, visit),
             _ => Err(storage_engine::Error::Corrupt(format!("kind {kind} is unknown to the Refs of chunk-store"))),
         }
     }
@@ -2754,5 +2797,51 @@ mod tests {
         let at = at - t0;
         assert!(at >= LIMIT && at <= LIMIT + STEP, "the cut gave the busy result at {at:?}: the stall limit is {LIMIT:?}");
         assert_eq!(r.s.busy_counters().snapshot().slot_wait, busy + 1, "the stall did not count once on busy.slot_wait");
+    }
+}
+
+
+#[cfg(test)]
+mod visit_refs_tests {
+    use super::*;
+    use storage_engine::Refs;
+
+    #[test]
+    fn streamed_links_match_decoded_nodes_and_validate_before_callbacks() {
+        for level in [0, 1, u8::MAX] {
+            let data = encode_node(level, &[
+                Entry { id: ObjectId([1; ID_LEN]), len: 4 },
+                Entry { id: ObjectId([2; ID_LEN]), len: 0 },
+                Entry { id: ObjectId([1; ID_LEN]), len: 9 },
+            ]);
+            let node = decode_node(&data).unwrap();
+            let kind = if level == 0 { K_CHUNK } else { K_SFM };
+            let expected: Vec<_> = node.entries.iter().map(|e| (e.id, kind)).collect();
+            let mut got = Vec::new();
+            SfmRefs.visit_refs(K_SFM, &data, &mut |id, k| {
+                got.push((id, k));
+                Ok(())
+            }).unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(sfm_refs(&data).unwrap(), expected);
+            for n in 0..data.len() {
+                assert!(visit_sfm_refs(&data[..n], &mut |_, _| panic!("partial visitor on bad node")).is_err());
+            }
+        }
+        let overflow = encode_node(0, &[
+            Entry { id: ObjectId([1; ID_LEN]), len: u64::MAX },
+            Entry { id: ObjectId([2; ID_LEN]), len: 1 },
+        ]);
+        assert!(visit_sfm_refs(&overflow, &mut |_, _| panic!("partial visitor on overflow")).is_err());
+        let empty = encode_node(0, &[]);
+        assert!(visit_sfm_refs(&empty, &mut |_, _| panic!("empty node has no links")).is_ok());
+        let data = encode_node(0, &[Entry { id: ObjectId([1; ID_LEN]), len: 1 }; 3]);
+        let mut calls = 0;
+        let result = visit_sfm_refs(&data, &mut |_, _| {
+            calls += 1;
+            Err(storage_engine::Error::Corrupt("visitor failed".into()))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
     }
 }

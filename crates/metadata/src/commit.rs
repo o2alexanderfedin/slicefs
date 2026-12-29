@@ -155,6 +155,20 @@ impl Commit {
     /// a message over [`MAX_MESSAGE`], bad UTF-8, a view kind that is not
     /// known and trailing bytes are errors.
     pub fn decode(bytes: &[u8]) -> Result<Commit, CommitError> {
+        let c = Self::decode_borrowed(bytes)?;
+        Ok(Commit {
+            tree: c.tree,
+            parents: c.parents.chunks_exact(KEY_BYTES).map(|p| ObjectKey::read(p, 0)).collect(),
+            time: c.time,
+            node: c.node,
+            message: c.message.map(str::to_owned),
+            view: c.view,
+        })
+    }
+
+    /// The same full validation for a caller that only needs the strong
+    /// references. Parent history and the message stay in the input buffer.
+    pub(crate) fn decode_borrowed(bytes: &[u8]) -> Result<BorrowedCommit<'_>, CommitError> {
         let mut r = Cursor { bytes, at: 0 };
         if r.take(COMMIT_PREFIX.len())? != COMMIT_PREFIX {
             return Err(CommitError::Bad("wrong prefix".into()));
@@ -165,10 +179,7 @@ impl Commit {
         }
         let tree = ObjectKey::read(r.take(KEY_BYTES)?, 0);
         let count = r.take(1)?[0] as usize;
-        let mut parents = Vec::with_capacity(count.min(r.left() / KEY_BYTES));
-        for _ in 0..count {
-            parents.push(ObjectKey::read(r.take(KEY_BYTES)?, 0));
-        }
+        let parents = r.take(count * KEY_BYTES)?;
         let time = u64::from_le_bytes(r.take(8)?.try_into().expect("8 bytes"));
         let node: [u8; 16] = r.take(16)?.try_into().expect("16 bytes");
         let len = u32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes")) as usize;
@@ -179,7 +190,7 @@ impl Commit {
             None
         } else {
             let m = std::str::from_utf8(r.take(len)?).map_err(|_| CommitError::Bad("message is not UTF-8".into()))?;
-            Some(m.to_owned())
+            Some(m)
         };
         let view = if version == COMMIT_VERSION_VIEW {
             // A kind that this release does not know is no reason to drop
@@ -195,8 +206,17 @@ impl Commit {
         if r.left() != 0 {
             return Err(CommitError::Bad("trailing bytes".into()));
         }
-        Ok(Commit { tree, parents, time, node, message, view })
+        Ok(BorrowedCommit { tree, parents, time, node, message, view })
     }
+}
+
+pub(crate) struct BorrowedCommit<'a> {
+    pub(crate) tree: ObjectKey,
+    parents: &'a [u8],
+    time: u64,
+    node: [u8; 16],
+    message: Option<&'a str>,
+    pub(crate) view: Option<View>,
 }
 
 /// Reads a slice front to back with checked lengths.

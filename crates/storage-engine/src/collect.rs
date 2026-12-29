@@ -2182,12 +2182,13 @@ impl Collector<'_> {
                 Err(Error::Corrupt(_)) if !strict => continue,
                 r => r?,
             };
-            for (id, kind) in self.refs.refs(kind, &data)? {
+            self.refs.visit_refs(kind, &data, &mut |id, kind| {
                 ids.push(id.0)?;
                 if kind != 0 {
                     found.push(node(&id, kind))?;
                 }
-            }
+                Ok(())
+            })?;
         }
         self.beat()
     }

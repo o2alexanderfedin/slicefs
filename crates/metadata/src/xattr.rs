@@ -141,16 +141,37 @@ impl TreeValue for XattrValue {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, String> {
-        match bytes.split_first() {
-            None => Err("empty xattr value".into()),
-            Some((&TAG_INLINE, v)) => Ok(XattrValue::Inline(v.to_vec())),
-            Some((&TAG_SPILLED, k)) => k
-                .try_into()
-                .map(|k| XattrValue::Spilled(ObjectKey(k)))
-                .map_err(|_| format!("spilled xattr value of {} key bytes, not {KEY_BYTES}", k.len())),
-            Some((t, _)) => Err(format!("xattr value tag {t}")),
+        match decode_value_ref(bytes)? {
+            ValueRef::Inline(v) => Ok(XattrValue::Inline(v.to_vec())),
+            ValueRef::Spilled(k) => Ok(XattrValue::Spilled(k)),
         }
     }
+}
+
+/// The borrowed form of an xattr value. Inspecting its link never copies
+/// inline value bytes. The decoder and link reader share tag/length checks.
+enum ValueRef<'a> {
+    Inline(&'a [u8]),
+    Spilled(ObjectKey),
+}
+
+fn decode_value_ref(bytes: &[u8]) -> Result<ValueRef<'_>, String> {
+    match bytes.split_first() {
+        None => Err("empty xattr value".into()),
+        Some((&TAG_INLINE, v)) => Ok(ValueRef::Inline(v)),
+        Some((&TAG_SPILLED, k)) => k
+            .try_into()
+            .map(|k| ValueRef::Spilled(ObjectKey(k)))
+            .map_err(|_| format!("spilled xattr value of {} key bytes, not {KEY_BYTES}", k.len())),
+        Some((t, _)) => Err(format!("xattr value tag {t}")),
+    }
+}
+
+pub(crate) fn spilled_link(bytes: &[u8]) -> Result<Option<ObjectKey>, String> {
+    Ok(match decode_value_ref(bytes)? {
+        ValueRef::Inline(_) => None,
+        ValueRef::Spilled(k) => Some(k),
+    })
 }
 
 /// Store `value` like file content (chunks and a manifest) and give its
