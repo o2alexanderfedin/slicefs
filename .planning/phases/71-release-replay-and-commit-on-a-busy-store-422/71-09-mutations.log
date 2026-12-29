@@ -248,3 +248,81 @@ RESULT X-heed-shutdown-site: red
 # loop
 # 71-sc7-loop.sh 120 6 (the whole patient_wait_tests module, 6 processes at a time) at 2d69c969 (the Task 2 code and tests, the mutations reverted)
 SC7 runs=120 failed_runs=0 g839_failures=0 other_failures=0 load=166.02/133.14
+
+# break: M21 crates/slicefs-cli/tests/stress_harness.rs: remove the clock driver of the final stage (no advance_until while the commit thread runs)
+# HEAD f7638a04731df9ef2c7f89c10928388424aab515 + the mutation (uncommitted)
+# run: cargo test -p slicefs-cli --test stress_harness sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free
+     Running tests/stress_harness.rs (target/debug/deps/stress_harness-cf6050ca6f57f5bc)
+running 1 test
+test sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free has been running for over 60 seconds
+test sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free ... FAILED
+failures:
+---- sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free stdout ----
+STRESS seed=1798506753594167000 mode=many-files threads=4 serialize=true ops_per_thread=40 secs=-
+[01:12:33.638][FUSE] write: fh=8 ino=11 switches to overlay (offset=20480 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1798506753.641][rebase] ino=11 size=45056 free=8388608 cost_before=12352 taken=1/12288 rechunked=41282 base_read=32768 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[01:12:33.655][FUSE] write: fh=16 ino=17 switches to overlay (offset=4096 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1798506753.657][rebase] ino=17 size=45056 free=8388608 cost_before=12352 taken=1/12288 rechunked=37227 base_read=28672 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[01:12:33.658][FUSE] write: fh=14 ino=19 switches to overlay (offset=4096 len=4096 expected=12288 pending=12288 fresh=true overlap=false)
+[t=1798506753.666][rebase] ino=19 size=49152 free=8388608 cost_before=16512 taken=2/16384 rechunked=49152 base_read=10374 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:12:33.671][FUSE] write: fh=20 ino=20 switches to overlay (offset=45056 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[01:12:33.681][FUSE] write: fh=23 ino=18 switches to overlay (offset=40960 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[t=1798506753.689][commit-cut] begin_ms=0 relog_bytes=57344 relog_ms=0
+[t=1798506753.701][commit-cut] finish_ms=0 commit=1efe296ef397e1d0263b45e025af8cc43e71976dde8161d4891483e9bd12988e8e parent=1ed7993cad00c59e337a652121e69ecd17c9069a3b02918e7e4a75cf7e8457873a
+[01:12:33.703][FUSE] write: fh=21 ino=24 switches to overlay (offset=45056 len=12288 expected=8192 pending=16384 fresh=true overlap=true)
+[t=1798506753.706][rebase] ino=24 size=57344 free=8388608 cost_before=20608 taken=2/20480 rechunked=49191 base_read=39 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:12:33.715][FUSE] write: fh=29 ino=23 switches to overlay (offset=20480 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1798506753.728][rebase] ino=23 size=65536 free=8388608 cost_before=4160 taken=1/4096 rechunked=32768 base_read=36864 reused_entries=3 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:12:33.731][FUSE] write: fh=32 ino=27 switches to overlay (offset=40960 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[01:12:33.732][FUSE] write: fh=35 ino=22 switches to overlay (offset=57344 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[01:12:33.732][FUSE] write: fh=33 ino=24 switches to overlay (offset=32768 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798506753.798][rebase] ino=22 size=65536 free=8388608 cost_before=8256 taken=1/8192 rechunked=38350 base_read=1486 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798506753.801][rebase] ino=27 size=57344 free=8388608 cost_before=24704 taken=2/24576 rechunked=57344 base_read=32768 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:12:33.802][FUSE] write: fh=37 ino=29 switches to overlay (offset=12288 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[01:12:33.826][FUSE] write: fh=34 ino=26 switches to overlay (offset=32768 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[01:12:33.828][FUSE] write: fh=39 ino=10 switches to overlay (offset=0 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798506753.832][rebase] ino=18 size=49152 free=8388608 cost_before=20608 taken=2/20480 rechunked=49152 base_read=8192 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:12:33.839][FUSE] write: fh=42 ino=27 switches to overlay (offset=53248 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1798506753.843][commit-cut] begin_ms=0 relog_bytes=159744 relog_ms=0
+[t=1798506753.853][commit-cut] finish_ms=0 commit=1e34caedfb4dcb602d980c165164e7dc361ab3d6bc6668dd1f39baefa2ba1ddf5a parent=1efe296ef397e1d0263b45e025af8cc43e71976dde8161d4891483e9bd12988e8e
+[t=1798506753.854][rebase] ino=27 size=65536 free=8388608 cost_before=12352 taken=1/12288 rechunked=17967 base_read=5679 reused_entries=3 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[t=1798506753.858][rebase] ino=20 size=65536 free=8388608 cost_before=45184 taken=2/45056 rechunked=62507 base_read=20480 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798506753.862][rebase] ino=29 size=49152 free=8388608 cost_before=16448 taken=1/16384 rechunked=45190 base_read=32768 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[01:12:33.863][FUSE] write: fh=46 ino=23 switches to overlay (offset=32768 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[01:12:33.871][FUSE] write: fh=48 ino=38 switches to overlay (offset=36864 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[01:12:33.876][FUSE] write: fh=52 ino=31 switches to overlay (offset=45056 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[t=1798506753.882][rebase] ino=26 size=65536 free=8388608 cost_before=12352 taken=1/12288 rechunked=31053 base_read=22812 reused_entries=3 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798506753.901][rebase] ino=10 size=53248 free=8388608 cost_before=16448 taken=1/16384 rechunked=53248 base_read=36864 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798506753.929][rebase] ino=23 size=65536 free=8388608 cost_before=8256 taken=1/8192 rechunked=50700 base_read=49152 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:12:33.933][FUSE] write: fh=57 ino=45 switches to overlay (offset=24576 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798506753.935][rebase] ino=24 size=57344 free=8388608 cost_before=16448 taken=1/16384 rechunked=47078 base_read=32807 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798506753.938][rebase] ino=31 size=53248 free=8388608 cost_before=8256 taken=1/8192 rechunked=32468 base_read=3796 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798506753.942][rebase] ino=38 size=49152 free=8388608 cost_before=12352 taken=1/12288 rechunked=25190 base_read=614 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798506753.945][rebase] ino=45 size=40960 free=8388608 cost_before=16448 taken=1/16384 rechunked=23103 base_read=6719 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+thread 'sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free' (126398997) panicked at crates/slicefs-cli/tests/stress_harness.rs:3083:19:
+the run did not end in 60 s of real time (Timeout): held writes 2; clock at 640ms; not settled: []; loops: [stress commit loop (thread ThreadId(5)) runs its pass; the sc6 free of the store (thread ThreadId(12)) runs its pass]; sleeps: [ThreadId(12) until 740ms]; slice waits: [ThreadId(5) until 2.64s]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 60.01s
+error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`
+# revert: git diff --quiet -- crates/slicefs-cli/tests/stress_harness.rs exit=0
+RESULT M21: red
+
+# break: M39 crates/slicefs-cli/tests/stress_harness.rs: the commit retry of the harness goes back to the rule of the busy mark (retry_busy with Result::is_err in commit_retry)
+# HEAD f7638a04731df9ef2c7f89c10928388424aab515 + the mutation (uncommitted)
+# run: cargo test -p slicefs-cli --test stress_harness sc6_the_harness_commit_retry_retries_a_busy_result_that_left_no_mark
+     Running tests/stress_harness.rs (target/debug/deps/stress_harness-cf6050ca6f57f5bc)
+running 1 test
+test sc6_the_harness_commit_retry_retries_a_busy_result_that_left_no_mark ... FAILED
+failures:
+---- sc6_the_harness_commit_retry_retries_a_busy_result_that_left_no_mark stdout ----
+thread 'sc6_the_harness_commit_retry_retries_a_busy_result_that_left_no_mark' (126412117) panicked at crates/slicefs-cli/tests/stress_harness.rs:3145:5:
+a busy result with no mark must be tried again: Done(Err(Busy { stall: None, source: None })) after 1 tries
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    sc6_the_harness_commit_retry_retries_a_busy_result_that_left_no_mark
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.02s
+error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`
+# revert: git diff --quiet -- crates/slicefs-cli/tests/stress_harness.rs exit=0
+RESULT M39: red
