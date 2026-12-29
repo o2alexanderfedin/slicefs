@@ -152,7 +152,8 @@ pub fn index_line(c: &storage_engine::Collected) -> String {
 /// The error of [`run_gc`] and [`gc_report`] when the store-index step failed
 /// in any round of the run. The rounds still deleted the packs that they
 /// chose. `slicefs gc` exits with status 3
-/// for it, and with status 1 for every other error.
+/// for it, with status 75 for a busy store, and with status 1 for every
+/// other error.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexStepFailed {
     /// The report lines of the run, joined with `\n`, as [`gc_report`] gives
@@ -192,9 +193,14 @@ fn outcome(total: &storage_engine::Collected) -> Result<(), Box<dyn std::error::
 /// - The store is missing, or its header refuses a write.
 /// - A reader of this machine that holds the store lock runs on the store.
 /// - A round fails, or shows a damaged pack or a missing live object
-///   (`slicefs gc` exits with status 1; this wins over the next case).
+///   (`slicefs gc` exits with status 1; this wins over the next cases).
 /// - The store-index step failed in any round of the run:
-///   [`IndexStepFailed`] (`slicefs gc` exits with status 3).
+///   [`IndexStepFailed`] (`slicefs gc` exits with status 3). This is also
+///   the error when a later round gave up on a busy store: the report then
+///   has the line of that round.
+/// - A round gave up on a busy store (`storage_engine::Error::Busy`, the
+///   source of the error) and no round failed the index step: `slicefs gc`
+///   exits with status 75.
 pub fn run_gc(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService + Sync), store_path: &Path, opts: &GcOptions) -> Result<(), Box<dyn std::error::Error>> {
     gc_with(app, store_path, opts, &mut |line| println!("{line}"))
 }
@@ -253,10 +259,39 @@ fn gc_with(app: &(impl StoreOpener + HostPlaces + Hashers + CollectorService + S
     // run. The mounted roots need no check: the engine round is the cut over
     // all writers (leases, holds, heads), of this and of other machines.
     let check = || crate::header::refuse_beside_readers(app, store_path);
-    let total = crate::collector::run_rounds_checked(&*app.collector(), &store, &opts.collect_options(), opts.stay, say, &check).map_err(|e| format!("gc: {e}"))?;
+    let mut total = storage_engine::Collected::default();
+    if let Err(e) = crate::collector::run_rounds_into(&*app.collector(), &store, &opts.collect_options(), opts.stay, say, &check, &mut total) {
+        let failed = RoundFailed(e);
+        // The gc decision of Plan 71-12: 3 wins over 75. A round that gave up
+        // on a busy store after a round that failed the index step ends the
+        // run as that failed index step. Every other round error ends it.
+        if total.index_errors == 0 || !crate::is_busy_error(&failed) {
+            return Err(Box::new(failed));
+        }
+        say(&failed.to_string());
+    }
     say(&index_line(&total));
     say(&usage_line(before, store_usage(app, store_path)?));
     outcome(&total)
+}
+
+/// The error of a gc round: the text "gc: " and the engine error, which is
+/// the source. The source keeps the type, so a busy round
+/// (`storage_engine::Error::Busy`) is busy for [`crate::is_busy_error`] and
+/// `slicefs gc` exits 75 (owner answer Q2 of Phase 71).
+#[derive(Debug)]
+struct RoundFailed(storage_engine::Error);
+
+impl std::fmt::Display for RoundFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "gc: {}", self.0)
+    }
+}
+
+impl std::error::Error for RoundFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
 }
 
 /// Ends the lease of each branch whose writer is proven dead on this machine

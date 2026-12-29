@@ -40,8 +40,8 @@ pub const EX_TEMPFAIL: i32 = 75;
 
 /// The exit code for the error `e` of a command: [`EX_TEMPFAIL`] when the
 /// chain of `e` says that the store is busy (`slicefs::is_busy_error`: a
-/// `MetaError::Busy` or a busy error of the chunk store, also inside an
-/// `io::Error`), else `default`. A stop by a signal is not busy: it keeps
+/// `MetaError::Busy`, a busy error of the chunk store or of the storage
+/// engine, also inside an `io::Error`), else `default`. A stop by a signal is not busy: it keeps
 /// `default`.
 pub fn exit_code(e: &(dyn std::error::Error + 'static), default: i32) -> i32 {
     if slicefs::is_busy_error(e) { EX_TEMPFAIL } else { default }

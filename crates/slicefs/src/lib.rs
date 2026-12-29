@@ -110,10 +110,13 @@ pub use opener::OpenMode;
 pub use storage_engine::{Clock, InScope, LoopTrack, ManualClock, SliceScope, SystemClock};
 
 /// True when the error `e` says that the store is busy: somewhere in its
-/// chain there is a [`MetaError::Busy`](slicefs_traits::metadata::MetaError::Busy)
-/// or a busy error of the chunk store (`chunk_store::is_store_busy`). The
-/// caller can try the same call again later (owner answer Q2 of Phase 71:
-/// the CLI exits 75, `EX_TEMPFAIL`, for such an error).
+/// chain there is a [`MetaError::Busy`](slicefs_traits::metadata::MetaError::Busy),
+/// a busy error of the chunk store (`chunk_store::is_store_busy`), or a busy
+/// error of the storage engine (`storage_engine::Error::Busy`: an upload wait
+/// gave up; the error of a gc round). The caller can try the same call again
+/// later (owner answer Q2 of Phase 71: the CLI exits 75, `EX_TEMPFAIL`, for
+/// such an error). The other engine kinds with "busy" in their name
+/// (`CollectorBusy`, `BranchBusy`) are not a busy store.
 ///
 /// It walks the chain with `source()`. `io::Error::source` skips the error
 /// that an `io::Error` wraps, so at each `io::Error` it also walks on from
@@ -125,7 +128,10 @@ pub use storage_engine::{Clock, InScope, LoopTrack, ManualClock, SliceScope, Sys
 pub fn is_busy_error(e: &(dyn std::error::Error + 'static)) -> bool {
     let mut next = Some(e);
     while let Some(e) = next {
-        if matches!(e.downcast_ref::<slicefs_traits::metadata::MetaError>(), Some(slicefs_traits::metadata::MetaError::Busy { .. })) || chunk_store::is_store_busy(e) {
+        if matches!(e.downcast_ref::<slicefs_traits::metadata::MetaError>(), Some(slicefs_traits::metadata::MetaError::Busy { .. }))
+            || matches!(e.downcast_ref::<storage_engine::Error>(), Some(storage_engine::Error::Busy(_)))
+            || chunk_store::is_store_busy(e)
+        {
             return true;
         }
         if let Some(inner) = e.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref)
