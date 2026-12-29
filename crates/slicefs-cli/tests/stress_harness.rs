@@ -1699,6 +1699,19 @@ fn short_one_file() {
     check_short(&cfg, &o);
 }
 
+/// Every unlocked step is dropped (`drop_every` 1) while a writer, fsync and
+/// release ops run on one file (#655, STEP-03). With the old rule, a stream
+/// write met 16 dropped steps in a row and gave EIO. With the fallback, the
+/// locked step cannot be dropped, so no op fails and the file stays right.
+#[test]
+#[ignore = "red until 72-05: STEP-03 drop_every 1"]
+fn short_one_file_drop_every_1() {
+    let mut cfg = short_cfg(Mode::OneFile);
+    cfg.drop_every = 1;
+    let o = run(cfg.clone());
+    check_short(&cfg, &o);
+}
+
 #[test]
 fn short_many_files() {
     let cfg = short_cfg(Mode::ManyFiles);

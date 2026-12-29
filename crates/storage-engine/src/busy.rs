@@ -30,6 +30,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 ///
 /// When one condition tests both the deadline and the limit, the deadline
 /// wins. A shutdown exit counts nothing.
+///
+/// The last two fields are not busy sources. They count the steps of the
+/// pessimistic step fallback (#655), and an exit of a call does not count
+/// them:
+///
+/// - `steps_dropped`: an unlocked write step was dropped (the state it checked
+///   changed while its I/O ran), at each of the four sites that count drops in
+///   a row, in both modes (`off` and the fallback).
+/// - `step_fallbacks`: a locked fallback step ran, after the policy asked for
+///   it.
 #[derive(Debug, Default)]
 pub struct BusyCounters {
     pub slot_wait: AtomicU64,
@@ -39,6 +49,8 @@ pub struct BusyCounters {
     pub gate_deadline: AtomicU64,
     pub parked_queue_space: AtomicU64,
     pub busy_limit: AtomicU64,
+    pub steps_dropped: AtomicU64,
+    pub step_fallbacks: AtomicU64,
 }
 
 /// The values of [`BusyCounters`] at one moment.
@@ -51,6 +63,8 @@ pub struct BusySnapshot {
     pub gate_deadline: u64,
     pub parked_queue_space: u64,
     pub busy_limit: u64,
+    pub steps_dropped: u64,
+    pub step_fallbacks: u64,
 }
 
 impl BusyCounters {
@@ -64,6 +78,8 @@ impl BusyCounters {
             gate_deadline: self.gate_deadline.load(Ordering::Relaxed),
             parked_queue_space: self.parked_queue_space.load(Ordering::Relaxed),
             busy_limit: self.busy_limit.load(Ordering::Relaxed),
+            steps_dropped: self.steps_dropped.load(Ordering::Relaxed),
+            step_fallbacks: self.step_fallbacks.load(Ordering::Relaxed),
         }
     }
 }

@@ -21,6 +21,7 @@ use crate::util::ts;
 use slicefs_traits::key::ObjectKey;
 use crate::content::{self, Content, Stream};
 use crate::request::{Patience, Verdict, NO_PART};
+use crate::step_policy::{After, StepDecision, StepPolicy, STEP_FALLBACK_AFTER_DEFAULT, STEP_TRIES};
 use crate::follow::{Following, View};
 use crate::locks::{NamespaceLocks, NsGuard};
 use crate::overlay::{next_gen, Overlay};
@@ -272,9 +273,81 @@ impl DirtyConfig {
     }
 }
 
-/// Most dropped steps in a row one write tries again (with the I/O
-/// unlocked), then EIO.
-const STEP_TRIES: usize = 16;
+/// The dropped steps in a row of one call, and what the policy of the file
+/// system says about them (#655). One `Tries` lives for one call, so the
+/// fallback is per call and the next call starts optimistic (D-07). It
+/// counts `steps_dropped` and `step_fallbacks`, and `step_tries` when the
+/// call gives up with EIO.
+struct Tries<'a> {
+    policy: &'a dyn StepPolicy,
+    counters: &'a storage_engine::BusyCounters,
+    in_a_row: usize,
+}
+
+impl<'a> Tries<'a> {
+    fn new(policy: &'a dyn StepPolicy, counters: &'a storage_engine::BusyCounters) -> Self {
+        Tries { policy, counters, in_a_row: 0 }
+    }
+
+    /// What the policy says about the next step, for the drops in a row now.
+    fn decide(&self) -> StepDecision {
+        self.policy.decide(self.in_a_row)
+    }
+
+    /// An unlocked step was dropped.
+    fn dropped(&mut self) {
+        self.counters.steps_dropped.fetch_add(1, Ordering::Relaxed);
+        self.in_a_row += 1;
+    }
+
+    /// A step published: the count of drops in a row starts again.
+    fn published(&mut self) {
+        self.in_a_row = 0;
+    }
+
+    /// A locked fallback step is about to run.
+    fn fell_back(&self) {
+        self.counters.step_fallbacks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The call ends with EIO because of its dropped steps.
+    fn gave_up(&self) {
+        self.counters.step_tries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Dropped steps in a row now.
+    fn in_a_row(&self) -> usize {
+        self.in_a_row
+    }
+}
+
+/// How a stream step runs (`stream_step_in`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepMode {
+    /// With the cell unlocked, as the one step in flight: it can be dropped.
+    Unlocked,
+    /// With the cell locked, for the settle of `test_destroy`: no hook.
+    Settle,
+    /// With the cell locked, as the fallback of a write (#655): the push hook
+    /// runs after the I/O, the drop hook does not.
+    Fallback,
+}
+
+/// The result of a locked fallback step. Nothing can drop such a step: it
+/// holds the cell lock across its I/O, and every mover of the state it
+/// checks needs that lock. So `Ok(false)` is a bug: it gives EIO with a note
+/// (a debug build panics), and never makes the caller try again in a loop.
+fn locked_step_done(r: Result<bool, i32>, notes: &mut Vec<String>, what: &str) -> Result<(), i32> {
+    match r {
+        Ok(true) => Ok(()),
+        Err(e) => Err(e),
+        Ok(false) => {
+            debug_assert!(false, "a locked {what} step was dropped");
+            notes.push(format!("[{}][FUSE] a locked {what} step was dropped, which must not happen", ts()));
+            Err(libc::EIO)
+        }
+    }
+}
 
 /// Unlocked attempts of the rebase step of a write over the dirty limit. If
 /// all are dropped the write returns (its bytes are in the overlay, under
@@ -601,7 +674,12 @@ struct CellState {
     /// a rebase step) runs with the cell unlocked (D-02); at most one at a
     /// time. Stream writers wait for it with the cell unlocked
     /// (`CellGuard::wait_step`); a writer over the limit skips its rebase
-    /// step. Readers and flushes never take it or wait for it.
+    /// step. Readers and flushes never take it or wait for it. A fallback
+    /// step (`stream_step_fallback`, #655) takes no token: it holds the cell
+    /// lock across its I/O, so readers, fsync, the flusher step and the
+    /// release of the same file wait on the cell lock for that one step. This
+    /// is the accepted cost of the fallback (D-01), and it comes only after K
+    /// dropped steps in a row.
     stepping: Option<StepToken>,
     /// Writers of the cell at the hard cap (`CellGuard::enter_cap`). While
     /// it is not 0, no ordinary rebase step starts (`rebase_cell`), and an
@@ -1563,6 +1641,9 @@ pub struct SliceFsFilesystem {
     /// pages and directory listings ([`FIXED_TTL`], `FOPEN_KEEP_CACHE`,
     /// `FOPEN_CACHE_DIR`).
     fixed: bool,
+    /// What a write does after dropped steps in a row (#655). Set once, before
+    /// the mount (`set_step_policy`); the hot path reads it with no lock.
+    step_policy: Arc<dyn StepPolicy>,
 }
 
 /// Where the bytes of a store are, for `statfs`: the one place that knows how
@@ -1697,6 +1778,7 @@ impl SliceFsFilesystem {
             head_lock: sync::Mutex::new(Rank::Head, ()),
             follow: None,
             fixed: false,
+            step_policy: Arc::new(After(STEP_FALLBACK_AFTER_DEFAULT)),
         }
     }
 
@@ -2069,6 +2151,11 @@ impl SliceFsFilesystem {
         self.drop_steps.try_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1)).is_ok()
     }
 
+    /// The count of dropped steps in a row of one call (see `Tries`).
+    fn tries(&self) -> Tries<'_> {
+        Tries::new(&*self.step_policy, &self.flush_ctl.busy_sources)
+    }
+
     /// Run the push hook, if one is set.
     fn run_push_hook(&self) {
         let hook = self.push_hook.lock().clone();
@@ -2081,6 +2168,14 @@ impl SliceFsFilesystem {
     /// ro_compat flag): `destroy` commits nothing. Set once, before the mount.
     pub fn set_read_only(&mut self, on: bool) {
         self.read_only = on;
+    }
+
+    /// Set the rule for dropped steps (#655): the mount gives it from the
+    /// `App` (`write.step_fallback`), and a test gives a fake. Set once,
+    /// before the mount. A file system that has no call to this keeps the
+    /// default: `After(STEP_FALLBACK_AFTER_DEFAULT)`.
+    pub fn set_step_policy(&mut self, policy: Arc<dyn StepPolicy>) {
+        self.step_policy = policy;
     }
 
     /// True in the read-only daemon mode (see `set_read_only`).
@@ -3314,24 +3409,38 @@ impl SliceFsFilesystem {
     /// gone, the cell was retired, or a test hook dropped it). On an error
     /// nothing changes.
     fn stream_step(&self, g: &mut CellGuard<'_>, zeros_to: u64, bytes: &[u8], pending_key: Option<u64>) -> Result<bool, i32> {
-        self.stream_step_in(g, zeros_to, bytes, pending_key, true)
+        self.stream_step_in(g, zeros_to, bytes, pending_key, StepMode::Unlocked)
     }
 
     /// `stream_step` with Phase B in the cell hold: only for the locked
     /// settle of `test_destroy` (`finalize_locked`), where no request runs.
-    /// Never on a request path.
+    /// No push hook runs. Not for a request path: a request that has to run
+    /// a locked step uses `stream_step_fallback`.
     fn stream_step_locked(&self, g: &mut CellGuard<'_>, zeros_to: u64, bytes: &[u8], pending_key: Option<u64>) -> Result<bool, i32> {
-        self.stream_step_in(g, zeros_to, bytes, pending_key, false)
+        self.stream_step_in(g, zeros_to, bytes, pending_key, StepMode::Settle)
     }
 
-    /// The body of `stream_step` (`as_step`) and `stream_step_locked`.
+    /// `stream_step` as the pessimistic fallback of a write (#655, D-01): the
+    /// step runs with the cell locked across its I/O, after the policy asked
+    /// for it (`write_in_cell`, after K dropped steps in a row). It takes no
+    /// step token, does not consult the drop hook, and cannot be dropped:
+    /// nothing else can change the stream while the cell is locked. The
+    /// caller makes sure no step token is in flight. The push hook runs after
+    /// the I/O (a test can park the step there). Readers, fsync, the flusher
+    /// and the release of the same file wait on the cell lock meanwhile.
+    fn stream_step_fallback(&self, g: &mut CellGuard<'_>, zeros_to: u64, bytes: &[u8], pending_key: Option<u64>) -> Result<bool, i32> {
+        self.stream_step_in(g, zeros_to, bytes, pending_key, StepMode::Fallback)
+    }
+
+    /// The body of `stream_step`, `stream_step_locked` and
+    /// `stream_step_fallback`.
     fn stream_step_in(
         &self,
         g: &mut CellGuard<'_>,
         zeros_to: u64,
         bytes: &[u8],
         pending_key: Option<u64>,
-        as_step: bool,
+        mode: StepMode,
     ) -> Result<bool, i32> {
         let s = &g.file;
         let WriteMode::Streaming { state, next_expected_offset, .. } = &s.write_mode else {
@@ -3348,21 +3457,25 @@ impl SliceFsFilesystem {
             }
             Ok(())
         };
-        let r = if as_step {
-            g.run_step(|| {
+        let r = match mode {
+            StepMode::Unlocked => g.run_step(|| {
                 let r = io(&mut st);
                 self.run_push_hook();
                 r
-            })
-        } else {
-            io(&mut st)
+            }),
+            StepMode::Settle => io(&mut st),
+            StepMode::Fallback => {
+                let r = io(&mut st);
+                self.run_push_hook();
+                r
+            }
         };
         if let Err(e) = r {
             note_store_busy(&e);
             eprintln!("[{}][FUSE] stream: content store error: {e}", ts());
             return Err(libc::EIO);
         }
-        if g.retired || (as_step && self.forced_drop(g.no_drop_hook)) {
+        if g.retired || (mode == StepMode::Unlocked && self.forced_drop(g.no_drop_hook)) {
             return Ok(false);
         }
         let s = &mut g.file;
@@ -3495,19 +3608,19 @@ impl SliceFsFilesystem {
     /// move up to `REORDER_WINDOW` of pending writes in, and one step then
     /// copies no more than `final_step` in its Phase A hold; the caller
     /// steps again while it is above the cap). A dropped own step counts in
-    /// `drops`, a published one resets it. The caller looks at the cost again.
+    /// `tries`, a published one resets it. The caller looks at the cost again.
     /// The caller has counted itself at the cap (`CellGuard::enter_cap`):
     /// no other writer changes the overlay while this step is in flight, so
     /// only a forced drop (a test hook) or a retire drops it (CR-01).
-    fn cap_step(&self, g: &mut CellGuard<'_>, excess: usize, drops: &mut usize) -> Result<(), i32> {
+    fn cap_step(&self, g: &mut CellGuard<'_>, excess: usize, tries: &mut Tries<'_>) -> Result<(), i32> {
         if g.stepping.is_some() {
             return g.wait_step();
         }
         let most = self.final_step.load(Ordering::Relaxed).max(1);
         if self.rebase_unlocked(g, excess.max(REBASE_STEP).min(most))? {
-            *drops = 0;
+            tries.published();
         } else {
-            *drops += 1;
+            tries.dropped();
         }
         Ok(())
     }
@@ -4134,8 +4247,9 @@ impl SliceFsFilesystem {
             }
         };
         let mut end = offset.saturating_add(data.len() as u64);
-        // Dropped steps in a row; each is tried again with its I/O unlocked.
-        let mut drops = 0usize;
+        // Dropped steps in a row of this call (D-06); the policy of the file
+        // system says how each is tried again.
+        let mut tries = self.tries();
         // Dirty cost before this write (after a switch: of the new overlay).
         let mut cost_before;
         let result = loop {
@@ -4143,8 +4257,13 @@ impl SliceFsFilesystem {
                 // The handle was released while a step ran unlocked.
                 return Err(libc::EBADF);
             }
-            if drops >= STEP_TRIES {
-                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
+            // The `off` mode: the policy gives up at `STEP_TRIES` drops in a
+            // row (the old rule, EIO and `step_tries`). The second test
+            // is the interim rule of the step kinds that have no locked twin
+            // yet (Plan 72-04 removes it).
+            let decision = tries.decide();
+            if decision == StepDecision::GiveUp || tries.in_a_row() >= STEP_TRIES {
+                tries.gave_up();
                 // No other write changes the stream while a step is in flight
                 // (they wait for the token), nor an overlay while a writer is
                 // at the hard cap (CR-01), so only a forced drop (a test
@@ -4179,7 +4298,7 @@ impl SliceFsFilesystem {
                     let generation = s.generation;
                     let size = g.run_step(|| self.meta.get_inode(ino).map_or(0, |m| m.size));
                     if g.retired || g.file.generation != generation {
-                        drops += 1;
+                        tries.dropped();
                         continue;
                     }
                     size
@@ -4203,7 +4322,7 @@ impl SliceFsFilesystem {
                 }
                 if cost_before > 0 && after > cap {
                     g.enter_cap();
-                    self.cap_step(&mut g, after - cap, &mut drops)?;
+                    self.cap_step(&mut g, after - cap, &mut tries)?;
                     continue;
                 }
                 g.leave_cap();
@@ -4226,7 +4345,7 @@ impl SliceFsFilesystem {
                 let generation = g.file.generation;
                 let has = g.run_step(|| self.has_content(ino));
                 if g.retired || g.file.generation != generation {
-                    drops += 1;
+                    tries.dropped();
                     continue;
                 }
                 !has
@@ -4247,8 +4366,8 @@ impl SliceFsFilesystem {
                     None => self.stream_step(&mut g, offset, &[], None),
                 };
                 match r {
-                    Ok(true) => drops = 0,
-                    Ok(false) => drops += 1,
+                    Ok(true) => tries.published(),
+                    Ok(false) => tries.dropped(),
                     Err(e) => {
                         eprintln!("[{}][FUSE] test_write: CAS I/O error while filling a gap", ts());
                         return Err(e);
@@ -4259,10 +4378,23 @@ impl SliceFsFilesystem {
 
             if fresh && offset == next && !overlaps_pending {
                 // In order: push, then the pending writes that now line up.
-                if !self.stream_step(&mut g, next, data, None)? {
-                    drops += 1;
+                if decision == StepDecision::Locked {
+                    // The policy asks for the fallback (#655, D-01): this
+                    // step runs with the cell locked, takes no token and
+                    // cannot be dropped. A stream writer waited for the
+                    // token at the top of this turn, so none is in flight.
+                    if g.stepping.is_some() {
+                        g.wait_step()?;
+                        continue;
+                    }
+                    tries.fell_back();
+                    let r = self.stream_step_fallback(&mut g, next, data, None);
+                    locked_step_done(r, &mut g.notes, "stream")?;
+                } else if !self.stream_step(&mut g, next, data, None)? {
+                    tries.dropped();
                     continue;
                 }
+                tries.published();
                 // Still the hold of Phase C that published the write: log it
                 // before `drain_lined_up` can unlock the cell.
                 log(lsn, offset);
@@ -4290,9 +4422,9 @@ impl SliceFsFilesystem {
             // Older pending writes go in first; the next turn applies this
             // (newest) write to the overlay.
             if self.to_overlay(&mut g)? {
-                drops = 0;
+                tries.published();
             } else {
-                drops += 1;
+                tries.dropped();
             }
         };
         if result.is_ok() {
@@ -4329,16 +4461,16 @@ impl SliceFsFilesystem {
         // step fails.
         let cap = self.hard_cap();
         while result.is_ok() && !g.retired && matches!(&g.file.write_mode, WriteMode::Overlay(_)) && dirty_cost(&g.file) > cap {
-            if drops >= STEP_TRIES {
+            if tries.decide() == StepDecision::GiveUp || tries.in_a_row() >= STEP_TRIES {
                 // This count does not fail the write: it returns Ok, and only
                 // `after_err` reports the error.
-                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
+                tries.gave_up();
                 after_err(&mut g, &format!("the hard cap: {STEP_TRIES} steps in a row were dropped, so the step"), libc::EIO);
                 break;
             }
             let excess = dirty_cost(&g.file) - cap;
             g.enter_cap();
-            if let Err(e) = self.cap_step(&mut g, excess, &mut drops) {
+            if let Err(e) = self.cap_step(&mut g, excess, &mut tries) {
                 after_err(&mut g, "the hard-cap step", e);
                 break;
             }

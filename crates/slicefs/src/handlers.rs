@@ -1244,6 +1244,8 @@ mod tests {
             gate_deadline: after.gate_deadline - before.gate_deadline,
             parked_queue_space: after.parked_queue_space - before.parked_queue_space,
             busy_limit: after.busy_limit - before.busy_limit,
+            steps_dropped: after.steps_dropped - before.steps_dropped,
+            step_fallbacks: after.step_fallbacks - before.step_fallbacks,
         }
     }
 
