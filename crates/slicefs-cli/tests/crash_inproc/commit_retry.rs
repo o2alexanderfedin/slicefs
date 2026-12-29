@@ -648,3 +648,59 @@ fn commit_retry_after_a_made_cut_loses_no_acknowledged_data() {
     seen.assert_sc4();
 }
 
+/// The seed of the load of `commit_retry_seeds_stop_at_each_visit_of_the_second_try`.
+pub const SEEDS_LOAD: u64 = 0x7110_0000_0000_0002;
+/// The most stop rounds of one class: a larger count of visits gets a
+/// sample of this many, drawn from the seed.
+const MOST_ROUNDS: u64 = 8;
+
+/// The counts `n` of the stop rounds of a class with `total` visits: each
+/// visit, or a sample of `MOST_ROUNDS` visits drawn from `seed` (the first
+/// and the last visit are always in it).
+fn stop_counts(seed: u64, total: u64) -> Vec<u64> {
+    if total <= MOST_ROUNDS {
+        return (1..=total).collect();
+    }
+    let mut picked = std::collections::BTreeSet::from([1, total]);
+    let mut i = 0u64;
+    while (picked.len() as u64) < MOST_ROUNDS {
+        picked.insert(1 + content::splitmix(seed ^ i) % total);
+        i += 1;
+    }
+    picked.into_iter().collect()
+}
+
+/// SC4 / D-19 (Task 2 of plan 71-10): one round with no stop counts the
+/// visits of the finish of the second try (pack writes and the branch swap
+/// of the commit thread); the commit is made, and host B finds the commit
+/// and the writes after it. Then one round for each of these visits (or a
+/// seeded sample of `MOST_ROUNDS`), each with its stop at that visit, and
+/// the asserts of SC4. A failed round names its seed, its class and its
+/// count; the test fails at the end with all of them.
+#[test]
+fn commit_retry_seeds_stop_at_each_visit_of_the_second_try() {
+    let _dog = crate::watchdog("commit_retry_seeds_stop_at_each_visit_of_the_second_try", crate::WATCHDOG);
+    let count = round(SEEDS_LOAD, None);
+    count.print("sc4-count");
+    count.assert_sc4();
+    let visits = [Class::PackWrite, Class::CommitSwap].map(|c| (c, count.second_finish_visits(c)));
+    eprintln!("sc4-count seed {SEEDS_LOAD:016x}: visits of the finish of the second try {visits:?}");
+    assert!(visits.iter().all(|(_, n)| *n >= 1), "seed {SEEDS_LOAD:016x}: the finish of the second try has a visit of each class: {visits:?}");
+    let mut fails = Vec::new();
+    let mut rounds = 0;
+    for (class, total) in visits {
+        for n in stop_counts(SEEDS_LOAD, total) {
+            rounds += 1;
+            let r = crate::caught(|| {
+                let seen = round(SEEDS_LOAD, Some((class, n)));
+                seen.print(&format!("sc4 {class:?} {n}"));
+                seen.assert_sc4();
+            });
+            if let Err(e) = r {
+                fails.push(format!("seed {SEEDS_LOAD:016x} stop {class:?} n={n}: {e}"));
+            }
+        }
+    }
+    eprintln!("sc4: {rounds} stop rounds, {} failed", fails.len());
+    assert!(fails.is_empty(), "{} of {rounds} SC4 rounds failed:\n{}", fails.len(), fails.join("\n"));
+}
