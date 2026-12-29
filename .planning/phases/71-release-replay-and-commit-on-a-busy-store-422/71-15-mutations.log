@@ -119,3 +119,8 @@ test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 952 filtered out
 error: test failed, to rerun pass `-p slicefs --lib`
 RESULT X13-cut-hand-back-stays-zero: red (exit 101)
 
+## M31-final-head: crates/slicefs-cli/src/cmd/offline.rs
+# cmd: cargo test -q -p slicefs-cli --lib -- gc_exit_code
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 93 filtered out; finished in 3.67s
+RESULT M31-final-head: GREEN (exit 0)
+
