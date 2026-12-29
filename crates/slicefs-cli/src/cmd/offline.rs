@@ -126,9 +126,9 @@ mod tests {
 
     /// Owner answer Q2: `gc_exit_code` maps each kind of error on its own:
     /// an index-step error gives 3, a busy error (a `MetaError::Busy` or a
-    /// busy error of the chunk store) gives 75, and the other errors give
-    /// 1. No error is both kinds (an `IndexStepFailed` has no source): the
-    /// rule "3 wins over 75" of Plan 71-12 is made in the gc run itself
+    /// busy error of the chunk store) gives 75, and each other error gives
+    /// code 1. No error is both kinds (an `IndexStepFailed` has no source).
+    /// The rule "3 wins over 75" of Plan 71-12 is made in the gc run itself
     /// (`gc_with`), and the run-level test below checks it
     /// (`gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step`).
     #[test]
