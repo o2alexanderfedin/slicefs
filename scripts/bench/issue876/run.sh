@@ -94,6 +94,10 @@ for name in names:
     def stat(mode, k):
         return statistics.median(row[k] for row in data[(mode,name)])
     b, c = stat("base","mean_ns"), stat("candidate","mean_ns")
+    # Pure single-threaded operations, with fixtures and timing storage
+    # outside the measured scope, must not call the heap allocator.
+    if name.startswith(("index_remove_run_", "node_hit_", "refs_")):
+        assert all(row["allocation_calls"] == 0 for row in data[("candidate",name)]), name
     fields = [name, f"{b:.2f}", f"{c:.2f}", f"{b/c:.3f}"]
     for k in ["allocation_calls","requested_bytes","peak_extra_heap_bytes","p95_ns","p99_ns"]:
         fields += [f"{stat(mode,k):.2f}" for mode in ("base","candidate")]

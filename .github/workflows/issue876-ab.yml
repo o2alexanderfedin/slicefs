@@ -37,7 +37,10 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           CANDIDATE: ${{ github.event.pull_request.head.sha }}
-        run: scripts/bench/issue876/run.sh "$BASE" "$CANDIDATE" "$RUNNER_TEMP/issue876"
+        run: |
+          # An advancing develop must not be mistaken for this change.
+          baseline=$(git merge-base "$BASE" "$CANDIDATE")
+          scripts/bench/issue876/run.sh "$baseline" "$CANDIDATE" "$RUNNER_TEMP/issue876"
       - name: Keep measurements and logs
         if: always()
         uses: actions/upload-artifact@v4
