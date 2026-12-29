@@ -5820,3 +5820,48 @@ fn rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy() {
     assert!(report.final_commit_failed && report.failure.as_deref() == Some(text.as_str()), "{report:?}");
     assert_eq!(lease, None, "no usable log stays: the drop gives the lease back");
 }
+
+/// #849 under the retry (M47): a busy finalize ends the first try, the next
+/// try finalizes the cell and commits, and then the close of the chunk store
+/// gives up (no progress after the commit, see
+/// [`busy_close_at_commit_made`]). The drop of the front then decides the
+/// lease (a close that ended gives it back in any case). The final commit is
+/// made, so the drop must give the lease back: the keep of a busy try must
+/// not stay after the try. A new mount reads the bytes with nothing to
+/// replay.
+#[test]
+fn rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let data = seeded(97, CHUNK);
+    let (_ino, fh) = create_logged(&fs, "kept.bin");
+    write_logged(&fs, fh, 0, &data);
+    // No release: the cell is live at the destroy.
+    let slot = busy_store(&m, &fs, 97);
+    let close_slot = busy_close_at_commit_made(&m, &fs);
+    let retries = fs.store_busy_retries();
+    let script = free_at_count(&m, &fs, &slot, 2 * FIRST_RETRY_BOUND, |b| b.slot_wait);
+    let committed = destroy_on(&m, &fs, 8 * REL03_STALL);
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    fs.test_set_pause_hook(None);
+    let (tries, closed, failure) = (fs.store_busy_retries() - retries, store_is_closed(&fs), fs.final_failure());
+    free_slot(&close_slot);
+    drop(fs);
+    let report = started.stop();
+    let lease = lease_of_the_branch(&m);
+    let (content, replayed) = read_back_replayed(&m, "kept.bin");
+    eprintln!(
+        "busy finalize, then a close give-up: committed={committed} busy_tries={tries} closed={closed} failure={failure:?}; report={report:?}; lease={lease:?}; next mount: {} replayed={replayed:?}",
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(committed && tries >= 2, "a busy finalize, then a commit, then busy closes ({tries} busy tries): the test did not run the case");
+    assert!(!closed, "the close gave up: the writer stays for the drop");
+    assert_eq!(failure, None, "{failure:?}");
+    assert!(!report.final_commit_failed, "{report:?}");
+    assert_eq!(lease, None, "the final commit is made: the drop must give the lease back (the keep of a busy try must not stay)");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "a new mount reads the bytes: {:?}", content.as_ref().map(Vec::len));
+    assert!(replayed.is_empty(), "nothing to replay after the final commit: {replayed:?}");
+}

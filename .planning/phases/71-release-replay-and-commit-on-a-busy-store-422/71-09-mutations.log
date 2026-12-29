@@ -1,0 +1,246 @@
+# 71-09 mutations (rule 2 of 71-01-PLAN.md). Each block: the break, the output of the named test, the revert check, the result.
+
+# break: M16 crates/slicefs/src/filesystem.rs: the final-commit retry reads the stop flag (heed_stop: true)
+# HEAD 77dca1ac617572e95894a354a11a84b6f6025795 + the mutation (uncommitted)
+# run: cargo test -p slicefs --lib patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bf37-301b-7c35-8170-780b1e9d4beb
+test patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress ... FAILED
+failures:
+---- patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress stdout ----
+01a2bf37-3012-7d5f-9c1f-652b2a73d153 base
+[00:33:14.809][FUSE] destroy: ENTRY
+[00:33:14.822][FUSE] final commit: the chunk store stayed busy for 2.0 s (0 new tries); it gives up (Stopped) with the last error
+[00:33:14.822][FUSE] destroy: the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+[00:33:14.822][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:33:14.822][FUSE] destroy: pools: compress hits=27 misses=2 returns=29 dropped=0 held=2 decompress hits=17 misses=1 returns=18 dropped=0 held=1 buffers hits=44 misses=2 returns=46 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:33:14.822][FUSE] destroy: EXIT — commit_ok=false
+branch <host> was held by writer 646140e1ac4fcb2ade5745da4c8c43e7, a process of this kernel that ended (same boot, same journal lock); taking it at once
+final unit with progress: committed=false took=3s slot_waits=1 busy_tries=0 stop=true failure=Some("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires"); report=StopReport { temp: None, final_comm
+thread 'patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress' (125615648) panicked at crates/slicefs/src/patient_wait_tests.rs:5529:5:
+the final commit failed after 3s (1 slot waits): a busy final commit must be tried again after the stop flag while the store makes progress
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 924 filtered out; finished in 0.10s
+error: test failed, to rerun pass `-p slicefs --lib`
+# revert: git diff --quiet -- crates/slicefs/src/filesystem.rs exit=0
+RESULT M16: red
+
+# break: M28 crates/slicefs/src/filesystem.rs: the final unit runs the commit also when a finalize gave a busy error (the busy cell is skipped, the try goes on to the commit)
+# HEAD 77dca1ac617572e95894a354a11a84b6f6025795 + the mutation (uncommitted)
+# run: cargo test -p slicefs --lib patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bf39-24f9-7635-8d9e-c89c3a9e3c91
+test patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 924 filtered out; finished in 0.10s
+# revert: git diff --quiet -- crates/slicefs/src/filesystem.rs exit=0
+RESULT M28: green (not killed, rc=0)
+
+# note: the M28 run above used the earlier rig of the busy-cell test (the store free only in the retry pause). There the commit of the same try is busy too, so the mutation is equivalent in that rig. Commit 7d7db4ec frees the store at the end of the slot wait of the finalize; the run below is on that rig.
+
+# break: M28 crates/slicefs/src/filesystem.rs: the final unit runs the commit also when a finalize gave a busy error (the busy cell is skipped, the try goes on to the commit)
+# HEAD 7d7db4ec02680131612328f7fabf5960bad8b210 + the mutation (uncommitted)
+# run: cargo test -p slicefs --lib patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bf3f-3d2f-7ad2-a4d0-1c37f16d655f
+test patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together ... FAILED
+failures:
+---- patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together stdout ----
+01a2bf3f-3d26-772c-b98f-9d09a61c1e22 base
+[00:42:02.446][FUSE] destroy: ENTRY
+[00:42:02.458][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 2 s (the upload slots stay full)
+[00:42:02.462][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:42:02.462][FUSE] destroy: pools: compress hits=26 misses=2 returns=28 dropped=0 held=2 decompress hits=19 misses=1 returns=20 dropped=0 held=1 buffers hits=49 misses=2 returns=51 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:42:02.462][FUSE] destroy: EXIT — commit_ok=true
+final unit with a busy cell: committed=true slot_waits=1 busy_tries=0 open_writes=true failure=None; report=StopReport { temp: None, final_commit_failed: false, failure: None }; lease=None; next mount: read open.bin: errno 5 replayed=[]
+thread 'patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together' (125725962) panicked at crates/slicefs/src/patient_wait_tests.rs:5673:5:
+the final unit made no busy try
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 924 filtered out; finished in 0.09s
+error: test failed, to rerun pass `-p slicefs --lib`
+# revert: git diff --quiet -- crates/slicefs/src/filesystem.rs exit=0
+RESULT M28: red
+
+# break: M36 crates/slicefs/src/filesystem.rs: at a give-up of the retry, shutdown makes the final commit anyway (one more meta.commit() after GaveUp)
+# HEAD 7d7db4ec02680131612328f7fabf5960bad8b210 + the mutation (uncommitted)
+# run: cargo test -p slicefs --lib patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bf40-c3e7-7100-9532-3b6469c4db6c
+test patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log ... FAILED
+failures:
+---- patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log stdout ----
+01a2bf40-c3dd-7c21-a41f-3edaf94c8b94 base
+[00:43:42.470][FUSE] destroy: ENTRY
+[00:43:42.477][FUSE] final commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[00:43:42.514][FUSE] final commit: the chunk store stayed busy for 8.3 s (3 new tries); it gives up (Stalled) with the last error
+[00:43:42.519][FUSE] destroy: the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+[00:43:42.519][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:43:42.519][FUSE] destroy: pools: compress hits=34 misses=2 returns=36 dropped=0 held=2 decompress hits=19 misses=1 returns=20 dropped=0 held=1 buffers hits=50 misses=2 returns=52 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:43:42.519][FUSE] destroy: EXIT — commit_ok=false
+branch <host> was held by writer d9ef182f68456f30b4bf8ca3fbfd7fe8, a process of this kernel that ended (same boot, same journal lock); taking it at once
+final unit with no progress: committed=false took=9s slot_waits=4 busy=true head_moved=true failure=Some("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires"); report=StopReport { temp: None, fina
+thread 'patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log' (125755837) panicked at crates/slicefs/src/patient_wait_tests.rs:5624:5:
+no final commit after a give-up: the head moved
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 924 filtered out; finished in 0.12s
+error: test failed, to rerun pass `-p slicefs --lib`
+# revert: git diff --quiet -- crates/slicefs/src/filesystem.rs exit=0
+RESULT M36: red
+
+# break: M37 crates/slicefs/src/filesystem.rs: the busy kind of the final-failure record is never set (busy: false at the give-up)
+# HEAD 7d7db4ec02680131612328f7fabf5960bad8b210 + the mutation (uncommitted)
+# run: cargo test -p slicefs --lib patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bf42-04a0-7cad-ae48-a8b863a3a530
+test patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log ... FAILED
+failures:
+---- patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log stdout ----
+01a2bf42-0497-7305-9d5d-9617c1ba7cb7 base
+[00:45:04.573][FUSE] destroy: ENTRY
+[00:45:04.586][FUSE] final commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[00:45:04.617][FUSE] final commit: the chunk store stayed busy for 8.3 s (3 new tries); it gives up (Stalled) with the last error
+[00:45:04.617][FUSE] destroy: the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+[00:45:04.617][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:45:04.617][FUSE] destroy: pools: compress hits=29 misses=2 returns=31 dropped=0 held=2 decompress hits=17 misses=1 returns=18 dropped=0 held=1 buffers hits=44 misses=2 returns=46 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:45:04.617][FUSE] destroy: EXIT — commit_ok=false
+branch <host> was held by writer f55e6c3308c9561e41a295c71ecfd80d, a process of this kernel that ended (same boot, same journal lock); taking it at once
+final unit with no progress: committed=false took=9s slot_waits=4 busy=false head_moved=false failure=Some("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires"); report=StopReport { temp: None, fi
+thread 'patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log' (125779538) panicked at crates/slicefs/src/patient_wait_tests.rs:5615:5:
+the record of the final failure must be busy after a give-up on a busy store: Some("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 924 filtered out; finished in 0.12s
+error: test failed, to rerun pass `-p slicefs --lib`
+# revert: git diff --quiet -- crates/slicefs/src/filesystem.rs exit=0
+RESULT M37: red
+
+# break: M38 crates/slicefs/src/filesystem.rs: a close that gives up after the final commit is made sets final_commit_ok to false again (the give-up try ends Lost)
+# HEAD 7d7db4ec02680131612328f7fabf5960bad8b210 + the mutation (uncommitted)
+# run: cargo test -p slicefs --lib patient_wait_tests::rel03_a_busy_close_after_the_final_commit_keeps_final_commit_ok
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bf43-8596-7c71-b8a5-b070a3c2f922
+test patient_wait_tests::rel03_a_busy_close_after_the_final_commit_keeps_final_commit_ok ... FAILED
+failures:
+---- patient_wait_tests::rel03_a_busy_close_after_the_final_commit_keeps_final_commit_ok stdout ----
+01a2bf43-858a-75b9-8f52-722d494db92f base
+[00:46:43.108][FUSE] destroy: ENTRY
+[00:46:43.138][FUSE] final commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[00:46:43.162][FUSE] final commit: the chunk store stayed busy for 10.8 s (4 new tries); it gives up (Stalled) with the last error
+[00:46:43.162][FUSE] destroy: the close of the chunk store did not end: the store made no progress for 7 s; the final commit is made
+[00:46:43.162][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:46:43.162][FUSE] destroy: pools: compress hits=31 misses=2 returns=33 dropped=0 held=2 decompress hits=19 misses=1 returns=20 dropped=0 held=1 buffers hits=50 misses=2 returns=52 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:46:43.162][FUSE] destroy: EXIT — commit_ok=false
+busy close with no progress: committed=false took=11s busy=false head_moved=true failure=None; report=StopReport { temp: None, final_commit_failed: true, failure: None }; next mount: 65536 bytes, equal=true replayed=[]
+thread 'patient_wait_tests::rel03_a_busy_close_after_the_final_commit_keeps_final_commit_ok' (125806804) panicked at crates/slicefs/src/patient_wait_tests.rs:5784:5:
+the final commit is made: a close that gives up after it must keep final_commit_ok
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::rel03_a_busy_close_after_the_final_commit_keeps_final_commit_ok
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 924 filtered out; finished in 0.11s
+error: test failed, to rerun pass `-p slicefs --lib`
+# revert: git diff --quiet -- crates/slicefs/src/filesystem.rs exit=0
+RESULT M38: red
+
+# break: M47 crates/slicefs/src/filesystem.rs: the start of a try no longer resets the keep of the lease (keep_lease_at_drop(false) only at the start of the final unit in shutdown), and a busy finalize runs the keep of the per-WAL branch before it returns busy
+# HEAD 7d7db4ec02680131612328f7fabf5960bad8b210 + the mutation (uncommitted)
+# run: cargo test -p slicefs --lib patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bf44-be3f-7531-9b02-29177ab8418f
+test patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 924 filtered out; finished in 0.10s
+# revert: git diff --quiet -- crates/slicefs/src/filesystem.rs exit=0
+RESULT M47: green (not killed, rc=0)
+
+# note: the M47 run above names the busy-cell test of the plan. It stays green: a close that ends gives the lease back in any case (ChunkStore::close), so the keep matters only at a drop with no close. The mutation is equivalent there. The killing form below adds rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up (a busy finalize, a commit, then a close that gives up, then the drop).
+
+# break: M47 crates/slicefs/src/filesystem.rs: the start of a try no longer resets the keep of the lease (keep_lease_at_drop(false) only at the start of the final unit in shutdown), and a busy finalize runs the keep of the per-WAL branch before it returns busy
+# HEAD 7d7db4ec02680131612328f7fabf5960bad8b210 + the mutation (uncommitted)
+# run: cargo test -p slicefs --lib patient_wait_tests::rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bf47-a82e-744b-a369-ca4686a56453
+test patient_wait_tests::rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up ... FAILED
+failures:
+---- patient_wait_tests::rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up stdout ----
+01a2bf47-a824-7ef0-a951-40ef84f26bed base
+[00:51:14.132][FUSE] destroy: ENTRY
+[00:51:14.145][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 2 s (the upload slots stay full)
+[00:51:14.145][FUSE] final commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[00:51:14.227][FUSE] final commit: the chunk store stayed busy for 11.1 s (5 new tries); it gives up (Stalled) with the last error
+[00:51:14.227][FUSE] destroy: the close of the chunk store did not end: the store made no progress for 7 s; the final commit is made
+[00:51:14.227][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:51:14.227][FUSE] destroy: pools: compress hits=45 misses=2 returns=47 dropped=0 held=2 decompress hits=19 misses=1 returns=20 dropped=0 held=1 buffers hits=50 misses=2 returns=52 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:51:14.227][FUSE] destroy: EXIT — commit_ok=true
+branch <host> was held by writer 696d42b9f054aac34e15ce3a6eb7fa5c, a process of this kernel that ended (same boot, same journal lock); taking it at once
+busy finalize, then a close give-up: committed=true busy_tries=5 closed=false failure=None; report=StopReport { temp: None, final_commit_failed: false, failure: None }; lease=Some("WriterId(140136253285619127546574258371038804572)"); next mount: 65536 bytes, equal=true replayed=[]
+thread 'patient_wait_tests::rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up' (125863590) panicked at crates/slicefs/src/patient_wait_tests.rs:5864:5:
+assertion `left == right` failed: the final commit is made: the drop must give the lease back (the keep of a busy try must not stay)
+  left: Some("WriterId(140136253285619127546574258371038804572)")
+ right: None
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 925 filtered out; finished in 0.18s
+error: test failed, to rerun pass `-p slicefs --lib`
+# revert: git diff --quiet -- crates/slicefs/src/filesystem.rs exit=0
+RESULT M47: red
+
+# break: X-heed-shutdown-retry crates/slicefs/src/handlers.rs: retry_busy_with ignores heed_shutdown: false (a shut-down file system always ends the retry)
+# HEAD 7d7db4ec02680131612328f7fabf5960bad8b210 + the mutation (uncommitted)
+# run: cargo test -p slicefs --lib handlers::tests::retry_busy_with_heed_shutdown_false_goes_on_after_a_shut_down
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+test handlers::tests::retry_busy_with_heed_shutdown_false_goes_on_after_a_shut_down ... FAILED
+failures:
+---- handlers::tests::retry_busy_with_heed_shutdown_false_goes_on_after_a_shut_down stdout ----
+[00:52:51.027][FUSE] final commit: the chunk store stayed busy for 0.0 s (0 new tries); it gives up (ShutDown) with the last error
+thread 'handlers::tests::retry_busy_with_heed_shutdown_false_goes_on_after_a_shut_down' (125881877) panicked at crates/slicefs/src/handlers.rs:1500:9:
+a retry that does not read the shut-down flag goes on: GaveUp { last: Error(5), why: ShutDown, waited: 0ns }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    handlers::tests::retry_busy_with_heed_shutdown_false_goes_on_after_a_shut_down
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 925 filtered out; finished in 0.41s
+error: test failed, to rerun pass `-p slicefs --lib`
+# revert: git diff --quiet -- crates/slicefs/src/handlers.rs exit=0
+RESULT X-heed-shutdown-retry: red
+
+# break: X-heed-shutdown-site crates/slicefs/src/filesystem.rs: the final-commit retry ends at the shut-down flag (heed_shutdown: true at the call site; shutdown sets the flag first)
+# HEAD 7d7db4ec02680131612328f7fabf5960bad8b210 + the mutation (uncommitted)
+# run: cargo test -p slicefs --lib patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bf4a-b851-70e8-be04-c0ea97afc488
+test patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress ... FAILED
+failures:
+---- patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress stdout ----
+01a2bf4a-b846-7879-857c-149b7a0dcd6e base
+[00:54:34.865][FUSE] destroy: ENTRY
+[00:54:34.878][FUSE] final commit: the chunk store stayed busy for 2.0 s (0 new tries); it gives up (ShutDown) with the last error
+[00:54:34.878][FUSE] destroy: the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+[00:54:34.878][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:54:34.878][FUSE] destroy: pools: compress hits=28 misses=1 returns=29 dropped=0 held=1 decompress hits=17 misses=1 returns=18 dropped=0 held=1 buffers hits=44 misses=2 returns=46 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:54:34.878][FUSE] destroy: EXIT — commit_ok=false
+branch <host> was held by writer b16f8246a9101980f587185f2a0fe05e, a process of this kernel that ended (same boot, same journal lock); taking it at once
+final unit with progress: committed=false took=3s slot_waits=1 busy_tries=0 stop=true failure=Some("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires"); report=StopReport { temp: None, final_comm
+thread 'patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress' (125899614) panicked at crates/slicefs/src/patient_wait_tests.rs:5529:5:
+the final commit failed after 3s (1 slot waits): a busy final commit must be tried again after the stop flag while the store makes progress
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 925 filtered out; finished in 0.13s
+error: test failed, to rerun pass `-p slicefs --lib`
+# revert: git diff --quiet -- crates/slicefs/src/filesystem.rs exit=0
+RESULT X-heed-shutdown-site: red
