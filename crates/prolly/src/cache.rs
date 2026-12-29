@@ -15,7 +15,7 @@
 use crate::node::Node;
 use chunk_store::sync::{Mutex, Rank};
 use chunk_store::{ChunkStore, ObjectId};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Fixed cost of a cached node, and the cost of each of its entries.
@@ -34,21 +34,115 @@ pub(crate) struct Cached {
     pub max_entry: usize,
 }
 
+const NIL: usize = usize::MAX;
+
 struct Slot {
-    cached: Cached,
-    tick: u64,
+    id: ObjectId,
+    cached: Option<Cached>,
     charge: usize,
+    prev: usize,
+    /// Next in recency order, or the next free slot when vacant.
+    next: usize,
 }
 
-#[derive(Default)]
 struct Inner {
-    map: HashMap<ObjectId, Slot>,
-    /// Use tick to node, oldest first.
-    lru: BTreeMap<u64, ObjectId>,
-    tick: u64,
+    map: HashMap<ObjectId, usize>,
+    slots: Vec<Slot>,
+    free: usize,
+    /// Least and most recently used, respectively.
+    head: usize,
+    tail: usize,
     bytes: usize,
     hits: u64,
     misses: u64,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            slots: Vec::new(),
+            free: NIL,
+            head: NIL,
+            tail: NIL,
+            bytes: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+}
+
+impl Inner {
+    fn unlink(&mut self, i: usize) {
+        let (prev, next) = (self.slots[i].prev, self.slots[i].next);
+        if prev == NIL {
+            self.head = next;
+        } else {
+            self.slots[prev].next = next;
+        }
+        if next == NIL {
+            self.tail = prev;
+        } else {
+            self.slots[next].prev = prev;
+        }
+    }
+
+    fn push_back(&mut self, i: usize) {
+        self.slots[i].prev = self.tail;
+        self.slots[i].next = NIL;
+        if self.tail == NIL {
+            self.head = i;
+        } else {
+            self.slots[self.tail].next = i;
+        }
+        self.tail = i;
+    }
+
+    fn touch(&mut self, i: usize) {
+        if self.tail != i {
+            self.unlink(i);
+            self.push_back(i);
+        }
+    }
+
+    fn evict_head(&mut self) {
+        let i = self.head;
+        self.unlink(i);
+        let slot = &mut self.slots[i];
+        let removed = self.map.remove(&slot.id);
+        debug_assert_eq!(removed, Some(i));
+        self.bytes -= slot.charge;
+        slot.cached = None;
+        slot.charge = 0;
+        slot.prev = NIL;
+        slot.next = self.free;
+        self.free = i;
+    }
+
+    fn insert(&mut self, id: ObjectId, cached: Cached, charge: usize) {
+        let slot = Slot { id, cached: Some(cached), charge, prev: NIL, next: NIL };
+        let i = if self.free == NIL {
+            self.slots.push(slot);
+            self.slots.len() - 1
+        } else {
+            let i = self.free;
+            self.free = self.slots[i].next;
+            self.slots[i] = slot;
+            i
+        };
+        self.map.insert(id, i);
+        self.bytes += charge;
+        self.push_back(i);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.slots = Vec::new();
+        self.head = NIL;
+        self.tail = NIL;
+        self.free = NIL;
+        self.bytes = 0;
+    }
 }
 
 /// Counts and size of a `NodeCache`.
@@ -90,30 +184,20 @@ impl NodeCache {
     /// Drops every node (the counts stay).
     pub fn clear(&self) {
         let mut g = self.inner.lock();
-        g.map.clear();
-        g.lru.clear();
-        g.bytes = 0;
+        g.clear();
     }
 
     /// The node `id`, if held; counts a hit or a miss.
     pub(crate) fn get(&self, id: &ObjectId) -> Option<Cached> {
         let mut g = self.inner.lock();
-        let g = &mut *g;
-        g.tick += 1;
-        let tick = g.tick;
-        match g.map.get_mut(id) {
-            Some(slot) => {
-                g.lru.remove(&slot.tick);
-                slot.tick = tick;
-                g.lru.insert(tick, *id);
-                let c = slot.cached.clone();
-                g.hits += 1;
-                Some(c)
-            }
-            None => {
-                g.misses += 1;
-                None
-            }
+        if let Some(&i) = g.map.get(id) {
+            g.touch(i);
+            let c = g.slots[i].cached.as_ref().expect("a used slot holds a node").clone();
+            g.hits += 1;
+            Some(c)
+        } else {
+            g.misses += 1;
+            None
         }
     }
 
@@ -125,24 +209,14 @@ impl NodeCache {
             return;
         }
         let mut g = self.inner.lock();
-        let g = &mut *g;
-        g.tick += 1;
-        let tick = g.tick;
-        if let Some(slot) = g.map.get_mut(&id) {
-            g.lru.remove(&slot.tick);
-            slot.tick = tick;
-            g.lru.insert(tick, id);
+        if let Some(&i) = g.map.get(&id) {
+            g.touch(i);
             return;
         }
-        while g.bytes + charge > self.cap {
-            let Some((_, old)) = g.lru.pop_first() else { break };
-            if let Some(slot) = g.map.remove(&old) {
-                g.bytes -= slot.charge;
-            }
+        while charge > self.cap - g.bytes {
+            g.evict_head();
         }
-        g.bytes += charge;
-        g.lru.insert(tick, id);
-        g.map.insert(id, Slot { cached, tick, charge });
+        g.insert(id, cached, charge);
     }
 }
 
@@ -355,4 +429,143 @@ mod tests {
         assert!(matches!(got, Err(crate::Error::Corrupt(_))), "{got:?}");
         assert_eq!(cache.stats().entries, before + 1, "only the root of `wrong` (it decoded) was kept");
     }
+
+    fn cache_id(n: u8) -> ObjectId {
+        let mut id = [0; chunk_store::ID_LEN];
+        id[0] = 0x12;
+        id[1] = n;
+        ObjectId(id)
+    }
+
+    fn cached_node(bytes: usize) -> Cached {
+        Cached { node: Arc::new(Node::Leaf(Vec::new())), bytes, max_key: 0, max_entry: 0 }
+    }
+
+    fn assert_inner(g: &Inner, expected: &std::collections::VecDeque<(ObjectId, usize)>) {
+        let mut seen = vec![false; g.slots.len()];
+        let mut i = g.head;
+        let mut prev = NIL;
+        let mut bytes = 0;
+        for &(id, charge) in expected {
+            assert_ne!(i, NIL);
+            assert!(!seen[i]);
+            seen[i] = true;
+            let slot = &g.slots[i];
+            assert_eq!((slot.id, slot.charge, slot.prev), (id, charge, prev));
+            assert!(slot.cached.is_some());
+            assert_eq!(g.map.get(&id), Some(&i));
+            bytes += charge;
+            prev = i;
+            i = slot.next;
+        }
+        assert_eq!((prev, i, bytes, g.map.len()), (g.tail, NIL, g.bytes, expected.len()));
+        i = g.free;
+        while i != NIL {
+            assert!(!seen[i]);
+            seen[i] = true;
+            assert!(g.slots[i].cached.is_none());
+            assert_eq!(g.slots[i].prev, NIL);
+            i = g.slots[i].next;
+        }
+        assert!(seen.into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn intrusive_cache_matches_reference_lru() {
+        use std::collections::VecDeque;
+        let cap = 8 * NODE_OVERHEAD;
+        let c = NodeCache::new(cap);
+        let mut expected: VecDeque<(ObjectId, usize)> = VecDeque::new();
+        let mut rng = 0x1234_5678_9abc_def1u64;
+        let (mut hits, mut misses) = (0, 0);
+        for _ in 0..10_000 {
+            let r = xorshift(&mut rng);
+            let id = cache_id((r % 23) as u8);
+            let pos = expected.iter().position(|(k, _)| *k == id);
+            match (r >> 8) % 8 {
+                0 => {
+                    c.clear();
+                    expected.clear();
+                }
+                1..=4 => {
+                    let got = c.get(&id);
+                    if let Some(i) = pos {
+                        let item = expected.remove(i).unwrap();
+                        assert_eq!(got.unwrap().bytes + NODE_OVERHEAD, item.1);
+                        expected.push_back(item);
+                        hits += 1;
+                    } else {
+                        assert!(got.is_none());
+                        misses += 1;
+                    }
+                }
+                _ => {
+                    let bytes = ((r >> 16) % (cap as u64 + 1)) as usize;
+                    let charge = bytes + NODE_OVERHEAD;
+                    c.insert(id, cached_node(bytes));
+                    if charge <= cap {
+                        if let Some(i) = pos {
+                            let item = expected.remove(i).unwrap();
+                            expected.push_back(item);
+                        } else {
+                            while expected.iter().map(|(_, n)| n).sum::<usize>() + charge > cap {
+                                expected.pop_front().unwrap();
+                            }
+                            expected.push_back((id, charge));
+                        }
+                    }
+                }
+            }
+            let g = c.inner.lock();
+            assert_inner(&g, &expected);
+            assert_eq!((g.hits, g.misses), (hits, misses));
+            assert!(g.slots.len() <= cap / NODE_OVERHEAD);
+        }
+    }
+
+    #[test]
+    fn eviction_does_not_invalidate_readers() {
+        let c = NodeCache::new(NODE_OVERHEAD + 32);
+        let first = cached_node(32);
+        let reader = first.node.clone();
+        c.insert(cache_id(1), first);
+        let hit = c.get(&cache_id(1)).unwrap();
+        c.insert(cache_id(2), cached_node(32));
+        assert!(c.get(&cache_id(1)).is_none());
+        assert!(Arc::ptr_eq(&reader, &hit.node));
+        assert_eq!(Arc::strong_count(&reader), 2);
+        c.clear();
+        assert!(Arc::ptr_eq(&reader, &hit.node));
+    }
+
+    #[test]
+    fn concurrent_cache_hits_and_evictions_keep_links_consistent() {
+        let cap = 16 * (NODE_OVERHEAD + 32);
+        let c = NodeCache::new(cap);
+        std::thread::scope(|scope| {
+            for thread in 0..4u8 {
+                let c = &c;
+                scope.spawn(move || {
+                    for step in 0..2_000u32 {
+                        let id = cache_id(((step * 7 + u32::from(thread)) % 29) as u8);
+                        if c.get(&id).is_none() {
+                            c.insert(id, cached_node(32));
+                        }
+                        assert!(c.stats().bytes <= cap);
+                    }
+                });
+            }
+        });
+        let g = c.inner.lock();
+        let mut order = std::collections::VecDeque::new();
+        let mut i = g.head;
+        while i != NIL {
+            let slot = &g.slots[i];
+            order.push_back((slot.id, slot.charge));
+            assert!(order.len() <= g.map.len());
+            i = slot.next;
+        }
+        assert_inner(&g, &order);
+    }
+
 }
