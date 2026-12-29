@@ -6556,10 +6556,8 @@ mod tests {
             (n, 1e-6)
         } else if let Some(n) = s.strip_suffix("ms") {
             (n, 1e-3)
-        } else if let Some(n) = s.strip_suffix('s') {
-            (n, 1.0)
         } else {
-            return None;
+            (s.strip_suffix('s')?, 1.0)
         };
         num.parse::<f64>().ok().map(|v| Duration::from_secs_f64(v * scale))
     }

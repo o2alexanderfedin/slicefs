@@ -184,3 +184,166 @@ exit=101
 # reverted: git diff --quiet -- crates/slicefs/src/roots.rs exits 0
 RESULT X-keep-text: red
 
+
+# Round 2 at HEAD 82824db4df67aa2996faad8b45229095bf04c8d3: the two socket tests (the killers of M23) changed (the clock moves only while the request thread waits on it), so M17, M23, M27, M40 and M41 ran again on the new commit.
+# break: M17 crates/slicefs/src/lib.rs: is_busy_error (the walk that exit_code uses) does not look for MetaError::Busy, only for the chunk-store busy error
+# run: cargo test -p slicefs-cli --lib cmd::tests::exit_code_of_meta_error_busy_is_75
+running 1 test
+test cmd::tests::exit_code_of_meta_error_busy_is_75 ... FAILED
+failures:
+---- cmd::tests::exit_code_of_meta_error_busy_is_75 stdout ----
+thread 'cmd::tests::exit_code_of_meta_error_busy_is_75' (130398706) panicked at crates/slicefs-cli/src/cmd/mod.rs:85:9:
+assertion `left == right` failed
+  left: 1
+ right: 75
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    cmd::tests::exit_code_of_meta_error_busy_is_75
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 90 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+exit=101
+# reverted: git diff --quiet -- crates/slicefs/src/lib.rs exits 0
+RESULT M17: red
+
+# break: M23 crates/slicefs/src/ctl.rs: the server writes Outcome::Error for a busy failure (Failed::outcome never gives Outcome::Busy)
+# run: cargo test -p slicefs --lib mount::tests::root_commit_on_a_busy_mount_gives_a_typed_busy_reply
+running 1 test
+01a2c072-8caf-74bb-bb4d-6ab4d34148f7
+test mount::tests::root_commit_on_a_busy_mount_gives_a_typed_busy_reply ... FAILED
+failures:
+---- mount::tests::root_commit_on_a_busy_mount_gives_a_typed_busy_reply stdout ----
+01a2c072-8ca4-759d-92c5-2a8e63839fc3 base
+[06:17:42.550][FUSE] commit: the chunk store stayed busy for 7.0 s (0 new tries); it gives up (Stalled) with the last error
+thread 'mount::tests::root_commit_on_a_busy_mount_gives_a_typed_busy_reply' (130424033) panicked at crates/slicefs/src/mount.rs:6675:9:
+the error of the client has no MetaError::Busy in its chain (exit code 75 needs it): commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    mount::tests::root_commit_on_a_busy_mount_gives_a_typed_busy_reply
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 933 filtered out; finished in 0.47s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+# run: cargo test -p slicefs-cli --test busy_exit_codes -- --nocapture
+running 1 test
+01a2c073-7e30-71b4-a342-421b8bf5006a base
+01a2c073-7ee1-7b0d-9578-bcebe1e219ad
+[06:18:47.368][FUSE] commit: the chunk store stayed busy for 7.0 s (0 new tries); it gives up (Stalled) with the last error
+root commit on a busy mount: exit Some(1) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+thread 'root_commit_on_a_busy_mount_exits_75' (130437087) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:343:5:
+assertion `left == right` failed: the process must exit 75 (EX_TEMPFAIL) for a busy give-up; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+  left: Some(1)
+ right: Some(75)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test root_commit_on_a_busy_mount_exits_75 ... FAILED
+failures:
+failures:
+    root_commit_on_a_busy_mount_exits_75
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.68s
+error: test failed, to rerun pass `-p slicefs-cli --test busy_exit_codes`
+exit=101
+# reverted: git diff --quiet -- crates/slicefs/src/ctl.rs exits 0
+RESULT M23: red
+
+# break: M27 crates/slicefs/src/mount.rs: recover_pending turns the error of the replay into text again (format!(..).into())
+# run: cargo test -p slicefs --lib mount::tests::recover_pending_gives_a_typed_busy_error_when_the_replay_gives_up
+running 1 test
+01a2c075-3285-716f-9569-e7a41e0efe08
+01a2c075-328c-7097-9391-38cba0d419d6
+01a2c075-3293-7a90-8521-da779bc11b45
+test mount::tests::recover_pending_gives_a_typed_busy_error_when_the_replay_gives_up ... FAILED
+failures:
+---- mount::tests::recover_pending_gives_a_typed_busy_error_when_the_replay_gives_up stdout ----
+01a2c075-3270-7b2d-9fac-4acb5b859ca7 base
+[06:20:36.123][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[06:20:36.123][FUSE] replay release: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[06:20:36.130][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[06:20:36.138][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[06:20:36.146][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[06:20:36.153][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[06:20:36.160][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[06:20:36.168][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[06:20:36.176][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[06:20:36.185][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[06:20:36.192][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[06:20:36.194][FUSE] replay release: the chunk store stayed busy for 7.0 s (10 new tries); it gives up (Stalled) with the last error
+branch b was held by writer 504c25b5503ac30f3a1f360767118a32, a process of this kernel that ended (same boot, same journal lock); taking it at once
+Replayed 2 request(s) from the write log of the branch b (0 skipped).
+Compression of new data: zstd default level (the engine has no setting for none).
+[06:20:36.336][FUSE] destroy: ENTRY
+[06:20:36.364][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[06:20:36.364][FUSE] destroy: pools: compress hits=44 misses=2 returns=46 dropped=0 held=2 decompress hits=36 misses=1 returns=37 dropped=0 held=1 buffers hits=101 misses=2 returns=103 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[06:20:36.364][FUSE] destroy: EXIT — commit_ok=true
+typed replay give-up: Err("write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the store made no progress for 7s; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") (Typed { busy: false, meta_busy: None }) after 7s; slot waits 10; pending Ok(2); lease Some("WriterId(106733619038324506551322373283675998770)"); rig None
+thread 'mount::tests::recover_pending_gives_a_typed_busy_error_when_the_replay_gives_up' (130458259) panicked at crates/slicefs/src/mount.rs:6716:9:
+the error of the replay give-up has no busy error in its chain (exit code 75 needs it): write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the store made no progress for 7s; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    mount::tests::recover_pending_gives_a_typed_busy_error_when_the_replay_gives_up
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 933 filtered out; finished in 0.57s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+# reverted: git diff --quiet -- crates/slicefs/src/mount.rs exits 0
+RESULT M27: red
+
+# break: M40 crates/slicefs/src/oplog.rs: a Stopped give-up of the replay attaches a busy source (MetaError::busy for GiveUp::Stopped too)
+# run: cargo test -p slicefs --lib -- mount::tests::recover_pending_after_a_stop_gives_no_busy_type oplog::tests::only_a_give_up_at_the_stall_is_a_busy_replay_error
+running 2 tests
+test oplog::tests::only_a_give_up_at_the_stall_is_a_busy_replay_error ... FAILED
+01a2c076-ee1d-73ca-bd8c-68628da212c9
+01a2c076-ee25-7792-b993-3d5337ea3cb9
+01a2c076-ee2c-76fc-8249-30876ae9a2fa
+test mount::tests::recover_pending_after_a_stop_gives_no_busy_type ... FAILED
+failures:
+---- oplog::tests::only_a_give_up_at_the_stall_is_a_busy_replay_error stdout ----
+thread 'oplog::tests::only_a_give_up_at_the_stall_is_a_busy_replay_error' (130490117) panicked at crates/slicefs/src/oplog.rs:1053:13:
+Some(Stopped) is not busy: ReplayError { text: "step: errno 5; the replay was stopped; the write log replays at the next mount", busy: Some(Busy { stall: Some(7s), source: None }) }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- mount::tests::recover_pending_after_a_stop_gives_no_busy_type stdout ----
+01a2c076-ee0a-71c0-a8d7-cb8c9254e3f0 base
+[06:22:29.772][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[06:22:29.772][FUSE] replay release: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[06:22:29.779][FUSE] replay release: the chunk store stayed busy for 0.1 s (1 new tries); it gives up (Stopped) with the last error
+replay with a stop: Err("write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the replay was stopped; the write log replays at the next mount; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") (Typed { busy: true, meta_busy: Some(Some(60s)) }); pending Ok(2); rig None
+thread 'mount::tests::recover_pending_after_a_stop_gives_no_busy_type' (130490116) panicked at crates/slicefs/src/mount.rs:6800:9:
+assertion `left == right` failed: a stop is not busy: no busy error in the chain of write log replay failed: the release of inode 3 at the end of the write log did not replay: errno 5; the replay was stopped; the write log replays at the next mount; the write log stays as it was, and the next mount replays it again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+  left: Typed { busy: true, meta_busy: Some(Some(60s)) }
+ right: Typed { busy: false, meta_busy: None }
+failures:
+    mount::tests::recover_pending_after_a_stop_gives_no_busy_type
+    oplog::tests::only_a_give_up_at_the_stall_is_a_busy_replay_error
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 932 filtered out; finished in 0.89s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+# reverted: git diff --quiet -- crates/slicefs/src/oplog.rs exits 0
+RESULT M40: red
+
+# break: M41 crates/slicefs/src/mount.rs: the error of the commit after replay goes back to text (format!("commit after replay failed: {e}").into()); the replay error stays typed
+# run: cargo test -p slicefs --lib mount::tests::recover_pending_gives_a_typed_busy_error_when_the_commit_after_replay_gives_up
+running 1 test
+01a2c078-ae8f-7f92-8a4d-b7908ce105c6
+01a2c078-ae97-7571-a563-2a0b07a92cd9
+01a2c078-ae9e-7f9c-836b-fa9db5387bd8
+test mount::tests::recover_pending_gives_a_typed_busy_error_when_the_commit_after_replay_gives_up ... FAILED
+failures:
+---- mount::tests::recover_pending_gives_a_typed_busy_error_when_the_commit_after_replay_gives_up stdout ----
+01a2c078-ae7a-7880-bfb1-4e140fc26a7d base
+[06:24:24.493][FUSE] commit after replay: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[06:24:24.564][FUSE] commit after replay: the chunk store stayed busy for 7.0 s (10 new tries); it gives up (Stalled) with the last error
+branch b was held by writer adf8c5790ef37c4cfe0cb41ece7550d3, a process of this kernel that ended (same boot, same journal lock); taking it at once
+Replayed 1 request(s) from the write log of the branch b (0 skipped).
+Compression of new data: zstd default level (the engine has no setting for none).
+[06:24:24.708][FUSE] destroy: ENTRY
+[06:24:24.735][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[06:24:24.735][FUSE] destroy: pools: compress hits=39 misses=2 returns=41 dropped=0 held=2 decompress hits=32 misses=1 returns=33 dropped=0 held=1 buffers hits=90 misses=2 returns=92 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[06:24:24.735][FUSE] destroy: EXIT — commit_ok=true
+typed commit-after-replay give-up: Err("commit after replay failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") (Typed { busy: false, meta_busy: None }) after 7s; slot waits 10; pending Ok(1); lease Some("WriterId(231248138117633812974660366864760525011)"); rig None
+thread 'mount::tests::recover_pending_gives_a_typed_busy_error_when_the_commit_after_replay_gives_up' (130530950) panicked at crates/slicefs/src/mount.rs:6754:9:
+the error of the commit give-up has no busy error in its chain (exit code 75 needs it): commit after replay failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    mount::tests::recover_pending_gives_a_typed_busy_error_when_the_commit_after_replay_gives_up
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 933 filtered out; finished in 0.58s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+# reverted: git diff --quiet -- crates/slicefs/src/mount.rs exits 0
+RESULT M41: red
+
