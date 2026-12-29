@@ -326,3 +326,118 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out;
 error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`
 # revert: git diff --quiet -- crates/slicefs-cli/tests/stress_harness.rs exit=0
 RESULT M39: red
+
+# break: X-busy-kind-no-log crates/slicefs/src/filesystem.rs: the busy kind is set at every give-up, also when no usable log stays (FinalEnd::Lost)
+# HEAD 58650906d0598fab039fb93994228ecccf6a5b04 + the mutation (uncommitted)
+# run: cargo test -p slicefs --lib patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+01a2bf6a-5f1c-771f-86c0-37e1f0621252
+test patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy ... FAILED
+failures:
+---- patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy stdout ----
+01a2bf6a-5f13-766e-b24c-e7b4d0f339b9 base
+[01:29:09.178][FUSE] destroy: ENTRY
+[01:29:09.184][FUSE] final commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[01:29:09.204][FUSE] final commit: the chunk store stayed busy for 8.3 s (3 new tries); it gives up (Stalled) with the last error
+[01:29:09.204][FUSE] destroy: the final commit at the unmount failed (the store is busy: it made no progress for 2 s (no pack upload ended); try the call again); the changes since the last commit are lost: the mount keeps no write log of its requests (--wal-strategy no-wal)
+[01:29:09.204][FUSE] destroy: the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed (the store is busy: it made no progress for 2 s (no pack upload ended); try the call again); the changes since the last commit are lost: the mount keeps no write log of its requests (--wal-strategy no-wal)
+[01:29:09.204][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[01:29:09.204][FUSE] destroy: pools: compress hits=33 misses=2 returns=35 dropped=0 held=2 decompress hits=17 misses=1 returns=18 dropped=0 held=1 buffers hits=44 misses=2 returns=46 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[01:29:09.204][FUSE] destroy: EXIT — commit_ok=false
+final unit with no progress, no-wal: committed=false took=9s busy=true failure=Some("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed (the store is busy: it made no progress for 2 s (no pack upload ended); try the call again); the changes since the last commit are lost: the mount keeps no write log of its requests (--wal-strategy no-wal)"); report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed (the store i
+thread 'patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy' (126588126) panicked at crates/slicefs/src/patient_wait_tests.rs:5816:5:
+no usable log: the record is not busy (a new try cannot give the changes back)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 925 filtered out; finished in 0.10s
+error: test failed, to rerun pass `-p slicefs --lib`
+# revert: git diff --quiet -- crates/slicefs/src/filesystem.rs exit=0
+RESULT X-busy-kind-no-log: red
+
+# note: commit 349c534c changed the form of the clock driver (a flag of the commit loop in place of advance_until with is_finished, see the summary). M21 again on that form:
+
+# break: M21 crates/slicefs-cli/tests/stress_harness.rs: remove the clock driver of the final stage (the loop that moves the clock until the commit loop ended)
+# HEAD 349c534c115d2f7c5d7ab820f58b52640fd5f049 + the mutation (uncommitted)
+# run: cargo test -p slicefs-cli --test stress_harness sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free
+     Running tests/stress_harness.rs (target/debug/deps/stress_harness-cf6050ca6f57f5bc)
+running 1 test
+test sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free has been running for over 60 seconds
+test sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free ... FAILED
+failures:
+---- sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free stdout ----
+STRESS seed=1798509594450223000 mode=many-files threads=4 serialize=true ops_per_thread=40 secs=-
+[01:59:54.491][FUSE] write: fh=5 ino=11 switches to overlay (offset=24576 len=16384 expected=0 pending=32768 fresh=true overlap=true)
+[t=1798509594.495][rebase] ino=11 size=53248 free=8388608 cost_before=36928 taken=1/36864 rechunked=53248 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=0 splice_ms=4.0
+[01:59:54.498][FUSE] write: fh=10 ino=16 switches to overlay (offset=40960 len=16384 expected=0 pending=12288 fresh=true overlap=true)
+[t=1798509594.511][rebase] ino=16 size=61440 free=8388608 cost_before=20544 taken=1/20480 rechunked=28672 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:59:54.517][FUSE] write: fh=23 ino=20 switches to overlay (offset=36864 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[01:59:54.518][FUSE] write: fh=21 ino=17 switches to overlay (offset=16384 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1798509594.524][rebase] ino=17 size=65536 free=8388608 cost_before=12352 taken=1/12288 rechunked=65536 base_read=53248 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:59:54.529][FUSE] write: fh=27 ino=25 switches to overlay (offset=49152 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[01:59:54.532][FUSE] write: fh=26 ino=26 switches to overlay (offset=20480 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1798509594.540][commit-cut] begin_ms=0 relog_bytes=122880 relog_ms=0
+[t=1798509594.550][commit-cut] finish_ms=0 commit=1e8cf094992ff78a799e946af4f54064c4b78cddcffe74df760e13673edf730330 parent=1e1dc1987d0937b1f22882b31c943ab691db5800a28fe0614d2bb5b4ab7112972c
+[t=1798509594.552][rebase] ino=26 size=53248 free=8388608 cost_before=12352 taken=1/12288 rechunked=49986 base_read=40960 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:59:54.553][FUSE] write: fh=18 ino=24 switches to overlay (offset=8192 len=8192 expected=0 pending=12288 fresh=true overlap=true)
+[t=1798509594.558][rebase] ino=24 size=20480 free=8388608 cost_before=12352 taken=1/12288 rechunked=20480 base_read=0 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:59:54.559][FUSE] write: fh=31 ino=19 switches to overlay (offset=45056 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1798509594.561][rebase] ino=25 size=61440 free=8388608 cost_before=12352 taken=1/12288 rechunked=15400 base_read=3112 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[01:59:54.563][FUSE] write: fh=32 ino=24 switches to overlay (offset=40960 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[01:59:54.565][FUSE] write: fh=33 ino=12 switches to overlay (offset=16384 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[01:59:54.568][FUSE] write: fh=34 ino=26 switches to overlay (offset=36864 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798509594.573][rebase] ino=19 size=57344 free=8388608 cost_before=12352 taken=1/12288 rechunked=57344 base_read=12288 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:59:54.574][FUSE] write: fh=39 ino=30 switches to overlay (offset=36864 len=4096 expected=0 pending=0 fresh=false overlap=false)
+[t=1798509594.578][rebase] ino=26 size=53248 free=8388608 cost_before=16448 taken=1/16384 rechunked=23081 base_read=6697 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:59:54.582][FUSE] write: fh=40 ino=17 switches to overlay (offset=12288 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798509594.588][rebase] ino=30 size=49152 free=8388608 cost_before=4160 taken=1/4096 rechunked=16384 base_read=12288 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=4.0
+[01:59:54.592][FUSE] write: fh=43 ino=35 switches to overlay (offset=49152 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[01:59:54.593][FUSE] write: fh=44 ino=33 switches to overlay (offset=16384 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[01:59:54.596][FUSE] write: fh=49 ino=32 switches to overlay (offset=32768 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1798509594.598][rebase] ino=12 size=53248 free=8388608 cost_before=12352 taken=1/12288 rechunked=53248 base_read=40960 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798509594.609][commit-cut] begin_ms=0 relog_bytes=159744 relog_ms=0
+[t=1798509594.619][commit-cut] finish_ms=0 commit=1e54912e7377693dc5ac6c0de8543a97b87d5f3e4c21db6bc76077504ab580f3e9 parent=1e8cf094992ff78a799e946af4f54064c4b78cddcffe74df760e13673edf730330
+[01:59:54.621][FUSE] write: fh=45 ino=19 switches to overlay (offset=8192 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[01:59:54.629][FUSE] write: fh=54 ino=37 switches to overlay (offset=40960 len=8192 expected=0 pending=0 fresh=false overlap=false)
+[01:59:54.631][FUSE] write: fh=57 ino=38 switches to overlay (offset=36864 len=16384 expected=0 pending=0 fresh=false overlap=false)
+[t=1798509594.633][rebase] ino=35 size=65536 free=8388608 cost_before=16448 taken=1/16384 rechunked=32768 base_read=12288 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798509594.635][rebase] ino=37 size=49152 free=8388608 cost_before=8256 taken=1/8192 rechunked=22108 base_read=1628 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[01:59:54.635][FUSE] write: fh=55 ino=8 switches to overlay (offset=16384 len=12288 expected=0 pending=0 fresh=false overlap=false)
+[t=1798509594.640][rebase] ino=19 size=57344 free=8388608 cost_before=16448 taken=1/16384 rechunked=54646 base_read=40960 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798509594.641][rebase] ino=38 size=53248 free=8388608 cost_before=16448 taken=1/16384 rechunked=19582 base_read=3198 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798509594.645][rebase] ino=17 size=65536 free=8388608 cost_before=28736 taken=1/28672 rechunked=65536 base_read=36864 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798509594.652][rebase] ino=20 size=65536 free=8388608 cost_before=24704 taken=2/24576 rechunked=32768 base_read=8192 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798509594.654][rebase] ino=32 size=49152 free=8388608 cost_before=12352 taken=1/12288 rechunked=16920 base_read=4632 reused_entries=1 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798509594.662][rebase] ino=8 size=65536 free=8388608 cost_before=12352 taken=1/12288 rechunked=32082 base_read=24576 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798509594.665][rebase] ino=33 size=49152 free=8388608 cost_before=28736 taken=1/28672 rechunked=49152 base_read=20480 reused_entries=0 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+[t=1798509594.666][rebase] ino=24 size=45056 free=8388608 cost_before=4160 taken=1/4096 rechunked=25424 base_read=848 reused_entries=2 reused_nodes=0 nodes_loaded=1 splice_ms=0.0
+thread 'sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free' (127088501) panicked at crates/slicefs-cli/tests/stress_harness.rs:3094:19:
+the run did not end in 60 s of real time (Timeout): held writes 2; clock at 640ms; not settled: []; loops: [stress commit loop (thread ThreadId(5)) runs its pass; the sc6 free of the store (thread ThreadId(12)) runs its pass]; sleeps: [ThreadId(12) until 740ms]; slice waits: [ThreadId(5) until 2.64s]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 60.00s
+error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`
+# revert: git diff --quiet -- crates/slicefs-cli/tests/stress_harness.rs exit=0
+RESULT M21: red
+
+# break: X-driver-end crates/slicefs-cli/tests/stress_harness.rs: the clock driver of the final stage ends at committer.is_finished() only (the form before 349c534c), not at the flag that the commit loop sets under its track
+# HEAD 349c534c115d2f7c5d7ab820f58b52640fd5f049 + the mutation (uncommitted)
+# run: the whole stress_harness test binary, 120 runs, 6 at a time, each run its own TMPDIR and a cap of 300 s (a race under load: one run is not evidence)
+test serialize_off_target ... FAILED
+seed=1798509800536298000: the last commit did not end in 180s of the clock: stage FinalCommit; no commit pass runs; 5 passes ended; busy counters BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }; clock at 181s; not settled: []; loops: []; sleeps: []; slice waits: []; clock at 181s; not settled: []; loops: []; sleeps: []; slice waits: []
+test result: FAILED. 9 passed; 1 failed; 6 ignored; 0 measured; 0 filtered out; finished in 11.05s
+test sc6_a_busy_final_commit_of_the_harness_ends_when_the_store_is_free ... FAILED
+seed=1798509801685058000: the last commit did not end in 21s of the clock: stage FinalCommit; no commit pass runs; 3 passes ended; busy counters BusySnapshot { slot_wait: 1, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }; clock at 21.64s; not settled: []; loops: []; sleeps: []; slice waits: []; clock at 21.64s; not settled: []; loops: []; sleeps: []; slice waits: []
+the run did not end in 60 s of real time (Disconnected): held writes 0; clock at 21.64s; not settled: []; loops: []; sleeps: []; slice waits: []
+test result: FAILED. 9 passed; 1 failed; 6 ignored; 0 measured; 0 filtered out; finished in 11.41s
+HARNESS runs=120 failed=2 capped=0 load=144.14
+# revert: git diff --quiet -- crates/slicefs-cli/tests/stress_harness.rs exit=0
+RESULT X-driver-end: red
+
+# loop of the stress_harness binary on the fix (349c534c), 120 runs, 6 at a time
+HARNESS runs=120 failed=0 capped=0 load=122.05
+# the flake that this fix cures (stress_harness binary loops at 58650906, before 349c534c): HARNESS runs=120 failed=6 load=92.12 (sc6_a_final_commit_with_no_progress...); HARNESS runs=120 failed=9 load=129.51 (short_one_file, model_detects_planted_bug, both sc6 run tests; ManualClock::advance_until: the condition is still false after 180s / 21s); with a driver loop that names the clock waits: HARNESS runs=120 failed=0, then runs=120 failed=1 (loops: [] after the last commit pass ended: the commit thread had dropped its track but had not exited)
+# second loop of the stress_harness binary on the fix (349c534c), 120 runs, 6 at a time
+HARNESS runs=120 failed=0 capped=0 load=149.38
