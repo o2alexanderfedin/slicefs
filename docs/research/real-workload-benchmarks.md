@@ -10,7 +10,8 @@ for the broader qualification plan. Results do not imply one universal speedup.
 > The primary SliceFS performance comparison is live POSIX access through
 > mounted FUSE filesystems, described in the
 > [mounted filesystem qualification](mounted-filesystem-benchmarks.md).
-> No mounted filesystem competitor measurements have been completed yet.
+> The mounted report now includes the first real FUSE diagnostic; see its
+> limitations and pending balanced repetitions.
 
 ## Local version retention and full restore: Go SDK patch releases
 
