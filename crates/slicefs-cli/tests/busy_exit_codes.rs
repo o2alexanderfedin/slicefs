@@ -350,3 +350,225 @@ fn root_commit_on_a_busy_mount_exits_75() {
     assert_eq!(released, Ok(()), "the release");
     assert!(committed, "the unmount commits");
 }
+
+// ── Review WR-02, WR-03 (Plan 71-15): the exit code of each command that puts ─
+
+/// The `App` of the command tests: the held disk `disk`, the manual clock
+/// `clock`, packs of four objects and the stall limit `STALL` (the engine
+/// stall of a slot wait and of a flush wait follows it).
+fn command_app(clock: &Arc<ManualClock>, disk: &Arc<HeldDisk>) -> slicefs::App {
+    let config = slicefs::Config::builder().mount_stall_limit(STALL.as_secs()).build().unwrap();
+    slicefs::App::builder(config)
+        .clock(Arc::clone(clock) as Arc<dyn Clock>)
+        .tuning(Tuning { pack_objects: 4, ..Tuning::default() })
+        .backend(Arc::new(HeldBackend(Arc::clone(disk))))
+        .file_sync(FileSync::Skip)
+        .build()
+        .unwrap()
+}
+
+/// A new store in `dir/store`, made while the disk is free.
+fn new_store(app: &slicefs::App, dir: &Path) -> PathBuf {
+    let store = dir.join("store");
+    let plain = slicefs_cli::store_create::Request { hash: None, profile: None, salt: None, lines: &[] };
+    slicefs_cli::store_create::create(app, &store, &plain).expect("store create on a free disk");
+    store
+}
+
+/// What the store hook of a command test did (see [`busy_front`]).
+#[derive(Default)]
+struct Front {
+    stop: Arc<AtomicBool>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    /// `busy.slot_wait` of the store when the hook made the front busy
+    /// (`u64::MAX`: not yet).
+    armed_at: std::sync::atomic::AtomicU64,
+}
+
+/// The store hook of a seed or an import (`SeedHooks::on_store`): it makes
+/// the own front of the command busy before the first put of the build, as
+/// the rig of `root_commit_on_a_busy_mount_exits_75` does it on a mount.
+/// The disk holds the pack writes; two helpers put until both upload slots
+/// wait in the held disk (then they stop); the hook thread fills the open
+/// pack. So the next put of the command that needs a slot waits in the slot
+/// wait until the stall limit, and no upload ends.
+fn busy_front(disk: &Arc<HeldDisk>, app: &slicefs::App, front: &Arc<Front>) -> slicefs_cli::seed::StoreHook {
+    let (disk, busy, front) = (Arc::clone(disk), app.busy_counters(), Arc::clone(front));
+    front.armed_at.store(u64::MAX, Ordering::SeqCst);
+    Arc::new(move |cs: &Arc<chunk_store::ChunkStore>| {
+        disk.hold(true);
+        for h in 0..2u64 {
+            let (cs, stop) = (Arc::clone(cs), Arc::clone(&front.stop));
+            front.threads.lock().unwrap().push(std::thread::spawn(move || {
+                // A put that finds no free slot gives up quickly.
+                let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+                let mut n = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    // An error is a busy store: the loop looks at `stop` and goes on.
+                    let _ = cs.put(&noise(4 << 10, 9_000_000 * (h + 1) + n));
+                    n += 1;
+                }
+            }));
+        }
+        until("both upload slots wait in the held disk", || format!("{} parked", disk.parked()), || disk.parked() >= 2);
+        front.stop.store(true, Ordering::SeqCst);
+        let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+        for i in 0u64..64 {
+            if let Err(e) = cs.put(&noise(4 << 10, 8_000_000 + i)) {
+                assert!(chunk_store::is_store_busy(&e), "put {i}: {e}");
+                break;
+            }
+        }
+        front.armed_at.store(busy.snapshot().slot_wait, Ordering::SeqCst);
+    })
+}
+
+/// True when a thread waits on `clock` now: a sleep or a slice wait whose
+/// deadline is after the time of the clock (see [`waits_on_clock`]).
+fn any_waits_on_clock(clock: &ManualClock) -> bool {
+    let d = clock.describe();
+    let Some(now) = d.strip_prefix("clock at ").and_then(|r| r.split(';').next()).and_then(debug_duration) else { return false };
+    d.match_indices(" until ").any(|(i, _)| {
+        let rest = &d[i + " until ".len()..];
+        let end = rest.find([';', ']']).unwrap_or(rest.len());
+        debug_duration(&rest[..end]).is_some_and(|deadline| deadline > now)
+    })
+}
+
+/// Run the command `run` (the function that `cmd::run` calls for it) on a
+/// thread of its own. A seed spreads its work over worker threads that are
+/// not threads of the clock, so the test thread moves the clock one step at
+/// a time, each time only when a thread waits on the clock. The store hook
+/// of the command ([`busy_front`]) makes its front busy. A watcher ends the
+/// hold of the disk as soon as a put of the command has given up at a slot
+/// wait (`busy.slot_wait` grew after the hook): the command then ends with
+/// the error of that put, and the uploads of the helpers end. The exit code
+/// that the CLI gives for the error (`cmd::exit_code`, as `cmd::run` calls
+/// it), the error text, and the clock time of the run.
+fn on_a_busy_front<T: std::fmt::Debug + Send>(clock: &Arc<ManualClock>, disk: &Arc<HeldDisk>, app: &slicefs::App, front: &Arc<Front>, run: impl FnOnce() -> Result<T, Box<dyn std::error::Error>> + Send) -> (i32, String, Duration) {
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let (disk, busy, front, done) = (Arc::clone(disk), app.busy_counters(), Arc::clone(front), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let gave_up = || {
+                let armed = front.armed_at.load(Ordering::SeqCst);
+                armed != u64::MAX && busy.snapshot().slot_wait > armed
+            };
+            until("a put of the command gave up at a slot wait, or the command ended", String::new, || gave_up() || done.load(Ordering::SeqCst));
+            disk.hold(false);
+        })
+    };
+    let t0 = clock.now();
+    let r = std::thread::scope(|s| {
+        // The error as text: a `Box<dyn Error>` is not `Send`.
+        let cmd = s.spawn(move || run().map_err(|e| (slicefs_cli::cmd::exit_code(&*e, 1), e.to_string())));
+        while !cmd.is_finished() {
+            until("a thread waits on the clock, or the command ended", || clock.describe(), || cmd.is_finished() || any_waits_on_clock(clock));
+            if cmd.is_finished() {
+                break;
+            }
+            assert!(clock.now() - t0 < 20 * STALL, "the command did not end by {:?} of the clock: {}", 20 * STALL, clock.describe());
+            clock.advance(STEP);
+        }
+        cmd.join().expect("the command panicked")
+    });
+    let took = clock.now() - t0;
+    done.store(true, Ordering::SeqCst);
+    watcher.join().unwrap();
+    disk.hold(false);
+    let threads = std::mem::take(&mut *front.threads.lock().unwrap());
+    until("the helpers ended", String::new, || threads.iter().all(JoinHandle::is_finished));
+    match r {
+        Ok(v) => panic!("the command did not fail on a busy store after {took:?}: {v:?}"),
+        Err((code, text)) => (code, text, took),
+    }
+}
+
+/// A folder `dir/src` with `n` files of 16 KiB that do not compress.
+fn files_in(dir: &Path, n: usize) -> PathBuf {
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    for i in 0..n {
+        std::fs::write(src.join(format!("f{i:03}")), noise(16 << 10, 500 + i as u64)).unwrap();
+    }
+    src
+}
+
+/// Owner answer Q2 (review WR-03): `slicefs seed` of 16 files of 16 KiB
+/// into a store whose front is busy (both upload slots wait, no upload
+/// ends). The seed must end at the stall limit with exit 75, not 1.
+#[test]
+fn seed_on_a_busy_store_exits_75() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (clock, disk) = (ManualClock::new(), Arc::new(HeldDisk::default()));
+    let app = command_app(&clock, &disk);
+    let store = new_store(&app, dir.path());
+    let src = files_in(dir.path(), 16);
+    let front = Arc::new(Front::default());
+    let hooks = slicefs_cli::seed::SeedHooks { on_store: Some(busy_front(&disk, &app, &front)), ..slicefs_cli::seed::SeedHooks::default() };
+    let opts = slicefs_cli::seed::SeedOptions { name: "base".into(), hooks, ..slicefs_cli::seed::SeedOptions::default() };
+    let (code, text, took) = on_a_busy_front(&clock, &disk, &app, &front, || slicefs_cli::seed::run_seed_opts(&app, &store, &src, &opts));
+    eprintln!("seed on a busy store: exit {code} after {took:?}: {text}");
+    assert_eq!(code, 75, "seed on a store with no progress: {text}");
+    assert!(took >= STALL, "the seed gave up after {took:?}, before the stall limit {STALL:?}");
+}
+
+/// The tar of `files` (name, bytes), by the canonical writer. A name that
+/// ends with `/` is a directory.
+fn tar_of(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    use slicefs_cli::tar::canon::{EntryKind, TarEntry, TarWriter};
+    let mut w = TarWriter::new(Vec::new());
+    for (name, data) in files {
+        // A name that ends with `/` is a directory member.
+        let kind = if name.ends_with('/') { EntryKind::Dir } else { EntryKind::File { size: data.len() as u64 } };
+        let entry = TarEntry { path: name.clone().into_bytes(), kind, mode: 0o644, uid: 0, gid: 0, mtime: 1_700_000_000 };
+        let mut d: &[u8] = data;
+        let src: Option<&mut dyn std::io::Read> = (!data.is_empty()).then_some(&mut d);
+        w.entry(&entry, src).unwrap();
+    }
+    w.finish().unwrap()
+}
+
+/// The exit code, the text and the clock time of `slicefs import` of
+/// `files` (with `--tar-view` when `tar_view`) into a new store whose front
+/// is busy.
+fn import_on_a_busy_store(files: &[(String, Vec<u8>)], tar_view: bool) -> (i32, String, Duration) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (clock, disk) = (ManualClock::new(), Arc::new(HeldDisk::default()));
+    let app = command_app(&clock, &disk);
+    let store = new_store(&app, dir.path());
+    let tar = tar_of(files);
+    let front = Arc::new(Front::default());
+    let hooks = slicefs_cli::seed::SeedHooks { on_store: Some(busy_front(&disk, &app, &front)), ..slicefs_cli::seed::SeedHooks::default() };
+    let opts = slicefs_cli::import::ImportOptions { name: "base".into(), tar_view, hooks, ..slicefs_cli::import::ImportOptions::default() };
+    on_a_busy_front(&clock, &disk, &app, &front, || slicefs_cli::import::run_import(&app, &store, &tar[..], &opts))
+}
+
+/// Owner answer Q2 (review WR-03): `slicefs import` of a tar of 16 files of
+/// 16 KiB, with and with no `--tar-view`, into a store whose front is busy.
+/// The import must end at the stall limit with exit 75 in both cases.
+#[test]
+fn import_on_a_busy_store_exits_75() {
+    let files: Vec<(String, Vec<u8>)> = (0..16).map(|i| (format!("f{i:03}"), noise(16 << 10, 600 + i))).collect();
+    for tar_view in [false, true] {
+        let (code, text, took) = import_on_a_busy_store(&files, tar_view);
+        eprintln!("import (tar view {tar_view}) on a busy store: exit {code} after {took:?}: {text}");
+        assert_eq!(code, 75, "import (tar view {tar_view}) on a store with no progress: {text}");
+        assert!(took >= STALL, "the import (tar view {tar_view}) gave up after {took:?}, before the stall limit {STALL:?}");
+    }
+}
+
+/// Review WR-02: `slicefs import --tar-view` of a tar with one directory.
+/// The scan puts nothing (a directory has no data, and the literal bytes of
+/// the view stay in its writer), so the first put of the import is in the
+/// finish of the tar view (`import.rs`, `sink.finish()`). On a busy store that finish
+/// gives up at the stall limit, and the import must exit 75. Before, the
+/// finish error became text and the import exited 1.
+#[test]
+fn import_whose_tar_view_finish_meets_a_busy_store_exits_75() {
+    let (code, text, took) = import_on_a_busy_store(&[("d/".to_owned(), Vec::new())], true);
+    eprintln!("import --tar-view of one directory on a busy store: exit {code} after {took:?}: {text}");
+    assert!(text.starts_with("import: the tar view: "), "the busy put is not the one of the tar view finish: {text}");
+    assert_eq!(code, 75, "the busy finish of the tar view lost its type: {text}");
+    assert!(took >= STALL, "the import gave up after {took:?}, before the stall limit {STALL:?}");
+}

@@ -139,6 +139,13 @@ pub fn is_busy_error(e: &(dyn std::error::Error + 'static)) -> bool {
         {
             return true;
         }
+        // `TarError::Io` is transparent: its `source()` is the source of the
+        // `io::Error`, which skips the store error inside it (plan 71-15).
+        if let Some(crate::tar::canon::TarError::Io(io)) = e.downcast_ref::<crate::tar::canon::TarError>()
+            && is_busy_error(io)
+        {
+            return true;
+        }
         next = e.source();
     }
     false

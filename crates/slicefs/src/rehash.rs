@@ -899,9 +899,17 @@ fn before_switch(dst: &Path, e: impl std::fmt::Display) -> String {
 /// stays visible in the chain, so the CLI exits 75 (owner answer Q2 of
 /// Phase 71).
 #[derive(Debug)]
-struct StepFailed {
+pub(crate) struct StepFailed {
     text: String,
     source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl StepFailed {
+    /// The error with the text `text` and the source `e`. It is `Send`, so
+    /// a worker thread can give it to another thread (a seed, plan 71-15).
+    pub(crate) fn new(text: String, e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> StepFailed {
+        StepFailed { text, source: e.into() }
+    }
 }
 
 impl std::fmt::Display for StepFailed {
