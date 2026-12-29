@@ -21,3 +21,13 @@ seed 7110000000000002, host B: crash round FAIL seed=7110000000000002 stop=after
 test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.47s
 RESULT X-relog-dropped: red
 # reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+
+# break: X-commit-start-race crates/slicefs-cli/tests/crash_inproc/commit_retry.rs: the round does not wait for the track of the commit thread, and the commit thread starts 300 ms of real time late (the race of the two Linux failures, made sure); HEAD 0c01bf9af0060a6a54c04b0a11cdd33624b9ca2d
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... FAILED
+sc4 seed 7110000000000001 stop Some((PackWrite, 1)): commit None; gate waits 2; cuts 2; relogs [40000, 60000]; busy tries 1; first-try slot waits 0; head Some(1) -> Some(1); label Some("slicefs-commit:packs.write_shared:Pack"); rig ["the first try did not end in 21s of virtual time (held [\"commit-retry-helper-0\", \"commit-retry-helper-1\"])"]
+thread 'commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data' (128127210) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:468:9:
+assertion `left == right` failed: seed 7110000000000001: a rig fault
+  left: ["the first try did not end in 21s of virtual time (held [\"commit-retry-helper-0\", \"commit-retry-helper-1\"])"]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 19.05s
+RESULT X-commit-start-race: red
+# reverted: git diff --quiet -- crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0
