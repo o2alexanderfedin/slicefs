@@ -65,7 +65,7 @@ struct Slot {
     page: Option<Arc<Vec<u8>>>,
     /// The slot used before this one.
     prev: usize,
-    /// The slot used after this one.
+    /// The next slot in use order, or in the free list when vacant.
     next: usize,
 }
 
@@ -74,8 +74,8 @@ struct Slot {
 struct Kept {
     map: HashMap<u64, usize>,
     slots: Vec<Slot>,
-    /// The free slots.
-    free: Vec<usize>,
+    /// Head of the free list, threaded through vacant slots.
+    free: usize,
     /// The slot used least recently.
     head: usize,
     /// The slot used last.
@@ -85,7 +85,7 @@ struct Kept {
 
 impl Default for Kept {
     fn default() -> Self {
-        Kept { map: HashMap::new(), slots: Vec::new(), free: Vec::new(), head: NIL, tail: NIL, bytes: 0 }
+        Kept { map: HashMap::new(), slots: Vec::new(), free: NIL, head: NIL, tail: NIL, bytes: 0 }
     }
 }
 
@@ -117,15 +117,14 @@ impl Kept {
     fn insert(&mut self, off: u64, hash: [u8; 16], page: Arc<Vec<u8>>) {
         self.bytes += page.len();
         let slot = Slot { off, hash, page: Some(page), prev: NIL, next: NIL };
-        let i = match self.free.pop() {
-            Some(i) => {
-                self.slots[i] = slot;
-                i
-            }
-            None => {
-                self.slots.push(slot);
-                self.slots.len() - 1
-            }
+        let i = if self.free == NIL {
+            self.slots.push(slot);
+            self.slots.len() - 1
+        } else {
+            let i = self.free;
+            self.free = self.slots[i].next;
+            self.slots[i] = slot;
+            i
         };
         self.push_back(i);
         self.map.insert(off, i);
@@ -136,7 +135,9 @@ impl Kept {
             self.unlink(i);
             let page = self.slots[i].page.take().expect("a used slot has a page");
             self.bytes -= page.len();
-            self.free.push(i);
+            self.slots[i].prev = NIL;
+            self.slots[i].next = self.free;
+            self.free = i;
         }
     }
 }
@@ -333,11 +334,13 @@ mod tests {
     /// the slots are at most the pages that the limit can hold.
     fn check_slots(c: &PageCache, most_pages: usize) {
         let kept = c.lock();
-        assert_eq!(kept.map.len() + kept.free.len(), kept.slots.len(), "each slot is used or free");
+        let mut visited = vec![false; kept.slots.len()];
         assert!(kept.slots.len() <= most_pages, "{} slots for at most {most_pages} pages", kept.slots.len());
         let nil = super::NIL;
         let (mut i, mut prev, mut seen, mut bytes) = (kept.head, nil, 0, 0);
         while i != nil {
+            assert!(!visited[i], "active list has no loop");
+            visited[i] = true;
             assert_eq!(kept.slots[i].prev, prev, "the back link of slot {i}");
             assert_eq!(kept.map.get(&kept.slots[i].off), Some(&i), "slot {i} is in the map");
             bytes += kept.slots[i].page.as_ref().expect("a slot in the order has a page").len();
@@ -349,9 +352,15 @@ mod tests {
         assert_eq!(prev, kept.tail);
         assert_eq!(seen, kept.map.len(), "each page is in the order");
         assert_eq!(bytes, kept.bytes);
-        for &f in &kept.free {
+        let mut f = kept.free;
+        while f != nil {
+            assert!(!visited[f], "free list has no loop or active slot");
+            visited[f] = true;
             assert!(kept.slots[f].page.is_none(), "free slot {f} has no page");
+            assert_eq!(kept.slots[f].prev, nil);
+            f = kept.slots[f].next;
         }
+        assert!(visited.into_iter().all(|v| v), "each slot is used or free");
     }
 
     /// WR-01 of the review: after many puts, hits and evictions, the slot
