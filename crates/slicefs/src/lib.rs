@@ -108,3 +108,32 @@ pub use config::{Config, ConfigBuilder, ConfigError, GcConfig, HostConfig, Mount
 pub use location::Location;
 pub use opener::OpenMode;
 pub use storage_engine::{Clock, InScope, LoopTrack, ManualClock, SliceScope, SystemClock};
+
+/// True when the error `e` says that the store is busy: somewhere in its
+/// chain there is a [`MetaError::Busy`](slicefs_traits::metadata::MetaError::Busy)
+/// or a busy error of the chunk store (`chunk_store::is_store_busy`). The
+/// caller can try the same call again later (owner answer Q2 of Phase 71:
+/// the CLI exits 75, `EX_TEMPFAIL`, for such an error).
+///
+/// It walks the chain with `source()`. `io::Error::source` skips the error
+/// that an `io::Error` wraps, so at each `io::Error` it also walks on from
+/// `get_ref()`. A stop or a shutdown during a busy wait is not busy: those
+/// errors have no busy error in their chain.
+///
+/// For the workspace only (the CLI and the tests). Not a stable API.
+#[doc(hidden)]
+pub fn is_busy_error(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(e);
+    while let Some(e) = next {
+        if matches!(e.downcast_ref::<slicefs_traits::metadata::MetaError>(), Some(slicefs_traits::metadata::MetaError::Busy { .. })) || chunk_store::is_store_busy(e) {
+            return true;
+        }
+        if let Some(inner) = e.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref)
+            && is_busy_error(inner)
+        {
+            return true;
+        }
+        next = e.source();
+    }
+    false
+}

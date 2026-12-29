@@ -245,6 +245,13 @@ pub(crate) enum Reply {
 pub(crate) enum Outcome {
     Ok(Reply),
     Error(String),
+    /// The request gave up on a busy store (`MetaError::Busy`): the text of
+    /// the server, which names the stall limit. The client gives an error
+    /// with `MetaError::Busy` as its source, so the CLI exits 75 (owner
+    /// answer Q2 of Phase 71). An additive value (decision A9): the schema
+    /// stays 1. An older client fails to parse it and exits 1, as it exits
+    /// 1 for a busy commit.
+    Busy(String),
 }
 
 /// One response.
@@ -532,18 +539,72 @@ pub(crate) fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// The error of a request on the server: the text for the client, and
+/// whether the request gave up on a busy store. A busy failure goes to the
+/// client as [`Outcome::Busy`], every other one as [`Outcome::Error`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Failed {
+    text: String,
+    busy: bool,
+}
+
+impl Failed {
+    /// The failure of the error `e`: its text, and busy when its chain says
+    /// that the store is busy (`crate::is_busy_error`).
+    fn of(e: &(dyn Error + 'static)) -> Failed {
+        Failed { text: e.to_string(), busy: crate::is_busy_error(e) }
+    }
+
+    /// The reply value of this failure.
+    fn outcome(self) -> Outcome {
+        if self.busy { Outcome::Busy(self.text) } else { Outcome::Error(self.text) }
+    }
+}
+
+impl From<String> for Failed {
+    /// A failure that is not busy.
+    fn from(text: String) -> Failed {
+        Failed { text, busy: false }
+    }
+}
+
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// A commit of `root commit` that did not work: `commit failed: <error>`,
+/// with the error of the commit as its source, so a busy give-up
+/// (`MetaError::Busy`) stays visible to [`Failed::of`].
+#[derive(Debug)]
+struct CommitFailed(slicefs_traits::metadata::MetaError);
+
+impl std::fmt::Display for CommitFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "commit failed: {}", self.0)
+    }
+}
+
+impl Error for CommitFailed {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 /// Run one request on the mount `fs` of `store`, with the services of `app`.
-/// The notes go with the reply and with an error.
-pub(crate) fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String>, Vec<String>) {
+/// The notes go with the reply and with an error. A request that gave up on
+/// a busy store gives a busy [`Failed`] (owner answer Q2 of Phase 71).
+pub(crate) fn handle(app: &(impl StoreOpener + HostPlaces + Hashers), fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, Failed>, Vec<String>) {
     match op {
         Op::Commit { sel, message, snapshot, name } => {
             let mut notes = Vec::new();
             let r = commit(app, fs, store, sel.as_deref(), message, snapshot, name.as_deref(), &mut notes);
-            (r.map_err(|e| e.to_string()), notes)
+            (r.map_err(|e| Failed::of(&*e)), notes)
         }
         // This server serves one session (a program that embeds SliceFS
         // through `start()` serves its own): it adds no mount.
-        Op::Mount { .. } => (Err(no_more_mounts(store)), Vec::new()),
+        Op::Mount { .. } => (Err(no_more_mounts(store).into()), Vec::new()),
         Op::Stats => (Ok(Reply::Stats { live: crate::stats::LiveStats::of(&fs.busy_counters()) }), Vec::new()),
     }
 }
@@ -615,7 +676,7 @@ fn commit(
         // ends with success in 3 of 3 runs with a gate hold of 0 for each try,
         // and `SLOT_YIELD` would block all requests for up to 10 s.
         let hand_back = Some(std::time::Duration::ZERO);
-        match commit_timer::commit_retrying(fs, &fs.commit_gate(), message, &head, hand_back, opts).map_err(|e| format!("commit failed: {e}"))? {
+        match commit_timer::commit_retrying(fs, &fs.commit_gate(), message, &head, hand_back, opts).map_err(CommitFailed)? {
             None => return Err(ENDING.into()),
             Some(o) => (o.commit, o.new),
         }
@@ -687,9 +748,15 @@ impl Responder {
 
     /// Answer the request with `result` and `notes`.
     pub(crate) fn answer(self, result: Result<Reply, String>, notes: Vec<String>) {
+        self.answer_failed(result.map_err(Failed::from), notes);
+    }
+
+    /// Answer the request with `result` of [`handle`] and `notes`: a busy
+    /// failure is [`Outcome::Busy`].
+    pub(crate) fn answer_failed(self, result: Result<Reply, Failed>, notes: Vec<String>) {
         let outcome = match result {
             Ok(reply) => Outcome::Ok(reply),
-            Err(e) => Outcome::Error(e),
+            Err(e) => e.outcome(),
         };
         self.write(outcome, notes);
     }
@@ -1980,7 +2047,34 @@ fn take_response(path: &Path, id: &RefId) -> Result<Option<Answer>, Box<dyn Erro
             }
             Err(e.into())
         }
+        Outcome::Busy(text) => {
+            for note in &r.notes {
+                eprintln!("{note}");
+            }
+            Err(Box::new(BusyReply { text, busy: slicefs_traits::metadata::MetaError::busy_unknown() }))
+        }
     }))
+}
+
+/// The error of a busy reply ([`Outcome::Busy`]): it prints the text of the
+/// server (it names the stall limit), and its source is `MetaError::Busy`,
+/// so the CLI exits 75 for it (owner answer Q2 of Phase 71).
+#[derive(Debug)]
+struct BusyReply {
+    text: String,
+    busy: slicefs_traits::metadata::MetaError,
+}
+
+impl std::fmt::Display for BusyReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl Error for BusyReply {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.busy)
+    }
 }
 
 /// Parse and check the reply `body` of `id`.
@@ -2960,5 +3054,42 @@ mod tests {
         std::os::unix::fs::FileExt::write_all_at(&prepared.mounted.as_ref().unwrap().0, b"4242", 0).unwrap();
         assert_eq!(mount_pid(&app(), tmp.path()), None);
         drop(prepared);
+    }
+
+    /// Owner answer Q2, A9: a busy reply of the server (`"busy"` on the
+    /// wire, schema 1) gives an error whose text is the text of the server
+    /// (the line that the CLI prints names the stall limit) and whose source
+    /// is `MetaError::Busy`, so the CLI exits 75. The notes of the reply do
+    /// not go into the error.
+    #[test]
+    fn a_busy_reply_keeps_the_text_of_the_server() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let a = id(41);
+        let text = "commit failed: the store is busy: it made no progress for 60 s (no pack upload ended); try the call again";
+        write_reply(dir, &a, Outcome::Busy(text.to_owned()), vec!["note: an ended ref was removed".to_owned()]);
+        let body = std::fs::read_to_string(dir.join(format!("{a}.res"))).unwrap();
+        assert!(body.contains(r#""busy":"#) && body.contains(r#""schema":1"#), "the wire form: {body}");
+        let e = match take_response(&dir.join(format!("{a}.res")), &a).unwrap() {
+            Some(Err(e)) => e,
+            Some(Ok(r)) => panic!("an error, not {r:?}"),
+            None => panic!("no reply"),
+        };
+        assert_eq!(e.to_string(), text, "the error prints the text of the server");
+        assert!(crate::is_busy_error(&*e), "the error has no MetaError::Busy in its chain: {e:?}");
+        let source = e.source().expect("the busy error has a source");
+        assert!(
+            matches!(source.downcast_ref::<slicefs_traits::metadata::MetaError>(), Some(slicefs_traits::metadata::MetaError::Busy { .. })),
+            "the source is not MetaError::Busy: {source:?}"
+        );
+        // An error reply stays a plain text with no busy fact.
+        let b = id(42);
+        write_reply(dir, &b, Outcome::Error("commit failed: no such ref".to_owned()), Vec::new());
+        let plain = match take_response(&dir.join(format!("{b}.res")), &b).unwrap() {
+            Some(Err(e)) => e,
+            other => panic!("an error, not {:?}", other.map(|r| r.map(|(reply, _)| reply))),
+        };
+        assert_eq!(plain.to_string(), "commit failed: no such ref");
+        assert!(!crate::is_busy_error(&*plain), "a plain error reply is not busy");
     }
 }

@@ -6481,6 +6481,81 @@ mod tests {
         assert!(ended, "the final commit of the next start works");
     }
 
+    // ── Owner answer Q2 (Phase 71): the typed busy reply of `root commit` ──
+
+    /// What the client of a test request saw of its error: the text, the
+    /// busy fact (`crate::is_busy_error`), and the `MetaError` that is the
+    /// source of the error, if there is one. A `Box<dyn Error>` is not
+    /// `Send`, so the client thread sends these.
+    type SentError = (String, bool, Option<String>);
+
+    /// The [`SentError`] of the error `e`.
+    fn sent_error(e: &(dyn std::error::Error + 'static)) -> SentError {
+        let source = e.source().and_then(|s| s.downcast_ref::<slicefs_traits::metadata::MetaError>()).map(|m| format!("{m:?}"));
+        (e.to_string(), crate::is_busy_error(e), source)
+    }
+
+    /// Owner answer Q2, A9: `root commit` through the control socket of a
+    /// started mount on a store with no progress gets the typed busy reply.
+    /// The rig of `rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit`
+    /// (busy-store rig rule): helpers hold both upload slots in the held
+    /// backend, the open pack is full and a dirty file keeps the objects of
+    /// the commit in it, so the pre-gate sync of the commit waits in the
+    /// slot wait of the flush (the stall limit is 7 s). The request runs on
+    /// the request thread of the mount (`slicefs-ctl`); `ctl::send` runs on a
+    /// thread of the test. The test thread moves the clock only after the
+    /// request thread waits on the clock, and only until the retry gave up
+    /// (`busy_limit`); then it waits in real time for the reply. The error
+    /// of the client prints the text of the server (it names the stall
+    /// limit), and its chain holds `MetaError::Busy`, so the CLI exits 75. On
+    /// the plan start the reply is a plain text.
+    #[cfg(not(loom))]
+    #[test]
+    fn root_commit_on_a_busy_mount_gives_a_typed_busy_reply() {
+        use crate::patient_wait_tests::{fill_open_pack, rel03_mount, rt, seeded, Helpers, REL03_STALL, STEP};
+        use storage_engine::Clock as _;
+        let m = rel03_mount(None);
+        let started = m.start();
+        let fs = Arc::clone(&started.fs);
+        let (ino, fh) = fs.test_create(1, "stuck", 0o644, 0, 0, 0).unwrap();
+        let data = seeded(84, 16 << 10);
+        assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+        let mut helpers = Helpers::start(&m, &fs);
+        m.manual.drive(STEP, crate::config::STALL_LIMIT_DEFAULT, || fill_open_pack(&fs, 84));
+        let before = fs.busy_counters().snapshot();
+        let t0 = m.manual.now();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<crate::ctl::Reply, SentError>>();
+        let (app, store) = (m.app.clone(), m.store.clone());
+        let client = std::thread::spawn(move || {
+            let op = crate::ctl::Op::Commit { sel: None, message: None, snapshot: false, name: None };
+            let _ = tx.send(crate::ctl::send(&app, &store, op).map(|(r, _)| r).map_err(|e| sent_error(&*e)));
+        });
+        // real time: event-wait: the request thread of the mount waits on the clock (the slot wait of its pre-gate sync)
+        rt::until_with("the request thread of the mount waits on the clock", || m.manual.describe(), || m.manual.describe().contains("slicefs-ctl until"));
+        m.manual.advance_until(STEP, 4 * REL03_STALL, || fs.busy_counters().snapshot().busy_limit > before.busy_limit);
+        let waited = m.manual.now() - t0;
+        // real time: event-wait: the reply goes through the spool files and the 200 ms poll of the client, with no clock wait
+        let reply = rt::within(&rx).expect("the client got the reply of the mount");
+        client.join().expect("the client thread");
+        let after = fs.busy_counters().snapshot();
+        helpers.free();
+        let released = fs.test_release(ino, fh);
+        drop(fs);
+        let committed = m.unmount(started);
+        let (text, busy, source) = match reply {
+            Err(e) => e,
+            Ok(r) => panic!("the root commit gave {r:?} on a store with no progress"),
+        };
+        assert!(busy, "the error of the client has no MetaError::Busy in its chain (exit code 75 needs it): {text}");
+        assert!(matches!(source.as_deref(), Some(s) if s.starts_with("Busy")), "the source of the error is not MetaError::Busy: {source:?}");
+        assert!(text.starts_with("commit failed: ") && text.contains("the store is busy: it made no progress for 7 s"), "the client prints the text of the server, which names the stall limit: {text}");
+        assert!(waited >= REL03_STALL, "the request gave up after {waited:?}, before the stall limit {REL03_STALL:?}");
+        assert_eq!(after.busy_limit, before.busy_limit + 1, "one busy_limit");
+        assert!(after.slot_wait > before.slot_wait, "the busy try did not end at a slot wait");
+        assert_eq!(released, Ok(()), "the release");
+        assert!(committed, "the unmount commits");
+    }
+
     // ── The lease after an unmount that left a write log (#846 review IN-05) ──
 
     /// The writer of the lease of the branch `name` now (`None`: no lease).

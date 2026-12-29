@@ -36,7 +36,7 @@ const ROUND: Duration = Duration::from_secs(59);
 /// The rounds of progress of a round test (5 x 59 s = 295 s, past 120 s).
 const ROUNDS: u32 = 5;
 /// The step of each drive and advance. It divides 59 s and 60 s.
-const STEP: Duration = Duration::from_secs(1);
+pub(crate) const STEP: Duration = Duration::from_secs(1);
 /// 64 KiB.
 const CHUNK: usize = 64 << 10;
 
@@ -44,17 +44,17 @@ const CHUNK: usize = 64 << 10;
 /// them fails; it does not hang. (The `cfg(test)` is for
 /// `scripts/time-inventory.sh`: it reads a test region from that line.)
 #[cfg(test)]
-mod rt {
+pub(crate) mod rt {
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
     /// The bound of a wait for an event that comes at once in a passing run.
-    pub(super) const EVENT: Duration = Duration::from_secs(10);
+    pub(crate) const EVENT: Duration = Duration::from_secs(10);
     /// The bound of a hold in a hook: longer than any test of this file.
     const HOLD: Duration = Duration::from_secs(120);
 
     /// Yield until `cond` is true; fail the test after `EVENT`.
-    pub(super) fn until(what: &str, mut cond: impl FnMut() -> bool) {
+    pub(crate) fn until(what: &str, mut cond: impl FnMut() -> bool) {
         let start = Instant::now();
         while !cond() {
             assert!(start.elapsed() < EVENT, "no event: {what}");
@@ -78,7 +78,7 @@ mod rt {
     }
 
     /// [`until`] with `detail()` in the failure text (read at the failure).
-    pub(super) fn until_with(what: &str, detail: impl Fn() -> String, mut cond: impl FnMut() -> bool) {
+    pub(crate) fn until_with(what: &str, detail: impl Fn() -> String, mut cond: impl FnMut() -> bool) {
         let start = Instant::now();
         while !cond() {
             assert!(start.elapsed() < EVENT, "no event: {what}: {}", detail());
@@ -95,7 +95,7 @@ mod rt {
 
     /// The next message of `rx`, or an error after `EVENT`. The caller
     /// asserts on the result.
-    pub(super) fn within<T>(rx: &Receiver<T>) -> Result<T, RecvTimeoutError> {
+    pub(crate) fn within<T>(rx: &Receiver<T>) -> Result<T, RecvTimeoutError> {
         // real time: watchdog: the bound of an event wait; the caller asserts on the result
         rx.recv_timeout(EVENT)
     }
@@ -117,7 +117,7 @@ mod rt {
 }
 
 /// Bytes from a seed (xorshift), so two writes differ.
-fn seeded(seed: u64, n: usize) -> Vec<u8> {
+pub(crate) fn seeded(seed: u64, n: usize) -> Vec<u8> {
     let mut x = seed.max(1);
     (0..n)
         .map(|_| {
@@ -1819,11 +1819,11 @@ impl storage::SharedPacks for SlowPacks {
 
 /// A store with a slow backend, seeded, and the `App` of its mounts (on a
 /// manual clock, with packs of four objects so a write of 64 KiB fills packs).
-struct SlowMount {
-    manual: Arc<ManualClock>,
+pub(crate) struct SlowMount {
+    pub(crate) manual: Arc<ManualClock>,
     slow: Arc<SlowBackend>,
-    app: crate::App,
-    store: std::path::PathBuf,
+    pub(crate) app: crate::App,
+    pub(crate) store: std::path::PathBuf,
     /// The journals of the branches (the write log) of every mount of the
     /// store (#862): in RAM, not in the `local/` folder of the store. On the
     /// disk the open of a journal and its cut at each commit are a `rename`
@@ -1877,13 +1877,13 @@ fn slow_mount_full(config: crate::Config, tuning: storage_engine::Tuning, profil
 
 impl SlowMount {
     /// `mount::start` with no FUSE; the lines of the start go nowhere.
-    fn start(&self) -> crate::mount::Started {
+    pub(crate) fn start(&self) -> crate::mount::Started {
         let quiet: crate::lease::Sink = Arc::new(|_: &str| {});
         crate::mount::start_with_lines(&self.app, &self.store, &crate::mount::StartArgs::default(), None, quiet).unwrap()
     }
 
     /// A clean unmount (the final commit, with the clock moved) and the stop.
-    fn unmount(&self, started: crate::mount::Started) -> bool {
+    pub(crate) fn unmount(&self, started: crate::mount::Started) -> bool {
         let fs = Arc::clone(&started.fs);
         let ok = self.manual.drive(STEP, LIMIT, || fs.shutdown());
         drop(fs);
@@ -2102,14 +2102,14 @@ const LOOK: Duration = Duration::from_millis(10);
 /// Two helper threads that put until each one waits in a held upload of the
 /// slow backend (event hold), so both upload slots of the store wait. They
 /// are not tracked by the clock (they block on a std condvar).
-struct Helpers {
+pub(crate) struct Helpers {
     slow: Arc<SlowBackend>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Helpers {
-    fn start(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> Helpers {
+    pub(crate) fn start(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> Helpers {
         Helpers::start_with(m, fs, 4 << 10)
     }
 
@@ -2158,7 +2158,7 @@ impl Helpers {
     }
 
     /// Stop the helpers, end the hold, and wait until the helpers ended.
-    fn free(&mut self) {
+    pub(crate) fn free(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.slow.hold(false);
         let threads = std::mem::take(&mut self.threads);
@@ -2184,7 +2184,7 @@ const RIG_HAND_BACK: Duration = Duration::from_millis(150);
 /// Put small objects until a put meets the busy store (the open pack is
 /// full and both upload slots wait): the next put of a request then needs a
 /// slot too. The put that meets it waits `RIG_HAND_BACK` on the clock.
-fn fill_open_pack(fs: &SliceFsFilesystem, seed: u64) {
+pub(crate) fn fill_open_pack(fs: &SliceFsFilesystem, seed: u64) {
     let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
     for i in 0u64..64 {
         if let Err(e) = fs.content().put(&seeded(seed * 1_000_003 + i, 4 << 10)) {
@@ -4750,7 +4750,7 @@ fn rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free() 
 // ── Phase 71 (#422, REL-03): the commit retry of `root commit` ───────────────
 
 /// The stall limit (`mount.stall_limit`) of the rel03 tests.
-const REL03_STALL: Duration = Duration::from_secs(7);
+pub(crate) const REL03_STALL: Duration = Duration::from_secs(7);
 
 /// The engine stall (`Tuning::slot_stall`) of a test whose try ends busy at
 /// an engine stall with no store progress in it. It is below the stall limit
@@ -4766,7 +4766,7 @@ const FIRST_RETRY_BOUND: Duration = Duration::from_secs(5);
 
 /// A slow mount for the rel03 tests: stall limit `REL03_STALL`, packs of four
 /// objects, and the engine stall `slot_stall` (`None`: the stall limit).
-fn rel03_mount(slot_stall: Option<Duration>) -> SlowMount {
+pub(crate) fn rel03_mount(slot_stall: Option<Duration>) -> SlowMount {
     let config = crate::Config::builder().mount_stall_limit(REL03_STALL.as_secs()).build().unwrap();
     let mut tuning = storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() };
     if let Some(s) = slot_stall {
@@ -4778,7 +4778,7 @@ fn rel03_mount(slot_stall: Option<Duration>) -> SlowMount {
 /// `root commit` of the mounted branch through the control request of the
 /// mount (`ctl::handle`), as the CLI sends it.
 fn root_commit(m: &SlowMount, fs: &SliceFsFilesystem) -> Result<crate::ctl::Reply, String> {
-    crate::ctl::handle(&m.app, fs, &m.store, crate::ctl::Op::Commit { sel: None, message: None, snapshot: false, name: None }).0
+    crate::ctl::handle(&m.app, fs, &m.store, crate::ctl::Op::Commit { sel: None, message: None, snapshot: false, name: None }).0.map_err(|e| e.to_string())
 }
 
 /// The helpers that a pause hook of a commit started (`None`: none yet, or
