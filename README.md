@@ -339,6 +339,7 @@ Design pages:
 - [docs/design/composition-root.md](docs/design/composition-root.md): the composition root
 
 Research notes are in [docs/research/](docs/research/).
+Measured customer workflows and reproducible comparisons are in [real-world workload benchmarks](docs/research/real-workload-benchmarks.md).
 
 ## Report a bug
 
