@@ -35,6 +35,7 @@ key-files:
     - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-11-red-exit.log
     - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-11-mutations.log
     - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-11-suites.log
+    - .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-11-suites-first-run.log
   modified:
     - crates/slicefs-cli/src/cmd/mod.rs
     - crates/slicefs-cli/src/cmd/refs.rs
@@ -48,21 +49,21 @@ key-files:
 
 key-decisions:
   - "A9 settled as planned: Outcome::Busy(String) is an additive wire value, SCHEMA stays 1"
-  - "The server decides busy with crate::is_busy_error on the error of the request; the commit error keeps MetaError::Busy as its source (CommitFailed), its text stays 'commit failed: <error>'"
+  - "The server decides busy with crate::is_busy_error on the whole error of the request, not only on MetaError::Busy of the commit: a busy chunk-store error of the expiry pass or of the tag of the same request also gives Outcome::Busy (exit 75), as exit_code would for it. The commit error keeps MetaError::Busy as its source (CommitFailed); its text stays 'commit failed: <error>'"
   - "Responder::answer keeps Result<Reply, String>; the new answer_failed takes the typed ctl::Failed of handle"
   - "Only GiveUp::Stalled gives a busy ReplayError (MetaError::busy(Some(stall_limit), None)); Stopped, ShutDown, Deadline and errors with no give-up have no source"
 
 requirements-completed: []
 
-duration: 150min
+duration: 260min
 completed: 2026-12-28
 
 actuals:
-  tokens: 21548  # chars/4 of the crate diff fa8b0c60..HEAD (86192 chars)
+  tokens: 22905  # chars/4 of the crate diff fa8b0c60..HEAD (91621 chars)
   tasks: 3
-  commits: 5  # measured from the ledger before the docs commit (suite log and this summary)
+  commits: 9  # measured from the ledger before the last docs commit (the suite log and this summary)
 plan_head_before: fa8b0c60151b6fea06e996e700ab24753d4f0147
-plan_head_after: bf13b36354b2ddac14d5f635e49b7a74d502803c
+plan_head_after: 4ebf9275baf95b56afd6c5c9029892d847f9c066
 ---
 
 # Phase 71 Plan 11: Exit code 75 for a busy root commit, the typed busy reply and the typed replay error Summary
@@ -116,7 +117,11 @@ Each red is an assert on the cause, not a compile error, a rig panic or a clock 
 | `root_commit_on_a_busy_mount_exits_75` (the real `slicefs` binary; exit 75; the error line names 7 s; no stdout) | e2e | `crates/slicefs-cli/tests/busy_exit_codes.rs` |
 | The #850 lease tests (`a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front`, `a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front`, `temp_branch_tests::a_start_whose_replay_fails_keeps_the_lease`, `a_start_whose_commit_after_the_replay_fails_keeps_the_lease`), the rel02 and rel03 tests | regression | green by name, unchanged texts |
 
-The two clock tests that move the clock for a thread that is not a clock thread passed 15 of 15 runs each in a bounded loop (the e2e binary, and the lib filter of the mount test plus the three `recover_pending_` tests).
+The two tests that move the clock for a thread that is not a clock thread (the e2e binary, and the lib filter of the mount test with the three `recover_pending_` tests) passed:
+- 15 of 15 serial runs each before the fix of deviation 1;
+- after the fix, a bounded load loop of 4 parallel workers x 10 rounds of both, 80 of 80 runs, at a machine load average of about 125.
+
+`root commit` offline has no run through the binary. The typed `recover_pending` tests, the `?` path through `recover_pending_log` and `roots::commit`, and the source check of Plan 71-12 cover it.
 
 ## Mutations (`71-11-mutations.log`)
 
@@ -129,6 +134,8 @@ The two clock tests that move the clock for a thread that is not a clock thread 
 | M41 | the error of the commit after replay goes back to text | `recover_pending_gives_a_typed_busy_error_when_the_commit_after_replay_gives_up` |
 | X-keep-text | `root keep` gives the error text as the source again | `a_keep_whose_replay_gave_up_on_a_busy_store_keeps_the_busy_source` |
 
+Round 2: the killers of M23 changed with deviation 1, so all five numbered mutations ran again at `82824db4`, and each was red again (the e2e test: `exit Some(1)`).
+
 No mutation was equivalent. After each revert `git diff --quiet -- <file>` exited 0. The tree is clean.
 
 ## Gates
@@ -137,17 +144,19 @@ No mutation was equivalent. After each revert `git diff --quiet -- <file>` exite
 - `scripts/time-inventory.sh --gate`: exit 0 (`unmarked=0`, `unclassified=0`).
 - `bash scripts/storage-inventory.sh --gate`: exit 0.
 - `scripts/fault-ledger.sh --strict`: `LEDGER ok rows=22 kept=20 retired=2 pending=0`.
-- `RUST_STABLE=stable scripts/safety/clippy.sh`: `CLIPPY os=Darwin toolchain=stable result=ok`, `UNSAFE files=38 tokens=184 result=ok`.
+- `RUST_STABLE=stable scripts/safety/clippy.sh`: `CLIPPY os=Darwin toolchain=stable result=ok`, `UNSAFE files=38 tokens=184 result=ok`. After the fix of deviation 1 it found `clippy::question_mark` in the new duration parse; fixed in `a765745b`, then `result=ok` again. `cargo check --workspace --all-targets` and the time inventory gate also passed again after the fix.
 - `git diff --quiet "$(cat PD/71-base.txt)" -- Cargo.lock crates/*/Cargo.toml`: exit 0 (no new dependency).
 - `grep -c "const SCHEMA: u32 = 1;" crates/slicefs/src/ctl.rs` is 1; `grep -c "Busy(String)"` is 1; `grep -c "Result<ReplayStats, String>" crates/slicefs/src/oplog.rs` is 4.
 
 ## Suite job (`71-11-suites.log`)
 
-`71-suites.sh 71-11-suites.log 150 "-p slicefs --lib" "-p slicefs-cli"` at `bf13b363` (all crate commits of this plan), one run:
+`71-suites.sh 71-11-suites.log 150 "-p slicefs --lib" "-p slicefs-cli"` at `4ebf9275` (all crate commits of this plan, with the fix of deviation 1):
 
-- `-p slicefs --lib`: 933 passed, 0 failed, 0 ignored (261 s). `exit=0`.
+- `-p slicefs --lib`: 934 passed, 0 failed, 0 ignored (314 s). `exit=0`.
 - `-p slicefs-cli`: 91 test binaries (with the doc tests), 1322 passed, 0 failed, 15 ignored (child-process helpers and the by-hand spikes, as before). `exit=0`.
 - `SUITES runs=2 failed=0`. The suite check exits 0 (no crate file changed after the run). The log paths were made `<repo>`, `<target>`, `<tmp>` after the run.
+
+The first job ran at `bf13b363`, before the fix of deviation 1. It is kept as `71-11-suites-first-run.log`: 933 + 1322 passed, 0 failed, `SUITES runs=2 failed=0`. The fix changed crate files, so that log is stale for the suite check, and the job ran again.
 
 ## Flakes and issues
 
@@ -155,10 +164,14 @@ No flake was seen in this plan. None of #864, #865, #866 or #867 failed in the s
 
 ## Deviations from Plan
 
-**1. [Rule 1 - Clock race of the plan rig] Three phases in place of one `advance_until` on the reply.** The plan moves the clock with `advance_until(.., || <the channel has a result>)` (mount test) or `|| <the child has exited>` (e2e). The reply goes through the spool files, the 200 ms real-time poll of the client and the exit of a process. None of them waits on the clock, so `advance_until` would use its whole virtual bound in a few milliseconds and panic. Both tests now do this:
-  1. They wait in real time until `ManualClock::describe()` shows a sleep or slice wait of the thread `slicefs-ctl`.
-  2. They run `advance_until(STEP, 4 * 7 s, || busy_limit grew)`. The retry counts `busy_limit` on the request thread at its give-up, before the reply.
-  3. They wait in real time for the reply or the child exit, with no clock move.
+**1. [Rule 1 - Clock race of the plan rig] A gated `advance_until` in place of one `advance_until` on the reply.** The plan moves the clock with `advance_until(.., || <the channel has a result>)` (mount test) or `|| <the child has exited>` (e2e). The reply goes through the spool files, the 200 ms real-time poll of the client and the exit of a process. None of them waits on the clock, so `advance_until` would use its whole virtual bound in a few milliseconds and panic.
+
+The request thread `slicefs-ctl` is also not a clock thread. Between two of its waits (after a flush stall, before the pause of the retry) the clock knows nothing of it. The first version of the tests moved the clock until `busy_limit` grew, and on a loaded machine it could run past that thread to its limit (found in the review before the report, commit `82824db4`).
+
+Both tests now do this:
+  1. Before each step of `advance_until(STEP, 4 * 7 s, ..)`, the condition waits in real time (bounded) until one of two things is true. Either `slicefs-ctl` has a sleep or slice wait with a deadline after now (`waits_on_clock`, one read of `ManualClock::describe()`), or its retry gave up (`busy_limit` grew). The condition is true when `busy_limit` grew.
+  2. Then they wait in real time for the reply or the child exit, with no clock move.
+  3. The rig check `waits_on_clock_sees_a_sleep_of_the_named_thread_only_before_its_deadline` tests the parse.
 
   The start signal is not the slot-wait count or `Pause::CommitGateWait`. `busy.slot_wait` moves only at the busy end of a wait. In this rig the pre-gate sync ends each try before the gate, so `CommitGateWait` never comes (71-08).
 
@@ -187,5 +200,5 @@ None new. `StopReport` and `final_failure()` do not change. The joined-mount sta
 ## Self-Check: PASSED
 
 - Files: `crates/slicefs-cli/tests/busy_exit_codes.rs`, `71-11-red-exit.log`, `71-11-mutations.log` and `71-11-suites.log` exist.
-- Commits `1ceb02e0`, `da1ee93d`, `1feaff19`, `b779bf2c` and `bf13b363` are ancestors of HEAD.
+- Commits `1ceb02e0`, `da1ee93d`, `1feaff19`, `b779bf2c`, `bf13b363`, `82824db4` and `a765745b` are ancestors of HEAD.
 - Verify gates: the six named reds, `RESULT M17/M23/M27/M40/M41: red`, and the suite check all exit 0.
