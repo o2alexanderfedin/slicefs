@@ -1,0 +1,109 @@
+# 71-16 mutations on HEAD abc45482. Each: apply, run the killing tests (each under timeout 590), revert with git checkout of the one file.
+## Y1: others ignore the reservation (crates/storage-engine/src/writer.rs)
+$ cargo test -p slicefs --lib wr01_a_root_commit_whose_slots_are_full  -> exit 101
+  thread 'patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends' (140131417) panicked at crates/slicefs/src/patient_wait_tests.rs:5513:5:
+  assertion `left == right` failed: the root commit needed 12 tries with full slots at each cut (holds [0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns]): the second try must get the slot that the first busy cut reserved
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 956 filtered out; finished in 0.23s
+$ cargo test -p storage-engine --test upload_slots res01  -> exit 101
+  thread 'res01_the_next_free_slot_goes_to_the_owner_of_the_reservation' (140133114) panicked at crates/storage-engine/tests/upload_slots.rs:1845:5:
+  assertion `left == right` failed: a put that is not the owner took the kept slot
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.01s
+RESULT Y1: red
+## Y2: the drop does not release (crates/storage-engine/src/reserve.rs)
+$ cargo test -p storage-engine --test upload_slots res02  -> exit 101
+  thread 'res02_the_drop_of_a_reservation_wakes_a_waiting_put_and_gives_the_slot_back' (140134676) panicked at crates/storage-engine/tests/upload_slots.rs:1873:9:
+  the put did not wake at the drop of the reservation: the kept slot leaked, or the drop did not wake it
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 20.01s
+$ cargo test -p slicefs --lib wr01_a_root_commit_whose_cut_meets_full_slots  -> exit 101
+  thread 'patient_wait_tests::wr01_a_root_commit_whose_cut_meets_full_slots_with_no_progress_gives_busy_at_the_stall_limit' (140140082) panicked at crates/slicefs/src/patient_wait_tests.rs:5562:5:
+  the busy end of the retry left its slot reservation
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 956 filtered out; finished in 0.18s
+$ cargo test -p slicefs --lib wr01_a_root_commit_stopped  -> exit 101
+  thread 'patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot' (140140157) panicked at crates/slicefs/src/patient_wait_tests.rs:5635:5:
+  the stop of the retry left its slot reservation
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 956 filtered out; finished in 0.04s
+RESULT Y2: red
+## Y3: the release does not wake (no event, no notify) (crates/storage-engine/src/writer.rs)
+$ cargo test -p storage-engine --test upload_slots res02  -> exit 0
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.01s
+RESULT Y3: GREEN
+# res02 moved to the notify rig in 58f2522b (Y3 above stayed green on the default rig); Y2 and Y3 again, then Y4-Y10, on HEAD 58f2522b
+## Y2: the drop does not release (crates/storage-engine/src/reserve.rs)
+$ cargo test -p storage-engine --test upload_slots res02  -> exit 101
+  thread 'res02_the_drop_of_a_reservation_wakes_a_waiting_put_and_gives_the_slot_back' (140148377) panicked at crates/storage-engine/tests/upload_slots.rs:1873:9:
+  the put did not wake at the drop of the reservation: the kept slot leaked, or the drop did not wake it
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 20.01s
+$ cargo test -p slicefs --lib wr01_a_root_commit_whose_cut_meets_full_slots  -> exit 101
+  thread 'patient_wait_tests::wr01_a_root_commit_whose_cut_meets_full_slots_with_no_progress_gives_busy_at_the_stall_limit' (140149532) panicked at crates/slicefs/src/patient_wait_tests.rs:5562:5:
+  the busy end of the retry left its slot reservation
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 956 filtered out; finished in 0.10s
+$ cargo test -p slicefs --lib wr01_a_root_commit_stopped  -> exit 101
+  thread 'patient_wait_tests::wr01_a_root_commit_stopped_after_a_busy_cut_leaves_no_reserved_slot' (140149607) panicked at crates/slicefs/src/patient_wait_tests.rs:5635:5:
+  the stop of the retry left its slot reservation
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 956 filtered out; finished in 0.05s
+RESULT Y2: red
+## Y3: the release does not wake (no event, no notify) (crates/storage-engine/src/writer.rs)
+$ cargo test -p storage-engine --test upload_slots res02  -> exit 101
+  thread 'res02_the_drop_of_a_reservation_wakes_a_waiting_put_and_gives_the_slot_back' (140150048) panicked at crates/storage-engine/tests/upload_slots.rs:1873:9:
+  the put did not wake at the drop of the reservation: the kept slot leaked, or the drop did not wake it
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 20.02s
+RESULT Y3: red
+## Y4: a reservation keeps all slots of its kind (crates/storage-engine/src/writer.rs)
+$ cargo test -p storage-engine --test upload_slots res03  -> exit 101
+  thread 'res03_with_two_slots_other_puts_still_store_while_a_reservation_waits' (140153350) panicked at crates/storage-engine/tests/upload_slots.rs:1893:5:
+  a put that is not the owner found no slot: the reservation keeps more than one slot
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.01s
+$ cargo test -p slicefs --lib wr01_a_writer_stores  -> exit 101
+  thread 'patient_wait_tests::wr01_a_writer_stores_while_a_root_commit_waits_for_its_reserved_slot' (140161857) panicked at crates/slicefs/src/patient_wait_tests.rs:5687:5:
+  no reservation while the writer stored (before true, after false): the test did not run the case
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 956 filtered out; finished in 0.07s
+RESULT Y4: red
+## Y5: the flush ignores the reservation (the 71-15 count) (crates/storage-engine/src/writer.rs)
+$ cargo test -p storage-engine --test upload_slots res05  -> exit 101
+  thread 'res05_a_flush_waits_for_the_kept_slot_unless_it_is_the_owner' (140166051) panicked at crates/storage-engine/tests/upload_slots.rs:56:9:
+  the flush that is not the owner does not wait for a slot
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 5.01s
+RESULT Y5: red
+## Y6: the cut is not in the owner scope (crates/slicefs/src/commit_timer.rs)
+$ cargo test -p slicefs --lib wr01_a_root_commit_whose_slots_are_full  -> exit 101
+  thread 'patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends' (140169978) panicked at crates/slicefs/src/patient_wait_tests.rs:5513:5:
+  assertion `left == right` failed: the root commit needed 12 tries with full slots at each cut (holds [0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns]): the second try must get the slot that the first busy cut reserved
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 956 filtered out; finished in 0.30s
+RESULT Y6: red
+## Y7: the close does not end the reservation (crates/storage-engine/src/writer.rs)
+$ cargo test -p storage-engine --test upload_slots res04  -> exit 101
+  thread 'res04_the_close_flag_ends_the_reservation' (140172366) panicked at crates/storage-engine/tests/upload_slots.rs:1911:5:
+  the close did not end the reservation
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.01s
+RESULT Y7: red
+## Y9: a made cut does not release (crates/slicefs/src/commit_timer.rs)
+$ cargo test -p slicefs --lib wr01_a_root_commit_whose_slots_are_full  -> exit 101
+  thread 'patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends' (140174547) panicked at crates/slicefs/src/patient_wait_tests.rs:5514:5:
+  assertion `left == right` failed: a made cut kept its slot reservation: the finish must keep no slot from the writers
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 956 filtered out; finished in 0.11s
+RESULT Y9: red
+## Y10: a hand-back registers no reservation (crates/storage-engine/src/writer.rs)
+$ cargo test -p slicefs --lib wr01_a_root_commit_whose_slots_are_full  -> exit 101
+  thread 'patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends' (140182879) panicked at crates/slicefs/src/patient_wait_tests.rs:5513:5:
+  assertion `left == right` failed: the root commit needed 12 tries with full slots at each cut (holds [0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns, 0ns]): the second try must get the slot that the first busy cut reserved
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 956 filtered out; finished in 0.41s
+$ cargo test -p storage-engine --test upload_slots res01  -> exit 101
+  thread 'res01_the_next_free_slot_goes_to_the_owner_of_the_reservation' (140186258) panicked at crates/storage-engine/tests/upload_slots.rs:1830:5:
+  the hand-back of the owner did not register the reservation
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.01s
+RESULT Y10: red
+## Y8: the pre-gate sync is not in the owner scope (crates/slicefs/src/commit_timer.rs)
+$ cargo test -p slicefs --lib wr01_a_  -> exit 0
+  test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 952 filtered out; finished in 0.13s
+$ cargo test -p slicefs --lib rel03_  -> exit 0
+  test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 943 filtered out; finished in 3.23s
+$ cargo test -p slicefs --lib commit_retry_ends  -> exit 0
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 956 filtered out; finished in 0.59s
+RESULT Y8: GREEN
+# Y8 above stayed green on the two-slot tests; new test wr01_with_one_slot_the_pre_gate_sync_of_the_owner_uses_its_kept_slot in 63317f2c; Y8 again
+## Y8: the pre-gate sync is not in the owner scope (crates/slicefs/src/commit_timer.rs)
+$ cargo test -p slicefs --lib wr01_with_one_slot  -> exit 101
+  thread 'patient_wait_tests::wr01_with_one_slot_the_pre_gate_sync_of_the_owner_uses_its_kept_slot' (140213902) panicked at crates/slicefs/src/patient_wait_tests.rs:5708:5:
+  the root commit got Err("commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again") after 8s: with one slot the owner sync must use the kept slot
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 957 filtered out; finished in 0.11s
+RESULT Y8: red
