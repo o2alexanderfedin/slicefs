@@ -29,14 +29,18 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Barrier, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+#[cfg(feature = "extended-tests")]
+use std::sync::Barrier;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hdrhistogram::Histogram;
 use metadata::wal::WalConfig;
 use slicefs::stop::StopSignal;
 use slicefs_cli::commit_timer::timed_commit;
-use slicefs_cli::filesystem::{Admit, SliceFsFilesystem, DIRTY_BUDGET};
+use slicefs_cli::filesystem::{SliceFsFilesystem, DIRTY_BUDGET};
+#[cfg(feature = "extended-tests")]
+use slicefs_cli::filesystem::Admit;
 #[cfg(feature = "extended-tests")]
 use slicefs_cli::flusher;
 use slicefs_cli::handlers::{
@@ -2078,7 +2082,6 @@ mod s7mem {
     }
 }
 
-#[cfg(any(feature = "extended-tests", feature = "lock-stats"))]
 fn ms(v: u64) -> f64 {
     v as f64 / 1_000_000.0
 }

@@ -1,6 +1,6 @@
 # Long tests of chunk-store
 
-A long test is `#[ignore]` and runs by hand. The peak of memory counts on
+Long tests use the explicitly scheduled `extended-tests` feature. The peak of memory counts on
 Linux only, so run these in Docker (the host, macOS, keeps freed memory). Each
 run needs its own process: the tests set the peak of the process before they
 measure, and run one after the other.
@@ -11,14 +11,14 @@ run with `docker volume rm sf41-limits-data`):
 ```text
 docker run --rm --name sf41-limits -v "$PWD":/src:ro -v slicefs-target:/target \
   -v sf41-limits-data:/data -e CARGO_TARGET_DIR=/target -e SLICEFS_LIMITS_DIR=/data \
-  slicefs-fusetest bash -c 'cd /src && cargo test -q --release -p chunk-store \
-  --test <file> -- --ignored --nocapture'
+  slicefs-fusetest bash -c 'cd /src && cargo test -q --release -p chunk-store --features extended-tests \
+  --test <file> -- --nocapture'
 ```
 
 | Name | Command (the part after `--`) | Time guess | Status |
 | ---- | ----------------------------- | ---------- | ------ |
-| `front_streams_1gib_with_bounded_memory` | `--test front_bounded_memory -- --ignored --nocapture front_streams_1gib` | 10 s | RUN 2026-12-04: 1024 MiB in, 256 MiB read back; grew 0 MiB after the warm-up, peak RSS 113 MiB (bound 160 MiB) |
-| `front_open_of_a_10gb_store` | `--test front_limits -- --ignored --nocapture` (env `SLICEFS_LIMITS_PROFILE=default` or `1M/4M/16M`, `SLICEFS_LIMITS_GIB=10`) | 45 s per profile | RUN 2026-12-04: see `41-LIMITS.md` |
+| `front_streams_1gib_with_bounded_memory` | `--test front_bounded_memory -- --nocapture front_streams_1gib` | 10 s | RUN 2026-12-04: 1024 MiB in, 256 MiB read back; grew 0 MiB after the warm-up, peak RSS 113 MiB (bound 160 MiB) |
+| `front_open_of_a_10gb_store` | `--test front_limits -- --nocapture` (env `SLICEFS_LIMITS_PROFILE=default` or `1M/4M/16M`, `SLICEFS_LIMITS_GIB=10`) | 45 s per profile | RUN 2026-12-04: see `41-LIMITS.md` |
 
 ## front_streams_1gib_with_bounded_memory
 
