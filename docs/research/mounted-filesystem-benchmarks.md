@@ -1,9 +1,114 @@
 # Mounted filesystem workload qualification
 
-Status: implementation and qualification in progress; **no measured comparative
-FUSE results yet**. The existing [artifact retention and delivery report](real-workload-benchmarks.md)
+Status: first real mounted FUSE diagnostic completed; balanced independent
+repetition and further competitor/environment qualification remain pending. The existing [artifact retention and delivery report](real-workload-benchmarks.md)
 is supplemental. Do not use tar, restic, or a full materialization operation as
 the comparator for live filesystem access.
+
+## Measured diagnostic: local mounted Go SDK workload (2026-12-29 UTC)
+
+**All three arms passed real Linux FUSE mounts** and nine independent full-tree
+manifest checks. Each mounted SDK executed and compiled/ran a small Go program
+offline, using a separate local build cache. This is a single diagnostic round
+with three different SDK releases, not three independent repetitions of the
+same workload. Do not treat ratios here as a general or statistically qualified
+performance claim.
+
+### Results (actual mounted POSIX operations)
+
+Each arm wrote and retained Go SDK versions 1.23.5, 1.23.6 and 1.23.7
+(678.72 MiB total logical regular-file content). Copy and fsync values are
+sums of the three operations; read/compile values are medians of the three
+distinct versions. Seconds unless otherwise specified.
+
+| Metric | SliceFS 2.8.0 | JuiceFS 1.4.2 | SliceFS 2.9.2 |
+| --- | ---: | ---: | ---: |
+| POSIX copy (three SDKs) | 54.36 | 126.54 | 30.66 |
+| File/directory fsync (three SDKs) | 33.18 | 43.26 | 12.29 |
+| Copy + measured fsync sum | 87.54 | 169.80 | 42.95 |
+| Backing + metadata + client allocation after clean populate unmount (MiB) | 129.15 | 369.84 | 129.13 |
+| Same allocation after clean read unmount (MiB) | 129.16 | 365.98 | 129.14 |
+| Backing + metadata + client apparent bytes after populate (MiB) | 129.08 | 249.61 | 129.07 |
+| Mounted executable first use (ms) | 91.9 | 228.9 | 94.3 |
+| First metadata walk | 3.37 | 3.52 | 3.20 |
+| Repeat metadata walk | 3.49 | 3.35 | 3.09 |
+| Binary read after execution (ms) | 107.7 | 86.7 | 100.2 |
+| Repeated binary read (ms) | 109.9 | 45.0 | 94.1 |
+| First offline Go compile + run | 13.02 | 10.51 | 12.15 |
+| Repeat with warm local Go build cache | 1.07 | 1.30 | 1.21 |
+
+**Observed in this diagnostic:** SliceFS 2.9.2 copied the three SDKs in
+4.13× less elapsed time than JuiceFS (1.77× vs SliceFS 2.8.0); its subsequent
+fsync operation sum was 3.52× faster than JuiceFS. The combined **measured**
+copy + fsync sum was 3.95× faster. The total allocated store/metadata/client
+footprint after clean populate unmount was 65.1% smaller than JuiceFS (129.13
+vs 369.84 MiB), with deduplicated content and compressed storage contributing
+to this product-level result. This is not a pure deduplication ratio: JuiceFS
+stored approximately 249.61 MiB apparent including metadata, with substantially
+higher physical allocation from the local object layout and allocation granularity.
+Its repeated binary read and clean Go compile/run were faster than SliceFS.
+Both favorable and unfavorable outcomes are retained.
+
+Mount-to-stat was approximately 1.01 s for each initial mount/remount because
+the readiness loop polls at one-second resolution. Do not interpret that as
+a precise comparative mount latency. Measured fsync covers the files and
+directories of each copied version tree; fsync of its parent directories,
+clean unmount and full manifest verification are outside this sum.
+Allocation includes each trial's separate store, local journal/cache and
+metadata files after clean unmount; it excludes common downloaded fixtures,
+tools and workflow logs. There were no remaining mounts.
+
+### Configuration, reproducibility, and limits
+
+- Linux x86_64 in isolated nested Docker on an Intel Mac Pro; Ubuntu 24.04
+  base digest `sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09`;
+  diagnostic image ID `sha256:ea32b57652b26e58d8cd86c43f006a8cc961ac9889f96f9a091cbbf69fd9d156`.
+  Actual FUSE device opened, each of the six mounts independently confirmed
+  via Linux mountinfo. All arms run on the same isolated scratch storage;
+  no claim of a particular bare-metal filesystem or exclusive CPU.
+- Actual sequence: SliceFS 2.8.0 → JuiceFS 1.4.2 → SliceFS 2.9.2;
+  each creates a fresh backing store, mounts, copies independently expanded
+  pinned SDKs via `cp -a --reflink=never`, explicitly fsyncs, cleanly unmounts,
+  records allocation, remounts with an independent local cache/journal
+  path, executes, reads, builds and checks manifests. No seed, tar
+  materialization, or in-process library shortcut is timed. No native clone
+  or snapshot is used in this test. Nine manifests verified path, type, mode,
+  size/hash and symlink target (14,738/14,738/14,740 paths per arm).
+- SliceFS release SHA-256: v2.8.0
+  `313553753740811f5f33c87a1368ecf1be2509b9644def732650a46b9d562cc6`,
+  v2.9.2
+  `e355a080bf06cc561801b358a1b955a550b63746c178173332b95756e09c7a5b`.
+  JuiceFS v1.4.2 linux-amd64 release:
+  `79648a0a67145bf42ca4e8336578c13a5bbc9a0bd34df340b3b93dac1e975247`
+  (official GitHub asset digest). SDK hashes are pinned in the harness.
+- SliceFS: default store settings, two mount workers, default per-op WAL and
+  zstd, access times disabled by default. JuiceFS: local file storage,
+  SQLite metadata URL with `_sync=FULL`, zstd compression, no writeback
+  option, disk data cache size 0, periodic metadata backup disabled for
+  this local isolated SQLite test; default relatime and other settings.
+  `GOMAXPROCS=2` for Go processes. Encryption and failure/durability
+  equivalence are not established.
+- Process-cold remount, not a guarantee of cold kernel/server cache.
+  The first binary read follows execution, not a cold standalone random read.
+  The tiny Go program's source, output and build cache live outside the
+  mounted tree; compilation uses the mounted toolchain. This measures
+  toolchain-access latency, not a large codebase build in the mount.
+  CPU/RSS, actual S3 requests, concurrent clients, GC, WAN, p95/p99,
+  per-version underlying physical delta and native clone/rollback remain
+  unmeasured in this diagnostic. One ordered round may be confounded by
+  host contention or warming; repeat balanced independent trials.
+- [Exact workload](../../benchmarks/real-workloads/mounted_sdk.py),
+  [diagnostic orchestration](../../benchmarks/real-workloads/mounted-local.sh),
+  [108 sanitized operation/verification records](data/mounted-sdk-diagnostic-2026-12-29.jsonl)
+  and [24 allocation component records](data/mounted-sdk-allocation-2026-12-29.jsonl).
+  The data are extracted from the archived successful CI artifact and omit
+  internal runner and scratch identifiers. Run the orchestration within a
+  dedicated Linux FUSE-enabled container with no host socket, python3 3.11+,
+  curl, fuse3, util-linux, procps, tar and sufficient scratch disk. Set
+  `WORKROOT` to a fresh private scratch directory and `BENCH` to the
+  absolute path of the workload Python script. The script refuses a missing
+  FUSE device and verifies actual mounts, performs only public downloads and
+  does not contact paid object stores.
 
 ## Comparators, grouped by equivalent storage and semantics
 
