@@ -271,6 +271,15 @@ const S_IFDIR: u32 = 0o0_040_000;
 ///
 /// Locking order: see the module comment.
 /// A lock of the store internals (rank 6, see `chunk_store::sync`).
+/// The metadata error of a failed head write of a commit (`commit_head` of
+/// the write log): `MetaError::Busy` when the flush of the head write ended
+/// on a busy store (review CR-01 of Phase 71), else the old `Corrupted`
+/// text.
+pub(crate) fn head_err(e: crate::wal::WalError) -> MetaError {
+    let crate::wal::WalError::Io(io) = e;
+    busy_or(io, |io| MetaError::Corrupted(format!("commit: head write failed: {}", crate::wal::WalError::Io(io))))
+}
+
 fn lk<T>(v: T) -> sync::Mutex<T> {
     sync::Mutex::new(Rank::Store, v)
 }
@@ -1509,7 +1518,7 @@ impl DictMetadataStore {
                     // commit, so a branch keeps its properties.
                     let note = self.refs.lock().note.clone();
                     wal.commit_head(cut, &cs, chunk_store::ObjectId(commit_key.0), &note)
-                        .map_err(|e| MetaError::Corrupted(format!("commit: head write failed: {e}")))?;
+                        .map_err(head_err)?;
                     self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst);
                 }
                 // A log with no generations (`cut` gave None) has no journal, so

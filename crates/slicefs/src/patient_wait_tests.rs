@@ -5042,6 +5042,138 @@ fn rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_n
     assert!(content == data, "a new mount reads the file back");
 }
 
+/// Review CR-01: wrap the pre-root sync of the commits of `fs` (the content
+/// sync, the last step before the head write). The first time, after the
+/// real sync, it makes the store busy on the commit thread, as
+/// [`busy_at`] does: helpers hold both upload slots and the open pack is
+/// full. So the next flush of the commit is the flush of the head write
+/// (`ChunkStore::commit_branch`), and it waits in the slot wait of the
+/// flush. The helpers go into the slot that it returns.
+fn busy_at_the_head_write(m: &SlowMount, fs: &Arc<SliceFsFilesystem>) -> HelperSlot {
+    let slot: HelperSlot = Arc::new(Mutex::new(None));
+    let (h, slow, weak, armed) = (Arc::clone(&slot), Arc::clone(&m.slow), Arc::downgrade(fs), Arc::new(AtomicBool::new(false)));
+    let cs = Arc::clone(fs.content());
+    fs.meta().set_pre_root_sync(Arc::new(move || {
+        cs.sync().map_err(std::io::Error::other)?;
+        if let Some(fs) = weak.upgrade()
+            && !armed.swap(true, Ordering::SeqCst)
+        {
+            let helpers = Helpers::spawn_on(&slow, &fs, 4 << 10, Some(RIG_HAND_BACK));
+            fill_open_pack(&fs, 85);
+            *h.lock().unwrap() = Some(helpers);
+        }
+        Ok(())
+    }));
+    slot
+}
+
+/// Review CR-01 (SC3, REL-03): the store is busy only after the content
+/// sync of a `root commit`, so the busy wait is in the flush of the head
+/// write (`commit_branch`). The head write ends busy at the engine stall
+/// (`SHORT_SLOT_STALL`, no upload ends). The try must end with
+/// `MetaError::Busy`, so the retry pauses; the store is free in the pause,
+/// and a new whole commit (a second cut) succeeds. A new mount reads the
+/// file back. Before the fix the head write gave
+/// `Corrupted("commit: head write failed: ..")`: no retry, and the root
+/// commit failed.
+#[test]
+fn cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit() {
+    let m = rel03_mount(Some(SHORT_SLOT_STALL));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "head", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(85, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let (seen, _) = busy_at(&m, &fs, None);
+    let slot = busy_at_the_head_write(&m, &fs);
+    let retries = fs.store_busy_retries();
+    let script = free_at_first_retry(&m, &fs, &slot, Box::new(|| {}));
+    let reply = m.manual.drive(STEP, 4 * REL03_STALL, || root_commit(&m, &fs));
+    let at = m.manual.now();
+    m.manual.advance_until(STEP, 2 * FIRST_RETRY_BOUND, || script.ended());
+    script.join();
+    fs.test_set_pause_hook(None);
+    let tries = fs.store_busy_retries() - retries;
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("head");
+    assert!(
+        matches!(reply, Ok(crate::ctl::Reply::Committed { new: true, .. })),
+        "the root commit got {reply:?} at {at:?}: a busy head write must be followed by a new whole commit"
+    );
+    assert_eq!(seen.made(), 2, "the first try and the new whole commit each made a cut");
+    assert!(tries >= 1, "the commit did not meet a busy store: the test did not run the case");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
+/// Review CR-01 (SC3, D-18): as
+/// `cr01_a_root_commit_whose_head_write_meets_a_busy_store_runs_a_new_whole_commit`,
+/// with no progress: the engine stall is the stall limit, and no upload
+/// ends. `root commit` gives up with the busy error at the stall limit (the
+/// text of `MetaError::Busy`, which the CLI maps to exit 75), not with
+/// "corrupted". Its source is the slot wait of the flush of the head write.
+/// After the store is free, the unmount commits and a new mount reads the
+/// file back.
+#[test]
+fn cr01_a_root_commit_whose_head_write_meets_a_stalled_store_gives_meta_error_busy() {
+    let m = rel03_mount(None);
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "head", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(86, 16 << 10);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let slot = busy_at_the_head_write(&m, &fs);
+    let head = fs.meta().head_commit();
+    let before = fs.busy_counters().snapshot();
+    let t0 = m.manual.now();
+    let r = m.manual.drive(STEP, 4 * REL03_STALL, || {
+        let head = fs.hold_head();
+        crate::commit_timer::commit_retrying(&fs, &fs.commit_gate(), None, &head, Some(Duration::ZERO), root_commit_opts())
+    });
+    let waited = m.manual.now() - t0;
+    let after = fs.busy_counters().snapshot();
+    let moved = fs.meta().head_commit() != head;
+    let helpers = slot.lock().unwrap().take();
+    if let Some(mut helpers) = helpers {
+        helpers.free();
+    }
+    let released = fs.test_release(ino, fh);
+    drop(fs);
+    let committed = m.unmount(started);
+    let content = m.read_back("head");
+    let e = match r {
+        Err(e) => e,
+        Ok(o) => panic!("the commit gave {o:?} on a store with no progress"),
+    };
+    let text = e.to_string();
+    match e {
+        slicefs_traits::metadata::MetaError::Busy { stall, source, .. } => {
+            assert_eq!(stall, Some(REL03_STALL), "the busy error names the stall limit");
+            let source = source.expect("the busy error has the store error of the head write as its source");
+            assert!(chunk_store::is_store_busy(&source), "the source is not a busy store error: {source}");
+        }
+        other => panic!("not MetaError::Busy: {other:?}"),
+    }
+    assert!(text.contains("made no progress for") && !text.contains("corrupt"), "the text: {text}");
+    // The first try made progress of its own (the uploads of its object
+    // sync ended before the store was busy), so the retry starts its
+    // no-progress time again after that try: it gives up one stall limit
+    // after the first try ended busy, not one stall limit after its start.
+    assert!(
+        waited >= 2 * REL03_STALL && waited <= 2 * REL03_STALL + 2 * PAUSE_MAX,
+        "the commit gave up after {waited:?}: the first try ends busy at the engine stall {REL03_STALL:?}, and the retry gives up one stall limit later"
+    );
+    assert!(!moved, "the head moved after a busy head write");
+    assert_eq!(after.busy_limit, before.busy_limit + 1, "one busy_limit");
+    assert!(after.slot_wait > before.slot_wait, "the head write did not end at a slot wait");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+    assert!(content == data, "a new mount reads the file back");
+}
+
 /// The options of the retry of `root commit` (D-03: the head lock is the one
 /// lock that a pause may hold).
 fn root_commit_opts() -> crate::handlers::RetryOpts {

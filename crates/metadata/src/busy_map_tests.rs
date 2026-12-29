@@ -75,3 +75,22 @@ fn tree_err_of_a_busy_store_error_is_busy() {
     let e = crate::pmap::tree_err("inode", prolly::Error::Store(chunk_store::Error::Io(io::Error::other("disk gone"))));
     assert!(matches!(e, MetaError::Io(_)), "{e:?}");
 }
+
+/// Review CR-01 of Phase 71: a busy head write of a commit
+/// (`ChunkStore::commit_branch`, whose flush waits for an upload slot) gives
+/// `MetaError::Busy`, not `Corrupted("commit: head write failed: ..")`. The
+/// error goes through the map of the journal (`head_write_err`) and the map
+/// of the commit (`head_err`), as `finish_commit_outcome` does it. Another
+/// head-write error keeps the old text.
+#[test]
+fn a_busy_head_write_of_a_commit_is_busy() {
+    let e = crate::store::head_err(crate::wal::head_write_err(chunk_store::test_busy_error(LIMIT, true)));
+    let MetaError::Busy { stall, .. } = &e else { panic!("a busy head write gave {e:?}") };
+    assert_eq!(*stall, Some(LIMIT));
+    assert!(chunk_store::is_store_busy(e.source().expect("the source of Busy")), "{e:?}");
+    let e = crate::store::head_err(crate::wal::head_write_err(chunk_store::Error::Io(io::Error::other("disk gone"))));
+    match e {
+        MetaError::Corrupted(t) => assert_eq!(t, "commit: head write failed: write log I/O error: chunk store I/O: disk gone"),
+        e => panic!("a disk error of the head write gave {e:?}"),
+    }
+}
