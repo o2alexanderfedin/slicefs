@@ -1,0 +1,165 @@
+# HEAD e216159171b2361a50132da7e1704a59f8e2a1ad
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/src/cli.rs crates/slicefs-cli/src/cmd/mod.rs crates/slicefs-cli/src/cmd/mount.rs crates/slicefs-cli/src/cmd/offline.rs crates/slicefs-cli/src/cmd/refs.rs crates/slicefs-cli/src/cmd/store.rs crates/slicefs-cli/tests/busy_exit_codes.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/crash_inproc/commit_retry.rs crates/slicefs-cli/tests/crash_inproc/fault.rs crates/slicefs-cli/tests/crash_inproc/hosts.rs crates/slicefs-cli/tests/crash_inproc/main.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/reply_after_locks.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-cli/tests/stress_harness.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/app.rs crates/slicefs/src/commit_timer.rs crates/slicefs/src/ctl.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/lib.rs crates/slicefs/src/mount.rs crates/slicefs/src/open.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/pool.rs crates/slicefs/src/rehash.rs crates/slicefs/src/request.rs crates/slicefs/src/retry.rs crates/slicefs/src/roots.rs crates/slicefs/src/store_host.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# each mutation: apply, run the named tests, revert with git checkout -- <file>, check git diff --quiet
+# break: M26 crates/slicefs/src/mount.rs: end_result ignores the busy kind (a text error only)
+test mount::tests::the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error ... FAILED
+---- mount::tests::the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error stdout ----
+thread 'mount::tests::the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error' (131659370) panicked at crates/slicefs/src/mount.rs:3058:9:
+    mount::tests::the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 941 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+test cmd::mount::tests::exit_code_of_a_busy_mount_end_is_75 ... FAILED
+---- cmd::mount::tests::exit_code_of_a_busy_mount_end_is_75 stdout ----
+thread 'cmd::mount::tests::exit_code_of_a_busy_mount_end_is_75' (131668872) panicked at crates/slicefs-cli/src/cmd/mount.rs:138:9:
+assertion `left == right` failed: the store is busy: it made no progress for 60 s (no pack upload ended); the final commit at the unmount failed; the next mount replays a write log that the mount left
+    cmd::mount::tests::exit_code_of_a_busy_mount_end_is_75
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 95 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs/src/mount.rs: exit=0
+RESULT M26: red
+# break: M31 crates/slicefs-cli/src/cmd/offline.rs: gc_exit_code asks exit_code before the index-step check (75 before 3)
+test cmd::offline::tests::gc_exit_code_index_step_wins_over_busy ... ok
+test cmd::offline::tests::gc_exit_code_tells_the_index_step_from_other_errors ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 94 filtered out; finished in 0.00s
+exit=0
+revert: git diff --quiet -- crates/slicefs-cli/src/cmd/offline.rs: exit=0
+RESULT M31: equivalent (no test fails; no error is both an IndexStepFailed and busy, see the summary)
+# break: M31k1 crates/slicefs-cli/src/cmd/offline.rs: killing form of M31: gc_exit_code has no index-step check (exit_code only)
+test cmd::offline::tests::gc_exit_code_index_step_wins_over_busy ... FAILED
+---- cmd::offline::tests::gc_exit_code_index_step_wins_over_busy stdout ----
+thread 'cmd::offline::tests::gc_exit_code_index_step_wins_over_busy' (131674755) panicked at crates/slicefs-cli/src/cmd/offline.rs:137:9:
+    cmd::offline::tests::gc_exit_code_index_step_wins_over_busy
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 95 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs-cli/src/cmd/offline.rs: exit=0
+RESULT M31k1: red
+# break: M31k2 crates/slicefs-cli/src/cmd/offline.rs: killing form of M31: gc_exit_code ignores the busy store (1 as before)
+test cmd::offline::tests::gc_exit_code_index_step_wins_over_busy ... FAILED
+---- cmd::offline::tests::gc_exit_code_index_step_wins_over_busy stdout ----
+thread 'cmd::offline::tests::gc_exit_code_index_step_wins_over_busy' (131676932) panicked at crates/slicefs-cli/src/cmd/offline.rs:139:9:
+assertion `left == right` failed: a busy gc with no index-step failure
+    cmd::offline::tests::gc_exit_code_index_step_wins_over_busy
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 95 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs-cli/src/cmd/offline.rs: exit=0
+RESULT M31k2: red
+# break: M42 crates/slicefs/src/mount.rs: run_joined (joined_result) ignores MountEnd.busy: the plain text error of the record
+test mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error ... FAILED
+---- mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error stdout ----
+thread 'mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error' (131698232) panicked at crates/slicefs/src/mount.rs:7324:13:
+    mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 941 filtered out; finished in 0.21s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs/src/mount.rs: exit=0
+RESULT M42: red
+# break: X-stop-busy crates/slicefs/src/mount.rs: stop_with_busy never gives the busy kind
+test patient_wait_tests::a_mount_whose_final_commit_gives_up_busy_reports_it ... FAILED
+test patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy ... FAILED
+---- patient_wait_tests::a_mount_whose_final_commit_gives_up_busy_reports_it stdout ----
+[08:03:23.317][FUSE] final commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[08:03:23.352][FUSE] final commit: the chunk store stayed busy for 8.3 s (3 new tries); it gives up (Stalled) with the last error
+thread 'patient_wait_tests::a_mount_whose_final_commit_gives_up_busy_reports_it' (131721230) panicked at crates/slicefs/src/patient_wait_tests.rs:5712:5:
+---- patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy stdout ----
+[08:03:23.317][FUSE] final commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[08:03:23.351][FUSE] final commit: the chunk store stayed busy for 8.3 s (3 new tries); it gives up (Stalled) with the last error
+thread 'patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy' (131721231) panicked at crates/slicefs/src/patient_wait_tests.rs:5775:5:
+    patient_wait_tests::a_mount_whose_final_commit_gives_up_busy_reports_it
+    patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 940 filtered out; finished in 0.13s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs/src/mount.rs: exit=0
+RESULT X-stop-busy: red
+# break: X-start-failure crates/slicefs/src/mount.rs: the joined start answers a busy start error as text (Outcome::Error)
+test mount::join_tests::a_joined_mount_whose_start_gives_up_busy_returns_a_typed_busy_error ... FAILED
+---- mount::join_tests::a_joined_mount_whose_start_gives_up_busy_returns_a_typed_busy_error stdout ----
+thread 'mount::join_tests::a_joined_mount_whose_start_gives_up_busy_returns_a_typed_busy_error' (131744928) panicked at crates/slicefs/src/mount.rs:7299:9:
+the error of a busy joined start has no busy type: SendError("write log replay failed: the store made no progress for 7 s; the write log stays as it was, and the next mount replays it again", false)
+    mount::join_tests::a_joined_mount_whose_start_gives_up_busy_returns_a_typed_busy_error
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 941 filtered out; finished in 0.21s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs/src/mount.rs: exit=0
+RESULT X-start-failure: red
+# break: X-end-record crates/slicefs/src/ctl.rs: the store process never writes MountEnd.busy
+test ctl::tests::a_mount_end_record_carries_the_busy_fact ... FAILED
+test mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error ... FAILED
+---- ctl::tests::a_mount_end_record_carries_the_busy_fact stdout ----
+thread 'ctl::tests::a_mount_end_record_carries_the_busy_fact' (131768465) panicked at crates/slicefs/src/ctl.rs:2644:9:
+a busy failure must give a busy record: MountEnd { schema: 1, error: Some("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed"), lines: [], busy: false }
+---- mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error stdout ----
+thread 'mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error' (131768466) panicked at crates/slicefs/src/mount.rs:7325:13:
+    ctl::tests::a_mount_end_record_carries_the_busy_fact
+    mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 940 filtered out; finished in 0.20s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs/src/ctl.rs: exit=0
+RESULT X-end-record: red
+# break: X-serde-default crates/slicefs/src/ctl.rs: MountEnd.busy has no serde default (an old record does not parse)
+test ctl::tests::a_mount_end_record_carries_the_busy_fact ... FAILED
+---- ctl::tests::a_mount_end_record_carries_the_busy_fact stdout ----
+thread 'ctl::tests::a_mount_end_record_carries_the_busy_fact' (131793118) panicked at crates/slicefs/src/ctl.rs:2650:58:
+a record of the old shape (no busy field) must parse: Error("missing field `busy`", line: 1, column: 57)
+    ctl::tests::a_mount_end_record_carries_the_busy_fact
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 941 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs/src/ctl.rs: exit=0
+RESULT X-serde-default: red
+# break: X-finalize-busy crates/slicefs/src/filesystem.rs: the busy kind only for a busy commit, not for a busy finalize of an open file (the 71-09 gap)
+test patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log ... ok
+test patient_wait_tests::a_mount_whose_final_commit_gives_up_busy_reports_it ... ok
+test patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy ... FAILED
+---- patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy stdout ----
+[08:12:03.874][FUSE] final commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[08:12:03.908][FUSE] final commit: the chunk store stayed busy for 8.3 s (3 new tries); it gives up (Stalled) with the last error
+thread 'patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy' (131814342) panicked at crates/slicefs/src/patient_wait_tests.rs:5767:5:
+    patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 939 filtered out; finished in 0.20s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs/src/filesystem.rs: exit=0
+RESULT X-finalize-busy: red
+# break: X-rehash-source crates/slicefs/src/rehash.rs: step_failed drops the error of the step (text only)
+test rehash::tests::a_busy_rehash_copy_keeps_the_busy_type ... FAILED
+test rehash::tests::a_busy_rehash_sync_keeps_the_busy_type ... FAILED
+---- rehash::tests::a_busy_rehash_copy_keeps_the_busy_type stdout ----
+thread 'rehash::tests::a_busy_rehash_copy_keeps_the_busy_type' (131837966) panicked at crates/slicefs/src/rehash.rs:1227:9:
+a busy put of the copy must keep its busy type: rehash stopped before the switch: cannot write a new object: chunk store I/O: no pack upload of the store ended for 60 s (the upload slots stay full). The copy in /stores/copy is not done and is refused at open; run the same slicefs rehash command again to finish it.
+---- rehash::tests::a_busy_rehash_sync_keeps_the_busy_type stdout ----
+thread 'rehash::tests::a_busy_rehash_sync_keeps_the_busy_type' (131837967) panicked at crates/slicefs/src/rehash.rs:1210:9:
+a busy sync must keep its busy type: rehash stopped before the switch: chunk store I/O: no pack upload of the store ended for 60 s (the upload slots stay full). The copy in /stores/copy is not done and is refused at open; run the same slicefs rehash command again to finish it.
+    rehash::tests::a_busy_rehash_copy_keeps_the_busy_type
+    rehash::tests::a_busy_rehash_sync_keeps_the_busy_type
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 940 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs/src/rehash.rs: exit=0
+RESULT X-rehash-source: red
+# break: X-write-source crates/metadata/src/rehash/mod.rs: RehashError::Write has no source again
+test rehash::tests::a_busy_rehash_sync_keeps_the_busy_type ... ok
+test rehash::tests::a_busy_rehash_copy_keeps_the_busy_type ... FAILED
+---- rehash::tests::a_busy_rehash_copy_keeps_the_busy_type stdout ----
+thread 'rehash::tests::a_busy_rehash_copy_keeps_the_busy_type' (131864159) panicked at crates/slicefs/src/rehash.rs:1226:9:
+a busy put of the copy must keep its busy type: rehash stopped before the switch: cannot write a new object: chunk store I/O: no pack upload of the store ended for 60 s (the upload slots stay full). The copy in /stores/copy is not done and is refused at open; run the same slicefs rehash command again to finish it.
+    rehash::tests::a_busy_rehash_copy_keeps_the_busy_type
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 940 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+revert: git diff --quiet -- crates/metadata/src/rehash/mod.rs: exit=0
+RESULT X-write-source: red
+# break: X-exit-mount crates/slicefs-cli/src/cmd/mount.rs: slicefs mount fails with the literal code 1 again
+test cmd::tests::every_fail_site_passes_exit_code ... FAILED
+thread 'cmd::tests::every_fail_site_passes_exit_code' (131867064) panicked at crates/slicefs-cli/src/cmd/mod.rs:193:13:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 95 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+exit=101
+revert: git diff --quiet -- crates/slicefs-cli/src/cmd/mount.rs: exit=0
+RESULT X-exit-mount: red
+MUTATIONS done
