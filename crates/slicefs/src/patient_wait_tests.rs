@@ -5551,13 +5551,31 @@ fn free_slot(slot: &HelperSlot) {
     }
 }
 
+/// A script that frees the helpers of `slot` at the give-up of a busy retry
+/// (the `busy_limit` count moved), with the clock held: a commit after the
+/// give-up would then find a free store and move the head (M36). It waits on
+/// the clock for at most `bound`.
+fn free_at_give_up(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, slot: &HelperSlot, bound: Duration) -> Script {
+    let (manual, fs, slot) = (Arc::clone(&m.manual), Arc::clone(fs), Arc::clone(slot));
+    let seen = fs.busy_counters().snapshot().busy_limit;
+    let event: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let start = manual.now();
+        while fs.busy_counters().snapshot().busy_limit == seen && manual.now() - start < bound {
+            manual.sleep(LOOK);
+        }
+        free_slot(&slot);
+    });
+    script_on(&m.manual, vec![(m.manual.now(), event)])
+}
+
 /// SC3 / D-17 / D-18: the final commit on a store with no progress. The
 /// final unit tries again after the stop flag, and gives up after the stall
 /// limit with no progress (one try of the retry at most after it). It
 /// makes no final commit; the record of the final failure is busy and says
 /// why (the store made no progress), that the next mount replays the write
-/// log, and that the lease stays. The lease stays at the drop. A new mount
-/// on a free store replays the log and reads the file in full. On the plan
+/// log, and that the lease stays. The lease stays at the drop. The store is
+/// free from the give-up on, so a commit after the give-up would move the
+/// head. A new mount replays the log and reads the file in full. On the plan
 /// start (and at the commit of Task 1) the record has no busy kind and no
 /// text (#850 leaves the text to the default of the stop report).
 #[test]
@@ -5570,9 +5588,12 @@ fn rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_w
     let head = fs.meta().head_commit();
     let slot = busy_store(&m, &fs, 92);
     let slot_waits = fs.busy_counters().snapshot().slot_wait;
+    let script = free_at_give_up(&m, &fs, &slot, 4 * REL03_STALL);
     let t0 = m.manual.now();
     let committed = destroy_on(&m, &fs, 4 * REL03_STALL);
     let took = m.manual.now() - t0;
+    m.manual.advance_until(STEP, 4 * REL03_STALL, || script.ended());
+    script.join();
     let (waits, busy, failure) = (fs.busy_counters().snapshot().slot_wait - slot_waits, fs.final_failure_is_busy(), fs.final_failure());
     let moved = fs.meta().head_commit() != head;
     free_slot(&slot);
