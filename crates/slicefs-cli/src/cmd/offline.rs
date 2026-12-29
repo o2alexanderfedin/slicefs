@@ -7,7 +7,7 @@ use slicefs::{App, Config};
 use crate::cli::Cmd;
 use crate::{gc, import, rehash, scrub, seed, stats};
 
-use super::fail;
+use super::{exit_code, fail};
 
 /// The read buffer of the input of `import`: the scanner reads 512-byte
 /// blocks.
@@ -21,7 +21,7 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             let jobs = jobs.map(usize::from);
             let opts = seed::SeedOptions { name, dedup_from, jobs, tar_view, ..seed::SeedOptions::default() };
             if let Err(e) = seed::run_seed_opts(app, &store, &source_dir, &opts) {
-                fail(json, "seed", &e, 1);
+                fail(json, "seed", &e, exit_code(&*e, 1));
             }
         }
         Cmd::Import { store, input, name, tar_view, dedup_from } => {
@@ -31,13 +31,13 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             } else {
                 match std::fs::File::open(&input) {
                     Ok(f) => Box::new(f),
-                    Err(e) => fail(json, "import", &format!("{}: {e}", input.display()), 1),
+                    Err(e) => fail(json, "import", &format!("{}: {e}", input.display()), exit_code(&e, 1)),
                 }
             };
             let opts = import::ImportOptions { name, tar_view, dedup_from, ..import::ImportOptions::default() };
             let input = std::io::BufReader::with_capacity(IMPORT_READ_BUF, reader);
             if let Err(e) = import::run_import(app, &store, input, &opts) {
-                fail(json, "import", &e, 1);
+                fail(json, "import", &e, exit_code(&*e, 1));
             }
         }
         Cmd::Gc { store, grace, name_grace, stay, .. } => {
@@ -47,19 +47,19 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
             let opts = gc::GcOptions { grace: Duration::from_secs(grace), name_grace: Duration::from_secs(name_grace), stay: Duration::from_secs(stay) };
             if let Err(e) = gc::run_gc(app, &store, &opts) {
                 // 3: the store-index step failed, the next gc tries again;
-                // 1: every other error, also damaged packs or missing live
-                // objects.
+                // 75: the store is busy; 1: every other error, also damaged
+                // packs or missing live objects.
                 fail(json, "gc", &e, gc_exit_code(&*e));
             }
         }
         Cmd::Rehash { to, chunk_profile, dry_run, src, dst } => {
             if let Err(e) = rehash::run_rehash(app, &src, dst.as_deref(), to.as_deref(), chunk_profile, dry_run) {
-                fail(json, "rehash", &e, 1);
+                fail(json, "rehash", &e, exit_code(&*e, 1));
             }
         }
         Cmd::Stats { store } => {
             if let Err(e) = stats::run_stats(app, &store, json) {
-                fail(json, "stats", &e, 1);
+                fail(json, "stats", &e, exit_code(&*e, 1));
             }
         }
         Cmd::Scrub { store } => {
@@ -77,9 +77,11 @@ pub fn run(app: &App, config: &Config, command: Cmd, json: bool) {
 }
 
 /// The exit status of a failed `slicefs gc`: 3 for [`gc::IndexStepFailed`],
-/// 1 for every other error.
+/// else [`exit_code`] (75 for a busy store, 1 for every other error). The
+/// decision of Plan 71-12 (reversible): 3 wins over 75, because the
+/// store-index step has its own contract (the next gc tries it again).
 fn gc_exit_code(e: &(dyn std::error::Error + 'static)) -> i32 {
-    if e.downcast_ref::<gc::IndexStepFailed>().is_some() { 3 } else { 1 }
+    if e.downcast_ref::<gc::IndexStepFailed>().is_some() { 3 } else { exit_code(e, 1) }
 }
 
 /// `slicefs report <store>`; `config_status` is the state of the config load.
@@ -98,7 +100,7 @@ pub fn report(app: &App, config: &Config, store: &std::path::Path, json: bool, c
     // Only the fact that a branch was given, never its name.
     let inputs = slicefs::report::Inputs { build: &build, probe: &probe, env: &env, branch_given: config.host.branch.is_some(), config_status: config_status.word(), clock: app.clock(), stats_limit: slicefs::report::STATS_LIMIT };
     if let Err(e) = slicefs::report::run_report(app, store, &inputs, json) {
-        fail(json, "report", &e, 1);
+        fail(json, "report", &e, exit_code(&e, 1));
     }
 }
 

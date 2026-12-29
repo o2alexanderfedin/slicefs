@@ -140,8 +140,10 @@ pub struct Stats {
 pub enum RehashError {
     #[error("cannot read the {what} {}: {source}", .key.to_hex())]
     Read { what: &'static str, key: ObjectKey, source: chunk_store::Error },
+    /// The put failed. The chunk-store error is the source, so a busy store
+    /// stays visible in the chain (owner answer Q2 of Phase 71: exit 75).
     #[error("cannot write a new object: {0}")]
-    Write(chunk_store::Error),
+    Write(#[source] chunk_store::Error),
     #[error("damaged metadata: {0}")]
     Corrupt(String),
     #[error("rehash temp files: {0}")]

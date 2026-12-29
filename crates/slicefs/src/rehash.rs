@@ -919,9 +919,7 @@ impl std::error::Error for StepFailed {
 /// The error of a step with the stop text `text` and the error `e` of the
 /// step ([`StepFailed`]).
 fn step_failed(text: String, e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
-    // Stub of Plan 71-12 Task 2: the error of the step is dropped.
-    let _ = e.into();
-    text.into()
+    Box::new(StepFailed { text, source: e.into() })
 }
 
 /// A stop before the switch at the error `e` of a step ([`before_switch`]

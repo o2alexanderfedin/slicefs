@@ -5,10 +5,11 @@ use slicefs::store_create::{self, Outcome, Request};
 use slicefs::App;
 use crate::cli::StoreCmd;
 
-use super::fail;
+use super::{exit_code, fail};
 
 /// Runs one `slicefs store` subcommand. The result line goes to stdout; the
-/// note of a store that exists goes to stderr. A refusal exits with 1.
+/// note of a store that exists goes to stderr. A refusal exits with 1, a
+/// busy store with 75 (owner answer Q2 of Phase 71).
 pub fn run(app: &App, cmd: StoreCmd, json: bool) {
     let StoreCmd::Create { store, hash, chunk_profile, boundary_salt, format_line } = cmd;
     let want = Request { hash: hash.as_deref(), profile: chunk_profile, salt: boundary_salt, lines: &format_line };
@@ -19,6 +20,6 @@ pub fn run(app: &App, cmd: StoreCmd, json: bool) {
             }
             println!("{}", outcome.line());
         }
-        Err(e) => fail(json, "store create", &e, 1),
+        Err(e) => fail(json, "store create", &e, exit_code(&e, 1)),
     }
 }
