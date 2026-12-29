@@ -1638,6 +1638,49 @@ fn flush_slot_wait_ends_with_busy_at_exactly_the_stall_limit_with_no_progress() 
     r.reads_back(&[], 0);
 }
 
+/// Plan 71-15, a guard of the 71-14 hypothesis (it holds today): each flush
+/// wait counts its stall from its own first turn (its own snapshot of the
+/// progress count and the clock), not from an older time. The store makes
+/// no progress, and the clock moves two stall limits before the flush
+/// starts. Then F waits: row 1 (`slot`, the slot wait of `flush`) or row 2
+/// (the wait for the packs sealed before the call). F must give
+/// `Busy(LIMIT)` exactly one stall limit after its own start, not at once.
+fn a_flush_counts_its_stall_from_its_own_start(slot: bool) {
+    let mut r = Two::case1();
+    match slot {
+        true => r.fill_a(),
+        false => r.seal_a(2),
+    }
+    for _ in 0..(2 * LIMIT).as_secs() {
+        r.manual.advance(STEP);
+    }
+    let waits = r.a.slot_waits();
+    let f = r.flush_a();
+    if slot {
+        until(&|| "the flush does not wait for a slot".to_string(), || r.a.slot_waits() > waits);
+    }
+    let sliced = r.waits_on_clock(f.id);
+    let start = r.manual.now();
+    flush_stall(&r, &f, sliced, start);
+    r.reads_back(&[], 0);
+}
+
+/// See [`a_flush_counts_its_stall_from_its_own_start`]: row 1, the slot
+/// wait of `flush`.
+#[test]
+fn a_flush_slot_wait_counts_its_stall_from_its_own_start() {
+    let _dog = watchdog("a_flush_slot_wait_counts_its_stall_from_its_own_start", DOG);
+    a_flush_counts_its_stall_from_its_own_start(true);
+}
+
+/// See [`a_flush_counts_its_stall_from_its_own_start`]: row 2, the wait for
+/// the packs sealed before the call.
+#[test]
+fn a_flush_upload_wait_counts_its_stall_from_its_own_start() {
+    let _dog = watchdog("a_flush_upload_wait_counts_its_stall_from_its_own_start", DOG);
+    a_flush_counts_its_stall_from_its_own_start(false);
+}
+
 /// Q3: a lost lease ends a waiting flush with `LeaseLost` (before, the flush
 /// waited again). F waits for a slot (row 1). Another writer takes branch
 /// "a" by force, and the renewal of writer A finds the lost lease. The rig
