@@ -1854,13 +1854,13 @@ fn res01_the_next_free_slot_goes_to_the_owner_of_the_reservation() {
 }
 
 /// The drop of the reservation (every end of a retry) gives the kept slot
-/// back: a put that waits for it wakes at once by the notify (the wake cap
-/// is one hour, and the clock does not move), and stores. No slot leaks.
+/// back: a put that waits for it wakes at once by the notify (the rig of
+/// the notify tests: each slice lasts until a wake, up to one hour, and the
+/// clock does not move), and stores. No slot leaks.
 #[test]
 fn res02_the_drop_of_a_reservation_wakes_a_waiting_put_and_gives_the_slot_back() {
     let _dog = watchdog("res02_the_drop_of_a_reservation_wakes_a_waiting_put_and_gives_the_slot_back", DOG);
-    let mut r = Two::case1();
-    r.a.set_slot_wake(Duration::from_secs(3600));
+    let mut r = notify_rig();
     let res = Arc::new(SlotReservation::new());
     reserved_with_one_free_slot(&mut r, &res);
     let data = noise(503, OBJECT);
