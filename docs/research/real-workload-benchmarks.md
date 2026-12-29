@@ -112,11 +112,114 @@ WORKROOT="$work" python3 -B benchmarks/real-workloads/sdk_retention.py
 The archive baseline recompresses the input tree. An SDK distributor would
 normally serve the already compressed publisher artifacts (220,943,149 bytes
 total). The local ingestion win therefore does not establish a publication or
-deployment win against prebuilt downloads. A separate S3 publication and
-delivery benchmark will use the unchanged official archives and measure actual
-client/server stream bytes and end-to-end restoration plus executable
-readiness. Test installed-version delta delivery and retained-version activation
+deployment win against prebuilt downloads. The separate S3 publication and delivery benchmark below uses the unchanged
+official archives and measures actual client/server stream bytes and
+end-to-end restoration plus executable readiness. Test installed-version delta delivery and retained-version activation
 separately. No network, native mount, single-file recovery, GC under load,
 interruption/durability or long-term retention outcome is inferred from this
 experiment. Further customer scenarios (shared filesystem, ML datasets,
 build/agent workspaces and recovery under load) remain unmeasured here.
+
+## S3 publication and full SDK delivery (prebuilt archive baseline)
+
+**Measured 2026-12-29 UTC.** 56 operations in four balanced rounds (24
+publications, 32 full client deliveries), all eight arms completed with exact
+manifest checks. This follows the local retention experiment but changes the
+boundary: the publisher archive baseline uploads the original verified Go SDK
+tar.gz files unchanged. SliceFS imports the equivalent expanded SDK trees with
+`seed --tar-view --jobs 2` and prior `--dedup-from` refs, then serves each
+version through `root tar`. Both arms use the same local VersityGW S3 server.
+This is deliberately an end-to-end comparison of two practical workflows, not
+an isolated compression or multipart throughput microbenchmark.
+
+### Results
+
+All times are seconds and stream byte quantities are MiB (2^20 bytes).
+Upload/download refer to client→S3 and S3→client stream bytes, including
+HTTP headers and retries. Total publish metrics are medians of per-round sums;
+full delivery is the pooled median over 16 deliveries per arm.
+
+| Metric | SliceFS 2.9.2 | Original publisher tar.gz |
+|---|---:|---:|
+| Allocated bucket storage, 3 versions (MiB) | 159.64 | 210.72 |
+| First publish time (s) | 177.49 | 0.49 |
+| Second publish time (s) | 170.77 | 0.53 |
+| Third publish time (s) | 172.51 | 0.41 |
+| Total publication (s) | 520.77 | 1.43 |
+| First publish upload (MiB) | 133.73 | 70.23 |
+| Second publish upload (MiB) | 69.38 | 70.23 |
+| Third publish upload (MiB) | 95.66 | 70.25 |
+| Total publish upload (MiB) | 298.77 | 210.71 |
+| First publish download (MiB) | 187.01 | <0.001 |
+| Second publish download (MiB) | 213.53 | <0.001 |
+| Third publish download (MiB) | 229.48 | <0.001 |
+| Total publish download (MiB) | 629.71 | 0.001 |
+| Full client delivery + go version (s) | 27.22 | 3.32 |
+| Full delivery incoming stream (MiB) | 120.05 | 70.23 |
+| Full delivery outgoing stream (MiB) | 5.44 | <0.001 |
+| Rollback to first version, full fresh extraction (s) | 27.22 | 3.32 |
+| Rollback incoming stream (MiB) | 120.05 | 70.23 |
+
+**Interpretation:** allocated bucket space was 24.2% lower with SliceFS, but
+the prebuilt archive won the end-to-end publication and full delivery
+workflows decisively. SliceFS spent substantially more time and traffic than
+the archive baseline: 41.8% more total uploaded stream bytes and roughly
+630 MiB of additional server-to-publisher traffic; its full client delivery was
+8.2× slower with 70.9% more incoming bytes. No independent request counts or
+per-operation breakdown were collected; these results expose a concrete
+amplification problem, not its proven cause. The first publish includes seed
+work that is absent when serving an already compressed archive. Compare
+versions and backend optimizations with identical input and seed workflow
+to isolate implementation-level gains.
+
+Variation across rounds: cumulative publication 407.59–625.00 s (SliceFS)
+and 1.28–1.64 s (archive); total publication upload 298.73–298.81 MiB and
+210.71 MiB; total publication download 629.34–631.41 MiB and ~0.001 MiB.
+Pooled delivery times 19.73–37.62 s and 2.93–9.07 s. No tail-percentile
+claims are justified by four rounds.
+
+### Reproduction and measurement boundaries
+
+- Same three official Go SDKs and SliceFS release binary as above; SHA-256
+  pinned and checked before use. VersityGW is extracted from a digest-pinned
+  public OCI image without requiring a container daemon or privileged access.
+  The server listens on loopback with disposable test credentials.
+- Four alternating rounds, fresh test buckets and fresh publisher state in
+  each arm; consumer local-dir retained across version transitions but each
+  materialized output tree deleted after verification. Deliver first → second →
+  third → first. Bucket/server and publisher setup outside publication timing.
+- Transparent loopback TCP forwarding counts application-stream bytes in both
+  directions. It includes request/response headers and retries, not TCP/IP
+  framing, actual WAN latency, network egress pricing or request counts.
+  Counters require drained connections and reject proxy errors.
+- Each delivery runs the restored SDK's `go version` with expected version
+  and independently verifies the full path/type/mode/file hash/symlink
+  manifest outside the timed operation. This checks materialization and minimal
+  executable readiness, not actual compilation or a lazy-mount workflow.
+- Run the [exact harness](../../benchmarks/real-workloads/sdk_delivery.py)
+  with [OCI extraction helper](../../benchmarks/real-workloads/extract-s3-emulator.py)
+  from a Linux x86_64 machine as above, with a curl build supporting
+  `--aws-sigv4`, and network access to the pinned public artifacts. It only
+  starts a loopback server and does not contact paid cloud storage.
+  [56 operation records](data/sdk-delivery-2026-12-29.jsonl) and
+  [8 bucket-storage records](data/sdk-delivery-buckets-2026-12-29.jsonl)
+  contain every measured sample.
+
+```sh
+work=$(mktemp -d /tmp/slicefs-real-workloads.XXXXXX)
+WORKROOT="$work" python3 -B benchmarks/real-workloads/sdk_delivery.py
+```
+
+### Follow-up
+
+Measure request methods, payload vs headers and pack/index/metadata reads
+during each seed and root tar phase. Compare release vs current optimized
+backend with identical artifacts and configuration; keep the original prebuilt
+archive comparator. Introduce a genuinely incremental consumer that starts
+with installed v1 (both arms have the same v1), include preparation cost and
+check a tiny offline Go build/run. Evaluate atomic activation of a retained
+version separately from a full fresh extraction; both products may switch
+a retained tree using a pointer. Do not claim that current SliceFS root tar
+reuses an already installed tree or that dedup savings automatically reduce
+transfer bytes. Native mount, high RTT, request pricing and crash safety
+remain distinct unmeasured scenarios.
