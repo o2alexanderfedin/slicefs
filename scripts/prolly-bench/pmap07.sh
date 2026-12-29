@@ -39,7 +39,10 @@ case "$MODE" in
     fi
     DIR=$(cd "$DIR" && pwd)
     mkdir -p "$DIR/crates/metadata/tests/support"
-    cp "$REPO/crates/metadata/tests/commit_bench.rs" "$DIR/crates/metadata/tests/commit_bench.rs"
+    # v2.3.0 accepted synthetic keys through set_manifest; the current
+    # implementation validates store hashes and uses a test-only helper.
+    sed "s/metadata::testkit::set_raw_manifest(\&meta, ino, /meta.set_manifest(ino, /g" \
+      "$REPO/crates/metadata/tests/commit_bench.rs" > "$DIR/crates/metadata/tests/commit_bench.rs"
     cp "$HERE/pmap07/report_flat.rs" "$DIR/crates/metadata/tests/support/pmap07_report.rs"
     echo "v230 head=$(git -C "$DIR" rev-parse --short HEAD)"
     git -C "$DIR" status --short
@@ -66,7 +69,7 @@ case "$MODE" in
         rustc -V
         grep MemAvailable /proc/meminfo
         df -h /work
-        cd /src && if grep -q "^extended-tests" crates/metadata/Cargo.toml; then cargo test --release --locked -p metadata --features extended-tests --test commit_bench -- --exact one_change_commit_at_scale --nocapture; else cargo test --release --locked -p metadata --test commit_bench -- --ignored --exact one_change_commit_at_scale --nocapture; fi
+        cd /src && if grep -q "^extended-tests" crates/metadata/Cargo.toml; then cargo test --release --locked -p metadata --features extended-tests --test commit_bench -- --exact one_change_commit_at_scale --nocapture; elif grep -q "^#\[ignore" crates/metadata/tests/commit_bench.rs; then cargo test --release --locked -p metadata --test commit_bench -- --ignored --exact one_change_commit_at_scale --nocapture; else cargo test --release --locked -p metadata --test commit_bench -- --exact one_change_commit_at_scale --nocapture; fi
       ' </dev/null > "$OUT" 2>&1 || rc=$?
     exit "$rc"
     ;;
