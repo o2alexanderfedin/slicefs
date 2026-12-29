@@ -244,3 +244,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 925 filtered out
 error: test failed, to rerun pass `-p slicefs --lib`
 # revert: git diff --quiet -- crates/slicefs/src/filesystem.rs exit=0
 RESULT X-heed-shutdown-site: red
+
+# loop
+# 71-sc7-loop.sh 120 6 (the whole patient_wait_tests module, 6 processes at a time) at 2d69c969 (the Task 2 code and tests, the mutations reverted)
+SC7 runs=120 failed_runs=0 g839_failures=0 other_failures=0 load=166.02/133.14
