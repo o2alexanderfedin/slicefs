@@ -39,26 +39,26 @@ pub fn scrub_index_with_repair(store: &Store, writable: bool, finding: &mut dyn 
 fn scan_index(store: &Store, finding: &mut dyn FnMut(String)) -> Result<bool> {
     let mut repair = false;
     let keys = store.again(|| store.values.list(Space::Index, MANIFEST_PREFIX, None, 1))?;
-    if let Some((key, _)) = keys.into_iter().next() {
-        if let Some((bytes, version)) = store.get(Space::Index, &key)? {
-            if Manifest::is_unknown_version(&bytes) {
-                return Ok(false);
-            }
-            if parse_manifest_key(&key).is_none() {
-                finding(format!("store index: malformed manifest key {key}; investigate the index key"));
-            } else if let Some(manifest) = Manifest::from_bytes(&bytes) {
-                for name in manifest.objects() {
-                    if let Err(e) = verify(store, name)
-                        && store.get(Space::Index, &key)?.is_some_and(|(_, v)| v == version)
-                    {
-                        repair |= matches!(e.kind, ErrorKind::NotFound | ErrorKind::Corrupt);
-                        finding(object_finding(name, &e));
-                    }
+    if let Some((key, _)) = keys.into_iter().next()
+        && let Some((bytes, version)) = store.get(Space::Index, &key)?
+    {
+        if Manifest::is_unknown_version(&bytes) {
+            return Ok(false);
+        }
+        if parse_manifest_key(&key).is_none() {
+            finding(format!("store index: malformed manifest key {key}; investigate the index key"));
+        } else if let Some(manifest) = Manifest::from_bytes(&bytes) {
+            for name in manifest.objects() {
+                if let Err(e) = verify(store, name)
+                    && store.get(Space::Index, &key)?.is_some_and(|(_, v)| v == version)
+                {
+                    repair |= matches!(e.kind, ErrorKind::NotFound | ErrorKind::Corrupt);
+                    finding(object_finding(name, &e));
                 }
-            } else if store.get(Space::Index, &key)?.is_some_and(|(_, v)| v == version) {
-                repair = true;
-                finding(format!("store index: malformed manifest {key}; run slicefs gc --rebuild-index"));
             }
+        } else if store.get(Space::Index, &key)?.is_some_and(|(_, v)| v == version) {
+            repair = true;
+            finding(format!("store index: malformed manifest {key}; run slicefs gc --rebuild-index"));
         }
     }
     // Deltas are immutable create-once keys. Check each page in turn; a delta
