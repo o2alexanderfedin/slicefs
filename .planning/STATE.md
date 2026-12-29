@@ -4,18 +4,18 @@ milestone: v2.10
 milestone_name: Writes do not fail under load
 current_phase: 71
 current_phase_name: "Release, replay and commit on a busy store (#422)"
-status: executing
-stopped_at: Phase 71 context gathered
-last_updated: "2026-12-27T03:24:34.574Z"
-last_activity: 2026-12-26
-last_activity_desc: Phase 70 complete, transitioned to Phase 71
-state_head: 3d932fe3f0d3b7473b54b9be413036ad3fefa039
+status: phase-complete
+stopped_at: "Phase 71 complete (71-16: slot reservation, final gates)"
+last_updated: "2026-12-29T22:27:17.877Z"
+last_activity: 2026-12-29
+last_activity_desc: Phase 71 complete (16 plans; 71-16 the slot reservation of root commit)
+state_head: abc4548296f153bd42eb4c287425f4d2a66456e7
 progress:
   total_phases: 7
-  completed_phases: 1
-  total_plans: 36
-  completed_plans: 22
-  percent: 14
+  completed_phases: 2
+  total_plans: 38
+  completed_plans: 38
+  percent: 29
 ---
 
 # Project State
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase: 71 (Release, replay and commit on a busy store (#422)) — READY TO EXECUTE
-Plan: Not started
-Status: Ready to execute
-Last activity: 2026-12-26 — Phase 70 complete, transitioned to Phase 71
+Phase: 71 (Release, replay and commit on a busy store (#422)) — COMPLETE
+Plan: 16 of 16 (71-16: a slot reservation for the cut of root commit)
+Status: Phase complete; branch gsd/phase-71-busy-store, not pushed, no PR
+Last activity: 2026-12-29 — Phase 71 complete; WAIT-03, REL-01, REL-02, REL-03 done
 
 
 ## Performance Metrics
@@ -355,6 +355,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 70]: 70-06: M38 needs a new test (WINDOW free in wait_slot_event after a try that found no slot); the 70-01 test sees the pre-wait only
 - [Phase 70]: 70-07: the slow-link floor in limits.md uses the pack size of the code (32 MiB default, up to 64 MiB), not the 8-16 MiB of the plan context
 - [Phase 70]: 70-07: config.md says apart that the stop signal does not end the slot wait (D-04)
+- [Phase 71]: 71-16: the root commit retry keeps the next free upload slot for its cut (storage_engine::SlotReservation) in place of the growing hand-back of 71-15; the cut hands back at once at each try (D-15 again); the reservation ends at the made cut, at every end of the retry and at the close of the front
 
 ### Pending Todos
 
@@ -449,9 +450,9 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-26T17:38:14.525Z
-Stopped at: Phase 71 context gathered
-Resume file: .planning/phases/71-release-replay-and-commit-on-a-busy-store-422/71-CONTEXT.md
+Last session: 2026-12-29T22:27:03.578Z
+Stopped at: Phase 71 complete (71-16: slot reservation, final gates)
+Resume file: None
 
 ## Operator Next Steps
 
