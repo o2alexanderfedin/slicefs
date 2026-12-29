@@ -827,7 +827,7 @@ mod tests {
         assert_eq!(paged, expected);
         assert_eq!(store.list_longer_than(Space::Branch, &prefix, 24).unwrap(), expected);
         let reopened = SharedDir::open(dir.path()).unwrap();
-        reopened.remove(Space::Branch, &escaped).unwrap();
+        Values::remove(&reopened, Space::Branch, &escaped).unwrap();
         expected.retain(|key| key != &escaped);
         assert_eq!(store.list_longer_than(Space::Branch, &prefix, 24).unwrap(), expected);
         assert!(store.list_longer_than(Space::Index, "", 0).unwrap().is_empty());
