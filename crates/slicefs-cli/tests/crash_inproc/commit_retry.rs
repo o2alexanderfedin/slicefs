@@ -574,6 +574,7 @@ pub fn round(seed: u64, stop: Option<(Class, u64)>) -> RetrySeen {
     let hooked = hook(&a.fs, &clock, &fault, &load, seed);
     let retries_before = a.fs.store_busy_retries();
     let committed: Arc<Mutex<Option<Committed>>> = Arc::new(Mutex::new(None));
+    let (tracked_tx, tracked) = std::sync::mpsc::channel::<()>();
     let commit = {
         let (fs, clock, out) = (Arc::clone(&a.fs), Arc::clone(&clock), Arc::clone(&committed));
         std::thread::Builder::new()
@@ -581,6 +582,7 @@ pub fn round(seed: u64, stop: Option<(Class, u64)>) -> RetrySeen {
             .spawn(move || {
                 // A tracked loop: the clock moves only while it waits on the clock.
                 let track = clock.track("the commit of the load");
+                let _ = tracked_tx.send(());
                 let head = fs.hold_head();
                 let r = commit_of_the_load(&fs, &head);
                 drop(head);
@@ -592,6 +594,10 @@ pub fn round(seed: u64, stop: Option<(Class, u64)>) -> RetrySeen {
             })
             .unwrap()
     };
+    // The clock moves only after the commit thread has its track: else the
+    // round can move the clock past the whole first try before the commit
+    // starts (seen once on Linux under the load of the whole binary).
+    tracked.recv_timeout(EVENT).expect("the commit thread did not start");
     let done = || committed.lock().unwrap().is_some();
 
     // The first try: until the retry counted a busy try (it pauses now), or
