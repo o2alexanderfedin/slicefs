@@ -225,6 +225,14 @@ struct Flight {
     /// [`Writer::try_put`]): that caller reads the count before its try and
     /// sees each event since then.
     events: u64,
+    /// The reservation of each kind of slot (index 0: the slots of the packs
+    /// of many objects, 1: the large slots), if one is registered (see
+    /// [`crate::SlotReservation`]). A put or a flush that is not its owner
+    /// sees one slot fewer of that kind ([`Writer::slot_free`]). It ends at
+    /// the release or the drop of the reservation and at
+    /// [`Writer::set_closing`]; each end adds 1 to `events` and wakes the
+    /// waiters.
+    reserved: [Option<Arc<crate::reserve::Claim>>; 2],
 }
 
 /// A sealed pack that one thread uploads.
@@ -1439,6 +1447,11 @@ impl Writer {
     #[doc(hidden)]
     pub fn set_closing(&self, on: bool) {
         self.core.closing.store(on, Ordering::SeqCst);
+        // A closing front keeps no slot for a reservation: its owner gets
+        // `Stopped` as each other put does.
+        if on {
+            lock(&self.core.flight).reserved = [None, None];
+        }
         self.core.wake_slot_waiters();
     }
 
@@ -1672,13 +1685,23 @@ impl Writer {
         }
     }
 
-    /// True when an upload slot of the kind `large` is free: a large pack
-    /// counts against the large slots, any other sealed pack against the
-    /// slots of the packs of many objects.
+    /// True when an upload slot of the kind `large` is free for the calling
+    /// thread: a large pack counts against the large slots, any other sealed
+    /// pack against the slots of the packs of many objects. A reservation of
+    /// that kind that the thread does not own keeps one slot (see
+    /// [`crate::SlotReservation`]).
     fn slot_free(&self, fl: &Flight, large: bool) -> bool {
         let t = &self.store.t;
         let slots = if large { t.large_slots() } else { t.seals_in_flight };
-        fl.packs.iter().filter(|s| s.large == large).count() < slots.max(1)
+        let kept = fl.reserved[usize::from(large)].as_ref().is_some_and(|c| !crate::reserve::owns(c));
+        fl.packs.iter().filter(|s| s.large == large).count() + usize::from(kept) < slots.max(1)
+    }
+
+    /// True when a reservation of the kind `large` is registered in this
+    /// writer (see [`crate::SlotReservation`]), for tests.
+    #[doc(hidden)]
+    pub fn slot_reserved(&self, large: bool) -> bool {
+        lock(&self.core.flight).reserved[usize::from(large)].is_some()
     }
 
     /// The object is in a pack of the dedup map, of a base snapshot or of the
@@ -2366,7 +2389,10 @@ impl Writer {
     ///    `flush` does.
     /// 5. The hand-back of the calling thread (see [`crate::HandBack`]) has
     ///    passed: the put gives `Busy(hand-back)`. The stall comes first, so
-    ///    a tie goes to the stall.
+    ///    a tie goes to the stall. A thread in the owner scope of a
+    ///    [`crate::SlotReservation`] registers it here, for the kind `large`,
+    ///    with `flight` still held: the next slot that frees stays free for
+    ///    it.
     ///
     /// Each exit with `Busy` adds 1 to `busy.slot_wait`. Else the turn waits
     /// one slice of the time to the earlier end. The real time of the slice
@@ -2409,6 +2435,9 @@ impl Writer {
         if let Some(y) = HandBack::current() {
             let end = from.saturating_add(y);
             if now >= end {
+                if let Some(claim) = crate::reserve::current() {
+                    self.core.reserve(&mut fl, large, claim);
+                }
                 self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
                 self.slot_yields.fetch_add(1, Ordering::Relaxed);
                 return Err(Error::Busy(y));
@@ -2617,7 +2646,6 @@ impl Writer {
     /// sets it before its own flush. The hand-back of the thread is not read
     /// either.
     pub fn flush(&self) -> Result<()> {
-        let limit = self.store.t.seals_in_flight.max(1);
         // The stall and the wait scope of the whole call (see `flush_turn`).
         let mut w = FlushWait { stall: None, scope: None };
         let mut upto = 0;
@@ -2630,8 +2658,9 @@ impl Writer {
                     break fl.next;
                 }
                 // The open packs of many objects wait for the slots of such
-                // packs only: a large pack in flight does not hold them.
-                if fl.packs.iter().filter(|s| !s.large).count() >= limit {
+                // packs only: a large pack in flight does not hold them. A
+                // reservation that this thread does not own keeps one slot.
+                if !self.slot_free(&fl, false) {
                     drop(opens);
                     self.slot_waits.fetch_add(1, Ordering::Relaxed);
                     self.flush_wait_slot(&mut w, fl)?;
@@ -3484,6 +3513,36 @@ impl Core {
         fl.events = fl.events.wrapping_add(1);
         drop(fl);
         self.slot.notify_all();
+    }
+
+    /// Registers `claim` for the kind `large` (see [`crate::SlotReservation`]),
+    /// when that kind has no reservation and no other writer keeps `claim`.
+    /// The caller holds `fl`, the `flight` lock of this core, and found no
+    /// free slot of that kind. No wake: a reservation only keeps a slot.
+    fn reserve(self: &Arc<Self>, fl: &mut Flight, large: bool, claim: Arc<crate::reserve::Claim>) {
+        let k = usize::from(large);
+        if fl.reserved[k].is_none() && claim.note(self) {
+            fl.reserved[k] = Some(claim);
+        }
+    }
+
+    /// Ends each reservation of `claim` in this core, as an event of the
+    /// slot wait: the change, then `events`, then the wake, with no lost
+    /// wake (see `Writer::slot_turn`). The caller holds no lock of this core.
+    pub(crate) fn unreserve(&self, claim: &Arc<crate::reserve::Claim>) {
+        let mut fl = lock(&self.flight);
+        let mut ended = false;
+        for r in &mut fl.reserved {
+            if r.as_ref().is_some_and(|c| Arc::ptr_eq(c, claim)) {
+                *r = None;
+                ended = true;
+            }
+        }
+        if ended {
+            fl.events = fl.events.wrapping_add(1);
+            drop(fl);
+            self.slot.notify_all();
+        }
     }
 
     /// The pack whose write ended that the index of places of this writer

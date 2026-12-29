@@ -16,7 +16,7 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, PackName, SharedPacks, Space, StoreError, Values};
-use storage_engine::{BusySnapshot, Clock, Error, HandBack, InScope, ManualClock, ObjectId, Put, SlotWait, Store, Tuning, Writer};
+use storage_engine::{BusySnapshot, Clock, Error, HandBack, InScope, ManualClock, ObjectId, Put, SlotReservation, SlotWait, Store, Tuning, Writer};
 
 /// The default stall limit of the slot wait (`mount.stall_limit`, 60 s).
 const LIMIT: Duration = Duration::from_secs(60);
@@ -1797,4 +1797,160 @@ fn flush_sees_an_upload_end_between_its_reads_of_the_count_and_the_clock() {
     assert_eq!(r.spy.first_read_from(f.id, start + 2 * LIMIT), Some(start + 2 * LIMIT), "the flush did not read the clock one stall limit after the upload end");
     assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
     r.reads_back(&[], 0);
+}
+
+// ── Plan 71-16 (review WR-01 of Phase 71): the slot reservation ─────────────
+
+/// Runs `f` on a new thread in the owner scope of `res`, with the hand-back
+/// `hand` (as the cut of a `root commit`: zero), and gives the result
+/// within `EVENT` of real time (`None`: the call did not return).
+fn as_owner<T: Send + 'static>(res: &Arc<SlotReservation>, hand: Option<Duration>, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    let res = Arc::clone(res);
+    std::thread::Builder::new()
+        .name("the owner".to_string())
+        .spawn(move || {
+            let _hand = HandBack::enter(hand);
+            let _own = res.enter();
+            tx.send(f()).ok();
+        })
+        .unwrap();
+    // real time: watchdog: the bound of the result of the owner call on its own thread
+    rx.recv_timeout(EVENT).ok()
+}
+
+/// Case 1 with both slots of writer A held, and a put of the owner of `res`
+/// that hands back at once: it registers the reservation. Then one held
+/// upload ends, so one slot is free.
+fn reserved_with_one_free_slot(r: &mut Two, res: &Arc<SlotReservation>) {
+    r.fill_a();
+    let a = r.a.clone();
+    let got = as_owner(res, Some(Duration::ZERO), move || a.put(&noise(500, OBJECT))).expect("the put of the owner returns at its hand-back");
+    assert!(matches!(got, Err(Error::Busy(d)) if d == Duration::ZERO), "the put of the owner gave {got:?}: it must hand back at once");
+    assert!(r.a.slot_reserved(false), "the hand-back of the owner did not register the reservation");
+    r.gate.release_one();
+}
+
+/// The next free slot is kept for the owner: after one held upload ends, a
+/// put that is not the owner finds no slot (`try_put`: `NoSlot`, nothing
+/// changes), and a put of the owner gets the slot at once (no wait). The
+/// release ends the reservation.
+#[test]
+fn res01_the_next_free_slot_goes_to_the_owner_of_the_reservation() {
+    let _dog = watchdog("res01_the_next_free_slot_goes_to_the_owner_of_the_reservation", DOG);
+    let mut r = Two::case1();
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    let other = noise(501, OBJECT);
+    assert_eq!(r.a.try_put(&other).unwrap(), Put::NoSlot { large: false }, "a put that is not the owner took the kept slot");
+    let (a, mine) = (r.a.clone(), noise(502, OBJECT));
+    let waits = r.a.slot_waits();
+    let got = as_owner(&res, Some(Duration::ZERO), move || a.put(&mine)).expect("the put of the owner returns");
+    assert!(got.is_ok(), "the put of the owner gave {got:?}: the kept slot is for it");
+    assert_eq!(r.a.slot_waits(), waits, "the put of the owner waited for a slot");
+    res.release();
+    assert!(!r.a.slot_reserved(false), "the release did not end the reservation");
+    r.reads_back(&[noise(502, OBJECT)], 0);
+}
+
+/// The drop of the reservation (every end of a retry) gives the kept slot
+/// back: a put that waits for it wakes at once by the notify (the wake cap
+/// is one hour, and the clock does not move), and stores. No slot leaks.
+#[test]
+fn res02_the_drop_of_a_reservation_wakes_a_waiting_put_and_gives_the_slot_back() {
+    let _dog = watchdog("res02_the_drop_of_a_reservation_wakes_a_waiting_put_and_gives_the_slot_back", DOG);
+    let mut r = Two::case1();
+    r.a.set_slot_wake(Duration::from_secs(3600));
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    let data = noise(503, OBJECT);
+    let (waits, t0) = (r.a.slot_waits(), r.manual.now());
+    let p = r.put_a(&data);
+    until(&|| "the put does not wait for the kept slot".to_string(), || r.a.slot_waits() > waits && r.spy.has_sliced(p.id));
+    assert!(p.now().is_none(), "the put that is not the owner did not wait for the kept slot");
+    drop(res);
+    let Some((got, at)) = p.wait() else {
+        panic!("the put did not wake at the drop of the reservation: the kept slot leaked, or the drop did not wake it");
+    };
+    assert!(got.is_ok(), "the put gave {got:?} at {at:?}");
+    assert_eq!(at, t0, "the clock moved: the put woke at a slice, not by the notify");
+    assert!(!r.a.slot_reserved(false), "the drop did not end the reservation");
+    r.reads_back(&[data], 0);
+}
+
+/// No writer starvation: with two slots, a reservation keeps one slot only.
+/// When the held uploads end, a put that is not the owner stores at once
+/// (it seals a pack into the other slot) while the reservation is in place.
+#[test]
+fn res03_with_two_slots_other_puts_still_store_while_a_reservation_waits() {
+    let _dog = watchdog("res03_with_two_slots_other_puts_still_store_while_a_reservation_waits", DOG);
+    let mut r = Two::case1();
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    r.gate.release_one();
+    let data = noise(504, OBJECT);
+    let progress = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
+    assert!(matches!(r.a.try_put(&data).unwrap(), Put::Stored(_)), "a put that is not the owner found no slot: the reservation keeps more than one slot");
+    assert!(r.a.slot_reserved(false), "the reservation ended: the test did not run the case");
+    r.a.flush().unwrap();
+    assert!(r.s.progress.load(std::sync::atomic::Ordering::Acquire) > progress, "the put of the other writer uploaded no pack");
+    drop(res);
+    r.reads_back(&[data], 0);
+}
+
+/// The close of the front ends the reservation (its owner gets `Stopped`
+/// as each other put does), with a wake of the slot waiters.
+#[test]
+fn res04_the_close_flag_ends_the_reservation() {
+    let _dog = watchdog("res04_the_close_flag_ends_the_reservation", DOG);
+    let mut r = Two::case1();
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    let events = r.a.slot_events();
+    r.a.set_closing(true);
+    assert!(!r.a.slot_reserved(false), "the close did not end the reservation");
+    assert!(r.a.slot_events() > events, "the close did not count an event");
+    r.a.set_closing(false);
+    drop(res);
+    r.reads_back(&[], 0);
+}
+
+/// A flush of a thread that is not the owner does not take the kept slot:
+/// it waits for a slot (one more slot wait) while the reservation is in
+/// place. The flush of the owner takes it at once: with one slot, an owner
+/// whose own sync could not use the kept slot would wait for itself.
+#[test]
+fn res05_a_flush_waits_for_the_kept_slot_unless_it_is_the_owner() {
+    let _dog = watchdog("res05_a_flush_waits_for_the_kept_slot_unless_it_is_the_owner", DOG);
+    let mut r = Two::case1();
+    let res = Arc::new(SlotReservation::new());
+    reserved_with_one_free_slot(&mut r, &res);
+    let waits = r.a.slot_waits();
+    let f = r.flush_a();
+    until(&|| "the flush that is not the owner does not wait for a slot".to_string(), || r.a.slot_waits() > waits);
+    assert!(f.now().is_none(), "the flush that is not the owner returned");
+    r.gate.open();
+    let Some((got, _)) = f.wait() else { panic!("the flush did not return after the holds ended") };
+    assert!(got.is_ok(), "the flush gave {got:?}");
+    drop(res);
+
+    // One slot: the owner flush uses the slot that its reservation keeps.
+    let mut one = Two::new(Tuning { pack_objects: 1, seals_in_flight: 1, ..Tuning::default() });
+    one.gate.hold_next(1);
+    let filled: Vec<Vec<u8>> = (1..=2).map(|n| noise(600 + n, OBJECT)).collect();
+    one.fillers.push(one.spawn_puts("held-1", filled.clone()));
+    one.gate.wait_held(1);
+    one.filled = filled;
+    let res = Arc::new(SlotReservation::new());
+    let a = one.a.clone();
+    let got = as_owner(&res, Some(Duration::ZERO), move || a.put(&noise(610, OBJECT))).expect("the put of the owner returns");
+    assert!(matches!(got, Err(Error::Busy(_))), "the put of the owner gave {got:?}");
+    assert!(one.a.slot_reserved(false), "no reservation: the test did not run the case");
+    one.gate.release_one();
+    let (a, waits) = (one.a.clone(), one.a.slot_waits());
+    let got = as_owner(&res, None, move || a.flush()).expect("the flush of the owner did not return: it waited for its own reservation");
+    assert!(got.is_ok(), "the flush of the owner gave {got:?}");
+    assert_eq!(one.a.slot_waits(), waits, "the flush of the owner waited for a slot");
+    drop(res);
+    one.reads_back(&[], 0);
 }

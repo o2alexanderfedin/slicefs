@@ -27,6 +27,7 @@ pub mod liveness;
 mod pack;
 pub mod pack_list;
 mod reader;
+mod reserve;
 mod record;
 pub mod snapshot;
 pub mod snap_make;
@@ -46,6 +47,7 @@ pub use branch_log::{BranchLog, BranchRecord, DirHome, LogHome, Locked, OnDead, 
 pub use buffers::{Buffers, BUFFER_CLASSES, DEFAULT_BUFFER_BYTES};
 pub use busy::{BusyCounters, BusySnapshot};
 pub use stall::{HandBack, Stall, StallVerdict, StopFlag, progress_at};
+pub use reserve::{OwnerScope, SlotReservation};
 pub use codecs::{CodecStats, Codecs, DEFAULT_CODECS};
 pub use collect::{CollectOptions, Collected, IndexBuild, collect, collect_until};
 pub use dedup::DedupMap;

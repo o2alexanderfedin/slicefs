@@ -899,6 +899,14 @@ impl ChunkStore {
         self.with_writer(|w| Ok(w.slot_yields())).unwrap_or(0)
     }
 
+    /// True when a slot reservation of the kind `large` is registered in the
+    /// writer (see `storage_engine::SlotReservation`), for tests. False for a
+    /// front with no writer.
+    #[doc(hidden)]
+    pub fn slot_reserved(&self, large: bool) -> bool {
+        self.with_writer(|w| Ok(w.slot_reserved(large))).unwrap_or(false)
+    }
+
     /// Sets the most real time that one slice of the slot wait of the
     /// writer blocks (`storage_engine::Writer::set_slot_wake`), for tests
     /// that prove a wake by its notify: with a long cap, a waiter that gets
