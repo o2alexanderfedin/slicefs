@@ -168,6 +168,13 @@ impl Load {
         });
     }
 
+    /// Sync the write log (`fsyncdir`, the sync of a folder): each op before
+    /// it is acknowledged, also the bytes that are only in RAM.
+    fn sync_log(&self, fs: &SliceFsFilesystem) {
+        let op = Op::Fsyncdir(".".into());
+        self.op(&op, || ops::exec_fs(fs, &op));
+    }
+
     /// Fsync `KEPT` on the open handle.
     fn fsync_kept(&self, fs: &SliceFsFilesystem) {
         self.op(&Op::Fsync(KEPT.into()), || match h::handle_fsync(fs, self.ino.load(Ordering::SeqCst), self.fh.load(Ordering::SeqCst)) {
@@ -334,6 +341,7 @@ fn hook(fs: &Arc<SliceFsFilesystem>, clock: &Arc<ManualClock>, fault: &Arc<HostF
                             load.op(&op, || ops::exec_fs(&fs, &op));
                         }
                         load.write_kept(&fs, &op);
+                        load.sync_log(&fs);
                     }) {
                         s.rig_fault("the write between the cuts did not end".into());
                     }
@@ -347,7 +355,10 @@ fn hook(fs: &Arc<SliceFsFilesystem>, clock: &Arc<ManualClock>, fault: &Arc<HostF
                     1 => {
                         // After the second cut: a write into the newest generation.
                         let (fs2, load, op) = (Arc::clone(&fs), Arc::clone(&load), writes[3].clone());
-                        if !on_load_thread(move || load.write_kept(&fs2, &op)) {
+                        if !on_load_thread(move || {
+                            load.write_kept(&fs2, &op);
+                            load.sync_log(&fs2);
+                        }) {
                             s.rig_fault("the write after the second cut did not end".into());
                         }
                         *s.at_arm.lock().unwrap() = Some(fault.per_label());
@@ -416,6 +427,9 @@ type Committed = Result<bool, (String, bool)>;
 pub struct Mounted {
     pub open_used: Duration,
     pub checked: Result<(), String>,
+    /// The model op `k` that the tree matched, and the window `[lo, hi]` of
+    /// the check (`lo`: the last acknowledged op).
+    pub window: Option<(u64, u64, u64)>,
     pub ended: bool,
 }
 
@@ -484,7 +498,7 @@ impl RetrySeen {
         );
         for (what, m) in [("host B", &self.b), ("third mount", &self.third)] {
             if let Some(m) = m {
-                eprintln!("{name} seed {:016x}: {what}: open after {:?}; check {:?}", self.seed, m.open_used, m.checked);
+                eprintln!("{name} seed {:016x}: {what}: open after {:?}; check {:?}; k, lo, hi {:?}", self.seed, m.open_used, m.checked, m.window);
             }
         }
     }
@@ -510,6 +524,7 @@ impl RetrySeen {
                 assert!(self.at_arm.is_some(), "seed {seed:016x}: the stop fired before the second cut");
                 let class_label = label.split_once(':').map_or("", |(_, rest)| rest);
                 assert!(label_holds(class, label), "seed {seed:016x}: the stop {label} is not of the class {class:?} ({class_label})");
+                assert!(label.starts_with(&format!("{COMMIT_THREAD}:")), "seed {seed:016x}: the stop {label} is not on the commit thread");
                 assert!(n >= 1, "seed {seed:016x}: n counts from 1");
             }
             None => assert_eq!(self.committed, Some(Ok(true)), "seed {seed:016x}: with no stop the commit is made"),
@@ -517,6 +532,9 @@ impl RetrySeen {
         for (what, m) in [("host B", &self.b), ("the third mount", &self.third)] {
             let m = m.as_ref().unwrap_or_else(|| panic!("seed {seed:016x}: {what} did not start"));
             m.checked.as_ref().unwrap_or_else(|e| panic!("seed {seed:016x}, {what}: {e}"));
+            // The last op of the load is a sync of the log: each op is
+            // acknowledged, so the check accepts only the whole load.
+            assert!(m.window.is_some_and(|(_, lo, hi)| lo == hi), "seed {seed:016x}, {what}: not each op is acknowledged: k, lo, hi {:?}", m.window);
             assert!(m.ended, "seed {seed:016x}: the stop of {what} did not end cleanly");
         }
         assert!(self.helpers_ended, "seed {seed:016x}: a helper thread did not end");
@@ -556,9 +574,12 @@ fn app_a(clock: &Arc<ManualClock>, fault: &Arc<HostFault>) -> slicefs::App {
 fn mount_and_check(clock: &Arc<ManualClock>, store: &Path, b_local: &Path, journal: &Journal, stop: &oracle::Stop<'_>) -> Mounted {
     let lines = Lines::default();
     let (b, open_used) = HostB::start(clock, store, b_local, &lines);
-    let checked = oracle::check_tree(&b.started.fs, journal, stop).map(|_| ());
+    let (checked, window) = match oracle::check_tree(&b.started.fs, journal, stop) {
+        Ok((out, _)) => (Ok(()), Some((out.k, out.lo, out.hi))),
+        Err(e) => (Err(e), None),
+    };
     let ended = b.teardown(clock);
-    Mounted { open_used, checked, ended }
+    Mounted { open_used, checked, window, ended }
 }
 
 /// Run one round of `seed`. `stop`: the stop fires at the n-th call of the
@@ -597,6 +618,7 @@ pub fn round(seed: u64, stop: Option<(Class, u64)>) -> RetrySeen {
     load.write_kept(&a.fs, &writes[0]);
     load.fsync_kept(&a.fs);
     load.write_kept(&a.fs, &writes[1]);
+    load.sync_log(&a.fs);
 
     let hooked = hook(&a.fs, &clock, &fault, &load, seed);
     let retries_before = a.fs.store_busy_retries();
