@@ -1,0 +1,313 @@
+//! Owner answer Q2 of Phase 71 (#422), end to end: the `slicefs` process
+//! exits 75 (`EX_TEMPFAIL`) when `root commit` gives up on a busy store.
+//!
+//! The test starts a mount in this process (`mount::start_with_lines`, no
+//! FUSE) on a `storage_engine::ManualClock`, with `mount.stall_limit` 7 s and
+//! a backend that holds the pack writes while the test says so (the
+//! directory backend, so the child process reads the header and the control
+//! files from the disk). The store rig follows the busy-store rig rule of
+//! Plan 71-01: two helper threads hold both upload slots with held pack
+//! writes, the open pack is full, and a dirty file keeps the objects of the
+//! commit in it, so the pre-gate sync of the commit waits in the slot wait
+//! of the flush and never uploads into the held disk.
+//!
+//! The child process (`slicefs root commit <store>`) is not a clock thread.
+//! So the test thread first waits in real time until the request thread of
+//! the mount waits on the clock, then moves the clock until the retry of the
+//! commit gave up (`busy_limit` of the store), and then waits in real time
+//! for the exit of the child: no test waits a real stall limit.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use slicefs::{Backend, DirBackend, FileSync, Location, Parts};
+use slicefs_cli::filesystem::SliceFsFilesystem;
+use storage::{Listed, PackName, SharedPacks};
+use storage_engine::{Clock, ManualClock, Tuning};
+
+/// The stall limit of the mount (`mount.stall_limit`).
+const STALL: Duration = Duration::from_secs(7);
+/// The step of each move of the clock.
+const STEP: Duration = Duration::from_secs(1);
+/// The hand-back of the rig threads that put to fill the store: a put that
+/// waits for a slot gives the busy result after it.
+const RIG_HAND_BACK: Duration = Duration::from_millis(150);
+/// The most real time that a held pack write waits: the bound of a test
+/// that does not end its hold.
+const HOLD_CAP: Duration = Duration::from_secs(60);
+/// The real-time bound of a wait for an event of the rig or of the child
+/// process (the start of a process and the 200 ms polls of the spool).
+const EVENT: Duration = Duration::from_secs(60);
+
+/// The pack writes of the store wait while the test holds the disk.
+#[derive(Default)]
+struct HeldDisk {
+    /// (the writes wait, the writes that wait now).
+    state: Mutex<(bool, usize)>,
+    changed: Condvar,
+}
+
+impl HeldDisk {
+    /// Hold (`true`) or let go the pack writes of all threads.
+    fn hold(&self, on: bool) {
+        self.state.lock().unwrap().0 = on;
+        self.changed.notify_all();
+    }
+
+    /// The pack writes that wait now.
+    fn parked(&self) -> usize {
+        self.state.lock().unwrap().1
+    }
+
+    /// A pack write waits here while the disk is held.
+    fn wait_if_held(&self) {
+        let mut st = self.state.lock().unwrap();
+        if !st.0 {
+            return;
+        }
+        st.1 += 1;
+        // real time: watchdog: a held pack write goes on by itself after HOLD_CAP, so a test that fails does not hang
+        let (mut st, _) = self.changed.wait_timeout_while(st, HOLD_CAP, |st| st.0).unwrap();
+        st.1 -= 1;
+    }
+}
+
+/// The directory backend with the hold of [`HeldDisk`] on its pack writes.
+struct HeldBackend(Arc<HeldDisk>);
+
+impl Backend for HeldBackend {
+    fn scheme(&self) -> &str {
+        DirBackend.scheme()
+    }
+
+    fn home_key(&self, at: &Location) -> Vec<u8> {
+        DirBackend.home_key(at)
+    }
+
+    fn connect(&self, at: &Location, home: &Path) -> io::Result<Parts> {
+        let inner = DirBackend.connect_with(at, home, FileSync::Skip)?;
+        Ok(Parts { packs: Arc::new(HeldPacks { inner: inner.packs, disk: Arc::clone(&self.0) }), values: inner.values, scratch: inner.scratch })
+    }
+}
+
+struct HeldPacks {
+    inner: Arc<dyn SharedPacks>,
+    disk: Arc<HeldDisk>,
+}
+
+impl SharedPacks for HeldPacks {
+    fn max_pack(&self) -> u64 {
+        self.inner.max_pack()
+    }
+    fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.disk.wait_if_held();
+        self.inner.write(name, data)
+    }
+    fn write_shared(&self, name: PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
+        self.disk.wait_if_held();
+        self.inner.write_shared(name, data)
+    }
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.inner.read(name, off, buf)
+    }
+    fn remove(&self, names: &[PackName]) -> storage::Result<()> {
+        self.inner.remove(names)
+    }
+    fn each(&self, f: &mut dyn FnMut(Listed) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.each(f)
+    }
+    fn snap_write(&self, name: storage::SnapName, from: &std::fs::File) -> storage::Result<()> {
+        self.inner.snap_write(name, from)
+    }
+    fn snap_read(&self, name: storage::SnapName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        self.inner.snap_read(name, off, buf)
+    }
+    fn snap_copy(&self, name: storage::SnapName, to: &mut dyn FnMut(u64, &[u8]) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_copy(name, to)
+    }
+    fn snap_each(&self, f: &mut dyn FnMut(storage::SnapName) -> storage::Result<()>) -> storage::Result<()> {
+        self.inner.snap_each(f)
+    }
+    fn snap_remove(&self, names: &[storage::SnapName]) -> storage::Result<()> {
+        self.inner.snap_remove(names)
+    }
+}
+
+/// Bytes that do not compress, different for each `seed`.
+fn noise(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// Yield until `cond` is true; fail the test after `EVENT` with `what` and
+/// `detail()`.
+fn until(what: &str, detail: impl Fn() -> String, mut cond: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        // real time: event-wait: the bound of a wait for an event of the rig or of the child process
+        assert!(start.elapsed() < EVENT, "no event: {what}: {}", detail());
+        std::thread::yield_now();
+    }
+}
+
+/// Two helper threads that put until each one waits in a held pack write,
+/// so both upload slots of the store wait. They block on a std condvar, not
+/// on the clock.
+struct Helpers {
+    disk: Arc<HeldDisk>,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Helpers {
+    fn start(disk: &Arc<HeldDisk>, fs: &Arc<SliceFsFilesystem>) -> Helpers {
+        disk.hold(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads = (0..2u64)
+            .map(|h| {
+                let (fs, stop) = (Arc::clone(fs), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    // A put that finds no free slot gives up quickly.
+                    let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+                    let mut n = 0u64;
+                    while !stop.load(Ordering::SeqCst) {
+                        // An error is a busy store: the loop looks at `stop` and goes on.
+                        let _ = fs.content().put(&noise(4 << 10, 1000 * (h + 1) + n));
+                        n += 1;
+                    }
+                })
+            })
+            .collect();
+        until("both upload slots wait in the held disk", || format!("{} parked", disk.parked()), || disk.parked() >= 2);
+        Helpers { disk: Arc::clone(disk), stop, threads }
+    }
+
+    /// Stop the helpers, end the hold, and wait until the helpers ended.
+    fn free(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.disk.hold(false);
+        let threads = std::mem::take(&mut self.threads);
+        until("the helpers ended", String::new, || threads.iter().all(JoinHandle::is_finished));
+        for t in threads {
+            t.join().expect("a helper panicked");
+        }
+    }
+}
+
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        if !self.threads.is_empty() {
+            self.free();
+        }
+    }
+}
+
+/// Put small objects until a put meets the busy store (the open pack is
+/// full and both upload slots wait): the next put of the commit then needs a
+/// slot too.
+fn fill_open_pack(fs: &SliceFsFilesystem) {
+    let _hand_back = storage_engine::HandBack::enter(Some(RIG_HAND_BACK));
+    for i in 0u64..64 {
+        if let Err(e) = fs.content().put(&noise(4 << 10, 7_000_000 + i)) {
+            assert!(chunk_store::is_store_busy(&e), "put {i}: {e}");
+            return;
+        }
+    }
+    panic!("the store never met the cap of its upload slots");
+}
+
+/// A seeded store in `dir/store` with the `App` of its mount: the manual
+/// clock `clock`, the held disk `disk`, packs of four objects and the stall
+/// limit `STALL`.
+fn rig(dir: &Path, clock: &Arc<ManualClock>, disk: &Arc<HeldDisk>) -> (slicefs::App, PathBuf) {
+    let config = slicefs::Config::builder().mount_stall_limit(STALL.as_secs()).build().unwrap();
+    let app = slicefs::App::builder(config)
+        .clock(Arc::clone(clock) as Arc<dyn Clock>)
+        .tuning(Tuning { pack_objects: 4, ..Tuning::default() })
+        .backend(Arc::new(HeldBackend(Arc::clone(disk))))
+        .file_sync(FileSync::Skip)
+        .build()
+        .unwrap();
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+    let store = dir.join("store");
+    slicefs_cli::test_flow::create_seed_clone(&app, &store, &src, "base", None).unwrap();
+    (app, store)
+}
+
+/// Owner answer Q2: `slicefs root commit <store>` on a mount whose store
+/// makes no progress for the stall limit exits 75, and its error line is
+/// the text of the server, which names the stall limit. On the plan start
+/// (and under mutation M23: the server writes a plain error) it exits 1.
+#[test]
+fn root_commit_on_a_busy_mount_exits_75() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let clock = ManualClock::new();
+    let disk = Arc::new(HeldDisk::default());
+    let (app, store) = rig(dir.path(), &clock, &disk);
+    let quiet: slicefs_cli::lease::Sink = Arc::new(|_: &str| {});
+    let started = slicefs_cli::mount::start_with_lines(&app, &store, &slicefs_cli::mount::StartArgs::default(), None, quiet).unwrap();
+    let fs = Arc::clone(&started.fs);
+    let (ino, fh) = fs.test_create(1, "stuck", 0o644, 0, 0, 0).unwrap();
+    let data = noise(16 << 10, 84);
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    let mut helpers = Helpers::start(&disk, &fs);
+    clock.drive(STEP, slicefs::config::STALL_LIMIT_DEFAULT, || fill_open_pack(&fs));
+    let before = fs.busy_counters().snapshot();
+    let t0 = clock.now();
+
+    let (out, err) = (dir.path().join("commit.out"), dir.path().join("commit.err"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args(["root", "commit"])
+        .arg(&store)
+        .stdin(Stdio::null())
+        .stdout(File::create(&out).unwrap())
+        .stderr(File::create(&err).unwrap())
+        .spawn()
+        .expect("run slicefs");
+    let stderr = || std::fs::read_to_string(&err).unwrap_or_default();
+    // The request thread of the mount (`slicefs-ctl`) runs the commit and waits on the clock (the slot wait of its pre-gate sync).
+    until("the request thread of the mount waits on the clock", || format!("{}; stderr of the child: {}", clock.describe(), stderr()), || clock.describe().contains("slicefs-ctl until"));
+    clock.advance_until(STEP, 4 * STALL, || fs.busy_counters().snapshot().busy_limit > before.busy_limit);
+    let waited = clock.now() - t0;
+    let mut status: Option<ExitStatus> = None;
+    until("the child process exits", || format!("stderr of the child: {}", stderr()), || {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    });
+    let after = fs.busy_counters().snapshot();
+    helpers.free();
+    let released = fs.test_release(ino, fh);
+    let committed = clock.drive(STEP, slicefs::config::STALL_LIMIT_DEFAULT, || fs.shutdown());
+    drop(fs);
+    started.stop();
+
+    let stderr = stderr();
+    let code = status.and_then(|s| s.code());
+    eprintln!("root commit on a busy mount: exit {code:?} after {waited:?} of the clock; stderr: {stderr}");
+    assert_eq!(code, Some(75), "the process must exit 75 (EX_TEMPFAIL) for a busy give-up; stderr: {stderr}");
+    assert!(
+        stderr.contains("slicefs root error: commit failed: the store is busy: it made no progress for 7 s"),
+        "the error line is the text of the server, which names the stall limit: {stderr}"
+    );
+    assert!(std::fs::read_to_string(&out).unwrap().is_empty(), "no commit hash on stdout");
+    assert!(waited >= STALL, "the request gave up after {waited:?}, before the stall limit {STALL:?}");
+    assert_eq!(after.busy_limit, before.busy_limit + 1, "one busy_limit");
+    assert!(after.slot_wait > before.slot_wait, "the busy try did not end at a slot wait");
+    assert_eq!(released, Ok(()), "the release");
+    assert!(committed, "the unmount commits");
+}

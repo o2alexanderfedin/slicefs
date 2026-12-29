@@ -256,3 +256,18 @@ test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 928 filtered out
 
 error: test failed, to rerun pass `-p slicefs --lib`
 exit=101
+
+# task 3
+# HEAD da1ee93d317fb3842a6895e8c3bda3b75a243d67 (the Task 2 commit) + crates/slicefs-cli/tests/busy_exit_codes.rs, not committed
+# the e2e test is written after the code that it needs (the typed reply of Task 1), so this first run is green; its red record is its run under M23 (71-11-mutations.log)
+# run: cargo test -p slicefs-cli --test busy_exit_codes -- --nocapture
+running 1 test
+01a2c02c-8c43-7dab-b9aa-12eee0562367 base
+01a2c02c-8c88-70e9-835e-61045193ce84
+[05:01:16.631][FUSE] commit: the chunk store stayed busy for 7.0 s (0 new tries); it gives up (Stalled) with the last error
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test root_commit_on_a_busy_mount_exits_75 ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.10s
+exit=0
+# a bounded loop of the built test binary: 15 runs, 15 passed
+# a bounded loop of the lib tests root_commit_on_a_busy_mount_gives_a_typed_busy_reply + recover_pending_*: 15 runs, 15 passed
