@@ -101,7 +101,7 @@ pub mod unmount;
 #[cfg(all(test, not(loom)))]
 mod patient_wait_tests;
 
-pub use app::{App, AppBuilder, CollectorService, Hashers, HostPlaces, MountServices, StoreOpener};
+pub use app::{App, AppBuilder, CollectorService, Hashers, HostPlaces, MountServices, RecoveryHook, RecoveryPoint, StoreOpener};
 pub use backend::{Backend, DirBackend, Parts};
 pub use storage::FileSync;
 pub use config::{Config, ConfigBuilder, ConfigError, GcConfig, HostConfig, MountConfig, S3Config};

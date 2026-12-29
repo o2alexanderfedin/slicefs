@@ -319,6 +319,10 @@ pub(crate) fn recover_pending(
     state: &BranchState,
     opts: &crate::mount_target::RecoverOpts,
 ) -> Result<crate::mount_target::Recovered, Box<dyn std::error::Error>> {
+    if let Some(hook) = &opts.hook {
+        let cs = Arc::clone(io.lock().unwrap().store());
+        hook(crate::RecoveryPoint::BeforeReplay, &cs);
+    }
     let meta = open_meta(store_path, io, log, state.head, state.note.clone(), opts.header, opts.wal_config.clone(), None)?;
     let fs = recovery_fs(meta, io, store_path, opts);
     let stop = |fs: &SliceFsFilesystem| {
@@ -4925,6 +4929,7 @@ mod tests {
                 header: opened.header.as_ref(),
                 message: None,
                 stall_limit: crate::config::STALL_LIMIT_DEFAULT,
+                hook: None,
             };
             let got = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || recover_pending(&store, &io, &log, &state, &opts).map(|r| r.line).map_err(|e| e.to_string()));
             drop(cs);
@@ -4990,6 +4995,7 @@ mod tests {
             header: opened.header.as_ref(),
             message: None,
             stall_limit: crate::config::STALL_LIMIT_DEFAULT,
+            hook: None,
         };
         let got = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || {
             hook.arm();
@@ -5342,6 +5348,7 @@ mod tests {
             header: opened.header.as_ref(),
             message: None,
             stall_limit: STALL_LIMIT,
+            hook: None,
         };
 
         // Ends the hold and stops the helpers, also on a panic.
@@ -5650,6 +5657,7 @@ mod tests {
             header: opened.header.as_ref(),
             message: None,
             stall_limit,
+            hook: None,
         };
 
         // Ends the hold and stops the helpers, also on a panic.
@@ -6176,6 +6184,7 @@ mod tests {
             header: opened.header.as_ref(),
             message: None,
             stall_limit: STALL_LIMIT,
+            hook: None,
         };
         let meta = open_meta(&store, &io, &log, state.head, state.note.clone(), opts.header, opts.wal_config.clone(), None).unwrap();
         let fs = recovery_fs(meta, &io, &store, &opts);
@@ -6648,6 +6657,167 @@ mod tests {
         assert!(lease.is_some(), "the lease of the branch stays at the drop of the front (#849)");
         assert_eq!(seen, Ok(Some(vec![1])), "a new start with a free store replays the log that stayed");
         assert!(ended, "the final commit of the next start works");
+    }
+
+    // ── Plan 71-15: a busy own writer of a recovery (the recovery hook) ──
+
+    /// The helpers that a recovery hook starts on the chunk store of a
+    /// recovery (see [`busy_recovery`]).
+    #[derive(Default)]
+    struct HookHelpers {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+        /// The hook made the store busy (it does it once).
+        armed: std::sync::atomic::AtomicBool,
+        /// A failure of the rig in the hook.
+        rig: Mutex<Option<String>>,
+    }
+
+    impl HookHelpers {
+        /// Stop the helpers, end the hold of `hook` and wait (real time,
+        /// bounded) until the helpers ended: each one ends after its upload
+        /// ended.
+        fn free(&self, hook: &ReplayHook) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            hook.hold_writes(false);
+            let threads = std::mem::take(&mut *self.threads.lock().unwrap());
+            let t = std::time::Instant::now();
+            while !threads.iter().all(std::thread::JoinHandle::is_finished) {
+                assert!(t.elapsed() < HOLD_CAP, "the helpers of the recovery hook did not end");
+                // real time: event poll: the end of the helpers (no event)
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for t in threads {
+                t.join().expect("a helper of the recovery hook panicked");
+            }
+        }
+    }
+
+    /// A recovery hook that makes the store of the recovery busy at the
+    /// first point `at`, as the rig of [`rel02_run`] does it, but on the own
+    /// writer of the recovery: the pack writes of `hook` wait, two helpers
+    /// put until both upload slots wait in the held disk, and the open packs
+    /// are at their object cap. The disk stays held until `helpers.free`.
+    fn busy_recovery(hook: &Arc<ReplayHook>, at: crate::RecoveryPoint, helpers: &Arc<HookHelpers>) -> crate::RecoveryHook {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (hook, helpers) = (Arc::clone(hook), Arc::clone(helpers));
+        Arc::new(move |p, cs| {
+            if p != at || helpers.armed.swap(true, SeqCst) {
+                return;
+            }
+            hook.hold_writes(true);
+            for h in 0..2u64 {
+                let (cs, stop) = (Arc::clone(cs), Arc::clone(&helpers.stop));
+                helpers.threads.lock().unwrap().push(std::thread::spawn(move || {
+                    // A short hand-back: a put of a helper that finds no slot gives up quickly.
+                    let _hand_back = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+                    let mut n = 0u64;
+                    while !stop.load(SeqCst) {
+                        // An error is a busy store: the loop looks at `stop`.
+                        let _ = cs.put(&noise(256 << 10, (h << 40) | (1 << 50) | n));
+                        n += 1;
+                    }
+                }));
+            }
+            if !hook.wait_parked(2) {
+                *helpers.rig.lock().unwrap() = Some("the two uploads of the helpers did not park".to_owned());
+                return;
+            }
+            let _hand_back = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+            if let Err(e) = fill_to_the_cap(cs) {
+                *helpers.rig.lock().unwrap() = Some(e);
+            }
+        })
+    }
+
+    /// The `App` of the recovery-hook tests: the `App` of [`rel02_app`],
+    /// with `mount.stall_limit` `stall` and the recovery hook `rec`.
+    fn hook_app(clock: &Arc<storage_engine::ManualClock>, hook: &Arc<ReplayHook>, stall: Duration, rec: crate::RecoveryHook) -> crate::App {
+        let tuning = storage_engine::Tuning { pack_objects: 4, ..r4_tuning() };
+        let config = crate::Config::builder().mount_stall_limit(stall.as_secs()).build().unwrap();
+        crate::App::builder(config).clock(clock.clone()).tuning(tuning).backend(Arc::new(Arc::clone(hook))).recovery_hook(rec).build().unwrap()
+    }
+
+    /// Verification gap of Phase 71 (D-12, owner answer Q2), end to end: a
+    /// mount start whose own writer is busy for the replay of the write log
+    /// (the recovery hook holds both upload slots of that writer, with no
+    /// progress) fails at the stall limit with the typed busy error: the
+    /// CLI exits 75 for it (`is_busy_error`, which `cmd::exit_code` uses),
+    /// and the error is `MetaError::Busy` in the chain. The log stays: a
+    /// later start with a free store replays it and reads the file back.
+    #[test]
+    fn a_mount_start_whose_own_replay_meets_a_stalled_store_fails_busy_and_keeps_the_log() {
+        const STALL: Duration = Duration::from_secs(7);
+        let dog = rel02_watchdog("a_mount_start_whose_own_replay_meets_a_stalled_store_fails_busy_and_keeps_the_log");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let helpers = Arc::new(HookHelpers::default());
+        let app = hook_app(&clock, &hook, STALL, busy_recovery(&hook, crate::RecoveryPoint::BeforeReplay, &helpers));
+        let (_dir, store) = r4_store(&app);
+        let bytes = noise(3000, 41);
+        crash_with_an_open_file(&app, &store, &bytes);
+        let args = StartArgs { branch: Some("b".into()), ..StartArgs::default() };
+        let t0 = storage_engine::Clock::now(&*clock);
+        let started = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || start(&app, &store, &args, None));
+        let waited = storage_engine::Clock::now(&*clock) - t0;
+        helpers.free(&hook);
+        let rig = helpers.rig.lock().unwrap().clone();
+        let e = match started {
+            Ok(s) => {
+                r4_end(&clock, s);
+                panic!("a start whose replay meets a stalled store must fail (rig: {rig:?})");
+            }
+            Err(e) => e,
+        };
+        let typed = typed_of(&*e);
+        let text = e.to_string();
+        let (content, _, ended) = rel02_read_back(&app, &clock, &store, "open.bin");
+        drop(dog);
+        eprintln!("a start with a busy replay: {text} after {waited:?}; typed {typed:?}; held {}", hook.held());
+        assert_eq!(rig, None, "the rig failed");
+        assert!(hook.held() >= 2, "no pack write was held: the disk was not slow");
+        assert!(typed.busy, "the start error is not busy for the CLI (exit 75): {text}");
+        assert!(matches!(typed.meta_busy, Some(Some(_))), "no MetaError::Busy of a stall in the chain: {typed:?}: {text}");
+        assert!(text.contains("made no progress for") && text.contains("write log replay failed"), "the text: {text}");
+        assert!(waited >= STALL, "the start failed after {waited:?}, before the stall limit {STALL:?}");
+        assert_eq!(content, Ok(bytes), "a later start replays the kept log and reads the file back");
+        assert!(ended, "the final commit of the later start works");
+    }
+
+    /// Review WR-02 (owner answer Q2): `recover_pending_log` (the recovery
+    /// of `root commit` and `root keep` on a store that no mount holds)
+    /// keeps the type of a busy close of the chunk store. The recovery hook
+    /// makes the store busy after the replay and its commit, before the
+    /// close: the close (a flush of the open pack) meets full upload slots
+    /// and no progress, and ends busy at the engine stall. The error is busy
+    /// for the CLI (exit 75), and its text stays. Before, the close error
+    /// became text and the command exited 1.
+    #[test]
+    fn a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type() {
+        const STALL: Duration = Duration::from_secs(7);
+        let dog = rel02_watchdog("a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type");
+        let clock = storage_engine::ManualClock::new();
+        let hook = ReplayHook::new(&clock, Duration::ZERO, false);
+        let helpers = Arc::new(HookHelpers::default());
+        let app = hook_app(&clock, &hook, STALL, busy_recovery(&hook, crate::RecoveryPoint::BeforeClose, &helpers));
+        let (_dir, store) = r4_store(&app);
+        crash_with_an_open_file(&app, &store, &noise(3000, 42));
+        let opened = check_writable(&app, &store).unwrap();
+        let dirty = crate::filesystem::DirtyConfig::default();
+        let opts = crate::mount_target::RecoverOpts::of_app(&app, &dirty, opened.header.as_ref(), None);
+        let r = clock.drive(Duration::from_secs(1), Duration::from_secs(600), || crate::mount_target::recover_pending_log(&app, &store, "b", &opts).map(|r| r.map(|r| r.line)));
+        helpers.free(&hook);
+        drop(dog);
+        let rig = helpers.rig.lock().unwrap().clone();
+        assert_eq!(rig, None, "the rig failed");
+        let e = match r {
+            Ok(line) => panic!("a recovery whose close meets a stalled store must fail: {line:?}"),
+            Err(e) => e,
+        };
+        let text = e.to_string();
+        eprintln!("a recovery with a busy close: {text}; held {}", hook.held());
+        assert!(text.starts_with("closing the chunk store failed: "), "the text: {text}");
+        assert!(crate::is_busy_error(&*e), "the busy close lost its type (exit 1, not 75): {e:?}");
     }
 
     // ── Owner answer Q2 (Phase 71): the typed busy reply of `root commit` ──

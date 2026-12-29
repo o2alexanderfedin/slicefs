@@ -80,7 +80,35 @@ pub trait HostPlaces {
     fn stall_limit(&self) -> Duration {
         crate::config::STALL_LIMIT_DEFAULT
     }
+    /// The test hook of the recovery of a write log (see
+    /// [`AppBuilder::recovery_hook`]). Default: none.
+    #[doc(hidden)]
+    fn recovery_hook(&self) -> Option<RecoveryHook> {
+        None
+    }
 }
+
+/// A point of the recovery of a write log where the hook of
+/// [`AppBuilder::recovery_hook`] runs.
+///
+/// For the tests of the workspace only. Not a stable API.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryPoint {
+    /// The chunk store of the branch is open (the own writer of the mount
+    /// start or of the command), and the replay did not start.
+    BeforeReplay,
+    /// A recovery of a command (`recover_pending_log`) ended its replay and
+    /// its commit; the chunk store is not closed.
+    BeforeClose,
+}
+
+/// A function that a test runs at each [`RecoveryPoint`], with the chunk
+/// store of the recovery (for example, to make that store busy).
+///
+/// For the tests of the workspace only. Not a stable API.
+#[doc(hidden)]
+pub type RecoveryHook = Arc<dyn Fn(RecoveryPoint, &Arc<chunk_store::ChunkStore>) + Send + Sync>;
 
 /// The hashers that this program knows. The header check and the open take
 /// the hasher from here.
@@ -140,6 +168,8 @@ struct Inner {
     buffers: Arc<Buffers>,
     /// The busy-source counters of every store that this `App` opens.
     busy: Arc<BusyCounters>,
+    /// The test hook of the recovery of a write log (`None`: no hook).
+    recovery_hook: Option<RecoveryHook>,
     /// The process stop flag of every store that this `App` opens. It is set
     /// at the first stop signal. Each store gets its own per-mount part
     /// through `StopFlag::for_store`.
@@ -153,7 +183,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, log_home: None, codecs: None, buffers: None, share_dedup: true }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, log_home: None, codecs: None, buffers: None, share_dedup: true, recovery_hook: None }
     }
 
     pub fn config(&self) -> &Config {
@@ -338,6 +368,10 @@ impl HostPlaces for App {
     fn stall_limit(&self) -> Duration {
         crate::mount::stall_limit(&self.inner.config)
     }
+
+    fn recovery_hook(&self) -> Option<RecoveryHook> {
+        self.inner.recovery_hook.clone()
+    }
 }
 
 impl CollectorService for App {
@@ -371,6 +405,7 @@ pub struct AppBuilder {
     codecs: Option<Arc<Codecs>>,
     buffers: Option<Arc<Buffers>>,
     share_dedup: bool,
+    recovery_hook: Option<RecoveryHook>,
 }
 
 impl AppBuilder {
@@ -473,6 +508,19 @@ impl AppBuilder {
         self
     }
 
+    /// A function that runs at each [`RecoveryPoint`] of the recovery of a
+    /// write log (the mount start and the commands that replay a log), with
+    /// the chunk store of the recovery. A test uses it to make the own
+    /// writer of that recovery busy. Default: none, and the recovery is as
+    /// before.
+    ///
+    /// For the tests of the workspace only. Not a stable API.
+    #[doc(hidden)]
+    pub fn recovery_hook(mut self, hook: RecoveryHook) -> Self {
+        self.recovery_hook = Some(hook);
+        self
+    }
+
     pub fn build(self) -> io::Result<App> {
         let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
         if !self.backends.iter().any(|b| b.scheme().is_empty()) {
@@ -515,6 +563,7 @@ impl AppBuilder {
                 codecs,
                 buffers,
                 busy: Arc::new(BusyCounters::default()),
+                recovery_hook: self.recovery_hook,
                 stop: StopFlag::default(),
                 siblings: self.share_dedup.then(Mutex::default),
             }),

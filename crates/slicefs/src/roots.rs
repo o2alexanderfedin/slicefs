@@ -446,11 +446,17 @@ fn keep_replay_failed(name: &str, e: Box<dyn Error>) -> Caused {
 }
 
 /// An error with a text of its own and the error that caused it as its
-/// source.
+/// source. A busy store error stays in the chain, so the CLI exits 75 for
+/// it (owner answer Q2 of Phase 71).
 #[derive(Debug)]
-struct Caused {
+pub(crate) struct Caused {
     text: String,
     source: Box<dyn Error>,
+}
+
+/// The [`Caused`] error with the text `text` and the source `e`.
+pub(crate) fn caused(text: String, e: impl Into<Box<dyn Error>>) -> Box<dyn Error> {
+    Box::new(Caused { text, source: e.into() })
 }
 
 impl std::fmt::Display for Caused {
