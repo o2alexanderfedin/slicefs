@@ -426,8 +426,7 @@ pub fn keep(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: 
         let opened = header::check(app, store, Want::Write)?;
         let dirty = crate::filesystem::DirtyConfig::default();
         let opts = crate::mount_target::RecoverOpts::of_app(app, &dirty, opened.header.as_ref(), None);
-        let recovered = crate::mount_target::recover_pending_log(app, store, &temp.engine_name, &opts)
-            .map_err(|e| format!("the write log of {} did not replay, so nothing was kept: {e}", printable(&temp.engine_name)))?;
+        let recovered = crate::mount_target::recover_pending_log(app, store, &temp.engine_name, &opts).map_err(|e| keep_replay_failed(&temp.engine_name, e))?;
         if let Some(recovered) = recovered {
             eprintln!("{}", recovered.line);
         }
@@ -436,6 +435,34 @@ pub fn keep(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: 
     let info = refs.clone_ref(&temp, RefKind::Branch, name, now.fresh()?)?;
     refs.delete(&temp).map_err(|e| format!("the branch {} was made, but the temporary branch {} was not deleted: {e}", info.id, temp.id))?;
     print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex(), existed: false }, json)
+}
+
+/// The error of `root keep` when the write log of the temporary branch
+/// `name` did not replay: the text names the branch, and the error of the
+/// recovery is its source, so a give-up on a busy store stays visible to
+/// the exit code of the CLI (owner answer Q2 of Phase 71: 75).
+fn keep_replay_failed(name: &str, e: Box<dyn Error>) -> Caused {
+    Caused { text: format!("the write log of {} did not replay, so nothing was kept: {e}", printable(name)), source: e }
+}
+
+/// An error with a text of its own and the error that caused it as its
+/// source.
+#[derive(Debug)]
+struct Caused {
+    text: String,
+    source: Box<dyn Error>,
+}
+
+impl std::fmt::Display for Caused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl Error for Caused {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&*self.source)
+    }
 }
 
 // ── root delete ───────────────────────────────────────────────────────────────
@@ -893,6 +920,20 @@ pub fn list(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, kind:
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Owner answer Q2: a `root keep` whose replay gave up on a busy store
+    /// keeps the busy error as the source of its error (exit code 75), with
+    /// the text of before; another failure is not busy.
+    #[test]
+    fn a_keep_whose_replay_gave_up_on_a_busy_store_keeps_the_busy_source() {
+        let busy: Box<dyn Error> = Box::new(slicefs_traits::metadata::MetaError::busy(Some(std::time::Duration::from_secs(7)), None));
+        let e = keep_replay_failed("t-1", busy);
+        assert!(e.to_string().starts_with("the write log of t-1 did not replay, so nothing was kept: the store is busy: it made no progress for 7 s"), "{e}");
+        assert!(crate::is_busy_error(&e), "the busy source is lost: {e:?}");
+        let e = keep_replay_failed("t-1", "write log record 3 (write) did not replay: errno 5".into());
+        assert_eq!(e.to_string(), "the write log of t-1 did not replay, so nothing was kept: write log record 3 (write) did not replay: errno 5");
+        assert!(!crate::is_busy_error(&e), "a failure that is not busy");
+    }
 
     #[test]
     fn utc_text() {
