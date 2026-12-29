@@ -1,0 +1,37 @@
+# HEAD 23c8c6f490609a42a06673d9918f54803d933c2e + the two CR-02 tests, no fix
+# red: cargo test -p slicefs --lib -- cr02_ an_endless_item_behind_an_endless_head
+running 2 tests
+retry::tests::an_endless_item_behind_an_endless_head_does_not_end_at_its_stall_limit --- FAILED
+patient_wait_tests::cr02_a_read_handle_released_behind_a_parked_release_is_freed_and_its_orphan_reclaimed --- FAILED
+
+failures:
+
+---- retry::tests::an_endless_item_behind_an_endless_head_does_not_end_at_its_stall_limit stdout ----
+[17:11:06.401][FUSE] release of ino=5: the store made no progress for 10.0 s; the release stays parked and goes on
+[17:11:06.467][FUSE] release of ino=5: the store made no progress for 10.0 s; the release stays parked and goes on
+[17:11:06.537][FUSE] release of ino=5: the store made no progress for 10.0 s; the release stays parked and goes on
+
+thread 'retry::tests::an_endless_item_behind_an_endless_head_does_not_end_at_its_stall_limit' (137143628) panicked at crates/slicefs/src/retry.rs:1967:9:
+assertion `left == right` failed: the endless item behind the endless head stays parked after the stalls
+  left: 1
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- patient_wait_tests::cr02_a_read_handle_released_behind_a_parked_release_is_freed_and_its_orphan_reclaimed stdout ----
+[17:11:06.343][FUSE] release of ino=3: the chunk store is busy; the release replies now and goes on in the background while the store makes progress
+[17:11:07.386][FUSE] release of ino=3: the store made no progress for 60.0 s; the release stays parked and goes on
+[17:11:07.397][FUSE] release of ino=3: the park ends (a stop or the unmount) after 60.0 s (0 new tries); the dirty bytes stay for the unmount, and the handle stays open
+
+thread 'patient_wait_tests::cr02_a_read_handle_released_behind_a_parked_release_is_freed_and_its_orphan_reclaimed' (137143627) panicked at crates/slicefs/src/patient_wait_tests.rs:4453:5:
+assertion `left == right` failed: both handles are freed once, and the orphan is reclaimed
+  left: (false, true, 1, 1)
+ right: (false, false, 0, 0)
+
+
+failures:
+    patient_wait_tests::cr02_a_read_handle_released_behind_a_parked_release_is_freed_and_its_orphan_reclaimed
+    retry::tests::an_endless_item_behind_an_endless_head_does_not_end_at_its_stall_limit
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 949 filtered out; finished in 2.03s
+
+error: test failed, to rerun pass `-p slicefs --lib`

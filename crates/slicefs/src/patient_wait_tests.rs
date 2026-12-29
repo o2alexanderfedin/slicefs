@@ -4396,6 +4396,66 @@ fn rel01_two_releases_of_one_inode_finish_in_order() {
     assert!(content == model, "a new mount reads both writes back");
 }
 
+/// Review CR-02 (REL-01, D-06, D-08): a file has a write handle and a read
+/// handle. On a busy store the release of the write handle parks its
+/// finalize (detached). The file is unlinked (an orphan: the read handle is
+/// open). Then the read handle is released: it goes behind the parked item
+/// with no attempt. The store makes no progress for one and a half stall
+/// limits, then the disk is free. The release of the read handle must not
+/// end at its own stall limit (it has no caller that waits): it runs after
+/// the first item, frees its handle, and the orphan is reclaimed. Before
+/// the fix the second item was given up at its stall limit: its handle
+/// stayed in the table, the open count stayed 1 and the unlinked file
+/// stayed until the unmount.
+#[test]
+fn cr02_a_read_handle_released_behind_a_parked_release_is_freed_and_its_orphan_reclaimed() {
+    let m = slow_mount_with(storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() });
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap().with_slot_yield(Some(RIG_HAND_BACK));
+    let (ino, writer) = create_logged(&fs, "gone.bin");
+    write_logged(&fs, writer, 0, &seeded(87, CHUNK));
+    let reader = match crate::handlers::handle_open(&fs, ino, libc::O_RDONLY) {
+        crate::handlers::OpenResult::Ok(fh, _) => fh,
+        crate::handlers::OpenResult::Error(e) => panic!("open: errno {e}"),
+    };
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+    let (r1, _) = release_on(&m, &fs, &park, ino, writer, RELEASE_TIME);
+    let parked_first = park.len();
+    let unlinked = crate::handlers::handle_unlink(&fs, 1, "gone.bin");
+    let orphans = fs.test_orphan_count();
+    let (r2, at2) = release_on(&m, &fs, &park, ino, reader, RELEASE_TIME_2);
+    let after_second = (park.len(), fs.handle(reader).is_some());
+    let busy_limit = fs.busy_counters().snapshot().busy_limit;
+    let t1 = m.manual.now();
+    let mut helpers = Some(helpers);
+    let script = script_on(&m.manual, vec![(t1 + LIMIT + LIMIT / 2, Box::new(move || helpers.take().unwrap().free()))]);
+    m.manual.advance_until(STEP, 4 * LIMIT, || script.ended());
+    script.join();
+    m.manual.advance_until(STEP, 4 * LIMIT, || park.is_empty());
+    let stalls = fs.busy_counters().snapshot().busy_limit - busy_limit;
+    let handles = (fs.handle(writer).is_some(), fs.handle(reader).is_some(), fs.test_open_count(ino), fs.test_orphan_count());
+    let gone = matches!(fs.test_getattr(ino), Err(slicefs_traits::metadata::MetaError::NotFound(_)));
+    let drained = park.close_and_drain(LIMIT);
+    drop(park);
+    drop(fs);
+    let committed = m.unmount(started);
+    assert!(matches!(r1, EmptyResult::Ok), "the release of the writer: {r1:?}");
+    assert_eq!(parked_first, 1, "the release of the writer parked its finalize");
+    assert!(matches!(unlinked, EmptyResult::Ok), "the unlink: {unlinked:?}");
+    assert_eq!(orphans, 1, "the open read handle keeps the unlinked file as an orphan");
+    assert!(matches!(r2, EmptyResult::Ok), "the release of the reader: {r2:?}");
+    assert_eq!(at2, Duration::ZERO, "the release of the reader replied with no clock move: it goes behind the item of its inode");
+    assert_eq!(after_second, (2, true), "both items are parked in order; the read handle stays until its item runs");
+    assert!(stalls >= 1, "no stall period with no progress: the test did not run the case");
+    assert_eq!(handles, (false, false, 0, 0), "both handles are freed once, and the orphan is reclaimed");
+    assert!(gone, "the unlinked inode is gone");
+    assert_eq!(drained, Ok(()), "the park drained");
+    assert!(committed, "the unmount commits");
+}
+
 /// D-06, D-09, pitfall 3, M34: a release is parked on a busy store. While
 /// it waits, the file is opened again and written (a new writer owns the
 /// cell: one write handle). Then the disk is free. The parked item finds

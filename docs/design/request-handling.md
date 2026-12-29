@@ -301,7 +301,9 @@ Rules of the park:
   item ends when the file is stored, at a stop, or at the close of the park.
   A stop or a close gives it one last attempt. At the unmount, the work that
   stays goes into the final commit, or it stays in the write log. No data
-  is lost.
+  is lost. A release of another handle of the same file waits behind the
+  parked item, also with no end at the stall limit. It runs after that
+  item, and then it frees its handle.
 - **Limit.** The first attempt still runs on the request thread, so it can
   wait up to 10 s for a free upload slot (the hand-back,
   `retry::SLOT_YIELD`) before it is parked. Each parked attempt has the
