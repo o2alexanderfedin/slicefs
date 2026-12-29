@@ -222,6 +222,18 @@ impl HostFault {
         self.armed.store(true, Ordering::SeqCst);
     }
 
+    /// Take one `let_one`, if there is one.
+    fn take_let_go(&self) -> bool {
+        let mut n = self.let_go.load(Ordering::SeqCst);
+        while n > 0 {
+            match self.let_go.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(now) => n = now,
+            }
+        }
+        false
+    }
+
     /// The hold of one pack write: true when the write waited in it.
     fn hold(&self) -> bool {
         if !self.holding.load(Ordering::SeqCst) {
@@ -231,7 +243,7 @@ impl HostFault {
         self.held_by.lock().unwrap_or_else(PoisonError::into_inner).push(me.clone());
         self.held.fetch_add(1, Ordering::SeqCst);
         while self.holding.load(Ordering::SeqCst) && self.fired.get().is_none() {
-            if self.let_go.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            if self.take_let_go() {
                 break;
             }
             self.clock.sleep(self.poll);
