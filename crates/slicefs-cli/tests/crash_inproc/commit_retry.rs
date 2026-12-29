@@ -234,15 +234,19 @@ struct Helpers {
 
 impl Helpers {
     /// Two threads that put objects into the store of `fs` until `stop`.
-    fn start(fs: &Arc<SliceFsFilesystem>, seed: u64) -> Helpers {
+    /// Each helper has a clock track: the clock moves only while each
+    /// helper waits on the clock (in the hold, or in a slot wait), not
+    /// while it writes off the clock after the hold (#851).
+    fn start(fs: &Arc<SliceFsFilesystem>, clock: &Arc<ManualClock>, seed: u64) -> Helpers {
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicUsize::new(0));
         let threads = (0..2u64)
             .map(|i| {
-                let (fs, stop, ended) = (Arc::clone(fs), Arc::clone(&stop), Arc::clone(&ended));
+                let (fs, clock, stop, ended) = (Arc::clone(fs), Arc::clone(clock), Arc::clone(&stop), Arc::clone(&ended));
                 std::thread::Builder::new()
                     .name(format!("{HELPER}{i}"))
                     .spawn(move || {
+                        let track = clock.track("a helper of the busy store");
                         let mut n = 0u64;
                         let mut buf = vec![0u8; HELPER_OBJECT];
                         while !stop.load(Ordering::SeqCst) {
@@ -251,6 +255,7 @@ impl Helpers {
                             let _ = fs.content().put(&buf);
                             n += 1;
                         }
+                        drop(track);
                         ended.fetch_add(1, Ordering::SeqCst);
                     })
                     .unwrap()
@@ -362,9 +367,9 @@ fn hook(fs: &Arc<SliceFsFilesystem>, clock: &Arc<ManualClock>, fault: &Arc<HostF
 /// (store progress in the first try), and return when the engine counted
 /// its end and both slots hold a held write again. The finish of the first
 /// try then waits in a slot wait of the engine (busy-store rig rule R3-B2).
-fn make_busy(s: &Hooked, fs: &Arc<SliceFsFilesystem>, clock: &ManualClock, fault: &HostFault, seed: u64) {
+fn make_busy(s: &Hooked, fs: &Arc<SliceFsFilesystem>, clock: &Arc<ManualClock>, fault: &HostFault, seed: u64) {
     fault.hold_packs(true);
-    *s.helpers.lock().unwrap() = Some(Helpers::start(fs, seed));
+    *s.helpers.lock().unwrap() = Some(Helpers::start(fs, clock, seed));
     let slots_held = || fault.held_on(HELPER) >= 2;
     if !until(slots_held) {
         s.rig_fault(format!("the helpers did not fill both upload slots (held {:?})", fault.held_threads()));
