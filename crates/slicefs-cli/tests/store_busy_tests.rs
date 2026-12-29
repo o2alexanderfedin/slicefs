@@ -1644,7 +1644,7 @@ fn a_busy_truncate_in_a_replay_fails_the_replay() {
     assert_eq!(ended, 0, "an upload ended while the disk was held: the store made progress");
     let e = replayed.expect_err("a truncate that did not replay must fail the replay: the log must stay");
     assert!(e.starts_with(&format!("write log record 0 (truncate) did not replay: errno 5: Truncate {{ ino: {ino} }}")), "the error must name the truncate and its inode: {e}");
-    assert!(e.contains("; the store made no progress for 7s"), "the error must name the stall: {e}");
+    assert!(e.contains("; the store made no progress for 7 s"), "the error must name the stall: {e}");
     assert!(
         waited >= STALL_LIMIT && waited < STALL_LIMIT + slicefs_cli::retry::PAUSE_MAX,
         "the replay must fail at the stall limit {STALL_LIMIT:?} (within one pause), not at the first busy result: {waited:?}"
@@ -1723,7 +1723,7 @@ fn a_busy_record_with_no_progress_fails_the_replay_at_the_stall_limit() {
         let e = replayed.expect_err(what);
         assert!(e.starts_with(&format!("write log record {last} ({what}) did not replay: errno 5: ")), "{what}: {e}");
         assert!(e.contains(&format!("ino: {of}")), "{what}: the error must name the inode {of}: {e}");
-        assert!(e.ends_with("; the store made no progress for 7s"), "{what}: the error must name the stall: {e}");
+        assert!(e.ends_with("; the store made no progress for 7 s"), "{what}: the error must name the stall: {e}");
         assert!(
             waited >= STALL_LIMIT && waited < STALL_LIMIT + slicefs_cli::retry::PAUSE_MAX,
             "{what}: the replay must fail at the stall limit {STALL_LIMIT:?} (within one pause): {waited:?}"

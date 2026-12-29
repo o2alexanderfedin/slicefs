@@ -7068,7 +7068,7 @@ fn busy_reason(limit: Duration) -> String {
 }
 
 /// A limit as whole seconds ("60 s"), else as milliseconds ("150 ms").
-fn limit_words(limit: Duration) -> String {
+pub(crate) fn limit_words(limit: Duration) -> String {
     if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) }
 }
 

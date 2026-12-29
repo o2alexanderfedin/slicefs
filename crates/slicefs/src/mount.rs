@@ -5285,7 +5285,7 @@ mod tests {
         assert_eq!(pending, Ok(2), "the failed recovery must keep the truncate and the write in the log");
         let Err(e) = &recovered else { panic!("the recovery on a held disk must fail at the truncate: {recovered:?}") };
         assert!(e.contains("write log replay failed: write log record 0 (truncate) did not replay: errno 5"), "the error must name the truncate: {e}");
-        assert!(e.contains("made no progress for 7s") && e.contains("the write log stays as it was"), "the error must name the stall and keep the log: {e}");
+        assert!(e.contains("made no progress for 7 s") && e.contains("the write log stays as it was"), "the error must name the stall and keep the log: {e}");
         assert!(
             waited >= STALL_LIMIT && waited < STALL_LIMIT + crate::retry::PAUSE_MAX,
             "the recovery must fail at the stall limit {STALL_LIMIT:?} (within one pause), not at the first busy result: {waited:?}"
@@ -6138,7 +6138,7 @@ mod tests {
         assert!(closed.is_ok(), "the chunk store closes: {closed:?}");
         assert!(ended, "the final commit of the next start works");
         let Err(e) = &recovered else { panic!("the recovery on a held disk must fail: {recovered:?}") };
-        assert!(e.contains("made no progress for 7s"), "the error must name the stall: {e}");
+        assert!(e.contains("made no progress for 7 s"), "the error must name the stall: {e}");
         assert!(
             waited >= STALL_LIMIT && waited < STALL_LIMIT + crate::retry::PAUSE_MAX,
             "the recovery must fail at one stall limit {STALL_LIMIT:?} (within one pause), not one for each handle: it failed after {waited:?}"
@@ -6240,7 +6240,7 @@ mod tests {
         });
         let replayed = replayed.expect("the fill of the open packs");
         let Err(e) = &replayed else { panic!("the replay must give up at the release: {replayed:?}") };
-        assert!(e.starts_with("the release of inode ") && e.contains("made no progress for 2s"), "the give-up of the release: {e}");
+        assert!(e.starts_with("the release of inode ") && e.contains("made no progress for 2 s"), "the give-up of the release: {e}");
         let committed = clock.drive(REL02_STEP, Duration::from_secs(60), || fs.meta().begin_commit_with(None).and_then(|p| fs.meta().finish_commit_outcome(p)));
         assert!(committed.is_ok(), "the commit after the failed replay: {committed:?}");
         let pending = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap().pending;

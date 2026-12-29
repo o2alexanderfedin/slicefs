@@ -656,7 +656,7 @@ fn failed_error(fs: &SliceFsFilesystem, text: impl FnOnce(i32) -> String, (e, wh
     let Some(why) = why else { return text(e).into() };
     let busy = matches!(why, handlers::GiveUp::Stalled).then(|| MetaError::busy(Some(fs.stall_limit()), None));
     let reason = match why {
-        handlers::GiveUp::Stalled => format!("the store made no progress for {:?}", fs.stall_limit()),
+        handlers::GiveUp::Stalled => format!("the store made no progress for {}", crate::filesystem::limit_words(fs.stall_limit())),
         handlers::GiveUp::Stopped => "the replay was stopped; the write log replays at the next mount".to_owned(),
         // The replay runs in no request, so it has no deadline.
         handlers::GiveUp::Deadline => "the deadline of the request passed".to_owned(),
@@ -963,7 +963,7 @@ mod tests {
             let waited = storage_engine::Clock::now(&*clock) - start;
             assert!(err.starts_with(&format!("write log record 0 ({what}) did not replay: errno {}", libc::EIO)), "{what}: {err}");
             assert!(err.contains(&format!("the store is busy at the read of inode {ino}")), "{what}: {err}");
-            assert!(err.ends_with("; the store made no progress for 2s"), "{what}: {err}");
+            assert!(err.ends_with("; the store made no progress for 2 s"), "{what}: {err}");
             assert!(waited >= limit && waited < limit + crate::retry::PAUSE_MAX, "{what}: gave up after {waited:?}");
         }
     }
@@ -1023,7 +1023,7 @@ mod tests {
         let text = |e: i32| format!("step: errno {e}");
         assert_eq!(failed_error(&fs, text, (5, None)).to_string(), "step: errno 5");
         for (why, reason) in [
-            (handlers::GiveUp::Stalled, "the store made no progress for 7s"),
+            (handlers::GiveUp::Stalled, "the store made no progress for 7 s"),
             (handlers::GiveUp::Stopped, "the replay was stopped; the write log"),
             (handlers::GiveUp::Deadline, "the deadline of the request passed"),
             (handlers::GiveUp::ShutDown, "the file system shut down"),

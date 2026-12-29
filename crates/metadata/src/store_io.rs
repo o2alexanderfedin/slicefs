@@ -114,9 +114,6 @@ pub fn get_object(cs: &ChunkStore, key: &ObjectKey) -> chunk_store::Result<Vec<u
     cs.read(&to_id(key))
 }
 
-/// The metadata error for a node `what` that could not be read: an I/O error
-/// stays an I/O error; a missing, damaged or unknown-hash node is corrupt
-/// metadata (every node that a root refers to must be there).
 /// The one mapping of a store error to a [`MetaError`] at the metadata
 /// boundary (owner answer Q1 of Phase 71). A busy store error
 /// ([`chunk_store::is_store_busy`]) becomes [`MetaError::Busy`], with the
@@ -140,6 +137,9 @@ where
     other(e)
 }
 
+/// The metadata error for a node `what` that could not be read: an I/O error
+/// stays an I/O error; a missing, damaged or unknown-hash node is corrupt
+/// metadata (every node that a root refers to must be there).
 pub fn node_err(what: &str, key: &ObjectKey, e: chunk_store::Error) -> MetaError {
     // `busy_or` gets the whole store error: the inner `io::Error` of
     // `Error::Io` is not busy for `is_store_busy`.
