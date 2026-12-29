@@ -243,10 +243,10 @@ error at the hand-back. The hand-back comes after 10 s
 (`retry::SLOT_YIELD`) when the upload slots stay full for that time. The engine reads the hand-back from a thread scope
 (`storage_engine::HandBack`). `retry_or_park` enters this scope around the
 first attempt and around each parked attempt. A release also has a park
-(see below). Only these four requests have a park, so only they hand back.
-The cut of `root commit` also hands back, at once (D-15, see
-[the commit retry](#the-deadline-of-a-request)). These
-other callers have no hand-back: the flusher, a commit of the timer, the
+(see below). Only these four requests have a park. They and the cut of
+`root commit` hand back. The cut of `root commit` hands back at once (D-15,
+see [the commit retry](#the-deadline-of-a-request)). These other callers
+have no hand-back: the flusher, a commit of the timer, the
 commit after the replay, the final commit, a `setattr` with a truncate,
 the replay of the write log, the seed and the collector. Their slot wait ends when a slot is free.
 It ends with a busy error when no pack upload of the store ends for
@@ -330,5 +330,5 @@ See [write-log.md](write-log.md#overlays).
 | `QUEUE_BYTES` | 8 MiB | `crates/slicefs/src/pool.rs` |
 | `PAUSE_MIN`, `PAUSE_MAX` | 50 ms, 1 s | `crates/slicefs/src/retry.rs` |
 | `THROTTLE_WAIT` | 200 ms | `crates/slicefs/src/filesystem.rs` |
-| `retry::SLOT_YIELD` (the hand-back of a write, a flush and an fsync) | 10 s | `crates/slicefs/src/retry.rs` |
+| `retry::SLOT_YIELD` (the hand-back of a write, a flush, an fsync and a release) | 10 s | `crates/slicefs/src/retry.rs` |
 | `Tuning::slot_stall` (the stall limit of the slot wait; a mount sets it from `mount.stall_limit`) | 60 s (default) | `crates/storage-engine/src/store.rs` |
