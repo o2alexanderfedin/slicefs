@@ -1484,6 +1484,27 @@ mod tests {
         assert_eq!(n, 1, "one attempt before the stop ends the retry");
     }
 
+    /// With `heed_shutdown: false` a shut-down file system does not end the
+    /// retry: two busy results, then `Ok` (the final unit of `shutdown`,
+    /// which sets the flag before its retry, Plan 71-09). With the defaults
+    /// the shut down ends the retry after the first attempt.
+    #[test]
+    fn retry_busy_with_heed_shutdown_false_goes_on_after_a_shut_down() {
+        let limit = std::time::Duration::from_secs(10);
+        let (fs, manual, _dir) = manual_fs(limit);
+        assert!(manual.drive(DRIVE_STEP, 3 * limit, || fs.shutdown()), "the shutdown of the rig commits");
+        assert!(fs.is_shut_down());
+        let on = RetryOpts { heed_shutdown: false, ..RetryOpts::default() };
+        let mut n = 0;
+        let r = manual.drive(DRIVE_STEP, 3 * limit, || retry_busy_with(&fs, "final commit", on, || busy_then_ok(&mut n, 2), is_eio));
+        assert!(matches!(r, Retried::Done(EmptyResult::Ok)), "a retry that does not read the shut-down flag goes on: {r:?}");
+        assert_eq!(n, 3, "three attempts");
+        let mut n = 0;
+        let r = manual.drive(DRIVE_STEP, 3 * limit, || retry_busy_with(&fs, "final commit", RetryOpts::default(), || busy_then_ok(&mut n, 2), is_eio));
+        assert!(matches!(r, Retried::GaveUp { why: GiveUp::ShutDown, .. }), "the defaults keep the old rule: {r:?}");
+        assert_eq!(n, 1, "one attempt before the shut down ends the retry");
+    }
+
     /// D-03: a pause of the retry asserts on the locks that the thread holds.
     /// With the head lock held, a pause passes when `allow_ranks` has
     /// `Rank::Head`, and panics with the defaults (no lock in a pause).

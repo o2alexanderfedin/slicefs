@@ -1029,11 +1029,7 @@ impl StopReport {
             if let Some(text) = &self.failure {
                 return Err(text.clone().into());
             }
-            return Err(format!(
-                "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; {}",
-                crate::filesystem::LEASE_STAYS
-            )
-            .into());
+            return Err(format!("{}; {}", crate::filesystem::FINAL_COMMIT_FAILED, crate::filesystem::LEASE_STAYS).into());
         }
         Ok(())
     }

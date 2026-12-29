@@ -1436,6 +1436,10 @@ const DESTROY_STALL: Duration = Duration::from_secs(1);
 /// still open (a forced unmount). Returns the rig and the inode.
 fn open_file_at_destroy(wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> (Rig, u64) {
     let r = rig_with_wal(|t| t.slot_stall = DESTROY_STALL, wal);
+    // The no-progress form (Plan 71-09): the stall limit of the busy retry
+    // of the final unit is the slot stall, so a finalize that waits one slot
+    // stall with no upload end gives up the retry at once.
+    r.fs.test_set_stall_limit(DESTROY_STALL);
     let (ino, fh) = create(&r.fs, "open.bin", 0);
     for i in 0..2 {
         match request_write(&r.fs, fh, (i * MIB) as u64, &piece(i), 0) {
@@ -1448,13 +1452,20 @@ fn open_file_at_destroy(wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> (Ri
 
 /// The destroy work (`shutdown`) while both upload slots wait in the held
 /// disk and the open pack is full, so the put of the finalize gives up at
-/// the stall limit of the slot wait (`slot_stall`: no upload ends). At that
-/// event the disk is free, so a commit after the finalize can finish.
-/// Returns the result of `shutdown`, the clock time and the slot waits.
+/// the stall limit of the slot wait (`slot_stall`: no upload ends). The
+/// stall limit of the file system is the same (`open_file_at_destroy`), so
+/// the busy retry of the final unit (Plan 71-09) gives up after that first
+/// try: its no-progress time started before it. Since Plan 71-09 the disk
+/// is free only at that give-up (the retry counts `busy_limit`), not at the
+/// end of the slot wait: an upload end before the give-up is progress, and
+/// the retry then makes the final commit (D-14). After the give-up the
+/// #846 branch runs once, so a commit after the finalize (no usable log)
+/// can finish. Returns the result of `shutdown`, the clock time and the
+/// slot waits.
 ///
 /// The thread that frees the disk is a tracked loop of the clock (the rule
 /// of `with_slow_disk`, #588): at each step of the clock it reads the count
-/// of slot waits. At the first change it stops the helpers, ends the hold,
+/// of busy give-ups. At the first change it stops the helpers, ends the hold,
 /// and waits until both helpers have ended, so their uploads have ended and
 /// the store counted them. The clock does not move during that pass. Since
 /// Plan 71-03 (owner answer Q3) the sync of the commit after the finalize
@@ -1473,6 +1484,7 @@ fn busy_shutdown(r: &Rig) -> (bool, Duration, u64) {
         r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
         // After the fill: its hand-back counts on `slot_wait` too.
         let slot_waits = r.fs.busy_counters().snapshot().slot_wait;
+        let gave_up = r.fs.busy_counters().snapshot().busy_limit;
         let (stop, done, freed) = (&stop, &done, &freed);
         // A destroy that gives up and returns before the disk thread saw the
         // count: the guard moves the clock one step, so the thread wakes,
@@ -1481,14 +1493,14 @@ fn busy_shutdown(r: &Rig) -> (bool, Duration, u64) {
         let t0 = r.manual.now();
         r.manual.drive(STEP, LIMIT, || {
             let (tracked, is_tracked) = mpsc::channel();
-            // The disk is free at an event: the put of the finalize gave up
-            // (it counts one slot wait). Not at a time of the clock.
+            // The disk is free at an event: the busy retry of the final unit
+            // gave up (it counts one `busy_limit`). Not at a time of the clock.
             s.spawn(move || {
                 // The clock does not move while this loop runs its pass.
-                let _track = r.manual.track("the free of the disk at the busy finalize");
+                let _track = r.manual.track("the free of the disk at the give-up of the final unit");
                 tracked.send(()).unwrap();
                 let start = r.manual.now();
-                while r.fs.busy_counters().snapshot().slot_wait == slot_waits && !done.load(Ordering::SeqCst) && r.manual.now() - start < LIMIT {
+                while r.fs.busy_counters().snapshot().busy_limit == gave_up && !done.load(Ordering::SeqCst) && r.manual.now() - start < LIMIT {
                     r.manual.sleep(STEP);
                 }
                 stop.store(true, Ordering::SeqCst);

@@ -398,6 +398,9 @@ pub enum Pause {
     /// A commit has made its cut and released the exclusive gate, before it
     /// writes the nodes; it holds the head lock and the commit lock.
     CommitGateReleased,
+    /// The final unit of `shutdown` made the final commit and shut down the
+    /// WAL, before it closes the chunk store; it holds the gate shared.
+    FinalCommitMade,
 }
 
 /// A function the tests run at a `Pause` point (see `test_set_pause_hook`).
@@ -4593,7 +4596,20 @@ impl SliceFsFilesystem {
     /// error of its step. No step runs again.
     fn final_gave_up(&self, done: &mut FinalDone, busy: &FinalBusy) -> bool {
         let _op = self.gate_shared();
-        matches!(self.final_try(done, FinalMode::GaveUp(busy)), Ok(FinalEnd::Clean))
+        let end = self.final_try(done, FinalMode::GaveUp(busy));
+        if matches!(end, Ok(FinalEnd::LogKept)) {
+            // The one place of the busy kind: the unit gave up on a busy
+            // store and left the write log (and the lease) for the next
+            // mount. The text keeps the words of the #846 branch (the
+            // default words of the stop report after a commit), with the
+            // busy reason first.
+            let mut record = self.final_failure.lock();
+            let base = record.take().map_or_else(|| format!("{FINAL_COMMIT_FAILED}; {LEASE_STAYS}"), |f| f.text);
+            let text = format!("{}; {base}", busy_reason(self.stall_limit()));
+            eprintln!("[{}][FUSE] destroy: {text}", ts());
+            *record = Some(FinalFailure { text, busy: true });
+        }
+        matches!(end, Ok(FinalEnd::Clean))
     }
 
     /// True after `shutdown()` started.
@@ -6836,14 +6852,29 @@ impl SliceFsFilesystem {
             None => match self.final_commit_step(mode)? {
                 FinalStep::Committed(lost) => {
                     done.committed = Some(lost.clone());
+                    self.pause(Pause::FinalCommitMade);
                     lost
                 }
                 FinalStep::Ended(end) => return Ok(end),
             },
         };
-        // Seal the active pack (sync, index), so the next open needs no scan.
-        if let Err(e) = self.content.close() {
-            eprintln!("[{}][FUSE] destroy: content store close failed: {}", ts(), e);
+        if matches!(mode, FinalMode::GaveUp(FinalBusy::Close)) {
+            // The final commit is made: a close that did not end loses
+            // nothing, and the mount ends clean (R3-W2). The next open of
+            // the store scans the pack that the close did not seal.
+            eprintln!(
+                "[{}][FUSE] destroy: the close of the chunk store did not end: the store made no progress for {}; the final commit is made",
+                ts(),
+                limit_words(self.stall_limit())
+            );
+        } else if let Err(e) = self.content.close() {
+            // Seal the active pack (sync, index), so the next open needs no
+            // scan. A busy close keeps the writer, so the retry runs only
+            // the close again.
+            match metadata::store_io::busy_or(e, |e| MetaError::Io(std::io::Error::other(e))) {
+                MetaError::Busy { .. } if matches!(mode, FinalMode::Retried) => return Err(FinalBusy::Close),
+                e => eprintln!("[{}][FUSE] destroy: content store close failed: {}", ts(), e),
+            }
         }
         let Some(failure) = lost else { return Ok(FinalEnd::Clean) };
         eprintln!("[{}][FUSE] destroy: {failure}", ts());
@@ -6866,14 +6897,37 @@ impl SliceFsFilesystem {
             // finalize; a commit after a good one makes the log moot.
             let _ = self.meta.flush_wal();
         }
+        // At a give-up the busy finalize of the last try is not run again:
+        // its file goes first to the branch of a failed finalize.
+        let given = match mode {
+            FinalMode::GaveUp(&FinalBusy::Finalize { ino, .. }) => Some(ino),
+            _ => None,
+        };
+        if let FinalMode::GaveUp(&FinalBusy::Finalize { ino, errno }) = mode
+            && let Some(end) = self.finalize_failed(ino, errno, &mut not_stored, &mut log)
+        {
+            return Ok(FinalStep::Ended(end));
+        }
         for cell in cells {
+            if Some(cell.ino) == given {
+                continue;
+            }
             let mut g = self.lock_cell(&cell);
             if g.retired {
                 continue;
             }
             // No request runs now: the steps keep the cell locked.
+            clear_store_busy();
             let Err(e) = self.finalize_locked(&cell, &mut g) else { continue };
             drop(g);
+            if take_store_busy() && matches!(mode, FinalMode::Retried) {
+                // A busy store: the try ends with no commit and no keep, and
+                // the retry runs the finalize and the commit again (D-14,
+                // D-28). Write out and sync the log first (IN-01), so a stop
+                // in the pause keeps its records.
+                let _ = self.meta.sync_for_replay();
+                return Err(FinalBusy::Finalize { ino: cell.ino, errno: e });
+            }
             if let Some(end) = self.finalize_failed(cell.ino, e, &mut not_stored, &mut log) {
                 return Ok(FinalStep::Ended(end));
             }
@@ -6994,8 +7048,28 @@ enum FinalMode<'a> {
 /// The busy step of a try of the final unit.
 #[derive(Debug)]
 enum FinalBusy {
+    /// The finalize of the open file `ino` met a busy store (`errno`).
+    Finalize { ino: u64, errno: i32 },
     /// The final commit met a busy store.
     Commit(MetaError),
+    /// The close of the chunk store after the final commit met a busy store.
+    Close,
+}
+
+/// The words of a final commit that failed with a write log for the next
+/// mount (the default text of `mount::StopReport::result`).
+pub(crate) const FINAL_COMMIT_FAILED: &str =
+    "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left";
+
+/// The busy reason of a final unit that gave up after `limit` with no
+/// progress of the store.
+fn busy_reason(limit: Duration) -> String {
+    format!("the store is busy: it made no progress for {} (no pack upload ended)", limit_words(limit))
+}
+
+/// A limit as whole seconds ("60 s"), else as milliseconds ("150 ms").
+fn limit_words(limit: Duration) -> String {
+    if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) }
 }
 
 /// How a try of the final unit ended.
@@ -9419,7 +9493,7 @@ mod tests {
             let (seen, msg, go) = match at {
                 Pause::SizeClaimed => (&s_seen, "s-claimed", &go_s_rx),
                 Pause::FieldsStriped => (&f_seen, "f-armed", &go_f_rx),
-                Pause::SizeStripeWait | Pause::EntryStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased => return,
+                Pause::SizeStripeWait | Pause::EntryStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased | Pause::FinalCommitMade => return,
             };
             if !seen.swap(true, Ordering::SeqCst) {
                 hook_tx.lock().unwrap().send(msg).unwrap();
