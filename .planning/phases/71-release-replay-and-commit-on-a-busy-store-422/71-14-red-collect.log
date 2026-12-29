@@ -47,12 +47,32 @@ epoch at its own progress_at snapshot; the release gate wait uses Patience.
   instrument: ok, 1 passed.
 - So Phase 71 (71-03) caused it; it is not on develop. No issue.
 
-## Sweep for the same class (instrument 30 ms, every target of
-## storage-engine and chunk-store, and the slicefs-cli targets that call
-## ManualClock::drive: lock_free_io, gc_clock_tests, lease_tests,
-## seed_existing_tests, pool_tests)
-- 57 storage-engine and chunk-store runs: 56 rc=0, 1 rc=101 (this test only).
-- 5 slicefs-cli runs: 5 rc=0.
+## Sweep for the same class (instrument 30 ms at the start of each
+## background upload; one cargo at a time, each under timeout 590)
+- Every target of storage-engine and chunk-store: 57 runs, 56 rc=0,
+  1 rc=101 (this test only).
+- slicefs-cli targets lock_free_io, gc_clock_tests, lease_tests,
+  seed_existing_tests, pool_tests: 5 runs, 5 rc=0.
+- Correction: the first sweep used a list of ManualClock::drive callers that
+  a `head -40` cut. The full list (grep of `.drive(` in crates, all files)
+  also has these targets; second sweep with the same instrument:
+  slicefs --lib, slicefs --test backend_conformance, metadata --test
+  snapshot_tags_tests, slicefs-cli --lib, and slicefs-cli --test
+  collector_tests, follow_tests, upload_slot_waits, stress_harness,
+  patient_waits, tar_view_tests, mount_roots_tests, collector_service_tests,
+  store_busy_tests, collector_wiring_tests, rehash_tests, busy_exit_codes,
+  gc_cli_tests, crash_inproc, fixed_commit_mount_tests: 19 runs, 19 rc=0,
+  1302 tests passed, 0 failed.
+- So this test is the only one of the class that a slow background upload
+  shows. The instrument was reverted (`git status -- crates` clean).
+
+## The other Phase 71 waits (read of the code)
+- Release gate wait (71-05, Filesystem::gate_shared_bounded): it makes its
+  Patience with Patience::start at its first turn, so its stall starts at
+  its own progress_at snapshot.
+- crates/slicefs/src/opener.rs makes a Stall from a count and a separate
+  clock.now(); that file has no change against the phase base, so it is not
+  a Phase 71 wait (out of scope here).
 
 ## The fix (test only)
 The writer of the hook uses a copy of the store with
