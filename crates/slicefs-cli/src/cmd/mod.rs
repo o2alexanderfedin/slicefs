@@ -116,6 +116,84 @@ mod tests {
         assert_eq!(exit_code(&*in_io, 1), 1);
     }
 
+    /// The `fail(` calls in `text` (a call, not the `fn fail(` item and not a
+    /// name that ends in `fail(`), each with its four arguments, split at the
+    /// commas outside brackets. A call can span lines.
+    fn fail_calls(text: &str) -> Vec<Vec<String>> {
+        let mut calls = Vec::new();
+        let mut from = 0;
+        while let Some(at) = text[from..].find("fail(") {
+            let start = from + at;
+            from = start + "fail(".len();
+            let before = text[..start].chars().next_back();
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_') || text[..start].ends_with("fn ") {
+                continue;
+            }
+            let (mut depth, mut args, mut arg) = (1, Vec::new(), String::new());
+            for c in text[from..].chars() {
+                match c {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 1 => {
+                        args.push(arg.trim().to_owned());
+                        arg.clear();
+                        continue;
+                    }
+                    _ => {}
+                }
+                if depth == 0 {
+                    // A trailing comma leaves no last argument.
+                    if !arg.trim().is_empty() || args.is_empty() {
+                        args.push(arg.trim().to_owned());
+                    }
+                    break;
+                }
+                arg.push(c);
+            }
+            calls.push(args);
+        }
+        calls
+    }
+
+    /// The `fail(` calls of `text` whose code does not go through
+    /// `exit_code(` (`gc_exit_code(` calls `exit_code` itself and has its own
+    /// test). The `scrub` call is the one exception: it has its own codes
+    /// and never puts, so it can not end busy.
+    fn literal_codes(text: &str) -> Vec<Vec<String>> {
+        fail_calls(text)
+            .into_iter()
+            .filter(|a| a.len() != 4 || !(a[3].starts_with("exit_code(") || a[3].starts_with("gc_exit_code(") || a[1] == "\"scrub\""))
+            .collect()
+    }
+
+    /// Owner answer Q2 (Plan 71-12): each `fail(` call of the commands
+    /// passes its code through `exit_code(`, so a command that ends with a
+    /// busy store exits 75. The check reads the command files as text. Its
+    /// own checks: a literal code is found, also in a call over two lines;
+    /// `exit_code(` passes; and the files have the number of calls that
+    /// the commands have (so a parse that finds none fails). The calls in
+    /// `lib.rs` (the config load and the build of the `App`, never busy)
+    /// are not in these files.
+    #[test]
+    fn every_fail_site_passes_exit_code() {
+        assert_eq!(literal_codes("if x { fail(json, \"seed\", &e, 1); }").len(), 1, "a literal code");
+        assert_eq!(literal_codes("Err(e) => fail(\n    json,\n    \"import\",\n    &format!(\"{}: {e}\", p),\n    1,\n),").len(), 1, "a call over lines");
+        assert!(literal_codes("fail(json, \"seed\", &e, exit_code(&*e, 1));").is_empty(), "exit_code passes");
+        assert!(literal_codes("pub fn fail(json: bool, name: &str, e: &dyn Display, code: i32) -> ! {").is_empty(), "the item is not a call");
+        assert_eq!(literal_codes("fail(json, \"stats\", &e, gc_exit_code(&*e));").len(), 0);
+        let files = [
+            ("mount.rs", include_str!("mount.rs")),
+            ("offline.rs", include_str!("offline.rs")),
+            ("refs.rs", include_str!("refs.rs")),
+            ("store.rs", include_str!("store.rs")),
+        ];
+        let found: usize = files.iter().map(|(_, text)| fail_calls(text).len()).sum();
+        assert_eq!(found, 12, "the fail( calls of the commands: mount 2, offline 8, refs 1, store 1");
+        for (name, text) in files {
+            assert_eq!(literal_codes(text), Vec::<Vec<String>>::new(), "{name}: a fail( call with a code that does not go through exit_code(");
+        }
+    }
+
     /// Every other error keeps the default code: a text, another
     /// `MetaError`, and an `io::Error` of kind `TimedOut` that is not a store
     /// wait.

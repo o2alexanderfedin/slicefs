@@ -104,6 +104,8 @@ pub fn report(app: &App, config: &Config, store: &std::path::Path, json: bool, c
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::gc_exit_code;
 
     /// A failed store-index step gives 3; damage and every other error give 1.
@@ -118,5 +120,40 @@ mod tests {
         assert_eq!(gc_exit_code(&*damage), 1);
         let io: Box<dyn std::error::Error> = Box::new(std::io::Error::other("x"));
         assert_eq!(gc_exit_code(&*io), 1);
+    }
+
+    /// Owner answer Q2 and the gc decision of Plan 71-12 (reversible): a
+    /// failed store-index step gives 3 also when the store is busy, and a
+    /// busy gc with no index-step failure gives 75 (a `MetaError::Busy` and
+    /// a busy error of the chunk store). The other errors keep 1. Note: an
+    /// `IndexStepFailed` has no source today, so no error is both; the order
+    /// of the checks in `gc_exit_code` holds the decision for a later cause.
+    #[test]
+    fn gc_exit_code_index_step_wins_over_busy() {
+        use slicefs_traits::metadata::MetaError;
+        let index: Box<dyn std::error::Error> = Box::new(crate::gc::IndexStepFailed::default());
+        assert_eq!(gc_exit_code(&*index), 3);
+        let busy: Box<dyn std::error::Error> = Box::new(MetaError::busy(Some(Duration::from_secs(60)), None));
+        assert_eq!(gc_exit_code(&*busy), 75, "a busy gc with no index-step failure");
+        let store_busy: Box<dyn std::error::Error> = Box::new(chunk_store::test_busy_error(Duration::from_secs(60), true));
+        assert_eq!(gc_exit_code(&*store_busy), 75, "a busy error of the chunk store");
+        let text: Box<dyn std::error::Error> = "gc: the store is gone".into();
+        assert_eq!(gc_exit_code(&*text), 1);
+    }
+
+    /// Owner answer Q2: the error that `seed` gets from a busy close of its
+    /// chunk store (`finish`: `closed?` of `cs.close()`, a
+    /// `chunk_store::Error::Io` with the busy wait error) exits 75 through
+    /// `exit_code`. A guard of the error type of the seed close: it passes
+    /// at the start of Plan 71-12 (Plan 71-11 made `exit_code` know it).
+    #[test]
+    fn exit_code_of_a_busy_seed_close_is_75() {
+        let closed: Result<(), chunk_store::Error> = Err(chunk_store::test_busy_error(Duration::from_secs(60), true));
+        let seed = || -> Result<(), Box<dyn std::error::Error>> {
+            closed?;
+            Ok(())
+        };
+        let e = seed().unwrap_err();
+        assert_eq!(super::super::exit_code(&*e, 1), 75, "{e}");
     }
 }

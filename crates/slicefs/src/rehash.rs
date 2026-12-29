@@ -894,6 +894,43 @@ fn before_switch(dst: &Path, e: impl std::fmt::Display) -> String {
     format!("rehash stopped before the switch: {e}. The copy in {} is not done and is refused at open; run the same slicefs rehash command again to finish it.", dst.display())
 }
 
+/// A step of a rehash that stopped the run: the text of the stop (it says
+/// what to do), with the error of the step as its source. A busy store
+/// stays visible in the chain, so the CLI exits 75 (owner answer Q2 of
+/// Phase 71).
+#[derive(Debug)]
+struct StepFailed {
+    text: String,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl std::fmt::Display for StepFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for StepFailed {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source)
+    }
+}
+
+/// The error of a step with the stop text `text` and the error `e` of the
+/// step ([`StepFailed`]).
+fn step_failed(text: String, e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
+    // Stub of Plan 71-12 Task 2: the error of the step is dropped.
+    let _ = e.into();
+    text.into()
+}
+
+/// A stop before the switch at the error `e` of a step ([`before_switch`]
+/// and [`step_failed`]): the sync of the copy, the copy of the values, the
+/// tar views and the commit objects.
+fn before_switch_failed<E: std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>>(dst: &Path, e: E) -> Error {
+    step_failed(before_switch(dst, &e), e)
+}
+
 /// Steps 3 to 6 of a real run.
 #[allow(clippy::too_many_arguments, reason = "the steps of one run share this state; a struct would only rename it")]
 fn copy_and_switch(
@@ -939,7 +976,7 @@ fn copy_and_switch(
     let (new, stats) = rehash_roots(cs_src, &cs_dst, &old.roots, opts).map_err(|e| -> Error {
         match e {
             RehashError::Stopped(_) => Box::new(HookStop(fail(&e))),
-            e => fail(&e).into(),
+            e => before_switch_failed(dst, e),
         }
     })?;
     // One new commit object per live commit: the new tree, the time, node
@@ -960,7 +997,7 @@ fn copy_and_switch(
         let parents: Vec<ObjectKey> = c.parents.iter().map(|p| commit_map.get(p).copied().unwrap_or(*p)).collect();
         let view = match c.view {
             Some(v) => {
-                let root = copy_view(cs_src, &cs_dst, &v.root).map_err(|e| fail(&format!("the tar view of commit {}: {e}", key.to_hex())))?;
+                let root = copy_view(cs_src, &cs_dst, &v.root).map_err(|e| step_failed(fail(&format!("the tar view of commit {}: {e}", key.to_hex())), e))?;
                 Some(View { kind: v.kind, root })
             }
             None => None,
@@ -968,7 +1005,7 @@ fn copy_and_switch(
         let moved = Commit { tree: trees[&c.tree], parents, time: c.time, node: c.node, message: c.message, view };
         commit_map.insert(*key, write_commit(&mut w, &moved));
     }
-    w.result().map_err(|e| fail(&format!("commit object write failed: {e}")))?;
+    w.result().map_err(|e| step_failed(fail(&format!("commit object write failed: {e}")), e))?;
     // The head names the new head commit. The note of the branch is copied as
     // it is: it holds no object key. The other refs are made after the switch.
     // With no head, the temporary holder names the commit of the first ref.
@@ -976,7 +1013,7 @@ fn copy_and_switch(
     // has no switch commit and no ref, only the done tag.
     let new_head = head.map(|h| h.commit).or_else(|| infos.first().map(RefInfo::commit_key)).map(|k| commit_map[&k]);
     hook(args, Step::Copied)?;
-    cs_dst.sync().map_err(|e| fail(&e))?;
+    cs_dst.sync().map_err(|e| before_switch_failed(dst, e))?;
     progress("rehash: synced");
     hook(args, Step::Synced)?;
 
@@ -985,7 +1022,7 @@ fn copy_and_switch(
     // commit of the head is all that the branch holds.
     let switch_failed = |e: &dyn std::fmt::Display| format!("rehash stopped in the switch: {e}. The copy in {} is not done; run the same command again to finish it.", dst.display());
     if let Some(new_head) = new_head {
-        cs_dst.commit_branch(&log, chunk_store::ObjectId(new_head.0), metadata::kinds::K_COMMIT, &holder.note, None).map_err(|e| switch_failed(&e))?;
+        cs_dst.commit_branch(&log, chunk_store::ObjectId(new_head.0), metadata::kinds::K_COMMIT, &holder.note, None).map_err(|e| step_failed(switch_failed(&e), e))?;
     }
     progress("rehash: switch");
     hook(args, Step::Switched)?;
@@ -1161,6 +1198,39 @@ pub fn run_rehash(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Owner answer Q2 (Plan 71-12): a busy sync of the copy (the error of
+    /// `cs_dst.sync()`, a busy wait of the chunk store) stops the rehash with
+    /// the text of a stop before the switch, and keeps the busy error in its
+    /// chain, so the CLI exits 75. A sync error that is not busy keeps the
+    /// text and is not busy.
+    #[test]
+    fn a_busy_rehash_sync_keeps_the_busy_type() {
+        let dst = Path::new("/stores/copy");
+        let e = before_switch_failed(dst, chunk_store::test_busy_error(Duration::from_secs(60), true));
+        assert!(crate::is_busy_error(&*e), "a busy sync must keep its busy type: {e}");
+        let text = e.to_string();
+        assert!(text.starts_with("rehash stopped before the switch: "), "{text}");
+        assert!(text.contains("The copy in /stores/copy is not done") && text.contains("run the same slicefs rehash command again"), "{text}");
+        let plain = before_switch_failed(dst, chunk_store::Error::Io(std::io::Error::other("the disk is full")));
+        assert!(!crate::is_busy_error(&*plain), "{plain}");
+        assert!(plain.to_string().contains("the disk is full"), "{plain}");
+    }
+
+    /// Owner answer Q2 (Plan 71-12): a copy step of the rehash that ends on
+    /// a busy store keeps the busy type: a put of a new object
+    /// (`RehashError::Write`, whose chunk-store error is its source) and a
+    /// page walk (`RehashError::Io` with `MetaError::Busy`, Plan 71-04).
+    #[test]
+    fn a_busy_rehash_copy_keeps_the_busy_type() {
+        let dst = Path::new("/stores/copy");
+        let write = before_switch_failed(dst, RehashError::Write(chunk_store::test_busy_error(Duration::from_secs(60), true)));
+        assert!(crate::is_busy_error(&*write), "a busy put of the copy must keep its busy type: {write}");
+        let walk = before_switch_failed(dst, RehashError::Io(std::io::Error::other(slicefs_traits::metadata::MetaError::busy(Some(Duration::from_secs(60)), None))));
+        assert!(crate::is_busy_error(&*walk), "a busy page walk must keep its busy type: {walk}");
+        let corrupt = before_switch_failed(dst, RehashError::Corrupt("a bad page".to_owned()));
+        assert!(!crate::is_busy_error(&*corrupt), "{corrupt}");
+    }
 
     /// The live commits `(key number, parent numbers)` as `collect_old`
     /// keeps them: the index of each key, then its live parents.
