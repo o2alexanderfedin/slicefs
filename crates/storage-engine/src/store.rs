@@ -975,6 +975,25 @@ impl Store {
         self.list(Space::Branch, prefix, after, limit)
     }
 
+    /// All live tags with the prefix, in encoded-key order. Like
+    /// `list_tags`, the result is advisory and does not pin any object.
+    pub fn all_tags(&self, prefix: &str) -> Result<Vec<String>> {
+        self.all_names(Space::Name, prefix)
+    }
+
+    /// All live branches with the prefix, including branches with no head.
+    pub fn all_branches(&self, prefix: &str) -> Result<Vec<String>> {
+        self.all_names(Space::Branch, prefix)
+    }
+
+    fn all_names(&self, space: Space, prefix: &str) -> Result<Vec<String>> {
+        let prefix = encode(prefix);
+        self.again(|| self.values.list_longer_than(space, &prefix, TOMBSTONE))?
+            .into_iter()
+            .map(|key| decode(&key).ok_or_else(|| corrupt("a key")))
+            .collect()
+    }
+
     fn list(
         &self,
         space: Space,

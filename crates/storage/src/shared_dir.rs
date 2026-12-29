@@ -752,6 +752,33 @@ impl Values for SharedDir {
         };
         page.into_iter().map(len).collect()
     }
+
+    /// A complete user-facing listing needs one directory traversal, not
+    /// one traversal per page. Do not materialize tombstones or keep a cache
+    /// between calls. Other processes take the same lock for each mutation.
+    fn list_longer_than(&self, space: Space, prefix: &str, min_len: u64) -> Result<Vec<String>> {
+        let op = "list";
+        if self.not_made(space) {
+            return Ok(Vec::new());
+        }
+        let dir = self.dir.join(space.dir());
+        let _lock = self.lock(space.dir()).map_err(io_err(op))?;
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).map_err(io_err(op))? {
+            let entry = entry.map_err(io_err(op))?;
+            let name = entry.file_name();
+            let Some(key) = name.to_str() else { continue };
+            if key.starts_with(prefix) && decode(key).is_some() {
+                // Follow the same metadata semantics as the paged listing.
+                let len = fs::metadata(entry.path()).map_err(io_err(op))?.len();
+                if len.saturating_sub(VERSION as u64) > min_len {
+                    out.push(key.to_owned());
+                }
+            }
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
 }
 
 /// True for a space whose folder [`SharedDir::open`] does not make: the first
@@ -765,6 +792,47 @@ mod tests {
     use super::*;
 
     use crate::PACK_KEY;
+
+    #[test]
+    fn complete_filtered_listing_matches_pages_and_observes_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SharedDir::shared_with(dir.path(), FileSync::Skip).unwrap();
+        let prefix = crate::encode("branch/");
+        let mut expected = Vec::new();
+        for i in 0..1100 {
+            let key = crate::encode(&format!("branch/{i:04}"));
+            let len = if i % 3 == 0 { 24 } else { 25 };
+            store.swap(Space::Branch, &key, None, &[0; 25][..len]).unwrap();
+            if len > 24 {
+                expected.push(key);
+            }
+        }
+        let escaped = crate::encode("branch/Æ");
+        store.swap(Space::Branch, &escaped, None, &[1; 25]).unwrap();
+        expected.push(escaped.clone());
+        expected.sort_unstable();
+        store.swap(Space::Branch, "outside", None, &[1; 25]).unwrap();
+        // Noncanonical filesystem debris is filtered by both implementations.
+        fs::write(dir.path().join("branch").join(format!("{prefix}%zz")), [0; 100]).unwrap();
+        let mut paged = Vec::new();
+        let mut after = None;
+        loop {
+            let page = store.list(Space::Branch, &prefix, after.as_deref(), 17).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().map(|(key, _)| key.clone());
+            paged.extend(page.into_iter().filter_map(|(key, len)| (len > 24).then_some(key)));
+        }
+        assert_eq!(paged, expected);
+        assert_eq!(store.list_longer_than(Space::Branch, &prefix, 24).unwrap(), expected);
+        let reopened = SharedDir::open(dir.path()).unwrap();
+        reopened.remove(Space::Branch, &escaped).unwrap();
+        expected.retain(|key| key != &escaped);
+        assert_eq!(store.list_longer_than(Space::Branch, &prefix, 24).unwrap(), expected);
+        assert!(store.list_longer_than(Space::Index, "", 0).unwrap().is_empty());
+        assert!(!dir.path().join(Space::Index.dir()).exists());
+    }
 
     /// The pack `n`: its key has `n` after the tag byte, so packs of one low
     /// byte of `n` share a `<h2>` directory.
