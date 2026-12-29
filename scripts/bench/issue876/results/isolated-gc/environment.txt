@@ -1,0 +1,17 @@
+base=c2ad796d926784efa74d862b118e38f1c93261f9
+candidate=9fa2bed7acb29913db4643337c62d741b5d6a165
+profile=release
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+binary: rustc
+commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a
+commit-date: 2026-11-09
+host: x86_64-unknown-linux-gnu
+release: 1.100.0
+LLVM version: 23.1.5
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+Linux 6.18.64 #1 SMP Fri Nov 20 00:21:14 UTC 2026 x86_64 GNU/Linux
+model name	: INTEL(R) XEON(R) PLATINUM 8573C
+cpus=9
+gc_only=1
+gc_samples=100
+batch-percentiles are percentiles of mean ns/op per batch; ops=1 is operation latency
