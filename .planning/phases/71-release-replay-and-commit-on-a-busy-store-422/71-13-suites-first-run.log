@@ -1,0 +1,1584 @@
+# HEAD 7ecc3b5b2e60986185bafad36d39376770237d5f
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/src/cli.rs crates/slicefs-cli/src/cmd/mod.rs crates/slicefs-cli/src/cmd/mount.rs crates/slicefs-cli/src/cmd/offline.rs crates/slicefs-cli/src/cmd/refs.rs crates/slicefs-cli/src/cmd/store.rs crates/slicefs-cli/tests/busy_exit_codes.rs crates/slicefs-cli/tests/collector_wiring_tests.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/crash_inproc/commit_retry.rs crates/slicefs-cli/tests/crash_inproc/fault.rs crates/slicefs-cli/tests/crash_inproc/hosts.rs crates/slicefs-cli/tests/crash_inproc/main.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/reply_after_locks.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-cli/tests/stress_harness.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/app.rs crates/slicefs/src/collector.rs crates/slicefs/src/commit_timer.rs crates/slicefs/src/ctl.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/gc.rs crates/slicefs/src/handlers.rs crates/slicefs/src/lib.rs crates/slicefs/src/mount.rs crates/slicefs/src/open.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/pool.rs crates/slicefs/src/rehash.rs crates/slicefs/src/request.rs crates/slicefs/src/retry.rs crates/slicefs/src/roots.rs crates/slicefs/src/store_host.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# suite: -p slicefs --lib
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.81s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 947 tests
+test alloc_tune::map_big::tests::the_threshold_is_above_the_largest_buffer_class ... ok
+test app::tests::the_branch_is_the_config_or_the_host ... ok
+test app::tests::the_given_host_ids_are_used ... ok
+test app::tests::the_hashers_are_the_defaults_and_the_given_ones ... ok
+test app::tests::the_ctl_folder_of_a_url_store_is_keyed_by_the_store_not_by_the_local_dir ... ok
+test backend::dir::tests::a_directory_gives_the_space_of_its_disk ... ok
+test config::tests::the_builder_sets_each_key ... ok
+test config::tests::the_slot_stall_of_a_mount_is_checked_against_the_pool_bound ... ok
+test config::tests::an_endpoint_with_user_info_is_refused_by_key_without_its_text ... ok
+test app::tests::only_the_given_flags_are_known ... ok
+test config::tests::the_stall_limit_is_checked_against_the_pool_bound ... ok
+test content::tests::compression_specs_parse_to_zstd_levels ... ok
+test content::tests::a_refused_profile_is_named_once_in_kib ... ok
+test content::tests::digest_and_id_convert_both_ways ... ok
+test app::tests::a_log_home_of_the_builder_is_the_home_of_every_store ... ok
+test backend::dir::tests::a_missing_or_empty_directory_is_empty ... ok
+test backend::dir::tests::a_missing_or_bad_path_gives_none ... ok
+test content::tests::dirty_bytes_parse_with_binary_suffixes ... ok
+test alloc_tune::map_big::tests::big_blocks_are_mapped_and_counted ... ok
+test app::tests::the_journal_folder_has_one_rule ... ok
+test app::tests::the_default_log_home_is_a_dir_home_in_the_journal_folder ... ok
+test content::tests::dirty_bytes_refuse_bad_values ... ok
+test content::tests::meta_cache_size_takes_any_size_above_zero ... ok
+test content::tests::parse_chunk_profile_refuses_bad_values ... ok
+test ctl::tests::a_ctl_folder_of_another_user_is_refused ... ok
+test backend::dir::tests::the_same_place_resolves_links_and_dots ... ok
+test content::tests::parse_chunk_profile_takes_whole_kib ... ok
+test backend::dir::tests::the_old_format_line_is_the_first_line_of_the_file ... ok
+test ctl::tests::a_mount_request_of_another_user_is_refused ... ok
+test ctl::tests::a_copy_of_the_handle_does_not_keep_the_server_lock ... ok
+test backend::dir::tests::probe_store_keeps_an_access_failure_apart ... ok
+test ctl::tests::a_busy_reply_keeps_the_text_of_the_server ... ok
+test backend::dir::tests::a_store_has_the_engine_spaces_with_or_without_the_index_and_bad_copy_folders ... ok
+test ctl::tests::a_lock_that_cannot_be_probed_fails_the_list ... ok
+test ctl::tests::a_handler_that_does_not_answer_gets_an_error_reply ... ok
+test ctl::tests::a_folder_at_the_reply_path_fails_the_reply ... ok
+test ctl::tests::a_folder_server_lock_is_removed ... ok
+test ctl::tests::a_pid_with_no_line_end_is_not_used ... ok
+test ctl::tests::a_deferred_answer_keeps_the_request_running_until_it_comes ... ok
+test ctl::tests::a_symlink_server_lock_is_removed_and_not_followed ... ok
+test ctl::tests::a_record_is_rewritten_whole_and_removed ... ok
+test ctl::tests::a_dropped_responder_writes_an_error_reply ... ok
+test ctl::tests::a_mount_end_record_carries_the_busy_fact ... ok
+test ctl::tests::a_bad_ref_link_reads_as_none_or_unknown ... ok
+test ctl::tests::a_bad_record_file_is_named_not_an_error ... ok
+test backend::dir::tests::only_the_engine_directories_and_lock_files_are_engine_entries ... ok
+test ctl::tests::a_panic_in_a_handler_gets_an_error_reply ... ok
+test backend::dir::tests::the_store_probes_look_for_the_engine_directories ... ok
+test ctl::tests::nothing_is_claimed_after_the_shutdown ... ok
+test ctl::tests::the_mount_op_and_its_reply_have_snake_case_names ... ok
+test ctl::tests::giving_up_removes_the_request_and_a_late_reply_of_its_own_id ... ok
+test ctl::tests::join_ends_when_the_store_process_ends_first ... ok
+test ctl::tests::is_unknown_op_matches_the_error_of_read_request ... ok
+test ctl::tests::an_older_store_process_gives_the_older_release_text ... ok
+test ctl::tests::a_ref_link_lives_with_its_lock ... ok
+test ctl::tests::send_within_gives_up_after_its_polls_and_removes_the_request ... ok
+test ctl::tests::live_mount_locks_lists_only_held_locks ... ok
+test backend::tests::a_directory_store_has_its_scratch_in_local ... ok
+test ctl::tests::send_stops_when_its_request_is_gone ... ok
+test ctl::tests::the_recorded_pid_is_read_only_while_the_mount_holds_its_lock ... ok
+test ctl::tests::join_returns_the_end_of_its_mount ... ok
+test ctl::tests::the_lock_of_a_mount_is_private_and_holds_the_mount_point ... ok
+test ctl::tests::join_reads_the_end_when_the_store_process_ends_after_it ... ok
+test ctl::tests::mount_records_lists_every_record_in_name_order ... ok
+test ctl::tests::send_with_no_server_stops_with_the_request_file ... ok
+test ctl::tests::prepare_keeps_a_young_end_file ... ok
+test ctl::tests::serve_once_takes_only_request_names_and_files ... ok
+test filesystem::tests::dirty_move_keeps_the_sum ... ok
+test ctl::tests::the_reply_does_not_follow_a_symlink ... ok
+test ctl::tests::prepare_keeps_the_lock_and_the_record_of_a_live_mount ... ok
+test ctl::tests::bad_requests_get_an_error_reply ... ok
+test ctl::tests::requests_are_answered_in_id_order ... ok
+test ctl::tests::the_ref_link_of_a_mount_reads_back ... ok
+test filesystem::tests::a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio ... ok
+test filesystem::tests::a_fields_setattr_in_the_claim_window_keeps_the_record_order ... ok
+test filesystem::tests::readdir_pages_give_each_unchanged_name_once_across_changes ... ok
+test filesystem::tests::an_overlay_rebases_when_it_crosses_the_dirty_limit ... ok
+test filesystem::tests::set_dirty_config_stores_the_budget_and_limit ... ok
+test filesystem::tests::readdir_resumes_inside_the_last_reply ... ok
+test filesystem::tests::a_switch_that_moves_pending_writes_over_the_limit_rebases_at_once ... ok
+test filesystem::tests::a_streaming_shrink_to_a_nonzero_size_switches_to_an_overlay ... ok
+test filesystem::tests::test_create_applies_umask ... ok
+test filesystem::tests::test_create_allocates_unique_inos ... ok
+test commit_timer::tests::timer_commits_changes_and_waits_for_the_gate ... ok
+test filesystem::tests::manifest_cache_only_reuses_successful_singletons_by_digest ... ok
+test filesystem::tests::readdir_streams_from_an_offset_until_the_reply_is_full ... ok
+test filesystem::tests::test_create_full_basic ... ok
+test filesystem::tests::test_create_duplicate_name_fails ... ok
+test filesystem::tests::test_create_full_with_o_trunc ... ok
+test commit_timer::tests::a_retried_commit_gives_busy_with_the_stall_limit_and_a_stop_is_not_busy ... ok
+test filesystem::tests::test_flush_noop_for_unknown_fh ... ok
+test filesystem::tests::test_inode_to_file_attr_blocks_calculation ... ok
+test filesystem::tests::test_inode_to_file_attr_directory ... ok
+test filesystem::tests::test_inode_to_file_attr_negative_mtime ... ok
+test filesystem::tests::test_fsync_commits_data ... ok
+test filesystem::tests::test_fsync_buffered_mode ... ok
+test filesystem::tests::test_inode_to_file_attr_regular_file ... ok
+test filesystem::tests::test_inode_to_file_attr_symlink ... ok
+test filesystem::tests::test_fsync_empty_file_is_noop ... ok
+test filesystem::tests::test_flush_basic ... ok
+test filesystem::tests::test_fsync_then_write_then_release ... ok
+test filesystem::tests::test_getattr_created_file ... ok
+test filesystem::tests::test_getattr_nonexistent_returns_not_found ... ok
+test filesystem::tests::test_fsync_noop_for_readonly_handle ... ok
+test content::tests::read_into_and_fork_give_the_bytes_of_read ... ok
+test filesystem::tests::test_create_full_duplicate_fails ... ok
+test filesystem::tests::test_meta_error_to_errno ... ok
+test filesystem::tests::test_meta_error_to_errno_all_variants ... ok
+test filesystem::tests::test_meta_error_to_fuse_errno_all_variants ... ok
+test filesystem::tests::test_getattr_root_is_directory ... ok
+test filesystem::tests::test_getxattr_nonexistent_attr ... ok
+test filesystem::tests::test_io_accessor ... ok
+test filesystem::tests::test_link_full_basic ... ok
+test filesystem::tests::a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back ... ok
+test filesystem::tests::test_link_directory_fails ... ok
+test content::tests::a_new_store_gets_the_header_and_data_with_no_header_is_refused ... ok
+test filesystem::tests::test_getattr_root_returns_directory ... ok
+test filesystem::tests::test_link_creates_hard_link ... ok
+test filesystem::tests::test_lookup_created_file ... ok
+test content::tests::put_reader_key_equals_put_all_key ... ok
+test filesystem::tests::test_listxattr_empty ... ok
+test commit_timer::tests::the_timer_does_not_commit_after_shutdown ... ok
+test filesystem::tests::test_lookup_dot_returns_self ... ok
+test filesystem::tests::test_lookup_nonexistent_returns_enoent ... ok
+test filesystem::tests::test_lookup_nonexistent_returns_notfound ... ok
+test commit_timer::tests::commit_now_after_shutdown_gives_none ... ok
+test filesystem::tests::test_destroy_basic ... ok
+test filesystem::tests::test_meta_accessor ... ok
+test filesystem::tests::test_mkdir_creates_directory ... ok
+test filesystem::tests::test_mkdir_duplicate_fails ... ok
+test filesystem::tests::test_mknod_char_device_succeeds ... ok
+test filesystem::tests::test_mkdir_full_basic ... ok
+test filesystem::tests::test_mknod_creates_file_without_fh ... ok
+test filesystem::tests::test_open_with_trunc ... ok
+test filesystem::tests::test_mknod_full_basic ... ok
+test filesystem::tests::test_open_rdonly ... ok
+test filesystem::tests::test_open_rdwr ... ok
+test commit_timer::tests::no_timed_commit_after_shutdown ... ok
+test filesystem::tests::test_open_wronly ... ok
+test filesystem::tests::test_read_sees_new_content_after_rewrite ... ok
+test filesystem::tests::test_read_during_write_streaming ... ok
+test filesystem::tests::test_read_during_write_buffered ... ok
+test filesystem::tests::test_read_empty_file ... ok
+test filesystem::tests::test_read_beyond_eof_returns_empty ... ok
+test filesystem::tests::test_read_returns_correct_bytes ... ok
+test commit_timer::tests::a_timed_commit_writes_its_nodes_with_the_gate_released ... ok
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... ok
+test filesystem::tests::test_read_with_offset ... ok
+test filesystem::tests::test_read_with_offset_and_size ... ok
+test filesystem::tests::test_readdir_after_create ... ok
+test filesystem::tests::test_readdir_nonexistent_dir ... ok
+test filesystem::tests::test_readdir_root_has_dot_dotdot ... ok
+01a2c143-4a64-7dbb-ae44-1e64cbe46d33
+test filesystem::tests::a_commit_relogs_an_overlay_in_pieces_of_at_most_1_mib ... ok
+test filesystem::tests::test_readdir_root_contains_dot_entries ... ok
+test filesystem::tests::test_readlink_empty_manifest ... ok
+test filesystem::tests::test_readdir_with_offset_skips_entries ... ok
+test filesystem::tests::test_readdir_shows_correct_file_types ... ok
+test filesystem::tests::test_release_empty_file_no_existing_content ... ok
+test filesystem::tests::test_release_full_readonly_handle ... ok
+test filesystem::tests::test_release_after_fsync_skips_redundant_commit ... ok
+01a2c143-4ec7-7410-bf89-7178dcc2bf40
+test filesystem::tests::test_release_nonexistent_fh_is_ok ... ok
+test filesystem::tests::test_rename_basic ... ok
+test filesystem::tests::test_rename_across_directories ... ok
+01a2c143-5081-714f-a2fd-8052c2493c16
+test filesystem::tests::test_rename_exchange_returns_enosys ... ok
+test filesystem::tests::test_release_full_write_handle ... ok
+test filesystem::tests::test_rename_noreplace_fails_if_exists ... ok
+01a2c143-52b0-78e3-b51f-bda79cea15ae
+test filesystem::tests::test_rename_overwrite_target_with_hardlinks ... ok
+01a2c143-51bf-7fb4-93c9-970339065772
+test filesystem::tests::test_rename_overwrite_target ... ok
+test filesystem::tests::test_rmdir_empty_directory ... ok
+test filesystem::tests::test_rmdir_nonempty_fails ... ok
+test filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored ... ok
+test collector::tests::a_failed_check_stops_the_rounds_before_the_next_one ... ok
+test filesystem::tests::test_sequential_chunked_read_of_large_file ... ok
+test filesystem::tests::test_rmdir_non_directory_fails ... ok
+test filesystem::tests::test_setattr_mode_preserves_type_bits ... ok01a2c143-552b-71e9-9fa0-2fc0985c84fa
+
+test filesystem::tests::test_setattr_combined_mode_uid_gid_mtime ... ok
+test filesystem::tests::test_setattr_mode ... ok
+test filesystem::tests::test_setattr_nonexistent_inode ... ok
+test filesystem::tests::test_setattr_mtime ... ok
+test collector::tests::a_failed_check_stops_the_round_that_runs ... ok
+test filesystem::tests::test_setattr_mtime_specific ... ok
+test filesystem::tests::test_setattr_size_beyond_max_returns_efbig ... ok
+test filesystem::tests::test_setattr_size_buffered_truncate_to_zero ... ok
+test filesystem::tests::test_setattr_size_buffered_extend ... ok
+test filesystem::tests::test_setattr_size_buffered_truncate ... ok
+test filesystem::tests::test_setattr_size_extend_closed_file ... ok
+test filesystem::tests::the_commit_cut_line_names_the_commit_and_its_parent ... ok
+test filesystem::tests::test_setattr_size_truncate_to_zero_closed_file ... ok
+test filesystem::tests::test_setattr_size_truncate_closed_file ... ok
+test filesystem::tests::test_setattr_size_no_manifest ... ok
+test filesystem::tests::test_setattr_size_with_open_fh_streaming ... ok
+test filesystem::tests::test_setattr_uid_gid ... ok
+test filesystem::tests::test_setattr_uid_gid_separate ... ok
+test filesystem::tests::test_setattr_size_zero_with_open_fh_streaming ... ok
+test filesystem::tests::test_setattr_with_size_change ... ok
+test filesystem::tests::test_statfs_invalid_path_cstring ... ok
+test filesystem::tests::write_end_gives_the_end_or_none ... ok
+test filesystem::tests::test_statfs_files_not_hardcoded ... ok
+test filesystem::tests::test_unlink_with_hard_links_decrements_nlinks ... ok
+test filesystem::tests::test_statfs_no_store_path ... ok
+test filesystem::tests::test_symlink_full_basic ... ok
+test filesystem::tests::test_unlink_directory_fails ... ok
+test filesystem::tests::test_unlink_file ... ok
+test filesystem::tests::test_write_bad_fh_returns_ebadf ... ok
+test filesystem::tests::test_statfs_with_store_path ... ok
+test filesystem::tests::test_symlink_is_link_type ... ok
+test follow::tests::the_texts_name_the_branch ... ok
+test filesystem::tests::test_write_beyond_max_returns_efbig ... ok
+test filesystem::tests::test_write_buffered_mode_extend ... ok
+test filesystem::tests::test_write_read_roundtrip ... ok
+test filesystem::tests::test_symlink_readlink_roundtrip ... ok
+test filesystem::tests::test_write_buffered_mode_pwrite ... ok
+test fuse_callbacks::tests::rename_flags_map_to_the_log_encoding ... ok
+test filesystem::tests::test_write_nonsequential_triggers_buffered_fallback ... ok
+test filesystem::tests::test_xattr_set_get_list_remove ... ok
+test filesystem::tests::test_write_sequential_multiple ... ok
+test fuset_backend::tests::test_as_mount_option_fskit ... ok
+test expiry::tests::a_clock_that_is_behind_the_newest_ref_deletes_nothing ... ok
+test fuse_callbacks::tests::a_request_ends_at_its_deadline_on_the_mount_clock ... ok
+test filesystem::tests::the_gate_wait_ends_at_the_request_deadline ... ok
+test fuset_backend::tests::test_detect_version_nonexistent_dir_returns_none ... ok
+test fuse_callbacks::tests::destroy_gives_a_parked_request_on_a_busy_store_one_last_attempt_then_eio ... ok
+test fuset_backend::tests::test_detect_version_found ... ok
+test fuset_backend::tests::test_detect_version_multi_digit ... ok
+test fuset_backend::tests::test_parse_backend_fskit ... ok
+test fuset_backend::tests::test_detect_version_ignores_partial_match ... ok
+test fuset_backend::tests::test_detect_version_no_dylib_returns_none ... ok
+test fuset_backend::tests::test_parse_backend_invalid ... ok
+test fuset_backend::tests::test_parse_backend_smb_and_nfs_are_removed ... ok
+test fuset_backend::tests::test_select_backend_default_is_fskit ... ok
+test fuset_backend::tests::test_select_backend_needs_fuse_t_1_2 ... ok
+test fuset_backend::tests::test_select_backend_without_fskit_is_an_error_with_a_hint ... ok
+test filesystem::tests::the_pools_line_shows_the_codecs_and_the_buffers ... ok
+test filesystem::tests::wait_step_ends_at_the_request_deadline ... ok
+test filesystem::tests::two_write_handles_on_an_overlay_keep_every_write ... ok
+test fuset_watch::tests::a_stop_keeps_the_id_that_it_read_before_the_unmount ... ok
+test fuset_backend::tests::test_detect_version_unrelated_files_ignored ... ok
+test fuset_backend::tests::test_detect_version_zero_components ... ok
+test filesystem::tests::the_destroy_work_syncs_the_write_log_before_the_first_finalize ... ok
+test fuset_watch::tests::a_volume_hidden_by_a_failed_unmount_is_still_mounted ... ok
+test fuset_backend::tests::test_detect_version_with_multiple_dylibs_returns_first_found ... ok
+test filesystem::tests::wait_step_ends_at_the_stall_limit_and_counts_step_wait ... ok
+test filesystem::tests::wait_step_ends_at_the_deadline_of_the_manual_clock ... ok
+test fuset_watch::tests::only_the_own_server_of_the_mount_point_is_chosen ... ok
+test fuset_watch::tests::the_kernel_list_of_mounts_has_the_id_of_the_root ... ok
+test fuset_watch::tests::the_stop_counts_a_volume_as_gone_only_when_the_kernel_list_agrees ... ok
+test fuset_watch::tests::the_watcher_ends_at_once_on_stop ... ok
+test gc::tests::the_outcome_of_a_run_names_the_failed_index_step_and_lets_damage_win ... ok
+test fuset_watch::tests::the_root_is_mounted_and_a_plain_directory_is_not ... ok
+test gc::tests::the_store_index_line_says_what_the_rounds_did ... ok
+test filesystem::tests::wait_step_sees_a_move_of_the_step_between_its_reads_of_the_token_and_the_clock ... ok
+test flusher::tests::a_spawned_flusher_stops_and_joins ... ok
+test flusher::tests::a_spawned_flusher_ends_when_the_fs_is_dropped ... ok
+test flusher::tests::a_wakeup_with_no_reason_does_not_start_a_pass ... ok
+test flusher::tests::an_advance_at_once_after_a_kick_waits_for_the_pass_of_the_kick ... ok
+test flusher::tests::an_advance_at_once_after_the_start_waits_for_the_first_pass ... ok
+test fuset_watch::tests::a_volume_that_never_appears_ends_the_watch_at_the_bound ... ok
+test ctl::tests::the_server_of_one_mount_refuses_a_mount_request ... ok
+test filesystem::tests::with_no_write_log_a_failed_finalize_at_destroy_commits_the_rest_and_names_the_file ... ok
+test fuse_callbacks::tests::a_release_after_a_passed_deadline_still_frees_its_handle ... ok
+test handlers::tests::a_busy_retry_stops_at_the_request_deadline ... ok
+test handlers::tests::a_position_on_another_name_is_einval ... ok
+test fuse_callbacks::tests::serve_at_a_passed_request_deadline_fails_without_running_the_handler ... ok
+test handlers::tests::getxattr_name_errors ... ok
+test handlers::tests::getxattr_too_small_buffer_is_erange ... ok
+test handlers::tests::a_busy_retry_at_its_limit_counts_busy_limit ... ok
+test handlers::tests::a_busy_retry_whose_deadline_and_stall_end_together_counts_request_deadline ... ok
+test fuse_callbacks::tests::serve_panics_when_a_lock_is_held_at_the_reply ... ok
+test fuse_callbacks::tests::run_without_a_pool_runs_on_the_caller ... ok
+test handlers::tests::a_busy_store_makes_a_flush_try_again_and_a_real_error_does_not ... ok
+test handlers::tests::getxattr_size_query_gives_the_length ... ok
+test handlers::tests::a_busy_retry_ended_by_its_own_limit_counts_busy_limit ... ok
+test handlers::tests::a_busy_retry_cut_by_the_deadline_counts_request_deadline ... ok
+test handlers::tests::listxattr_size_query_sums_the_names ... ok
+test handlers::tests::handle_read_reply_gives_the_bytes_of_handle_read ... ok
+test handlers::tests::listxattr_too_small_buffer_is_erange ... ok
+test handlers::tests::read_only_refuses_every_change_with_erofs ... ok
+test handlers::tests::read_only_still_reads ... ok
+test handlers::tests::resource_fork_reads_by_position ... ok
+test handlers::tests::retry_busy_gives_up_at_exactly_the_stall_limit ... ok
+test handlers::tests::test_handle_getlk_preserves_range_and_pid ... ok
+test handlers::tests::test_handle_getlk_returns_f_unlck ... ok
+test handlers::tests::retry_busy_on_a_commit_shaped_result ... ok
+test handlers::tests::a_busy_retry_after_shutdown_counts_nothing ... ok
+test expiry::tests::an_ended_pin_is_deleted_and_a_pin_with_no_end_stays ... ok
+test handlers::tests::retry_busy_gives_the_typed_give_up_at_the_stall_limit ... ok
+test handlers::tests::retry_busy_starts_its_stall_before_the_first_attempt ... ok
+test handlers::tests::retry_busy_with_busy_by_result_retries_with_no_thread_mark ... ok
+test handlers::tests::retry_busy_with_allows_only_the_given_ranks_in_a_pause ... ok
+test handlers::tests::retry_busy_returns_done_for_a_result_that_is_not_busy ... ok
+test handlers::tests::retry_busy_pause_ends_at_a_stop_and_not_at_progress ... ok
+test handlers::tests::retry_busy_with_heed_stop_false_goes_on_after_a_stop ... ok
+test handlers::tests::test_handle_flush_written_data_ok ... ok
+test expiry::tests::an_ended_temporary_branch_is_deleted_and_one_that_a_writer_holds_stays ... ok
+test fuse_callbacks::tests::destroy_drains_the_park ... ok
+test handlers::tests::test_handle_flush_no_handle_ok ... ok
+test handlers::tests::test_handle_create_ok ... ok
+test handlers::tests::test_handle_fsync_written_data_ok ... ok
+test handlers::tests::test_handle_fsync_no_handle_ok ... ok
+test handlers::tests::test_handle_create_duplicate_returns_error ... ok
+test handlers::tests::test_handle_getattr_created_file ... ok
+test handlers::tests::test_handle_getxattr_missing_returns_error ... ok
+test handlers::tests::test_handle_getattr_nonexistent_error ... ok
+test handlers::tests::test_handle_getattr_root_ok ... ok
+test fuse_callbacks::tests::destroy_drains_before_shutdown ... ok
+test fuse_callbacks::tests::destroy_sets_the_stop_flag_before_the_drain ... ok
+test handlers::tests::test_handle_link_ok ... ok
+test handlers::tests::test_handle_getxattr_set_and_get_data ... ok
+test handlers::tests::test_handle_link_to_nonexistent_inode_returns_error ... ok
+test handlers::tests::test_handle_getxattr_size_query ... ok
+test handlers::tests::test_handle_listxattr_empty ... ok
+test handlers::tests::test_handle_listxattr_size_query ... ok
+test handlers::tests::test_handle_listxattr_with_attrs ... ok
+test handlers::tests::test_handle_lookup_created_file ... ok
+test handlers::tests::retry_busy_with_heed_shutdown_false_goes_on_after_a_shut_down ... ok
+test handlers::tests::test_handle_lookup_dot_ok ... ok
+test handlers::tests::test_handle_lookup_missing_returns_error ... ok
+test handlers::tests::test_handle_mknod_regular_file_ok ... ok
+test handlers::tests::test_handle_open_readonly_ok ... ok
+test handlers::tests::test_handle_mkdir_duplicate_returns_error ... ok
+test handlers::tests::test_handle_mknod_duplicate_returns_error ... ok
+test handlers::tests::test_handle_mkdir_ok ... ok
+test handlers::tests::test_handle_read_empty_file ... ok
+test handlers::tests::test_handle_read_of_a_missing_inode_is_an_error ... ok
+test handlers::tests::test_handle_read_written_content ... ok
+test handlers::tests::test_handle_open_wronly_is_write ... ok
+test handlers::tests::test_handle_readdir_nonexistent_returns_error ... ok
+test handlers::tests::test_handle_readdir_offset_skips_entries ... ok
+test handlers::tests::test_handle_readlink_ok ... ok
+test handlers::tests::test_handle_readdir_root_contains_dots ... ok
+test handlers::tests::test_handle_release_no_handle_ok ... ok
+test handlers::tests::test_handle_removexattr_missing_returns_enodata ... ok01a2c143-91ee-70be-bfb8-12454ecb1bfc
+
+test handlers::tests::test_handle_readlink_on_regular_file_returns_error ... ok
+test handlers::tests::test_handle_release_ok ... ok
+test handlers::tests::test_handle_removexattr_ok ... ok
+test handlers::tests::test_handle_rename_ok ... ok
+test header::tests::a_bad_chunks_line_is_refused ... ok
+test handlers::tests::test_handle_rename_missing_source_returns_error ... ok
+test header::tests::a_bad_node_line_is_refused ... ok
+test handlers::tests::test_handle_rmdir_missing_returns_error ... ok
+test header::tests::a_chunks_line_needs_the_flag_and_the_flag_needs_the_line ... ok
+test header::tests::a_copy_of_the_handle_does_not_keep_the_store_lock ... ok
+test handlers::tests::test_handle_rmdir_empty_dir_ok ... ok
+test header::tests::a_flag_is_listed_once ... ok
+test header::tests::a_flag_line_has_three_words ... ok
+test header::tests::a_backend_that_fails_is_an_error_and_not_a_missing_header ... ok
+test handlers::tests::test_handle_setattr_nonexistent_returns_error ... ok
+test handlers::tests::test_handle_setattr_mode_ok ... ok
+test handlers::tests::test_handle_rmdir_nonempty_returns_enotempty ... ok
+01a2c143-95ac-7afe-8f6b-167ca73c838a
+test handlers::tests::test_handle_setattr_uid_gid ... ok
+test handlers::tests::test_handle_setxattr_replace_flag ... ok
+test handlers::tests::test_handle_setxattr_ok ... ok
+01a2c143-98e9-7094-9a6d-eb90bea108fa
+test header::tests::a_profile_header_round_trips ... ok
+test handlers::tests::test_handle_statfs_files_equals_inode_count ... ok
+test handlers::tests::test_handle_setxattr_create_flag ... ok
+01a2c143-98ab-7e00-bdf4-f8902085cb63
+test header::tests::a_relock_is_not_refused_while_another_thread_spawns_processes ... ok
+01a2c143-9a9c-75b4-aa96-b9dc9ca089c8
+test handlers::tests::test_handle_setxattr_overwrites_existing_value ... ok
+test handlers::tests::test_handle_symlink_ok ... ok
+test handlers::tests::test_handle_statfs_returns_ok ... ok
+test header::tests::an_unknown_line_needs_an_unknown_flag ... ok
+test header::tests::an_unknown_refs_flag_is_refused_by_the_decision ... ok
+test handlers::tests::test_handle_unlink_missing_returns_error ... ok
+test handlers::tests::test_handle_symlink_duplicate_returns_error ... ok
+test header::tests::boundary_salt_line_errors ... ok
+test header::tests::a_format_file_is_refused_by_its_number ... ok
+test header::tests::boundary_salt_pairing ... ok
+test handlers::tests::test_handle_write_passes_efbig_through ... ok
+test handlers::tests::test_handle_write_ok ... ok
+test handlers::tests::test_handle_write_invalid_fh_returns_error ... ok
+test handlers::tests::test_handle_unlink_ok ... ok
+test header::tests::flag_names_and_releases_follow_the_grammar ... ok
+test header::tests::hash_sha256_needs_the_incompat_flag ... ok
+test header::tests::marker_of_sha256_has_the_flag ... ok
+test header::tests::older_and_newer_formats_are_refused ... ok
+test header::tests::one_hash_line_at_most ... ok
+test header::tests::the_byte_core_keeps_the_header_rules ... ok
+test header::tests::the_engine_flag_is_in_every_format_11_header_and_is_incompat ... ok
+test header::tests::the_hash_sha256_flag_must_be_incompat ... ok
+test header::tests::the_hash_sha256_flag_without_the_line_is_valid ... ok
+test header::tests::marker_with_salt_has_the_line_and_the_flag ... ok
+test header::tests::the_node_line_and_the_refs_flag_come_together ... ok
+test header::tests::the_number_is_parsed_not_the_line ... ok
+test header::tests::unknown_compat_is_read_write ... ok
+test header::tests::a_tag_that_is_not_a_header_is_refused ... ok
+test host::tests::a_host_name_becomes_a_valid_branch_key ... ok
+test host::tests::a_bad_host_name_asks_for_the_option ... ok
+test header::tests::unknown_ro_compat_is_read_only ... ok
+test header::tests::unknown_incompat_is_refused_by_the_decision ... ok
+test host::tests::this_host_has_a_branch_name_or_a_clear_error ... ok
+test import::tests::stored_rdev_round_trips ... ok
+test lease::tests::a_forced_open_says_it_once_for_each_holder ... ok
+test lease::tests::a_dead_holder_is_told_once_with_the_branch_and_the_writer ... ok
+test lease::tests::a_time_reads_in_the_unit_that_fits ... ok
+test header::tests::a_store_of_slicefs_0_1_0_is_refused_as_format_10 ... ok
+test lease::tests::a_wait_prints_at_once_and_then_once_for_each_period ... ok
+test lease::tests::the_answer_to_a_round_is_bounded ... ok
+test lease::tests::a_wait_that_watches_again_prints_once_for_each_period ... ok
+test lease::tests::the_texts_name_the_branch ... ok
+test location::tests::a_path_is_a_dir_and_an_s3_address_has_a_bucket_and_a_prefix ... ok
+test location::tests::an_address_with_no_bucket_or_with_another_scheme_is_refused ... ok
+test location::tests::the_folder_names_did_not_change ... ok
+test gc::tests::a_busy_round_after_a_failed_index_step_ends_with_the_index_error ... ok
+test follow::tests::a_follow_view_gets_the_stall_limit_of_the_config ... ok
+test header::tests::the_header_goes_through_any_engine_store ... ok
+test locks::tests::stripe_is_in_range_and_spreads ... ok
+test gc::tests::a_gc_round_that_gives_up_on_a_busy_store_keeps_the_busy_type ... ok
+01a2c143-a2b8-7d34-87f2-1df9dc7e835c
+test locks::tests::two_inodes_in_one_stripe_lock_once ... ok
+test locks::tests::unsorted_inodes_lock_in_ascending_stripe_order ... ok
+test gc::tests::a_failed_round_after_a_failed_index_step_keeps_the_round_error ... ok
+test location::tests::the_local_folder_of_a_directory_store_is_its_own ... ok
+test lease::tests::the_configured_id_is_used_when_the_system_has_none ... ok
+test host::tests::a_machine_id_file_in_the_store_is_refused_and_a_good_one_is_used ... ok
+test lease::tests::the_system_machine_id_wins ... ok
+test lease::tests::a_machine_id_file_in_the_store_is_refused ... ok
+test lease::tests::a_symlink_to_a_file_in_the_store_is_refused ... ok
+test header::tests::a_damaged_header_tag_is_not_an_older_format ... ok
+test lease::tests::a_machine_id_file_in_the_journal_folder_is_refused ... ok
+test header::tests::the_done_tag_is_made_once_through_a_front ... ok
+test mount::join_tests::an_older_mount_in_the_old_place_is_refused ... ok
+test mount::join_tests::a_mount_of_a_url_store_with_another_local_dir_joins ... ok
+test mount::join_tests::the_session_gets_the_canonical_mount_point ... ok
+test mount::join_tests::a_joined_mount_whose_start_gives_up_busy_returns_a_typed_busy_error ... ok
+test header::tests::a_create_makes_the_store_directory_and_its_parents ... ok
+test filesystem::tests::a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch ... ok
+test mount::tests::a_busy_volume_is_gone_after_the_force_step ... ok
+test header::tests::a_sha256_header_keeps_the_boundary_salt_line_and_has_the_flag ... ok
+test lease::tests::a_malformed_machine_id_file_is_refused ... ok
+test mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error ... ok
+test header::tests::compat_flags_and_unknown_lines_are_kept_through_the_tag ... ok
+test header::tests::only_engine_directories_and_no_data_are_leftovers ... ok
+test mount::tests::a_mount_point_that_is_not_mounted_counts_as_gone_at_a_signal ... ok
+test header::tests::a_hash_line_that_does_not_match_the_id_is_refused ... ok
+test header::tests::a_rehash_copy_is_refused_until_it_is_done ... ok
+test header::tests::has_data_makes_nothing_in_a_directory_that_is_not_a_store ... ok
+test gc::tests::a_failed_index_step_ends_gc_with_its_own_error_after_the_report ... ok
+test header::tests::a_new_store_gets_a_header ... ok
+01a2c143-d0f8-74be-a580-e47df6d27ce0
+01a2c143-d683-7f1d-a08b-e75aa63c7ef7
+01a2c143-d8f9-7dd4-a604-90dec63a4007
+test header::tests::the_rehash_of_line_is_checked ... ok
+test header::tests::the_done_tag_of_rehash_names_the_done_object ... ok
+01a2c143-d9c9-7392-adc3-1d14324667f4
+01a2c143-d94b-7771-9b7e-0df0080d1764
+01a2c143-dd60-7f2c-be75-50ce2fa96f3c
+01a2c143-e2a7-7dc2-ba48-131c19d9c7c0
+01a2c143-df95-704b-81b6-8a5a8e9de1fd
+01a2c143-e210-7f57-93dc-0e40728901b9
+01a2c143-d886-7ce8-9d6a-cc5e9f675787
+01a2c143-db8d-7203-8154-833d5000a88a
+01a2c143-d30a-7f0b-9f1d-c2de2cb9e2f0
+01a2c143-de49-7b7d-aeed-2c8d376679c8
+01a2c143-dc4f-74dc-9de9-a1ad4110c490
+01a2c143-da4a-79ee-ac14-fae32a2b3bdf
+01a2c143-dc4f-70b5-a8a6-e05419817b10
+01a2c143-e8de-7416-b493-eea60d168c3f
+01a2c143-e921-76d0-ad2b-6bfd9a0133dc
+01a2c143-e35d-7236-91b1-35982cd52a2c
+01a2c143-e719-7def-a930-f0e7ca3a5ac8
+01a2c143-e1e3-709b-856a-80aa16940b67
+01a2c143-df2b-7dcb-9833-506d4cc58d88
+01a2c143-e8de-79ea-a076-8bcfdf7af2ed
+test header::tests::a_large_header_is_refused ... ok
+01a2c143-ea7e-7cf1-83a0-fe4f7602337d
+01a2c143-ea67-7d58-81e2-8ba1a8e9fbd4
+01a2c143-e72d-7837-ac1b-70d96c7c18fc
+01a2c143-e75f-74e9-9eaa-9d9378e87adb
+01a2c143-eaab-75dc-9e7b-a95c04d18bc2
+01a2c143-eac2-7be9-b6fb-feac8a151ec0
+01a2c143-e90b-70a0-abd6-1cecd750f328
+01a2c143-e9d2-7a75-b067-40a621c2b6ff
+01a2c143-f204-7513-ad56-3abdc5efd837
+01a2c143-f073-779f-865f-d3876aa6d8da
+01a2c143-f2b7-7777-95c0-6115417295dc
+01a2c143-e8f4-78ce-8a7a-4a3eef064ed6
+01a2c143-f30c-72f0-9da5-90a16175cd8c
+01a2c143-eb2c-7f2e-95b9-9db30e60e1d2
+01a2c143-f3cc-721f-b7b2-78ee6de073f2
+01a2c143-f474-76ef-8b8d-9d4b19873e5d
+01a2c143-f53e-7c5e-ae01-f882d81b3534
+01a2c143-f1a5-7032-b4c9-65c2ff732cb2
+01a2c143-e9e8-77e6-ad0d-70d5e9350488
+01a2c143-fa73-7a36-b8af-dc006d20dabd
+01a2c143-fb8a-7483-831c-5ed37bda92eb
+01a2c143-f1d3-7d66-8bdb-2918054543e8
+01a2c143-f7bb-776e-9ffa-d796b3cadb55
+01a2c143-e844-7b49-ae1e-d0d60bd7cc39
+01a2c143-fb74-7907-8007-db44c5bd3d24
+01a2c143-fdaa-7989-aa5c-2313bdf2e619
+01a2c143-f8ff-7d9c-b8f0-b6b7144d928b
+01a2c144-0040-75d7-9aad-e80fcefd007f
+01a2c143-fca2-78d8-971f-1a721a7e5f6c
+01a2c143-ff4e-782a-866c-8399a0dbe7f2
+01a2c144-0312-7b2a-914b-e6bea779b1c7
+01a2c144-0590-7a41-a5fb-0c1d3d937b0d
+01a2c144-065b-7987-9c9d-4a45cb4b7e76
+01a2c144-05d5-7fb3-95a9-2691c3da1657
+01a2c143-f984-73d9-9407-2b63c104f7d5
+01a2c144-02a7-7976-b9af-6bd863073ccc
+01a2c143-ee56-7f99-96b6-350bf1799543
+01a2c144-049a-740a-8f86-b71bbb33ae26
+01a2c144-00bc-7519-82d3-bb6f7f59ba85
+test mount::join_tests::the_role_of_a_mount_follows_the_locks_of_ctl ... ok
+01a2c144-08fc-7c50-ab48-fe82a69fb897
+01a2c144-13c9-74c6-825d-4dd6f5201358
+01a2c144-0dfe-72ee-a6dc-99722b7276cd
+01a2c144-187d-7bf3-b5d1-a52e8c47818f
+01a2c144-0b59-78d2-8cb5-faae3c7723ee
+umount: /private<tmp>: not currently mounted
+01a2c144-1a0f-7b55-a558-7b739ef82122
+01a2c144-1262-7dd0-b1f2-aea7002c8d16
+01a2c144-1e72-7a90-9895-3b91e7927d05
+test mount::tests::a_mount_start_keeps_the_typed_error_of_its_recovery ... ok
+test mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front ... ok
+test header::tests::data_and_no_header_is_refused ... ok
+01a2c144-2285-7ca6-b0a2-e8869c02ab12
+01a2c144-1bb3-78cf-ad89-385bbd019a07
+test mount::tests::a_ro_compat_mount_refuses_a_ref_mount ... ok
+test mount::tests::a_volume_that_an_unmount_hides_is_busy_at_a_signal ... ok
+umount: /private<tmp>: not currently mounted
+test mount::tests::a_ro_compat_store_does_not_follow ... ok
+test mount::tests::a_failed_start_renews_nothing ... ok
+test mount::join_tests::a_joined_root_whose_final_commit_fails_ends_with_the_error ... ok
+test mount::join_tests::a_read_only_mount_joins_the_store_process ... ok
+test mount::tests::dirty_config_check_refuses_a_limit_above_the_budget ... ok
+test mount::join_tests::each_mount_has_its_ref_link_while_it_runs ... ok
+01a2c144-275f-7715-bd7f-ace26b56e818
+test mount::join_tests::a_first_mount_that_loses_the_race_shows_no_lines ... ok
+01a2c144-3134-71ab-9971-3ee3b847396e
+test mount::join_tests::a_single_mount_gives_its_lines_to_its_sink ... ok
+test mount::join_tests::a_signal_before_the_mount_is_made_ends_the_join ... ok
+test mount::tests::recovery_settings_take_the_stall_limit_of_the_config ... ok
+test mount::tests::a_ro_compat_mount_with_an_empty_log_is_not_refused ... ok
+test mount::tests::a_mount_refuses_a_slot_stall_of_the_program_that_breaks_the_pool_bound ... ok
+01a2c144-33ef-75fe-8cf8-6e78d0c28511
+test mount::tests::a_normal_mount_changes_the_tree ... ok
+01a2c144-3c06-7010-b3d9-2151d7480458
+01a2c144-42b5-7fa8-b96d-aee30aa73730
+test mount::join_tests::a_join_whose_client_is_gone_leaves_no_root ... ok
+test mount::tests::a_mount_with_a_gc_interval_writes_no_gc_file ... ok
+01a2c144-4518-7baf-ab07-8dd892dce7a9
+01a2c144-4a01-74a7-a109-a23b352ad134
+01a2c144-4ae3-72a0-b66a-02e1b2289d19
+test mount::join_tests::a_mount_of_a_new_branch_commits_its_empty_root ... ok
+test mount::tests::a_busy_store_at_the_last_release_of_a_replay_loses_no_data ... ok
+test mount::tests::a_ro_compat_mount_keeps_its_commit_against_a_collector_of_another_host ... ok
+01a2c144-4e13-7c97-99b6-21707157c038
+01a2c144-4e67-7186-8394-15dd487ef8ea
+test mount::tests::a_failed_replay_marks_nothing_as_replayed ... ok
+test mount::tests::a_busy_symlink_in_a_replay_is_tried_again ... ok
+01a2c144-514a-7bef-89ea-45a933ef52df
+test mount::tests::a_stop_does_not_wait_for_a_thread_tick ... ok
+01a2c144-531f-7704-8410-4ca07a16b846
+test gc::tests::a_run_with_a_failed_index_step_in_any_round_ends_with_the_index_error has been running for over 60 seconds
+01a2c144-5415-7f7e-a6a7-3020d47298b9
+01a2c144-545e-7f70-a74c-83e9759cab29
+01a2c144-5304-7af1-8db6-bc33845313a9
+01a2c144-55bc-76f3-87fc-ccbbe57469c1
+test mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content ... ok
+01a2c144-51ca-7528-a8be-f46499fac5ce
+01a2c144-5660-77da-95e8-67e2d5ae6bc3
+01a2c144-58e4-78fd-8281-89bb097364b9
+01a2c144-585f-7b6c-bdee-a5a68a6dd2bc
+01a2c144-58b7-7196-9e17-67e61caf0da4
+01a2c144-5a61-7a20-aa83-baafdfaef7e5
+test mount::tests::a_busy_setattr_size_in_a_replay_waits ... ok
+01a2c144-5baf-798b-8d4d-55fbda271c6d
+test mount::tests::run_mount_refuses_a_dirty_limit_above_the_budget_first ... ok
+test mount::tests::temp_end_line_text_and_json ... ok
+test mount::tests::test_build_mount_options_allow_other ... ok
+test mount::tests::test_build_mount_options_always_has_fsname ... ok
+test mount::tests::test_build_mount_options_backend_only_custom_option ... ok
+test mount::tests::test_build_mount_options_no_allow_other ... ok
+test mount::tests::test_build_mount_options_no_direct_io ... ok
+test mount::tests::test_build_mount_options_no_noappledouble_on_macos ... ok
+test mount::tests::test_build_mount_options_noatime_and_allow_other ... ok
+test mount::tests::test_build_mount_options_passes_backend_on_macos ... ok
+test mount::tests::test_build_mount_options_with_noatime ... ok
+01a2c144-5bf8-7223-92c5-79265690d949
+test mount::tests::test_build_mount_options_without_noatime ... ok
+01a2c144-5c27-725c-b69c-6261fb5752b8
+test mount::tests::a_busy_write_in_a_replay_is_tried_again ... ok
+01a2c144-606b-70a6-b618-17146d1ea1f4
+01a2c144-59da-7550-8aa5-382ccceb0827
+01a2c144-5966-7362-a247-3cdd7a6ba419
+01a2c144-5561-70d1-b416-4ab7bb3c24bd
+01a2c144-5baf-7902-943e-fc325b4c2942
+01a2c144-5f10-7a0d-8e05-19103df407af
+01a2c144-5c10-7ad6-b222-9cff86a701b1
+01a2c144-5c29-70e3-a44f-df1bd0a22da9
+01a2c144-614f-746a-ac8f-cab7bb3f9298
+01a2c144-636d-7069-9674-24cf7d29020c
+test mount::tests::meta_cache_size_sets_the_node_cache_cap ... ok
+test mount::tests::test_load_store_rejects_missing_store ... ok
+test gc::tests::a_run_with_a_failed_index_step_in_any_round_ends_with_the_index_error ... ok
+test mount::tests::test_parse_wal_config_defaults_to_per_op ... ok
+test mount::tests::test_parse_wal_config_flush_on_fsync ... ok
+test mount::tests::test_parse_wal_config_no_wal ... ok
+test mount::tests::test_parse_wal_config_periodic ... ok
+test mount::tests::test_parse_wal_config_unknown_defaults_to_per_op ... ok
+test mount::tests::the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error ... ok
+test mount::join_tests::a_join_with_another_whole_store_value_is_refused ... ok
+test mount::tests::the_fuse_options_of_a_record_are_words ... ok
+01a2c144-60c3-7798-9e01-22bab763e502
+01a2c144-5fc7-77f0-adf1-b4d45af5f18f
+01a2c144-6242-7822-ad5a-2c02cf9d313e
+01a2c144-6409-7732-9214-b4453f1b147a
+01a2c144-66ef-70ac-b95d-d17b8026c158
+01a2c144-610c-7937-b121-72e00604aa23
+test mount::tests::root_commit_on_a_busy_mount_gives_a_typed_busy_reply ... ok
+test mount::tests::the_record_has_the_setup_values_and_no_names ... ok
+01a2c144-6a09-768a-9452-942d48bd7b43
+01a2c144-67c5-7ad4-ade6-bcda758c36a1
+01a2c144-614e-7bf0-a8a5-444340d9e5f5
+test mount::tests::a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays ... ok
+test mount::tests::the_stall_limit_comes_from_the_config ... ok
+01a2c144-69f3-7780-9052-d33728bd33ff
+01a2c144-6cc3-769f-a116-d64fa95e366f
+01a2c144-68df-7291-9853-824546a7e285
+01a2c144-6c94-7620-9236-c20c50a4b30b
+01a2c144-6ab8-7089-aaa2-8bd26c729f50
+01a2c144-7168-7025-bae0-d1b261c057aa
+01a2c144-72b0-7534-ae0f-6418d08fe4f0
+01a2c144-74ac-70ad-9e1d-182b021a6984
+01a2c144-71e7-769e-9ffc-f4bdb5d27c7d
+test mount::join_tests::a_joined_temp_mount_gets_the_lines_of_a_single_mount ... ok
+test mount::tests::the_unmount_limit_comes_from_the_config ... ok
+test mount::tests::waits_on_clock_sees_a_sleep_of_the_named_thread_only_before_its_deadline ... ok
+01a2c144-6f94-7e84-a267-b492eb54b670
+01a2c144-779d-7370-b3d6-4ef9796e959c
+01a2c144-779d-7f88-a04c-8c8c8e0e344f
+01a2c144-7506-7a5b-8d40-b292e83248c8
+01a2c144-7667-773e-8823-4175926c7209
+test mount::tests::the_recovery_file_system_gets_the_stall_limit_of_its_settings ... ok
+01a2c144-779d-78c7-bfe3-29dc6fbb10da
+01a2c144-73c9-796a-9d59-f9125ee56f2e
+01a2c144-7a0c-7286-a2cc-d197ad2c3ac3
+01a2c144-79b1-7984-bfda-ec70ab19acc3
+test mount::tests::ro_compat_refuses_a_temp_mount ... ok
+test mount::tests::a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front ... ok
+01a2c144-7e1a-7dd3-8122-66f28b068cbb
+test mount::tests::ro_compat_mount_writes_only_its_hold_lease ... ok
+01a2c144-81a5-777e-a4a6-97c77a9b6948
+test mount::tests::offline_commands_see_a_ro_compat_mount ... ok
+test opener::tests::an_unknown_scheme_and_a_url_with_no_local_folder_are_refused ... ok
+test opener::tests::a_large_stall_limit_of_the_program_stays_outside_a_mount ... ok
+01a2c144-835e-712f-8d2c-d03b04c92c21
+test opener::tests::a_stall_limit_that_the_program_set_in_its_tuning_stays ... ok
+01a2c144-8946-7d3b-b8b6-d388d473e227
+test opener::tests::the_engine_default_of_the_stall_limit_is_the_config_default ... ok
+test opener::tests::the_key_pools_off_gives_buffers_with_no_pool ... ok
+test opener::tests::the_key_pools_off_gives_codecs_with_no_pool ... ok
+test header::tests::two_parallel_creates_of_a_new_store_agree has been running for over 60 seconds
+test mount::tests::test_load_store_finds_seeded_file ... ok
+test opener::tests::every_store_of_an_app_shares_its_busy_counters ... ok
+test opener::tests::one_sibling_set_for_each_location ... ok
+test opener::tests::the_lease_home_is_set_only_with_a_lease_proof ... ok
+test mount::tests::recover_pending_gives_a_typed_busy_error_when_the_commit_after_replay_gives_up ... ok
+test mount::tests::test_load_store_returns_correct_inode_1 ... ok
+test opener::tests::the_store_takes_the_tuning_the_scratch_and_the_front ... ok
+test mount::tests::recover_pending_after_a_stop_gives_no_busy_type ... ok
+test open::tests::the_hasher_of_a_store_comes_from_the_app ... ok
+test opener::tests::the_store_uses_the_buffers_of_the_builder ... ok
+01a2c144-9739-7478-9ee4-67301ee3791f
+test oplog::tests::a_change_whose_inode_read_fails_is_not_tried_again ... ok
+test opener::tests::the_stall_limit_of_the_config_reaches_each_store_of_an_app ... ok
+test opener::tests::a_finished_upload_and_a_stop_reach_each_store_of_an_app ... ok
+01a2c144-977d-7d9a-9844-4dadc07077ca
+test opener::tests::the_store_uses_the_codecs_of_the_builder ... ok
+test mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log ... ok
+test mount::tests::the_end_of_a_tar_mount_sets_the_own_stop_flag ... ok
+test mount::tests::ro_compat_refuses_a_pending_write_log ... ok
+test mount::tests::test_load_store_from_segment_format ... ok
+test oplog::tests::borrowed_write_matches_replay_format ... ok
+test oplog::tests::a_setattr_that_does_not_apply_is_an_error ... ok
+test oplog::tests::every_op_round_trips_through_the_encoding ... ok
+test open::tests::each_open_has_the_row_of_the_open_matrix ... ok
+test oplog::tests::a_size_change_of_a_closed_file_whose_inode_read_is_busy_is_eio_not_enoent ... ok
+test oplog::tests::the_clock_freeze_nests_and_ends ... ok
+test mount::tests::after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays ... ok
+test mount::tests::recover_pending_gives_a_typed_busy_error_when_the_replay_gives_up ... ok
+test oplog::tests::a_truncate_that_does_not_apply_is_an_error ... ok
+test overlay::tests::a_far_write_and_a_huge_extend_allocate_nothing_by_offset ... ok
+test oplog::tests::a_stop_ends_the_retry_of_a_busy_change_at_once ... ok
+test overlay::tests::a_read_asks_the_base_only_for_the_gaps_between_extents ... ok
+test overlay::tests::cost_after_predicts_the_cost_of_a_write ... ok
+test overlay::tests::every_change_moves_gen_and_a_copy_does_not ... ok
+test oplog::tests::a_truncate_whose_inode_read_fails_is_an_error ... ok
+test overlay::tests::touching_writes_merge_and_cost_counts_each_extent ... ok
+test mount::tests::after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease ... ok
+test overlay::tests::overlay_reads_match_a_vec_model ... ok
+test mount::tests::a_writable_mount_is_fenced_by_its_lease_and_holds_its_mounted_lock_until_stop ... ok
+test overlay::tests::a_growing_extent_does_not_double_its_capacity ... ok
+test oplog::tests::bytes_that_are_not_a_record_do_not_decode ... ok
+test oplog::tests::a_truncate_whose_inode_read_is_busy_is_tried_again ... ok
+test oplog::tests::a_write_whose_inode_read_fails_is_an_error ... ok
+test oplog::tests::a_write_whose_inode_read_is_busy_is_tried_again ... ok
+test oplog::tests::only_a_give_up_at_the_stall_is_a_busy_replay_error ... ok
+test oplog::tests::a_change_whose_inode_read_is_busy_is_tried_again_and_applies ... ok
+test oplog::tests::the_text_of_a_failed_step_names_the_reason_of_a_give_up ... ok
+test oplog::tests::a_change_whose_inode_read_stays_busy_gives_up_at_the_stall_limit ... ok
+test mount::tests::rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log ... ok
+test oplog::tests::a_setattr_whose_inode_read_fails_is_an_error ... ok
+test mount::tests::the_mount_runs_on_a_double_of_the_services ... ok
+test mount::tests::rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log ... ok
+01a2c144-b26e-7abd-b512-c87f12316bbe
+01a2c144-b2b0-7361-8a65-ac992522f6ea
+01a2c144-b288-735f-b44e-6ea07a9b517e
+01a2c144-b2b0-7729-9e4b-2fdb8ce5de70
+01a2c144-b2b0-7356-8e2e-e19a6a24372b
+01a2c144-b286-7e22-876f-739430c178a2
+01a2c144-b32d-7f56-bd06-394fe6e26330
+01a2c144-b32e-7943-8203-26d67ac3fb7f
+01a2c144-b364-70ae-a363-a624585ec5bc
+01a2c144-b36a-77bf-a37d-0b191216103b
+01a2c144-b381-777c-8f5a-c7184228e399
+test overlay::tests::take_frees_what_is_asked_and_keeps_every_byte ... ok
+01a2c144-b482-7db9-abea-f593dea839b1
+test mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit ... ok
+01a2c144-b4c8-762b-a70b-09d31f209877
+test overlay::tests::a_copy_then_discard_at_one_gen_equals_take ... ok
+test patient_wait_tests::e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits ... ok
+01a2c144-b6e2-77ce-b783-1ed8a1898dc6
+test patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy ... ok
+01a2c144-b80d-78ff-b7ce-604151ce0819
+test patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log ... ok
+test patient_wait_tests::a_mount_whose_final_commit_gives_up_busy_reports_it ... ok
+test patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back ... ok
+01a2c144-b86c-7c40-ba5f-19e438d765ca
+test mount::tests::rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds ... ok
+test patient_wait_tests::g839_store_progress_wakes_the_gate_wait_with_no_clock_move ... ok
+test patient_wait_tests::g839_the_end_of_a_commit_wakes_a_gate_wait_behind_it_with_no_clock_move ... ok
+test patient_wait_tests::e2e_a_step_waiter_on_a_mount_with_a_40_s_upload_gets_no_eio_and_reads_back ... ok
+test patient_wait_tests::e2e_eng01_the_stall_limit_of_the_config_ends_the_slot_wait_of_a_release_on_a_mount ... ok
+test patient_wait_tests::e2e_a_request_waits_for_a_held_step_while_slow_uploads_end_and_reads_back ... ok
+test patient_wait_tests::g839_the_end_of_an_exclusive_hold_wakes_the_gate_wait_with_no_clock_move ... ok
+test patient_wait_tests::g839_the_end_of_an_exclusive_hold_tells_the_clock_that_its_waiter_runs ... ok
+test patient_wait_tests::g839_the_gate_wait_costs_a_few_clock_stops_for_each_event ... ok
+test patient_wait_tests::i02_a_step_waiter_in_a_request_waits_while_real_uploads_end ... ok
+test patient_wait_tests::i02_a_write_that_waits_for_park_space_waits_while_real_uploads_end ... ok
+test patient_wait_tests::i02_the_gate_wait_waits_while_real_uploads_end ... ok
+test mount::tests::rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit ... ok
+test patient_wait_tests::commit_retry_ends_with_success_while_writers_keep_the_slots_busy ... ok
+01a2c144-ba22-7cd8-a887-85228cb3f47e
+01a2c144-baf8-7ce0-a515-d73249eb2c19
+test patient_wait_tests::rel01_a_second_detach_is_a_no_op ... ok
+01a2c144-baf8-791b-8413-1f5f9fc22e8b
+test mount::tests::rel02_a_replay_waits_on_a_busy_store_through_five_rounds ... ok
+test patient_wait_tests::e2e_a_write_that_waits_for_park_space_while_slow_uploads_end_completes_and_reads_back ... ok
+test patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns ... ok
+01a2c144-bc98-73bc-8234-d970ba8715ee
+test patient_wait_tests::e2e_eng02_a_release_that_waits_for_a_slot_ends_at_the_lease_loss_of_the_mount ... ok
+01a2c144-bcd8-7161-8a2e-9f62cdc884e5
+test patient_wait_tests::e2e_a_flush_on_a_mount_waits_for_slow_uploads_and_reads_back ... ok
+test patient_wait_tests::e2e_eng02_close_of_the_mount_front_wakes_a_waiting_put_and_the_committed_data_reads_back ... ok
+test patient_wait_tests::e2e_a_parked_write_on_a_mount_with_slow_uploads_completes_and_reads_back ... ok
+01a2c144-c01c-77b6-b1de-0c2e3d12a25d
+01a2c144-c0c1-7284-80b2-b5789e1d7b60
+01a2c144-c174-7bde-919d-e2af337ea6e4
+01a2c144-c15a-7374-a026-d0c78be6227f
+01a2c144-c1cc-77ab-b087-e0e972047ced
+01a2c144-c20d-7b3d-becd-0a8fb8fb5b10
+01a2c144-c1e6-75f4-ab9b-d125e3d9526c
+01a2c144-c211-76d3-a210-31752db635ba
+test mount::tests::replay_truncate_whose_o_trunc_open_meets_a_busy_store_waits ... ok
+test patient_wait_tests::e2e_eng03_a_big_chunk_write_hands_back_parks_completes_and_reads_back ... ok
+test patient_wait_tests::e2e_eng03_a_release_on_a_mount_hands_back_parks_and_reads_back ... ok
+test patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file ... ok
+01a2c144-c39e-7e08-99a3-cc9d48a9f373
+test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... ok
+test patient_wait_tests::e2e_eng03_a_write_on_a_mount_hands_back_at_the_park_hand_back_and_reads_back ... ok
+01a2c144-c39e-7a21-92d0-169181e953ef
+01a2c144-c54f-7495-9069-d08aad0396ba
+01a2c144-c54d-7974-8ed8-fc0d937d38af
+test patient_wait_tests::e2e_eng02_two_big_chunk_writes_on_a_mount_both_hand_back_at_10_s_and_read_back ... ok
+01a2c144-c1b6-70cd-9be7-7039828dae65
+test patient_wait_tests::e2e_a_request_waits_for_the_gate_behind_a_commit_with_slow_uploads_and_reads_back ... ok
+01a2c144-c5da-7736-b8c0-78bd5efbce34
+test patient_wait_tests::handle_release_on_a_busy_store_gives_eio_and_keeps_the_cell_dirty ... ok
+01a2c144-c604-7b5b-a300-3059b0e84ce3
+01a2c144-c728-7037-9a0e-70e250cc65d8
+test patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file ... ok
+01a2c144-c83c-7548-b53e-51a49550abe6
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free ... ok
+test patient_wait_tests::rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach ... ok
+test patient_wait_tests::rig_a_pack_write_on_a_slow_disk_holds_the_clock_until_it_ends ... ok
+test patient_wait_tests::rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view ... ok
+test patient_wait_tests::rig_a_commit_writes_its_packs_to_ram_not_to_the_disk ... ok
+test patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate ... ok
+test patient_wait_tests::rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount ... ok
+test patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release ... ok
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... ok
+test patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file ... ok
+01a2c144-ca88-7805-af74-5d8a0417e995
+01a2c144-ca7c-7874-a22e-8469ef40154f
+01a2c144-ca87-7e45-ae2d-a4969bcd0aa0
+test patient_wait_tests::s04_a_stop_before_a_busy_retry_allows_one_attempt ... ok
+test patient_wait_tests::s04_a_stop_ends_a_gate_wait_at_once ... ok
+test patient_wait_tests::s04_a_stop_ends_a_blocking_busy_retry_at_once ... ok
+01a2c144-cb46-7487-b39f-39b3a689fd42
+test patient_wait_tests::s04_a_stop_ends_a_parked_item_at_once ... ok
+test patient_wait_tests::s04_a_stop_ends_a_step_wait_at_once ... ok
+test patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell ... ok
+test patient_wait_tests::s04_a_stop_ends_a_wait_for_park_space_at_once ... ok
+test patient_wait_tests::sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move ... ok
+test oplog::tests::records_of_a_gone_inode_are_skipped ... ok
+test patient_wait_tests::script_end_is_seen_before_the_thread_exits ... ok
+test patient_wait_tests::the_slow_backend_does_not_count_a_write_that_left_the_hold ... ok
+test patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock ... ok
+test patient_wait_tests::sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress ... ok
+test patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record ... ok
+test patient_wait_tests::sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress ... ok
+test patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle ... ok
+test patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall ... ok
+test patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order ... ok
+test patient_wait_tests::rel03_a_busy_close_after_the_final_commit_is_tried_again_and_ends ... ok
+test patient_wait_tests::w01_a_step_waiter_waits_through_five_rounds_of_store_progress ... ok
+test patient_wait_tests::w01_a_step_waiter_gets_no_eio_while_the_holder_upload_takes_40_s ... ok
+01a2c144-ccbc-7190-be89-4efde5eb202b
+test patient_wait_tests::w02_a_step_waiter_in_a_request_waits_through_five_rounds ... ok
+test patient_wait_tests::w02_a_write_that_waits_for_park_space_waits_through_five_rounds ... ok
+test patient_wait_tests::w01_a_step_waiter_gets_eio_at_the_stall_limit_with_no_progress ... ok
+test pool::tests::a_job_end_is_progress_of_the_pool ... ok
+test pool::tests::default_workers_is_capped_at_four_on_macos ... ok
+test pool::tests::pool_new_with_a_count_that_overflows_is_an_error ... ok
+test pool::tests::uninterruptible_counts_while_it_runs_and_ticks_after ... ok
+test pool::tests::watch_a_flush_wal_in_flight_is_progress ... ok
+test pool::tests::watch_no_progress_for_the_limit_aborts ... ok
+test pool::tests::watch_ticks_keep_the_pool_alive ... ok
+test pool::tests::watch_sees_a_tick_between_its_reads_of_the_counts_and_the_clock ... ok
+test pool::tests::workers_for_cpus_halves_and_clamps ... ok
+test rehash::tests::a_busy_rehash_copy_keeps_the_busy_type ... ok
+test rehash::tests::a_busy_rehash_sync_keeps_the_busy_type ... ok
+test rehash::tests::a_live_commit_keeps_only_its_live_parents ... ok
+test rehash::tests::parents_first_ends_on_a_cycle ... ok
+test report::tests::a_flag_name_that_is_not_a_token_is_unknown_flag ... ok
+test rehash::tests::parents_first_puts_each_live_parent_before_its_child ... ok
+test report::tests::a_fuse_word_keeps_tokens_and_key_values_only ... ok
+test patient_wait_tests::wr01_a_step_waiter_ticks_the_pool_at_each_round_of_store_progress ... ok
+test report::tests::a_stats_walk_that_panics_or_hangs_gives_a_word ... ok
+01a2c144-cd60-715e-8427-b9bee834a222
+test rehash::tests::parents_first_on_a_long_chain_and_wide_commits ... ok
+test patient_wait_tests::w03_each_progress_step_of_a_busy_retry_ticks_the_pool_watchdog ... ok
+test patient_wait_tests::w02_store_progress_before_the_first_wait_of_a_request_moves_its_deadline ... ok
+test patient_wait_tests::w03_the_blocking_busy_retry_waits_through_five_rounds_of_store_progress ... ok
+test report::tests::an_error_maps_to_its_kind_never_its_text ... ok
+test report::tests::env_names_gives_names_and_a_count_never_a_value ... ok
+test report::tests::an_older_and_a_newer_record_read_field_by_field ... ok
+test patient_wait_tests::w02_the_gate_wait_waits_while_the_store_makes_progress_and_ends_60_s_after_the_last ... ok
+test report::tests::fuser_version_is_the_vendored_one ... ok
+01a2c144-ce25-70d4-92e9-c1b84cfa9247
+test report::tests::fusermount_path_renders_env ... ok
+test report::tests::macos_renders_fuse_t_and_fskit ... ok
+test report::tests::helpers_are_the_candidates_of_fuser ... ok
+test report::tests::no_helper_renders_none_and_no_helper_version ... ok
+test report::tests::parse_helper_version_takes_only_a_version ... ok
+test report::tests::parse_os_release_takes_id_and_version_id ... ok
+test report::tests::token_keeps_a_system_word_and_refuses_the_rest ... ok
+test request::tests::a_deadline_counts_down_to_zero_on_its_clock ... ok
+test request::tests::a_deadline_entered_on_another_thread_has_the_same_clock_and_time ... ok
+test request::tests::a_deadline_extend_is_seen_by_every_clone ... ok
+test request::tests::a_deadline_never_moves_back ... ok
+test request::tests::a_passed_deadline_leaves_no_time ... ok
+test request::tests::a_passed_test_deadline_stays_passed_after_extend ... ok
+test request::tests::a_scope_gives_a_deadline_and_the_drop_removes_it ... ok
+test request::tests::a_scope_on_a_manual_clock_expires_when_the_clock_passes_its_limit ... ok
+01a2c144-ce95-75e9-be5f-786ba1b0b3cf
+test report::tests::a_store_that_cannot_be_checked_is_not_no_store ... ok
+test request::tests::enter_until_none_keeps_the_outer_deadline ... ok
+test request::tests::nested_scopes_on_a_manual_clock_keep_the_earlier_deadline ... ok
+test request::tests::nested_scopes_restore_the_outer_deadline ... ok
+test request::tests::no_scope_has_no_limit ... ok
+test report::tests::a_mount_that_ends_during_the_listing_is_no_mount ... ok
+test mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes ... ok
+test report::tests::two_records_render_as_two_mounts_and_stale_ones_as_none ... ok
+test report::tests::the_mounts_part_keeps_an_unreadable_lock_apart ... ok
+01a2c144-d198-78cc-b73d-6449207575ce
+01a2c144-d198-72aa-bea9-e8ba5f951330
+test patient_wait_tests::rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits ... ok
+01a2c144-d198-71b9-b8eb-fabe56993018
+01a2c144-d211-7ada-8b7a-f0e3f641e975
+test patient_wait_tests::rel03_a_busy_close_after_the_final_commit_keeps_final_commit_ok ... ok
+test patient_wait_tests::rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_new_whole_commit ... ok
+01a2c144-d3ce-71fe-8e01-42bfd9f2d1c6
+test patient_wait_tests::rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up ... ok
+test patient_wait_tests::rig_the_slow_backend_writes_its_packs_and_values_to_ram_not_to_the_disk ... ok
+test patient_wait_tests::rel03_a_root_commit_whose_cut_hands_back_is_retried ... ok
+test report::tests::each_mount_with_a_live_lock_is_listed_with_its_role ... ok
+test patient_wait_tests::w02_a_parked_write_waits_through_five_rounds_of_store_progress ... ok
+test patient_wait_tests::rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit ... ok
+test oplog::tests::a_record_that_does_not_apply_is_an_error ... ok
+test request::tests::pause_watch_ends_at_the_same_virtual_time_as_a_clock_sleep ... ok
+test request::tests::pause_watch_ends_on_cancel_with_no_clock_advance ... ok
+test request::tests::a_wait_that_starts_after_unseen_progress_extends_the_deadline ... ok
+test patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy ... ok
+test request::tests::without_deadline_clears_it_and_restores_it ... ok
+test patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together ... ok
+test request::tests::patience_extends_the_deadline_before_it_reads_it ... ok
+test request::tests::patience_deadline_wins_a_tie_with_the_stall ... ok
+test patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress ... ok
+test mount::tests::the_stall_limit_of_the_config_reaches_the_file_system ... ok
+test retry::tests::a_busy_then_ok_item_completes_once_on_the_retry_thread ... ok
+test retry::tests::a_park_behind_over_the_byte_bound_waits_until_bytes_are_freed ... ok
+test request::tests::patience_extends_the_deadline_on_the_clock_of_the_deadline ... ok
+test request::tests::patience_extends_the_deadline_on_progress ... ok
+test retry::tests::a_park_over_the_byte_bound_waits_until_bytes_are_freed ... ok
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... ok
+test request::tests::patience_key_is_a_tuple_not_a_sum ... ok
+test retry::tests::a_parked_item_runs_at_its_due_time_on_a_manual_clock ... ok
+test patient_wait_tests::rig_the_slow_mount_keeps_its_write_log_in_ram_not_on_the_disk ... ok
+test patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log ... ok
+test report::tests::the_helper_probe_has_the_order_of_fuser_and_a_time_limit ... ok
+test request::tests::patience_reads_the_stop_flag_first ... ok
+test request::tests::patience_left_is_the_earlier_of_stall_and_deadline ... ok
+test retry::tests::an_item_behind_a_head_makes_no_attempt_before_the_head_is_done ... ok
+test mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content ... ok
+test retry::tests::close_and_drain_finishes_every_item ... ok
+test request::tests::patience_restart_reads_the_count_and_the_clock_as_one_snapshot ... ok
+test patient_wait_tests::rel03_root_commit_waits_outside_the_gate_while_the_store_makes_progress_and_succeeds ... ok
+test request::tests::patience_restarts_on_any_change_also_a_smaller_count ... ok
+test request::tests::progress_seen_by_one_wait_does_not_extend_again_at_the_next_wait ... ok
+test request::tests::patience_sees_a_change_between_its_reads_of_the_key_and_the_clock ... ok
+test retry::tests::the_retry_thread_is_a_request_thread ... ok
+test retry::tests::two_items_of_one_inode_complete_in_park_order ... ok
+test request::tests::patience_stalls_at_exactly_the_limit_and_not_before ... ok
+test request::tests::patience_start_heedless_reads_the_count_and_the_clock_as_one_snapshot ... ok
+test roots::tests::a_keep_whose_replay_gave_up_on_a_busy_store_keeps_the_busy_source ... ok
+test request::tests::patience_ticks_the_pool_once_per_progress_change ... ok
+test patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte ... ok
+test roots::tests::commit_arguments_are_checked_before_any_write ... ok
+test roots::tests::printable_escapes_control_chars ... ok
+test roots::tests::set_and_unset_are_refused_with_the_text_of_the_owner_decision ... ok
+test roots::tests::utc_text ... ok
+test request::tests::the_first_wait_compares_with_the_count_at_the_request_start ... ok
+test scrub::tests::a_raw_name_is_shown_with_hex_escapes ... ok
+test request::tests::the_seen_count_never_moves_back ... ok
+test scrub::tests::a_ref_label_has_the_name_only_when_the_ref_has_one ... ok
+test retry::tests::a_busy_first_attempt_past_the_request_deadline_counts_request_deadline ... ok
+test retry::tests::a_park_close_makes_an_endless_item_due_and_ends_it ... ok
+test retry::tests::a_busy_first_attempt_that_took_the_stall_limit_gives_up_at_once ... ok
+test retry::tests::a_parked_item_gives_up_at_exactly_its_stall_limit ... ok
+test retry::tests::a_busy_first_attempt_parks_with_the_deadline_of_the_request ... ok
+test retry::tests::a_busy_first_attempt_past_its_limit_counts_busy_limit ... ok
+test retry::tests::an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period ... ok
+test retry::tests::freed_bytes_mark_the_space_waiter_running_under_the_state_lock ... ok
+test retry::tests::an_item_behind_an_endless_head_ends_at_its_own_stall_limit ... ok
+test retry::tests::an_endless_item_gets_one_last_attempt_at_a_stop ... ok
+test retry::tests::a_park_has_the_hand_back_of_a_mount_by_default ... ok
+test retry::tests::a_park_over_the_bound_ends_at_its_deadline_with_give_up ... ok
+test scrub::tests::test_scrub_missing_store_returns_error ... ok
+test retry::tests::a_parked_flush_completes_once ... ok
+test retry::tests::an_item_queued_behind_a_parked_head_keeps_its_deadline_while_the_store_makes_progress ... ok
+test scrub::tests::test_scrub_report_serializes_to_json ... ok
+test retry::tests::the_close_marks_the_space_waiter_running_under_the_state_lock ... ok
+test retry::tests::the_park_of_a_mount_has_the_counter_set_of_its_file_system ... ok
+test retry::tests::the_first_attempt_and_each_parked_attempt_run_in_the_hand_back_of_the_park ... ok
+test retry::tests::an_item_gives_up_when_its_limit_has_passed ... ok
+test seed::tests::stored_rdev_at_the_field_edges ... ok
+test retry::tests::a_request_with_no_busy_store_replies_on_its_own_thread ... ok
+01a2c144-eaa4-75e8-a1a7-4cc63d114d33
+01a2c144-f1a9-7521-a91e-565b0e9df055
+test scrub::tests::test_scrub_a_store_with_no_commit_is_clean ... ok
+test scrub::tests::test_scrub_empty_store_json_is_clean ... ok
+test scrub::tests::test_scrub_empty_store_is_clean ... ok
+test report::tests::a_lease_line_of_the_stats_walk_is_counted_not_printed ... ok
+test patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag ... ok
+01a2c145-0468-7d9d-92b0-3593e68c7b26
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it has been running for over 60 seconds
+01a2c145-0c10-70b3-b5e6-8d7cd9e6a783
+01a2c145-139f-759c-be22-393ec4cc461e
+test scrub::tests::test_scrub_mounted_store_emits_warning_but_continues ... ok
+01a2c145-1263-7f84-85df-c1a942037171
+test scrub::tests::test_scrub_seeded_store_json_output ... ok
+test seed::tests::test_seed_with_a_bad_source_makes_no_store_directory ... ok
+01a2c145-1bfe-74c0-8b93-dbaf70a49f68
+test signals::tests::a_second_signal_exits_while_the_first_stop_still_runs ... ok
+test signals::tests::both_pipe_ends_are_close_on_exec ... ok
+test signals::tests::the_first_signal_names_each_busy_mount_point ... ok
+test signals::tests::the_handler_restores_errno ... ok
+test signals::tests::the_line_of_a_late_mount_names_it ... ok
+01a2c145-1de1-76e2-a2df-e33b3934dbfb
+test scrub::tests::scrub_lists_each_name_of_a_hard_link ... ok
+01a2c145-230c-72b7-9fd0-5f1ecb6dfd57
+test spill_map::tests::spill_map_first_value_wins ... ok
+test scrub::tests::scrub_goes_on_after_a_damaged_manifest ... ok
+test stats::tests::a_mount_that_does_not_answer_gives_a_note ... ok
+test stats::tests::an_older_mount_gives_a_note_and_no_live_section ... ok
+test scrub::tests::scrub_reports_a_damaged_directory_tree_as_unreadable_metadata ... ok
+test scrub::tests::scrub_stops_at_the_depth_cap_and_at_a_loop ... ok
+test scrub::tests::scrub_reads_a_directory_in_batches ... ok
+01a2c145-307b-72a6-861a-3e7d9bc89bd2
+test mount::tests::replay_keeps_its_lease has been running for over 60 seconds
+01a2c145-2a11-7de0-9aa4-2bba514fda4e
+01a2c145-291b-7e8c-948b-5e5c43d3ca8b
+test seed::tests::test_seed_commits_a_commit_object_with_the_properties_of_the_branch ... ok
+test scrub::tests::scrub_names_the_xattr_of_a_damaged_spilled_value ... ok
+test scrub::tests::the_error_lines_have_a_cap_and_a_last_line_with_the_count ... ok
+test stats::tests::stats_of_an_empty_store_shows_format_none ... ok
+01a2c145-3900-7700-aa0c-3ed8808a5cf4
+01a2c145-378a-7324-8b5c-749d0ff7fa4b
+test scrub::tests::scrub_checks_the_tar_view_of_a_commit ... ok
+test scrub::tests::test_scrub_mounted_store_json_mode_warning ... ok
+test stats::tests::test_format_bytes_1023_bytes ... ok
+test stats::tests::test_format_bytes_exact_1_byte ... ok
+test stats::tests::test_format_bytes_gib ... ok
+test stats::tests::test_format_bytes_kib ... ok
+test stats::tests::test_format_bytes_mib ... ok
+01a2c145-3afc-7cf2-ac09-8e6d23ff4cf8
+test seed::tests::test_seed_preserves_file_size ... ok
+test stats::tests::test_format_bytes_small ... ok
+test scrub::tests::test_scrub_seeded_store_is_clean ... ok
+01a2c145-3767-789d-9bd4-6662e6c444eb
+test stats::tests::test_format_bytes_zero ... ok
+test stats::tests::test_stats_empty_store_produces_zero_stats ... ok
+01a2c145-3b9e-7d80-9a47-c018812eeae3
+test stats::tests::test_stats_empty_store_json_output ... ok
+test stats::tests::test_stats_missing_store_returns_error ... ok
+test seed::tests::test_seed_makes_a_store_whose_parent_is_missing ... ok
+01a2c145-454f-78f2-aec6-5f8f2d5ff05d
+test scrub::tests::scrub_counts_above_the_caps ... ok
+test stats::tests::test_store_stats_serializes_to_json ... ok
+test seed::tests::test_dedup_bases_keep_the_order_of_the_refs ... ok
+test stats::tests::test_content_stats_groups_files_by_content ... ok
+test stop::tests::a_loop_on_a_manual_clock_passes_once_per_period ... ok
+test stop::tests::a_loop_that_returns_early_ends_its_track ... ok
+01a2c145-44d3-7dbc-afdc-4df6cc26837c
+test stop::tests::a_wait_ends_at_the_stop_or_at_its_time ... ok
+test stop::tests::a_tracked_loop_has_run_its_pass_when_advance_returns ... ok
+test store_create::tests::a_directory_with_a_name_folder_and_other_files_is_unchanged ... ok
+test seed::tests::test_seed_empty_directory ... ok
+test seed::tests::test_seed_file_larger_than_read_buffer ... ok
+test scrub::tests::test_scrub_verifies_a_store_of_another_hash ... ok
+test seed::tests::test_seed_nested_directories ... ok
+test roots::tests::the_mount_column_shows_the_mount_points_of_this_machine ... ok
+test store_create::tests::an_unknown_hash_makes_nothing ... ok
+test roots::tests::a_lease_with_no_local_mount_shows_no_mount_point ... ok
+test scrub::tests::a_ref_whose_commit_does_not_read_adds_no_root ... ok
+01a2c145-5f58-7487-a849-a77bee169bac
+test store_create::tests::a_store_with_a_file_of_its_user_exists ... ok
+01a2c145-69e3-7561-a932-926c35670e0f
+test store_create::tests::a_store_with_an_unknown_incompat_flag_is_refused ... ok
+test store_create::tests::a_new_store_is_made_once ... ok
+test seed::tests::test_seed_single_file_content_round_trip ... ok
+test spill_map::tests::spill_map_keys_in_no_order ... ok
+test stats::tests::stats_sum_the_pack_list_of_the_engine ... ok
+test store_host::tests::a_busy_mount_with_no_worker_thread_is_tried_then_forced_at_the_limit ... ok
+test store_host::tests::a_client_in_another_mount_namespace_is_refused ... ok
+test stats::tests::stats_of_a_normal_store_shows_only_the_refs_and_engine_flags ... ok
+test store_host::tests::a_hanging_unmount_does_not_delay_the_other_mounts ... ok
+test store_create::tests::a_random_salt_is_made_and_matches_a_repeat ... ok
+test store_create::tests::a_path_that_is_not_a_store_is_refused ... ok
+test store_create::tests::an_unpublished_header_object_is_new ... ok
+01a2c145-77a0-78ee-b7d1-fe54e4dacfc4
+test store_create::tests::format_lines_go_into_a_new_header_only ... ok
+test stats::tests::test_stats_mounted_store_json_succeeds ... ok
+test store_host::tests::a_mount_that_becomes_free_unmounts_within_the_limit ... ok
+test stats::tests::live_json_is_absent_with_no_live_mount ... ok
+test stats::tests::test_stats_seeded_store_json_output ... ok
+01a2c145-7ae3-7c77-bf0c-78c9e7de035c
+01a2c145-82b8-715c-8eb4-ed661bfc1572
+test store_create::tests::an_empty_directory_and_engine_leftovers_are_new ... ok
+test stats::tests::stats_shows_the_header ... ok
+test stats::tests::every_open_of_stats_goes_through_the_app ... ok
+test scrub::tests::the_path_pass_stops_at_the_use_cap ... ok
+test stats::tests::stats_of_a_branch_with_no_commit_names_the_branch ... ok
+test store_host::tests::a_stop_with_no_mount_returns_at_once ... ok
+test stats::tests::test_stats_seeded_store_succeeds ... ok
+test store_host::tests::a_worker_that_cannot_start_does_not_hold_the_stop ... ok
+test store_host::tests::check_store_options_names_each_value_that_differs ... ok
+test store_create::tests::other_settings_are_refused_and_each_is_named ... ok
+test stats::tests::the_human_output_has_a_live_section ... ok
+test stats::tests::test_stats_mounted_store_succeeds ... ok
+test store_create::tests::the_settings_go_into_the_header_as_seed_writes_it ... ok
+01a2c145-a9ca-7c58-96b3-cb6165bfb21b
+01a2c145-b46f-771c-9528-e917a22f1074
+01a2c145-bbe5-7314-9dfa-fb54587d0598
+01a2c145-bc84-7cfc-8a33-75d30d12a934
+01a2c145-bc23-7725-bfd9-0d7a69c3662c
+01a2c145-b335-7e01-a154-adc9dbc3e450
+01a2c145-bf38-78b8-8da8-491172a7b8c1
+test scrub::tests::a_damaged_chunk_that_scrub_found_is_restored_with_no_read has been running for over 60 seconds
+test scrub::tests::a_damaged_manifest_that_scrub_found_is_restored_with_no_read has been running for over 60 seconds
+test scrub::tests::a_file_with_a_damaged_chunk_is_restored_by_rm_and_cp has been running for over 60 seconds
+test scrub::tests::a_file_with_a_damaged_manifest_is_restored_by_rm_and_cp has been running for over 60 seconds
+01a2c145-c378-7557-9269-bf5b3bf067f3
+01a2c145-c56c-7217-b4e7-c09409f8e349
+01a2c145-bdad-70a7-aa53-42cc16ebfd48
+01a2c145-c5bf-7f6b-bf93-d79530a24399
+01a2c145-bf65-754a-9bdb-af2ba1ffcbf6
+01a2c145-c742-7f96-9118-9caba2cb70d1
+01a2c145-c7b0-7491-a6d6-db08f3e5df78
+01a2c145-c041-730e-b333-5a025afce33d
+test stats::tests::stats_shows_the_chunk_profile ... ok
+01a2c145-c63b-79e6-ad8d-15cb1583918c
+test store_host::tests::mounts_with_no_worker_thread_unmount_at_once ... ok
+01a2c145-ccc1-737c-808f-4e7e9bda590c
+01a2c145-b459-7381-8e91-15c71202ec16
+01a2c145-ca86-758a-b14e-ecce99068c07
+01a2c145-d370-765e-a381-8de5e1fcf6ac
+01a2c145-cbe0-7144-8bd4-53f598d7d23d
+01a2c145-cb90-70a6-84af-2656722687de
+01a2c145-cdb2-7ade-8ab2-4bc1c64f843d
+01a2c145-c7b2-73fa-abd1-7ec76d49fd8c
+01a2c145-cf47-76e4-83e9-1b1a8e075e36
+01a2c145-cac7-7221-8ec4-51c79ff2fa4b
+01a2c145-d0d4-764c-bab9-067af898b6b8
+01a2c145-d26f-788b-97a8-2041e11ba1b0
+01a2c145-cecc-72fd-9eed-77433dc26ad5
+01a2c145-d4af-7250-8c88-99653261272b
+01a2c145-d045-78b1-96a6-1ef29a8764fb
+01a2c145-da2f-7a00-9c4e-e9c3d49e0672
+01a2c145-db74-7a9e-8d06-8cfcfdbeef92
+01a2c145-dd25-7162-801c-d185a4674453
+01a2c145-d9d5-7ba6-a7df-3551b178b0ed
+01a2c145-d9d7-7cce-810c-f673dfc54a4f
+01a2c145-ddab-7676-a938-ce1b330a33c5
+01a2c145-e0d6-7cd6-ac22-501c2e03844e
+test store_create::tests::parallel_creates_make_one_header ... ok
+01a2c145-dc3b-78a8-b05a-8f3a296ae3ed
+01a2c145-d01e-7960-9e0d-13a30f2bbc61
+01a2c145-d97d-7110-8f0c-0d53feff65c2
+01a2c145-dcae-7da8-9b13-1d18274d843d
+01a2c145-dfd3-7aa5-aa1a-2aac7f7dbdd8
+01a2c145-e0ac-7bb9-bc52-36effb8ef7be
+test scrub::tests::a_file_with_a_damaged_chunk_is_restored_by_rm_and_cp ... ok
+test scrub::tests::a_damaged_manifest_that_scrub_found_is_restored_with_no_read ... ok
+01a2c145-e2ca-7eb2-8e99-82ee1f28d0e7
+test store_host::tests::the_client_watch_sees_the_end_of_the_client ... ok
+01a2c145-e883-7ac2-b3bd-415a86a00bac
+01a2c145-e846-7f9c-9f3b-57c94f664d48
+01a2c145-e206-7d0e-9a31-4f2076175ad1
+01a2c145-e8ac-79a2-ad04-4334ec7a555f
+test store_host::tests::a_read_only_mount_alone_with_no_ctl_gets_a_note ... ok
+test scrub::tests::a_damaged_chunk_that_scrub_found_is_restored_with_no_read ... ok
+01a2c145-e73f-7778-83fc-01e09323970c
+01a2c145-e673-7638-b29b-ba9da6e2a3bc
+01a2c145-ed95-767e-8477-f7e4d1ea216c
+test store_host::tests::a_join_of_a_private_host_gives_no_more_mounts ... ok
+01a2c145-f197-7de2-8248-774b01921270
+01a2c145-ef8d-7029-a57e-7f629694403a
+01a2c145-f270-7ed2-b683-fbdf9ffe3e83
+01a2c145-f4aa-7ede-a0f1-585ceb4016c0
+01a2c145-f4d3-7b3f-8c70-b5d015ca32b3
+test scrub::tests::a_file_with_a_damaged_manifest_is_restored_by_rm_and_cp ... ok
+test store_host::tests::the_healthy_mounts_stop_at_once_and_a_busy_one_at_the_limit ... ok
+01a2c145-fcb3-732d-b22a-4b67dd96c5d6
+01a2c145-ea4f-7e6f-a21f-d9362ac03a5e
+01a2c146-00d1-730b-a768-86307bad66c5
+01a2c145-fb2a-76d4-ada0-76dd38db2d6f
+01a2c146-0297-7e25-bff7-5bd99514bb38
+01a2c145-e81e-7a13-9aa6-fe1b62ac26e7
+01a2c146-01bf-7533-8cc6-42d6b9342347
+test store_host::tests::a_second_writable_mount_of_a_root_names_its_mount_point ... ok
+test store_host::tests::a_bare_start_keeps_its_own_collector ... ok
+01a2c145-fd65-77f6-9ff3-b63278c87ec5
+01a2c146-1086-7b30-955e-c956cffcd413
+test spill_map::tests::spill_map_many_inserts_stay_in_the_budget has been running for over 60 seconds
+test store_host::tests::a_join_that_runs_keeps_the_host_after_its_first_root ... ok
+test store_host::tests::the_unmount_gets_the_time_left_to_its_deadline ... ok
+test store_host::tests::time_left_is_zero_after_the_deadline ... ok
+01a2c146-176d-7610-abd5-45805dfdf39a
+test store_host::tests::a_signal_stop_takes_no_join_and_ends_a_join_in_its_start ... ok
+01a2c146-0e11-72ec-91aa-25eedb69cb16
+test store_host::tests::a_bare_start_makes_a_private_host ... ok
+test store_spec::tests::a_default_build_cannot_open_an_s3_store ... ok
+test store_spec::tests::a_path_is_a_dir_and_an_s3_address_has_a_bucket_and_a_prefix ... ok
+test store_spec::tests::an_address_with_no_bucket_or_with_another_scheme_is_refused ... ok
+test store_spec::tests::an_endpoint_with_user_info_is_refused_without_its_text ... ok
+test store_spec::tests::check_stores_looks_at_every_store_before_any_work ... ok
+01a2c146-0e53-79b3-908f-c20a86041079
+test store_spec::tests::is_s3_looks_at_the_start_only ... ok
+test store_spec::tests::the_host_files_of_an_s3_store_are_in_the_local_dir ... ok
+01a2c146-218b-71bc-b0bf-f74c29e49023
+test store_spec::tests::the_store_lock_of_an_s3_store_is_a_file_in_the_home ... ok
+test store_spec::tests::two_stores_in_one_local_dir_share_no_host_file ... ok
+test tar::mount::tests::the_file_name_is_the_ref_name_else_the_id ... ok
+test tar::tree::tests::rdev_numbers_at_the_field_edges ... ok
+test store_host::tests::a_join_after_the_close_gets_the_ending_text ... ok
+test tests::an_engine_busy_error_is_busy_and_the_other_engine_kinds_are_not ... ok
+test unmount::tests::a_command_over_its_limit_is_killed_and_counts_as_failed ... ok
+test unmount::tests::a_command_with_a_time_limit_gives_its_output_or_none ... ok
+test unmount::tests::a_mount_daemon_is_selected_by_one_of_the_names_of_its_program ... ok
+test unmount::tests::a_command_that_closes_its_stdout_and_stalls_is_killed_at_the_limit ... ok
+test unmount::tests::a_mount_daemon_of_this_program_under_another_name_is_selected ... ok
+test unmount::tests::a_mount_point_with_a_space_chooses_only_its_own_server ... ok
+test unmount::tests::a_mount_point_with_a_space_finds_only_its_own_daemon ... ok
+test unmount::tests::a_store_with_no_mount_is_free ... ok
+test unmount::tests::fuse_t_servers_of_skips_pids_that_are_not_one_other_process ... umount: ok<tmp>: not currently mounted
+
+test unmount::tests::only_a_mount_lock_name_in_a_ctl_folder_counts ... ok
+test unmount::tests::a_path_that_is_not_mounted_is_refused ... ok
+test unmount::tests::only_the_mount_daemons_of_the_mount_point_are_selected ... ok
+test unmount::tests::only_the_server_of_the_mount_point_is_selected ... ok
+test unmount::tests::runs_tells_live_zombie_and_gone_from_the_kernel ... ok
+test store_host::tests::gc_runs_beside_two_read_only_mounts_alone ... ok
+test store_host::tests::a_join_of_a_branch_that_another_join_starts_is_refused ... ok
+umount: /nonexistent/path/that/cannot/be/a/mountpoint: not currently mounted
+test unmount::tests::test_run_unmount_nonexistent_path_returns_error ... ok
+umount: test unmount::tests::test_kill_processes_at_mountpoint_nonexistent_path_does_not_panic ... ok
+/nonexistent/path/that/cannot/be/mounted: not currently mounted
+01a2c146-2cb2-7bc6-882c-c0f3f6921784
+Unmount failed for /nonexistent/path/not_mounted
+test unmount::tests::test_run_unmount_returns_error_message_with_path ... umount: umount: /nonexistent/path/not_mounted: not currently mounted
+ok
+/nonexistent/not_a_mountpoint: not currently mounted
+test unmount::tests::test_try_force_unmount_nonexistent_path_returns_false ... ok
+test unmount::tests::the_argv_of_a_child_reads_back_with_a_spaced_last_argument ... ok
+test unmount::tests::test_run_unmount_with_nonexistent_store_cleans_nothing ... ok
+test unmount::tests::the_bounded_runner_takes_the_first_program_that_works ... ok
+test unmount::tests::the_failure_hint_names_a_command_of_this_platform ... ok
+test unmount::tests::the_forced_unmount_call_fails_with_no_time_or_no_mount ... ok
+test unmount::tests::test_kill_processes_at_mountpoint_temp_dir_does_not_panic ... ok
+test unmount::tests::the_lsof_parser_keeps_the_name_lines ... ok
+test unmount::tests::the_mount_points_of_mountinfo_are_decoded ... ok
+test unmount::tests::the_procargs2_parser_gives_argv_or_none ... ok
+test store_host::tests::a_single_session_server_answers_stats ... ok
+test unmount::tests::the_lock_of_a_mount_needs_its_content_and_a_regular_file ... ok
+test unmount::tests::the_wait_ends_when_the_process_exits ... ok
+test unmount::tests::the_lock_of_a_mount_is_found_by_its_mount_point ... ok
+test unmount::tests::the_lock_of_a_mount_is_found_in_the_open_files_of_its_daemon ... ok
+test unmount::tests::the_wait_ends_when_the_store_and_server_locks_are_free ... ok
+test store_host::tests::a_signal_after_the_first_root_ended_stops_the_others ... ok
+01a2c146-3165-7fe5-9cc9-013f8b91d6ac
+01a2c146-3938-7229-bf99-31064a514b89
+test unmount::tests::the_wait_for_one_mount_of_a_store_process_ends_with_its_lock ... ok
+test unmount::tests::with_a_store_the_recorded_pid_is_a_daemon_to_wait_for ... ok
+01a2c146-389b-76ef-b331-cc32cc69e1e7
+test unmount::tests::without_a_store_the_wait_is_for_the_one_mount ... ok
+01a2c146-3f7c-71ff-8cbf-19ec40b972f7
+01a2c146-42f8-768d-b70e-c7ac5df26c89
+01a2c146-41f9-7f43-9d1a-949906cda5c4
+01a2c146-42e3-7ee0-ab50-3ecd2b5cfaad
+01a2c146-48b5-70a5-95dc-d4b6d2330005
+test header::tests::two_parallel_creates_of_a_new_store_agree ... ok
+01a2c146-3f4c-761b-a3db-f905587944de
+01a2c146-49f5-785f-9176-959db7bedd22
+01a2c146-4ce0-787f-a673-a1caaf87612f
+test store_host::tests::a_busy_joined_mount_is_stopped_after_the_limit ... ok
+01a2c146-4bed-7a5b-9786-95726e172874
+01a2c146-4b37-72e6-957c-afab161b17ea
+01a2c146-4ebd-72bd-8f03-e9906f5b0a9e
+01a2c146-5035-711b-b5d9-60a4a73b07a3
+test store_host::tests::a_tag_root_beside_a_writable_root_keeps_its_files_through_gc ... ok
+test store_host::tests::gc_runs_with_a_read_only_mount_first_then_a_writable_root ... ok
+01a2c146-5311-7d9a-bcf3-e199e59545b3
+01a2c146-56b2-7227-b62a-3c493a1c1c09
+01a2c146-5114-7a11-a051-06faa6db2764
+01a2c146-55cf-7440-922f-771e861ab5e5
+01a2c146-5507-75d6-ac15-c3f613bdeb54
+01a2c146-575d-7c3f-ae0f-67b425bbee2f
+test store_host::tests::a_request_of_an_ending_root_gets_ending_and_the_other_root_is_served ... ok
+01a2c146-5a36-7648-81f7-190ffa6ea00c
+01a2c146-5a9b-77fb-9975-d054bf098d86
+test store_host::tests::a_stats_request_reads_the_live_counters_of_every_root ... ok
+test store_host::tests::a_commit_with_no_ref_is_refused_while_several_roots_are_mounted has been running for over 60 seconds
+test store_host::tests::a_new_branch_is_a_ref_at_once ... ok
+01a2c146-5e81-7e45-80d6-394d290d6d60
+01a2c146-5f39-7c0e-9e08-df46a703b623
+01a2c146-6036-7801-8447-f437c19e519c
+01a2c146-5fce-7fb1-9d9b-7e424155c543
+01a2c146-6323-7674-af5f-5c0c986dcd45
+01a2c146-5d06-7f41-91f4-79cd018150ff
+01a2c146-63f2-7760-878d-ac28d0971914
+test store_host::tests::commit_of_a_does_not_stop_b ... ok
+01a2c146-65a4-7f79-8e7e-edb727f8d45f
+01a2c146-681d-7bd6-a1f6-e37e1e9c728c
+test store_host::tests::the_counters_of_a_host_with_no_root_are_none ... ok
+test store_host::tests::gc_runs_while_two_roots_are_mounted ... ok
+test store_host::tests::the_collector_stops_with_the_last_writable_root ... ok
+01a2c146-6b6b-7cec-9c81-eb31ac5ad862
+01a2c146-6a1f-77b3-978a-bffa29b1c8f2
+01a2c146-6eba-7685-8a46-44dd786c68e6
+test store_host::tests::a_commit_with_no_ref_is_refused_while_several_roots_are_mounted ... ok
+test store_host::tests::one_collector_per_store_process ... ok
+test store_host::tests::the_host_ends_after_its_last_root ... ok
+test store_host::tests::the_collector_runs_on_when_the_first_root_ends ... ok
+test store_host::tests::the_host_refuses_a_bad_mount_point_and_a_65th_root ... ok
+test store_host::tests::read_only_roots_run_beside_two_writable_roots ... ok
+test store_host::tests::gc_beside_two_roots_frees_nothing_they_use has been running for over 60 seconds
+test store_host::tests::the_gate_of_a_is_not_the_gate_of_b ... ok
+test store_host::tests::the_timer_runs_rounds_with_two_roots ... ok
+test store_host::tests::writes_go_on_while_a_round_runs ... ok
+test store_host::tests::two_roots_in_one_host_keep_their_own_files ... ok
+test store_host::tests::gc_beside_two_roots_frees_nothing_they_use ... ok
+01a2c146-9448-732e-bf7a-e1fec74e9039
+01a2c146-95fb-7d6c-b68c-0fb9f735b988
+01a2c146-9719-71a8-a825-2a58c4cfd637
+01a2c146-9a1c-7614-a67f-c0660431cbe1
+01a2c146-9a23-7179-be6f-88abb42e81b5
+01a2c146-9a2b-7333-bdbc-31c2d3b278f3
+test store_host::tests::stored_once ... ok
+test mount::tests::replay_keeps_its_lease ... ok
+test mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it ... ok
+test spill_map::tests::spill_map_many_inserts_stay_in_the_budget ... ok
+
+test result: ok. 947 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 235.53s
+
+exit=0
+# suite: -p slicefs-cli --lib
+   Compiling slicefs-cli v2.9.2 (<repo>/crates/slicefs-cli)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 5.85s
+     Running unittests src/lib.rs (target/debug/deps/slicefs_cli-c6dfac4678a7beb1)
+
+running 97 tests
+test cli::tests::test_json_flag_after_subcommand ... ok
+test cli::tests::report_help_says_what_is_never_printed ... ok
+test cli::tests::test_mount_extra_options ... ok
+test cli::tests::gc_help_lists_each_exit_status ... ok
+test cli::tests::test_json_flag_global ... ok
+test cli::tests::dirty_size_defaults_are_the_constants ... ok
+test cli::tests::rehash_parses_to_and_dry_run ... ok
+test cli::tests::test_report_subcommand ... ok
+test cli::tests::rehash_refuses_an_unknown_hash ... ok
+test cli::tests::test_mount_basic ... ok
+test cli::tests::meta_cache_size_default_is_64_mib ... ok
+test cli::tests::test_mount_root_parse ... ok
+test cli::tests::chunk_profile_help_states_the_large_chunk_rule ... ok
+test cli::tests::test_no_json_flag_default ... ok
+test cli::tests::test_import_parse ... ok
+test cli::tests::meta_cache_size_option_parses ... ok
+test cli::tests::busy_exit_help_is_on_each_command_that_can_be_busy ... ok
+test cli::tests::test_hash_flag ... ok
+test cli::tests::test_import_needs_a_name ... ok
+test cli::tests::test_root_create_parse ... ok
+test cli::tests::test_seed ... ok
+test cli::tests::dirty_size_options_parse ... ok
+test cli::tests::test_root_list_parse ... ok
+test cli::tests::test_seed_tar_view ... ok
+test cli::tests::test_unmount ... ok
+test cli::tests::test_root_clone_parse ... ok
+test cli::tests::test_stats_subcommand ... ok
+test cli::tests::test_mount_commit_temp_parse ... ok
+test cli::tests::test_scrub_subcommand ... ok
+test cli::tests::test_seed_name_and_dedup_from ... ok
+test cli::tests::a_small_budget_alone_gives_a_limit_of_the_budget ... ok
+test cli::tests::test_mount_refuses_an_unknown_wal_strategy ... ok
+test cli::tests::workers_above_eight_is_accepted ... ok
+test cmd::mount::tests::exit_code_of_a_busy_mount_end_is_75 ... ok
+test cli::tests::workers_above_the_limit_is_refused ... ok
+test cli::tests::test_unmount_with_store ... ok
+test cli::tests::workers_flag_parses ... ok
+test cli::tests::test_seed_needs_a_name_and_takes_no_store_settings ... ok
+test cli::tests::test_root_log_parse ... ok
+test cli::tests::test_snapshot_command_and_mount_flags_are_rejected ... ok
+test cli::tests::test_root_delete_parse ... ok
+test cli::tests::workers_zero_is_refused ... ok
+test cli::tests::test_mount_tar_parse ... ok
+test cli::tests::workers_absent_is_none ... ok
+test cli::tests::test_seed_jobs ... ok
+test cli::tests::test_root_commit_parse ... ok
+test cli::tests::dirty_time_options_parse ... ok
+test cli::tests::test_root_tar_parse ... ok
+test cli::tests::test_boundary_salt_flag ... ok
+test cli::tests::test_root_set_and_unset_parse ... ok
+test cli::tests::meta_cache_size_bad_values_are_usage_errors ... ok
+test cli::tests::test_pin_subcommands_parse ... ok
+test cmd::offline::tests::exit_code_of_a_busy_seed_close_is_75 ... ok
+test cmd::offline::tests::gc_exit_code_index_step_wins_over_busy ... ok
+test cmd::mount::tests::another_command_does_not_change ... ok
+test cmd::offline::tests::gc_exit_code_tells_the_index_step_from_other_errors ... ok
+test cmd::tests::exit_code_finds_busy_deep_in_a_chain ... ok
+test cmd::mount::tests::the_mount_command_records_its_pid ... ok
+test cmd::tests::every_fail_site_passes_exit_code ... ok
+test cmd::tests::exit_code_of_a_stop_is_not_75 ... ok
+test cmd::mount::tests::the_options_of_one_root_are_not_whole_store_values ... ok
+test cmd::mount::tests::the_keys_replace_the_defaults_and_the_limit_follows_the_budget ... ok
+test cmd::tests::exit_code_of_meta_error_busy_is_75 ... ok
+test cmd::tests::exit_code_of_other_errors_is_the_default ... ok
+test cmd::mount::tests::no_key_keeps_the_values_of_clap ... ok
+test cmd::mount::tests::follow_interval_applies_only_to_a_read_only_mount ... ok
+test cmd::mount::tests::test_panic_create_goes_into_the_hidden_field ... ok
+test cmd::mount::tests::the_temp_and_read_only_flags_go_into_their_fields ... ok
+test cmd::mount::tests::each_flag_goes_into_its_field ... ok
+test config_file::tests::a_bad_value_in_a_variable_names_the_variable ... ok
+test cli::tests::test_store_create_flags ... ok
+test config_file::tests::a_variable_that_is_not_text_is_an_error_only_for_a_key ... ok
+test cli::tests::test_chunk_profile_flag ... ok
+test cli::tests::rehash_parses_a_chunk_profile_in_kib ... ok
+test config_file::tests::other_variables_are_not_read ... ok
+test config_file::tests::a_missing_file_is_an_error_that_names_it ... ok
+test config_file::tests::a_flag_overrides_the_variable_and_the_file ... ok
+test config_file::tests::an_empty_variable_is_no_value ... ok
+test config_file::tests::a_default_of_clap_does_not_override_the_file ... ok
+test config_file::tests::a_global_flag_after_the_subcommand_wins ... ok
+test config_file::tests::an_endpoint_with_user_info_in_the_file_is_refused_without_the_url ... ok
+test config_file::tests::a_syntax_error_does_not_repeat_the_line ... ok
+test config_file::tests::the_key_table_matches_the_names_and_the_flags ... ok
+test config_file::tests::a_variable_overrides_the_file ... ok
+test config_file::tests::follow_interval_in_the_file_is_no_error_on_a_writable_mount ... ok
+test config_file::tests::a_bad_value_in_the_file_names_the_key ... ok
+test config_file::tests::the_file_sets_each_kind_of_value ... ok
+test config_file::tests::the_file_sets_a_key ... ok
+test config_file::tests::the_key_pools_takes_true_and_false ... ok
+test cmd::mount::tests::a_whole_store_value_is_given_by_a_flag_a_variable_or_a_key_of_the_file ... ok
+test config_file::tests::an_unknown_key_is_an_error_that_names_it ... ok
+test config_file::tests::the_report_load_leaves_a_bad_source_out_and_keeps_the_rest ... ok
+test config_file::tests::the_run_folder_has_a_key_and_a_default ... ok
+test config_file::tests::the_unmount_limit_key_takes_whole_seconds ... ok
+test config_file::tests::the_stall_limit_key_comes_from_a_flag_a_variable_or_the_file ... ok
+test config_file::tests::a_key_and_its_flag_use_the_same_parser ... ok
+01a2c146-d373-77e1-b5fb-1fe4e79fdfcc
+01a2c146-d89e-7bc1-8898-1bbd6908ce5d
+01a2c146-ddd7-76ab-ba20-9e8d7139721b
+test cmd::offline::tests::gc_exit_code_of_a_busy_gc_round_is_75_and_3_after_a_failed_index_step ... ok
+
+test result: ok. 97 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.14s
+
+exit=0
+# suite: -p slicefs-cli --test collector_wiring_tests --test collector_tests --test gc_cli_tests --test gc_clock_tests --test cli_error_tests --test help_tests
+error: no test target named `help_tests` in `slicefs-cli` package
+help: available test targets:
+    alloc_tune_tests
+    boundary_salt_tests
+    busy_exit_codes
+    chunk_profile_tests
+    cli_error_tests
+    collector_service_tests
+    collector_tests
+    collector_wiring_tests
+    commit_object_tests
+    config_file_tests
+    count_free_tests
+    coverage_boost_tests
+    crash_inproc
+    crash_recovery_tests
+    ctl_spool_tests
+    dir_link_tests
+    dirty_budget_tests
+    e2e_filesystem_tests
+    engine_layout_tests
+    fixed_commit_mount_tests
+    flusher_tests
+    follow_tests
+    fsync_tests
+    fuse_mount_tests
+    gc_cli_tests
+    gc_clock_tests
+    hash_change_tests
+    integration_tests
+    lease_tests
+    local_dir_tests
+    lock_free_io
+    lock_stats_report
+    lock_wait_rows
+    memory_bound_tests
+    mount_clock_tests
+    mount_lifecycle_tests
+    mount_options_tests
+    mount_roots_tests
+    multi_handle_posix
+    no_take_out
+    patient_waits
+    pin_expiry_tests
+    pool_panic_tests
+    pool_tests
+    posix_compliance_tests
+    race_closed_size_tests
+    raw_names_mount_tests
+    raw_objects_tests
+    read_buffers_tests
+    read_slot_tests
+    rebase_step_tests
+    rehash_tests
+    rename_ancestor_tests
+    replay_memory_tests
+    reply_after_locks
+    report_tests
+    root_commands_tests
+    root_commit_tests
+    s3_front_tests
+    scrub_report_tests
+    seed_dedup_tests
+    seed_existing_tests
+    seed_facts_tests
+    seed_parallel_tests
+    seed_repeat_tests
+    seed_snapshot_tests
+    signal_tests
+    sigterm_mount_tests
+    small_file_bench
+    statfs_tests
+    store_busy_tests
+    store_create_tests
+    store_header_tests
+    store_spec_tests
+    streaming_tests
+    stress_harness
+    tar_import_tests
+    tar_view_mount_tests
+    tar_view_tests
+    temp_branch_tests
+    upload_slot_waits
+    v3_store_tests
+    wal_durability_tests
+    wal_strategy_tests
+    write_log_replay_tests
+    write_path_tests
+exit=101
+SUITES runs=3 failed=1
