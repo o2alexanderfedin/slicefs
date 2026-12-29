@@ -615,13 +615,9 @@ Options:
           Print help (see a summary with '-h')
 
 Exit status:
-  0    the command worked
-  1    the command failed
+  0    the store was made, or a store with the same settings is there
+  1    the command failed or was refused
   2    the command line is wrong
-  75   the store is busy: no pack upload ended for the time of the
-       stall limit. Nothing is lost; run the command again later. A
-       mount that exits 75 keeps its write log, and the next mount
-       replays it
 ```
 
 ## slicefs seed
