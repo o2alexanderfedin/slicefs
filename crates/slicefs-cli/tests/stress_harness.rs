@@ -1430,6 +1430,8 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
     let mut commit = CommitHists::new();
     let mut dirty_total = 0;
     let mut virtual_time = None;
+    // The commit loop has ended (set by the commit thread before its track ends).
+    let loop_done = AtomicBool::new(false);
     std::thread::scope(|s| {
         // The strict-gate rule (D-16): on the commit and worker threads, a
         // cell or stripe taken outside a gate hold panics in a debug build.
@@ -1441,6 +1443,9 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
             drop(tracked_tx);
             let syncs = storage::syncs_on_this_thread();
             let r = ctx.commit_loop(&stop);
+            // With the track still held (see the clock driver of the final
+            // stage below).
+            loop_done.store(true, Ordering::SeqCst);
             ctx.syncs.fetch_add(storage::syncs_on_this_thread() - syncs, Ordering::SeqCst);
             r
         });
@@ -1479,10 +1484,19 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
             // SC6 / D-21: the workers have ended, so no op moves the manual
             // clock now. A wait of the last commit on a busy store (an upload
             // wait of its sync, a pause of its busy retry) needs the clock:
-            // move it until the commit thread ends. The bound is above the
-            // stall limit of the retry plus its last try. `virtual_time` was
-            // read before.
-            m.advance_until(FINAL_STEP, 3 * ctx.fs.stall_limit(), || committer.is_finished());
+            // move it until the commit loop has ended. The end is the flag
+            // that the loop sets while it still has its track, not the end of
+            // the thread: after the track ends, nothing holds the clock, and
+            // the steps would reach the bound in the real time that the
+            // thread takes to exit (seen under load). A commit thread that
+            // panicked sets no flag, but it is finished. The bound is above
+            // the stall limit of the retry plus its last try. `virtual_time`
+            // was read before.
+            let (start, bound) = (m.now(), 3 * ctx.fs.stall_limit());
+            while !loop_done.load(Ordering::SeqCst) && !committer.is_finished() {
+                assert!(m.now() - start < bound, "seed={}: the last commit did not end in {bound:?} of the clock: {}; {}", cfg.seed, ctx.progress.describe(), m.describe());
+                m.advance(FINAL_STEP);
+            }
         }
         let (ch, cm) = committer.join().expect("commit thread panicked");
         if let Some(hook) = rig.after_final.take() {
