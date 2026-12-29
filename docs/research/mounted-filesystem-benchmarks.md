@@ -1,7 +1,7 @@
 # Mounted filesystem workload qualification
 
 Status: six independent balanced local mounted FUSE rounds completed;
-further competitor/environment qualification remains pending. The existing [artifact retention and delivery report](real-workload-benchmarks.md)
+the [S3QL 6.3.1 local double-order diagnostic](mounted-s3ql-benchmark.md) also passed; further competitor/environment qualification remains pending. The existing [artifact retention and delivery report](real-workload-benchmarks.md)
 is supplemental. Do not use tar, restic, or a full materialization operation as
 the comparator for live filesystem access.
 
