@@ -4,18 +4,18 @@ milestone: v2.10
 milestone_name: Writes do not fail under load
 current_phase: 71
 current_phase_name: "Release, replay and commit on a busy store (#422)"
-status: phase-complete
-stopped_at: "Phase 71 complete (71-18: a later wait after a give-up ends at once, final gates)"
-last_updated: "2026-12-30T01:16:51.532Z"
-last_activity: 2026-12-30
-last_activity_desc: Phase 71 complete (71-18 after 71-16 and the 71-17 seed flake fix: a later wait on a store with no progress since a give-up ends at once)
-state_head: b7ca69a71a3fe102a905a92e458dfd915aae2613
+status: planning
+stopped_at: Completed 72-01-PLAN.md
+last_updated: "2026-12-29T23:59:24.062Z"
+last_activity: 2026-12-26
+last_activity_desc: Phase 70 complete, transitioned to Phase 71
+state_head: 0f7d7264ad406a05e9364251541211c113ed48b7
 progress:
   total_phases: 7
-  completed_phases: 5
-  total_plans: 39
-  completed_plans: 39
-  percent: 71
+  completed_phases: 1
+  total_plans: 30
+  completed_plans: 23
+  percent: 14
 ---
 
 # Project State
@@ -158,6 +158,7 @@ Last activity: 2026-12-30 — 71-18: the give-up state of a store (engine), OwnS
 | Phase 70 P06 | 75min | 3 tasks | 11 files |
 | Phase 70 P07 | 85min | 4 tasks | 12 files |
 | Phase 71 P16 | 3h20m | 8 tasks | 16 files |
+| Phase 72 P01 | 50min | 3 tasks | 13 files |
 
 ## Accumulated Context
 
@@ -360,6 +361,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 71]: 71-18: after a wait gives up at its stall limit, a later wait on the same store ends busy at once until a pack write returns (engine rule; the mark lives in the own part of StopFlag, Store keeps its fields)
 - [Phase 71]: 71-18: the final commit at the unmount keeps its own stall limit (storage_engine::OwnStall): with no write log it is the last chance to keep the changes (owner question)
 - [Phase 71]: 71-18: a pack write that returned is progress before its end is counted (the activity count; the gap of #851)
+- [Phase 72]: 72-01: StepPolicy (Off, After(K), default 3) injected by set_step_policy; Tries per call; locked in-order stream step is final (Ok(false) = EIO with note, never a loop); D-02 part (b) passed
 
 ### Pending Todos
 
@@ -454,8 +456,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-29T22:27:03.578Z
-Stopped at: Phase 71 complete (71-18: a later wait after a give-up ends at once, final gates)
+Last session: 2026-12-29T23:59:23.131Z
+Stopped at: Completed 72-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

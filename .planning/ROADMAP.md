@@ -459,11 +459,11 @@ Plans:
   2. After K dropped steps (default 3, key `write.step_fallback` in `Config` with `off` or a number, injected through `App`) the step runs with the cell locked; `off` keeps the old behavior (STEP-01).
   3. `slicefs stats` shows the dropped steps and the fallbacks, and a test sees both counters go up (STEP-02).
   4. A reader of another file is not blocked while file A falls back; a writer plus an fsync loop on one file gives no EIO; the rank checker and the stress harness (`drop_every`) show no deadlock (STEP-03).
-**Plans**: 8 plans
+**Plans**: 1/8 plans executed
 
 Plans:
 **Wave 1**
-- [ ] 72-01-PLAN.md — tracer: `StepPolicy` (`Off`, `After`), `Tries`, the two counters, the locked in-order stream step of `write_in_cell` (red first); D-02 spike part (b)
+- [x] 72-01-PLAN.md — tracer: `StepPolicy` (`Off`, `After`), `Tries`, the two counters, the locked in-order stream step of `write_in_cell` (red first); D-02 spike part (b)
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 72-02-PLAN.md — `write.step_fallback` in `Config` -> `App` (`AppBuilder::step_policy`) -> the mount and recovery file systems; D-02 spike part (a) on a slow mount
