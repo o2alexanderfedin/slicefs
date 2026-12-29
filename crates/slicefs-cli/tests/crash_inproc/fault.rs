@@ -121,6 +121,9 @@ pub struct HostFault {
     held_by: Mutex<Vec<String>>,
     /// The count of held writes that may go on (`let_one`).
     let_go: AtomicUsize,
+    /// The count of the pack writes that started (each call of `write` and
+    /// `write_shared`).
+    started: AtomicU64,
     /// The count of the pack writes that returned (ok or error): the engine
     /// counts one store progress for each such end of an upload.
     ended: AtomicU64,
@@ -153,6 +156,7 @@ impl HostFault {
             held: AtomicUsize::new(0),
             held_by: Mutex::new(Vec::new()),
             let_go: AtomicUsize::new(0),
+            started: AtomicU64::new(0),
             ended: AtomicU64::new(0),
             armed: AtomicBool::new(true),
         })
@@ -192,6 +196,17 @@ impl HostFault {
     /// The thread names of the held pack writes.
     pub fn held_threads(&self) -> Vec<String> {
         self.held_by.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// True when each pack write of host A that started is in the hold (a
+    /// clock sleep) or returned, and the engine counted each end
+    /// (`progress` is its store progress). Then no write runs off the
+    /// clock, and a move of the clock cannot pass an end of an upload that
+    /// the engine has not counted yet (#851).
+    pub fn writes_settled(&self, progress: u64) -> bool {
+        let ended = self.ended.load(Ordering::SeqCst);
+        let started = self.started.load(Ordering::SeqCst);
+        started - ended == self.held() as u64 && progress == ended
     }
 
     /// From now, the calls of the class of a `StopAt::Visit` stop do not
@@ -386,12 +401,14 @@ impl SharedPacks for FaultPacks {
     }
 
     fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
+        self.fault.started.fetch_add(1, Ordering::SeqCst);
         let r = self.fault.before_pack_write("packs.write").and_then(|()| self.inner.write(name, data));
         self.fault.ended.fetch_add(1, Ordering::SeqCst);
         r
     }
 
     fn write_shared(&self, name: PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
+        self.fault.started.fetch_add(1, Ordering::SeqCst);
         let r = self.fault.before_pack_write("packs.write_shared").and_then(|()| self.inner.write_shared(name, data));
         self.fault.ended.fetch_add(1, Ordering::SeqCst);
         r

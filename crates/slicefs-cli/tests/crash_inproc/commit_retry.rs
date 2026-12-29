@@ -203,6 +203,28 @@ fn advance_while_not(clock: &ManualClock, step: Duration, limit: Duration, cond:
     true
 }
 
+/// After the end of the hold: `advance(LOOK)` until no write is in the hold,
+/// and after each step wait in real time until each pack write is in the
+/// hold or ended and counted (`HostFault::writes_settled`), or the stop
+/// fired. False when a
+/// write does not settle in `EVENT` or the hold does not empty in `FIRST_TRY`.
+fn free_held_writes(clock: &ManualClock, fs: &SliceFsFilesystem, fault: &HostFault) -> bool {
+    let start = clock.now();
+    loop {
+        // A stop in the second try ends the free: each later call halts.
+        if !until(|| fault.label().is_some() || fault.writes_settled(fs.content().progress())) {
+            return false;
+        }
+        if fault.label().is_some() || fault.held() == 0 {
+            return true;
+        }
+        if clock.now() - start >= FIRST_TRY {
+            return false;
+        }
+        clock.advance(LOOK);
+    }
+}
+
 /// The two helper threads that hold the upload slots of host A.
 struct Helpers {
     stop: Arc<AtomicBool>,
@@ -352,7 +374,7 @@ fn make_busy(s: &Hooked, fs: &Arc<SliceFsFilesystem>, clock: &ManualClock, fault
     // returned, off the clock (#851). First each earlier end (the pack of
     // the pre-gate sync) is counted, so the count below is of the one write
     // that `let_one` lets go.
-    let counted = || fs.content().progress() == fault.ended_writes();
+    let counted = || fault.writes_settled(fs.content().progress());
     if !until(counted) {
         s.rig_fault(format!("the store progress {} is not the count of ended pack writes {}", fs.content().progress(), fault.ended_writes()));
         return;
@@ -614,6 +636,15 @@ pub fn round(seed: u64, stop: Option<(Class, u64)>) -> RetrySeen {
         helpers.stop();
     }
     fault.hold_packs(false);
+    // The held writes wake at their next clock poll and then write off the
+    // clock. Move the clock in small steps, and after each step wait (clock
+    // still) until each write that left the hold ended and the engine
+    // counted it (#851): else the clock can pass the stall limit of the
+    // pre-gate sync of the second try before the end is counted (seen once
+    // on Linux: the retry gave up with no second cut).
+    if !free_held_writes(&clock, &a.fs, &fault) {
+        hooked.rig_fault(format!("the held writes did not end after the hold (held {:?})", fault.held_threads()));
+    }
     // The second try: until the stop fired, or the commit ended.
     advance_while_not(&clock, POLL, LIMIT, || fault.label().is_some() || done());
     if stop.is_none() && fault.label().is_none() {
