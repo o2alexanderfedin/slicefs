@@ -1,70 +1,70 @@
-# HEAD eedd17225405912f0283029b846931f930a962d4
+# HEAD 1fd87b834ab0383a7494e643af3bd06f02b98a75
 # Plan 71-15 gate. <repo> = the phase worktree. Each cargo command runs under timeout 590, one at a time.
 
 ## step 0: up to date
-origin/develop=dd8aba519297d4c117e53806ce9a6281cb1a3eb1
+origin/develop=6bec6f9e3c179d8032c5819f47e243d6d12ebb86
 $ git merge-base --is-ancestor origin/develop HEAD
-exit=1
+exit=0
 $ git merge-base --is-ancestor 28afd524d3b74b07e26da1fcecd9552ff013ed2d HEAD
 exit=0
 
 ## step 0b: the D-28 regression tests
 D28 ok: -p chunk-store --lib engine::tests::a_front_that_keeps_its_lease_does_not_give_it_back_at_the_drop -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 92 filtered out; finished in 0.00s
-D28 ok: -p metadata --lib store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 183 filtered out; finished in 1.43s
-D28 ok: -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_makes_no_final_commit -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.43s
-D28 ok: -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.38s
-D28 ok: -p slicefs-cli --test store_busy_tests a_busy_truncate_in_a_replay_fails_the_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.28s
-D28 ok: -p slicefs-cli --test store_busy_tests a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.21s
-D28 ok: -p slicefs-cli --test store_busy_tests a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.23s
-D28 ok: -p slicefs-cli --test store_busy_tests a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.58s
-D28 ok: -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.41s
-D28 ok: -p slicefs-cli --test store_busy_tests a_busy_destroy_syncs_the_write_log_before_the_finalize_waits -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.37s
-D28 ok: -p slicefs-cli --test store_busy_tests a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.04s
-D28 ok: -p slicefs-cli --test temp_branch_tests a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.90s
-D28 ok: -p slicefs-cli --test temp_branch_tests a_start_whose_replay_fails_keeps_the_lease -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.58s
-D28 ok: -p slicefs-cli --test temp_branch_tests a_start_whose_commit_after_the_replay_fails_keeps_the_lease -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.44s
-D28 ok: -p slicefs --lib filesystem::tests::a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 3.16s
-D28 ok: -p slicefs --lib filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.91s
-D28 ok: -p slicefs --lib filesystem::tests::a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.66s
-D28 ok: -p slicefs --lib filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 1.04s
-D28 ok: -p slicefs --lib filesystem::tests::the_destroy_work_syncs_the_write_log_before_the_first_finalize -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.35s
-D28 ok: -p slicefs --lib filesystem::tests::with_no_write_log_a_failed_finalize_at_destroy_commits_the_rest_and_names_the_file -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.54s
-D28 ok: -p slicefs --lib mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.64s
-D28 ok: -p slicefs --lib mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.24s
+D28 ok: -p metadata --lib store::tests::sync_for_replay_says_when_the_log_can_give_the_requests_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 183 filtered out; finished in 1.55s
+D28 ok: -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_makes_no_final_commit -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.35s
+D28 ok: -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.33s
+D28 ok: -p slicefs-cli --test store_busy_tests a_busy_truncate_in_a_replay_fails_the_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.26s
+D28 ok: -p slicefs-cli --test store_busy_tests a_store_read_error_of_the_inode_does_not_drop_a_truncate_in_a_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.24s
+D28 ok: -p slicefs-cli --test store_busy_tests a_store_read_error_of_the_inode_does_not_drop_a_write_in_a_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.16s
+D28 ok: -p slicefs-cli --test store_busy_tests a_store_read_error_of_the_inode_does_not_drop_a_change_in_a_replay -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.48s
+D28 ok: -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.36s
+D28 ok: -p slicefs-cli --test store_busy_tests a_busy_destroy_syncs_the_write_log_before_the_finalize_waits -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.32s
+D28 ok: -p slicefs-cli --test store_busy_tests a_second_shutdown_that_leaves_no_usable_log_gives_the_lease_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.03s
+D28 ok: -p slicefs-cli --test temp_branch_tests a_failed_final_commit_with_a_write_log_keeps_the_lease_and_the_next_mount_replays -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.99s
+D28 ok: -p slicefs-cli --test temp_branch_tests a_start_whose_replay_fails_keeps_the_lease -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.55s
+D28 ok: -p slicefs-cli --test temp_branch_tests a_start_whose_commit_after_the_replay_fails_keeps_the_lease -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 1.47s
+D28 ok: -p slicefs --lib filesystem::tests::a_destroy_that_leaves_the_write_log_keeps_the_lease_of_the_branch -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 3.28s
+D28 ok: -p slicefs --lib filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 1.03s
+D28 ok: -p slicefs --lib filesystem::tests::a_second_destroy_that_leaves_no_usable_log_gives_the_lease_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.73s
+D28 ok: -p slicefs --lib filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 1.97s
+D28 ok: -p slicefs --lib filesystem::tests::the_destroy_work_syncs_the_write_log_before_the_first_finalize -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.50s
+D28 ok: -p slicefs --lib filesystem::tests::with_no_write_log_a_failed_finalize_at_destroy_commits_the_rest_and_names_the_file -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.57s
+D28 ok: -p slicefs --lib mount::tests::a_busy_truncate_in_a_replay_keeps_the_log_and_the_next_start_reads_the_new_content -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.69s
+D28 ok: -p slicefs --lib mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.25s
 D28 ok: -p slicefs --lib mount::tests::a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.58s
-D28 ok: -p slicefs --lib mount::tests::a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.38s
-D28 ok: -p slicefs --lib mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 2.27s
-D28 ok: -p slicefs --lib mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.75s
-D28 ok: -p slicefs --lib mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.75s
-D28 ok: -p slicefs --lib mount::tests::after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.60s
-D28 ok: -p slicefs --lib mount::tests::after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.35s
-D28 ok: -p slicefs --lib oplog::tests::a_setattr_whose_inode_read_fails_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.65s
-D28 ok: -p slicefs --lib oplog::tests::a_truncate_that_does_not_apply_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.26s
-D28 ok: -p slicefs --lib oplog::tests::a_truncate_whose_inode_read_fails_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.22s
-D28 ok: -p slicefs --lib oplog::tests::a_write_whose_inode_read_fails_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.22s
+D28 ok: -p slicefs --lib mount::tests::a_start_whose_commit_after_the_replay_fails_keeps_the_lease_and_a_later_start_replays -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.41s
+D28 ok: -p slicefs --lib mount::tests::a_store_read_error_in_a_replayed_change_keeps_the_log_and_a_later_start_sees_it -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 2.43s
+D28 ok: -p slicefs --lib mount::tests::a_store_read_error_in_a_replayed_truncate_keeps_the_log_and_a_later_start_reads_the_new_content -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.85s
+D28 ok: -p slicefs --lib mount::tests::a_store_read_error_in_a_replayed_write_keeps_the_log_and_a_later_start_reads_the_bytes -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.87s
+D28 ok: -p slicefs --lib mount::tests::after_an_unmount_that_left_a_write_log_a_writer_with_another_journal_waits_for_the_lease -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.63s
+D28 ok: -p slicefs --lib mount::tests::after_an_unmount_that_left_a_write_log_the_next_mount_here_takes_the_branch_at_once_and_replays -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.39s
+D28 ok: -p slicefs --lib oplog::tests::a_setattr_whose_inode_read_fails_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.66s
+D28 ok: -p slicefs --lib oplog::tests::a_truncate_that_does_not_apply_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.23s
+D28 ok: -p slicefs --lib oplog::tests::a_truncate_whose_inode_read_fails_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.23s
+D28 ok: -p slicefs --lib oplog::tests::a_write_whose_inode_read_fails_is_an_error -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.24s
 D28 ok: -p slicefs --lib patient_wait_tests::e2e_a_busy_destroy_syncs_a_buffered_write_log_before_the_finalize_waits -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.09s
-D28 ok: -p slicefs --lib patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.09s
-D28 ok: -p slicefs --lib patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.10s
-D28 ok: -p slicefs --lib patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.12s
-D28 ok: -p slicefs --lib patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.12s
-D28 ok: -p slicefs --lib patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.17s
+D28 ok: -p slicefs --lib patient_wait_tests::e2e_a_busy_destroy_writes_out_a_buffered_write_log -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.10s
+D28 ok: -p slicefs --lib patient_wait_tests::e2e_a_busy_finalize_at_destroy_keeps_the_write_log_and_the_next_mount_reads_back -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.11s
+D28 ok: -p slicefs --lib patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.09s
+D28 ok: -p slicefs --lib patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.20s
+D28 ok: -p slicefs --lib patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file -- --exact | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.10s
 D28 tests=39 failed=0
 
 ## step 2a: clippy (scripts/safety/clippy.sh, toolchain 1.100.0, -D warnings, the reason rule)
 $ scripts/safety/clippy.sh
-help: consider removing the workspace dependency `bincode`
-warning: unused workspace dependency `criterion`
-33 | criterion  = { version = "0.5", features = ["html_reports"] }
-help: consider removing the workspace dependency `criterion`
-warning: unused workspace dependency `redb`
-40 | redb       = "3.1"
-help: consider removing the workspace dependency `redb`
-warning: unused workspace dependency `tokio`
-42 | tokio      = { version = "1", features = ["full"] }
-help: consider removing the workspace dependency `tokio`
-warning: workspace (manifest) generated 5 warnings
+    Checking slicefs-traits v2.9.2 (<repo>/crates/slicefs-traits)
+    Checking object-core v2.9.2 (<repo>/crates/object-core)
+   Compiling prolly-bench v2.9.2 (<repo>/benchmarks/prolly-bench)
+    Checking chunk-bench v2.9.2 (<repo>/benchmarks/chunk-bench)
+    Checking storage-engine v2.9.2 (<repo>/crates/storage-engine)
+    Checking chunk-store v2.9.2 (<repo>/crates/chunk-store)
+    Checking storage-s3 v2.9.2 (<repo>/crates/storage-s3)
+    Checking index-bench v2.9.2 (<repo>/benchmarks/index-bench)
+    Checking prolly v2.9.2 (<repo>/crates/prolly)
+    Checking storage-cli v2.9.2 (<repo>/crates/storage-cli)
+    Checking metadata v2.9.2 (<repo>/crates/metadata)
 warning: `fuser` (lib) generated 5 warnings
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.43s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 35.52s
 CLIPPY os=Darwin toolchain=1.100.0 result=ok
 UNSAFE files=38 tokens=184 result=ok
 exit=0
@@ -82,8 +82,8 @@ MODEL crate=chunk-store passed=1
 test filesystem::loom_tests::loom_gate_bounded_read_wakes_at_the_end_of_an_exclusive_hold ... ok
 test retry::loom_tests::loom_close_ends_an_endless_item ... ok
 test filesystem::loom_tests::loom_gate_bounded_read_gives_up_or_gets_in ... ok
-test retry::loom_tests::loom_close_ends_an_endless_head_and_then_runs_the_item_behind_it ... ok
 test retry::loom_tests::loom_close_runs_an_endless_item_behind_an_endless_head ... ok
+test retry::loom_tests::loom_close_ends_an_endless_head_and_then_runs_the_item_behind_it ... ok
 test retry::loom_tests::loom_retry_one_inode_keeps_order ... ok
 test filesystem::loom_tests::loom_throttle_writer_leaves_after_a_pass_frees ... ok
 test retry::loom_tests::loom_retry_park_races_close_and_drain ... ok
@@ -94,7 +94,7 @@ test pool::loom_tests::loom_pool_one_worker_full_queue_all_orders ... ok
 test retry::loom_tests::loom_retry_two_parkers_two_inodes ... ok
 test pool::loom_tests::loom_pool_two_workers_two_jobs_drain ... ok
 test filesystem::loom_tests::loom_throttle_stop_wakes_two_writers ... ok
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 853 filtered out; finished in 13.75s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 853 filtered out; finished in 14.62s
 MODEL crate=slicefs passed=15
 MODEL ok
 exit=0
@@ -129,7 +129,40 @@ exit=0
 $ python3 -I scripts/docs-check.py index
 index: ok
 exit=0
-$ python3 -I scripts/docs-check.py inbound README.md docs/design/request-handling.md docs/user/config.md
+$ python3 -I scripts/docs-check.py facts docs/user/reporting-bugs.facts docs/user/reporting-bugs.md
+NOTE row R1: the token is at crates/slicefs-cli/src/cli.rs:649, the table says line 604
+NOTE row R2: the token is at crates/slicefs-cli/src/cli.rs:654, the table says line 609
+NOTE row R3: the token is at crates/slicefs-cli/src/cli.rs:658, the table says line 613
+NOTE row R4: the token is at crates/slicefs-cli/src/cli.rs:673, the table says line 628
+NOTE row R5: the token is at crates/slicefs-cli/src/cli.rs:678, the table says line 633
+NOTE row R6: the token is at crates/slicefs-cli/src/cli.rs:680, the table says line 635
+NOTE row R11: the token is at crates/slicefs/src/fuse_callbacks.rs:620, the table says line 400
+NOTE row R12: the token is at crates/slicefs/src/mount.rs:1916, the table says line 1810
+NOTE row R18: the token is at crates/slicefs-cli/src/cli.rs:674, the table says line 629
+docs/user/reporting-bugs.md: 18 fact rows
+facts: ok
+exit=0
+$ python3 -I scripts/docs-check.py facts docs/user/troubleshooting.facts docs/user/troubleshooting.md
+NOTE row F10: the token is at crates/slicefs/src/mount.rs:727, the table says line 667
+NOTE row F11: the token is at crates/slicefs/src/ctl.rs:521, the table says line 507
+NOTE row F22: the token is at crates/slicefs/src/unmount.rs:838, the table says line 810
+NOTE row F23: the token is at crates/slicefs/src/unmount.rs:421, the table says line 393
+NOTE row F34: the token is at crates/slicefs/src/unmount.rs:860, the table says line 832
+NOTE row F35: the token is at crates/slicefs/src/ctl.rs:385, the table says line 369
+NOTE row F36: the token is at crates/slicefs-cli/src/cmd/mount.rs:73, the table says line 70
+NOTE row F37: the token is at crates/slicefs/src/unmount.rs:818, the table says line 790
+NOTE row F38: the token is at crates/slicefs/src/unmount.rs:498, the table says line 470
+NOTE row F42: the token is at crates/slicefs/src/ctl.rs:1901, the table says line 1782
+NOTE row F44: the token is at crates/slicefs/src/ctl.rs:619, the table says line 545
+NOTE row F50: the token is at crates/slicefs-cli/src/cli.rs:234, the table says line 208
+NOTE row F51: the token is at crates/slicefs-cli/src/cli.rs:159, the table says line 134
+NOTE row F53: the token is at crates/slicefs/src/ctl.rs:422, the table says line 408
+NOTE row F54: the token is at crates/slicefs/src/ctl.rs:439, the table says line 425
+docs/user/troubleshooting.md: 52 fact rows
+facts: ok
+exit=0
+# changed pages vs base: README.md docs/design/request-handling.md docs/design/write-log.md docs/releases/whats-new.md docs/research/mounted-filesystem-benchmarks.md docs/research/mounted-s3ql-benchmark.md docs/research/mounted-zerofs-benchmark.md docs/research/mounted-zerofs-s3-benchmark.md docs/research/real-workload-benchmarks.md docs/research/s3-read-windows.md docs/user/README.md docs/user/commands.md docs/user/config.md docs/user/install.md docs/user/limits.md docs/user/roots.md 
+$ python3 -I scripts/docs-check.py inbound README.md docs/design/request-handling.md docs/design/write-log.md docs/releases/whats-new.md docs/research/mounted-filesystem-benchmarks.md docs/research/mounted-s3ql-benchmark.md docs/research/mounted-zerofs-benchmark.md docs/research/mounted-zerofs-s3-benchmark.md docs/research/real-workload-benchmarks.md docs/research/s3-read-windows.md docs/user/README.md docs/user/commands.md docs/user/config.md docs/user/install.md docs/user/limits.md docs/user/roots.md
 inbound: ok
 exit=0
 $ cargo build -q -p slicefs-cli
