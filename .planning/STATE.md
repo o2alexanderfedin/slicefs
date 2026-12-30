@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 71
 current_phase_name: "Release, replay and commit on a busy store (#422)"
 status: planning
-stopped_at: Completed 72-03-PLAN.md
-last_updated: "2026-12-30T01:00:45.659Z"
+stopped_at: Completed 72-04-PLAN.md
+last_updated: "2026-12-30T01:40:00.000Z"
 last_activity: 2026-12-26
 last_activity_desc: Phase 70 complete, transitioned to Phase 71
-state_head: 87056556ea6b6d5ff34780c0791d23bd0881628d
+state_head: 54f85a856b5230db51c03069349c75baefa909d5
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 30
-  completed_plans: 25
+  completed_plans: 26
   percent: 14
 ---
 
@@ -161,6 +161,7 @@ Last activity: 2026-12-30 — 71-18: the give-up state of a store (engine), OwnS
 | Phase 72 P01 | 50min | 3 tasks | 13 files |
 | Phase 72 P02 | 43min | 2 tasks | 9 files |
 | Phase 72 P03 | 85min | 3 tasks | 7 files |
+| Phase 72 P04 | 35min | 3 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -459,8 +460,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-30T01:00:44.333Z
-Stopped at: Completed 72-03-PLAN.md
+Last session: 2026-12-30T01:40:00.000Z
+Stopped at: Completed 72-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

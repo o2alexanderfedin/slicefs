@@ -459,7 +459,7 @@ Plans:
   2. After K dropped steps (default 3, key `write.step_fallback` in `Config` with `off` or a number, injected through `App`) the step runs with the cell locked; `off` keeps the old behavior (STEP-01).
   3. `slicefs stats` shows the dropped steps and the fallbacks, and a test sees both counters go up (STEP-02).
   4. A reader of another file is not blocked while file A falls back; a writer plus an fsync loop on one file gives no EIO; the rank checker and the stress harness (`drop_every`) show no deadlock (STEP-03).
-**Plans**: 3/8 plans executed
+**Plans**: 4/8 plans executed
 
 Plans:
 **Wave 1**
@@ -472,7 +472,7 @@ Plans:
 - [x] 72-03-PLAN.md — flag `--step-fallback`, variable, TOML row, parse, whole-store option, binary checks, `config.md` and `commands.md`
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 72-04-PLAN.md — site A complete: locked `to_overlay`, locked cap step with its accounting, gap fill, append size read, content check; the interim exit goes
+- [x] 72-04-PLAN.md — site A complete: locked `to_overlay`, locked cap step with its accounting, gap fill, append size read, content check; the interim exit goes
 
 **Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 72-05-PLAN.md — sites B (`drain_lined_up`), C (post-apply loop, probe first) and D (`setattr_size_open`); stress cases `drop_every` 1 and 3
