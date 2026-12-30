@@ -1,0 +1,93 @@
+# wait for /tmp/slicefs-linux-run.lock from 2026-12-30T11:02:25Z
+# lock taken 2026-12-30T11:02:25Z after 0 s
+# HEAD e79330e006b0d3ed8675ff08356284d92ed7fd1f
+# TREE /Users/alexanderfedin/projects/slicefs-wt-72
+# SLICEFS_TARGET_VOL=slicefs-target-4026934643
+# docker ps --filter ancestor=slicefs-fusetest: 0 ; --filter volume=slicefs-target-4026934643: 0
+# touched 393 files (.rs and Cargo.toml under crates/); git status --short: []
+# ===== coverage: scripts/safety/coverage.sh (the command of job coverage in safety.yml) =====
+        FAIL [ 556.112s] (1076/3669) chunk-store::front_bounded_memory front_16mib_chunks_8_writers_stay_below_512mib
+    test front_16mib_chunks_8_writers_stay_below_512mib ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 556.09s
+    called `Result::unwrap()` on an `Err` value: Io(Custom { kind: TimedOut, error: StoreWaitTimeout("no pack upload of the store ended for 60 s (the upload slots stay full)") })
+    called `Result::unwrap()` on an `Err` value: Io(Custom { kind: TimedOut, error: StoreWaitTimeout("no pack upload of the store ended for 60 s (the upload slots stay full)") })
+    called `Result::unwrap()` on an `Err` value: Io(Custom { kind: TimedOut, error: StoreWaitTimeout("no pack upload of the store ended for 60 s (the upload slots stay full)") })
+    called `Result::unwrap()` on an `Err` value: Io(Custom { kind: TimedOut, error: StoreWaitTimeout("no pack upload of the store ended for 60 s (the upload slots stay full)") })
+    called `Result::unwrap()` on an `Err` value: Io(Custom { kind: TimedOut, error: StoreWaitTimeout("no pack upload of the store ended for 60 s (the upload slots stay full)") })
+    called `Result::unwrap()` on an `Err` value: Io(Custom { kind: TimedOut, error: StoreWaitTimeout("no pack upload of the store ended for 60 s (the upload slots stay full)") })
+        FAIL [ 114.190s] (1087/3669) slicefs mount::tests::a_busy_store_at_the_last_release_of_a_replay_loses_no_data
+    test mount::tests::a_busy_store_at_the_last_release_of_a_replay_loses_no_data ... FAILED
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 873 filtered out; finished in 114.18s
+    [11:17:20.294][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+        SLOW [ 215.709s] ( 200/3669) chunk-store::file_tests a_missing_object_is_an_error_not_wrong_data
+        SLOW [ 114.107s] (1082/3669) slicefs mount::join_tests::a_joined_root_whose_final_commit_fails_ends_with_the_error
+        SLOW [ 145.358s] (1102/3669) slicefs gc::tests::a_run_with_a_failed_index_step_in_any_round_ends_with_the_index_error
+        FAIL [ 556.112s] (1076/3669) chunk-store::front_bounded_memory front_16mib_chunks_8_writers_stay_below_512mib
+        FAIL [ 114.190s] (1087/3669) slicefs mount::tests::a_busy_store_at_the_last_release_of_a_replay_loses_no_data
+error: test run failed
+# END coverage 2026-12-30T11:19:23Z exit=100
+# ===== run.sh all =====
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.19s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.32s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.21s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.28s
+test result: ok. 13 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.25s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.06s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.95s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 93.65s
+test result: ok. 874 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 233.81s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.20s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.30s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.94s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.84s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.70s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+test result: ok. 90 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.19s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.32s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
+test result: ok. 105 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.80s
+test result: ok. 54 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.44s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.24s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.41s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.71s
+test result: ok. 74 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.16s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.64s
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.40s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.53s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 23.32s
+test result: ok. 10 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 488.91s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 37.52s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.24s
+test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+test result: ok. 18 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 14.48s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 23.28s
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.83s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 103.05s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.14s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 67.19s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 42.93s
+# END run.sh all 2026-12-30T12:13:32Z exit=101
+# turn 1 note: run.sh all ended exit=101: mount_roots_tests aborted (SIGABRT) with all 11 tests over 60 s (the 120 s watchdog of a_reader_mount_renews_its_hold); every other cargo target before it was ok. Host load average 50-200 in turn 1 (Phase 71 suites, CI smoke containers).
+# ===== turn 2: wait for /tmp/slicefs-linux-run.lock from 2026-12-30T12:33:07Z
+# turn 2 stopped at 2026-12-30T12:34:09Z before it took the lock (Phase 71 held it): the local gates found clippy, loom and storage-inventory failures, so the head changes
