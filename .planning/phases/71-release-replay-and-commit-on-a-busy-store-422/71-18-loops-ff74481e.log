@@ -1,0 +1,7 @@
+# HEAD ff74481e490a5ca742df0e7df3c88c2088dbf15e; load average: { 27.73 34.79 34.66 }
+engine gu01-gu06: runs=200 parallel=12 failed=0
+chunk-store a_close_after_a_busy_put: runs=200 parallel=12 failed=0
+slicefs-cli busy_exit_codes (all 7): runs=60 parallel=8 failed=0
+slicefs a_retry_after_a_give_up: runs=100 parallel=8 failed=0
+slicefs destroy e2e (no-wal, failed-log, overlay): runs=60 parallel=6 failed=0
+LOOPS done; load average: { 173.42 86.65 55.29 }
