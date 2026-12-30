@@ -670,6 +670,30 @@ impl Store {
         }
     }
 
+    /// A wait on this store gave up busy at its stall limit: the progress
+    /// count `progress` did not change for that whole limit (plan 71-18).
+    /// Until the count changes, a later wait for an upload of this store
+    /// that starts with this count ends busy at once (see
+    /// [`Store::in_give_up_at`]). The mark is in the own part of
+    /// [`Store::stop`], which the clones of this `Store` share.
+    pub fn note_give_up(&self, progress: u64) {
+        self.stop.gave_up().note(self.progress_id(), progress);
+    }
+
+    /// True when a wait that read the progress count `seen` starts in the
+    /// state of an earlier give-up (plan 71-18): a wait gave up at the count
+    /// `seen`, and the count is still `seen` after the read of the mark. The
+    /// caller read `seen` before this call (a snapshot with its clock).
+    pub fn in_give_up_at(&self, seen: u64) -> bool {
+        self.stop.gave_up().holds(self.progress_id(), seen) && self.progress.load(std::sync::atomic::Ordering::Acquire) == seen
+    }
+
+    /// The identity of the progress counter of this store: the address of
+    /// its `Arc`, the same for each clone.
+    fn progress_id(&self) -> usize {
+        Arc::as_ptr(&self.progress) as usize
+    }
+
     /// A proof for a new lease `id` from [`Store::lease_home`], and the flock
     /// that keeps it true while the owner lives. `None` with no home, or when
     /// the lock file cannot be made.

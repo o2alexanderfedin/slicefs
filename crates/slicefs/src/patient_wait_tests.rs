@@ -3244,6 +3244,36 @@ fn busy_destroy_with(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: He
     BusyDestroy { committed, slot_waits: fs.busy_counters().snapshot().slot_wait - before, took }
 }
 
+/// [`busy_destroy`], but the disk is free at the start of the final commit
+/// (`Pause::FinalCommitBegin`, after the finalize of an open file gave up at
+/// the stall limit), not at [`DESTROY_FREE`]: the uploads of the helpers end
+/// there, so the store made progress since that give-up, and the final
+/// commit has its own stall limit. Plan 71-18: a commit right after the
+/// give-up with no progress since ends busy at once.
+fn busy_destroy_freed_before_the_commit(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, helpers: Helpers) -> BusyDestroy {
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(fs, 7));
+    let before = fs.busy_counters().snapshot().slot_wait;
+    let t0 = m.manual.now();
+    let held = Arc::new(Mutex::new(Some(helpers)));
+    let at_commit = Arc::clone(&held);
+    fs.test_set_pause_hook(Some(Arc::new(move |p| {
+        if p == crate::filesystem::Pause::FinalCommitBegin
+            && let Some(mut helpers) = at_commit.lock().unwrap().take()
+        {
+            helpers.free();
+        }
+    })));
+    let committed = m.manual.drive(STEP, 4 * DESTROY_STALL, || {
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(fs), None));
+        fs.final_commit_ok()
+    });
+    let took = m.manual.now() - t0;
+    fs.test_set_pause_hook(None);
+    let freed = held.lock().unwrap().take().is_none();
+    assert!(freed, "the final unit made no final commit after the give-up of the finalize (no FinalCommitBegin)");
+    BusyDestroy { committed, slot_waits: fs.busy_counters().snapshot().slot_wait - before, took }
+}
+
 /// A create through the handler (its record goes into the write log).
 fn create_logged(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
     match crate::handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
@@ -3361,8 +3391,9 @@ fn lease_of_the_branch(m: &SlowMount) -> Option<String> {
 /// the write log: an fsync puts no overlay into the manifest), and closes.
 /// The release meets a busy store and fails, so the dirty file stays in the
 /// map (WR-04) for the destroy work. The finalize at destroy meets the busy
-/// store too. The final commit must not be made, and the next mount reads
-/// the fsync'd bytes.
+/// store too: since plan 71-18 it ends busy at once, because the store made
+/// no progress since the release gave up. The final commit must not be
+/// made, and the next mount reads the fsync'd bytes.
 #[test]
 fn e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy() {
     const PATCH: usize = 4 << 10;
@@ -3399,7 +3430,11 @@ fn e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy() {
         match &content { Ok(c) => format!("{} bytes, equal={}, patch kept={}", c.len(), *c == model, c.get(..PATCH) == Some(&patch[..])), Err(e) => e.clone() }
     );
     assert!(matches!(released, EmptyResult::Error(_)), "the release must meet the busy store: the test did not run the case ({released:?})");
-    assert!(d.slot_waits >= 1 && d.took >= DESTROY_STALL, "no put of the destroy work met the stall limit ({} slot waits in {:?})", d.slot_waits, d.took);
+    // Plan 71-18: the release gave up at the stall limit, and the store made
+    // no progress since. So the finalize at destroy ends busy at once (its
+    // put ends at its first turn), not after a second stall limit.
+    assert!(d.slot_waits >= 1, "no put of the destroy work ended busy: the store was not busy for it ({} slot waits in {:?})", d.slot_waits, d.took);
+    assert!(d.took < DESTROY_STALL, "the destroy work waited {:?} after the give-up of the release with no progress since: it must end at once", d.took);
     assert!(!d.committed, "the final commit was made after a finalize that failed: it covers the fsync'd bytes in the write log");
     assert!(report.final_commit_failed, "the stop must report the failed final commit: {report:?}");
     assert!(content.as_ref().is_ok_and(|c| *c == model), "the next mount must read the fsync'd bytes: {}", match &content { Ok(c) => format!("{} bytes, patch kept={}", c.len(), c.get(..PATCH) == Some(&patch[..])), Err(e) => e.clone() });
@@ -3462,7 +3497,7 @@ fn e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file() {
     let (open_ino, fh) = create_logged(&fs, "open.bin");
     write_logged(&fs, fh, 0, &seeded(52, CHUNK));
     let helpers = Helpers::start(&m, &fs);
-    let d = busy_destroy(&m, &fs, helpers);
+    let d = busy_destroy_freed_before_the_commit(&m, &fs, helpers);
     drop(fs);
     let report = started.stop();
     let kept_back = m.try_read_back("kept.bin");
@@ -3510,7 +3545,7 @@ fn e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file() {
     let (open_ino, fh) = create_logged(&fs, "open.bin");
     write_logged(&fs, fh, 0, &seeded(62, CHUNK));
     let helpers = Helpers::start(&m, &fs);
-    let d = busy_destroy(&m, &fs, helpers);
+    let d = busy_destroy_freed_before_the_commit(&m, &fs, helpers);
     drop(fs);
     let report = started.stop();
     let hole_back = m.try_read_back("hole.bin");

@@ -1474,6 +1474,21 @@ fn open_file_at_destroy(wal: Option<Box<dyn metadata::wal::WalStrategy>>) -> (Ri
 /// pump of `drive` pass the stall limit of that sync before the uploads
 /// ended.
 fn busy_shutdown(r: &Rig) -> (bool, Duration, u64) {
+    busy_shutdown_with(r, false)
+}
+
+/// [`busy_shutdown`] whose disk is free at the start of the final commit
+/// (`Pause::FinalCommitBegin`, after the finalize gave up), so the store
+/// made progress since that give-up and the final commit has its own stall
+/// limit. Plan 71-18: a commit right after a give-up with no progress since
+/// ends busy at once. Here the commit of all that is stored is made.
+fn busy_shutdown_freed_before_the_commit(r: &Rig) -> (bool, Duration, u64) {
+    busy_shutdown_with(r, true)
+}
+
+/// [`busy_shutdown`], with the free of the disk at the start of the final
+/// commit when `at_commit`.
+fn busy_shutdown_with(r: &Rig, at_commit: bool) -> (bool, Duration, u64) {
     let stop = AtomicBool::new(false);
     let done = AtomicBool::new(false);
     let freed = AtomicBool::new(false);
@@ -1514,8 +1529,29 @@ fn busy_shutdown(r: &Rig) -> (bool, Duration, u64) {
             // The clock does not move in this wait: `drive` tracks this
             // closure as running. A hang here ends at the watchdog.
             is_tracked.recv().expect("the disk thread ended before it was tracked");
+            if at_commit {
+                // On the destroy thread, before the final commit: end the
+                // hold and wait (real time, bounded) until the store counted
+                // an upload end. The disk thread stops the helpers.
+                let armed = AtomicBool::new(true);
+                let (progress, mem) = (Arc::clone(r.fs.content()), Arc::clone(&r.mem));
+                r.fs.test_set_pause_hook(Some(Arc::new(move |p| {
+                    if p != slicefs_cli::filesystem::Pause::FinalCommitBegin || !armed.swap(false, Ordering::SeqCst) {
+                        return;
+                    }
+                    let before = progress.progress();
+                    mem.hold_writes(false);
+                    let t = Instant::now();
+                    while progress.progress() == before {
+                        assert!(t.elapsed() < HELD_WAIT, "no upload ended after the free of the disk");
+                        // real time: event poll: the count of the upload ends of the store (no event)
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                })));
+            }
             // No hand-back: the destroy thread waits by the rule of the engine.
             let committed = r.fs.shutdown();
+            r.fs.test_set_pause_hook(None);
             (committed, r.manual.now() - t0, r.fs.busy_counters().snapshot().slot_wait - slot_waits)
         })
     });
@@ -1564,7 +1600,7 @@ fn a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest() {
     let _dog = watchdog();
     let (r, ino) = open_file_at_destroy(None);
     let head = r.fs.meta().head_commit();
-    let (committed, took, counted) = busy_shutdown(&r);
+    let (committed, took, counted) = busy_shutdown_freed_before_the_commit(&r);
     eprintln!("busy destroy, no write log: committed={committed} took={took:?} slot_waits={counted} failure={:?}", r.fs.final_failure());
     assert!(counted >= 1 && took >= DESTROY_STALL, "the finalize did not wait the stall limit for a slot ({counted} slot waits in {took:?})");
     assert!(!committed, "a file whose bytes were not stored must fail the unmount");
@@ -1926,7 +1962,7 @@ fn a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored()
     }
     assert!(matches!(h::handle_release(&r.fs, hole_ino, fh), EmptyResult::Ok), "release hole.bin");
     let head = r.fs.meta().head_commit();
-    let (committed, took, counted) = busy_shutdown(&r);
+    let (committed, took, counted) = busy_shutdown_freed_before_the_commit(&r);
     let text = r.fs.final_failure();
     eprintln!("busy destroy, failed log append: committed={committed} took={took:?} slot_waits={counted} failure={text:?}");
     assert!(counted >= 1 && took >= DESTROY_STALL, "the finalize did not wait the stall limit for a slot ({counted} slot waits in {took:?})");

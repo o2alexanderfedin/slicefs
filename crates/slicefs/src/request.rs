@@ -270,13 +270,14 @@ pub(crate) enum Verdict {
 /// starts the time again and ticks the watchdog of the request pool.
 ///
 /// The stop flag of the store wins over the time: when it is set, the wait
-/// ends at once (not for a wait from [`Patience::start_heedless`]). The deadline of the request wins a tie with the stall
+/// ends at once (not for a wait from [`Patience::start_retry`] with `heed_stop` false). The deadline of the request wins a tie with the stall
 /// limit.
 pub(crate) struct Patience {
     content: Content,
     clock: Arc<dyn Clock>,
     stop: StopFlag,
-    /// False for a wait that does not read `stop` ([`Self::start_heedless`]).
+    /// False for a wait that does not read `stop` ([`Self::start_retry`]
+    /// with `heed_stop` false).
     heed_stop: bool,
     /// The no-progress rule over `epoch`.
     stall: Stall,
@@ -303,20 +304,27 @@ impl Patience {
     /// and ticks the watchdog of the request pool, as a change that a check
     /// sees does.
     pub(crate) fn start(content: &Content, limit: Duration, deadline: Option<Deadline>) -> Patience {
-        Patience::begin(content, limit, deadline, true)
+        Patience::begin(content, limit, deadline, true, false)
     }
 
-    /// [`Self::start`] for a wait that does not read the stop flag of the
-    /// store: `check` and `stopped` never see a stop. For a retry that must
-    /// end only at the stall (the final commit of an unmount after `destroy`
-    /// set the own stop flag, D-17). It has the same start as `start`: one
-    /// snapshot of the count and the clock (#853).
-    pub(crate) fn start_heedless(content: &Content, limit: Duration, deadline: Option<Deadline>) -> Patience {
-        Patience::begin(content, limit, deadline, false)
+    /// The wait of a blocking busy retry ([`crate::handlers::retry_busy`]):
+    /// [`Self::start`] that also starts in the state of an earlier give-up
+    /// (plan 71-18). With `heed_stop` false the wait does not read the stop
+    /// flag of the store: `check` and `stopped` never see a stop. That is
+    /// for a retry that must end only at the stall (the final commit of an
+    /// unmount after `destroy` set the own stop flag, D-17). It has the same
+    /// start as `start`: one snapshot of the count and the clock (#853). When a wait on the store gave up at its stall limit and no
+    /// upload of the store ended since then
+    /// (`ChunkStore::in_give_up`), the stall of this wait is over at once:
+    /// its first check after the first attempt gives `Stalled`, unless the
+    /// count changed. The other waits of a request keep their own stall.
+    pub(crate) fn start_retry(content: &Content, limit: Duration, deadline: Option<Deadline>, heed_stop: bool) -> Patience {
+        Patience::begin(content, limit, deadline, heed_stop, true)
     }
 
-    /// The body of [`Self::start`] and [`Self::start_heedless`].
-    fn begin(content: &Content, limit: Duration, deadline: Option<Deadline>, heed_stop: bool) -> Patience {
+    /// The body of [`Self::start`] and [`Self::start_retry`] (`in_give_up`: the wait starts in the state of
+    /// an earlier give-up when the store is in it).
+    fn begin(content: &Content, limit: Duration, deadline: Option<Deadline>, heed_stop: bool, in_give_up: bool) -> Patience {
         let clock = content.clock();
         // The count and the start of the stall as one snapshot (#853): a
         // change between the two reads is in the count, so the first check
@@ -328,7 +336,10 @@ impl Patience {
             d.extend(d.clock().now());
             crate::pool::tick();
         }
-        let stall = Stall::new(0, now, limit);
+        // The mark is read after the count, and the count again after it: a
+        // give-up pairs only with a count that did not change (plan 71-18).
+        let given_up = in_give_up && content.in_give_up_at(count);
+        let stall = if given_up { Stall::given_up(0, now, limit) } else { Stall::new(0, now, limit) };
         Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), heed_stop, stall, limit, deadline, part: None, count, epoch: 0 }
     }
 
@@ -378,6 +389,10 @@ impl Patience {
         if self.deadline.as_ref().is_some_and(Deadline::passed) {
             Verdict::Deadline
         } else if stalled {
+            // The store count did not change for the whole stall limit: the
+            // give-up mark of the store (plan 71-18). A later wait for an
+            // upload of the store that starts with this count ends at once.
+            self.content.note_give_up(count);
             Verdict::Stalled
         } else {
             Verdict::Wait
@@ -418,7 +433,7 @@ impl Patience {
     }
 
     /// True when the stop flag of the store is set (never for a wait that
-    /// does not read it, [`Self::start_heedless`]).
+    /// does not read it, [`Self::start_retry`] with `heed_stop` false).
     pub(crate) fn stopped(&self) -> bool {
         self.heed_stop && self.stop.is_set()
     }
@@ -938,7 +953,7 @@ mod tests {
         let content: Content = Arc::new(chunk_store::ChunkStore::new(engine, metadata::refs::options()).unwrap());
         content.stop_flag().stop_own();
         *bump.armed.lock().unwrap() = Some(Arc::clone(&progress));
-        let mut p = Patience::start_heedless(&content, LIMIT, None);
+        let mut p = Patience::start_retry(&content, LIMIT, None, false);
         assert!(!p.stopped(), "the wait does not read the stop flag");
         manual.advance(LIMIT - NS);
         assert_eq!(p.check(NO_PART), Verdict::Wait, "no stall before the limit");

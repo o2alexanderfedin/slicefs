@@ -640,7 +640,7 @@ impl Default for RetryOpts {
 /// with `RetryOpts::default()`. The options change four rules, and only
 /// these:
 /// - `heed_stop: false`: the stop flag of the store ends neither the retry
-///   nor a pause (the `Patience` of `Patience::start_heedless`), so the
+///   nor a pause (the `Patience` of `Patience::start_retry` with `heed_stop` false), so the
 ///   retry ends only at the stall (or a shut down, a deadline);
 /// - `heed_shutdown: false`: a shut-down file system does not end it;
 /// - `busy_by_result: true`: a result is busy when `failed` says so, with
@@ -654,11 +654,9 @@ pub fn retry_busy_with<T>(fs: &SliceFsFilesystem, what: &str, opts: RetryOpts, m
     let clock = fs.clock();
     let start = clock.now();
     // The stall starts before the first attempt.
-    let mut p = if opts.heed_stop {
-        Patience::start(fs.content(), fs.stall_limit(), crate::request::deadline())
-    } else {
-        Patience::start_heedless(fs.content(), fs.stall_limit(), crate::request::deadline())
-    };
+    // A retry that starts after a give-up of the store with no progress
+    // since then gives up after its first attempt (plan 71-18).
+    let mut p = Patience::start_retry(fs.content(), fs.stall_limit(), crate::request::deadline(), opts.heed_stop);
     let nap = SyncWait::default();
     let busy = fs.busy_counters();
     let mut pause = crate::retry::PAUSE_MIN;
@@ -1442,6 +1440,7 @@ mod tests {
         let mut n = 0;
         let Retried::GaveUp { why, waited, .. } = retry(&mut n) else { panic!("the first retry did not give up") };
         assert_eq!((why, waited), (GiveUp::Stalled, limit), "the first retry gives up at the stall limit");
+        assert!(fs.content().in_give_up(), "the give-up of the retry is the give-up mark of the store: a later engine wait ends at once");
         let before = fs.busy_counters().snapshot();
         let mut n = 0;
         let Retried::GaveUp { why, waited, .. } = retry(&mut n) else { panic!("the second retry did not give up") };
@@ -1450,6 +1449,7 @@ mod tests {
         assert_eq!(n, 1, "the second retry makes its first attempt and no other");
         assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { busy_limit: before.busy_limit + 1, ..before }, "the at-once give-up counts one busy_limit");
         progress.fetch_add(1, std::sync::atomic::Ordering::Release);
+        assert!(!fs.content().in_give_up(), "progress ends the state");
         let mut n = 0;
         let Retried::GaveUp { why, waited, .. } = retry(&mut n) else { panic!("the third retry did not give up") };
         assert_eq!((why, waited), (GiveUp::Stalled, limit), "after progress a retry waits its whole stall limit");

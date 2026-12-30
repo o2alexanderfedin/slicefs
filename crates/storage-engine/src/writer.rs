@@ -2410,9 +2410,9 @@ impl Writer {
         // count did not change while the time was read, #853): the stall,
         // the hand-back and the slice count from them. The first turn starts
         // the stall and the hand-back, also when it uploads.
-        let (progress, now) = crate::stall::progress_at(|| self.store.progress.load(Ordering::Acquire), &*self.store.clock);
+        let (progress, now) = self.progress_at();
         let limit = self.store.t.slot_stall;
-        let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
+        let stall = w.stall.get_or_insert_with(|| self.first_stall(progress, now));
         let from = *w.yield_from.get_or_insert(now);
         if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
             drop(fl);
@@ -2426,6 +2426,7 @@ impl Writer {
             return Err(Error::Stopped);
         }
         if stall.observe(progress, now) {
+            self.store.note_give_up(progress);
             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
             return Err(Error::Busy(limit));
         }
@@ -2474,9 +2475,9 @@ impl Writer {
     /// the progress count and the clock as one snapshot (#853), and the turn
     /// holds `fl` from its checks to the wait, so no wake is lost.
     fn flush_turn<'s>(&'s self, w: &mut FlushWait<'s>, mut fl: MutexGuard<'_, Flight>, want: Option<&dyn Fn(&Sealed) -> bool>) -> Result<()> {
-        let (progress, now) = crate::stall::progress_at(|| self.store.progress.load(Ordering::Acquire), &*self.store.clock);
+        let (progress, now) = self.progress_at();
         let limit = self.store.t.slot_stall;
-        let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
+        let stall = w.stall.get_or_insert_with(|| self.first_stall(progress, now));
         if let Some(want) = want
             && let Some(job) = Self::claim(&mut fl, want)
         {
@@ -2488,6 +2489,7 @@ impl Writer {
             return Err(Error::LeaseLost);
         }
         if stall.observe(progress, now) {
+            self.store.note_give_up(progress);
             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
             return Err(Error::Busy(limit));
         }
@@ -2495,6 +2497,25 @@ impl Writer {
         // `fl` is held from the checks above to this wait (see the doc).
         drop(self.core.slot.wait_timeout(fl, w.scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
         Ok(())
+    }
+
+    /// The progress count of the store and the time of its clock as one
+    /// snapshot (#853), for a turn of an upload wait.
+    fn progress_at(&self) -> (u64, Duration) {
+        crate::stall::progress_at(|| self.store.progress.load(Ordering::Acquire), &*self.store.clock)
+    }
+
+    /// The stall of an upload wait at its first turn, from the snapshot
+    /// `(progress, now)` of that turn (plan 71-18). When the store gave up a
+    /// wait at this same count (no upload ended since
+    /// that give-up, [`Store::in_give_up_at`]), the stall is over at once
+    /// ([`Stall::given_up`]): the wait ends busy at its stall check, after
+    /// the steps before that check (the upload again of a failed pack, a
+    /// lost lease, a closing front). Else it is a new stall of
+    /// [`Tuning::slot_stall`].
+    fn first_stall(&self, progress: u64, now: Duration) -> Stall {
+        let limit = self.store.t.slot_stall;
+        if self.store.in_give_up_at(progress) { Stall::given_up(progress, now, limit) } else { Stall::new(progress, now, limit) }
     }
 
     /// Uploads a sealed pack on this thread (see [`Core::upload`]).

@@ -401,6 +401,9 @@ pub enum Pause {
     /// The final unit of `shutdown` made the final commit and shut down the
     /// WAL, before it closes the chunk store; it holds the gate shared.
     FinalCommitMade,
+    /// The final unit of `shutdown` ran the finalize of the open files and
+    /// is about to make the final commit; it holds the gate shared.
+    FinalCommitBegin,
 }
 
 /// A function the tests run at a `Pause` point (see `test_set_pause_hook`).
@@ -6940,7 +6943,12 @@ impl SliceFsFilesystem {
             FinalMode::GaveUp(FinalBusy::Commit(e)) => Some(e),
             _ => None,
         };
-        let made = if given.is_some() { None } else { Some(self.meta.commit()) };
+        let made = if given.is_some() {
+            None
+        } else {
+            self.pause(Pause::FinalCommitBegin);
+            Some(self.meta.commit())
+        };
         let e = match (&made, given) {
             (Some(Ok(_)), _) => {
                 let _ = self.meta.shutdown_wal();
@@ -9493,7 +9501,7 @@ mod tests {
             let (seen, msg, go) = match at {
                 Pause::SizeClaimed => (&s_seen, "s-claimed", &go_s_rx),
                 Pause::FieldsStriped => (&f_seen, "f-armed", &go_f_rx),
-                Pause::SizeStripeWait | Pause::EntryStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased | Pause::FinalCommitMade => return,
+                Pause::SizeStripeWait | Pause::EntryStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased | Pause::FinalCommitMade | Pause::FinalCommitBegin => return,
             };
             if !seen.swap(true, Ordering::SeqCst) {
                 hook_tx.lock().unwrap().send(msg).unwrap();

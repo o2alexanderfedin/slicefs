@@ -5711,9 +5711,17 @@ mod tests {
             }
             let (hook, cs, clock, stop, freed, returned, alive) = (&**hook, &cs, &**clock, &stop, &freed, &returned, &alive);
             let (recovered, typed, waited, slot_waits, rig) = clock.drive(REL02_STEP, Duration::from_secs(600), || {
-                // The fill and the recovery run on this thread, with the hand-back of the test.
+                // The fill and the recovery run on this thread, with the
+                // hand-back of the test. The fill is rig work: its busy put
+                // hands back, so it is no give-up of the store (plan 71-18:
+                // after a give-up with no progress since, a later wait ends
+                // at once, and the recovery would start in that state).
+                let filled = {
+                    let _fill = storage_engine::HandBack::enter(Some(REL02_HAND_BACK));
+                    fill_to_the_cap(cs)
+                };
                 let _hand_back = storage_engine::HandBack::enter(hand_back);
-                if let Err(e) = fill_to_the_cap(cs) {
+                if let Err(e) = filled {
                     freed.store(true, SeqCst);
                     return (Err("the recovery did not run".to_owned()), Typed::default(), Duration::ZERO, 0, Some(e));
                 }
