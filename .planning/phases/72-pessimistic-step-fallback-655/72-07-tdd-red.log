@@ -1,0 +1,9 @@
+# 72-07 red runs. Each block: one break, one run, the break undone after.
+
+# Extra item (WINDOWS entry 9): short_one_file_small_limit_drop_every_1_after_1
+# HEAD b56fad6f8650d98468dc9be9f6fd7d66faf3788d
+# break: drop_every 3 in place of 1 (the shape of the old empty case)
+# run: cargo test -p slicefs-cli --test stress_harness short_one_file_small_limit_drop_every_1_after_1 -- --exact
+STRESS steps policy=1 drop_every=3 steps_dropped=0 step_fallbacks=0 step_tries=0
+thread 'short_one_file_small_limit_drop_every_1_after_1' (142327233) panicked at crates/slicefs-cli/tests/stress_harness.rs:1670:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 1.34s

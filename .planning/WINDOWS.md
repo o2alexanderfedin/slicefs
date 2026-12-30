@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 6
+open_count: 5
 waived_count: 0
-fixed_count: 3
+fixed_count: 4
 total_count: 9
-last_updated: 2026-12-30T02:12:57.673Z
+last_updated: 2026-12-30T02:41:46.201Z
 ---
 
 # Broken Windows Ledger
@@ -23,7 +23,7 @@ last_updated: 2026-12-30T02:12:57.673Z
 | 6 | 57 | unmet-truth | crates/slicefs/tests/branch_open_gets.rs |  | 57-10: root create after gc is bounded but not equal at about 100 and 5,000 packs (snapshot GETs 4 vs 7-9; table reads 2, 3 at 40,007 packs); BOPEN-01 waits for the owner | open |  | 2026-12-19T14:32:31.123Z |  |
 | 7 | 57 | unrun-verify | scripts/safety/coverage.sh |  | 57-11 coverage gate gave no number: exit 100, slicefs-cli collector_tests a_second_collector_is_skipped_with_a_note hit its 60 s real-time watchdog under host load (#712); needs one rerun on a quiet host | open |  | 2026-12-19T21:56:13.570Z |  |
 | 8 | 72 | skipped-test | crates/slicefs-cli/tests/stress_harness.rs |  | short_one_file_drop_every_1 is ignored (red until 72-05: sites B, C and D get the fallback) | fixed |  | 2026-12-29T23:57:47.330Z | 2026-12-30T01:54:09.791Z |
-| 9 | 72 | unmet-truth | crates/slicefs-cli/tests/stress_harness.rs |  | 72-05: short_one_file_drop_every_3_after_1 makes no step on one file (steps_dropped 0, step_fallbacks 0 in most runs): one-file mode shares one cell between the workers, so the locked path under a writer, fsync and release mix on one file is not driven by that case; the many-files case (short_many_files_drop_every_3_after_1, about 10 drops and 20 locked steps per run) and the 72-01 spike carry T-72-15 | open |  | 2026-12-30T02:12:57.673Z |  |
+| 9 | 72 | unmet-truth | crates/slicefs-cli/tests/stress_harness.rs |  | 72-05: short_one_file_drop_every_3_after_1 makes no step on one file (steps_dropped 0, step_fallbacks 0 in most runs): one-file mode shares one cell between the workers, so the locked path under a writer, fsync and release mix on one file is not driven by that case; the many-files case (short_many_files_drop_every_3_after_1, about 10 drops and 20 locked steps per run) and the 72-01 spike carry T-72-15 | fixed |  | 2026-12-30T02:12:57.673Z | 2026-12-30T02:41:46.201Z |
 
 ````json
 [
@@ -138,10 +138,10 @@ last_updated: 2026-12-30T02:12:57.673Z
     "file": "crates/slicefs-cli/tests/stress_harness.rs",
     "line": null,
     "description": "72-05: short_one_file_drop_every_3_after_1 makes no step on one file (steps_dropped 0, step_fallbacks 0 in most runs): one-file mode shares one cell between the workers, so the locked path under a writer, fsync and release mix on one file is not driven by that case; the many-files case (short_many_files_drop_every_3_after_1, about 10 drops and 20 locked steps per run) and the 72-01 spike carry T-72-15",
-    "status": "open",
+    "status": "fixed",
     "reason": "",
     "recorded_at": "2026-12-30T02:12:57.673Z",
-    "resolved_at": null,
+    "resolved_at": "2026-12-30T02:41:46.201Z",
     "milestone": "v2.10"
   }
 ]

@@ -1,0 +1,10 @@
+# 72-07 mutations: the tree under crates/ is clean; one break is applied; one test runs with --exact; the file is restored with git checkout --. RESULT red only when the build worked, one test ran, it panicked and the exit is not 0.
+
+## M42: the locked cap step does not count a fallback (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test stress_harness -- --exact short_one_file_small_limit_drop_every_1_after_1 (exit 101)
+test short_one_file_small_limit_drop_every_1_after_1 ... FAILED
+thread 'short_one_file_small_limit_drop_every_1_after_1' (142330739) panicked at crates/slicefs-cli/tests/stress_harness.rs:1719:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 8.02s
+error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`
+RESULT M42: red
+tree under crates/ clean after restore: True
