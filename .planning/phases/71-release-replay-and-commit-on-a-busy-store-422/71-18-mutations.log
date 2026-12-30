@@ -119,3 +119,75 @@
     test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 162 filtered out; finished in 0.06s
     MODEL FAILED crate=storage-engine: cargo exit 101
 # tree after the mutations: clean
+
+# Third run on HEAD a2a3fb52 (the final code: the OwnStall exception, the record only at the retry give-up, no API break). P1 and R2 of the first run are retired: Pause::FinalCommitBegin is gone, and the record moved (R2b). M1-M3 are the 71-17 mutations on the engine cure.
+## G1R: the mark is off (the rehash test alone)
+  green rc=0: cargo test -p slicefs-cli --test busy_exit_codes rehash_into_a_busy_copy
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 1.39s
+## G1b: the mark is off (final code: the offline replay and root keep tests)
+  RED rc=101: cargo test -p slicefs-cli --test busy_exit_codes whose_replay
+    test offline_root_commit_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit ... FAILED
+    test root_keep_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit ... FAILED
+    thread 'offline_root_commit_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit' (143368298) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:738:5:
+    thread 'root_keep_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit' (143368299) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:738:5:
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.46s
+  RED rc=101: cargo test -p chunk-store --test upload_slots a_close_after
+    test a_close_after_a_busy_put_with_no_progress_ends_at_once ... FAILED
+    thread 'a_close_after_a_busy_put_with_no_progress_ends_at_once' (143372097) panicked at crates/chunk-store/tests/upload_slots.rs:973:9:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.08s
+  RED rc=101: cargo test -p storage-engine --test upload_slots gu01
+    test gu01_after_a_give_up_a_new_put_and_a_flush_end_at_once_until_an_upload_ends ... FAILED
+    thread 'gu01_after_a_give_up_a_new_put_and_a_flush_end_at_once_until_an_upload_ends' (143374556) panicked at crates/storage-engine/tests/upload_slots.rs:2097:13:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 53 filtered out; finished in 0.01s
+## G9: the first turn ignores the OwnStall scope
+  RED rc=101: cargo test -p storage-engine --test upload_slots gu06
+    test gu06_a_wait_in_an_own_stall_scope_waits_its_own_limit_after_a_give_up ... FAILED
+    thread 'gu06_a_wait_in_an_own_stall_scope_waits_its_own_limit_after_a_give_up' (143377565) panicked at crates/storage-engine/tests/upload_slots.rs:56:9:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 53 filtered out; finished in 5.01s
+  RED rc=101: cargo test -p slicefs --lib e2e_no_wal_a_busy_destroy
+    test patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+    thread 'patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file' (143383853) panicked at crates/slicefs/src/patient_wait_tests.rs:3485:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 958 filtered out; finished in 0.12s
+  RED rc=101: cargo test -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_with_no_write_log
+    test a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest ... FAILED
+    thread 'a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest' (143386061) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1571:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.31s
+## P2: the final commit of the unmount runs with no OwnStall scope
+  RED rc=101: cargo test -p slicefs --lib e2e_no_wal_a_busy_destroy
+    test patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+    thread 'patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file' (143388372) panicked at crates/slicefs/src/patient_wait_tests.rs:3485:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 958 filtered out; finished in 0.17s
+  RED rc=101: cargo test -p slicefs --lib e2e_failed_log_a_busy_destroy
+    test patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+    thread 'patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file' (143388496) panicked at crates/slicefs/src/patient_wait_tests.rs:3531:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 958 filtered out; finished in 0.12s
+  RED rc=101: cargo test -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy
+    test a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest ... FAILED
+    test a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored ... FAILED
+    thread 'a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest' (143389926) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1571:5:
+    thread 'a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored' (143389924) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1934:5:
+    test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.48s
+## R2b: the Stalled give-up of retry_busy records no mark
+  RED rc=101: cargo test -p slicefs --lib a_retry_after_a_give_up
+    test handlers::tests::a_retry_after_a_give_up_with_no_progress_gives_up_after_its_first_attempt ... FAILED
+    thread 'handlers::tests::a_retry_after_a_give_up_with_no_progress_gives_up_after_its_first_attempt' (143391856) panicked at crates/slicefs/src/handlers.rs:1445:9:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 958 filtered out; finished in 0.75s
+## M1: 71-17 M1: finish() closes (and flushes) a failed build again
+  RED rc=101: cargo test -p slicefs-cli --test busy_exit_codes exits_75
+    test import_whose_tar_view_finish_meets_a_busy_store_exits_75 ... FAILED
+    test seed_on_a_busy_store_exits_75 ... FAILED
+    thread 'import_on_a_busy_store_exits_75' (143393076) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:589:5:
+    thread 'import_whose_tar_view_finish_meets_a_busy_store_exits_75' (143393077) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:589:5:
+    thread 'seed_on_a_busy_store_exits_75' (143393079) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:589:5:
+    test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 3 filtered out; finished in 1.86s
+## M2: 71-17 M2: work() does not record the failed file
+  RED rc=101: cargo test -p slicefs-cli --test busy_exit_codes seed_on_a_busy_store
+    test seed_on_a_busy_store_exits_75 ... FAILED
+    thread 'seed_on_a_busy_store_exits_75' (143393940) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:589:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.06s
+## M3: 71-17 M3: a failed build keeps its lease at the drop
+  RED rc=101: cargo test -p slicefs-cli --test seed_parallel_tests a_file_error_stops_the_seed
+    test a_file_error_stops_the_seed ... FAILED
+    thread 'a_file_error_stops_the_seed' (143395641) panicked at crates/slicefs-cli/tests/seed_parallel_tests.rs:289:9:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.70s
+# tree after the mutations: clean
