@@ -1180,6 +1180,43 @@ mod tests {
         end(a);
     }
 
+    /// STEP-02: a write that met 16 dropped steps falls back after 3 and
+    /// finishes. Both step counters go up (3 and 1) and are read back through
+    /// the ctl request `stats` of the started host, `stats::live_stats`, the
+    /// JSON and the text of `slicefs stats`. `busy_sources` stays at 0.
+    #[test]
+    fn a_stats_request_reads_the_step_counters_of_a_fallback_write() {
+        let app = app();
+        let (_dir, store) = seeded(&app);
+        let a = host_with(&app, &store, "a");
+        let (_ino, fh) = a.fs.test_create(1, "s", 0o644, 0, 0, 0).unwrap();
+        a.fs.test_write(fh, 0, &[7u8; 16 << 10]).unwrap();
+        a.fs.test_drop_steps(16);
+        let result = a.fs.test_write(fh, 16 << 10, &[8u8; 16 << 10]);
+        a.fs.test_drop_steps(0);
+        assert_eq!(result, Ok(16 << 10), "the write finishes");
+        let want = crate::stats::LiveStats { busy_sources: crate::stats::BusySources::default(), steps_dropped: 3, step_fallbacks: 1 };
+        match send(&app, &store, Op::Stats) {
+            Ok(ctl::Reply::Stats { live }) => assert_eq!(live, want, "the host answers with both step counters"),
+            other => panic!("the stats request: {other:?}"),
+        }
+        let (live, note) = crate::stats::live_stats(&app, &store);
+        assert_eq!(note, None);
+        let live = live.expect("a live mount");
+        assert_eq!(live, want);
+        let mut stats = crate::stats::store_stats(&app, &store).expect("stats of the store");
+        stats.live = Some(live);
+        let v = serde_json::to_value(&stats).unwrap();
+        assert_eq!(v["live"]["steps_dropped"], 3);
+        assert_eq!(v["live"]["step_fallbacks"], 1);
+        assert_eq!(v["live"]["busy_sources"].as_object().unwrap().len(), 7, "busy_sources keeps its seven keys");
+        let text = crate::stats::human_stats(&stats);
+        let row = |label: &str, n: u64| text.lines().any(|l| l.trim_start().starts_with(label) && l.ends_with(&format!(": {n}")));
+        assert!(row("Steps dropped", 3), "{text}");
+        assert!(row("Step fallbacks", 1), "{text}");
+        end(a);
+    }
+
     /// A one-session server (`ctl::handle`) answers `stats` with the
     /// counters of its file system.
     #[test]

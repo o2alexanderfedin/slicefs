@@ -1,0 +1,28 @@
+# 72-06 mutations: the code and the tests of the task are staged; one break is applied to a staged file; one test runs with --exact; the file is restored from the index (git checkout --). RESULT red only when one test ran, it panicked and the exit is not 0.
+
+## M15: LiveStats::of leaves the two step fields 0 (crates/slicefs/src/stats.rs)
+test store_host::tests::a_stats_request_reads_the_step_counters_of_a_fallback_write ... FAILED
+thread 'store_host::tests::a_stats_request_reads_the_step_counters_of_a_fallback_write' (142201972) panicked at crates/slicefs/src/store_host.rs:1190:47:
+assertion `left == right` failed: the host answers with both step counters
+  left: LiveStats { busy_sources: BusySources { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }, steps_dropped: 0, step_fallbacks: 0 }
+ right: LiveStats { busy_sources: BusySources { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0 }, steps_dropped: 3, step_fallbacks: 1 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 877 filtered out; finished in 4.20s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M15: red
+file restored from the index: True
+
+## M16: the two rows are not printed (crates/slicefs/src/stats.rs)
+test stats::tests::the_human_output_has_a_live_section ... FAILED
+thread 'stats::tests::the_human_output_has_a_live_section' (142207210) panicked at crates/slicefs/src/stats.rs:831:13:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 877 filtered out; finished in 2.80s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M16: red
+file restored from the index: True
+
+## M37: serde(default) removed from LiveStats (crates/slicefs/src/stats.rs)
+test stats::tests::an_old_live_object_gives_zero_step_counters ... FAILED
+thread 'stats::tests::an_old_live_object_gives_zero_step_counters' (142209774) panicked at crates/slicefs/src/stats.rs:843:57:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 877 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+RESULT M37: red
+file restored from the index: True
