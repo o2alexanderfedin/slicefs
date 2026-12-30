@@ -210,8 +210,20 @@ pub(crate) fn open_rw(path: &Path, new: bool) -> io::Result<File> {
         .open(path)
 }
 
-/// Makes a directory and those above it, and syncs the new names.
-pub(crate) fn make_dir(path: &Path) -> io::Result<()> {
+/// Makes a directory and those above it. Syncs new names only in real-sync mode.
+pub(crate) fn make_dir(path: &Path, sync: bool) -> io::Result<()> {
+    make_dir_with(path, &mut |above| {
+        if sync {
+            File::open(above)?.sync_all()?;
+        }
+        Ok(())
+    })
+}
+
+fn make_dir_with(
+    path: &Path,
+    flush_parent: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     if path.is_dir() {
         return Ok(());
     }
@@ -219,12 +231,34 @@ pub(crate) fn make_dir(path: &Path) -> io::Result<()> {
         Some(p) if p != Path::new("") => p,
         _ => Path::new("."),
     };
-    make_dir(above)?;
+    make_dir_with(above, flush_parent)?;
     match fs::create_dir(path) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
         r => r?,
     }
-    File::open(above)?.sync_all()
+    flush_parent(above)
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+
+    #[test]
+    fn new_directory_names_are_flushed_in_parent_first_order() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let child = parent.join("child");
+        let mut flushed = Vec::new();
+        make_dir_with(&child, &mut |path| {
+            flushed.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(child.is_dir());
+        assert_eq!(flushed, [root.path().to_path_buf(), parent]);
+        make_dir_with(&child, &mut |_| panic!("existing directories need no creation flush"))
+            .unwrap();
+    }
 }
 
 /// Reads until the buffer is full or the file ends.
