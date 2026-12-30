@@ -38,3 +38,26 @@ failures:
     sites_b_drain_drop_17
 test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.83s
 error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+
+# kind: red before the change of 72-05 (site C, the post-apply hard-cap loop; the loop is unchanged at this point)
+# probe (research A1): shape = stream file 1 MiB in order, dirty limit 256 KiB (hard cap 2392064), one random write of 3 MiB at 0. The write switches to an overlay with no dirty cost, the gate (cost_before > 0) does not step, the apply puts in 3 MiB, the post-apply loop runs. A rebase hook arms test_drop_steps at its first call.
+# probe, default policy After(3), 16 drops armed: Ok, step_tries +0, steps_dropped +3, step_fallbacks +1, cost on return 2097216 (under the cap). The loop already falls back through cap_step (Plan 72-04), so the sites_c tests of the default policy are GREEN on the base (planning decision 8: the plan's red observable does not exist for the default policy).
+# probe, After(20) and After(17), 1000 drops: Ok(3 MiB), step_tries +1, steps_dropped +16, step_fallbacks +0, cost on return 3145792 (ABOVE the cap 2392064): the interim exit 'in_a_row >= STEP_TRIES'. This is the red observable; the red tests are policy_after_17/20_post_apply_drop_1000.
+# probe, After(5), 1000 drops: steps_dropped +5, fallbacks +1, cost 2097216.
+# command: cargo test -p slicefs-cli --test step_fallback -- sites_c_ policy_after_20_post_apply policy_after_17_post_apply policy_off_post_apply
+test sites_c_post_apply_drop_1000 ... ok
+test sites_c_post_apply_drop_17 ... ok
+test sites_c_post_apply_drop_15 ... ok
+test sites_c_post_apply_drop_16 ... ok
+test policy_after_17_post_apply_drop_1000 ... FAILED
+test policy_after_20_post_apply_drop_1000 ... FAILED
+test policy_off_post_apply_drop_16_keeps_the_old_note ... ok
+[01:39:31.328][FUSE] write: fh=1 ino=2: the hard cap: 16 steps in a row were dropped, so the step failed (errno 5); the write is in, the next write or the release steps again
+thread 'policy_after_17_post_apply_drop_1000' (141941839) panicked at crates/slicefs-cli/tests/step_fallback.rs:927:5:
+assertion `left == right` failed: no EIO exit of the loop
+  left: 1
+[01:39:31.292][FUSE] write: fh=1 ino=2: the hard cap: 16 steps in a row were dropped, so the step failed (errno 5); the write is in, the next write or the release steps again
+thread 'policy_after_20_post_apply_drop_1000' (141941840) panicked at crates/slicefs-cli/tests/step_fallback.rs:927:5:
+assertion `left == right` failed: no EIO exit of the loop
+  left: 1
+test result: FAILED. 5 passed; 2 failed; 0 ignored; 0 measured; 32 filtered out; finished in 1.33s

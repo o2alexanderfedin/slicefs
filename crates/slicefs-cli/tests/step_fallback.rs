@@ -847,3 +847,170 @@ fn policy_after_20_drain_drop_1000() {
     r.fs.test_release(r.ino, r.fh).unwrap();
     assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content after the release");
 }
+
+// ---- site C: the post-apply hard-cap loop (Plan 72-05) -------------------------------
+
+/// The dirty limit of the site C tests. The hard cap is `PA_LIMIT + PA_LIMIT /
+/// GROW_DIV + 2 * REBASE_STEP`.
+const PA_LIMIT: usize = 256 * KIB;
+
+fn pa_hard_cap() -> usize {
+    PA_LIMIT + PA_LIMIT / slicefs_cli::overlay::GROW_DIV + 2 * slicefs_cli::filesystem::REBASE_STEP
+}
+
+/// What one write that passes the hard cap in its apply left behind.
+struct PostApply {
+    fs: Arc<SliceFsFilesystem>,
+    _dir: TempDir,
+    ino: u64,
+    fh: u64,
+    model: Vec<u8>,
+    result: Result<u32, i32>,
+    before: BusySnapshot,
+    after: BusySnapshot,
+    /// The dirty cost of the file on return.
+    cost_after: usize,
+}
+
+/// The shape that reaches the post-apply loop: a stream file with 1 MiB in
+/// order, a dirty limit of 256 KiB, then one random write of 3 MiB at 0. The
+/// write itself switches the stream to an overlay with no dirty cost (the
+/// base is the stored stream), so the gate (`cost_before > 0`) does not step,
+/// the apply puts 3 MiB in, and the cost is above the hard cap (about 2.28
+/// MiB). The post-apply loop then runs the cap steps. A rebase hook arms
+/// `test_drop_steps(drops)` at its first call only (the I/O phase of the
+/// first cap step, before its drop check); the hook is removed and the drops
+/// are disarmed after the write.
+fn post_apply_with(policy: Option<Arc<dyn StepPolicy>>, drops: usize) -> PostApply {
+    let (mut fs, dir) = fresh_fs();
+    if let Some(p) = policy {
+        fs.set_step_policy(p);
+    }
+    let fs = Arc::new(fs);
+    let (ino, fh) = fs.test_create(1, "c", 0o644, 0, 0, 0).unwrap();
+    let mut model = seeded(1, MIB);
+    fs.test_write(fh, 0, &model).unwrap();
+    fs.test_set_dirty_limit(PA_LIMIT);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook: Arc<dyn Fn() + Send + Sync> = {
+        let (fs, calls) = (fs.clone(), calls.clone());
+        Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                fs.test_drop_steps(drops);
+            }
+        })
+    };
+    fs.test_set_rebase_hook(Some(hook));
+    let big = seeded(2, 3 * MIB);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    let result = fs.test_write(fh, 0, &big);
+    fs.test_set_rebase_hook(None);
+    fs.test_drop_steps(0);
+    let after = counters.snapshot();
+    let cost_after = fs.test_dirty_cost(ino);
+    if result.is_ok() {
+        put(&mut model, 0, &big);
+    }
+    PostApply { fs, _dir: dir, ino, fh, model, result, before, after, cost_after }
+}
+
+fn post_apply(drops: usize) -> PostApply {
+    post_apply_with(None, drops)
+}
+
+/// The checks of the site C tests: the write is in, it returns with the dirty
+/// cost at or under the hard cap, `step_tries` did not move, and the content
+/// is right before and after the release.
+fn check_post_apply(r: &PostApply) {
+    assert_eq!(r.result, Ok(3 * MIB as u32), "the write returns success");
+    assert_eq!(r.after.step_tries, r.before.step_tries, "no EIO exit of the loop");
+    assert!(r.cost_after <= pa_hard_cap(), "dirty cost {} on return is above the cap {}", r.cost_after, pa_hard_cap());
+    assert!(r.fs.test_read(r.ino, 0, 8 << 20).unwrap() == r.model, "content before the release");
+    r.fs.test_release(r.ino, r.fh).unwrap();
+    assert!(r.fs.test_read(r.ino, 0, 8 << 20).unwrap() == r.model, "content after the release");
+}
+
+/// The default policy `After(3)`: the cap step of the loop is dropped 3 times
+/// and then runs locked (one step is enough to get under the cap). The step
+/// of the over-limit rule after the loop (`rebase_cell`) is no `Tries` step.
+fn check_post_apply_default(r: PostApply) {
+    check_post_apply(&r);
+    assert_eq!(
+        r.after,
+        BusySnapshot { steps_dropped: r.before.steps_dropped + 3, step_fallbacks: r.before.step_fallbacks + 1, ..r.before },
+        "3 steps_dropped, 1 step_fallbacks, and no step_tries"
+    );
+}
+
+/// A declared control: 15 dropped cap steps in a row.
+#[test]
+fn sites_c_post_apply_drop_15() {
+    check_post_apply_default(post_apply(15));
+}
+
+/// 16 dropped cap steps in a row. With the default policy the loop falls back
+/// at 3 (through `cap_step`, since Plan 72-04), so it never reaches 16: this
+/// test is green on the code base too. The red case is `After(K)` with K
+/// above 16 (`policy_after_20_post_apply_drop_1000`).
+#[test]
+fn sites_c_post_apply_drop_16() {
+    check_post_apply_default(post_apply(16));
+}
+
+#[test]
+fn sites_c_post_apply_drop_17() {
+    check_post_apply_default(post_apply(17));
+}
+
+#[test]
+fn sites_c_post_apply_drop_1000() {
+    check_post_apply_default(post_apply(1000));
+}
+
+/// K above 16 is valid at the post-apply loop too (D-05): with `After(20)`,
+/// 1000 armed drops give 20 dropped cap steps, then one locked step, and the
+/// write returns under the hard cap. The old interim exit of the loop ended it
+/// at 16 drops with the cost above the cap (red on the code base).
+#[test]
+fn policy_after_20_post_apply_drop_1000() {
+    let r = post_apply_with(Some(Arc::new(After(20))), 1000);
+    check_post_apply(&r);
+    assert_eq!(
+        r.after,
+        BusySnapshot { steps_dropped: r.before.steps_dropped + 20, step_fallbacks: r.before.step_fallbacks + 1, ..r.before },
+        "20 steps_dropped, 1 step_fallbacks, no step_tries"
+    );
+}
+
+/// The boundary just above the old exit: `After(17)`.
+#[test]
+fn policy_after_17_post_apply_drop_1000() {
+    let r = post_apply_with(Some(Arc::new(After(17))), 1000);
+    check_post_apply(&r);
+    assert_eq!(
+        r.after,
+        BusySnapshot { steps_dropped: r.before.steps_dropped + 17, step_fallbacks: r.before.step_fallbacks + 1, ..r.before },
+        "17 steps_dropped, 1 step_fallbacks, no step_tries"
+    );
+}
+
+/// The policy `Off` is the old rule at the loop: 16 dropped cap steps in a row
+/// end the loop; the write is in and returns success (the rule of WR-01: the
+/// error goes to the notes of the guard, which print it), one `step_tries`,
+/// 16 `steps_dropped`, no fallback, and the cost stays above the hard cap. The
+/// armed drops are 1000, so the over-limit step after the loop is dropped too.
+#[test]
+fn policy_off_post_apply_drop_16_keeps_the_old_note() {
+    let r = post_apply_with(Some(Arc::new(Off)), 1000);
+    assert_eq!(r.result, Ok(3 * MIB as u32), "the write is in and returns success");
+    assert_eq!(
+        r.after,
+        BusySnapshot { step_tries: r.before.step_tries + 1, steps_dropped: r.before.steps_dropped + 16, ..r.before },
+        "one step_tries, 16 steps_dropped, no step_fallbacks"
+    );
+    assert!(r.cost_after > pa_hard_cap(), "dirty cost {} stays above the cap {}", r.cost_after, pa_hard_cap());
+    assert!(r.fs.test_read(r.ino, 0, 8 << 20).unwrap() == r.model, "content before the release");
+    r.fs.test_release(r.ino, r.fh).unwrap();
+    assert!(r.fs.test_read(r.ino, 0, 8 << 20).unwrap() == r.model, "content after the release");
+}

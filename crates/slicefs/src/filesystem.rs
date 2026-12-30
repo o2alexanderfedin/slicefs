@@ -4273,8 +4273,10 @@ impl SliceFsFilesystem {
     /// (D-02): the stream is cloned, pushed with no cell lock, and swapped
     /// in only if it did not change. One step of a cell is in flight at a
     /// time (the step token): another stream writer waits for it with the
-    /// cell unlocked. A dropped step is tried again with its I/O unlocked
-    /// (at most `STEP_TRIES` in a row, then EIO).
+    /// cell unlocked. A dropped step is tried again with its I/O unlocked;
+    /// after K dropped steps in a row (the policy, #655) the next step runs
+    /// with the cell locked and cannot be dropped. With `write.step_fallback =
+    /// off`: at most `STEP_TRIES` in a row, then EIO.
     /// Only a write handle may write (else EBADF).
     pub fn test_write(&self, fh: u64, offset: u64, data: &[u8]) -> Result<u32, i32> {
         self.write_logged(fh, offset, data, 0, None).0.map(|(n, _)| n)
@@ -4628,7 +4630,10 @@ impl SliceFsFilesystem {
         // step fails.
         let cap = self.hard_cap();
         while result.is_ok() && !g.retired && matches!(&g.file.write_mode, WriteMode::Overlay(_)) && dirty_cost(&g.file) > cap {
-            if tries.decide() == StepDecision::GiveUp || tries.in_a_row() >= STEP_TRIES {
+            // With the `off` policy only: after K dropped steps in a row
+            // `cap_step` runs the step locked (#655, D-01), which cannot be
+            // dropped, so no count of drops ends this loop with another policy.
+            if tries.decide() == StepDecision::GiveUp {
                 // This count does not fail the write: it returns Ok, and only
                 // `after_err` reports the error.
                 tries.gave_up();
