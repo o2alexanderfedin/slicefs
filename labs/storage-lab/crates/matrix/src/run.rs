@@ -118,14 +118,39 @@ pub fn run(plan: &Plan, exe: &Path) -> Result<Vec<Row>, String> {
     Ok(rows)
 }
 
+/// Start the costly independent LocalFs rows first when workers can overlap.
+/// Each row has its own temporary directory and subprocess; this changes only
+/// execution order, not the candidate deadline, cases or report order.
+fn work_order(cells: &[Cell], jobs: usize) -> Vec<usize> {
+    let mut order: Vec<_> = (0..cells.len()).collect();
+    if jobs > 1
+        && matches!(
+            cells.first().map(|cell| cell.place),
+            Some(Place::Local | Place::LocalNoSync)
+        )
+    {
+        order.sort_by_key(|&i| match cells[i].property.as_str() {
+            "old_writer" => 0,
+            "two_openers" => 1,
+            "calls_at_once" => 2,
+            "epoch_replay" => 3,
+            "stale_reads" => 4,
+            _ => 5,
+        });
+    }
+    order
+}
+
 fn one_candidate(plan: &Plan, exe: &Path, cells: &[Cell]) -> Vec<Row> {
     let end = Instant::now() + plan.limit;
     let next = AtomicUsize::new(0);
+    let order = work_order(cells, plan.jobs);
     let done: Vec<Mutex<Option<Row>>> = cells.iter().map(|_| Mutex::new(None)).collect();
     let work = || {
         loop {
-            let i = next.fetch_add(1, Ordering::SeqCst);
-            let Some(cell) = cells.get(i) else { return };
+            let slot = next.fetch_add(1, Ordering::SeqCst);
+            let Some(&i) = order.get(slot) else { return };
+            let cell = &cells[i];
             let row = Row {
                 cell: cell.clone(),
                 outcome: one_row(plan, exe, cell, end),
@@ -151,7 +176,16 @@ fn one_row(plan: &Plan, exe: &Path, cell: &Cell, end: Instant) -> Outcome {
     if Instant::now() >= end {
         return Outcome::NotRun("not started: the time of the candidate was over".into());
     }
+    let start = Instant::now();
     let outcome = process(cell, exe, end);
+    eprintln!(
+        "LAB-MATRIX-TIMING candidate={} backend={} property={} model={} elapsed_ms={}",
+        cell.candidate,
+        cell.place.name(),
+        cell.property,
+        model_name(cell.model),
+        start.elapsed().as_millis()
+    );
     // So a run that is stopped from outside still shows what it had.
     let row = Row {
         cell: cell.clone(),
@@ -223,6 +257,48 @@ fn no_result(code: Option<i32>, status: &str, text: &str) -> Outcome {
 mod tests {
     use super::*;
     use lab_facade::CrashModel;
+
+    #[test]
+    fn local_workers_start_expensive_rows_first_without_omitting_any() {
+        let cells: Vec<_> = [
+            "round_trip_dedup",
+            "calls_at_once",
+            "fencing",
+            "old_writer",
+            "two_openers",
+            "stale_reads",
+            "epoch_replay",
+        ]
+        .into_iter()
+        .map(|property| Cell {
+            candidate: "proto-a".into(),
+            place: Place::Local,
+            property: property.into(),
+            model: CrashModel::DirtyWindow,
+            full: false,
+        })
+        .collect();
+        let ordered = vec![3, 4, 1, 6, 5, 0, 2];
+        assert_eq!(work_order(&cells, 2), ordered);
+        assert_eq!(work_order(&cells, 1), (0..cells.len()).collect::<Vec<_>>());
+        let no_sync: Vec<_> = cells
+            .iter()
+            .cloned()
+            .map(|mut cell| {
+                cell.place = Place::LocalNoSync;
+                cell
+            })
+            .collect();
+        assert_eq!(work_order(&no_sync, 4), ordered);
+        let fault: Vec<_> = cells
+            .into_iter()
+            .map(|mut cell| {
+                cell.place = Place::Fault;
+                cell
+            })
+            .collect();
+        assert_eq!(work_order(&fault, 4), (0..fault.len()).collect::<Vec<_>>());
+    }
 
     #[test]
     fn a_process_with_no_result_is_a_fail_and_a_wrong_cell_is_not_run() {
