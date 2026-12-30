@@ -147,7 +147,7 @@ pub(crate) struct Rig {
     progress: Arc<AtomicU64>,
     pub(crate) manual: Arc<ManualClock>,
     /// The packs and values of the store.
-    mem: Arc<storage::mem_shared::MemShared>,
+    pub(crate) mem: Arc<storage::mem_shared::MemShared>,
     /// The scratch directory of the store (temporary files).
     dir: TempDir,
 }
@@ -7010,4 +7010,223 @@ fn step_fallback_locked_steps_keep_the_errno_of_a_store_error() {
             assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "{what}: content after the release");
         }
     }
+}
+
+// ── Plan 72-09 (CR-01 of the Phase 72 review): a read error of the committed state ──
+
+/// How a read of the committed state of the file fails in a CR-01 case.
+#[derive(Clone, Copy, Debug)]
+enum ReadFault {
+    /// The next `n` reads of the inode fail (`test_fail_inode_reads`), as a
+    /// failed read of a cold inode-tree node does.
+    Inode(u64),
+    /// Every pack read fails. The file was committed before it was opened
+    /// again, so its manifest node is not in RAM: the manifest read fails.
+    Manifest,
+}
+
+/// The request that meets the read error in a CR-01 case.
+#[derive(Clone, Copy, Debug)]
+enum Cr01Op {
+    /// A 4 KiB write through a handle opened with `O_APPEND`: the size read of
+    /// the append, then the content check of the fresh stream.
+    Append,
+    /// A 4 KiB write at offset 0: the content check of the fresh stream.
+    WriteAt0,
+    /// A size change to twice the size: the content check of an extension
+    /// of the fresh stream.
+    Extend,
+}
+
+/// The committed size of the file of a CR-01 case.
+const CR01_OLD: usize = 64 << 10;
+
+/// One CR-01 case: a file with 64 KiB of committed content is opened again
+/// (its stream is fresh). The read of the committed state fails (`fault`)
+/// while `op` runs, through the file system call or the FUSE handler, with
+/// the default policy (the unlocked steps) or `AlwaysLocked` (the locked
+/// twins). The request must give EIO, and the file must keep its content
+/// and size, with the handle open and after the release (`None`; else what
+/// was wrong). Before the fix the
+/// read error was taken as "size 0" or "no content": the request returned
+/// success and the old bytes were overwritten or lost.
+fn cr01_case(locked: bool, fault: ReadFault, op: Cr01Op, handler: bool) -> Option<String> {
+    use crate::handlers::{handle_setattr, handle_write_flags, AttrResult};
+    let what = format!("{op:?}, {fault:?}, locked={locked}, handler={handler}");
+    let tuning = storage_engine::Tuning { pack_objects: 1, ..storage_engine::Tuning::default() };
+    let policy: Option<Arc<dyn crate::step_policy::StepPolicy>> = locked.then(|| Arc::new(AlwaysLocked) as _);
+    let rig = rig_tuned(policy, tuning);
+    let fs = Arc::clone(&rig.fs);
+    let (ino, fh) = fs.test_create(1, "c", 0o644, 0, 0, 0).unwrap();
+    let old = seeded(31, CR01_OLD);
+    assert_eq!(fs.test_write(fh, 0, &old), Ok(CR01_OLD as u32), "{what}: the first write");
+    fs.test_release(ino, fh).unwrap();
+    if matches!(fault, ReadFault::Manifest) {
+        rig.manual.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.commit_cut()).expect("the commit of the file");
+    }
+    let flags = libc::O_RDWR | if matches!(op, Cr01Op::Append) { libc::O_APPEND } else { 0 };
+    let fh = fs.test_open(ino, flags).unwrap().0;
+    let data = seeded(32, 4096);
+    let before = rig.counters();
+    match fault {
+        ReadFault::Inode(n) => fs.meta().test_fail_inode_reads(ino, n),
+        ReadFault::Manifest => rig.mem.fail_reads(true),
+    }
+    let r: Result<(), i32> = match (op, handler) {
+        (Cr01Op::Append | Cr01Op::WriteAt0, false) => fs.test_write(fh, 0, &data).map(|_| ()),
+        (Cr01Op::Append | Cr01Op::WriteAt0, true) => match handle_write_flags(&fs, fh, 0, &data, flags) {
+            WriteResult::Ok(_) => Ok(()),
+            WriteResult::Error(e) => Err(e),
+        },
+        (Cr01Op::Extend, false) => fs.test_setattr(ino, None, None, None, Some(2 * CR01_OLD as u64), Some(fh), None).map(|_| ()),
+        (Cr01Op::Extend, true) => match handle_setattr(&fs, ino, None, None, None, Some(2 * CR01_OLD as u64), Some(fh), None, None) {
+            AttrResult::Ok(_) => Ok(()),
+            AttrResult::Error(e) => Err(e),
+        },
+    };
+    rig.mem.fail_reads(false);
+    fs.meta().test_fail_inode_reads(ino, 0);
+    let after = rig.counters();
+    let open_read = fs.test_read(ino, 0, 1 << 20);
+    let released = fs.test_release(ino, fh);
+    let closed_read = fs.test_read(ino, 0, 1 << 20);
+    let size = fs.test_getattr(ino).ok().map(|a| a.size);
+    eprintln!(
+        "cr01 {what}: result {r:?}; open read {:?}; release {released:?}; closed read {:?}; size {size:?}; fallbacks {}",
+        open_read.as_ref().map(|b| (b.len(), *b == old)),
+        closed_read.as_ref().map(|b| (b.len(), *b == old)),
+        after.step_fallbacks - before.step_fallbacks
+    );
+    let mut wrong = Vec::new();
+    if r != Err(libc::EIO) {
+        wrong.push(format!("the result is {r:?}, not EIO"));
+    }
+    // Whether the old bytes are still at the start of the file: an append
+    // that went to the end kept them, a stream from scratch lost them.
+    let kept = |b: &Result<Vec<u8>, i32>| b.as_ref().is_ok_and(|b| b.len() >= old.len() && b[..old.len()] == old[..]);
+    if !open_read.as_ref().is_ok_and(|b| *b == old) {
+        wrong.push(format!("the content changed (handle open; old bytes kept: {})", kept(&open_read)));
+    }
+    if released != Ok(()) {
+        wrong.push(format!("the release gave {released:?}"));
+    }
+    if !closed_read.as_ref().is_ok_and(|b| *b == old) {
+        wrong.push(format!("the content changed (after the release; old bytes kept: {})", kept(&closed_read)));
+    }
+    if size != Some(CR01_OLD as u64) {
+        wrong.push(format!("the size is {size:?}"));
+    }
+    (!wrong.is_empty()).then(|| format!("{what}: {}", wrong.join("; ")))
+}
+
+/// Run the CR-01 cases of `op` and `faults`, unlocked and locked, through the
+/// call and the handler. Every case runs; the test fails with the list of the
+/// wrong ones.
+fn cr01_cases(op: Cr01Op, faults: &[ReadFault]) {
+    let mut wrong = Vec::new();
+    for locked in [false, true] {
+        for handler in [false, true] {
+            for &fault in faults {
+                wrong.extend(cr01_case(locked, fault, op, handler));
+            }
+        }
+    }
+    for w in &wrong {
+        eprintln!("CR01 WRONG {w}");
+    }
+    assert!(wrong.is_empty(), "{} of {} cases are wrong:\n{}", wrong.len(), 4 * faults.len(), wrong.join("\n"));
+}
+
+/// CR-01 at the size read of an append (`write_in_cell`), unlocked and
+/// locked, through the call and the handler: one failed inode read (the size
+/// read) and two (the size read and the content check).
+#[test]
+fn cr01_a_read_error_at_the_size_read_of_an_append_gives_eio_and_keeps_the_file() {
+    cr01_cases(Cr01Op::Append, &[ReadFault::Inode(1), ReadFault::Inode(2), ReadFault::Manifest]);
+}
+
+/// CR-01 at the content check of a write on a fresh stream (`write_in_cell`),
+/// unlocked and locked, through the call and the handler: a failed inode read
+/// and a failed manifest read.
+#[test]
+fn cr01_a_read_error_at_the_content_check_of_a_write_gives_eio_and_keeps_the_file() {
+    cr01_cases(Cr01Op::WriteAt0, &[ReadFault::Inode(1), ReadFault::Manifest]);
+}
+
+/// CR-01 at the content check of a size extension of a fresh stream
+/// (`setattr_size_open`), unlocked and locked, through the call and the
+/// handler: a failed inode read and a failed manifest read.
+#[test]
+fn cr01_a_read_error_at_the_content_check_of_a_size_change_gives_eio_and_keeps_the_file() {
+    cr01_cases(Cr01Op::Extend, &[ReadFault::Inode(1), ReadFault::Manifest]);
+}
+
+/// The same class as CR-01 in the empty-file rule of the last release
+/// (`empty_rule`): a file with committed content is opened for writing again
+/// (FUSE-T opens files with `O_RDWR` also to read them, #15) and closed with
+/// no write. A failed manifest read was taken as "no manifest", and the
+/// release installed an empty manifest: the file lost its content. The
+/// release must give EIO and keep the file, also after a commit (the store
+/// works again).
+#[test]
+fn cr01_a_read_error_in_the_empty_file_rule_of_a_release_keeps_the_file() {
+    use crate::handlers::handle_release;
+    for handler in [false, true] {
+        let what = format!("handler={handler}");
+        let tuning = storage_engine::Tuning { pack_objects: 1, ..storage_engine::Tuning::default() };
+        let rig = rig_tuned(None, tuning);
+        let fs = Arc::clone(&rig.fs);
+        let (ino, fh) = fs.test_create(1, "r", 0o644, 0, 0, 0).unwrap();
+        let old = seeded(33, CR01_OLD);
+        assert_eq!(fs.test_write(fh, 0, &old), Ok(CR01_OLD as u32));
+        fs.test_release(ino, fh).unwrap();
+        rig.manual.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.commit_cut()).expect("the commit of the file");
+        let fh = fs.test_open(ino, libc::O_RDWR).unwrap().0;
+        rig.mem.fail_reads(true);
+        let r = if handler {
+            match handle_release(&fs, ino, fh) {
+                EmptyResult::Ok => Ok(()),
+                EmptyResult::Error(e) => Err(e),
+            }
+        } else {
+            fs.test_release(ino, fh)
+        };
+        rig.mem.fail_reads(false);
+        let read = fs.test_read(ino, 0, 1 << 20);
+        eprintln!("cr01 empty rule {what}: release {r:?}; read {:?}", read.as_ref().map(|b| (b.len(), *b == old)));
+        assert_eq!(r, Err(libc::EIO), "{what}: a failed manifest read in the release keeps its errno");
+        assert!(read.as_ref().is_ok_and(|b| *b == old), "{what}: the file kept its content");
+        rig.manual.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.commit_cut()).expect("a commit after the failed release");
+        assert!(fs.test_read(ino, 0, 1 << 20).is_ok_and(|b| b == old), "{what}: the file kept its content after a commit");
+        assert_eq!(fs.test_getattr(ino).ok().map(|a| a.size), Some(CR01_OLD as u64), "{what}: the file kept its size");
+    }
+}
+
+/// The same class as CR-01 in the empty-file rule of the destroy work
+/// (`destroy_steps`): a file with committed content is open for writing at
+/// the unmount, with no write. A failed manifest read was taken as "no
+/// manifest", and the destroy installed an empty manifest and committed it:
+/// the file lost its content (the destroy said it ended well). The destroy
+/// must report the file as not stored; it installs no empty manifest, so the
+/// final commit keeps the old one.
+#[test]
+fn cr01_a_read_error_in_the_empty_file_rule_of_the_destroy_keeps_the_file() {
+    let tuning = storage_engine::Tuning { pack_objects: 1, ..storage_engine::Tuning::default() };
+    let rig = rig_tuned(None, tuning);
+    let fs = Arc::clone(&rig.fs);
+    let (ino, fh) = fs.test_create(1, "d", 0o644, 0, 0, 0).unwrap();
+    let old = seeded(34, CR01_OLD);
+    assert_eq!(fs.test_write(fh, 0, &old), Ok(CR01_OLD as u32));
+    fs.test_release(ino, fh).unwrap();
+    rig.manual.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.commit_cut()).expect("the commit of the file");
+    let _fh = fs.test_open(ino, libc::O_RDWR).unwrap().0;
+    rig.mem.fail_reads(true);
+    let destroyed = rig.manual.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.test_destroy());
+    rig.mem.fail_reads(false);
+    // The destroy work ends the content store, so the test reads what it
+    // reported: it failed, and the failure names the file.
+    let failure = fs.final_failure();
+    eprintln!("cr01 destroy: destroyed {destroyed}; failure {failure:?}");
+    assert!(!destroyed, "a failed manifest read in the destroy work fails the destroy");
+    assert!(failure.as_deref().is_some_and(|f| f.contains(&format!("inode {ino} "))), "the failure names the file: {failure:?}");
 }

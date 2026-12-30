@@ -442,6 +442,19 @@ fn manifest_err(e: MetaError) -> i32 {
     libc::EIO
 }
 
+/// The errno of a failed read of the committed state of a file (its inode or
+/// its manifest) in a write step (CR-01 of the Phase 72 review): a read error
+/// is an errno, never "size 0" or "no content", which would make the write
+/// overwrite or lose the committed bytes. A busy store sets the busy mark of
+/// this thread, as `manifest_err` does. The caller maps `NotFound` first.
+fn meta_read_err(e: MetaError) -> i32 {
+    eprintln!("[{}][FUSE] metadata read error: {e}", ts());
+    if let MetaError::Io(io) = &e {
+        note_store_busy(io);
+    }
+    meta_error_to_errno(&e)
+}
+
 /// Set the busy mark of this thread, as a busy store call does (tests of
 /// the retry loops). See `chunk_store::mark_store_busy`.
 #[cfg(test)]
@@ -2578,7 +2591,9 @@ impl SliceFsFilesystem {
         }
         let (ino, generation, committed) = (g.file.ino, g.file.generation, g.file.last_committed_root);
         let digest = g.run_step(|| -> Result<Option<ObjectKey>, i32> {
-            if self.meta.get_manifest(ino).is_ok_and(|m| !m.is_empty()) {
+            // A read error is its errno, never "no manifest" (CR-01 of the
+            // Phase 72 review): an empty manifest would replace the content.
+            if self.has_manifest(ino)? {
                 return Ok(None);
             }
             self.meta.prepare_manifest(&[]).map(Some).map_err(manifest_err)
@@ -2619,7 +2634,7 @@ impl SliceFsFilesystem {
         }
         if matches!(g.file.write_mode, WriteMode::Streaming { .. }) && g.file.byte_count == 0 {
             // The empty-file rule (see `empty_rule`), in the hold.
-            if !g.file.cas_committed && !self.meta.get_manifest(ino).is_ok_and(|m| !m.is_empty()) {
+            if !g.file.cas_committed && !self.has_manifest(ino)? {
                 self.meta.set_manifest(ino, &[]).map_err(manifest_err)?;
             }
             return Ok(());
@@ -3332,10 +3347,33 @@ impl SliceFsFilesystem {
             })
     }
 
-    /// True if the committed file has bytes (so a fresh stream would lose them).
-    fn has_content(&self, ino: u64) -> bool {
-        self.meta.get_inode(ino).is_ok_and(|m| m.size > 0)
-            && self.meta.get_manifest(ino).is_ok_and(|m| !m.is_empty())
+    /// `Ok(true)` if the committed file has bytes (so a fresh stream would
+    /// lose them). A read error of the inode or the manifest is its errno
+    /// (CR-01 of the Phase 72 review): taken as "no content", it made a fresh
+    /// stream (or an empty base) replace the committed bytes, and the request
+    /// returned success.
+    fn has_content(&self, ino: u64) -> Result<bool, i32> {
+        Ok(self.committed_size(ino)? > 0 && self.has_manifest(ino)?)
+    }
+
+    /// The committed size of `ino` (0 if there is no such inode). A read error
+    /// is its errno (CR-01 of the Phase 72 review).
+    fn committed_size(&self, ino: u64) -> Result<u64, i32> {
+        match self.meta.get_inode(ino) {
+            Ok(m) => Ok(m.size),
+            Err(MetaError::NotFound(_)) => Ok(0),
+            Err(e) => Err(meta_read_err(e)),
+        }
+    }
+
+    /// `Ok(true)` if `ino` has a manifest with blocks (`Ok(false)` if it has
+    /// none). A read error is its errno (CR-01 of the Phase 72 review).
+    fn has_manifest(&self, ino: u64) -> Result<bool, i32> {
+        match self.meta.get_manifest(ino) {
+            Ok(m) => Ok(!m.is_empty()),
+            Err(MetaError::NotFound(_)) => Ok(false),
+            Err(e) => Err(meta_read_err(e)),
+        }
     }
 
     /// Switch the stream of the locked cell `g` to an overlay (D-02). Phase
@@ -3438,7 +3476,7 @@ impl SliceFsFilesystem {
         let old = self.meta.get_manifest(ino).ok().and_then(|m| m.first().copied());
         let (base, base_len) = match clone {
             Some(st) => (Some(st.finish(cs).map_err(store_err)?), next),
-            None if self.has_content(ino) => {
+            None if self.has_content(ino)? => {
                 let k = old.ok_or(libc::EIO)?;
                 (Some(k), content::Reader::open(cs, &k).map_err(store_err)?.len())
             }
@@ -4429,10 +4467,12 @@ impl SliceFsFilesystem {
                         // cell locked, takes no token, and cannot be dropped
                         // (no step is in flight: a stream writer waited above).
                         tries.fell_back();
-                        self.meta.get_inode(ino).map_or(0, |m| m.size)
+                        self.committed_size(ino)
                     } else {
-                        g.run_step(|| self.meta.get_inode(ino).map_or(0, |m| m.size))
+                        g.run_step(|| self.committed_size(ino))
                     };
+                    // A read error is its errno (CR-01): never offset 0.
+                    let size = size?;
                     if g.retired || g.file.generation != generation {
                         tries.dropped();
                         continue;
@@ -4487,6 +4527,8 @@ impl SliceFsFilesystem {
                 } else {
                     g.run_step(|| self.has_content(ino))
                 };
+                // A read error is its errno (CR-01): never a fresh stream.
+                let has = has?;
                 if g.retired || g.file.generation != generation {
                     tries.dropped();
                     continue;
@@ -5870,6 +5912,9 @@ impl SliceFsFilesystem {
                     } else {
                         g.run_step(|| self.has_content(ino))
                     };
+                    // A read error is its errno (CR-01): never an extension
+                    // of a stream with no base.
+                    let has = has?;
                     if g.retired {
                         return Ok(false);
                     }
@@ -9930,6 +9975,64 @@ mod tests {
         };
         let total = apply(8, dirty_move(5, 2));
         assert_eq!(apply(total, dirty_move(3, 10)), 12);
+    }
+
+    /// CR-01 of the Phase 72 review, at the base of a switch (`overlay_base`,
+    /// reached through `to_overlay` and `to_overlay_fallback` with a fresh
+    /// stream). A request reaches it only after a content check of the same
+    /// write that read the same nodes, so a hook that fails the next reads
+    /// cannot reach it there: this calls it directly. A read error of the
+    /// committed state must be an errno. Before the fix it was "no content",
+    /// and the switch installed an empty base over the committed bytes.
+    #[test]
+    fn cr01_the_base_of_a_switch_gives_the_errno_of_a_read_error() {
+        let tuning = storage_engine::Tuning { pack_objects: 1, ..storage_engine::Tuning::default() };
+        let rig = crate::patient_wait_tests::rig_tuned(None, tuning);
+        let fs = &rig.fs;
+        let (ino, fh) = fs.test_create(1, "b", 0o644, 0, 0, 0).unwrap();
+        fs.test_write(fh, 0, &[7u8; 64 << 10]).unwrap();
+        fs.test_release(ino, fh).unwrap();
+        let base = |fs: &SliceFsFilesystem| fs.overlay_base(ino, None, 0).map(|(base, len, _, _)| (base.is_some(), len));
+        assert_eq!(base(fs), Ok((true, 64 << 10)), "control: the base is the committed content");
+        fs.meta().test_fail_inode_reads(ino, 1);
+        let inode_fault = base(fs);
+        rig.manual.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.commit_cut()).expect("the commit");
+        rig.mem.fail_reads(true);
+        let manifest_fault = base(fs);
+        rig.mem.fail_reads(false);
+        eprintln!("cr01 overlay_base: inode fault {inode_fault:?}, manifest fault {manifest_fault:?}");
+        assert_eq!(inode_fault, Err(libc::EIO), "a failed inode read keeps its errno");
+        assert_eq!(manifest_fault, Err(libc::EIO), "a failed manifest read keeps its errno");
+        assert_eq!(base(fs), Ok((true, 64 << 10)), "the store works again");
+    }
+
+    /// CR-01 of the Phase 72 review: the reads of the committed state that the
+    /// write steps use. A missing inode or manifest is "no content" (a new
+    /// file); every other read error is EIO.
+    #[test]
+    fn cr01_the_reads_of_the_committed_state_give_the_errno_of_a_read_error() {
+        let tuning = storage_engine::Tuning { pack_objects: 1, ..storage_engine::Tuning::default() };
+        let rig = crate::patient_wait_tests::rig_tuned(None, tuning);
+        let fs = &rig.fs;
+        let (ino, fh) = fs.test_create(1, "c", 0o644, 0, 0, 0).unwrap();
+        fs.test_write(fh, 0, &[9u8; 4096]).unwrap();
+        fs.test_release(ino, fh).unwrap();
+        let (empty, efh) = fs.test_create(1, "e", 0o644, 0, 0, 0).unwrap();
+        fs.test_release(empty, efh).unwrap();
+        let gone = 1 << 40;
+        assert_eq!((fs.committed_size(ino), fs.has_manifest(ino), fs.has_content(ino)), (Ok(4096), Ok(true), Ok(true)));
+        assert_eq!((fs.committed_size(empty), fs.has_content(empty)), (Ok(0), Ok(false)), "a new empty file");
+        assert_eq!((fs.committed_size(gone), fs.has_manifest(gone), fs.has_content(gone)), (Ok(0), Ok(false), Ok(false)), "no such inode");
+        fs.meta().test_fail_inode_reads(ino, 1);
+        assert_eq!(fs.committed_size(ino), Err(libc::EIO), "a failed inode read");
+        fs.meta().test_fail_inode_reads(ino, 1);
+        assert_eq!(fs.has_content(ino), Err(libc::EIO), "a failed inode read in the content check");
+        rig.manual.drive(Duration::from_millis(10), Duration::from_secs(60), || fs.commit_cut()).expect("the commit");
+        rig.mem.fail_reads(true);
+        let (manifest, content) = (fs.has_manifest(ino), fs.has_content(ino));
+        rig.mem.fail_reads(false);
+        assert_eq!((manifest, content), (Err(libc::EIO), Err(libc::EIO)), "a failed manifest read");
+        assert_eq!(fs.has_content(ino), Ok(true), "the store works again");
     }
 }
 

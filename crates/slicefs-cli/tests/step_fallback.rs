@@ -1619,3 +1619,45 @@ fn policy_always_locked_write_shapes_read_back() {
     assert_eq!(post.after.steps_dropped, post.before.steps_dropped, "the post-apply loop: no dropped step");
     assert!(post.after.step_fallbacks > post.before.step_fallbacks, "the post-apply loop ran a locked cap step");
 }
+
+// ---- a read error of the committed state is an errno (Plan 72-09, CR-01) -----------
+
+/// CR-01 of the Phase 72 review, on a store in a directory: a file with 64 KiB
+/// of committed content is opened again (a fresh stream), and the inode reads
+/// of the request fail (`test_fail_inode_reads`). An append (one and two
+/// failed reads), a write at 0 and a size extension must each give EIO and
+/// keep the file, with the default policy and with every step locked. Before
+/// the fix the failed read was "size 0" or "no content": the request returned
+/// success and the committed bytes were lost.
+#[test]
+fn a_read_error_of_the_committed_state_gives_eio_and_keeps_the_file() {
+    const OLD: usize = 64 * KIB;
+    let mut wrong = Vec::new();
+    for locked in [false, true] {
+        for (what, append, fails) in [("append", true, 1), ("append", true, 2), ("write at 0", false, 1), ("extend", false, 1)] {
+            let case = format!("{what}, {fails} failed reads, locked={locked}");
+            let (mut fs, _dir) = fresh_fs();
+            if locked {
+                fs.set_step_policy(Arc::new(AlwaysLocked));
+            }
+            let (ino, fh) = fs.test_create(1, "c", 0o644, 0, 0, 0).unwrap();
+            let old = seeded(97, OLD);
+            fs.test_write(fh, 0, &old).unwrap();
+            fs.test_release(ino, fh).unwrap();
+            let fh = fs.test_open(ino, libc::O_RDWR | if append { libc::O_APPEND } else { 0 }).unwrap().0;
+            fs.meta().test_fail_inode_reads(ino, fails);
+            let r = if what == "extend" {
+                fs.test_setattr(ino, None, None, None, Some(2 * OLD as u64), Some(fh), None).map(|_| ())
+            } else {
+                fs.test_write(fh, 0, &seeded(98, 4 * KIB)).map(|_| ())
+            };
+            fs.meta().test_fail_inode_reads(ino, 0);
+            fs.test_release(ino, fh).unwrap();
+            let kept = fs.test_read(ino, 0, 1 << 20).is_ok_and(|b| b == old);
+            if r != Err(libc::EIO) || !kept {
+                wrong.push(format!("{case}: result {r:?}, file kept: {kept}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "wrong cases:\n{}", wrong.join("\n"));
+}

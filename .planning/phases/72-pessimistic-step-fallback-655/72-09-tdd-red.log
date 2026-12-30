@@ -1,0 +1,93 @@
+# 72-09 red runs. Each block: the new tests run on the code before the fix (the tests are in the tree, the fix is not).
+
+# Task 1 (CR-01): a read error of the committed state
+# HEAD df8f7ca54170130dbaa28aa5bf2bc827e882f554 (+ the new tests, uncommitted)
+# run: cargo test -p slicefs --lib cr01_
+test filesystem::tests::cr01_the_base_of_a_switch_gives_the_errno_of_a_read_error ... FAILED
+test patient_wait_tests::cr01_a_read_error_in_the_empty_file_rule_of_a_release_keeps_the_file ... FAILED
+test patient_wait_tests::cr01_a_read_error_at_the_content_check_of_a_write_gives_eio_and_keeps_the_file ... FAILED
+test patient_wait_tests::cr01_a_read_error_at_the_content_check_of_a_size_change_gives_eio_and_keeps_the_file ... FAILED
+test patient_wait_tests::cr01_a_read_error_at_the_size_read_of_an_append_gives_eio_and_keeps_the_file ... FAILED
+cr01 overlay_base: inode fault Ok((false, 0)), manifest fault Ok((false, 0))
+cr01 empty rule handler=false: release Ok(()); read Ok((0, false))
+cr01 WriteAt0, Inode(1), locked=false, handler=false: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 0
+cr01 WriteAt0, Manifest, locked=false, handler=false: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 0
+cr01 WriteAt0, Inode(1), locked=false, handler=true: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 0
+cr01 WriteAt0, Manifest, locked=false, handler=true: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 0
+cr01 WriteAt0, Inode(1), locked=true, handler=false: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 2
+cr01 WriteAt0, Manifest, locked=true, handler=false: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 2
+cr01 WriteAt0, Inode(1), locked=true, handler=true: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 2
+cr01 WriteAt0, Manifest, locked=true, handler=true: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 2
+CR01 WRONG WriteAt0, Inode(1), locked=false, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+CR01 WRONG WriteAt0, Manifest, locked=false, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+CR01 WRONG WriteAt0, Inode(1), locked=false, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+CR01 WRONG WriteAt0, Manifest, locked=false, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+CR01 WRONG WriteAt0, Inode(1), locked=true, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+CR01 WRONG WriteAt0, Manifest, locked=true, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+CR01 WRONG WriteAt0, Inode(1), locked=true, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+CR01 WRONG WriteAt0, Manifest, locked=true, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+cr01 Extend, Inode(1), locked=false, handler=false: result Ok(()); open read Ok((131072, false)); release Ok(()); closed read Ok((131072, false)); size Some(131072); fallbacks 0
+cr01 Extend, Manifest, locked=false, handler=false: result Ok(()); open read Ok((131072, false)); release Ok(()); closed read Ok((131072, false)); size Some(131072); fallbacks 0
+cr01 Extend, Inode(1), locked=false, handler=true: result Ok(()); open read Ok((131072, false)); release Ok(()); closed read Ok((131072, false)); size Some(131072); fallbacks 0
+cr01 Extend, Manifest, locked=false, handler=true: result Ok(()); open read Ok((131072, false)); release Ok(()); closed read Ok((131072, false)); size Some(131072); fallbacks 0
+cr01 Extend, Inode(1), locked=true, handler=false: result Ok(()); open read Ok((131072, false)); release Ok(()); closed read Ok((131072, false)); size Some(131072); fallbacks 1
+cr01 Extend, Manifest, locked=true, handler=false: result Ok(()); open read Ok((131072, false)); release Ok(()); closed read Ok((131072, false)); size Some(131072); fallbacks 1
+cr01 Extend, Inode(1), locked=true, handler=true: result Ok(()); open read Ok((131072, false)); release Ok(()); closed read Ok((131072, false)); size Some(131072); fallbacks 1
+cr01 Extend, Manifest, locked=true, handler=true: result Ok(()); open read Ok((131072, false)); release Ok(()); closed read Ok((131072, false)); size Some(131072); fallbacks 1
+CR01 WRONG Extend, Inode(1), locked=false, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(131072)
+CR01 WRONG Extend, Manifest, locked=false, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(131072)
+CR01 WRONG Extend, Inode(1), locked=false, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(131072)
+CR01 WRONG Extend, Manifest, locked=false, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(131072)
+CR01 WRONG Extend, Inode(1), locked=true, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(131072)
+CR01 WRONG Extend, Manifest, locked=true, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(131072)
+CR01 WRONG Extend, Inode(1), locked=true, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(131072)
+CR01 WRONG Extend, Manifest, locked=true, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(131072)
+cr01 Append, Inode(1), locked=false, handler=false: result Ok(()); open read Ok((69632, false)); release Ok(()); closed read Ok((69632, false)); size Some(69632); fallbacks 0
+cr01 Append, Inode(2), locked=false, handler=false: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 0
+cr01 Append, Manifest, locked=false, handler=false: result Ok(()); open read Ok((69632, false)); release Ok(()); closed read Ok((69632, false)); size Some(69632); fallbacks 0
+cr01 Append, Inode(1), locked=false, handler=true: result Ok(()); open read Ok((69632, false)); release Ok(()); closed read Ok((69632, false)); size Some(69632); fallbacks 0
+cr01 Append, Inode(2), locked=false, handler=true: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 0
+cr01 Append, Manifest, locked=false, handler=true: result Ok(()); open read Ok((69632, false)); release Ok(()); closed read Ok((69632, false)); size Some(69632); fallbacks 0
+cr01 Append, Inode(1), locked=true, handler=false: result Ok(()); open read Ok((69632, false)); release Ok(()); closed read Ok((69632, false)); size Some(69632); fallbacks 3
+cr01 Append, Inode(2), locked=true, handler=false: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 3
+cr01 Append, Manifest, locked=true, handler=false: result Ok(()); open read Ok((69632, false)); release Ok(()); closed read Ok((69632, false)); size Some(69632); fallbacks 2
+cr01 Append, Inode(1), locked=true, handler=true: result Ok(()); open read Ok((69632, false)); release Ok(()); closed read Ok((69632, false)); size Some(69632); fallbacks 3
+cr01 Append, Inode(2), locked=true, handler=true: result Ok(()); open read Ok((4096, false)); release Ok(()); closed read Ok((4096, false)); size Some(4096); fallbacks 3
+cr01 Append, Manifest, locked=true, handler=true: result Ok(()); open read Ok((69632, false)); release Ok(()); closed read Ok((69632, false)); size Some(69632); fallbacks 2
+CR01 WRONG Append, Inode(1), locked=false, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: true); the content changed (after the release; old bytes kept: true); the size is Some(69632)
+CR01 WRONG Append, Inode(2), locked=false, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+CR01 WRONG Append, Manifest, locked=false, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(69632)
+CR01 WRONG Append, Inode(1), locked=false, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: true); the content changed (after the release; old bytes kept: true); the size is Some(69632)
+CR01 WRONG Append, Inode(2), locked=false, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+CR01 WRONG Append, Manifest, locked=false, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(69632)
+CR01 WRONG Append, Inode(1), locked=true, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: true); the content changed (after the release; old bytes kept: true); the size is Some(69632)
+CR01 WRONG Append, Inode(2), locked=true, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+CR01 WRONG Append, Manifest, locked=true, handler=false: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(69632)
+CR01 WRONG Append, Inode(1), locked=true, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: true); the content changed (after the release; old bytes kept: true); the size is Some(69632)
+CR01 WRONG Append, Inode(2), locked=true, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(4096)
+CR01 WRONG Append, Manifest, locked=true, handler=true: the result is Ok(()), not EIO; the content changed (handle open; old bytes kept: false); the content changed (after the release; old bytes kept: false); the size is Some(69632)
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 879 filtered out; finished in 0.09s
+
+# Task 1 (CR-01, same class): the empty-file rule of the destroy work (destroy_steps)
+# the fix is in the tree except this one line, which has the old code again: !self.meta.get_manifest(ino).is_ok_and(|m| !m.is_empty())
+# run: cargo test -p slicefs --lib cr01_a_read_error_in_the_empty_file_rule_of_the_destroy -- --nocapture
+cr01 destroy: destroyed true; failure None
+thread 'patient_wait_tests::cr01_a_read_error_in_the_empty_file_rule_of_the_destroy_keeps_the_file' (145833170) panicked at crates/slicefs/src/patient_wait_tests.rs:4069:5:
+test patient_wait_tests::cr01_a_read_error_in_the_empty_file_rule_of_the_destroy_keeps_the_file ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 884 filtered out; finished in 0.01s
+
+# Task 1 (CR-01), integration level: crates/slicefs/src/filesystem.rs of HEAD df8f7ca5 (no fix) with the new test of step_fallback.rs
+# run: cargo test -p slicefs-cli --test step_fallback a_read_error_of_the_committed_state
+test a_read_error_of_the_committed_state_gives_eio_and_keeps_the_file ... FAILED
+thread 'a_read_error_of_the_committed_state_gives_eio_and_keeps_the_file' (145874683) panicked at crates/slicefs-cli/tests/step_fallback.rs:1662:5:
+wrong cases:
+append, 1 failed reads, locked=false: result Ok(()), file kept: false
+append, 2 failed reads, locked=false: result Ok(()), file kept: false
+write at 0, 1 failed reads, locked=false: result Ok(()), file kept: false
+extend, 1 failed reads, locked=false: result Ok(()), file kept: false
+append, 1 failed reads, locked=true: result Ok(()), file kept: false
+append, 2 failed reads, locked=true: result Ok(()), file kept: false
+write at 0, 1 failed reads, locked=true: result Ok(()), file kept: false
+extend, 1 failed reads, locked=true: result Ok(()), file kept: false
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 57 filtered out; finished in 2.26s
+
