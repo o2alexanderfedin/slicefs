@@ -32,3 +32,47 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out;
 error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
 RESULT M28: red
 tree under crates/ clean after restore: True
+
+## M29: the gap arm ignores the Locked decision (crates/slicefs/src/filesystem.rs)
+test sites_a_gap_drop_16 ... FAILED
+thread 'sites_a_gap_drop_16' (141772716) panicked at crates/slicefs-cli/tests/step_fallback.rs:569:5:
+assertion `left == right` failed: 6 steps_dropped, 2 step_fallbacks, and no step_tries (no EIO exit)
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 16, step_fallbacks: 0 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 6, step_fallbacks: 2 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 5.78s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M29: red
+tree under crates/ clean after restore: True
+
+## M30: the append size read runs unlocked under a Locked decision (crates/slicefs/src/filesystem.rs)
+test policy_always_locked_append_to_a_file_with_content ... FAILED
+thread 'policy_always_locked_append_to_a_file_with_content' (141775098) panicked at crates/slicefs-cli/tests/step_fallback.rs:697:5:
+assertion `left == right` failed: three fallback steps (size read, content check, switch), no dropped step
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 4 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 5 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.33s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M30: red
+tree under crates/ clean after restore: True
+
+## M31: the content check runs unlocked under a Locked decision (crates/slicefs/src/filesystem.rs)
+test policy_always_locked_first_write_of_a_new_file ... FAILED
+thread 'policy_always_locked_first_write_of_a_new_file' (141776864) panicked at crates/slicefs-cli/tests/step_fallback.rs:670:5:
+assertion `left == right` failed: two fallback steps (the content check and the in-order step), no dropped step
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 1 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 2 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.30s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M31: red
+tree under crates/ clean after restore: True
+
+## M32: the interim exit at 16 drops in a row is back (crates/slicefs/src/filesystem.rs)
+test policy_after_20_in_order_drop_1000 ... FAILED
+thread 'policy_after_20_in_order_drop_1000' (141778084) panicked at crates/slicefs-cli/tests/step_fallback.rs:619:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(16384)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.25s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M32: red
+tree under crates/ clean after restore: True

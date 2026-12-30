@@ -4363,12 +4363,12 @@ impl SliceFsFilesystem {
                 // The handle was released while a step ran unlocked.
                 return Err(libc::EBADF);
             }
-            // The `off` mode: the policy gives up at `STEP_TRIES` drops in a
-            // row (the old rule, EIO and `step_tries`). The second test
-            // is the interim rule of the step kinds that have no locked twin
-            // yet (Plan 72-04 removes it).
+            // The `off` mode: the policy gives up at 16 drops in a
+            // row (the old rule, EIO and `step_tries`). With any other policy
+            // every step kind of this loop has a locked twin, so no count of
+            // drops ends the call: after K drops the next step runs locked.
             let decision = tries.decide();
-            if decision == StepDecision::GiveUp || tries.in_a_row() >= STEP_TRIES {
+            if decision == StepDecision::GiveUp {
                 tries.gave_up();
                 // No other write changes the stream while a step is in flight
                 // (they wait for the token), nor an overlay while a writer is
@@ -4402,7 +4402,15 @@ impl SliceFsFilesystem {
                     s.byte_count
                 } else {
                     let generation = s.generation;
-                    let size = g.run_step(|| self.meta.get_inode(ino).map_or(0, |m| m.size));
+                    let size = if decision == StepDecision::Locked {
+                        // The fallback (#655, D-01): the read runs with the
+                        // cell locked, takes no token, and cannot be dropped
+                        // (no step is in flight: a stream writer waited above).
+                        tries.fell_back();
+                        self.meta.get_inode(ino).map_or(0, |m| m.size)
+                    } else {
+                        g.run_step(|| self.meta.get_inode(ino).map_or(0, |m| m.size))
+                    };
                     if g.retired || g.file.generation != generation {
                         tries.dropped();
                         continue;
@@ -4449,7 +4457,14 @@ impl SliceFsFilesystem {
                 true
             } else {
                 let generation = g.file.generation;
-                let has = g.run_step(|| self.has_content(ino));
+                let has = if decision == StepDecision::Locked {
+                    // The fallback (#655, D-01): the check runs with the cell
+                    // locked, takes no token, and cannot be dropped.
+                    tries.fell_back();
+                    self.has_content(ino)
+                } else {
+                    g.run_step(|| self.has_content(ino))
+                };
                 if g.retired || g.file.generation != generation {
                     tries.dropped();
                     continue;
@@ -4467,11 +4482,28 @@ impl SliceFsFilesystem {
                 // reordered writes: stream the pending writes and the gap as zeros
                 // (O(1) memory), one step at a time, and go on.
                 let piece = pending.first_key_value().filter(|(o, _)| **o < offset).map(|(&o, v)| (o, v.clone()));
-                let r = match &piece {
-                    Some((o, v)) => self.stream_step(&mut g, *o, v, Some(*o)),
-                    None => self.stream_step(&mut g, offset, &[], None),
+                let (zeros_to, bytes, key) = match &piece {
+                    Some((o, v)) => (*o, v.as_slice(), Some(*o)),
+                    None => (offset, &[][..], None),
                 };
-                match r {
+                if decision == StepDecision::Locked {
+                    // The fallback (#655, D-01): the step runs with the cell
+                    // locked and cannot be dropped. A stream writer waited
+                    // for the token at the top of this turn.
+                    if g.stepping.is_some() {
+                        g.wait_step()?;
+                        continue;
+                    }
+                    tries.fell_back();
+                    let r = self.stream_step_fallback(&mut g, zeros_to, bytes, key);
+                    if let Err(e) = locked_step_done(r, &mut g.notes, "gap") {
+                        eprintln!("[{}][FUSE] test_write: CAS I/O error while filling a gap", ts());
+                        return Err(e);
+                    }
+                    tries.published();
+                    continue;
+                }
+                match self.stream_step(&mut g, zeros_to, bytes, key) {
                     Ok(true) => tries.published(),
                     Ok(false) => tries.dropped(),
                     Err(e) => {

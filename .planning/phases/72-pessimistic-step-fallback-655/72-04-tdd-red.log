@@ -21,3 +21,29 @@ assertion `left == right` failed: the failed locked step gives EIO
  right: Err(5)
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 1.17s
 # restored, tree under crates/ clean: True
+
+# red before the change (Task 3), HEAD 97d7b01661898b512a751f5a0807e671c8f77e56, tests uncommitted: the content check and the append size read have no locked twin yet
+# run: cargo test -p slicefs-cli --test step_fallback -- policy_always_locked_first_write_of_a_new_file policy_always_locked_append_to_a_file_with_content policy_off_switch_drop_16_gives_eio
+test policy_off_switch_drop_16_gives_eio ... ok
+test policy_always_locked_append_to_a_file_with_content ... FAILED
+test policy_always_locked_first_write_of_a_new_file ... FAILED
+thread 'policy_always_locked_append_to_a_file_with_content' (141763552) panicked at crates/slicefs-cli/tests/step_fallback.rs:689:5:
+assertion `left == right` failed: three fallback steps (size read, content check, switch), no dropped step
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 2 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 4 }
+thread 'policy_always_locked_first_write_of_a_new_file' (141763553) panicked at crates/slicefs-cli/tests/step_fallback.rs:662:5:
+assertion `left == right` failed: two fallback steps (the content check and the in-order step), no dropped step
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 1 }
+ right: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 2 }
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.50s
+
+# break: the Off policy no longer gives up at 16 drops (the GiveUp exit of write_in_cell is gone) (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test step_fallback -- --exact policy_off_switch_drop_16_gives_eio
+# exit: 101
+test policy_off_switch_drop_16_gives_eio ... FAILED
+thread 'policy_off_switch_drop_16_gives_eio' (141781279) panicked at crates/slicefs-cli/tests/step_fallback.rs:646:5:
+assertion `left == right` failed
+  left: Ok(4096)
+ right: Err(5)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.31s
+# restored, tree under crates/ clean: True

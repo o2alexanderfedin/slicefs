@@ -528,3 +528,179 @@ fn policy_always_locked_cap_step_failure_gives_eio() {
     fs.test_release(ino, fh).unwrap();
     assert!(fs.test_read(ino, 0, 32 << 20).unwrap() == model, "content after the release");
 }
+
+// ---- site A: the gap fill, the content check, the append size read (Plan 72-04) ------
+
+/// What one write with a gap past the reorder window left behind, with `drops`
+/// dropped steps armed.
+struct Gap {
+    fs: SliceFsFilesystem,
+    _dir: TempDir,
+    ino: u64,
+    fh: u64,
+    at: usize,
+    result: Result<u32, i32>,
+    before: BusySnapshot,
+    after: BusySnapshot,
+}
+
+/// A new stream file with 16 KiB in order, then a 4 KiB write at `16 KiB +
+/// REORDER_WINDOW + 4 KiB`: a jump past the reorder window, so the write first
+/// streams the gap as zeros (one step), then pushes its bytes in order (a
+/// second step). `drops` dropped steps are armed for that write only.
+fn gap(drops: usize) -> Gap {
+    let (fs, dir) = fresh_fs();
+    let (ino, fh, _) = stream_file(&fs);
+    let at = 16 * KIB + slicefs_cli::filesystem::REORDER_WINDOW + 4 * KIB;
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    fs.test_drop_steps(drops);
+    let result = fs.test_write(fh, at as u64, &seeded(98, 4 * KIB));
+    fs.test_drop_steps(0);
+    let after = counters.snapshot();
+    Gap { fs, _dir: dir, ino, fh, at, result, before, after }
+}
+
+fn check_gap(r: Gap) {
+    assert_eq!(r.result, Ok(4 * KIB as u32), "the write returns success");
+    // The default policy `After(3)`: the gap step is dropped 3 times and then
+    // runs locked; the in-order step after it is dropped 3 times and then runs
+    // locked. 6 dropped steps, 2 fallbacks, and no EIO exit.
+    assert_eq!(
+        r.after,
+        BusySnapshot { steps_dropped: r.before.steps_dropped + 6, step_fallbacks: r.before.step_fallbacks + 2, ..r.before },
+        "6 steps_dropped, 2 step_fallbacks, and no step_tries (no EIO exit)"
+    );
+    assert!(r.fs.test_is_streaming(r.fh), "the write stayed in order");
+    let mut model = seeded(95, 16 * KIB);
+    put(&mut model, r.at, &seeded(98, 4 * KIB));
+    let len = model.len() as u32;
+    assert!(r.fs.test_read(r.ino, 0, len).unwrap() == model, "content before the release");
+    r.fs.test_release(r.ino, r.fh).unwrap();
+    assert!(r.fs.test_read(r.ino, 0, len).unwrap() == model, "content after the release");
+}
+
+/// A declared control: 15 dropped steps in a row end with the 16th step
+/// published, with the old rule and with the fallback.
+#[test]
+fn sites_a_gap_drop_15() {
+    check_gap(gap(15));
+}
+
+/// 16 dropped steps in a row of the gap step: EIO with the old rule.
+#[test]
+fn sites_a_gap_drop_16() {
+    check_gap(gap(16));
+}
+
+#[test]
+fn sites_a_gap_drop_17() {
+    check_gap(gap(17));
+}
+
+#[test]
+fn sites_a_gap_drop_1000() {
+    check_gap(gap(1000));
+}
+
+/// K above 16 is valid (D-05): with `After(20)`, 1000 armed drops give 20
+/// dropped steps, then one locked step. No interim exit at 16 is left.
+#[test]
+fn policy_after_20_in_order_drop_1000() {
+    let (mut fs, _dir) = fresh_fs();
+    fs.set_step_policy(Arc::new(After(20)));
+    let (ino, fh, mut model) = stream_file(&fs);
+    let more = seeded(96, 16 * KIB);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    fs.test_drop_steps(1000);
+    let r = fs.test_write(fh, 16 * KIB as u64, &more);
+    fs.test_drop_steps(0);
+    assert_eq!(r, Ok(more.len() as u32), "the write returns success");
+    assert_eq!(
+        counters.snapshot(),
+        BusySnapshot { steps_dropped: before.steps_dropped + 20, step_fallbacks: before.step_fallbacks + 1, ..before },
+        "20 steps_dropped, 1 step_fallbacks, no step_tries"
+    );
+    put(&mut model, 16 * KIB, &more);
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content before the release");
+    fs.test_release(ino, fh).unwrap();
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content after the release");
+}
+
+/// The policy `Off` is the old rule for the switch too: 16 dropped steps in a
+/// row give EIO, count one `step_tries` and 16 `steps_dropped`, no fallback,
+/// and change nothing in the file.
+#[test]
+fn policy_off_switch_drop_16_gives_eio() {
+    let (mut fs, _dir) = fresh_fs();
+    fs.set_step_policy(Arc::new(Off));
+    let (ino, fh) = fs.test_create(1, "s", 0o644, 0, 0, 0).unwrap();
+    let model = seeded(95, 64 * KIB);
+    fs.test_write(fh, 0, &model).unwrap();
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    fs.test_drop_steps(16);
+    let r = fs.test_write(fh, 0, &seeded(97, 4 * KIB));
+    fs.test_drop_steps(0);
+    assert_eq!(r, Err(libc::EIO));
+    assert_eq!(
+        counters.snapshot(),
+        BusySnapshot { step_tries: before.step_tries + 1, steps_dropped: before.steps_dropped + 16, ..before },
+        "one step_tries, 16 steps_dropped, no step_fallbacks"
+    );
+    assert!(fs.test_is_streaming(fh), "the failed write changed nothing");
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "the failed write changed nothing");
+    fs.test_release(ino, fh).unwrap();
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content after the release");
+}
+
+/// `AlwaysLocked`, the first write of a new file: the content check (is there
+/// committed content that a fresh stream would lose?) and the in-order step
+/// both run locked. Two fallbacks, no dropped step.
+#[test]
+fn policy_always_locked_first_write_of_a_new_file() {
+    let (mut fs, _dir) = fresh_fs();
+    fs.set_step_policy(Arc::new(AlwaysLocked));
+    let (ino, fh) = fs.test_create(1, "n", 0o644, 0, 0, 0).unwrap();
+    let data = seeded(95, 16 * KIB);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    assert_eq!(fs.test_write(fh, 0, &data), Ok(data.len() as u32));
+    assert_eq!(
+        counters.snapshot(),
+        BusySnapshot { step_fallbacks: before.step_fallbacks + 2, ..before },
+        "two fallback steps (the content check and the in-order step), no dropped step"
+    );
+    assert!(fs.test_is_streaming(fh), "the write stayed in order");
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == data, "content before the release");
+    fs.test_release(ino, fh).unwrap();
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == data, "content after the release");
+}
+
+/// `AlwaysLocked`, an `O_APPEND` write to a file with 64 KiB of committed
+/// content: the size read, the content check and the switch to an overlay run
+/// locked. Three fallbacks, no dropped step; the bytes land at 64 KiB.
+#[test]
+fn policy_always_locked_append_to_a_file_with_content() {
+    let (mut fs, _dir) = fresh_fs();
+    fs.set_step_policy(Arc::new(AlwaysLocked));
+    let (ino, fh) = fs.test_create(1, "a", 0o644, 0, 0, 0).unwrap();
+    let mut model = seeded(95, 64 * KIB);
+    fs.test_write(fh, 0, &model).unwrap();
+    fs.test_release(ino, fh).unwrap();
+    let (fh, _) = fs.test_open(ino, libc::O_WRONLY | libc::O_APPEND).unwrap();
+    let tail = seeded(99, 4 * KIB);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    assert_eq!(fs.test_write_at(fh, 0, &tail), Ok((tail.len() as u32, 64 * KIB as u64)), "the bytes land at 64 KiB");
+    assert_eq!(
+        counters.snapshot(),
+        BusySnapshot { step_fallbacks: before.step_fallbacks + 3, ..before },
+        "three fallback steps (size read, content check, switch), no dropped step"
+    );
+    put(&mut model, 64 * KIB, &tail);
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content before the release");
+    fs.test_release(ino, fh).unwrap();
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content after the release");
+}
