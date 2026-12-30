@@ -26,6 +26,7 @@ use lab_facade::{
     CrashModel, ErrorKind, Exec, Fault, FaultRule, GcTicket, Result, SeededSource, Session, World,
 };
 use std::sync::Arc;
+use std::time::Instant;
 
 pub(crate) const PROPERTY: Property = Property {
     name: "old_writer",
@@ -335,6 +336,20 @@ fn look(r: &Run, s: &dyn Session, number: usize, records: &[usize], what: &str) 
     Ok(())
 }
 
+/// Diagnostics only. Record completed stages and existing storage counters,
+/// without adding storage operations or changing any scheduling deadline.
+fn progress(start: Instant, stage: &str, world: &dyn World) {
+    if std::env::var_os("LAB_CASES").is_some() {
+        let counters = world.meter().snapshot();
+        eprintln!(
+            "LAB-OLD-WRITER stage={stage} elapsed_ms={} syncs={} fs_syncs={}",
+            start.elapsed().as_millis(),
+            counters.get("syncs").copied().unwrap_or(0),
+            counters.get("fs_syncs").copied().unwrap_or(0),
+        );
+    }
+}
+
 /// One run. Gives how the new writers ran beside the old call. A wrong answer
 /// of the old writer does not stop the run: the loss is worse.
 fn one(lab: &Lab, model: CrashModel, call: Call, way: Way, at: u64) -> Check<Beside> {
@@ -356,8 +371,10 @@ fn run_one(
     at: u64,
     answers: &mut Vec<String>,
 ) -> Check<Beside> {
+    let start = Instant::now();
     let r = Run::new(lab, model, call, way)?;
     let ticket = r.ticket()?;
+    progress(start, "setup", &*r.shared);
     let lost = match call {
         Call::CommitLost => lose_answer(&r)?,
         _ => false,
@@ -375,6 +392,7 @@ fn run_one(
             newer(&r)
         },
     );
+    progress(start, "race-joined", &*r.shared);
     if how == Beside::NotStopped {
         return Ok(how);
     }
@@ -414,6 +432,7 @@ fn run_one(
     if way.gc != NewGc::None {
         gc(&*third, &live)?;
     }
+    progress(start, "newest-gc", &*r.shared);
     look(
         &r,
         &*third,
@@ -442,6 +461,7 @@ fn run_one(
     } = r;
     old_view.end();
     drop((old, old_view));
+    progress(start, "before-first-crash", &*shared);
     shared.crash();
     if way.two_hosts {
         host2.crash();
@@ -477,11 +497,13 @@ fn run_one(
     }
     next_head(&*s, 13)?;
     drop(s);
+    progress(start, "before-second-crash", &*shared);
     shared.crash();
     let s = writer(lab, &View::of_host(&shared, &host2).world())?;
     for set in [&sets.live, &sets.hit, &sets.dead, &sets.staged, &sets.new] {
         all_there(&*s, set, "put again and committed, after a crash")?;
     }
+    progress(start, "verified-after-second-crash", &*shared);
     Ok(how)
 }
 
@@ -528,8 +550,20 @@ fn each_stop(lab: &Lab, model: CrashModel, call: Call, way: Way) -> Check<Option
     }
     let mut stopped = 0;
     let mut failures = Failures::default();
+    let trace = std::env::var_os("LAB_CASES").is_some();
     for at in stops(calls, STOPS) {
-        match one(lab, model, call, way, at) {
+        let start = Instant::now();
+        if trace {
+            eprintln!("LAB-OLD-WRITER start call={call:?} way={way:?} stop={at}/{calls}");
+        }
+        let got = one(lab, model, call, way, at);
+        if trace {
+            eprintln!(
+                "LAB-OLD-WRITER end call={call:?} way={way:?} stop={at}/{calls} elapsed_ms={} result={got:?}",
+                start.elapsed().as_millis()
+            );
+        }
+        match got {
             Ok(how) => stopped += usize::from(how != Beside::NotStopped),
             Err(e) => failures.add(&format!("stopped at call {at} of {calls}"), e),
         }

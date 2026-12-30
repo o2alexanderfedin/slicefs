@@ -6,6 +6,7 @@ use crate::worlds::{Place, s3_target};
 use clap::ValueEnum;
 use lab_conformance::{Outcome, all};
 use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -228,6 +229,15 @@ fn try_process(cell: &Cell, exe: &Path, end: Instant) -> std::io::Result<Outcome
         if Instant::now() >= end {
             child.kill()?;
             child.wait()?;
+            // The row directory is deleted on return. Keep a bounded tail
+            // of diagnostics even when the row did not produce a result.
+            match output_tail(&path) {
+                Ok(tail) => eprintln!(
+                    "LAB-MATRIX-TIMEOUT candidate={} property={} partial output:\n{tail}",
+                    cell.candidate, cell.property
+                ),
+                Err(e) => eprintln!("LAB-MATRIX-TIMEOUT could not read partial output: {e}"),
+            }
             let why = "stopped: the time of the candidate was over before the property ended";
             return Ok(Outcome::NotRun(why.into()));
         }
@@ -239,6 +249,17 @@ fn try_process(cell: &Cell, exe: &Path, end: Instant) -> std::io::Result<Outcome
         Some(o) if status.success() => o,
         _ => no_result(status.code(), &status.to_string(), &text),
     })
+}
+
+/// Read at most 16 KiB of partial row output; do not load the entire log.
+fn output_tail(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let max = 16 * 1024;
+    file.seek(SeekFrom::Start(len.saturating_sub(max)))?;
+    let mut tail = Vec::new();
+    file.take(max).read_to_end(&mut tail)?;
+    Ok(String::from_utf8_lossy(&tail).into_owned())
 }
 
 /// A process that ended with no result.
@@ -309,6 +330,18 @@ mod tests {
         assert!(why.contains("exit 101") && why.contains("/ why /"), "{why}");
         let got = no_result(Some(WRONG_CELL.into()), "exit 2", "no property x");
         assert_eq!(got, Outcome::NotRun("runner: no property x".into()));
+    }
+
+    #[test]
+    fn timeout_output_tail_is_bounded_and_keeps_last_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output");
+        let mut data = vec![b'x'; 32 * 1024];
+        data.extend_from_slice(b"\nLAB-OLD-WRITER last progress\n");
+        fs::write(&path, data).unwrap();
+        let tail = output_tail(&path).unwrap();
+        assert_eq!(tail.len(), 16 * 1024);
+        assert!(tail.ends_with("LAB-OLD-WRITER last progress\n"));
     }
 
     #[test]
