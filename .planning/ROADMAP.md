@@ -298,6 +298,8 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 - [x] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit (completed 2026-12-26)
 - [x] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss (completed 2026-12-29)
 - [ ] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
+- [ ] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss
+- [x] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
 - [ ] **Phase 73: Close #170 and docs** - S7 and a slow disk give no EIO; `docs/user/limits.md` says what a wait is and how to leave a stuck store
 
 ### Phase 67: Evidence, counters and red tests
@@ -459,7 +461,7 @@ Plans:
   2. After K dropped steps (default 3, key `write.step_fallback` in `Config` with `off` or a number, injected through `App`) the step runs with the cell locked; `off` keeps the old behavior (STEP-01).
   3. `slicefs stats` shows the dropped steps and the fallbacks, and a test sees both counters go up (STEP-02).
   4. A reader of another file is not blocked while file A falls back; a writer plus an fsync loop on one file gives no EIO; the rank checker and the stress harness (`drop_every`) show no deadlock (STEP-03).
-**Plans**: 7/8 plans executed
+**Plans**: 8/8 plans executed
 
 Plans:
 **Wave 1**
@@ -484,7 +486,7 @@ Plans:
 - [x] 72-07-PLAN.md — real fsync inside a step (test seams), errno through the locked twins, `AlwaysLocked` broad regression, long stress and deadlock runs
 
 **Wave 8** *(blocked on Wave 7 completion)*
-- [ ] 72-08-PLAN.md — final gate: every target under `timeout 590`, clippy, loom, inventories, docs, Linux `run.sh all`, coverage 95.00, mutation tally (41)
+- [x] 72-08-PLAN.md — final gate: every target under `timeout 590`, clippy, loom, inventories, docs, Linux `run.sh all`, coverage 95.00, mutation tally (45 red records)
 
 ### Phase 73: Close #170 and docs
 

@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 71
 current_phase_name: "Release, replay and commit on a busy store (#422)"
 status: planning
-stopped_at: Completed 72-07-PLAN.md
-last_updated: "2026-12-30T03:25:32.863Z"
+stopped_at: Completed 72-08-PLAN.md
+last_updated: "2026-12-30T08:10:00.000Z"
 last_activity: 2026-12-26
 last_activity_desc: Phase 70 complete, transitioned to Phase 71
-state_head: 6ece8119ab926f0eea5f217a8b3297a1674e7558
+state_head: 1af7cbfd
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 30
-  completed_plans: 29
+  completed_plans: 30
   percent: 14
 ---
 

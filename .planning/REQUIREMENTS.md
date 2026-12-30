@@ -43,9 +43,9 @@
 
 ### Step fallback (STEP, #655)
 
-- [ ] **STEP-01**: After K dropped steps (default 3, `write.step_fallback` in `Config`, injected through `App`), the write runs its step with the cell locked and always finishes, unless the store has a real error. All four `STEP_TRIES` sites use it.
-- [ ] **STEP-02**: `slicefs stats` shows the dropped steps and the fallbacks.
-- [ ] **STEP-03**: Tests show that a reader of another file is not blocked by a fallback, and that a real contender (a writer plus an fsync loop) gives no EIO.
+- [x] **STEP-01**: After K dropped steps (default 3, `write.step_fallback` in `Config`, injected through `App`), the write runs its step with the cell locked and always finishes, unless the store has a real error. All four `STEP_TRIES` sites use it.
+- [x] **STEP-02**: `slicefs stats` shows the dropped steps and the fallbacks.
+- [x] **STEP-03**: Tests show that a reader of another file is not blocked by a fallback, and that a real contender (a writer plus an fsync loop) gives no EIO.
 
 ### Close and docs (DOC)
 
@@ -111,6 +111,12 @@
 | STEP-01 | Phase 72 | Pending |
 | STEP-02 | Phase 72 | Pending |
 | STEP-03 | Phase 72 | Pending |
+| REL-01 | Phase 71 | Pending |
+| REL-02 | Phase 71 | Partial (#793) |
+| REL-03 | Phase 71 | Pending |
+| STEP-01 | Phase 72 | Complete |
+| STEP-02 | Phase 72 | Complete |
+| STEP-03 | Phase 72 | Complete |
 | DOC-01 | Phase 73 | Pending |
 | DOC-02 | Phase 73 | Pending |
 | DOC-03 | Phase 73 | Pending |
