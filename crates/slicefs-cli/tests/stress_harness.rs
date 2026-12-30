@@ -602,6 +602,10 @@ struct Outcome {
     models: Vec<ThreadModel>,
     mismatches: Vec<Mismatch>,
     report: Report,
+    /// The step counters (#655) when the setup was over and the workers had
+    /// not begun: a case that asserts the steps of the workers takes the
+    /// difference to the counters at the end.
+    setup_steps: storage_engine::BusySnapshot,
 }
 
 /// What a worker returns.
@@ -1460,6 +1464,7 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
         if cfg.secs.is_some() { "timed".to_string() } else { cfg.ops_per_thread.to_string() },
         cfg.secs.map_or("-".to_string(), |s| s.to_string()),
     );
+    let setup_steps = ctx.fs.busy_counters().snapshot();
     let mut total = Hists::new();
     let mut mismatches = Vec::new();
     let mut models = Vec::new();
@@ -1589,6 +1594,7 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
         models,
         mismatches,
         report: Report { mode: cfg.mode, dirty_total, hists: total, commit, ops, max_inflight, virtual_time },
+        setup_steps,
     }
 }
 
@@ -1776,19 +1782,35 @@ fn short_one_file_drop_every_1() {
     check_fallback_run(&cfg, &o, true);
 }
 
-/// Every third unlocked step is dropped, and the fallback runs after one
-/// dropped step (`After(1)`), on one file with a writer, fsync and release
-/// mix, in a debug build (rank checker on) on the manual clock. No EIO, no
-/// data mismatch, no hang (the watchdog of `run`). The count of steps depends
-/// on the seed here (often 0), so the locked path under this mix is driven
-/// hard by `short_many_files_drop_every_3_after_1`.
+/// Real dropped and locked steps on ONE file, with a writer, fsync and release
+/// mix, in a debug build (rank checker on) on the manual clock (#655,
+/// STEP-03, T-72-15). Every unlocked step is dropped (`drop_every` 1) and the
+/// fallback runs after one dropped step (`After(1)`). The dirty limit is 1 KiB
+/// and the file the usual 4 MiB, so the writers' own over-limit steps (`rebase_cell`,
+/// which never gives up and is not counted) are all dropped, the overlay
+/// grows to the hard cap, and each write that passes it takes the counted
+/// path: one dropped cap step, then a locked one. The case asserts that the
+/// workers (not only the setup) made both kinds.
+///
+/// Why not `drop_every` 3 as before: there one step in three gets through, and
+/// each such step frees at least 1 MiB, so the overlay never reached the cap
+/// and the run made no counted step on one file (0 dropped, 0 locked in most
+/// runs, `.planning/WINDOWS.md` entry 9). `short_many_files_drop_every_3_after_1`
+/// covers the 1-in-3 mix.
 #[test]
-fn short_one_file_drop_every_3_after_1() {
+fn short_one_file_small_limit_drop_every_1_after_1() {
     let mut cfg = short_cfg(Mode::OneFile);
-    cfg.drop_every = 3;
+    cfg.drop_every = 1;
     cfg.step_fallback = Some(slicefs::StepFallback::After(1));
+    cfg.dirty_limit_kib = 1;
+    cfg.ops_per_thread = 100;
     let o = run(cfg.clone());
-    check_fallback_run(&cfg, &o, false);
+    check_fallback_run(&cfg, &o, true);
+    let end = o.ctx.fs.busy_counters().snapshot();
+    let (dropped, locked) = (end.steps_dropped - o.setup_steps.steps_dropped, end.step_fallbacks - o.setup_steps.step_fallbacks);
+    println!("STRESS workers steps_dropped={dropped} step_fallbacks={locked}");
+    assert!(dropped >= 3, "seed={}: the workers dropped {dropped} steps on one file, want 3 or more: {end:?}", cfg.seed);
+    assert!(locked >= 3, "seed={}: the workers ran {locked} locked steps on one file, want 3 or more: {end:?}", cfg.seed);
 }
 
 /// The same drops and policy with many files: each op that creates a file and
