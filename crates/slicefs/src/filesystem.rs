@@ -6884,6 +6884,15 @@ impl SliceFsFilesystem {
 
     /// The finalize of the open files and the final commit of `final_try`.
     fn final_commit_step(&self, mode: FinalMode<'_>) -> Result<FinalStep, FinalBusy> {
+        // With no write log that can give the changes back (`no-wal`, or a
+        // failed append), the whole step (each finalize and the final
+        // commit) waits its own stall limit, also after an earlier give-up
+        // of the store with no progress since (plan 71-18, owner decision):
+        // it is the last chance to keep the changes, and a store that makes
+        // progress within the limit keeps them. With a log that can replay,
+        // the rule of 71-18 holds: a wait in the give-up state ends at once,
+        // and the log keeps the changes for the next mount.
+        let _own = (!self.meta.log_can_replay()).then(storage_engine::OwnStall::enter);
         // Write the content of handles that are still open (e.g. a forced
         // unmount), so the commit below keeps it.
         let mut not_stored: Vec<(u64, i32)> = Vec::new();
@@ -6940,16 +6949,7 @@ impl SliceFsFilesystem {
             FinalMode::GaveUp(FinalBusy::Commit(e)) => Some(e),
             _ => None,
         };
-        let made = if given.is_some() {
-            None
-        } else {
-            // The final commit waits its own stall limit, also after a
-            // give-up of the store with no progress since (plan 71-18): with
-            // no write log that keeps the changes, it is their last chance,
-            // and a store that makes progress within the limit keeps them.
-            let _own = storage_engine::OwnStall::enter();
-            Some(self.meta.commit())
-        };
+        let made = if given.is_some() { None } else { Some(self.meta.commit()) };
         let e = match (&made, given) {
             (Some(Ok(_)), _) => {
                 let _ = self.meta.shutdown_wal();

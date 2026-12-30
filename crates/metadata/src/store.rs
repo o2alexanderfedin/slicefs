@@ -612,6 +612,14 @@ impl DictMetadataStore {
         Ok(())
     }
 
+    /// True when the write log can give back the requests since the last
+    /// commit at the next mount: it records requests, and no append of it
+    /// failed. It writes nothing (see [`Self::sync_for_replay`]).
+    pub fn log_can_replay(&self) -> bool {
+        let records = self.wal_handle().is_some_and(|w| w.records_ops());
+        records && self.wal_fail_seq.load(Ordering::SeqCst) == self.wal_fail_cleared.load(Ordering::SeqCst)
+    }
+
     /// Write out and sync the write log for a replay at the next mount, and
     /// say whether that replay can give back the requests since the last
     /// commit (#846). An `Err` says why not; then only a commit keeps them.
