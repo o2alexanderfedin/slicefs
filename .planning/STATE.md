@@ -6,10 +6,10 @@ current_phase: 71
 current_phase_name: "Release, replay and commit on a busy store (#422)"
 status: phase-complete
 stopped_at: "Phase 71 complete (71-16: slot reservation, final gates)"
-last_updated: "2026-12-29T22:27:17.877Z"
+last_updated: "2026-12-30T01:16:51.532Z"
 last_activity: 2026-12-29
 last_activity_desc: Phase 71 complete (16 plans; 71-16 the slot reservation of root commit)
-state_head: abc4548296f153bd42eb4c287425f4d2a66456e7
+state_head: b7ca69a71a3fe102a905a92e458dfd915aae2613
 progress:
   total_phases: 7
   completed_phases: 2
@@ -157,6 +157,7 @@ Last activity: 2026-12-29 — Phase 71 complete; WAIT-03, REL-01, REL-02, REL-03
 | Phase 70 P05 | 80min | 3 tasks | 8 files |
 | Phase 70 P06 | 75min | 3 tasks | 11 files |
 | Phase 70 P07 | 85min | 4 tasks | 12 files |
+| Phase 71 P16 | 3h20m | 8 tasks | 16 files |
 
 ## Accumulated Context
 
