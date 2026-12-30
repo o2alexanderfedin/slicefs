@@ -2271,3 +2271,27 @@ fn gu04_a_wait_in_the_state_still_uploads_a_failed_pack_again() {
     }
     r.reads_back(&[data], 1);
 }
+
+/// Plan 71-18: a flush wait that gives up at its stall limit is a give-up of
+/// the store too. Writer A has two sealed packs in held uploads; a flush
+/// gives up at the stall limit; then a second flush and a put of writer A
+/// end busy at once.
+#[test]
+fn gu05_a_flush_that_gives_up_is_a_give_up_too() {
+    let _dog = watchdog("gu05_a_flush_that_gives_up_is_a_give_up_too", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let f = r.call_a("f1", |a| a.flush());
+    r.on_clock(&f, "the first flush");
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - STEP);
+    assert!(f.now().is_none(), "the first flush ended before the stall limit");
+    r.manual.advance(STEP);
+    let (got, at) = f.wait().expect("the first flush did not end at the stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "the first flush gave {got:?} at {at:?}");
+    let (got, at) = r.at_once(&r.call_a("f2", |a| a.flush()), "a flush after the give-up of a flush");
+    assert!(stalled(&got) && at == start + LIMIT, "a flush after the give-up of a flush gave {got:?} at {at:?}");
+    let (got, at) = r.at_once(&r.put_a(&noise(100, OBJECT)), "a put after the give-up of a flush");
+    assert!(stalled(&got) && at == start + LIMIT, "a put after the give-up of a flush gave {got:?} at {at:?}");
+    r.reads_back(&[], 0);
+}

@@ -74,3 +74,15 @@ fn a_give_up_does_not_pair_with_a_count_that_changed_since_its_read() {
     assert!(!s.in_give_up_at(seen), "a stale count paired with the give-up mark");
     assert!(!s.in_give_up_at(6), "a give-up at 5 matched the count 6");
 }
+
+/// Two give-ups keep the higher count: a give-up noted late with an older
+/// count does not end the state of a later give-up.
+#[test]
+fn a_late_give_up_with_an_older_count_keeps_the_newer_one() {
+    let m = Arc::new(MemShared::new());
+    let s = Store::new(m.clone(), m, std::env::temp_dir());
+    s.progress.store(6, Ordering::Release);
+    s.note_give_up(6);
+    s.note_give_up(5);
+    assert!(s.in_give_up_at(6), "the late give-up at 5 ended the state of the give-up at 6");
+}
