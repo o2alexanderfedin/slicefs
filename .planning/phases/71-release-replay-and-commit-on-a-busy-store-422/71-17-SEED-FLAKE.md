@@ -1,5 +1,7 @@
 # 71-17: the seed flake of the coverage job (PR #893)
 
+Short answer: the cause is in the product and in the rig. The product fix is in `seed.rs` only. The engine rule is unchanged: each wait for an upload still has its own stall limit (71-03). The task asked that a later wait does not restart its stall. The fix removes the later waits of a failed build instead: after a failed build, the seed and the import start no new wait. To carry the start of a stall from one wait to the next is an engine decision for the owner (see "Limits and questions").
+
 ## The failure
 
 - Run 52655441301 (safety.yml, coverage job, cargo llvm-cov + nextest), head 49e4cbbf.
@@ -44,10 +46,13 @@ Local loops of the old rig (70 runs, loaded host): took 7 s (63 runs), 7.85 s (6
 |--------|--------|
 | b955c741 `test(71-17)` | The rig of `on_a_busy_front` keeps the disk held until the command returns (the hook keeps a clone of the front, so the drop of the front, which waits for the held uploads, is not in the command). It moves the clock only while the expected waiters of the command wait (the 4 workers of the seed, now `jobs: Some(4)`; the one thread of an import), and at most to the next deadline. The helpers of the hook have a name and do not count as waiters. The bound is now exact: `took == STALL`, and only the first waits gave up (`busy.slot_wait` grew by the number of first waits). |
 | bf6e56f7 `fix(71-17)` | `seed.rs`: a worker drops each job after the first file that failed (`failed_at`, the least job number of a failed file). `finish` does not close after a failed build: the drop of the front gives the lease back with no flush. |
+| 518f448c `test(71-17)` | `seed_parallel_tests::a_file_error_stops_the_seed` checks that the failed seed leaves no lease record (a guard of the drop path; the rig of busy_exit_codes keeps a clone of the front, so it does not see that drop). |
 
 Why the apply thread never waits for a dropped job: one channel gives the jobs in walk order, and the workers take them under one lock. So each job before a failed one was taken before the failed one. A taken job with a number at or below `failed_at` always runs and sends its result. The apply thread stops at the first failed file in walk order, which is at or below `failed_at`, so it never needs a later job. The seed still reports the first failed file in walk order, so the busy type and exit 75 stay.
 
 The engine is not changed. The rule "one stall for each wait" of 71-03 stays.
+
+The helpers of the hook wait in their own held pack writes, on all hosts: `storage_engine::tasks::enabled()` is false by default (`SLICEFS_IO_MIB` is not set in CI), so a small pack uploads on the thread of its put. So no helper hands back on the clock after the arm, and `busy.slot_wait` counts only the waits of the command. With `SLICEFS_IO_MIB` set, the helpers could hand back after the arm and add to that count.
 
 ## Proof
 
@@ -60,12 +65,15 @@ The committed test on the product of 49e4cbbf:
 - import `--tar-view` of one directory: 14 s, 2 give-ups (red)
 - root commit: 7 s (green, no change)
 
+The seed shows 28 s, not the 21 s of the DBG run. After the first give-up the new rig moves the clock with one waiter, so the workers take the next files in more rounds, and each round adds one stall limit.
+
 ### Mutations (`71-17-mutations.log`)
 
 | mutation | result |
 |----------|--------|
 | M1: `finish` closes (and so flushes) a failed build again | red: seed 14 s with 5 give-ups; both imports 14 s with 2 |
 | M2: `work` does not record the failed file (`failed_at` stays `u64::MAX`) | red: seed 14 s, 14 s, 21 s in 3 runs (6 to 8 give-ups); the imports stay green (an import has no workers) |
+| M3: `finish` keeps the lease of a failed build at the drop (`keep_lease_at_drop(true)`) | red: `seed_parallel_tests::a_file_error_stops_the_seed` ("the failed seed left a lease record") |
 
 ### Rig proof (`71-17-rig-proof.log`)
 
@@ -90,9 +98,19 @@ Debug build on the fixed head, macOS host with load average 37 to 53 on 32 cores
 - `seed_on_a_busy_store_exits_75`: 300 runs, 12 in parallel: 300 passed, each at 7 s with 4 give-ups.
 - Four loops at the same time: seed 200 runs (16 in parallel), import 150 runs (12 in parallel, 300 imports), import `--tar-view` of one directory 150 runs (12 in parallel), root commit 60 runs (6 in parallel). 0 failed. Each one at 7 s.
 
+### Linux (`71-17-linux.log`)
+
+`scripts/docker-linux-test/run.sh cli-test busy_exit_codes --nocapture`, 15 runs on 518f448c (debug build, OrbStack Linux VM, the 4 tests in parallel in each run): 15 of 15 passed. Each seed gave up at 7 s with 4 give-ups, each import at 7 s with 1, and the root commit at 7 s.
+
+Not run: the instrumented build of the CI coverage job (`run.sh coverage`). The new rig does not depend on speed: the clock moves only while the expected waiters wait, and no upload ends while the disk is held. The forced delays of the rig proof stand in for a slow build.
+
 ### Suites (`71-17-suites.log`)
 
-Pending: the 101 sets of `slicefs` and `slicefs-cli` (the sets of 71-16 for these two crates) run on bf6e56f7 with `71-suites.sh`. The next docs commit adds the result.
+The 101 sets of `slicefs` and `slicefs-cli` (the sets of 71-16 for these two crates: the lib, the doc tests and each test target) on bf6e56f7 with `71-suites.sh`: `SUITES runs=101 failed=0` (2277 tests passed, 15 ignored).
+
+On 518f448c (the lease guard): `cargo test -p slicefs-cli --test seed_parallel_tests`: 3 passed.
+
+Gates on 518f448c: `cargo clippy -p slicefs -p slicefs-cli --all-targets -- -D warnings -D clippy::allow_attributes_without_reason` gives no finding in the two crates (only the 5 old warnings of the vendored `fuser`). `scripts/time-inventory.sh --gate` passes (fixed-wait=0, unmarked=0).
 
 ## The other tests of busy_exit_codes.rs
 
@@ -108,6 +126,6 @@ Pending: the 101 sets of `slicefs` and `slicefs-cli` (the sets of 71-16 for thes
 
 ## Logs
 
-- `71-17-red.log`, `71-17-mutations.log`, `71-17-rig-proof.log`, `71-17-loops.log`, `71-17-suites.log`
+- `71-17-red.log`, `71-17-mutations.log`, `71-17-rig-proof.log`, `71-17-loops.log`, `71-17-linux.log`, `71-17-suites.log`
 - `71-17-nofree-all.log`, `71-17-rig-7.85s.log`, `71-17-rig-10s.log` (DBG runs of the old rig)
 - Debug session: `.planning/debug/71-17-seed-busy-two-stalls.md`

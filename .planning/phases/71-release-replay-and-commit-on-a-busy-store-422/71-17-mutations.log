@@ -52,3 +52,10 @@ the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 wait
 == M2 / import_whose_tar_view_finish_meets_a_busy_store_exits_75 (run 3): exit 0
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.04s
 the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+
+## M3: finish() keeps the lease of a failed build at the drop (keep_lease_at_drop(true)); guard: seed_parallel_tests::a_file_error_stops_the_seed (the lease record check, added in 71-17)
+thread 'a_file_error_stops_the_seed' (N) panicked at crates/slicefs-cli/tests/seed_parallel_tests.rs:289:9:
+the failed seed left a lease record: ["386fbb736b58f11505670d2d4fa80c32"]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1.20s
+error: test failed, to rerun pass `-p slicefs-cli --test seed_parallel_tests`
+Reverted: crates/slicefs/src/seed.rs equals bf6e56f7 again; the test is green.

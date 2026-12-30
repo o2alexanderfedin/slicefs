@@ -2,7 +2,7 @@
 status: awaiting_human_verify
 trigger: "PR #893 (gsd/phase-71-busy-store, 49e4cbbf), safety.yml coverage job run 52655441301: busy_exit_codes::seed_on_a_busy_store_exits_75 failed at line 547: the seed gave up after 14.85s, not at the stall limit 7s (exit 75; bound STALL <= took <= 2*STALL on the ManualClock)."
 created: 2026-12-29T18:00:00Z
-updated: 2026-12-29T19:50:00Z
+updated: 2026-12-29T21:30:00Z
 ---
 
 ## Current Focus
@@ -10,7 +10,7 @@ updated: 2026-12-29T19:50:00Z
 hypothesis: "CONFIRMED (Evidence 3-5): AND-gate. Product: a seed or an import whose build failed on a busy store starts new store waits, each with a new stall limit (the 71-03 engine rule: one stall per wait, from its first turn): the workers of a seed take the next file after their busy error (only the apply thread sets `stop`), and `finish` -> `cs.close()` flushes the failed build. Rig: it hid this by a free of the disk at the first give-up, but after the free it moved the clock while the released uploads were pending outside `HeldDisk::write` (the #851 gap), so one of those later waits could stall a second time; one advance(STEP) also went on past the arm of the hook (0.85 s)."
 test: "done: red on 49e4cbbf, green on bf6e56f7, M1/M2 red, rig proof with forced delays, loops"
 expecting: "seed and imports give up once: took 7 s, give-ups = first waits (4 and 1)"
-next_action: "owner review of b955c741 + bf6e56f7 (not pushed); owner questions in 71-17-SEED-FLAKE.md"
+next_action: "owner review of b955c741, bf6e56f7, 518f448c (not pushed); owner questions in 71-17-SEED-FLAKE.md"
 bug_class: "Bohrbug for the product part (three stall windows every time with no progress); Heisenbug for the CI symptom (rig race)"
 reasoning_checkpoint:
   hypothesis: "On a store with no progress, the seed ends after 3+ stall limits because, after its build failed, it starts new waits for uploads (next jobs of the workers, the flush of the close), and each new wait starts its own stall limit."
@@ -76,6 +76,6 @@ started: test added in Plan 71-15 (review WR-03)
 
 root_cause: "AND-gate. (1) Product: after a failed build on a busy store, a seed or an import started new store waits, each with its own stall limit by the 71-03 rule: workers took the next file after their busy error (only the apply thread set `stop`), and `finish` closed the front, whose flush waited again. Seed: 3 stall limits, import: 2. (2) Rig: it freed the disk at the first give-up (so it hid (1)), then moved the clock while the released uploads were not yet counted (#851 gap), so a later wait of (1) could stall a second time; one advance also went past the arm of the hook (+0.85 s), and the clock moved with one waiter (late first waits)."
 fix: "b955c741 (test): rig holds the disk until the command returns, moves the clock only while the expected waiters wait, at most to the next deadline; exact bound took == STALL and give-ups == first waits. bf6e56f7 (fix): seed.rs work() drops each job after the first failed file (failed_at); finish() does not close a failed build (the drop gives the lease back, no flush)."
-verification: "red on 49e4cbbf (71-17-red.log: seed 28 s/8, imports 14 s/2); green on bf6e56f7 (7 s, first waits only); mutations M1, M2 red (71-17-mutations.log); rig proof with forced upload and open delays (71-17-rig-proof.log: old rig fails, CI value 14.85 s reproduced; new rig passes); loops 500 seed runs and 300 + 150 + 60 runs of the other three tests under parallel load, 0 failed (71-17-loops.log); suites in 71-17-suites.log"
+verification: "red on 49e4cbbf (71-17-red.log: seed 28 s/8, imports 14 s/2); green on bf6e56f7 (7 s, first waits only); mutations M1, M2 red (71-17-mutations.log); rig proof with forced upload and open delays (71-17-rig-proof.log: old rig fails, CI value 14.85 s reproduced; new rig passes); loops 500 seed runs and 300 + 150 + 60 runs of the other three tests under parallel load, 0 failed (71-17-loops.log); suites 101 sets 0 failed on bf6e56f7 (71-17-suites.log); M3 lease guard red (518f448c); Linux run.sh cli-test busy_exit_codes 15 of 15 passed (71-17-linux.log); coverage build not run"
 oracle_type: specified
-files_changed: [crates/slicefs-cli/tests/busy_exit_codes.rs, crates/slicefs/src/seed.rs]
+files_changed: [crates/slicefs-cli/tests/busy_exit_codes.rs, crates/slicefs/src/seed.rs, crates/slicefs-cli/tests/seed_parallel_tests.rs]
