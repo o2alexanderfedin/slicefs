@@ -5,7 +5,7 @@
 //! [`RECORDED`] is the only exception. It is what the matrix gave, and no rule
 //! of a candidate: a row that is in it and is not so any more fails too.
 
-use lab_conformance::Outcome;
+use lab_conformance::{Backend, Outcome, all};
 use lab_matrix::{CANDIDATES, Place, Plan, Row, run, table};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -35,13 +35,86 @@ fn rows(plan: &Plan) -> Vec<Row> {
 }
 
 fn check(plan: &Plan, per_candidate: usize, recorded: &[&str]) {
-    let rows = rows(plan);
+    check_rows(&rows(plan), per_candidate, recorded);
+}
+
+fn check_rows(rows: &[Row], per_candidate: usize, recorded: &[&str]) {
     assert_eq!(rows.len(), per_candidate * CANDIDATES.len());
-    let keys: BTreeSet<String> = rows.iter().map(Row::key).collect();
+    // Identity excludes the outcome, so a duplicated row with a different
+    // verdict cannot conceal a missing row.
+    let keys: BTreeSet<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                &r.cell.candidate,
+                &r.cell.property,
+                format!("{:?}", r.cell.model),
+            )
+        })
+        .collect();
     assert_eq!(keys.len(), rows.len(), "a row is there twice");
     let not_pass = rows.iter().filter(|r| r.outcome != Outcome::Pass);
     let got: Vec<String> = not_pass.map(Row::key).collect();
     assert_eq!(got, recorded, "the rows that are not Pass");
+}
+
+/// Real-disk cases already use Scale::Small. Their cost is repeated
+/// interruption points, syncs and recovery, not payload size. The ordinary
+/// runner shares its deadline across a candidate's entire property list.
+/// Give each property the original candidate deadline instead, and execute
+/// independently with one row at a time. Keep the complete inventory and
+/// every selected verdict, including Fail and NotRun.
+fn local_rows(place: Place, limit_s: u64) -> Vec<Row> {
+    let properties: Vec<_> = all()
+        .into_iter()
+        .filter(|p| p.backends.contains(&Backend::LocalFs))
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(properties.len(), 16);
+    let mut combined = Vec::new();
+    for property in properties {
+        let selected = Plan {
+            properties: vec![property.into()],
+            ..plan(place, 1, limit_s)
+        };
+        let shard = run(&selected, Path::new(EXE)).unwrap();
+        assert_eq!(shard.len(), 16 * CANDIDATES.len());
+        let selected: Vec<_> = shard
+            .into_iter()
+            .filter(|r| r.cell.property == property)
+            .collect();
+        assert_eq!(selected.len(), CANDIDATES.len());
+        for candidate in CANDIDATES {
+            assert_eq!(
+                selected
+                    .iter()
+                    .filter(|r| r.cell.candidate == candidate)
+                    .count(),
+                1,
+                "exactly one verdict for {candidate}/{property}"
+            );
+        }
+        combined.extend(selected);
+    }
+    println!("{}", table(&combined));
+    combined
+}
+
+#[test]
+fn independently_timed_local_matrix_keeps_not_run_rows() {
+    // Every selected cell has zero time; the shard collector must retain all
+    // 48 NotRun verdicts rather than drop them or treat them as passes.
+    let got = local_rows(Place::LocalNoSync, 0);
+    assert_eq!(got.len(), 16 * CANDIDATES.len());
+    for row in &got {
+        let Outcome::NotRun(why) = &row.outcome else {
+            panic!("unexpected verdict: {row:?}");
+        };
+        assert!(why.contains("time of the candidate was over"));
+    }
+    let recorded: Vec<String> = got.iter().map(Row::key).collect();
+    let recorded: Vec<&str> = recorded.iter().map(String::as_str).collect();
+    check_rows(&got, 16, &recorded);
 }
 
 /// 26 properties under both crash models and two under one.
@@ -52,15 +125,15 @@ fn fault_world() {
 
 #[test]
 fn directory_with_no_syncs() {
-    check(&plan(Place::LocalNoSync, 4, 240), 16, &[]);
+    check_rows(&local_rows(Place::LocalNoSync, 240), 16, &[]);
 }
 
 #[test]
 #[cfg(feature = "extended-tests")]
 fn directory_with_real_syncs() {
     // Real syncs on a shared/virtualized CI disk can take longer than 300 s.
-    // Keep every case and the strict all-Pass assertion; bound each candidate.
-    check(&plan(Place::Local, 1, 900), 16, &[]);
+    // Keep every case and the strict all-Pass assertion; bound each property.
+    check_rows(&local_rows(Place::Local, 900), 16, &[]);
 }
 
 /// It needs `S3_LANE_ENDPOINT`, and fails without it.
