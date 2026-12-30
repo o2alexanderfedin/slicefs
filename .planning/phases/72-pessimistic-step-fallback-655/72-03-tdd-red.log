@@ -1,0 +1,45 @@
+# 72-03 Task 1: red run of the new tests against the stub (parse_step_fallback refuses every text; the KEYS row of write.step_fallback is missing; KEYS.len() still 28 in the code, the test says 29).
+
+# run: cargo test -p slicefs-cli --lib -- step_fallback the_key_table_matches a_key_and_its_flag
+635 | pub(crate) struct cuse_init_in {
+644 | pub(crate) struct cuse_init_out {
+689 | pub(crate) struct fuse_ioctl_iovec {
+815 | pub(crate) struct fuse_notify_retrieve_out {
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.35s
+     Running unittests src/lib.rs (target/debug/deps/slicefs_cli-c6dfac4678a7beb1)
+running 5 tests
+test cli::tests::the_step_fallback_text_is_off_or_a_whole_number_of_1_or_more ... FAILED
+test config_file::tests::the_key_table_matches_the_names_and_the_flags ... FAILED
+test config_file::tests::the_step_fallback_key_comes_from_a_flag_a_variable_or_the_file ... FAILED
+test cli::tests::the_step_fallback_flag_goes_into_the_mount_command ... FAILED
+test config_file::tests::a_key_and_its_flag_use_the_same_parser ... FAILED
+failures:
+---- cli::tests::the_step_fallback_text_is_off_or_a_whole_number_of_1_or_more stdout ----
+thread 'cli::tests::the_step_fallback_text_is_off_or_a_whole_number_of_1_or_more' (141432913) panicked at crates/slicefs-cli/src/cli.rs:1124:9:
+assertion `left == right` failed
+  left: Err("stub")
+ right: Ok(Off)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- config_file::tests::the_key_table_matches_the_names_and_the_flags stdout ----
+thread 'config_file::tests::the_key_table_matches_the_names_and_the_flags' (141432915) panicked at crates/slicefs-cli/src/config_file.rs:527:9:
+assertion `left == right` failed
+  left: 28
+ right: 29
+---- config_file::tests::the_step_fallback_key_comes_from_a_flag_a_variable_or_the_file stdout ----
+thread 'config_file::tests::the_step_fallback_key_comes_from_a_flag_a_variable_or_the_file' (141432916) panicked at crates/slicefs-cli/src/config_file.rs:646:51:
+called `Result::unwrap()` on an `Err` value: "the config file /var/folders/wq/96153w8s3pj2qyvd2cj0p3lr0000gn/T/.tmp8yVuqG/f.toml: unknown key write.step_fallback"
+---- cli::tests::the_step_fallback_flag_goes_into_the_mount_command stdout ----
+thread 'cli::tests::the_step_fallback_flag_goes_into_the_mount_command' (141432912) panicked at crates/slicefs-cli/src/cli.rs:1145:78:
+called `Result::unwrap()` on an `Err` value: ErrorInner { kind: ValueValidation, context: FlatMap { keys: [InvalidArg, InvalidValue], values: [String("--step-fallback <off|N>"), String("off")] }, message: None, source: Some("stub"), help_flag: Some("--help"), styles: Styles { header: Style { fg: None, bg: None, underline: None, effects: Effects(BOLD | UNDERLINE) }, error: Style { fg: Some(Ansi(Red)), bg: None, underline: None, effects: Effects(BOLD) }, usage: Style { fg: None, bg: None, underline: None, effects: Effects(BOLD | UNDERLINE) }, literal: Style { fg: None, bg: None, underline: None, effects: Effects(BOLD) }, placeholder: Style { fg: None, bg: None, underline: None, effects: Effects() }, valid: Style { fg: Some(Ansi(Green)), bg: None, underline: None, effects: Effects() }, invalid: Style { fg: Some(Ansi(Yellow)), bg: None, underline: None, effects: Effects() }, context: Style { fg: None, bg: None, underline: None, effects: Effects() }, context_value: None }, color_when: Auto, color_help_when: Auto, backtrace: None }
+---- config_file::tests::a_key_and_its_flag_use_the_same_parser stdout ----
+thread 'config_file::tests::a_key_and_its_flag_use_the_same_parser' (141432914) panicked at crates/slicefs-cli/src/config_file.rs:587:35:
+called `Option::unwrap()` on a `None` value
+failures:
+    cli::tests::the_step_fallback_flag_goes_into_the_mount_command
+    cli::tests::the_step_fallback_text_is_off_or_a_whole_number_of_1_or_more
+    config_file::tests::a_key_and_its_flag_use_the_same_parser
+    config_file::tests::the_key_table_matches_the_names_and_the_flags
+    config_file::tests::the_step_fallback_key_comes_from_a_flag_a_variable_or_the_file
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 85 filtered out; finished in 0.05s
+error: test failed, to rerun pass `-p slicefs-cli --lib`

@@ -81,7 +81,7 @@ pub fn options(command: Cmd, config: &Config, json: bool) -> MountOptions {
 /// other than `mount` does not change.
 pub fn with_config(command: Cmd, c: &MountConfig) -> Cmd {
     match command {
-        Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, dirty_budget, dirty_limit, dirty_idle, dirty_expire, meta_cache_size, workers, stall_limit, root, commit, temp, force_takeover, read_only, follow_interval, tar, #[cfg(debug_assertions)] test_panic_create } => Cmd::Mount {
+        Cmd::Mount { mountpoint, store, noatime, cache_size, allow_other, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, dirty_budget, dirty_limit, dirty_idle, dirty_expire, meta_cache_size, workers, stall_limit, step_fallback, root, commit, temp, force_takeover, read_only, follow_interval, tar, #[cfg(debug_assertions)] test_panic_create } => Cmd::Mount {
             mountpoint,
             store,
             noatime: c.noatime.unwrap_or(noatime),
@@ -102,6 +102,9 @@ pub fn with_config(command: Cmd, c: &MountConfig) -> Cmd {
             meta_cache_size: c.meta_cache_size.unwrap_or(meta_cache_size),
             workers: c.workers.or(workers),
             stall_limit: c.stall_limit.or(stall_limit),
+            // `write.step_fallback` is not a key of `config.mount`: the flag is
+            // already in the `Config` (`config_file::load`), so it stays as given.
+            step_fallback,
             root,
             commit,
             temp,

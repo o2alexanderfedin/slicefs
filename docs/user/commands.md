@@ -317,6 +317,23 @@ Options:
           mount with a different value is refused. The key `mount.stall_limit` or the variable
           `SLICEFS_MOUNT_STALL_LIMIT` also sets it
 
+      --step-fallback <off|N>
+          Step fallback of the store process. The value is `off` or a whole number N of 1 or more.
+          There is no upper limit. The default is 3.
+
+          A write runs in steps. Sometimes another request changes the same file during a step. Then
+          the step is dropped, and the write tries it again. After N dropped steps in a row, the
+          write runs its next step with the file locked. In that step, no other request can change
+          the file. So contention on one file does not make the write fail. While that one step
+          runs, other requests for the same file wait for it. Other files do not wait.
+
+          `off` keeps the old rule. A write ends with an input/output (I/O) error (`EIO`) after 16
+          dropped steps in a row.
+
+          0 is refused. This option is for the whole store. A later mount with a different value is
+          refused. The key `write.step_fallback` or the variable `SLICEFS_WRITE_STEP_FALLBACK` also
+          sets this option.
+
       --root <REF>
           The ref to mount: a branch mounts writable, a tag or a pin read-only (a write gives
           "Read-only file system"). A tag mount holds its commit, so the collector keeps it while
