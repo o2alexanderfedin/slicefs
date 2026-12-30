@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 6
+open_count: 5
 waived_count: 0
-fixed_count: 2
+fixed_count: 3
 total_count: 8
-last_updated: 2026-12-29T23:57:47.330Z
+last_updated: 2026-12-30T01:54:09.791Z
 ---
 
 # Broken Windows Ledger
@@ -22,7 +22,7 @@ last_updated: 2026-12-29T23:57:47.330Z
 | 5 | 41 | skipped-test | crates/slicefs-cli/tests/temp_branch_tests.rs |  | 41-20: a_crashed_temp_mount_is_removed_by_the_expiry_sweep is ignored (needs plan 41-35 liveness proof); the sweep, root keep and root delete treat the lease of a killed temp mount as live | open |  | 2026-12-06T01:09:22.023Z |  |
 | 6 | 57 | unmet-truth | crates/slicefs/tests/branch_open_gets.rs |  | 57-10: root create after gc is bounded but not equal at about 100 and 5,000 packs (snapshot GETs 4 vs 7-9; table reads 2, 3 at 40,007 packs); BOPEN-01 waits for the owner | open |  | 2026-12-19T14:32:31.123Z |  |
 | 7 | 57 | unrun-verify | scripts/safety/coverage.sh |  | 57-11 coverage gate gave no number: exit 100, slicefs-cli collector_tests a_second_collector_is_skipped_with_a_note hit its 60 s real-time watchdog under host load (#712); needs one rerun on a quiet host | open |  | 2026-12-19T21:56:13.570Z |  |
-| 8 | 72 | skipped-test | crates/slicefs-cli/tests/stress_harness.rs |  | short_one_file_drop_every_1 is ignored (red until 72-05: sites B, C and D get the fallback) | open |  | 2026-12-29T23:57:47.330Z |  |
+| 8 | 72 | skipped-test | crates/slicefs-cli/tests/stress_harness.rs |  | short_one_file_drop_every_1 is ignored (red until 72-05: sites B, C and D get the fallback) | fixed |  | 2026-12-29T23:57:47.330Z | 2026-12-30T01:54:09.791Z |
 
 ````json
 [
@@ -124,10 +124,10 @@ last_updated: 2026-12-29T23:57:47.330Z
     "file": "crates/slicefs-cli/tests/stress_harness.rs",
     "line": null,
     "description": "short_one_file_drop_every_1 is ignored (red until 72-05: sites B, C and D get the fallback)",
-    "status": "open",
+    "status": "fixed",
     "reason": "",
     "recorded_at": "2026-12-29T23:57:47.330Z",
-    "resolved_at": null,
+    "resolved_at": "2026-12-30T01:54:09.791Z",
     "milestone": "v2.10"
   }
 ]

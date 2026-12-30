@@ -169,6 +169,9 @@ struct Config {
     crash: bool,
     /// Drop every k-th unlocked step (`test_drop_every`; 0: off).
     drop_every: usize,
+    /// The rule for dropped steps of the file system (`write.step_fallback`,
+    /// #655). `None`: the default of the file system (`After(3)`).
+    step_fallback: Option<slicefs::StepFallback>,
     /// Dirty limit of each open file in KiB (`test_set_dirty_limit`; 0: unchanged).
     dirty_limit_kib: usize,
     /// True: the run is on the system clock (`long_run` and the spikes).
@@ -193,8 +196,11 @@ impl Config {
     /// `STRESS_SECS` (1..=3600, default 60), `STRESS_FILE_MIB` (1..=4096,
     /// default 64), `STRESS_SEED`, `STRESS_SERIALIZE` (0 or 1, default 1),
     /// `STRESS_DROP_EVERY` (0..=1000, default 0: drop every k-th unlocked
-    /// step) and `STRESS_DIRTY_LIMIT_KIB` (0..=1048576, default 0: the limit
-    /// is unchanged). `STRESS_MODE` is read by `modes_from_env`.
+    /// step), `STRESS_STEP_FALLBACK` (`off` or a number of 1 or more, default:
+    /// the default of the file system; a test-only variable that sets the
+    /// rule for dropped steps, see `step_fallback_from_env`) and
+    /// `STRESS_DIRTY_LIMIT_KIB` (0..=1048576, default 0: the limit is
+    /// unchanged). `STRESS_MODE` is read by `modes_from_env`.
     fn from_env(defaults: Config) -> Config {
         let secs = env_num("STRESS_SECS", 60, 1, 3600);
         let file_bytes = env_num("STRESS_FILE_MIB", 64, 1, 4096) << 20;
@@ -209,9 +215,27 @@ impl Config {
             serialize: env_num("STRESS_SERIALIZE", 1, 0, 1) == 1,
             watchdog: Duration::from_secs(secs + 60 + verify_secs),
             drop_every: env_num("STRESS_DROP_EVERY", 0, 0, 1000) as usize,
+            step_fallback: step_fallback_from_env(),
             dirty_limit_kib: env_num("STRESS_DIRTY_LIMIT_KIB", 0, 0, 1 << 20) as usize,
             real_time: true,
             ..defaults
+        }
+    }
+}
+
+/// `STRESS_STEP_FALLBACK`: `off` (the old rule: EIO after 16 dropped steps in
+/// a row) or a number K of 1 or more (the next step runs locked after K
+/// dropped steps in a row). Unset: `None`, the default of the file system.
+/// The value is only ever used as this rule, never as a path or a command.
+#[cfg(feature = "extended-tests")]
+fn step_fallback_from_env() -> Option<slicefs::StepFallback> {
+    let s = std::env::var("STRESS_STEP_FALLBACK").ok()?;
+    match s.trim() {
+        "off" => Some(slicefs::StepFallback::Off),
+        n => {
+            let k: u32 = n.parse().unwrap_or_else(|_| panic!("STRESS_STEP_FALLBACK must be `off` or a number of 1 or more"));
+            assert!(k >= 1, "STRESS_STEP_FALLBACK must be `off` or a number of 1 or more, got {k}");
+            Some(slicefs::StepFallback::After(k))
         }
     }
 }
@@ -1358,10 +1382,14 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
     if let Some(m) = &manual {
         let _ = progress.clock.set(Arc::clone(m));
     }
-    let fs = match &manual {
+    let mut fs = match &manual {
         Some(m) => common::new_fs_on(&manual_app_of(m, &rig), dir.path(), cfg.wal.clone()),
         None => new_fs(dir.path(), cfg.wal.clone()),
     };
+    // The rule for dropped steps is set before the file system is shared.
+    if let Some(f) = cfg.step_fallback {
+        fs.set_step_policy(slicefs::step_policy::policy_of(f));
+    }
     let clock = fs.clock();
     if let Some(m) = &manual {
         assert!(std::ptr::addr_eq(Arc::as_ptr(&clock), Arc::as_ptr(m)), "the file system of the run is not on its ManualClock");
@@ -1644,13 +1672,32 @@ fn short_cfg(mode: Mode) -> Config {
         commit_every: COMMIT_EVERY,
         crash: false,
         drop_every: 0,
+        step_fallback: None,
         dirty_limit_kib: 0,
         real_time: false,
     }
 }
 
+/// The counters of the step fallback of the run (#655), for the report.
+fn steps_line(o: &Outcome) -> String {
+    let b = o.ctx.fs.busy_counters().snapshot();
+    format!(
+        "policy={} drop_every={} steps_dropped={} step_fallbacks={} step_tries={}",
+        cfg_policy(&o.ctx.cfg),
+        o.ctx.cfg.drop_every,
+        b.steps_dropped,
+        b.step_fallbacks,
+        b.step_tries
+    )
+}
+
+fn cfg_policy(cfg: &Config) -> String {
+    cfg.step_fallback.map_or_else(|| "default".to_string(), |f| f.to_string())
+}
+
 fn check_short(cfg: &Config, o: &Outcome) {
     print_report(&o.report);
+    println!("STRESS steps {}", steps_line(o));
     assert_clean(cfg.seed, o);
     assert!(o.report.ops > 0);
     // A counted run on the manual clock: one commit at each `commit_every`
@@ -1699,17 +1746,62 @@ fn short_one_file() {
     check_short(&cfg, &o);
 }
 
+/// What a run with forced drops must show (#655, STEP-03): no EIO and no data
+/// mismatch (`check_short` and `assert_clean`), and no call gave up
+/// (`step_tries` is 0 with the fallback on). With `needs_steps`, the forced
+/// drops did happen and the locked fallback ran.
+fn check_fallback_run(cfg: &Config, o: &Outcome, needs_steps: bool) {
+    check_short(cfg, o);
+    let b = o.ctx.fs.busy_counters().snapshot();
+    assert_eq!(b.step_tries, 0, "seed={}: a call gave up with the fallback on: {b:?}", cfg.seed);
+    if needs_steps {
+        assert!(b.steps_dropped > 0, "seed={}: the run dropped no step: {b:?}", cfg.seed);
+        assert!(b.step_fallbacks > 0, "seed={}: no locked fallback step ran: {b:?}", cfg.seed);
+    }
+}
+
 /// Every unlocked step is dropped (`drop_every` 1) while a writer, fsync and
 /// release ops run on one file (#655, STEP-03). With the old rule, a stream
-/// write met 16 dropped steps in a row and gave EIO. With the fallback, the
-/// locked step cannot be dropped, so no op fails and the file stays right.
+/// write met 16 dropped steps in a row and gave EIO (red on the code base,
+/// `72-01-red-stress.log`). With the fallback, the locked step cannot be
+/// dropped, so no op fails and the file stays right. One-file mode shares one
+/// cell between its workers, so the number of steps that a run makes depends
+/// on the seed (3 dropped and 2 locked in one run): the case does not assert
+/// a count.
 #[test]
-#[ignore = "red until 72-05: STEP-03 drop_every 1"]
 fn short_one_file_drop_every_1() {
     let mut cfg = short_cfg(Mode::OneFile);
     cfg.drop_every = 1;
     let o = run(cfg.clone());
-    check_short(&cfg, &o);
+    check_fallback_run(&cfg, &o, false);
+}
+
+/// Every third unlocked step is dropped, and the fallback runs after one
+/// dropped step (`After(1)`), on one file with a writer, fsync and release
+/// mix, in a debug build (rank checker on) on the manual clock. No EIO, no
+/// data mismatch, no hang (the watchdog of `run`). The count of steps depends
+/// on the seed here (often 0), so the locked path under this mix is driven
+/// hard by `short_many_files_drop_every_3_after_1`.
+#[test]
+fn short_one_file_drop_every_3_after_1() {
+    let mut cfg = short_cfg(Mode::OneFile);
+    cfg.drop_every = 3;
+    cfg.step_fallback = Some(slicefs::StepFallback::After(1));
+    let o = run(cfg.clone());
+    check_fallback_run(&cfg, &o, false);
+}
+
+/// The same drops and policy with many files: each op that creates a file and
+/// writes it makes steps (the content check, the in-order step, the switch), so
+/// a run drops about 10 steps and runs about 20 locked ones, under the rank
+/// checker of a debug build. It asserts that both happened.
+#[test]
+fn short_many_files_drop_every_3_after_1() {
+    let mut cfg = short_cfg(Mode::ManyFiles);
+    cfg.drop_every = 3;
+    cfg.step_fallback = Some(slicefs::StepFallback::After(1));
+    let o = run(cfg.clone());
+    check_fallback_run(&cfg, &o, true);
 }
 
 #[test]
@@ -1889,6 +1981,7 @@ fn long_run() {
         let o = run(cfg.clone());
         print_report(&o.report);
         println!("ops={} dirty_total={}", o.report.ops, o.report.dirty_total);
+        println!("STRESS steps {}", steps_line(&o));
         assert_clean(cfg.seed, &o);
     }
 }
@@ -2060,8 +2153,9 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
             commit_every: COMMIT_EVERY,
             crash: false,
             drop_every: 0,
+            step_fallback: None,
             dirty_limit_kib: 0,
-            real_time: true,
+                real_time: true,
         },
         one: None,
         dirs: None,

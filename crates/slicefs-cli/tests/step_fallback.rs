@@ -1014,3 +1014,222 @@ fn policy_off_post_apply_drop_16_keeps_the_old_note() {
     r.fs.test_release(r.ino, r.fh).unwrap();
     assert!(r.fs.test_read(r.ino, 0, 8 << 20).unwrap() == r.model, "content after the release");
 }
+
+// ---- site D: setattr_size_open (Plan 72-05) ------------------------------------------
+
+/// What one size change with `drops` dropped steps armed left behind.
+struct Cut {
+    fs: Arc<SliceFsFilesystem>,
+    _dir: TempDir,
+    ino: u64,
+    fh: u64,
+    /// The content the file must have after the change (empty on an error:
+    /// then `before_model` is the content).
+    model: Vec<u8>,
+    before_model: Vec<u8>,
+    result: Result<(), i32>,
+    before: BusySnapshot,
+    after: BusySnapshot,
+}
+
+/// The model of a size change: cut or zero-extended.
+fn resized(mut m: Vec<u8>, size: usize) -> Vec<u8> {
+    m.resize(size, 0);
+    m
+}
+
+/// A stream file with 64 KiB in order on an open handle, then a cut to
+/// 32 KiB with `drops` dropped steps armed (the switch to an overlay is the
+/// step). The hook is off again at once.
+fn cut_with(policy: Option<Arc<dyn StepPolicy>>, drops: usize) -> Cut {
+    let (mut fs, dir) = fresh_fs();
+    if let Some(p) = policy {
+        fs.set_step_policy(p);
+    }
+    let fs = Arc::new(fs);
+    let (ino, fh) = fs.test_create(1, "u", 0o644, 0, 0, 0).unwrap();
+    let before_model = seeded(95, 64 * KIB);
+    fs.test_write(fh, 0, &before_model).unwrap();
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    fs.test_drop_steps(drops);
+    let result = fs.test_setattr_size(ino, Some(fh), 32 * KIB as u64);
+    fs.test_drop_steps(0);
+    let after = counters.snapshot();
+    let model = resized(before_model.clone(), 32 * KIB);
+    Cut { fs, _dir: dir, ino, fh, model, before_model, result, before, after }
+}
+
+fn cut(drops: usize) -> Cut {
+    cut_with(None, drops)
+}
+
+/// A stream file with 16 KiB at 0 and 16 KiB at 32 KiB (a pending write),
+/// then a cut to 40 KiB with `drops` dropped steps armed: the pending step
+/// and the switch are two steps.
+fn cut_pending_with(policy: Option<Arc<dyn StepPolicy>>, drops: usize) -> Cut {
+    let (mut fs, dir) = fresh_fs();
+    if let Some(p) = policy {
+        fs.set_step_policy(p);
+    }
+    let fs = Arc::new(fs);
+    let (ino, fh) = fs.test_create(1, "p", 0o644, 0, 0, 0).unwrap();
+    let mut before_model = Vec::new();
+    for (seed, off) in [(95, 0), (96, 32 * KIB)] {
+        let part = seeded(seed, 16 * KIB);
+        fs.test_write(fh, off as u64, &part).unwrap();
+        put(&mut before_model, off, &part);
+    }
+    assert_eq!(fs.test_dirty_cost(ino), 16 * KIB, "the write at 32 KiB is pending");
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    fs.test_drop_steps(drops);
+    let result = fs.test_setattr_size(ino, Some(fh), 40 * KIB as u64);
+    fs.test_drop_steps(0);
+    let after = counters.snapshot();
+    let model = resized(before_model.clone(), 40 * KIB);
+    Cut { fs, _dir: dir, ino, fh, model, before_model, result, before, after }
+}
+
+fn cut_pending(drops: usize) -> Cut {
+    cut_pending_with(None, drops)
+}
+
+/// The checks of the site D tests: the change returned success with exactly
+/// `dropped` dropped steps and `fallbacks` locked steps (and no `step_tries`),
+/// the size and the content are the new ones, also after the release.
+fn check_cut(r: &Cut, dropped: u64, fallbacks: u64) {
+    assert_eq!(r.result, Ok(()), "the size change returns success");
+    assert_eq!(
+        r.after,
+        BusySnapshot {
+            steps_dropped: r.before.steps_dropped + dropped,
+            step_fallbacks: r.before.step_fallbacks + fallbacks,
+            ..r.before
+        },
+        "{dropped} steps_dropped, {fallbacks} step_fallbacks, and no step_tries (no EIO exit)"
+    );
+    assert_eq!(r.fs.test_getattr(r.ino).unwrap().size, r.model.len() as u64, "the size");
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content before the release");
+    r.fs.test_release(r.ino, r.fh).unwrap();
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content after the release");
+}
+
+/// A declared control: 15 dropped steps in a row end with the 16th step
+/// published, with the old rule and with the fallback.
+#[test]
+fn sites_d_cut_drop_15() {
+    // The default policy `After(3)`: the switch is dropped 3 times, then runs locked.
+    check_cut(&cut(15), 3, 1);
+}
+
+/// 16 dropped steps in a row of the switch of a cut: EIO with the old rule.
+#[test]
+fn sites_d_cut_drop_16() {
+    // The default policy `After(3)`: the switch is dropped 3 times, then runs locked.
+    check_cut(&cut(16), 3, 1);
+}
+
+#[test]
+fn sites_d_cut_drop_17() {
+    // The default policy `After(3)`: the switch is dropped 3 times, then runs locked.
+    check_cut(&cut(17), 3, 1);
+}
+
+#[test]
+fn sites_d_cut_drop_1000() {
+    // The default policy `After(3)`: the switch is dropped 3 times, then runs locked.
+    check_cut(&cut(1000), 3, 1);
+}
+
+/// A cut with a pending write: the pending step and the switch both fall back.
+#[test]
+fn sites_d_pending_drop_16() {
+    // Two steps (the pending write, then the switch), each dropped 3 times and then locked.
+    check_cut(&cut_pending(16), 6, 2);
+}
+
+#[test]
+fn sites_d_pending_drop_1000() {
+    // Two steps (the pending write, then the switch), each dropped 3 times and then locked.
+    check_cut(&cut_pending(1000), 6, 2);
+}
+
+/// `AlwaysLocked`, a size extension of a fresh stream on a file with committed
+/// content (written, released, opened again): the content check and the
+/// switch to an overlay run locked. Two fallbacks, no dropped step. The old
+/// bytes stay and the new size is the extension. The content check has no
+/// forced drop, so only this policy shows that it runs locked (planning
+/// decision 2).
+#[test]
+fn policy_always_locked_extension_of_a_fresh_stream_runs_locked() {
+    let (mut fs, _dir) = fresh_fs();
+    fs.set_step_policy(Arc::new(AlwaysLocked));
+    let (ino, fh) = fs.test_create(1, "e", 0o644, 0, 0, 0).unwrap();
+    let old = seeded(95, 16 * KIB);
+    fs.test_write(fh, 0, &old).unwrap();
+    fs.test_release(ino, fh).unwrap();
+    let (fh, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    assert_eq!(fs.test_setattr_size(ino, Some(fh), 32 * KIB as u64), Ok(()));
+    assert_eq!(
+        counters.snapshot(),
+        BusySnapshot { step_fallbacks: before.step_fallbacks + 2, ..before },
+        "two fallback steps (the content check and the switch), no dropped step"
+    );
+    let model = resized(old, 32 * KIB);
+    assert_eq!(fs.test_getattr(ino).unwrap().size, 32 * KIB as u64, "the new size");
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "the old bytes stay, the rest is zeros");
+    fs.test_release(ino, fh).unwrap();
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content after the release");
+}
+
+/// `AlwaysLocked`, a truncate to 0 of a dirty stream: the empty manifest runs
+/// locked. One fallback, no dropped step; the size is 0 and a read gives no
+/// bytes, also after the release.
+#[test]
+fn policy_always_locked_truncate_to_zero_runs_locked() {
+    let (mut fs, _dir) = fresh_fs();
+    fs.set_step_policy(Arc::new(AlwaysLocked));
+    let (ino, fh, _) = stream_file(&fs);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    assert_eq!(fs.test_setattr_size(ino, Some(fh), 0), Ok(()));
+    assert_eq!(
+        counters.snapshot(),
+        BusySnapshot { step_fallbacks: before.step_fallbacks + 1, ..before },
+        "one fallback step (the empty manifest), no dropped step"
+    );
+    assert_eq!(fs.test_getattr(ino).unwrap().size, 0, "the size is 0");
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap().is_empty(), "a read gives no bytes");
+    fs.test_release(ino, fh).unwrap();
+    assert_eq!(fs.test_getattr(ino).unwrap().size, 0, "the size is 0 after the release");
+    assert!(fs.test_read(ino, 0, 1 << 20).unwrap().is_empty(), "no bytes after the release");
+}
+
+/// The policy `Off` is the old rule at the size change: 16 dropped steps in a
+/// row give EIO, count one `step_tries` and 16 `steps_dropped`, no fallback,
+/// and change nothing in the file.
+#[test]
+fn policy_off_cut_drop_16_gives_eio() {
+    let r = cut_with(Some(Arc::new(Off)), 16);
+    assert_eq!(r.result, Err(libc::EIO));
+    assert_eq!(
+        r.after,
+        BusySnapshot { step_tries: r.before.step_tries + 1, steps_dropped: r.before.steps_dropped + 16, ..r.before },
+        "one step_tries, 16 steps_dropped, no step_fallbacks"
+    );
+    assert!(r.fs.test_is_streaming(r.fh), "the failed size change changed nothing");
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.before_model, "the content is the old one");
+    r.fs.test_release(r.ino, r.fh).unwrap();
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.before_model, "content after the release");
+}
+
+/// K above 16 is valid at the size change: with `After(20)`, 1000 armed drops
+/// give 20 dropped steps, then one locked step.
+#[test]
+fn policy_after_20_cut_drop_1000() {
+    let r = cut_with(Some(Arc::new(After(20))), 1000);
+    check_cut(&r, 20, 1);
+}

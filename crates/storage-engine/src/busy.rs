@@ -16,8 +16,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 ///   (see `HandBack`).
 /// - `step_wait`: a wait for the step of another request saw no progress
 ///   of the store or of the step for `stall_limit`.
-/// - `step_tries`: `STEP_TRIES` steps in a row were dropped (the hard-cap
-///   site does not fail the write).
+/// - `step_tries`: counted only with `write.step_fallback = off`: `STEP_TRIES`
+///   (16) dropped steps in a row at one of the four sites (the in-order and
+///   cap steps of a write, the drain of lined-up pending writes, the size
+///   change). The hard-cap site after the apply does not fail the write. With
+///   the fallback on, no site gives up, so this counter stays at 0.
 /// - `request_deadline`: a wait or a busy retry ended because the request
 ///   deadline passed.
 /// - `gate_deadline`: the commit-gate wait of a request ended at its deadline.
@@ -37,9 +40,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 ///
 /// - `steps_dropped`: an unlocked write step was dropped (the state it checked
 ///   changed while its I/O ran), at each of the four sites that count drops in
-///   a row, in both modes (`off` and the fallback).
+///   a row, in both modes (`off` and the fallback). A step of the rules that
+///   have no count of drops (the over-limit step and the budget step after the
+///   apply) counts nothing.
 /// - `step_fallbacks`: a locked fallback step ran, after the policy asked for
-///   it.
+///   it (one per locked step, also for a read-only step such as the content
+///   check).
 #[derive(Debug, Default)]
 pub struct BusyCounters {
     pub slot_wait: AtomicU64,

@@ -37,3 +37,54 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 38 filtered out;
 error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
 RESULT M6b: red
 file restored from the index: True
+
+## M7: the switch and the pending step of site D ignore the Locked decision (crates/slicefs/src/filesystem.rs)
+test sites_d_cut_drop_16 ... FAILED
+thread 'sites_d_cut_drop_16' (141978735) panicked at crates/slicefs-cli/tests/step_fallback.rs:1103:5:
+assertion `left == right` failed: 3 steps_dropped, 1 step_fallbacks, and no step_tries (no EIO exit)
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 16, step_fallbacks: 0 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.59s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M7: red
+file restored from the index: True
+
+## M33: the content check of site D runs unlocked under a Locked decision (crates/slicefs/src/filesystem.rs)
+test policy_always_locked_extension_of_a_fresh_stream_runs_locked ... FAILED
+thread 'policy_always_locked_extension_of_a_fresh_stream_runs_locked' (141980450) panicked at crates/slicefs-cli/tests/step_fallback.rs:1176:5:
+assertion `left == right` failed: two fallback steps (the content check and the switch), no dropped step
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 3 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.70s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M33: red
+file restored from the index: True
+
+## M34: the empty manifest of a truncate to 0 runs unlocked under a Locked decision (crates/slicefs/src/filesystem.rs)
+test policy_always_locked_truncate_to_zero_runs_locked ... FAILED
+thread 'policy_always_locked_truncate_to_zero_runs_locked' (141983183) panicked at crates/slicefs-cli/tests/step_fallback.rs:1199:5:
+assertion `left == right` failed: one fallback step (the empty manifest), no dropped step
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 0, step_fallbacks: 2 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 48 filtered out; finished in 1.08s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M34: red
+file restored from the index: True
+
+## M36: the locked stream step throws its pushed bytes away (the stream is as before) (crates/slicefs/src/filesystem.rs)
+test short_many_files_drop_every_3_after_1 ... FAILED
+thread 'short_many_files_drop_every_3_after_1' (142016990) panicked at crates/slicefs-cli/tests/stress_harness.rs:1562:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 3.25s
+error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`
+RESULT M36: red
+file restored from the index: True
+
+## Information, not a mutation result: which site does the stress harness see?
+# The one-file and many-files stress cases do not flip red when site B or site D ignores the Locked decision (M5 and M7 applied against short_one_file_drop_every_1 and short_many_files_drop_every_3_after_1: RESULT lines below say NOT RED). The harness makes few steps at sites B and D (no pending writes at a drain, no size change op). The site tests of step_fallback.rs are the coverage of B, C, D; the stress cases cover the locked steps of site A (in-order, switch, cap) under the rank checker, and M36 shows the many-files case catches a wrong locked stream step.
+## B5: site B ignores Locked (vs drop_every_1) (crates/slicefs/src/filesystem.rs)
+RESULT B5: NOT RED (exit 0)
+## D7: site D ignores Locked (vs drop_every_1) (crates/slicefs/src/filesystem.rs)
+RESULT D7: NOT RED (exit 0)
+## B5m: site B ignores Locked (vs many_files case) (crates/slicefs/src/filesystem.rs)
+RESULT B5m: NOT RED (exit 0)
+## D7m: site D ignores Locked (vs many_files case) (crates/slicefs/src/filesystem.rs)
+RESULT D7m: NOT RED (exit 0)
+
+# Note: after M6b and M35 were run, the unused method Tries::in_a_row was removed (clippy dead-code); those two breaks used it, so a rerun needs a local counter instead.

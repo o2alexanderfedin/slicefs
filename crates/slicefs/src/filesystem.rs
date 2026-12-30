@@ -314,11 +314,6 @@ impl<'a> Tries<'a> {
     fn gave_up(&self) {
         self.counters.step_tries.fetch_add(1, Ordering::Relaxed);
     }
-
-    /// Dropped steps in a row now.
-    fn in_a_row(&self) -> usize {
-        self.in_a_row
-    }
 }
 
 /// How a stream step runs (`stream_step_in`).
@@ -5825,25 +5820,31 @@ impl SliceFsFilesystem {
     /// runs as unlocked steps under the token: the content check of a
     /// stream extension, the manifest read and the empty manifest of a
     /// truncate to 0, and for a cut of a stream the settle of the pending
-    /// writes and the switch to an overlay. A dropped step is tried again,
-    /// at most `STEP_TRIES` in a row, then EIO. The hold changes only
-    /// memory, the manifest digest and the inode.
+    /// writes and the switch to an overlay. A dropped step is tried again;
+    /// after K dropped steps in a row (the policy of the file system, #655)
+    /// the next step runs with the cell locked (each of the four steps has a
+    /// locked twin) and cannot be dropped. With `write.step_fallback = off`:
+    /// at most `STEP_TRIES` in a row, then EIO (counted in `step_tries`). The
+    /// hold changes only memory, the manifest digest and the inode.
     ///
     /// `Ok(false)`: the cell was retired while this change waited (the
     /// caller looks the inode up again); nothing was changed.
     fn setattr_size_open(&self, g: &mut CellGuard<'_>, new_size: u64) -> Result<bool, i32> {
         let ino = g.file.ino;
-        let mut drops = 0usize;
+        let mut tries = self.tries();
         loop {
-            if drops >= STEP_TRIES {
-                self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
+            let decision = tries.decide();
+            if decision == StepDecision::GiveUp {
+                tries.gave_up();
                 g.notes.push(format!("[{}][FUSE] setattr size: ino={ino}: {STEP_TRIES} steps in a row were dropped", ts()));
                 return Err(libc::EIO);
             }
+            // The precondition of a locked step too: no token in flight.
             g.wait_step()?;
             if g.retired {
                 return Ok(false);
             }
+            let locked = decision == StepDecision::Locked;
             let streaming = matches!(g.file.write_mode, WriteMode::Streaming { .. });
             if streaming && new_size > 0 && new_size >= g.file.byte_count {
                 // Extending a stream: record the size, no materializing. A
@@ -5853,12 +5854,19 @@ impl SliceFsFilesystem {
                     true
                 } else {
                     let generation = g.file.generation;
-                    let has = g.run_step(|| self.has_content(ino));
+                    let has = if locked {
+                        // The fallback (#655, D-01): the check runs with the
+                        // cell locked, takes no token, and cannot be dropped.
+                        tries.fell_back();
+                        self.has_content(ino)
+                    } else {
+                        g.run_step(|| self.has_content(ino))
+                    };
                     if g.retired {
                         return Ok(false);
                     }
                     if g.file.generation != generation {
-                        drops += 1;
+                        tries.dropped();
                         continue;
                     }
                     !has
@@ -5881,12 +5889,19 @@ impl SliceFsFilesystem {
                 // under its cell lock, with a new generation or a new
                 // `last_committed_root`).
                 let (generation, committed) = (g.file.generation, g.file.last_committed_root);
-                let digest = g.run_step(|| self.meta.prepare_manifest(&[]).map_err(manifest_err))?;
+                let digest = if locked {
+                    // The fallback (#655, D-01): the node is made with the
+                    // cell locked; no token, no drop.
+                    tries.fell_back();
+                    self.meta.prepare_manifest(&[]).map_err(manifest_err)?
+                } else {
+                    g.run_step(|| self.meta.prepare_manifest(&[]).map_err(manifest_err))?
+                };
                 if g.retired {
                     return Ok(false);
                 }
                 if g.file.generation != generation || g.file.last_committed_root != committed {
-                    drops += 1;
+                    tries.dropped();
                     continue;
                 }
                 g.file = OpenFileState { modified: Some(now_pair()), ..OpenFileState::new(ino) };
@@ -5904,17 +5919,30 @@ impl SliceFsFilesystem {
                     WriteMode::Streaming { pending, .. } => pending.first_key_value().map(|(&o, v)| (o, v.clone())),
                     WriteMode::Overlay(_) => None,
                 };
-                let published = match first {
-                    Some((o, v)) => self.stream_step(g, o, &v, Some(o))?,
-                    None => self.to_overlay(g)?,
+                let published = if locked {
+                    // The fallback (#655, D-01): the step runs with the cell
+                    // locked and cannot be dropped (`wait_step` above left
+                    // no token in flight).
+                    tries.fell_back();
+                    let r = match first {
+                        Some((o, v)) => self.stream_step_fallback(g, o, &v, Some(o)),
+                        None => self.to_overlay_fallback(g),
+                    };
+                    locked_step_done(r, &mut g.notes, "size change")?;
+                    true
+                } else {
+                    match first {
+                        Some((o, v)) => self.stream_step(g, o, &v, Some(o))?,
+                        None => self.to_overlay(g)?,
+                    }
                 };
                 if g.retired {
                     return Ok(false);
                 }
                 if published {
-                    drops = 0;
+                    tries.published();
                 } else {
-                    drops += 1;
+                    tries.dropped();
                 }
                 continue;
             }
