@@ -1765,15 +1765,15 @@ fn check_fallback_run(cfg: &Config, o: &Outcome, needs_steps: bool) {
 /// write met 16 dropped steps in a row and gave EIO (red on the code base,
 /// `72-01-red-stress.log`). With the fallback, the locked step cannot be
 /// dropped, so no op fails and the file stays right. One-file mode shares one
-/// cell between its workers, so the number of steps that a run makes depends
-/// on the seed (3 dropped and 2 locked in one run): the case does not assert
-/// a count.
+/// cell between its workers, so a run makes only a few steps (3 dropped and 2
+/// locked in each of 12 runs on different seeds); the case asserts that at
+/// least one step was dropped and one ran locked.
 #[test]
 fn short_one_file_drop_every_1() {
     let mut cfg = short_cfg(Mode::OneFile);
     cfg.drop_every = 1;
     let o = run(cfg.clone());
-    check_fallback_run(&cfg, &o, false);
+    check_fallback_run(&cfg, &o, true);
 }
 
 /// Every third unlocked step is dropped, and the fallback runs after one

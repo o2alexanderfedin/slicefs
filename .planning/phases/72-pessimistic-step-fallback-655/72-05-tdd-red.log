@@ -42,3 +42,60 @@ assertion `left == right` failed: the size change returns success
   left: Err(5)
 test result: FAILED. 0 passed; 10 failed; 0 ignored; 0 measured; 39 filtered out; finished in 1.11s
 error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+
+# kind: one break per entry (the code of HEAD with one break, the test named runs with --exact; the file is restored from the index). These are the new tests whose red run before the change was not possible or was not made on the base:
+
+## T1: the drain has no GiveUp arm (off: no exit at 16 drops) (crates/slicefs/src/filesystem.rs)
+test policy_off_drain_drop_16_leaves_the_entry_pending ... FAILED
+thread 'policy_off_drain_drop_16_leaves_the_entry_pending' (142140007) panicked at crates/slicefs-cli/tests/step_fallback.rs:823:5:
+assertion `left == right` failed: one step_tries, 16 steps_dropped, no step_fallbacks
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 16, step_fallbacks: 0 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.29s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT T1: red
+file restored from the index: True
+
+## T2: the post-apply loop has no GiveUp arm (off: no exit at 16 drops) (crates/slicefs/src/filesystem.rs)
+test policy_off_post_apply_drop_16_keeps_the_old_note ... FAILED
+thread 'policy_off_post_apply_drop_16_keeps_the_old_note' (142144196) panicked at crates/slicefs-cli/tests/step_fallback.rs:1007:5:
+assertion `left == right` failed: one step_tries, 16 steps_dropped, no step_fallbacks
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 1000, step_fallbacks: 0 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 48 filtered out; finished in 6.09s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT T2: red
+file restored from the index: True
+
+## T3-sites_c_post_apply_drop_15: the post-apply loop ends at the Locked decision (the break of M6) (crates/slicefs/src/filesystem.rs)
+test sites_c_post_apply_drop_15 ... FAILED
+thread 'sites_c_post_apply_drop_15' (142147620) panicked at crates/slicefs-cli/tests/step_fallback.rs:928:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.57s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT T3-sites_c_post_apply_drop_15: red
+file restored from the index: True
+
+## T3-sites_c_post_apply_drop_17: the post-apply loop ends at the Locked decision (the break of M6) (crates/slicefs/src/filesystem.rs)
+test sites_c_post_apply_drop_17 ... FAILED
+thread 'sites_c_post_apply_drop_17' (142148349) panicked at crates/slicefs-cli/tests/step_fallback.rs:928:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.49s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT T3-sites_c_post_apply_drop_17: red
+file restored from the index: True
+
+## T3-sites_c_post_apply_drop_1000: the post-apply loop ends at the Locked decision (the break of M6) (crates/slicefs/src/filesystem.rs)
+test sites_c_post_apply_drop_1000 ... FAILED
+thread 'sites_c_post_apply_drop_1000' (142148660) panicked at crates/slicefs-cli/tests/step_fallback.rs:928:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.44s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT T3-sites_c_post_apply_drop_1000: red
+file restored from the index: True
+
+## T3-policy_after_17_post_apply_drop_1000: the post-apply loop ends at the Locked decision (the break of M6) (crates/slicefs/src/filesystem.rs)
+test policy_after_17_post_apply_drop_1000 ... FAILED
+thread 'policy_after_17_post_apply_drop_1000' (142148914) panicked at crates/slicefs-cli/tests/step_fallback.rs:928:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.55s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT T3-policy_after_17_post_apply_drop_1000: red
+file restored from the index: True
+
+## Information: short_one_file_drop_every_1 against the filesystem.rs of 409b037b (the end of Plan 72-04)
+# The file crates/slicefs/src/filesystem.rs of 409b037b was put in the tree with the new stress_harness.rs (needs_steps true); the case ran 3 times: ok, ok, ok (steps_dropped 3, step_fallbacks 2 in the runs of HEAD). So the case was already green at the end of Plan 72-04: the plan text 'red until 72-05' was out of date. Plan 72-05 only un-ignores it. The red on the code base before Plan 72-01 is in 72-01-red-stress.log. The file was restored with git checkout -- afterwards.

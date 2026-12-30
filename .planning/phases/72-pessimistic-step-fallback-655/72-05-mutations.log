@@ -68,16 +68,16 @@ error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
 RESULT M34: red
 file restored from the index: True
 
-## M36: the locked stream step throws its pushed bytes away (the stream is as before) (crates/slicefs/src/filesystem.rs)
+## MS1: the locked stream step throws its pushed bytes away (the stream is as before) (crates/slicefs/src/filesystem.rs)
 test short_many_files_drop_every_3_after_1 ... FAILED
 thread 'short_many_files_drop_every_3_after_1' (142016990) panicked at crates/slicefs-cli/tests/stress_harness.rs:1562:5:
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 3.25s
 error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`
-RESULT M36: red
+RESULT MS1: red
 file restored from the index: True
 
 ## Information, not a mutation result: which site does the stress harness see?
-# The one-file and many-files stress cases do not flip red when site B or site D ignores the Locked decision (M5 and M7 applied against short_one_file_drop_every_1 and short_many_files_drop_every_3_after_1: RESULT lines below say NOT RED). The harness makes few steps at sites B and D (no pending writes at a drain, no size change op). The site tests of step_fallback.rs are the coverage of B, C, D; the stress cases cover the locked steps of site A (in-order, switch, cap) under the rank checker, and M36 shows the many-files case catches a wrong locked stream step.
+# The one-file and many-files stress cases do not flip red when site B or site D ignores the Locked decision (M5 and M7 applied against short_one_file_drop_every_1 and short_many_files_drop_every_3_after_1: RESULT lines below say NOT RED). The harness makes few steps at sites B and D (no pending writes at a drain, no size change op). The site tests of step_fallback.rs are the coverage of B, C, D; the stress cases cover the locked steps of site A (in-order, switch, cap) under the rank checker, and MS1 shows the many-files case catches a wrong locked stream step.
 ## B5: site B ignores Locked (vs drop_every_1) (crates/slicefs/src/filesystem.rs)
 RESULT B5: NOT RED (exit 0)
 ## D7: site D ignores Locked (vs drop_every_1) (crates/slicefs/src/filesystem.rs)
