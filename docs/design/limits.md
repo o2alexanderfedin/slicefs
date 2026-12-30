@@ -177,7 +177,15 @@ and the collector is in [storage-many-writers.md](storage-many-writers.md).
   merge inputs). The pack index of a round has a fixed RAM budget (see
   "Pack index memory"). The check of the live names after step 8 keeps one
   count and one 128-bit sum, not a list. One collector process keeps one
-  entry in RAM for each hold that it saw (`HoldWatch`).
+  entry in RAM for each hold that it saw (`HoldWatch`). GC payload reads use
+  bounded waves of at most 256 planned objects, at most 32 concurrent ranges
+  (default 16, or the lower `Tuning::parallel`), and a 64 MiB reservation for
+  range, decoded and retry/result payload buffers. This is additional to the
+  sorter, pack index, writer buffers, codec state and allocator overhead.
+  The ordinary extent limit is 2 MiB, the gap limit 16 KiB, or the lower
+  `Tuning::read_bytes` and `Tuning::read_gap`; gaps add at most one quarter
+  of the useful bytes. A single valid larger object up to 16 MiB is its own
+  range. The read workers finish before the collector advances its protocol.
 - **Pack index memory.** Each writer, each reader and each round of the
   collector has a pack index. One index keeps at most `Tuning::index_in_ram`
   entries (32,768) in a map in RAM. It also keeps a page cache of at most

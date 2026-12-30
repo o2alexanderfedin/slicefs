@@ -163,6 +163,41 @@ pub struct Collected {
     /// check (WR-04 of the phase 57 review). Each makes the round build a new
     /// base.
     pub index_lost_runs: u64,
+    /// Payload read operations of the mark (including late copies).
+    pub mark_io: CollectIo,
+    /// Payload read operations of compaction.
+    pub copy_io: CollectIo,
+    /// Payload read operations of survivor verification.
+    pub verify_io: CollectIo,
+}
+
+/// Payload I/O of a GC phase, not including table or lease reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CollectIo {
+    /// Calls at the SharedPacks interface, including retries (not SDK attempts).
+    pub reads: u64,
+    /// Bytes requested, including gaps and retries.
+    pub bytes: u64,
+    /// Read attempts after the first attempt of an extent.
+    pub retries: u64,
+    /// Elapsed time of read waves, on the store clock.
+    pub time: Duration,
+    /// Elapsed time of the whole phase, including planning and applying results.
+    pub phase_time: Duration,
+    /// Peak payload reservation of one wave; excludes existing sort/index/writer buffers.
+    pub peak: u64,
+}
+
+impl CollectIo {
+    /// Combines the work of two waves or rounds.
+    pub fn add(&mut self, other: Self) {
+        self.reads += other.reads;
+        self.bytes += other.bytes;
+        self.retries += other.retries;
+        self.time += other.time;
+        self.phase_time += other.phase_time;
+        self.peak = self.peak.max(other.peak);
+    }
 }
 
 /// What a round did with the store index.
@@ -721,10 +756,14 @@ impl Collector<'_> {
             self.out.frozen += 1;
             self.out.frozen_bytes += p.name.len;
         }
+        let mark_start = self.store.clock.now();
         self.mark(&mut live, seeds.sure, &packs, &index, true)?;
+        self.out.mark_io.phase_time += self.store.clock.now().saturating_sub(mark_start);
         let mut sorted = places.finish()?;
         let (_, missing) = self.count(&packs, &sorted, &live, None)?;
+        let mark_start = self.store.clock.now();
         self.mark(&mut live, seeds.held, &packs, &index, false)?;
+        self.out.mark_io.phase_time += self.store.clock.now().saturating_sub(mark_start);
         // Step 5.
         let full = self.full(&packs, &sorted, &live)?;
         let (bytes, _) = self.count(&packs, &sorted, &live, Some(&full))?;
@@ -737,7 +776,9 @@ impl Collector<'_> {
             let indexed = self.index_round(&packs, &sorted, &[], &kept);
             return self.index_failed(indexed);
         }
+        let copy_start = self.store.clock.now();
         let copied = self.copy(&packs, &mut condemned, &sorted, &live)?;
+        self.out.copy_io.phase_time += self.store.clock.now().saturating_sub(copy_start);
         // The packs from here on are the copies of this round.
         let made = packs.len();
         if !copied.is_empty() {
@@ -813,8 +854,10 @@ impl Collector<'_> {
         // next round tries again.
         let again = self.live_names_digest()?;
         let (doomed, doomed_snaps) = if again == first {
+            let mark_start = self.store.clock.now();
             self.mark(&mut live, seeds.sure, &packs, &index, true)?;
             self.mark(&mut live, seeds.held, &packs, &index, false)?;
+            self.out.mark_io.phase_time += self.store.clock.now().saturating_sub(mark_start);
             // Step 9.
             let (doomed, moved) = self.decide(&packs, &condemned, &saved, &frozen, made, &sorted, &live)?;
             for (name, to) in moved {
@@ -2124,6 +2167,7 @@ impl Collector<'_> {
             packs: packs.iter().map(|p| p.name).collect(),
             index,
             late: None,
+            io: CollectIo::default(),
             bad: std::mem::replace(&mut self.bad, RoundBad::new(self.store)),
         };
         loop {
@@ -2145,51 +2189,121 @@ impl Collector<'_> {
                     continue;
                 }
                 any = true;
-                fresh.push(rec)?;
                 todo.push(rec);
-                if todo.len() == 256 {
-                    self.follow(&mut reader, &mut todo, &mut ids, &mut found, strict)?;
+                if todo.len() == READ_BATCH {
+                    self.follow(&mut reader, &mut todo, &mut ids, &mut found, &mut fresh, strict)?;
                 }
             }
-            self.follow(&mut reader, &mut todo, &mut ids, &mut found, strict)?;
+            self.follow(&mut reader, &mut todo, &mut ids, &mut found, &mut fresh, strict)?;
             if !any {
                 break;
             }
             live.nodes.push(fresh.finish()?);
         }
+        self.out.mark_io.add(reader.io);
         self.bad = std::mem::replace(&mut reader.bad, RoundBad::new(self.store));
         live.ids.push(ids.finish()?);
         Ok(())
     }
 
-    /// Reads nodes, and adds what they refer to.
+    /// Reads nodes, and adds what verified nodes refer to. A failed hold
+    /// must not mark a node as visited for a later strict walk.
+    #[allow(clippy::too_many_arguments, reason = "the sorts of a mark level")]
     fn follow(
         &mut self,
         reader: &mut Nodes<'_>,
         todo: &mut Vec<[u8; NODE]>,
         ids: &mut Sorter<ID>,
         found: &mut Sorter<NODE>,
+        fresh: &mut Sorter<NODE>,
         strict: bool,
     ) -> Result<()> {
+        let mut jobs = Vec::new();
+        let mut unresolved = Vec::new();
         for rec in todo.drain(..) {
-            let (id, kind) = (ObjectId(rec[..ID].try_into().expect("an id")), rec[ID]);
-            if kind == 0 {
-                continue;
+            let id = ObjectId(rec[..ID].try_into().expect("an id"));
+            if rec[ID] == 0 {
+                fresh.push(rec)?;
+            } else if let Some(l) = reader.index.find(&id)? {
+                jobs.push(ReadJob { pack: reader.packs[l.pack as usize], id, loc: l, token: rec[ID] as usize });
+            } else {
+                unresolved.push(rec);
             }
-            let data = match reader.get(&id, &mut || self.beat()) {
-                // A hold can name a commit that went just before it: then its
-                // owner finds that out, and reads nothing.
+        }
+        self.fetch(jobs, ReadMode::Node, &mut |this, job, got| {
+            let rec = node(&job.id, job.token as u8);
+            match got {
+                Stored::Good(data) => {
+                    this.add_refs(rec, &data, ids, found, fresh)?;
+                }
+                other => {
+                    if matches!(other, Stored::Bad) {
+                        reader.bad.bad(job.id, job.pack);
+                    }
+                    unresolved.push(rec);
+                }
+            }
+            Ok(())
+        })?;
+        // Only the coordinator discovers late packs, once per mark call.
+        for rec in unresolved {
+            let id = ObjectId(rec[..ID].try_into().expect("an id"));
+            let data = match reader.get_late(&id, &mut || self.beat()) {
                 Err(Error::Corrupt(_)) if !strict => continue,
                 r => r?,
             };
-            for (id, kind) in self.refs.refs(kind, &data)? {
-                ids.push(id.0)?;
-                if kind != 0 {
-                    found.push(node(&id, kind))?;
-                }
-            }
+            self.add_refs(rec, &data, ids, found, fresh)?;
         }
         self.beat()
+    }
+
+    fn add_refs(
+        &self,
+        rec: [u8; NODE],
+        data: &[u8],
+        ids: &mut Sorter<ID>,
+        found: &mut Sorter<NODE>,
+        fresh: &mut Sorter<NODE>,
+    ) -> Result<()> {
+        for (id, kind) in self.refs.refs(rec[ID], data)? {
+            ids.push(id.0)?;
+            if kind != 0 {
+                found.push(node(&id, kind))?;
+            }
+        }
+        fresh.push(rec)?;
+        Ok(())
+    }
+
+    /// Only this thread applies the results or modifies persistent state.
+    /// A whole wave is drained before the next one is admitted.
+    fn fetch(
+        &mut self,
+        jobs: Vec<ReadJob>,
+        mode: ReadMode,
+        apply: &mut dyn FnMut(&mut Self, ReadJob, Stored) -> Result<()>,
+    ) -> Result<()> {
+        let ranges = plan_ranges(&self.store.t, jobs);
+        let mut at = 0;
+        while at < ranges.len() {
+            let (end, peak) = wave_end(&self.store.t, &ranges, at);
+            let start = self.store.clock.now();
+            let store = self.store;
+            let (got, mut io) = read_wave(store, &ranges[at..end], mode, &mut || self.beat())?;
+            io.time = store.clock.now().saturating_sub(start);
+            io.peak = peak;
+            match mode {
+                ReadMode::Node => self.out.mark_io.add(io),
+                ReadMode::Copy => self.out.copy_io.add(io),
+                ReadMode::Verify => self.out.verify_io.add(io),
+            }
+            for (job, result) in got {
+                self.beat()?;
+                apply(self, job, result)?;
+            }
+            at = end;
+        }
+        Ok(())
     }
 
     /// Gives each live object to one pack. Gives the live bytes of the packs,
@@ -2284,15 +2398,13 @@ impl Collector<'_> {
     ) -> Result<Vec<(PackName, Vec<(ObjectId, Loc)>)>> {
         let chosen: HashSet<usize> = condemned.iter().copied().collect();
         // The objects that only condemned packs have, by pack.
-        let mut need = self.sorter::<{ 4 + ID }>("copy")?;
+        let mut need = self.sorter::<{ 8 + ID }>("copy")?;
         let mut any = false;
-        join(places, live, &mut |id, at| {
-            if let Some((_, n, _)) = at.first()
+        join_offsets(places, live, &mut |id, at| {
+            if let Some((_, n, off)) = at.first()
                 && at.iter().all(|(_, n, _)| chosen.contains(n))
             {
-                let mut rec = [0; 4 + ID];
-                rec[..4].copy_from_slice(&(*n as u32).to_be_bytes());
-                rec[4..].copy_from_slice(id);
+                let rec = needed(*n, *off, id);
                 need.push(rec)?;
                 any = true;
             }
@@ -2305,9 +2417,9 @@ impl Collector<'_> {
         let need = need.finish()?;
         let mut r = need.reader()?;
         let mut table: Option<(usize, HashMap<ObjectId, Loc>)> = None;
+        let mut jobs = Vec::new();
         while let Some(rec) = r.next_rec()? {
-            let n = u32::from_be_bytes(rec[..4].try_into().expect("4 bytes")) as usize;
-            let id = ObjectId(rec[4..].try_into().expect("an id"));
+            let (n, id) = need_of(&rec);
             if bad.contains(&n) {
                 continue;
             }
@@ -2316,21 +2428,16 @@ impl Collector<'_> {
                 table = Some((n, entries.into_iter().collect()));
                 self.beat()?;
             }
-            let loc = table.as_ref().and_then(|t| t.1.get(&id)).copied();
-            let stored = match loc {
-                Some(l) => read_stored(self.store, packs[n].name, &id, &l)?,
-                None => Stored::Gone,
-            };
-            let (Stored::Good(stored), Some(l)) = (&stored, loc) else {
-                if matches!(stored, Stored::Bad) {
-                    self.bad.bad(id, packs[n].name);
-                }
+            let Some(loc) = table.as_ref().and_then(|t| t.1.get(&id)).copied() else {
                 bad.insert(n);
                 continue;
             };
-            self.out.copied += stored.len() as u64;
-            self.writer.store_new(id, stored, l.raw, l.kind, false)?;
+            jobs.push(ReadJob { pack: packs[n].name, id, loc, token: n });
+            if jobs.len() == READ_BATCH {
+                self.copy_batch(std::mem::take(&mut jobs), &mut bad)?;
+            }
         }
+        self.copy_batch(jobs, &mut bad)?;
         condemned.retain(|n| !bad.contains(n));
         self.writer.flush()?;
         let mut out = Vec::new();
@@ -2339,6 +2446,27 @@ impl Collector<'_> {
             out.push((name, t.ok_or_else(|| corrupt("a new pack is gone"))?.entries));
         }
         Ok(out)
+    }
+
+    fn copy_batch(&mut self, jobs: Vec<ReadJob>, bad: &mut HashSet<usize>) -> Result<()> {
+        self.fetch(jobs, ReadMode::Copy, &mut |this, job, got| {
+            if bad.contains(&job.token) {
+                return Ok(());
+            }
+            match got {
+                Stored::Good(stored) => {
+                    this.writer.store_new(job.id, &stored, job.loc.raw, job.loc.kind, false)?;
+                    this.out.copied += stored.len() as u64;
+                }
+                other => {
+                    if matches!(other, Stored::Bad) {
+                        this.bad.bad(job.id, job.pack);
+                    }
+                    bad.insert(job.token);
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Step 9: the packs to doom, and where the live objects of them are. A
@@ -2394,7 +2522,10 @@ impl Collector<'_> {
                     break;
                 }
             }
-            match self.check_stays(packs, &go, made, places, live)? {
+            let check_start = self.store.clock.now();
+            let checked = self.check_stays(packs, &go, made, places, live)?;
+            self.out.verify_io.phase_time += self.store.clock.now().saturating_sub(check_start);
+            match checked {
                 Checked::Good => break,
                 Checked::Bad => {}
                 Checked::Full => {
@@ -2433,27 +2564,25 @@ impl Collector<'_> {
         places: &SortedFile<PLACE>,
         live: &Live,
     ) -> Result<Checked> {
-        let mut need = self.sorter::<{ 4 + ID }>("check")?;
+        let mut need = self.sorter::<{ 8 + ID }>("check")?;
         let mut any = false;
         let bad = &self.bad;
-        join(places, live, &mut |id, at| {
+        join_offsets(places, live, &mut |id, at| {
             if !at.iter().any(|a| go.contains(&a.1)) {
                 return Ok(());
             }
             let mut stays = at
                 .iter()
                 .filter(|(g, n, _)| !go.contains(n) && *g != NOT_SURE && !bad.has(id, packs[*n].name))
-                .map(|a| a.1);
+                .map(|a| (a.1, a.2));
             // A copy of this round is good; with none, the first one that
             // stays is checked.
             let first = stays.next();
-            if first.is_some_and(|n| n >= made) || stays.any(|n| n >= made) {
+            if first.is_some_and(|(n, _)| n >= made) || stays.any(|(n, _)| n >= made) {
                 return Ok(());
             }
-            if let Some(n) = &first {
-                let mut rec = [0; 4 + ID];
-                rec[..4].copy_from_slice(&(*n as u32).to_be_bytes());
-                rec[4..].copy_from_slice(id);
+            if let Some((n, off)) = first {
+                let rec = needed(n, off, id);
                 need.push(rec)?;
                 any = true;
             }
@@ -2466,37 +2595,51 @@ impl Collector<'_> {
         let mut r = need.reader()?;
         let mut table: Option<(usize, HashMap<ObjectId, Loc>)> = None;
         let mut out = Checked::Good;
+        let mut jobs = Vec::new();
         while let Some(rec) = r.next_rec()? {
-            let n = u32::from_be_bytes(rec[..4].try_into().expect("4 bytes")) as usize;
-            let id = ObjectId(rec[4..].try_into().expect("an id"));
+            let (n, id) = need_of(&rec);
             if table.as_ref().is_none_or(|t| t.0 != n) {
                 let entries = self.store.table(packs[n].name)?.map(|t| t.entries).unwrap_or_default();
                 table = Some((n, entries.into_iter().collect()));
                 self.beat()?;
             }
-            let loc = table.as_ref().and_then(|t| t.1.get(&id)).copied();
-            self.out.checked += 1;
-            let stored = match loc {
-                Some(l) => read_stored(self.store, packs[n].name, &id, &l)?,
-                None => Stored::Gone,
-            };
-            let noted = match stored {
-                Stored::Good(_) => continue,
-                Stored::Bad => {
-                    self.out.bad_copies += 1;
-                    self.bad.bad(id, packs[n].name)
+            let Some(loc) = table.as_ref().and_then(|t| t.1.get(&id)).copied() else {
+                self.out.checked += 1;
+                if !self.bad.add(id, packs[n].name) {
+                    return Ok(Checked::Full);
                 }
-                // A pack that stays and does not have the copy: no place to
-                // count on in this round. It is noted as a bad one is, in this
-                // round only.
-                Stored::Gone => self.bad.add(id, packs[n].name),
+                out = Checked::Bad;
+                continue;
             };
-            if !noted {
-                return Ok(Checked::Full);
+            jobs.push(ReadJob { pack: packs[n].name, id, loc, token: n });
+            if jobs.len() == READ_BATCH {
+                self.check_batch(std::mem::take(&mut jobs), &mut out)?;
+                if matches!(out, Checked::Full) {
+                    return Ok(out);
+                }
             }
-            out = Checked::Bad;
         }
+        self.check_batch(jobs, &mut out)?;
         Ok(out)
+    }
+
+    fn check_batch(&mut self, jobs: Vec<ReadJob>, out: &mut Checked) -> Result<()> {
+        self.fetch(jobs, ReadMode::Verify, &mut |this, job, got| {
+            if matches!(out, Checked::Full) {
+                return Ok(());
+            }
+            this.out.checked += 1;
+            let noted = match got {
+                Stored::Good(_) => return Ok(()),
+                Stored::Bad => {
+                    this.out.bad_copies += 1;
+                    this.bad.bad(job.id, job.pack)
+                }
+                Stored::Gone => this.bad.add(job.id, job.pack),
+            };
+            *out = if noted { Checked::Bad } else { Checked::Full };
+            Ok(())
+        })
     }
 
     /// Says where the objects of a pack are, before it is doomed.
@@ -2655,18 +2798,25 @@ struct Nodes<'a> {
     index: &'a Index,
     /// The packs that came after step 3.
     late: Option<(Vec<PackName>, Index)>,
+    io: CollectIo,
     /// The copies that did not read right.
     bad: RoundBad,
 }
 
 impl Nodes<'_> {
     /// `beat` shows that the collector lives.
-    fn get(&mut self, id: &ObjectId, beat: &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>> {
+    fn get_late(&mut self, id: &ObjectId, beat: &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>> {
         let store = self.store;
         let bad = &mut self.bad;
+        let io = &mut self.io;
         let mut read = |name: PackName, l: &Loc| -> Result<Option<Vec<u8>>> {
-            Ok(match read_stored(store, name, id, l)? {
-                Stored::Good(s) => check(&store.codecs, store.hasher, id, l, &s),
+            let job = ReadJob { pack: name, id: *id, loc: *l, token: 0 };
+            let start = store.clock.now();
+            let got = read_one(store, job, ReadMode::Node, crate::reader::READS_OF_A_COPY, io)?;
+            io.time += store.clock.now().saturating_sub(start);
+            io.peak = io.peak.max(job.memory());
+            Ok(match got {
+                Stored::Good(data) => Some(data),
                 Stored::Bad => {
                     bad.bad(*id, name);
                     None
@@ -2680,9 +2830,6 @@ impl Nodes<'_> {
             };
             read(packs[l.pack as usize], &l)
         };
-        if let Some(d) = one(&self.packs, self.index)? {
-            return Ok(d);
-        }
         if let Some((packs, index)) = &self.late {
             if let Some(d) = one(packs, index)? {
                 return Ok(d);
@@ -2775,13 +2922,177 @@ enum Checked {
     Full,
 }
 
-/// Reads the stored bytes of an object and checks them.
-fn read_stored(store: &Store, pack: PackName, id: &ObjectId, l: &Loc) -> Result<Stored> {
-    let mut buf = vec![0; l.stored as usize];
-    for _ in 0..crate::reader::READS_OF_A_COPY {
-        match store.again(|| store.packs.read(pack, u64::from(l.off), &mut buf)) {
-            Ok(n) if n == buf.len() && check(&store.codecs, store.hasher, id, l, &buf).is_some() => {
-                return Ok(Stored::Good(buf));
+/// At most this many descriptors can be held by a caller at once. The
+/// byte limit below also bounds the buffers of workers AND their results.
+const READ_BATCH: usize = 256;
+const READ_BUDGET: u64 = 64 << 20;
+const RANGE_BYTES: u64 = 2 << 20;
+const RANGE_GAP: u64 = 16 << 10;
+
+#[derive(Clone, Copy)]
+struct ReadJob {
+    pack: PackName,
+    id: ObjectId,
+    loc: Loc,
+    /// Node reference kind, or collector pack number; never used by workers.
+    token: usize,
+}
+
+impl ReadJob {
+    fn valid(self) -> bool {
+        self.loc.raw as usize <= Tuning::MAX_OBJECT_LIMIT
+            && self.loc.stored as usize <= Tuning::MAX_OBJECT_LIMIT
+            && self.loc.end() <= self.pack.len
+    }
+
+    fn memory(self) -> u64 {
+        // Output plus decode and individual retry scratch. A valid singleton
+        // (including a 16 MiB legacy object) fits the 64 MiB wave budget.
+        if self.valid() {
+            u64::from(self.loc.raw) + 2 * u64::from(self.loc.stored)
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReadMode {
+    Node,
+    Copy,
+    Verify,
+}
+
+struct ReadRange {
+    pack: PackName,
+    off: u64,
+    len: u64,
+    useful: u64,
+    memory: u64,
+    jobs: Vec<ReadJob>,
+}
+
+impl ReadRange {
+    fn new(job: ReadJob) -> Self {
+        let len = if job.valid() { u64::from(job.loc.stored) } else { 0 };
+        Self {
+            pack: job.pack,
+            off: u64::from(job.loc.off),
+            len,
+            useful: len,
+            memory: len + job.memory(),
+            jobs: vec![job],
+        }
+    }
+
+    /// The range contains no more than a quarter extra bytes. An oversized
+    /// object is a singleton; zero-byte reads retain their backend semantics.
+    fn extend(&mut self, job: ReadJob, t: &Tuning) -> bool {
+        let off = u64::from(job.loc.off);
+        let stored = u64::from(job.loc.stored);
+        if self.pack != job.pack || !job.valid() || stored == 0 || self.len == 0
+            || off < self.off + self.len || off - (self.off + self.len) > t.read_gap.min(RANGE_GAP)
+        {
+            return false;
+        }
+        let len = job.loc.end() - self.off;
+        let useful = self.useful + stored;
+        let memory = self.memory - self.len + len + job.memory();
+        if len > t.read_bytes.min(RANGE_BYTES) || len * 4 > useful * 5 || memory > READ_BUDGET {
+            return false;
+        }
+        self.len = len;
+        self.useful = useful;
+        self.memory = memory;
+        self.jobs.push(job);
+        true
+    }
+}
+
+fn plan_ranges(t: &Tuning, mut jobs: Vec<ReadJob>) -> Vec<ReadRange> {
+    // The serial setting retains individual calls for the deterministic
+    // conformance model (one simulated actor per caller).
+    if t.parallel > 1 {
+        jobs.sort_by_key(|j| (j.pack, j.loc.off, j.id));
+    }
+    let mut out: Vec<ReadRange> = Vec::new();
+    for job in jobs {
+        if t.parallel > 1 && out.last_mut().is_some_and(|r| r.extend(job, t)) {
+            continue;
+        }
+        out.push(ReadRange::new(job));
+    }
+    out
+}
+
+fn wave_end(t: &Tuning, ranges: &[ReadRange], at: usize) -> (usize, u64) {
+    let mut end = at;
+    let mut peak = 0;
+    // Limit both worker count and bytes, including completed results. No
+    // worker or producer can allocate another wave until these are consumed.
+    while end < ranges.len() && end - at < t.parallel.clamp(1, 32) {
+        let next = peak + ranges[end].memory;
+        if next > READ_BUDGET && end > at {
+            break;
+        }
+        assert!(next <= READ_BUDGET, "one GC extent exceeds its budget");
+        peak = next;
+        end += 1;
+    }
+    (end, peak)
+}
+
+/// A single logical GET, with SharedPacks attempts counted inside again().
+fn payload_read(
+    store: &Store,
+    pack: PackName,
+    off: u64,
+    buf: &mut [u8],
+    io: &mut CollectIo,
+    retry: bool,
+) -> storage::Result<usize> {
+    let mut again = retry;
+    store.again(|| {
+        io.reads += 1;
+        io.bytes += buf.len() as u64;
+        io.retries += u64::from(again);
+        again = true;
+        store.packs.read(pack, off, buf)
+    })
+}
+
+fn checked(store: &Store, job: ReadJob, mode: ReadMode, stored: &[u8]) -> Option<Vec<u8>> {
+    if stored.len() != job.loc.stored as usize {
+        return None;
+    }
+    // Every subrange is independently checked, even when other objects in
+    // the same response are good. Keep original encoded bytes for compaction.
+    let raw = check(&store.codecs, store.hasher, &job.id, &job.loc, stored)?;
+    Some(match mode {
+        ReadMode::Node => raw,
+        ReadMode::Copy => stored.to_vec(),
+        ReadMode::Verify => Vec::new(),
+    })
+}
+
+fn read_one(
+    store: &Store,
+    job: ReadJob,
+    mode: ReadMode,
+    attempts: usize,
+    io: &mut CollectIo,
+) -> Result<Stored> {
+    if !job.valid() {
+        return Ok(Stored::Bad);
+    }
+    let mut buf = vec![0; job.loc.stored as usize];
+    for i in 0..attempts {
+        let retry = i > 0 || attempts < crate::reader::READS_OF_A_COPY;
+        match payload_read(store, job.pack, u64::from(job.loc.off), &mut buf, io, retry) {
+            Ok(n) if n == buf.len() => {
+                if let Some(data) = checked(store, job, mode, &buf) {
+                    return Ok(Stored::Good(data));
+                }
             }
             Err(e) if e.kind == ErrorKind::NotFound => return Ok(Stored::Gone),
             Err(e) if e.kind != ErrorKind::Corrupt => return Err(e.into()),
@@ -2789,6 +3100,115 @@ fn read_stored(store: &Store, pack: PackName, id: &ObjectId, l: &Loc) -> Result<
         }
     }
     Ok(Stored::Bad)
+}
+
+type ReadResults = Vec<(ReadJob, Stored)>;
+
+fn read_range(store: &Store, range: &ReadRange, mode: ReadMode) -> Result<(ReadResults, CollectIo)> {
+    let mut io = CollectIo::default();
+    let mut out = Vec::with_capacity(range.jobs.len());
+    if let [job] = range.jobs.as_slice() {
+        let got = read_one(store, *job, mode, crate::reader::READS_OF_A_COPY, &mut io)?;
+        out.push((*job, got));
+        return Ok((out, io));
+    }
+    let mut buf = vec![0; range.len as usize];
+    let n = match payload_read(store, range.pack, range.off, &mut buf, &mut io, false) {
+        Ok(n) if n <= buf.len() => n,
+        Ok(_) => 0,
+        Err(e) if e.kind == ErrorKind::NotFound => {
+            out.extend(range.jobs.iter().map(|j| (*j, Stored::Gone)));
+            return Ok((out, io));
+        }
+        Err(e) if e.kind == ErrorKind::Corrupt => 0,
+        Err(e) => return Err(e.into()),
+    };
+    for &job in &range.jobs {
+        let off = (u64::from(job.loc.off) - range.off) as usize;
+        let to = off + job.loc.stored as usize;
+        let data = buf[..n].get(off..to).and_then(|s| checked(store, job, mode, s));
+        let got = match data {
+            Some(data) => Stored::Good(data),
+            // The merged read was one attempt. Only retry unresolved objects.
+            None => read_one(store, job, mode, crate::reader::READS_OF_A_COPY - 1, &mut io)?,
+        };
+        out.push((job, got));
+    }
+    Ok((out, io))
+}
+
+/// The workers are scoped read-only tasks. After each finished range the
+/// *coordinator* renews ownership and observes stop, and all workers end
+/// before return.
+fn read_wave(
+    store: &Store,
+    ranges: &[ReadRange],
+    mode: ReadMode,
+    beat: &mut dyn FnMut() -> Result<()>,
+) -> Result<(ReadResults, CollectIo)> {
+    beat()?;
+    if store.t.parallel <= 1 {
+        let mut results = Vec::new();
+        let mut sum = CollectIo::default();
+        for range in ranges {
+            let (got, io) = read_range(store, range, mode)?;
+            results.extend(got);
+            sum.add(io);
+            beat()?;
+        }
+        return Ok((results, sum));
+    }
+    let done = std::sync::Mutex::new(Vec::new());
+    let ready = std::sync::Condvar::new();
+    std::thread::scope(|scope| {
+        for (i, range) in ranges.iter().enumerate() {
+            let (done, ready) = (&done, &ready);
+            scope.spawn(move || {
+                // A backend panic must not leave the coordinator waiting for
+                // a result which will never arrive. Fail this round closed.
+                let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_range(store, range, mode)))
+                    .unwrap_or_else(|_| Err(corrupt("a collector read worker panicked")));
+                done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((i, got));
+                ready.notify_one();
+            });
+        }
+        let mut held = Vec::new();
+        while held.len() < ranges.len() {
+            let mut guard = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Wait for real I/O, not for time: each worker notifies when it
+            // ends, so the coordinator beats after each range, as the serial
+            // path does. A clock wait here would let a test clock move.
+            while guard.is_empty() {
+                guard = ready.wait(guard).unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            held.extend(guard.drain(..));
+            drop(guard);
+            beat()?;
+        }
+        held.sort_by_key(|(i, _)| *i);
+        let mut results = Vec::new();
+        let mut sum = CollectIo::default();
+        for (_, got) in held {
+            let (got, io) = got?;
+            results.extend(got);
+            sum.add(io);
+        }
+        Ok((results, sum))
+    })
+}
+
+/// A copy/check plan is sorted by pack, then by physical offset, then ID.
+fn needed(pack: usize, off: u32, id: &[u8; ID]) -> [u8; 8 + ID] {
+    let mut rec = [0; 8 + ID];
+    rec[..4].copy_from_slice(&(pack as u32).to_be_bytes());
+    rec[4..8].copy_from_slice(&off.to_be_bytes());
+    rec[8..].copy_from_slice(id);
+    rec
+}
+
+fn need_of(rec: &[u8; 8 + ID]) -> (usize, ObjectId) {
+    let pack = u32::from_be_bytes(rec[..4].try_into().expect("4 bytes")) as usize;
+    (pack, ObjectId(rec[8..].try_into().expect("an id")))
 }
 
 fn node(id: &ObjectId, kind: u8) -> [u8; NODE] {
@@ -2837,6 +3257,15 @@ type OnPlaces<'a> = dyn FnMut(&[u8; ID], &[(u8, usize, u32)]) -> Result<()> + 'a
 /// Gives each live id, one time, with its places: how good, the pack and the
 /// stored bytes, the best one first.
 fn join(places: &SortedFile<PLACE>, live: &Live, f: &mut OnPlaces<'_>) -> Result<()> {
+    join_field(places, live, 5, f)
+}
+
+/// The same ID-ordered join, with the physical offset instead of stored length.
+fn join_offsets(places: &SortedFile<PLACE>, live: &Live, f: &mut OnPlaces<'_>) -> Result<()> {
+    join_field(places, live, 9, f)
+}
+
+fn join_field(places: &SortedFile<PLACE>, live: &Live, field: usize, f: &mut OnPlaces<'_>) -> Result<()> {
     let mut sets: Vec<Cursor<ID>> = Vec::new();
     for s in &live.ids {
         let mut r = s.reader()?;
@@ -2858,7 +3287,7 @@ fn join(places: &SortedFile<PLACE>, live: &Live, f: &mut OnPlaces<'_>) -> Result
         {
             if rec[..ID] == id[..] {
                 let n = u32::from_be_bytes(rec[ID + 1..ID + 5].try_into().expect("4 bytes"));
-                at.push((rec[ID], n as usize, u32_at(&rec, ID + 5)));
+                at.push((rec[ID], n as usize, u32_at(&rec, ID + field)));
             }
             now = r.next_rec()?;
         }
@@ -2938,7 +3367,11 @@ mod tests {
         for name in names {
             let entries = s.table(name).unwrap().map(|t| t.entries).unwrap_or_default();
             for (i, l) in entries {
-                if i == *id && matches!(read_stored(s, name, id, &l).unwrap(), Stored::Good(_)) {
+                if i == *id && matches!(
+                    read_one(s, ReadJob { pack: name, id: i, loc: l, token: 0 }, ReadMode::Verify,
+                        crate::reader::READS_OF_A_COPY, &mut CollectIo::default()).unwrap(),
+                    Stored::Good(_)
+                ) {
                     good.push(name);
                 }
             }
@@ -2954,6 +3387,161 @@ mod tests {
         let root = w.put_node(&crate::conformance::node(&ids), &refs).unwrap();
         w.commit(root, 1, b"").unwrap();
         w.close().unwrap();
+    }
+
+    /// Dense slices are one read, even when IDs are not in physical order.
+    /// A corrupted slice is retried independently and cannot poison others.
+    #[test]
+    fn gc_coalesces_dense_reads_and_retries_only_bad_slices() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let mut s = store(&sim.outside());
+        s.t.parallel = 4;
+        s.t.read_bytes = RANGE_BYTES;
+        s.t.read_gap = RANGE_GAP;
+        let data: Vec<Vec<u8>> = (0..64).map(|n| vec![n as u8; 1024]).collect();
+        let objs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+        let name = put_objects(&s, &objs, Origin { writer: WriterId(9), num: 1 });
+        let jobs: Vec<_> = s.table(name).unwrap().unwrap().entries.into_iter().map(|(id, loc)| {
+            ReadJob { pack: name, id, loc, token: 0 }
+        }).collect();
+        let ranges = plan_ranges(&s.t, jobs.clone());
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].len, 64 * 1024);
+        let (got, counts) = read_wave(&s, &ranges, ReadMode::Node, &mut || Ok(())).unwrap();
+        assert_eq!(counts.reads, 1);
+        assert_eq!(counts.bytes, 64 * 1024);
+        assert_eq!(got.len(), 64);
+        for (job, result) in got {
+            assert!(matches!(result, Stored::Good(bytes) if object_id(&bytes) == job.id));
+        }
+        // Serial mode has the same verified results and one read per object.
+        s.t.parallel = 1;
+        let serial = plan_ranges(&s.t, jobs);
+        let (got, counts) = read_wave(&s, &serial, ReadMode::Node, &mut || Ok(())).unwrap();
+        assert_eq!(counts.reads, 64);
+        assert!(got.iter().all(|(j, r)| matches!(r, Stored::Good(bytes) if object_id(bytes) == j.id)));
+        s.t.parallel = 4;
+        sim.damage(name, 0);
+        let (got, counts) = read_wave(&s, &ranges, ReadMode::Copy, &mut || Ok(())).unwrap();
+        assert_eq!(counts.reads, 2);
+        assert_eq!(counts.retries, 1);
+        assert_eq!(got.iter().filter(|(_, r)| matches!(r, Stored::Bad)).count(), 1);
+        for (job, result) in got {
+            match result {
+                Stored::Good(bytes) => assert_eq!(object_id(&bytes), job.id),
+                Stored::Bad => assert_eq!(job.loc.off, 0),
+                Stored::Gone => panic!("the pack is still present"),
+            }
+        }
+    }
+
+    /// Gaps and nearby objects whose amplification is too large stay separate;
+    /// a wave never admits more requests or payload bytes than its limits.
+    #[test]
+    fn gc_range_plan_bounds_requests_and_payload_memory() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let mut s = store(&sim.outside());
+        s.t.parallel = 4;
+        s.t.read_gap = RANGE_GAP;
+        s.t.read_bytes = RANGE_BYTES;
+        let pack = PackName { key: PackKey([0; storage::PACK_KEY]), len: 64 << 20 };
+        let job = |off: u32, stored: u32, raw: u32| ReadJob {
+            pack,
+            id: object_id(&off.to_le_bytes()),
+            loc: Loc { pack: 0, off, stored, raw, kind: 0 },
+            token: 0,
+        };
+        let sparse = plan_ranges(&s.t, vec![job(0u32, 1024, 1024), job(4096, 1024, 1024)]);
+        assert_eq!(sparse.len(), 2);
+        let adjacent = plan_ranges(&s.t, vec![job(0, 1024, 1024), job(1100, 1024, 1024)]);
+        assert_eq!(adjacent.len(), 1);
+        let large = plan_ranges(&s.t, (0..4).map(|i| job(i * (16 << 20), 16 << 20, 16 << 20)).collect());
+        assert_eq!(large.len(), 4);
+        assert_eq!(wave_end(&s.t, &large, 0), (1, READ_BUDGET));
+        let small = plan_ranges(&s.t, (0..16).map(|i| job(i * (1 << 20), 1024, 1024)).collect());
+        assert_eq!(wave_end(&s.t, &small, 0).0, 4);
+    }
+
+    /// Exercise multi-range reads on real scoped workers, not the simulated
+    /// actor scheduler. Compaction still retains every live object.
+    #[test]
+    fn gc_parallel_copy_preserves_live_objects() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let mut s = store(&sim.outside());
+        s.t.parallel = 4;
+        s.t.read_bytes = 4096;
+        s.t.read_gap = 0;
+        let data: Vec<Vec<u8>> = (0..12).map(|n| vec![n as u8; 128]).collect();
+        let objs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+        for (n, chunk) in objs.chunks(4).enumerate() {
+            put_objects(&s, chunk, Origin { writer: WriterId(9), num: n as u64 + 1 });
+        }
+        let live_objs: Vec<_> = objs.chunks(4).flat_map(|c| c[..2].iter().copied()).collect();
+        live(&s, &live_objs);
+        let c = collect(&s, &TestRefs, &options()).unwrap();
+        assert!(c.copied > 0, "{c:?}");
+        assert!(c.copy_io.reads > 0);
+        assert!(c.copy_io.peak <= READ_BUDGET);
+        for obj in live_objs {
+            assert!(!good_copies(&s, &object_id(obj)).is_empty());
+        }
+    }
+
+    /// The shared engine returns decoded nodes, original stored copies and
+    /// empty verified results; a missing pack is not a bad copy.
+    #[test]
+    fn gc_ranges_preserve_stored_encoding_and_gone_semantics() {
+        let sim = Sim::new(2, |_, _| Fate::Go);
+        let mut s = store(&sim.outside());
+        s.t.parallel = 4;
+        s.t.read_bytes = RANGE_BYTES;
+        let raw = vec![19u8; 4096];
+        let stored = crate::pack::compress(&s.codecs, &raw, 1).expect("compressible");
+        let plain = vec![37u8; 1024];
+        let a = Loc { pack: 0, off: 0, stored: stored.len() as u32, raw: raw.len() as u32, kind: 1 };
+        let b = Loc { pack: 0, off: stored.len() as u32, stored: plain.len() as u32, raw: plain.len() as u32, kind: 0 };
+        let mut pack = stored.clone();
+        pack.extend_from_slice(&plain);
+        let ia = object_id(&raw);
+        let ib = object_id(&plain);
+        crate::pack::seal(&mut pack, &[(ia, a), (ib, b)], Origin { writer: WriterId(9), num: 1 });
+        let name = PackName { key: PackKey(crate::pack::key_of(s.hasher, &pack).0), len: pack.len() as u64 };
+        s.packs.write(name, &pack).unwrap();
+        let jobs = vec![ReadJob { pack: name, id: ia, loc: a, token: 0 }, ReadJob { pack: name, id: ib, loc: b, token: 1 }];
+        let ranges = plan_ranges(&s.t, jobs);
+        assert_eq!(ranges.len(), 1);
+        for (mode, expected) in [(ReadMode::Node, &raw), (ReadMode::Copy, &stored)] {
+            let (got, io) = read_range(&s, &ranges[0], mode).unwrap();
+            assert_eq!(io.reads, 1);
+            assert!(matches!(&got[0].1, Stored::Good(data) if data == expected));
+            assert!(matches!(&got[1].1, Stored::Good(data) if data == &plain));
+        }
+        s.packs.remove(&[name]).unwrap();
+        let (got, io) = read_range(&s, &ranges[0], ReadMode::Verify).unwrap();
+        assert_eq!(io.reads, 1);
+        assert!(got.iter().all(|(_, r)| matches!(r, Stored::Gone)));
+    }
+
+    /// A stop observed during a parallel wave returns no results to apply.
+    #[test]
+    fn gc_wave_stop_discards_results() {
+        let sim = Sim::new(3, |_, _| Fate::Go);
+        let mut s = store(&sim.outside());
+        s.t.parallel = 4;
+        let a = put_objects(&s, &[b"a"], Origin { writer: WriterId(9), num: 1 });
+        let b = put_objects(&s, &[b"b"], Origin { writer: WriterId(9), num: 2 });
+        let jobs = [a, b].into_iter().map(|pack| {
+            let (id, loc) = s.table(pack).unwrap().unwrap().entries[0];
+            ReadJob { pack, id, loc, token: 0 }
+        }).collect();
+        let ranges = plan_ranges(&s.t, jobs);
+        assert_eq!(ranges.len(), 2);
+        let mut beats = 0;
+        let got = read_wave(&s, &ranges, ReadMode::Node, &mut || {
+            beats += 1;
+            if beats > 1 { Err(Error::Stopped) } else { Ok(()) }
+        });
+        assert!(matches!(got, Err(Error::Stopped)));
     }
 
     /// #719, hazard 1. Object X has a bad copy in pack P, which the round does
