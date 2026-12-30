@@ -1,5 +1,9 @@
 This is a patch release (a release with small changes and fixes). The store format does not change. This release reads and writes store format 11, the same format as `v2.9.0`. It reads the stores of `v2.9.0` with no conversion.
 
+### Changes
+
+- A write or a size change of a file does not end with `EIO` when other requests of the same file make it drop its step again and again. Before this release, the 16th dropped step in a row gave `EIO` (errno 5). Now, after 3 dropped steps in a row, the next step runs with the file locked, and the write finishes. Other files do not wait. The new key `write.step_fallback` sets this number (flag `--step-fallback`, variable `SLICEFS_WRITE_STEP_FALLBACK`). The value `off` keeps the old rule. `slicefs stats` shows two new counters in `Live mount counters`: `Steps dropped` and `Step fallbacks` (JSON: `live.steps_dropped` and `live.step_fallbacks`). The `steps:` line of the unmount also shows them.
+
 ### Fixes
 
 - An unmount on a busy store can no longer lose written data (#846).
@@ -48,3 +52,4 @@ These items tell what changes since v2.9.2.
 - The new method `SliceFsFilesystem::final_failure_is_busy()` tells if the final commit gave up on a busy store. Then `StopReport::failure` names the busy reason. `StopReport` keeps its fields.
 - The control socket has a new value: a busy commit gets a typed busy reply. An older client that reads this reply prints a parse error and exits with code 1. An older client also exited with code 1 for a busy commit before.
 - New public items: `oplog::ReplayError`, `oplog::replay_log_typed`, `SliceFsFilesystem::final_failure_is_busy`, and `handlers::RetryOpts` with `retry_busy_with`. These items are for the tests and the CLI of the workspace, and they are not a stable API (`#[doc(hidden)]`): `retry_busy_with`, `chunk_store::test_busy_error` (a busy error for tests), `slicefs::is_busy_error` and the end-result helper of `slicefs::mount` (`mount::end_result`).
+- `AppBuilder::step_policy` injects a step policy. A step policy is an object of the trait `StepPolicy`. It decides when a write step runs with the file locked. When a program injects no policy, the key `write.step_fallback` decides.
