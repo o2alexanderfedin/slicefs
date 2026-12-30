@@ -52,19 +52,19 @@ key-decisions:
   - "The final commit at the unmount keeps its own stall limit (OwnStall): with no write log it is the last chance to keep the changes (owner question)"
   - "An at-once end counts on busy.slot_wait like the stall exit"
 metrics:
-  duration: "GATE_DURATION"
+  duration: "about 26 h (2026-12-29 evening to 2026-12-30 evening); most of it gate runs under a host load of 65-260 from other projects"
   completed: 2026-12-30
 actuals:
-  tokens: ACTUAL_TOKENS
+  tokens: 29957    # chars/4 of the crates, docs, scripts and Cargo.lock diff d375fcd1..HEAD
   tasks: 7
-  commits: ACTUAL_COMMITS
-plan_head_before: f60922b89396c96bfd781273c3f145b6b240ad4b
-plan_head_after: PLAN_HEAD_AFTER
+  commits: 23      # git rev-list --count d375fcd1..HEAD before this summary commit
+plan_head_before: d375fcd1a22bd29e9b287adbdb42bdc95bab381a    # f60922b8 before the rebase
+plan_head_after: 98f8d1ae    # the final gate-log commit; the summary commit follows it
 ---
 
 # Phase 71 Plan 18: after a give-up with no store progress, a later wait ends at once
 
-**When a wait on a store gives up because no pack upload ended for the stall limit, every later wait on the same store ends busy at once until an upload ends (a pack write that returns counts at once, before the engine counts the end under its slot lock). The cure is in the engine (`slot_turn`, `flush_turn`) and in the blocking retry (`retry_busy_with`), not in each command. So `root commit` with a replay of a write log and `root keep` now give up after 7 s (one stall limit), not 14 s, with exit 75. A program that puts, gets `Busy` and then calls `close` gets `Busy` from the close at once. One exception: the final commit at the unmount keeps its own stall limit, because with `no-wal` it is the last chance to keep the changes. `Store` keeps its fields.** (Draft: Linux and coverage are not green on the rebased head yet; see Gates.)
+**When a wait on a store gives up because no pack upload ended for the stall limit, every later wait on the same store ends busy at once until an upload ends (a pack write that returns counts at once, before the engine counts the end under its slot lock). The cure is in the engine (`slot_turn`, `flush_turn`) and in the blocking retry (`retry_busy_with`), not in each command. So `root commit` with a replay of a write log and `root keep` now give up after 7 s (one stall limit), not 14 s, with exit 75. A program that puts, gets `Busy` and then calls `close` gets `Busy` from the close at once. One exception: the final commit at the unmount keeps its own stall limit, because with `no-wal` it is the last chance to keep the changes. `Store` keeps its fields. All gates ran on one final head, `ed5985ed` (after a rebase onto develop 9295e7b9).**
 
 ## Commits
 
@@ -126,13 +126,23 @@ Red logs: `71-18-red.log`. Mutation log: `71-18-mutations.log` (each mutant rest
 
 Runner errors, corrected: the first L1-L4 runs exited 127 (`MODEL_CRATES=` after `timeout`): not a valid red; run again with `env`, all red. R1 is green on the command test, as expected (the engine rule alone covers those commands); the retry test kills it.
 
-## Gates (on the rebased head)
+## af:plain
 
-Code head `f4befffe` (after it only `.planning` changed: `git diff --stat f4befffe HEAD -- crates scripts docs Cargo.toml Cargo.lock` is empty).
+| file | kind | af:plain | same-facts |
+|---|---|---|---|
+| docs/releases/whats-new.md | two new items (Changes; Changes for programs that embed SliceFS) | yes | ok |
+| docs/design/request-handling.md | new paragraph (the give-up state, the activity count, the exception at the unmount) | yes | ok |
+| docs/user/config.md | one new sentence | yes | ok |
+
+Each text went through af:plain (writing-plainly) before it went into the page; later edits of the design paragraph (the activity count, the scope of the record) were written in the same rules. same-facts: each final text was compared with its draft by hand.
+
+## Gates (on the final head `ed5985ed`)
+
+The code of `ed5985ed` is the code of `d581f2b8` (the last code commit); later commits change only `.planning`. Check: `git diff --stat ed5985ed HEAD -- crates scripts docs Cargo.toml Cargo.lock` is empty. The code before the rebase differs from the rebased code only by the `Cargo.toml` of #898: `git diff --stat 3003925e 85e0e5a3`.
 
 | Gate | Result |
 |------|--------|
-| up to date | `origin/develop` 9295e7b9 is an ancestor (rebased; fetched before the gates and before this summary) |
+| up to date | `origin/develop` 9295e7b9 is an ancestor (rebased; fetched again before the final gates and before this summary) |
 | clippy (`scripts/safety/clippy.sh`, 1.100.0, `-D warnings`) | `CLIPPY result=ok`, `UNSAFE files=38 tokens=184 result=ok` |
 | `cargo check --workspace --all-targets` | exit 0 |
 | loom (`scripts/safety/model.sh`, now with `storage-engine`) | `MODEL ok`: chunk-store 1, slicefs 15, storage-engine 4 |
@@ -142,13 +152,13 @@ Code head `f4befffe` (after it only `.planning` changed: `git diff --stat f4beff
 | docs-check (selftest, pages, index, facts x2, inbound of the changed pages, commands; make-notes self-test) | all ok |
 | no `red until 71-`; limits; format 11 | 0 lines; same; 11 |
 | dependencies | one `Cargo.lock` edge: `storage-engine` -> `loom` under `cfg(loom)` (loom 0.7.3 was locked already) |
-| suites (`71-suites.sh`, 215 sets, one cargo per test target, each under `timeout 590`) | 214 of 215 sets ok: 3678 passed, 0 failed, 33 ignored. `storage-engine --test each_step` ran over the 590 s bound (load average 65-90; it took 566 s before this plan, 327 s and 400 s in earlier 71-18 runs; no assertion failed). Its 11 tests, one cargo call each under `timeout 590`: all passed (13 s to 374 s), `71-18-suites-each_step.log` |
-| Linux `run.sh all` (shared volume, the lock of the coordinator) | not green yet on this head (three runs tripped real-time bounds under load; see Flakes) |
-| coverage (`scripts/safety/coverage.sh`, floor 95.00) | not run on this head yet (one run stopped under load) |
-| mutations | 71-18-mutations.log: G1-G9, G1b, R1, R2b, P2, S1, C1, C2, L1-L4, 71-17 M1-M3 killed; G1R green (the rehash test is a guard) |
-| loops (load average 26-173) | gu01-gu08 200 runs, chunk-store close 200, busy_exit_codes 60 x 7, retry 100, destroy e2e 60: 0 failed (on `d9a65b00`; `85e0e5a3` changed only the seal test) |
+| suites (`71-suites.sh`, 215 sets, one cargo per test target, each under `timeout 590`) | 213 of 215 sets ok in the run (load average up to 259 from other projects): 3672 passed, 1 failed, 33 ignored. `storage-engine --test pack_list` was aborted by its 300 s watchdog; `slicefs --lib` had one failure, `report::tests::the_helper_probe_has_the_order_of_fuser_and_a_time_limit` (a fake two-line tool gave no version within 20 s of real time). Both sets again, alone, each under `timeout 590` (`71-18-suites-rerun.log`): `pack_list` 17 passed in 114 s; `slicefs --lib` 960 passed. `each_step` passed in this run. |
+| Linux `run.sh all` (shared volume, the lock of the coordinator) | 3884 passed, 0 failed, 33 ignored; dedup probe "content ok", mount scripts ok, self-test ok, quick-start ok; `exit=0` (`71-18-linux.log`) |
+| coverage (`scripts/safety/coverage.sh`, floor 95.00) | 3748 passed, 33 skipped; `COVERAGE tests workspace=95.61`; `floor=95.00 result=ok`; merged 95.62; `exit=0` (`71-18-coverage.log`; the instrumented build that failed in CI) |
+| mutations | the whole list on the final code (`71-18-mutations.log`, fifth run): G1b, G2-G9, R1, R2b, R3, P2, S1, C1, C2, L1-L4 and 71-17 M1-M3 killed; G1R green (the rehash test is a guard) |
+| loops (load average 26-173) | gu01-gu08 200 runs, chunk-store close 200, busy_exit_codes 60 x 7, retry 100, destroy e2e 60: 0 failed (on `d9a65b00`, before the `seal` rig fix and the `Patience` cure) |
 
-The same code (before the rebase, `85e0e5a3`) passed every gate: 215 of 215 suite sets (3689 passed), Linux `run.sh all` 3883 passed and exit 0, coverage 3747 passed, workspace 95.63, merged 95.64 (`*-3003925e.log`).
+The same code before the rebase and before the `Patience` cure (`3003925e`) passed every gate in one cycle: 215 of 215 suite sets (3689 passed), Linux 3883 passed, coverage 3747 passed, workspace 95.63, merged 95.64 (`*-3003925e.log`).
 
 ## Deviations from Plan
 
@@ -173,13 +183,15 @@ The same code (before the rebase, `85e0e5a3`) passed every gate: 215 of 215 suit
 
 ## Flakes and issues (for the coordinator: issues to file today)
 
-I may not push or open PRs, so I did not file these. Each was seen once, on the rebased head, while the host ran at load average 65-170 from other projects; each passed in the 3003925e run of the same code.
+I may not push or open PRs, so I did not file these. Each ran into a real-time bound while the host ran at load average 65-260 from other projects (none of these tests is changed by this plan); each passed in the 3003925e cycle and on a rerun.
 
 1. `metadata --test names_tests a_pin_of_an_older_commit_never_names_what_a_round_deletes` (Linux): "the round dooms the packs of the old commit: Timeout". The test waits 60 s of real time for a collector round on the system clock; it takes about 8 s on an idle host. `71-18-linux-f4befffe-names-flake.log`.
 2. `scripts/docker-linux-test/dedup-probe.sh` hung: the mount came up later than its 10 s wait for the mount point, the script copied into the plain folder and called `slicefs unmount` before the mount existed, and `wait $MP` has no bound. The daemon log shows a mount and no unmount request. `71-18-linux-b252d6d3-probe-hang.log`. Cure: fail when the mount point does not come up, and bound the wait.
 3. `slicefs-cli --test fuse_mount_tests mount_with_a_worker_pool` (Linux): "the SliceFS daemon has not exited" 30 s after the unmount; commits of that run took up to 5 s (`head_ms=4976`). `71-18-linux-b252d6d3-fusemount-flake.log`.
 4. `storage-engine --test each_step` runs 327-566 s as one target; under load it passes the 590 s bound of the suite job. Split it, or give it its own job.
-5. The coverage run beside the macOS suites: `chunk-store file_writers_memory file_writers_with_16mib_chunks_stay_below_512mib` (system clock: no upload ended for 60 s) and `a_deleted_name_stays_taken_in_its_grace_time` (a clock pass over 60 s of real time). I stopped that run (`71-18-coverage-f4befffe-overload-stopped.log`).
+5. `storage-engine --test pack_list` aborted by its 300 s watchdog twice under load (the `seeded_merges_keep_every_pack...` and `a_commit_names_more_than_453000_packs` tests run 72-240 s on a quiet host). `71-18-suites-ff74481e-stopped.log`, `71-18-suites.log`.
+6. `slicefs report::tests::the_helper_probe_has_the_order_of_fuser_and_a_time_limit`: a fake two-line shell tool gave no version within 20 s of real time at load average about 230. `71-18-suites.log`.
+7. The coverage run beside the macOS suites: `chunk-store file_writers_memory file_writers_with_16mib_chunks_stay_below_512mib` (system clock: no upload ended for 60 s) and `a_deleted_name_stays_taken_in_its_grace_time` (a clock pass over 60 s of real time). I stopped that run (`71-18-coverage-f4befffe-overload-stopped.log`).
 
 ## Owner question
 
@@ -188,4 +200,11 @@ I may not push or open PRs, so I did not file these. Each was seen once, on the 
 
 ## Self-Check
 
-SELF_CHECK
+## Self-Check: PASSED
+
+- Files: `crates/storage-engine/tests/store_shape.rs`, `71-18-PLAN.md` and the logs `71-18-red.log`, `71-18-mutations.log`, `71-18-gates.log`, `71-18-suites.log`, `71-18-suites-rerun.log`, `71-18-linux.log`, `71-18-coverage.log` exist.
+- Commits `604e777f` to `98f8d1ae` of the table are ancestors of HEAD.
+- No mutation is left in the tree (`git status --porcelain -- crates` is empty).
+- The 71-18 logs have no home path, temp path or e-mail address (grep).
+- `docs-check.py summary 71-18-SUMMARY.md d375fcd1 HEAD`: `summary: ok`.
+- The rebase changed only the `Cargo.toml` of #898 (`git diff --stat 3003925e 85e0e5a3`).

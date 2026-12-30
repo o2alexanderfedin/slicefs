@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 Phase: 71 (Release, replay and commit on a busy store (#422)) — COMPLETE
 Plan: 18 (71-18: a later wait on a store with no progress since a give-up ends at once; 71-17 was the seed flake fix with no plan file)
 Status: Phase complete; branch gsd/phase-71-busy-store, not pushed, no PR
-Last activity: 2026-12-30 — 71-18: the give-up state of a store (engine), OwnStall for the final commit of the unmount, the activity count (#851 gap); fast gates and suites on the rebased head; Linux and coverage pending
+Last activity: 2026-12-30 — 71-18: the give-up state of a store (engine), OwnStall for the final commit of the unmount, the activity count (#851 gap); all gates on the final head ed5985ed (rebased onto develop 9295e7b9)
 
 
 ## Performance Metrics
