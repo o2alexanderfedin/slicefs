@@ -174,6 +174,9 @@ struct Config {
     step_fallback: Option<slicefs::StepFallback>,
     /// Dirty limit of each open file in KiB (`test_set_dirty_limit`; 0: unchanged).
     dirty_limit_kib: usize,
+    /// One-file mode: worker 0 runs only fsyncs of the file, one after the
+    /// other, while the other workers write and read (an fsync loop).
+    fsync_loop: bool,
     /// True: the run is on the system clock (`long_run` and the spikes).
     /// False: on a `ManualClock` that the ops move (the default suite).
     real_time: bool,
@@ -593,6 +596,8 @@ struct Ctx {
     /// The disk syncs (`FileSync::Full`) that the worker and commit threads
     /// of the run made (`storage::syncs_on_this_thread`).
     syncs: AtomicU64,
+    /// The fsyncs that ran while another handler call ran (inside the gate).
+    fsync_overlaps: AtomicUsize,
 }
 
 /// What `run` returns: the context, the many-files models, the mismatches and
@@ -692,6 +697,9 @@ impl Ctx {
         hs.gate_wait.saturating_record(ns(acquired - w));
         let n = self.inflight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_inflight.fetch_max(n, Ordering::SeqCst);
+        if kind == Kind::Fsync && n > 1 {
+            self.fsync_overlaps.fetch_add(1, Ordering::SeqCst);
+        }
         let r = f();
         self.inflight.fetch_sub(1, Ordering::SeqCst);
         let op_ns = ns(acquired.elapsed());
@@ -780,7 +788,11 @@ impl Ctx {
             if !self.keep_going(out.len()) {
                 break;
             }
-            if rng.below(25) == 0 {
+            if self.cfg.fsync_loop && t == 0 {
+                // The fsync loop: only fsyncs of the file, at the same time as
+                // the writes of the other workers.
+                self.fsync_fh(hs, one.ino, fh, &mut out);
+            } else if rng.below(25) == 0 {
                 self.fsync_fh(hs, one.ino, fh, &mut out);
             } else if !owned.is_empty() && rng.below(100) < 60 {
                 let first = owned[rng.below(owned.len())] * STRIPE;
@@ -1454,6 +1466,7 @@ fn run_with(cfg: Config, mut rig: RunRig) -> Outcome {
         ops_done: AtomicUsize::new(0),
         progress,
         syncs: AtomicU64::new(0),
+        fsync_overlaps: AtomicUsize::new(0),
     };
     println!(
         "STRESS seed={} mode={} threads={} serialize={} ops_per_thread={} secs={}",
@@ -1680,6 +1693,7 @@ fn short_cfg(mode: Mode) -> Config {
         drop_every: 0,
         step_fallback: None,
         dirty_limit_kib: 0,
+        fsync_loop: false,
         real_time: false,
     }
 }
@@ -2049,6 +2063,58 @@ fn serialize_off_target() {
     }
 }
 
+/// SC4 of Phase 72 (#655, STEP-03), concurrent: on ONE file, seven workers
+/// write and read while an eighth runs an fsync loop, at the same time
+/// (serialize off), for 4 s of the manual clock (1000 ops), in a debug build
+/// (rank checker on). Every unlocked step is dropped (`drop_every` 1, also the
+/// steps of the fsyncs), the fallback runs after one dropped step (`After(1)`),
+/// and the dirty limit is 64 KiB. No op may fail (no EIO), every block must
+/// read back as the model says, no call may give up (`step_tries` 0), the
+/// workers must drop steps and run locked ones, and fsyncs must run while
+/// other requests run. The fsyncs keep the dirty cost low, so most counted
+/// steps are the content check and the switch of the first writes (3 to 5
+/// dropped and 4 to 5 locked in the runs of Plan 72-09); the fsync loop runs
+/// about 600 fsyncs, nearly all of them while other requests run.
+#[test]
+fn serialize_off_one_file_writers_and_an_fsync_loop_with_forced_drops() {
+    let cfg = Config {
+        threads: 8,
+        ops_per_thread: usize::MAX,
+        secs: Some(4),
+        serialize: false,
+        watchdog: Duration::from_secs(30),
+        commit_every: Duration::from_secs(1),
+        drop_every: 1,
+        step_fallback: Some(slicefs::StepFallback::After(1)),
+        dirty_limit_kib: 64,
+        fsync_loop: true,
+        ..short_cfg(Mode::OneFile)
+    };
+    let o = run(cfg.clone());
+    print_report(&o.report);
+    println!("STRESS steps {}", steps_line(&o));
+    assert_clean(cfg.seed, &o);
+    check_timed(&cfg, &o, 5);
+    let end = o.ctx.fs.busy_counters().snapshot();
+    let (dropped, locked, gave_up) = (
+        end.steps_dropped - o.setup_steps.steps_dropped,
+        end.step_fallbacks - o.setup_steps.step_fallbacks,
+        end.step_tries - o.setup_steps.step_tries,
+    );
+    let fsyncs = o.report.hists.ops[Kind::Fsync as usize].len();
+    let overlapped = o.ctx.fsync_overlaps.load(Ordering::SeqCst);
+    println!(
+        "STRESS fsync-loop workers steps_dropped={dropped} step_fallbacks={locked} step_tries={gave_up} fsyncs={fsyncs} fsyncs_with_other_ops={overlapped} max_inflight={}",
+        o.report.max_inflight
+    );
+    assert_eq!(gave_up, 0, "seed={}: a call gave up with the fallback on", cfg.seed);
+    assert!(dropped > 0, "seed={}: the workers dropped no step", cfg.seed);
+    assert!(locked > 0, "seed={}: the workers ran no locked step", cfg.seed);
+    assert!(fsyncs > 0, "seed={}: the fsync loop ran no fsync", cfg.seed);
+    assert!(overlapped > 0, "seed={}: no fsync ran while another request ran", cfg.seed);
+    assert!(o.report.max_inflight > 1, "seed={}: ops never overlapped", cfg.seed);
+}
+
 /// A create, a write and a release at the root, after the run. The run has
 /// joined the commit thread, so no cut comes after these requests: the log
 /// after the last cut has their records, whatever the time of the last cut
@@ -2177,6 +2243,7 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
             drop_every: 0,
             step_fallback: None,
             dirty_limit_kib: 0,
+            fsync_loop: false,
                 real_time: true,
         },
         one: None,
@@ -2190,6 +2257,7 @@ fn spike_ctx_with(serialize: bool, seed: u64, threads: usize, wal: WalConfig, op
         ops_done: AtomicUsize::new(0),
         progress: Progress::new(),
         syncs: AtomicU64::new(0),
+        fsync_overlaps: AtomicUsize::new(0),
     }
 }
 

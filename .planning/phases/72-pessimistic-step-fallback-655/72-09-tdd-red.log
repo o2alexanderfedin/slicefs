@@ -117,3 +117,13 @@ test mount::tests::wr02_the_store_wide_step_fallback_is_the_policy_that_the_app_
     mount::tests::wr02_the_store_wide_step_fallback_is_the_policy_that_the_app_runs
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 0.00s
 
+# Task 7 (SC4 concurrent evidence): the new one-file case (seven writers and an fsync loop, serialize off, drop_every 1) with the old rule (step_fallback off) in place of After(1)
+# HEAD 65e2c20be09f0118dfb3d0b82650b16d7d6add28 (+ the new case, uncommitted; only the policy of the case changed for this run)
+# run: cargo test -p slicefs-cli --test stress_harness serialize_off_one_file_writers_and_an_fsync_loop -- --nocapture
+STRESS seed=1798627332245375000 mode=one-file threads=8 serialize=false ops_per_thread=timed secs=4
+STRESS run mode=one-file ops=1000 commits=5 virtual_ms=4000
+STRESS steps policy=off drop_every=1 steps_dropped=864 step_fallbacks=0 step_tries=54
+thread 'serialize_off_one_file_writers_and_an_fsync_loop_with_forced_drops' (146264777) panicked at crates/slicefs-cli/tests/stress_harness.rs:1581:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 1.23s
+MISMATCH lines (op=write errno 5): 20 printed (the harness prints the first 20)
+
