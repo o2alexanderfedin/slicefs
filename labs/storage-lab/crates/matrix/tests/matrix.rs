@@ -58,10 +58,9 @@ fn directory_with_no_syncs() {
 #[test]
 #[cfg(feature = "extended-tests")]
 fn directory_with_real_syncs() {
-    // Independent rows use distinct directories and subprocesses. Overlap two
-    // of them to avoid serial fsync waits consuming the candidate budget.
+    // Real syncs contend for the same physical storage. Do not overlap rows.
     // Keep every case, the 900 s budget and the strict all-Pass assertion.
-    check(&plan(Place::Local, 2, 900), 16, &[]);
+    check(&plan(Place::Local, 1, 900), 16, &[]);
 }
 
 /// It needs `S3_LANE_ENDPOINT`, and fails without it.

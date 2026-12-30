@@ -12,7 +12,7 @@ use super::common::{
     Cases, Check, Failures, Say, all_there, gc, head_number, ids, next_head, objects, put, record,
     replay, writer,
 };
-use crate::gate::{Beside, OTHER, View, beside, stops};
+use crate::gate::{Beside, OTHER, RaceTrace, View, beside, stops};
 use crate::{BOTH, Backend, Lab, Outcome, Property};
 use lab_facade::{CrashModel, ErrorKind, Exec, OpenMode, Session, World};
 use std::sync::Arc;
@@ -114,39 +114,75 @@ fn hosts(lab: &Lab, model: CrashModel, two: bool) -> Check<Hosts> {
 }
 
 /// What the writers do beside the slow open. Gives the fast one.
-fn others(lab: &Lab, h: &Hosts, way: Way) -> Check<Arc<dyn Session>> {
-    let world = View::of_host(&h.shared, &h.fast).world();
+fn others(lab: &Lab, h: &Hosts, way: Way, trace: &Arc<RaceTrace>) -> Check<Arc<dyn Session>> {
+    let world = View::of_host_traced(&h.shared, &h.fast, trace.clone(), "fast").world();
     for i in 1..way.openers {
         let s = writer(lab, &world)?;
-        next_head(&*s, 10 + i)?;
+        trace.note(
+            "fast",
+            format!("intermediate open {i} Ok epoch={}", s.epoch().0),
+        );
+        let version = next_head(&*s, 10 + i)?;
+        trace.note(
+            "fast",
+            format!("intermediate commit {i} Ok version={version:?}"),
+        );
     }
     let s = writer(lab, &world)?;
+    trace.note("fast", format!("open Ok epoch={}", s.epoch().0));
     put(&*s, &objects(2, N, LEN))?;
+    trace.note("fast", "put Ok".into());
     s.log_append(&record(FAST)).say("log_append")?;
+    trace.note("fast", "log_append Ok".into());
     s.fsync().say("fsync")?;
+    trace.note("fast", "fsync Ok".into());
     if way.commits {
-        next_head(&*s, 20)?;
+        let version = next_head(&*s, 20)?;
+        trace.note("fast", format!("commit Ok version={version:?}"));
     } else {
         s.barrier().say("barrier")?;
+        trace.note("fast", "barrier Ok".into());
     }
     Ok(s)
 }
 
 fn one(lab: &Lab, model: CrashModel, way: Way, at: u64) -> Check<Beside> {
     let h = hosts(lab, model, way.two_hosts)?;
-    let view = View::of_host(&h.shared, &h.slow);
+    let trace = Arc::new(RaceTrace::new());
+    let view = View::of_host_traced(&h.shared, &h.slow, trace.clone(), "slow");
     let slow_world = view.world();
     let (slow, fast, how) = beside(
         &view,
         at,
         OTHER,
-        || lab.candidate.open(&slow_world, OpenMode::Writer),
-        || others(lab, &h, way),
+        || {
+            let got = lab.candidate.open(&slow_world, OpenMode::Writer);
+            trace.note(
+                "slow",
+                match &got {
+                    Ok(s) => format!("open Ok epoch={}", s.epoch().0),
+                    Err(e) => format!("open Err {e}"),
+                },
+            );
+            got
+        },
+        || {
+            let got = others(lab, &h, way, &trace);
+            if let Err(e) = &got {
+                trace.note("fast", format!("Err {e}"));
+            }
+            got
+        },
     );
     if how == Beside::NotStopped {
         return Ok(how);
     }
-    let fast = fast.map_err(|e| format!("the fast writer: {e}"))?;
+    let fast = fast.map_err(|e| {
+        format!(
+            "the fast writer: {e}; schedule={how:?}; race trace: {}",
+            trace.report()
+        )
+    })?;
     // The records that a replay must have, when the host is the one of the
     // fast writer.
     let left: Vec<usize> = match (way.commits, way.openers > 1) {
