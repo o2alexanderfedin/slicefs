@@ -2124,14 +2124,18 @@ impl SliceFsFilesystem {
     }
 
     /// The `steps:` line of the unmount ([Stats]): save steps, steps per
-    /// second since the flusher started, and freed bytes per step.
+    /// second since the flusher started, freed bytes per step, and at the end
+    /// the dropped steps and the fallback steps of the write path
+    /// (`steps_dropped`, `step_fallbacks`). Readers copy the rest of the line
+    /// after `steps: save_steps=`, so new fields go at the end.
     pub fn steps_line(&self) -> String {
         let c = &*self.flush_ctl;
+        let busy = c.busy_sources.snapshot();
         let (n, freed) = (c.save_steps.load(Ordering::Relaxed), c.freed_bytes.load(Ordering::Relaxed));
         let start = c.started_ms.load(Ordering::Relaxed);
         let secs = if start == 0 { 0.0 } else { c.now_ms().saturating_sub(start) as f64 / 1000.0 };
         let per_s = if secs > 0.0 { n as f64 / secs } else { 0.0 };
-        format!("steps: save_steps={n} steps_per_s={per_s:.2} freed_per_step={} freed_bytes={freed}", freed.checked_div(n).unwrap_or(0))
+        format!("steps: save_steps={n} steps_per_s={per_s:.2} freed_per_step={} freed_bytes={freed} steps_dropped={} step_fallbacks={}", freed.checked_div(n).unwrap_or(0), busy.steps_dropped, busy.step_fallbacks)
     }
 
     /// The `pools:` line of the unmount: the counters of the zstd context

@@ -1233,3 +1233,17 @@ fn policy_after_20_cut_drop_1000() {
     let r = cut_with(Some(Arc::new(After(20))), 1000);
     check_cut(&r, 20, 1);
 }
+
+// ---- the unmount `steps:` line shows the step counters ---------------------------
+
+/// The `steps:` line of the unmount ends with the two step counters of the
+/// write path. After one in-order write with 16 drops armed: 3 and 1. The
+/// start of the line stays as it was (`flusher_tests` reads it).
+#[test]
+fn steps_line_shows_the_step_counters() {
+    let r = in_order(16);
+    assert_eq!(r.result, Ok(16 * KIB as u32), "the write finishes");
+    let line = r.fs.steps_line();
+    assert!(line.starts_with("steps: save_steps="), "{line}");
+    assert!(line.ends_with(" steps_dropped=3 step_fallbacks=1"), "the counters are the last fields: {line}");
+}

@@ -2901,7 +2901,7 @@ fn s7_budget_baseline() {
     let busy = ctx.fs.busy_counters().snapshot();
     println!(
         "S7 threads={threads} serialize={serialize} flusher={} cap_checked={cap_checked} file_mib={file_mib} write_mib={write_mib} store_wait_ms={store_wait_ms} peak_rss_mib={peak} vmhwm_mib={vmhwm} cap_mib={CAP_MIB} within_cap={} slowest_write_ms={:.1} rebase_steps={} max_dirty_mib={} rss_start_mib={rss_start} rss_after_writes_mib={rss_writes} commit_every_s={commit_secs} commits={} commit_hold_max_ms={:.1} commit_total_max_ms={:.1} commit_gate_wait_max_ms={:.1} flusher_passes={} flusher_steps={} flusher_published={} flusher_drops={} flusher_skips={} flusher_errors={} flusher_busy={} throttled={} throttle_timeouts={} throttle_wait_max_ms={} write_busy_retries={} \
-         mmap_threshold={} heap_live_at_peak_rss_mib={} malloc_free_at_peak_rss_mib={} save_steps={} freed_bytes={} busy_slot_wait={} busy_step_wait={} busy_step_tries={} busy_request_deadline={} busy_gate_deadline={} busy_parked_queue_space={} busy_limit={}",
+         mmap_threshold={} heap_live_at_peak_rss_mib={} malloc_free_at_peak_rss_mib={} save_steps={} freed_bytes={} busy_slot_wait={} busy_step_wait={} busy_step_tries={} busy_request_deadline={} busy_gate_deadline={} busy_parked_queue_space={} busy_limit={} busy_steps_dropped={} busy_step_fallbacks={}",
         u8::from(flusher_on),
         peak <= CAP_MIB,
         ms(slowest),
@@ -2933,7 +2933,9 @@ fn s7_budget_baseline() {
         busy.request_deadline,
         busy.gate_deadline,
         busy.parked_queue_space,
-        busy.busy_limit
+        busy.busy_limit,
+        busy.steps_dropped,
+        busy.step_fallbacks
     );
     println!("S7 peak_rss_mib is the whole test process (getrusage), also the model and the check buffers");
     print_first("S7", seed, &mismatches);

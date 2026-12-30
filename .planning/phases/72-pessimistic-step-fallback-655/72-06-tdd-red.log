@@ -59,3 +59,10 @@ failures:
 test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 874 filtered out; finished in 6.01s
 
 error: test failed, to rerun pass `-p slicefs --lib`
+
+# break: Task 2, steps_line_shows_the_step_counters against the old steps_line (no counters)
+test steps_line_shows_the_step_counters ... FAILED
+thread 'steps_line_shows_the_step_counters' (142216795) panicked at crates/slicefs-cli/tests/step_fallback.rs:1248:5:
+the counters are the last fields: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.64s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`

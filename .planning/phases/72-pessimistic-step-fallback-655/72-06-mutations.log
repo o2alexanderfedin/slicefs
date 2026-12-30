@@ -26,3 +26,11 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 877 filtered out
 error: test failed, to rerun pass `-p slicefs --lib`
 RESULT M37: red
 file restored from the index: True
+
+## M36: steps_line omits the two counters (crates/slicefs/src/filesystem.rs)
+test steps_line_shows_the_step_counters ... FAILED
+thread 'steps_line_shows_the_step_counters' (142224348) panicked at crates/slicefs-cli/tests/step_fallback.rs:1248:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.36s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M36: red
+file restored from the index: True
