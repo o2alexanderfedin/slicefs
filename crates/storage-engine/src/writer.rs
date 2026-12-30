@@ -434,7 +434,16 @@ pub(crate) struct Core {
     /// The entries of the packs that this writer stored since its last
     /// commit, for its next delta. Its lock is taken with no other lock held.
     delta: Mutex<DeltaLog>,
+    /// For tests: runs on the upload thread right after the write of a pack
+    /// returned, before the end of the upload is counted (the gap of #851).
+    #[cfg(feature = "conformance")]
+    after_write: Mutex<Option<AfterWrite>>,
 }
+
+/// A test hook of an upload (see `Writer::test_after_write`).
+#[cfg(feature = "conformance")]
+#[doc(hidden)]
+pub type AfterWrite = Arc<dyn Fn() + Send + Sync>;
 
 /// The upload threads of the one-entry packs of large objects
 /// ([`Tuning::background_uploads`]): at most `large_slots()`, each
@@ -1229,6 +1238,8 @@ impl Writer {
             }),
             delta_on: AtomicBool::new(false),
             delta: Mutex::default(),
+            #[cfg(feature = "conformance")]
+            after_write: Mutex::new(None),
         });
         let uploads = Uploads {
             core: core.clone(),
@@ -1695,6 +1706,15 @@ impl Writer {
         let slots = if large { t.large_slots() } else { t.seals_in_flight };
         let kept = fl.reserved.keeps(large);
         fl.packs.iter().filter(|s| s.large == large).count() + usize::from(kept) < slots.max(1)
+    }
+
+    /// For tests: `hook` runs on the upload thread of each pack of this
+    /// writer right after its write returned, before the end of the upload
+    /// is counted (`None`: no hook).
+    #[cfg(feature = "conformance")]
+    #[doc(hidden)]
+    pub fn test_after_write(&self, hook: Option<AfterWrite>) {
+        *lock(&self.core.after_write) = hook;
     }
 
     /// True when a reservation of the kind `large` is registered in this
@@ -3623,6 +3643,13 @@ impl Core {
     fn upload(&self, job: Job, background: bool) -> Result<()> {
         let unwound = Unwound { core: self, seq: job.seq, background, counted: std::cell::Cell::new(false) };
         let done = self.write_pack(&job);
+        #[cfg(feature = "conformance")]
+        {
+            let hook = lock(&self.after_write).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         {
             let mut fl = lock(&self.flight);
             match &done {

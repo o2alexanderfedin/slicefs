@@ -697,7 +697,13 @@ fn stall(r: &mut Two, p: &Pending, data: &[u8], case: u32) {
         "case {case}: the put did not read the clock at the stall limit"
     );
     assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 1, ..BusySnapshot::default() });
+    // The #851 rule: the new put comes after the engine counted the ends of
+    // the two held uploads, not only after their writes ended in the
+    // backend. Since plan 71-18 a put in that gap starts in the state of the
+    // give-up of P and gives `Busy` at once (seen once on Linux).
+    let given_up = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
     r.gate.open();
+    until(&|| "the engine did not count the ends of the two held uploads".to_string(), || r.s.progress.load(std::sync::atomic::Ordering::Acquire) >= given_up + 2);
     let id = r.a.put(data).unwrap();
     assert_eq!(r.a.get(&id).unwrap(), data);
     r.reads_back(&[data.to_vec()], 0);
@@ -2236,7 +2242,12 @@ fn gu04_a_wait_in_the_state_still_uploads_a_failed_pack_again() {
     let _dog = watchdog("gu04_a_wait_in_the_state_still_uploads_a_failed_pack_again", DOG);
     let mut r = Two::case1();
     r.fill_a();
+    // The #851 rule: the failed pack is in a slot when the engine counted
+    // its end (in the same hold it marks the pack for an upload again), not
+    // when its write ended in the backend.
+    let before = r.s.progress.load(std::sync::atomic::Ordering::Acquire);
     r.gate.fail_one();
+    until(&|| "the engine did not count the failed upload".to_string(), || r.s.progress.load(std::sync::atomic::Ordering::Acquire) > before);
     // Both slots of writer B wait in held uploads, as `fill_a` does it for A.
     r.gate.hold_next(2);
     let spawn_b = |name: &str, data: Vec<Vec<u8>>| {
@@ -2332,4 +2343,56 @@ fn gu06_a_wait_in_an_own_stall_scope_waits_its_own_limit_after_a_give_up() {
     let (got, _) = r.at_once(&r.put_a(&noise(112, OBJECT)), "a put out of the scope");
     assert!(stalled(&got), "a put out of the scope gave {got:?}");
     r.reads_back(&[], 0);
+}
+
+/// Plan 71-18: a write that returned is progress of the store, also before
+/// the engine counts the end of its upload (the gap of #851). P gives up at
+/// the stall limit. Then the two held uploads of writer A end their writes
+/// and stop in that gap (a test hook). A new put of writer A must not end
+/// busy at once: the store made progress since the give-up. It waits, and
+/// it stores its object when the uploads are counted.
+#[test]
+fn gu07_a_write_that_returned_after_a_give_up_ends_the_state_before_its_count() {
+    let _dog = watchdog("gu07_a_write_that_returned_after_a_give_up_ends_the_state_before_its_count", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let p = r.put_a(&noise(120, OBJECT));
+    r.wait_turn(&p, true);
+    r.manual.advance(LIMIT);
+    let (got, _) = p.wait().expect("P did not end at the stall limit");
+    assert!(stalled(&got), "P gave {got:?}");
+    // (writes in the gap, go on)
+    let gap = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+    let hook_gap = Arc::clone(&gap);
+    r.a.test_after_write(Some(Arc::new(move || {
+        let (m, cv) = &*hook_gap;
+        let mut g = m.lock().unwrap();
+        g.0 += 1;
+        cv.notify_all();
+        // real time: watchdog: a write waits in the gap until the test lets it go; bounded so a failed test does not hang
+        let _ = cv.wait_timeout_while(g, EVENT, |g| !g.1).unwrap();
+    })));
+    r.gate.open();
+    until(&|| "the two held uploads did not reach the gap".to_string(), || gap.0.lock().unwrap().0 >= 2);
+    let data = noise(121, OBJECT);
+    let p2 = r.put_a(&data);
+    let t = Instant::now();
+    while !r.spy.has_sliced(p2.id) {
+        if let Some((got, at)) = p2.now() {
+            panic!("a put after the writes returned ended at once with {got:?} at {at:?}: the store made progress since the give-up");
+        }
+        // real time: event-wait: the put starts its wait on the clock
+        assert!(t.elapsed() < EVENT, "the put neither waited nor ended");
+        std::thread::yield_now();
+    }
+    {
+        let (m, cv) = &*gap;
+        m.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+    let (got, at) = p2.wait().expect("the put did not end after the uploads were counted");
+    let id = got.unwrap_or_else(|e| panic!("the put gave {e:?} at {at:?} after the uploads were counted"));
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.a.test_after_write(None);
+    r.reads_back(&[data], 0);
 }

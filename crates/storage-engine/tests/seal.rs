@@ -1051,6 +1051,7 @@ fn a_large_put_gives_busy_at_the_stall_limit() {
     let w = branch(&s);
     let large: Vec<Vec<u8>> = (0..2).map(|n| noise(n + 240, LARGE)).collect();
     gate.hold(true);
+    let mut given_up = 0;
     std::thread::scope(|sc| {
         let _release = gate.releasing();
         sc.spawn(|| {
@@ -1059,9 +1060,15 @@ fn a_large_put_gives_busy_at_the_stall_limit() {
         gate.wait_parked(1);
         let step = Duration::from_millis(10);
         let err = manual.drive(step, wait + 5 * step, || w.put(&large[1])).unwrap_err();
+        given_up = s.progress.load(Ordering::Acquire);
         assert!(matches!(err, Error::Busy(d) if d == wait), "{err:?}");
         gate.hold(false);
     });
+    // The #851 rule: the next put comes after the engine counted the end of
+    // the held upload, not only after its write ended in the backend. Since
+    // plan 71-18 a put in that gap starts in the state of the give-up above
+    // and gives `Busy` at once.
+    until(&|| "the engine did not count the end of the held upload".to_string(), || s.progress.load(Ordering::Acquire) > given_up);
     let id = w.put(&large[1]).unwrap();
     assert_eq!(w.get(&id).unwrap(), large[1]);
     w.flush().unwrap();
