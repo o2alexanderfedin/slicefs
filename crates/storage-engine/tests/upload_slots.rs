@@ -2168,7 +2168,8 @@ fn gu01_after_a_give_up_a_new_put_and_a_flush_end_at_once_until_an_upload_ends()
 
 /// Plan 71-18: a wait that started before the give-up of another wait keeps
 /// its own stall limit from its own start (the rule of 71-03 for it). P1
-/// waits from 0 s, P2 from 3 s; P1 gives up at 60 s, P2 at 63 s.
+/// waits from 0 s, P2 from 3 s; P1 gives up at 60 s, P2 runs a turn right
+/// after that, and gives up at 63 s.
 #[test]
 fn gu02_a_wait_that_started_before_the_give_up_keeps_its_own_stall() {
     let _dog = watchdog("gu02_a_wait_that_started_before_the_give_up_keeps_its_own_stall", DOG);
@@ -2183,6 +2184,11 @@ fn gu02_a_wait_that_started_before_the_give_up_keeps_its_own_stall() {
     r.manual.advance(LIMIT - Duration::from_secs(3));
     let (got, at) = p1.wait().expect("P1 did not end at its stall limit");
     assert!(stalled(&got) && at == start + LIMIT, "P1 gave {got:?} at {at:?}");
+    // A slot event with no progress (the close flag is set to off again):
+    // P2 runs a turn after the give-up, and it keeps its own stall there.
+    let turns = r.spy.slices_of(p2.id);
+    r.a.set_closing(false);
+    until(&|| "P2 ran no turn after the slot event".to_string(), || r.spy.slices_of(p2.id) > turns || p2.now().is_some());
     r.manual.advance(Duration::from_secs(2));
     if let Some((got, at)) = p2.now() {
         panic!("P2 gave {got:?} at {at:?}, before its own stall limit (it started before the give-up)");
