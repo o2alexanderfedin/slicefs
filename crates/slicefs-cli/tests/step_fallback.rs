@@ -281,3 +281,77 @@ fn policy_off_in_order_drop_16_gives_eio() {
     fs.test_release(ino, fh).unwrap();
     assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content after the release");
 }
+
+// ---- site A: the switch to an overlay (Plan 72-04) ---------------------------------
+
+/// What one random write that switches a stream to an overlay left behind,
+/// with `drops` dropped steps armed.
+struct Switch {
+    fs: SliceFsFilesystem,
+    _dir: TempDir,
+    ino: u64,
+    fh: u64,
+    model: Vec<u8>,
+    result: Result<u32, i32>,
+    before: BusySnapshot,
+    after: BusySnapshot,
+}
+
+/// A new stream file with 64 KiB in it, then a 4 KiB write at offset 0 (below
+/// the end of the stream: the first step of that write is the switch to an
+/// overlay) with `drops` dropped steps armed. The hook is off again at once.
+fn switch(drops: usize) -> Switch {
+    let (fs, dir) = fresh_fs();
+    let (ino, fh) = fs.test_create(1, "s", 0o644, 0, 0, 0).unwrap();
+    let mut model = seeded(95, 64 * KIB);
+    fs.test_write(fh, 0, &model).unwrap();
+    let patch = seeded(97, 4 * KIB);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    fs.test_drop_steps(drops);
+    let result = fs.test_write(fh, 0, &patch);
+    fs.test_drop_steps(0);
+    let after = counters.snapshot();
+    if result.is_ok() {
+        put(&mut model, 0, &patch);
+    }
+    Switch { fs, _dir: dir, ino, fh, model, result, before, after }
+}
+
+fn check_switch(r: Switch) {
+    assert_eq!(r.result, Ok(4 * KIB as u32), "the write returns success");
+    // The default policy `After(3)`: 3 dropped switches, then one locked
+    // switch. The next turn applies the write to the overlay (no step).
+    assert_eq!(
+        r.after,
+        BusySnapshot { steps_dropped: r.before.steps_dropped + 3, step_fallbacks: r.before.step_fallbacks + 1, ..r.before },
+        "3 steps_dropped, 1 step_fallbacks, and no step_tries (no EIO exit)"
+    );
+    assert!(!r.fs.test_is_streaming(r.fh), "the write switched the file to an overlay");
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content before the release");
+    r.fs.test_release(r.ino, r.fh).unwrap();
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content after the release");
+}
+
+/// A declared control: 15 dropped steps in a row end with the 16th step
+/// published, with the old rule and with the fallback.
+#[test]
+fn sites_a_switch_drop_15() {
+    check_switch(switch(15));
+}
+
+/// 16 dropped steps in a row: EIO with the old rule (red on the code base).
+#[test]
+fn sites_a_switch_drop_16() {
+    check_switch(switch(16));
+}
+
+#[test]
+fn sites_a_switch_drop_17() {
+    check_switch(switch(17));
+}
+
+#[test]
+fn sites_a_switch_drop_1000() {
+    check_switch(switch(1000));
+}

@@ -3341,7 +3341,7 @@ impl SliceFsFilesystem {
 
     /// Switch the stream of the locked cell `g` to an overlay (D-02). Phase
     /// A clones the stream and reads its generation. Phase B (with the cell
-    /// unlocked if `unlocked`) ends the clone as the base (no zero padding),
+    /// unlocked; with the cell held in the fallback form) ends the clone as the base (no zero padding),
     /// or takes the committed content if nothing was streamed, and stores
     /// the manifest node. Phase C installs the base in the manifest at once
     /// (online GC keeps it, and replay starts from it) only if the stream
@@ -3352,9 +3352,26 @@ impl SliceFsFilesystem {
     /// `Ok(true)`: switched (or not a stream); `Ok(false)`: dropped (the
     /// stream changed, or the cell was retired meanwhile).
     ///
-    /// Phase B runs as the cell's step (`CellGuard::run_step`): the caller
+    /// Phase B runs as the cell's step (`CellGuard::run_step`), or with the
+    /// cell held as a fallback step (`to_overlay_fallback`): the caller
     /// makes sure no step is in flight.
     fn to_overlay(&self, g: &mut CellGuard<'_>) -> Result<bool, i32> {
+        self.to_overlay_in(g, StepMode::Unlocked)
+    }
+
+    /// `to_overlay` as the pessimistic fallback of a write (#655, D-01):
+    /// Phase B runs with the cell locked. It takes no step token, does not
+    /// consult the drop hook, and cannot be dropped (nothing else can change
+    /// the stream while the cell is locked): the result is `Ok(true)`. The
+    /// caller makes sure no step token is in flight. Readers, fsync, the
+    /// flusher and the release of the same file wait on the cell lock
+    /// meanwhile.
+    fn to_overlay_fallback(&self, g: &mut CellGuard<'_>) -> Result<bool, i32> {
+        self.to_overlay_in(g, StepMode::Fallback)
+    }
+
+    /// The body of `to_overlay` and `to_overlay_fallback`.
+    fn to_overlay_in(&self, g: &mut CellGuard<'_>, mode: StepMode) -> Result<bool, i32> {
         let s = &g.file;
         let WriteMode::Streaming { state, next_expected_offset, .. } = &s.write_mode else {
             return Ok(true);
@@ -3362,8 +3379,14 @@ impl SliceFsFilesystem {
         let (ino, next, generation, committed) = (s.ino, *next_expected_offset, s.generation, s.last_committed_root);
         let clone = (next > 0).then(|| state.clone());
         let io = move || self.overlay_base(ino, clone, next);
-        let (base, base_len, old, digest) = g.run_step(io)?;
-        if g.retired || self.forced_drop(g.no_drop_hook) {
+        let (base, base_len, old, digest) = match mode {
+            StepMode::Fallback => {
+                debug_assert!(g.stepping.is_none(), "a locked step runs with no step in flight");
+                io()?
+            }
+            StepMode::Unlocked | StepMode::Settle => g.run_step(io)?,
+        };
+        if g.retired || (mode != StepMode::Fallback && self.forced_drop(g.no_drop_hook)) {
             return Ok(false);
         }
         let s = &mut g.file;
@@ -4452,7 +4475,19 @@ impl SliceFsFilesystem {
             *switch = Some(SwitchNote { ino, offset, expected: next, pending: pending_bytes, fresh, overlap: overlaps_pending });
             // Older pending writes go in first; the next turn applies this
             // (newest) write to the overlay.
-            if self.to_overlay(&mut g)? {
+            if decision == StepDecision::Locked {
+                // The policy asks for the fallback (#655, D-01): the switch
+                // runs with the cell locked and cannot be dropped. A stream
+                // writer waited for the token at the top of this turn.
+                if g.stepping.is_some() {
+                    g.wait_step()?;
+                    continue;
+                }
+                tries.fell_back();
+                let r = self.to_overlay_fallback(&mut g);
+                locked_step_done(r, &mut g.notes, "switch")?;
+                tries.published();
+            } else if self.to_overlay(&mut g)? {
                 tries.published();
             } else {
                 tries.dropped();

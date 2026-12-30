@@ -1,0 +1,12 @@
+# 72-04 mutations: the code and the tests of the task are staged; one break is applied to a staged file; one test runs with --exact; the file is restored from the index (git checkout --). RESULT line only when the build worked, one test ran, it panicked and the exit is not 0.
+
+## M4: the switch arm ignores the Locked decision (crates/slicefs/src/filesystem.rs)
+test sites_a_switch_drop_16 ... FAILED
+thread 'sites_a_switch_drop_16' (141629967) panicked at crates/slicefs-cli/tests/step_fallback.rs:322:5:
+assertion `left == right` failed: the write returns success
+  left: Err(5)
+ right: Ok(4096)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.45s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M4: red
+tree under crates/ clean after restore: True
