@@ -55,3 +55,12 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 878 filtered out
 error: test failed, to rerun pass `-p slicefs --lib`
 RESULT M40: red
 tree under crates/ clean after restore: True
+
+## M41: the locked switch does not move the pending writes into the overlay (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test step_fallback -- --exact policy_always_locked_write_shapes_read_back (exit 101)
+test policy_always_locked_write_shapes_read_back ... FAILED
+thread 'policy_always_locked_write_shapes_read_back' (142466570) panicked at crates/slicefs-cli/tests/step_fallback.rs:1474:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.25s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M41: red
+tree under crates/ clean after restore: True

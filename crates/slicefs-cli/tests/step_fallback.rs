@@ -1451,3 +1451,171 @@ fn policy_always_locked_cap_step_store_error_gives_eio() {
     fs.test_release(ino, fh).unwrap();
     assert!(fs.test_read(ino, 0, 32 << 20).unwrap() == model, "content after the release");
 }
+
+// ---- the broad regression of every locked twin (Plan 72-07) ----------------------------
+
+/// Planning decision 2: under `AlwaysLocked` every step of every write shape
+/// of `lock_free_io` runs locked, so each locked twin is used. After each
+/// operation the content equals a plain byte model, and again after the
+/// release. A locked step cannot be dropped, so no step is dropped, and the
+/// fallbacks are counted. The shapes: in order, ahead and drain, a sparse jump
+/// past the reorder window, a random write (switch), a write at the hard cap
+/// and a write that passes it in its apply, `O_APPEND` on a file with content,
+/// a cut, an extension and a truncate to 0, fsync between writes, two handles,
+/// and the release. A lost write (a locked switch that does not move the
+/// pending writes into the overlay) turns it red (M41).
+#[test]
+fn policy_always_locked_write_shapes_read_back() {
+    let (mut fs, _dir) = fresh_fs();
+    fs.set_step_policy(Arc::new(AlwaysLocked));
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    let same = |ino: u64, model: &[u8], what: &str| {
+        assert!(fs.test_read(ino, 0, 32 << 20).unwrap() == model, "{what}: content");
+    };
+    let write = |fh: u64, model: &mut Vec<u8>, off: usize, seed: u64, n: usize| {
+        let bytes = seeded(seed, n);
+        assert_eq!(fs.test_write(fh, off as u64, &bytes), Ok(n as u32), "write of {n} bytes at {off}");
+        put(model, off, &bytes);
+    };
+    let new = |name: &str| fs.test_create(1, name, 0o644, 0, 0, 0).unwrap();
+
+    // In order.
+    let (ino, fh) = new("in-order");
+    let mut m = Vec::new();
+    for (i, off) in [0, 16 * KIB, 32 * KIB].into_iter().enumerate() {
+        write(fh, &mut m, off, 10 + i as u64, 16 * KIB);
+        same(ino, &m, "in order");
+    }
+    fs.test_release(ino, fh).unwrap();
+    same(ino, &m, "in order after the release");
+
+    // Ahead (a pending write), then the write that lines it up (the drain).
+    let (ino, fh) = new("ahead");
+    let mut m = Vec::new();
+    write(fh, &mut m, 0, 20, 16 * KIB);
+    write(fh, &mut m, 32 * KIB, 21, 16 * KIB);
+    same(ino, &m, "ahead, pending");
+    write(fh, &mut m, 16 * KIB, 22, 16 * KIB);
+    same(ino, &m, "ahead, drained");
+    assert_eq!(fs.test_dirty_cost(ino), 0, "the drain stored the pending write");
+    fs.test_release(ino, fh).unwrap();
+    same(ino, &m, "ahead after the release");
+
+    // A pending write that a random write finds: the switch moves it into the
+    // overlay.
+    let (ino, fh) = new("ahead-switch");
+    let mut m = Vec::new();
+    write(fh, &mut m, 0, 25, 16 * KIB);
+    write(fh, &mut m, 32 * KIB, 26, 16 * KIB);
+    write(fh, &mut m, 4 * KIB, 27, 4 * KIB);
+    same(ino, &m, "a switch with a pending write");
+    fs.test_release(ino, fh).unwrap();
+    same(ino, &m, "a switch with a pending write, after the release");
+
+    // A sparse jump past the reorder window (the gap is streamed as zeros).
+    let (ino, fh) = new("sparse");
+    let first = seeded(30, 16 * KIB);
+    fs.test_write(fh, 0, &first).unwrap();
+    let at = 16 * KIB + slicefs_cli::filesystem::REORDER_WINDOW + 4 * KIB;
+    let tail = seeded(31, 4 * KIB);
+    assert_eq!(fs.test_write(fh, at as u64, &tail), Ok(tail.len() as u32));
+    let spot = |ino: u64, what: &str| {
+        assert_eq!(fs.test_getattr(ino).unwrap().size, (at + tail.len()) as u64, "{what}: size");
+        assert!(fs.test_read(ino, 0, 16 * KIB as u32).unwrap() == first, "{what}: head");
+        assert!(fs.test_read(ino, at as u64, 4 * KIB as u32).unwrap() == tail, "{what}: tail");
+        assert!(fs.test_read(ino, 20 * MIB as u64, 4 * KIB as u32).unwrap().iter().all(|b| *b == 0), "{what}: the gap is zeros");
+    };
+    spot(ino, "sparse jump");
+    fs.test_release(ino, fh).unwrap();
+    spot(ino, "sparse jump after the release");
+
+    // Random writes on a stream (the switch), then on the overlay.
+    let (ino, fh) = new("random");
+    let mut m = Vec::new();
+    write(fh, &mut m, 0, 40, 64 * KIB);
+    for (i, (off, n)) in [(0, 4 * KIB), (100 * KIB, 4 * KIB), (10 * KIB, 8 * KIB), (60 * KIB, 16 * KIB)].into_iter().enumerate() {
+        write(fh, &mut m, off, 41 + i as u64, n);
+        same(ino, &m, "random");
+    }
+    fs.test_release(ino, fh).unwrap();
+    same(ino, &m, "random after the release");
+
+    // O_APPEND on a file with content.
+    let (ino, fh) = new("append");
+    let mut m = Vec::new();
+    write(fh, &mut m, 0, 50, 64 * KIB);
+    fs.test_release(ino, fh).unwrap();
+    let (fh, _) = fs.test_open(ino, libc::O_WRONLY | libc::O_APPEND).unwrap();
+    for (i, n) in [4 * KIB, 8 * KIB].into_iter().enumerate() {
+        let bytes = seeded(51 + i as u64, n);
+        let end = m.len() as u64;
+        assert_eq!(fs.test_write_at(fh, 0, &bytes), Ok((n as u32, end)), "the bytes land at the end");
+        m.extend_from_slice(&bytes);
+        same(ino, &m, "append");
+    }
+    fs.test_release(ino, fh).unwrap();
+    same(ino, &m, "append after the release");
+
+    // A cut, an extension and a truncate to 0, with writes between them.
+    let (ino, fh) = new("sizes");
+    let mut m = Vec::new();
+    write(fh, &mut m, 0, 60, 64 * KIB);
+    for (size, what) in [(32 * KIB, "cut"), (48 * KIB, "extension"), (0, "truncate to 0")] {
+        assert_eq!(fs.test_setattr_size(ino, Some(fh), size as u64), Ok(()), "{what}");
+        m.resize(size, 0);
+        same(ino, &m, what);
+        write(fh, &mut m, size / 2, 61 + size as u64, 8 * KIB);
+        same(ino, &m, "a write after the size change");
+    }
+    fs.test_release(ino, fh).unwrap();
+    same(ino, &m, "sizes after the release");
+
+    // fsync between writes, including a write that switches after a flush.
+    let (ino, fh) = new("fsync");
+    let mut m = Vec::new();
+    write(fh, &mut m, 0, 70, 16 * KIB);
+    fs.test_fsync(ino, fh).unwrap();
+    write(fh, &mut m, 16 * KIB, 71, 16 * KIB);
+    fs.test_fsync(ino, fh).unwrap();
+    write(fh, &mut m, 4 * KIB, 72, 4 * KIB);
+    same(ino, &m, "fsync, switch after a flush");
+    fs.test_fsync(ino, fh).unwrap();
+    write(fh, &mut m, 40 * KIB, 73, 4 * KIB);
+    fs.test_release(ino, fh).unwrap();
+    same(ino, &m, "fsync after the release");
+
+    // Two handles of one file.
+    let (ino, a) = new("two");
+    let (b, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+    let mut m = Vec::new();
+    write(a, &mut m, 0, 80, 16 * KIB);
+    write(b, &mut m, 16 * KIB, 81, 16 * KIB);
+    write(a, &mut m, 4 * KIB, 82, 4 * KIB);
+    write(b, &mut m, 64 * KIB, 83, 4 * KIB);
+    same(ino, &m, "two handles");
+    fs.test_release(ino, a).unwrap();
+    same(ino, &m, "two handles, one released");
+    write(b, &mut m, 8 * KIB, 84, 4 * KIB);
+    fs.test_release(ino, b).unwrap();
+    same(ino, &m, "two handles after the release");
+
+    let mid = counters.snapshot();
+    assert_eq!(mid.steps_dropped, before.steps_dropped, "a locked step cannot be dropped");
+    assert_eq!(mid.step_tries, before.step_tries, "no call gave up");
+    assert!(mid.step_fallbacks > before.step_fallbacks, "the locked twins ran");
+    assert!(fs.test_last_write_max_copy() as usize <= slicefs_cli::filesystem::FINAL_STEP, "a step copied at most FINAL_STEP");
+
+    // The hard cap: the gate (a write that would pass it) and the post-apply loop.
+    let gate = cap_with(Some(Arc::new(AlwaysLocked)), 0);
+    assert_eq!(gate.result, Ok(10 * MIB as u32), "the write at the hard cap");
+    assert!(gate.fs.test_read(gate.ino, 0, 32 << 20).unwrap() == gate.model, "the hard-cap gate: content");
+    assert_eq!(gate.after.steps_dropped, gate.before.steps_dropped, "the gate: no dropped step");
+    assert!(gate.after.step_fallbacks > gate.before.step_fallbacks, "the gate ran a locked cap step");
+    gate.fs.test_release(gate.ino, gate.fh).unwrap();
+    assert!(gate.fs.test_read(gate.ino, 0, 32 << 20).unwrap() == gate.model, "the hard-cap gate after the release");
+    let post = post_apply_with(Some(Arc::new(AlwaysLocked)), 0);
+    check_post_apply(&post);
+    assert_eq!(post.after.steps_dropped, post.before.steps_dropped, "the post-apply loop: no dropped step");
+    assert!(post.after.step_fallbacks > post.before.step_fallbacks, "the post-apply loop ran a locked cap step");
+}
