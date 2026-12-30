@@ -12,10 +12,10 @@ last_activity_desc: Phase 71 complete (16 plans; 71-16 the slot reservation of r
 state_head: b7ca69a71a3fe102a905a92e458dfd915aae2613
 progress:
   total_phases: 7
-  completed_phases: 2
+  completed_phases: 5
   total_plans: 38
   completed_plans: 38
-  percent: 29
+  percent: 71
 ---
 
 # Project State

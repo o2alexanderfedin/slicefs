@@ -114,9 +114,12 @@ plan_head_after: b7ca69a7    # the gate-log commit; the summary commit follows i
 
 | file | kind | af:plain | same-facts |
 |---|---|---|---|
-| docs/design/request-handling.md | changed paragraph (D-15) | yes | yes |
-| docs/user/config.md | changed sentences | yes | yes |
-| docs/releases/whats-new.md | changed item, the 75 list | yes | yes |
+| docs/design/request-handling.md | changed paragraph (D-15) | yes | ok |
+| docs/user/config.md | changed sentences | yes | ok |
+| docs/releases/whats-new.md | changed item, the 75 list | yes | ok |
+| docs/user/commands.md | generated block (the new exit block of `store create`, written under the writing-plainly rules, no rewrite) | yes | ok |
+
+`same-facts` of the draft before af:plain against the final paragraph: `same-facts: ok` for each of the three pages. `docs-check.py summary 71-16-SUMMARY.md f25d4d44 HEAD`: see the self-check.
 
 ## Gates (all on `32095ddd`; after it only `.planning` changed: `git diff --stat 32095ddd HEAD -- crates scripts Cargo.toml Cargo.lock docs` is empty)
 
@@ -133,9 +136,11 @@ plan_head_after: b7ca69a7    # the gate-log commit; the summary commit follows i
 | docs-check (selftest, pages, index, facts x2, inbound of all changed pages, commands; make-notes self-test) | all ok |
 | no `red until 71-`; no dependency change; limits; format 11 | 0 lines; unchanged; same; 11 |
 | suites (`71-suites.sh`, 214 sets, one cargo per test target, each under `timeout 590`) | `SUITES runs=214 failed=0`; 3672 passed, 0 failed, 33 ignored |
-| Linux `run.sh all` (`SLICEFS_TARGET_VOL=slicefs-target-4026934643`) | 3866 passed, 0 failed, 33 ignored; mount scripts and quick-start ok; `exit=0`. Before the run: no other `slicefs-fusetest` container (waited 0 s), every file under `crates/` and every tracked file touched, HEAD in the log |
+| Linux `run.sh all` (`SLICEFS_TARGET_VOL=slicefs-target-4026934643`) | 3866 passed, 0 failed, 33 ignored; mount scripts and quick-start ok; `exit=0`. Before the run: no other `slicefs-fusetest` container (waited 0 s), every file under `crates/` and every tracked file touched, HEAD in the log (the shared-volume rule of the coordinator) |
 | coverage (`scripts/safety/coverage.sh`, floor 95.00) | 3730 tests passed; `COVERAGE tests workspace=95.60`; `floor=95.00 result=ok`; merged 95.61; `exit=0` (same volume rule as Linux) |
-| mutation tally | Y1-Y13 red; M13, M20 red again; X13 retired; earlier tally unchanged |
+| mutation tally | Y1-Y13 red; M13, M20 red again; X13 retired; earlier tally unchanged. Y6, Y8, Y9, Y10, M13 and M20 ran again after the gates on the gate crates tree (all red); the others ran on it after the rig fix |
+
+The shared volume built this tree: the suites, Linux and coverage each have 14 tests more than in 71-15 (3658 to 3672, 3852 to 3866, 3716 to 3730). That is the count of this plan: 8 engine `res` tests, 3 `reserve` unit tests, 3 mount tests and 1 CLI test, less the removed doubling test. The Linux and coverage logs are quiet, so they do not name the tests.
 
 Logs: `71-16-gates.log`, `71-16-suites.log`, `71-16-linux.log`, `71-16-coverage.log`, `71-16-mutations.log`, `71-16-red-wr01.log`.
 
@@ -144,12 +149,18 @@ Logs: `71-16-gates.log`, `71-16-suites.log`, `71-16-linux.log`, `71-16-coverage.
 1. **[Rule 1] A flake in my own test rig, seen once.** The first suite run (on `7fba1761`) failed `res03` once: a put found no slot right after `Turnstile::release_one`. Cause: the turnstile returns when the backend write ends, but the writer frees the slot and counts the event after that, in one lock hold on the upload thread. A loop of 300 runs then showed a second rig race in `res06` (2 of 400): the owner thread of `as_owner` sent its result before it dropped its handle, so the drop of the test was not the last one. Fix in `f407e3d3`: `release_one_freed` waits for the slot event of writer A, and the owner thread drops its handle first. Loops after the fix: `res0` 400 of 400, the whole `upload_slots` binary 50 of 50, the slicefs `wr01_` tests 60 of 60. The first suite run was stopped. All gates then ran again on the new head. No GitHub issue: the flake is fixed the same day, and the engine code was right.
 2. **[Rule 2] Tests that the plan did not list:** a made cut releases (Y9); one slot (Y8); a second owner, another writer, the large kind (res06-res08). Each came from a mutation that stayed green, or from a claim in the docs that no test covered.
 3. **`store create`:** the exit code still goes through `exit_code` (see above). The owner asked for a change of the help and the docs only.
-4. **STATE.md progress values** (`completed_phases: 2`, `percent: 29`) are set by hand. `state.update-progress` gives plan counts only.
-5. **Rule slip:** none. The first try of the fast-gate run did not start (a wrong pre-check line, then a missing exec bit). No gate ran on a mixed head.
+4. **ROADMAP and STATE by hand where the tools did not fit.** `requirements.mark-complete` did not mark the two partial items (WAIT-03, REL-02); I checked them by hand. `roadmap.update-plan-progress 71` gave `"complete": false` and wrote "16/16 plans executed"; I set "complete" by hand, as the task asks. STATE `completed_phases: 5` and `percent: 71` come from the `[x]` phases of v2.10 in ROADMAP (67 to 71 of 67 to 73); `state.update-progress` gives plan counts only.
+5. **Rule slips:** six commits (`58f2522b`, `63317f2c`, `d52a296d`, `5674d5e8`, `7fba1761`, `32095ddd`) had no `git log` check right before them (the other commits had one). Their content is correct. The first try of the fast-gate run did not start (a wrong pre-check line, then a missing exec bit). No gate ran on a mixed head.
 
 ## Flakes and issues
 
 - One flake, in a new test of this plan, is fixed (see deviation 1). #864, #865, #866 and #867 did not show. No new issue.
+
+## Facts to note
+
+- New `doc(hidden)` public items: `storage_engine::SlotReservation`, `storage_engine::OwnerScope`, `Writer::slot_reserved`, `ChunkStore::slot_reserved`. No released public item changed shape; `StopReport` is unchanged; no store format change.
+- With one upload slot of a kind, other writers wait while a reservation is in place: at most one retry pause and the next try, or the stall limit with no progress.
+- The reservation has no loom model. The loom gate ran the existing models only.
 
 ## Owner questions
 
@@ -160,3 +171,5 @@ Logs: `71-16-gates.log`, `71-16-suites.log`, `71-16-linux.log`, `71-16-coverage.
 - Files: `crates/storage-engine/src/reserve.rs`, `71-16-PLAN.md` and the six `71-16-*.log` files exist. The logs have no home path, tmp path or e-mail address (grep).
 - Commits `b5cfab44`, `abf929e5`, `3a4cb6f6`, `cc2641ce`, `abc45482`, `01797072`, `58f2522b`, `63317f2c`, `d52a296d`, `5674d5e8`, `f407e3d3`, `32095ddd`, `b7ca69a7` are ancestors of HEAD.
 - No mutation is left in the tree (`git status --porcelain -- crates` is empty).
+- `docs-check.py summary 71-16-SUMMARY.md f25d4d44 HEAD`: `summary: ok`.
+- A multi-line search (`rg -nU "store\s+create"`) over `docs` and `README.md` finds no line that names 75 or busy for `store create`.
