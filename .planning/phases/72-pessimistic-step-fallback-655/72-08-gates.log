@@ -1,0 +1,302 @@
+# HEAD a8ec2b4fd84286e75f395d689b8c9b182dcef51a
+# TREE /Users/alexanderfedin/projects/slicefs-wt-72
+# date 2026-12-30T03:27:11Z
+## Task 1 step 1: doc sweep (D-01), git grep STEP_TRIES and 'in a row'
+crates/slicefs/src/filesystem.rs:24:use crate::step_policy::{After, StepDecision, StepPolicy, STEP_FALLBACK_AFTER_DEFAULT, STEP_TRIES};
+crates/slicefs/src/filesystem.rs:3529:    /// off`: at most `STEP_TRIES` in a row, then EIO (counted in
+crates/slicefs/src/filesystem.rs:4231:    /// off`: at most `STEP_TRIES` in a row, then EIO.
+crates/slicefs/src/filesystem.rs:4351:                eprintln!("[{}][FUSE] write: fh={fh} ino={ino}: {STEP_TRIES} steps in a row were dropped", ts());
+crates/slicefs/src/filesystem.rs:4592:                after_err(&mut g, &format!("the hard cap: {STEP_TRIES} steps in a row were dropped, so the step"), libc::EIO);
+crates/slicefs/src/filesystem.rs:5625:    /// at most `STEP_TRIES` in a row, then EIO (counted in `step_tries`). The
+crates/slicefs/src/filesystem.rs:5637:                g.notes.push(format!("[{}][FUSE] setattr size: ino={ino}: {STEP_TRIES} steps in a row were dropped", ts()));
+crates/slicefs/src/step_policy.rs:20:pub const STEP_TRIES: usize = 16;
+crates/slicefs/src/step_policy.rs:46:/// unlocked, and give EIO after [`STEP_TRIES`] dropped steps in a row.
+crates/slicefs/src/step_policy.rs:52:        if dropped >= STEP_TRIES { StepDecision::GiveUp } else { StepDecision::Unlocked }
+crates/slicefs/src/step_policy.rs:58:/// larger than [`STEP_TRIES`].
+crates/slicefs/src/step_policy.rs:84:        for n in 0..STEP_TRIES {
+crates/slicefs/src/step_policy.rs:109:    /// K above `STEP_TRIES` is valid: no EIO is left in the fallback mode.
+crates/slicefs/src/step_policy.rs:136:        assert_eq!(STEP_TRIES, 16);
+crates/storage-engine/src/busy.rs:19:/// - `step_tries`: counted only with `write.step_fallback = off`: `STEP_TRIES`
+-- 'in a row' in filesystem.rs
+crates/slicefs/src/filesystem.rs:201:/// with each failure in a row up to `FLUSH_RETRY_MAX` (Claude's
+crates/slicefs/src/filesystem.rs:276:/// The dropped steps in a row of one call, and what the policy of the file
+crates/slicefs/src/filesystem.rs:292:    /// What the policy says about the next step, for the drops in a row now.
+crates/slicefs/src/filesystem.rs:303:    /// A step published: the count of drops in a row starts again.
+crates/slicefs/src/filesystem.rs:388:/// Forced drops in a row (a test hook) after which a finalize stops
+crates/slicefs/src/filesystem.rs:639:    /// Failed flusher steps in a row; 0 after a step that freed.
+crates/slicefs/src/filesystem.rs:700:    /// dropped steps in a row.
+crates/slicefs/src/filesystem.rs:759:    /// Set by a finalize after `FINAL_TRIES` forced drops in a row: the
+crates/slicefs/src/filesystem.rs:1303:    /// of `FLUSH_RETRY_MIN`, doubled for each earlier failure in a row, at
+crates/slicefs/src/filesystem.rs:1639:    /// What a write does after dropped steps in a row (#655). Set once, before
+crates/slicefs/src/filesystem.rs:2140:    /// The count of dropped steps in a row of one call (see `Tries`).
+crates/slicefs/src/filesystem.rs:2449:    /// forced drops in a row this finalize stops consulting the hook.
+crates/slicefs/src/filesystem.rs:2453:        // Dropped steps in a row.
+crates/slicefs/src/filesystem.rs:3431:    /// for it (`write_in_cell`, after K dropped steps in a row). It takes no
+crates/slicefs/src/filesystem.rs:3526:    /// tried again; after K dropped steps in a row (the policy of the file
+crates/slicefs/src/filesystem.rs:3529:    /// off`: at most `STEP_TRIES` in a row, then EIO (counted in
+crates/slicefs/src/filesystem.rs:3677:    /// `tries`, a published one resets it. After K dropped steps in a row
+crates/slicefs/src/filesystem.rs:4229:    /// after K dropped steps in a row (the policy, #655) the next step runs
+crates/slicefs/src/filesystem.rs:4231:    /// off`: at most `STEP_TRIES` in a row, then EIO.
+crates/slicefs/src/filesystem.rs:4327:        // Dropped steps in a row of this call (D-06); the policy of the file
+crates/slicefs/src/filesystem.rs:4351:                eprintln!("[{}][FUSE] write: fh={fh} ino={ino}: {STEP_TRIES} steps in a row were dropped", ts());
+crates/slicefs/src/filesystem.rs:4585:            // With the `off` policy only: after K dropped steps in a row
+crates/slicefs/src/filesystem.rs:4592:                after_err(&mut g, &format!("the hard cap: {STEP_TRIES} steps in a row were dropped, so the step"), libc::EIO);
+crates/slicefs/src/filesystem.rs:5622:    /// after K dropped steps in a row (the policy of the file system, #655)
+crates/slicefs/src/filesystem.rs:5625:    /// at most `STEP_TRIES` in a row, then EIO (counted in `step_tries`). The
+crates/slicefs/src/filesystem.rs:5637:                g.notes.push(format!("[{}][FUSE] setattr size: ino={ino}: {STEP_TRIES} steps in a row were dropped", ts()));
+-- 'steps in a row were dropped'
+crates/slicefs/src/filesystem.rs:4351:                eprintln!("[{}][FUSE] write: fh={fh} ino={ino}: {STEP_TRIES} steps in a row were dropped", ts());
+crates/slicefs/src/filesystem.rs:4592:                after_err(&mut g, &format!("the hard cap: {STEP_TRIES} steps in a row were dropped, so the step"), libc::EIO);
+crates/slicefs/src/filesystem.rs:5637:                g.notes.push(format!("[{}][FUSE] setattr size: ino={ino}: {STEP_TRIES} steps in a row were dropped", ts()));
+## Sweep verdict (lines checked by hand, with 6 lines of context)
+filesystem.rs:24 import only.
+filesystem.rs:3529 doc of drain_lined_up: names K and the off mode ("With write.step_fallback = off: at most STEP_TRIES in a row, then EIO"). ok
+filesystem.rs:4231 doc of test_write: names K and the off mode. ok
+filesystem.rs:4351 debug line of GiveUp in write_in_cell: reached only when tries.decide()==GiveUp (off policy; comment above it says so). ok
+filesystem.rs:4592 hard-cap loop: comment above it says "With the off policy only". ok
+filesystem.rs:5625 doc of setattr_size_open: names K and the off mode. ok
+filesystem.rs:5637 debug line of GiveUp in setattr_size_open: off path. ok
+filesystem.rs:696-700 doc of CellState::stepping names the cell lock of a fallback step (stream_step_fallback). ok
+step_policy.rs:20,46,52,58,84,109,136: definition and tests of STEP_TRIES; doc at 46 is the doc of Off. ok
+busy.rs:19: step_tries "counted only with write.step_fallback = off". ok
+cli.rs:404, config.rs:128, mount.rs:3208: "16 dropped steps" text sits in the doc of the off mode. ok
+Result: no comment states the old rule without the off mode; no edit and no commit needed.
+## Task 1 step 2: build
+$ timeout 590 cargo test -p slicefs -p slicefs-cli -p storage-engine -p chunk-store --no-run  (second run, cached; the first run built it)
+  Executable tests/tiers.rs (target/debug/deps/tiers-bf1f2cfd49b5095a)
+  Executable tests/tombstones.rs (target/debug/deps/tombstones-b0bf3c98cf1ce921)
+  Executable tests/upload_slots.rs (target/debug/deps/upload_slots-a8be258b2d355d12)
+  Executable tests/writer_get.rs (target/debug/deps/writer_get-e041090667898c7c)
+exit=0
+## Task 1 step 3: the phase's own targets (one cargo each, timeout 590)
+   Compiling pools v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/pools)
+   Compiling fuser v0.19.0 (/Users/alexanderfedin/projects/slicefs-wt-71/vendor/fuser)
+   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs)
+   Compiling storage v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage)
+   Compiling slicefs-traits v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs-traits)
+   Compiling object-core v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/object-core)
+   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling prolly v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/prolly)
+   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 22s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 40 tests
+test patient_wait_tests::rel01_a_second_detach_is_a_no_op ... ok
+test patient_wait_tests::rel01_finalize_released_leaves_a_cell_that_a_new_writer_owns ... ok
+test patient_wait_tests::sc5_a_release_gate_wait_ends_at_a_stop_with_no_clock_move ... ok
+test patient_wait_tests::sc5_a_release_gate_wait_ends_at_the_stall_limit_with_no_progress ... ok
+01a2c29d-5531-7e38-9c3f-1437851b3722
+01a2c29d-5527-796d-8661-b99e6d48939a
+01a2c29d-553e-7789-afab-9827f5078816
+01a2c29d-553e-7244-bc76-cd814b62d0bb
+test patient_wait_tests::sc5_a_release_gate_wait_goes_on_while_the_store_makes_progress ... ok
+01a2c29d-5549-7998-929c-da3aaeecf8ef
+01a2c29d-5544-7c65-8dd2-0ec9ab07825f
+01a2c29d-5550-79f2-9fec-4f7f1cc2c608
+01a2c29d-554b-7118-b989-9a999bab2708
+01a2c29d-556b-73f5-b069-3a03531e63ae
+01a2c29d-5584-764a-901a-8420b7c65a53
+test patient_wait_tests::sc5_a_release_gate_wait_sees_progress_between_its_reads_of_the_count_and_the_clock ... ok
+01a2c29d-5598-7ecc-8c2b-889bcf31874a
+01a2c29d-5597-77a0-8c5d-e62a3da4a5e7
+01a2c29d-55a8-73c9-845a-7c062d65ac53
+01a2c29d-55af-724a-b981-f31c12fd60e2
+01a2c29d-55b4-7d1f-9315-8de0e0b91adc
+01a2c29d-55bb-7601-a612-a128eb7d327d
+01a2c29d-55bb-7e08-b80c-42842a4dd750
+01a2c29d-55bf-7618-87ca-7880eda4dde9
+01a2c29d-55c1-75f9-aaf6-090f28ff50f8
+01a2c29d-55c5-7584-9959-ef55b433d6a6
+01a2c29d-55ce-78d3-9f43-72ff6bd47049
+01a2c29d-55c5-789e-b6e5-ad716d852b90
+01a2c29d-55d6-7f1d-a515-31c6a4dfa063
+01a2c29d-55e2-7314-8a6a-bca9bcea7453
+test patient_wait_tests::rel01_a_release_on_a_follow_mount_frees_the_slot_of_its_view ... ok
+test patient_wait_tests::rel03_the_final_unit_finalizes_a_busy_cell_and_commits_together ... ok
+01a2c29d-5693-7f9f-b08c-3c8550cef920
+test patient_wait_tests::rel01_two_finalizes_of_one_cell_append_one_release_record ... ok
+test patient_wait_tests::rel03_a_reader_and_a_writer_are_not_blocked_while_a_root_commit_retry_waits ... ok
+test patient_wait_tests::sc5_releasedir_ends_at_a_stop_with_no_clock_move_and_frees_its_handle ... ok
+test patient_wait_tests::rel03_root_commit_with_no_progress_gives_meta_error_busy_at_the_stall_limit ... ok
+test patient_wait_tests::rel01_an_orphan_release_on_a_busy_store_is_reclaimed_at_detach ... ok
+test patient_wait_tests::rel03_with_no_write_log_a_final_commit_that_gives_up_is_not_busy ... ok
+test patient_wait_tests::rel03_a_busy_close_after_the_final_commit_is_tried_again_and_ends ... ok
+test patient_wait_tests::rel01_an_unlink_during_the_finalize_reclaims_the_inode_and_logs_no_release ... ok
+test patient_wait_tests::rel01_a_parked_release_that_ends_at_a_stop_leaves_its_dirty_cell_for_the_unmount ... ok
+test patient_wait_tests::rel03_the_final_commit_with_no_progress_gives_up_at_the_stall_and_keeps_the_write_log ... ok
+test patient_wait_tests::rel03_a_root_commit_whose_cut_hands_back_is_retried ... ok
+test patient_wait_tests::rel03_the_final_commit_retries_after_the_stop_flag_while_the_store_makes_progress ... ok
+test patient_wait_tests::rel01_finalize_released_runs_again_after_a_busy_finalize_and_retires_the_cell ... ok
+test patient_wait_tests::rel01_a_release_then_a_new_open_and_write_of_the_same_file ... ok
+test patient_wait_tests::sc5_releasedir_frees_its_handle_when_the_gate_wait_ends_at_the_stall ... ok
+test patient_wait_tests::rel03_a_busy_close_after_the_final_commit_keeps_final_commit_ok ... ok
+test patient_wait_tests::rel01_two_releases_of_one_inode_finish_in_order ... ok
+test patient_wait_tests::rel03_a_success_after_a_busy_try_gives_the_lease_back_when_the_close_gives_up ... ok
+01a2c29d-56ab-7291-86ed-7e013fa38729
+01a2c29d-56b3-7c92-94f3-0c342ae2779f
+01a2c29d-56b3-7fbf-b252-bf38976d52f2
+01a2c29d-56b7-7909-9c25-caea63db2814
+01a2c29d-56b5-78ae-989d-7bb8e49a1a4b
+01a2c29d-56b8-721d-84ae-6ff3e1ab74ab
+01a2c29d-56ba-7ada-a53a-86714bf5deb2
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_runs_after_it_when_the_store_is_free ... ok
+01a2c29d-56c2-77b9-bacc-d859426a9911
+01a2c29d-56c6-7a9f-9fc1-e46d0fdcd946
+01a2c29d-56c8-7d50-83f2-42ae63624cca
+01a2c29d-56c7-7997-9097-1051657e20ce
+01a2c29d-56c9-7faa-8162-1040dea152b0
+01a2c29d-56ca-7f9e-97b5-4c0fe29ee0e4
+01a2c29d-56cd-72cc-bbe4-bbd62e58c49d
+01a2c29d-56d1-7587-b0bc-770086adcd07
+01a2c29d-56d4-7972-bc87-89a509de7c98
+01a2c29d-56d6-7d39-a26d-2bdae475d8f1
+01a2c29d-56d7-743c-9f41-760337cb0739
+01a2c29d-56d8-7a93-89b8-569de5a39ebf
+01a2c29d-56d7-7fe3-8a11-ed9f1c7f784d
+01a2c29d-56d9-76d6-959e-e09642c6d1aa
+test patient_wait_tests::rel03_a_root_commit_whose_finish_meets_a_busy_store_after_a_made_cut_runs_a_new_whole_commit ... ok
+test patient_wait_tests::rel01_a_parked_release_after_a_gate_wait_give_up_detaches_once_when_it_gets_the_gate ... ok
+test patient_wait_tests::rel01_a_flush_behind_a_parked_release_ends_at_its_stall_limit_with_no_progress ... ok
+test patient_wait_tests::sc5_a_release_whose_gate_wait_gave_up_keeps_its_handle_and_loses_no_byte ... ok
+test mount::tests::rel02_a_stop_ends_the_replay_at_once_and_keeps_the_log ... ok
+test mount::tests::rel02_a_replay_with_no_progress_fails_at_the_stall_and_keeps_the_log ... ok
+test mount::tests::rel03_the_commit_after_replay_with_no_progress_fails_the_start_with_meta_error_busy_and_keeps_the_log ... ok
+test mount::tests::rel02_recover_pending_waits_with_the_configured_stall_limit ... ok
+test mount::tests::rel02_a_replay_with_two_open_files_gives_up_at_one_stall_limit ... ok
+test patient_wait_tests::rel03_root_commit_waits_outside_the_gate_while_the_store_makes_progress_and_succeeds ... ok
+test mount::tests::rel03_the_commit_after_replay_waits_on_a_busy_store_and_succeeds ... ok
+test mount::tests::rel02_a_replay_waits_on_a_busy_store_through_five_rounds ... ok
+test patient_wait_tests::rel01_a_release_on_a_busy_store_frees_its_handle_once_and_finishes_later ... ok
+
+test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 907 filtered out; finished in 8.17s
+
+$ timeout 590 cargo test -p slicefs-cli --test step_fallback
+running 57 tests
+test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.46s
+PASS slicefs-cli step_fallback (test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.46s)
+$ timeout 590 cargo test -p slicefs-cli --test lock_free_io
+running 33 tests
+test a_failed_step_after_the_apply_does_not_fail_the_write ... ok
+test a_failed_last_release_keeps_the_unstored_bytes ... ok
+test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.49s
+PASS slicefs-cli lock_free_io (test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.49s)
+$ timeout 590 cargo test -p slicefs-cli --test stress_harness
+running 16 tests
+test result: ok. 10 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 8.19s
+PASS slicefs-cli stress_harness (test result: ok. 10 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 8.19s)
+$ timeout 590 cargo test -p slicefs-cli --test config_file_tests
+running 6 tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.20s
+PASS slicefs-cli config_file_tests (test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.20s)
+$ timeout 590 cargo test -p slicefs --lib
+running 879 tests
+test collector::tests::a_failed_check_stops_the_round_that_runs ... ok
+test filesystem::tests::after_a_failed_log_append_a_failed_finalize_at_destroy_commits_what_is_stored ... ok
+test collector::tests::a_failed_check_stops_the_rounds_before_the_next_one ... ok
+test filesystem::tests::a_failed_finalize_at_destroy_makes_no_commit_and_keeps_the_file_dirty ... ok
+test fuset_watch::tests::a_volume_hidden_by_a_failed_unmount_is_still_mounted ... ok
+test gc::tests::the_outcome_of_a_run_names_the_failed_index_step_and_lets_damage_win ... ok
+test filesystem::tests::with_no_write_log_a_failed_finalize_at_destroy_commits_the_rest_and_names_the_file ... ok
+test gc::tests::a_failed_index_step_ends_gc_with_its_own_error_after_the_report ... ok
+test mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of_the_front ... ok
+test mount::tests::a_failed_start_renews_nothing ... ok
+test gc::tests::a_run_with_a_failed_index_step_in_any_round_ends_with_the_index_error has been running for over 60 seconds
+test mount::tests::a_failed_recovery_keeps_the_lease_at_the_drop_of_the_front ... ok
+test gc::tests::a_run_with_a_failed_index_step_in_any_round_ends_with_the_index_error ... ok
+test patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file ... ok
+test patient_wait_tests::s04_a_failed_start_sets_the_own_stop_flag ... ok
+test unmount::tests::a_command_over_its_limit_is_killed_and_counts_as_failed ... ok
+Unmount failed for /nonexistent/path/not_mounted
+test result: ok. 879 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 214.01s
+PASS slicefs --lib (test result: ok. 879 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 214.01s)
+$ timeout 590 cargo test -p slicefs-cli --lib
+running 90 tests
+test result: ok. 90 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+PASS slicefs-cli --lib (test result: ok. 90 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s)
+$ timeout 590 cargo test -p storage-engine --lib
+running 162 tests
+test slots::tests::a_failed_fetch_hands_the_claim_to_a_waiter ... ok
+test result: ok. 162 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.18s
+PASS storage-engine --lib (test result: ok. 162 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.18s)
+## Task 1 step 4: inventories
+$ scripts/time-inventory.sh --gate
+rule	other-process	2	the flock retry of store.lock that another process holds
+rule	other-process	1	the pause after the kill of the processes that hold a mount
+rule	other-process	11	the wait for daemon processes to end and to free their locks
+rule	other-process	3	the time limit of an external command (lsof, ps, an unmount program) that can stall on a mount that does not answer, from its start to its exit
+rule	other-process	1	the time limit of the forced unmount call of a signal stop on macOS (#786), which can stall on a mount whose server does not answer; the cap comes from the clock of the stop
+spike	crates/slicefs-cli/tests/stress_harness.rs	s5_gate_fairness	6	spike S5 (Phase 18), run by hand with --ignored: it measures the real hold and wait times of the commit gate; cargo test and CI do not run it
+unbounded	crates/slicefs-cli/tests/stress_harness.rs	start_deadlock_watchdog	1	the lock-cycle check of the stress builds with deadlock-detect: a detached thread that asks parking_lot for a cycle once each second for the life of the process; no test waits for it, and the stall watchdog of each run bounds the run
+total	prod=54	test=260	out-of-scope=84	bench=25	clock=14	clock-impl=9	primitive=1	wall=8	other-process=22	unclassified=0	event-poll=48	event-wait=148	watchdog=54	test-clock=4	fixed-wait=0	busy-wait=0	unmarked=0	spike=6
+exit=0
+$ bash scripts/storage-inventory.sh --gate
+check	gc.running	found	crates/slicefs/src/mount.rs:4254
+check	gc.result	found	crates/slicefs/src/mount.rs:4254
+check	gc.active	found	crates/slicefs/src/mount.rs:4254
+check	FORMAT	found	crates/slicefs/src/backend/dir.rs:181
+check	TryLockError	found	crates/chunk-store/src/lock_stats.rs:168
+check	struct Flock	found	crates/slicefs/src/header.rs:1030
+check	extsort	found	crates/chunk-store/src/engine.rs:41
+total	prod=409	test=2267	bench=68	local-backend=109	host-local=196	not-storage=104	store-path=0	unclassified=0	switches=18	sites=230
+exit=0
+$ scripts/fault-ledger.sh --strict
+LEDGER ok rows=22 kept=20 retired=2 pending=0
+exit=0
+## Task 1 step 4: clippy
+$ PATH=$HOME/.cargo/bin:$PATH RUST_STABLE=stable scripts/safety/clippy.sh
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+    Checking prolly-bench v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/benchmarks/prolly-bench)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.65s
+CLIPPY os=Darwin toolchain=stable result=ok
+UNSAFE files=38 tokens=184 result=ok
+exit=0
+$ cargo clippy --version; rustc --version
+clippy 0.1.95 (9e79395f92 2026-02-10)
+rustc 1.95.0-nightly (9e79395f9 2026-02-10)
+$ grep steps-in-a-row (acceptance)
+crates/slicefs/src/filesystem.rs:3
