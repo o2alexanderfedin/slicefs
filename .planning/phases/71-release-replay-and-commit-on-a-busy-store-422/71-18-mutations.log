@@ -394,3 +394,46 @@
     thread 'handlers::tests::a_write_that_returned_is_progress_for_a_busy_retry' (149480895) panicked at crates/slicefs/src/handlers.rs:1493:9:
     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 959 filtered out; finished in 0.38s
 # tree after the mutations: clean
+
+# Sixth run on HEAD 505814f7: the unmount exception extended (owner decision). P2 is retired (the commit-only scope is gone); U1-U3 are new; G9 again
+## G9: the first turn ignores the OwnStall scope
+  RED rc=101: cargo test -p storage-engine --test upload_slots gu06
+    test gu06_a_wait_in_an_own_stall_scope_waits_its_own_limit_after_a_give_up ... FAILED
+    thread 'gu06_a_wait_in_an_own_stall_scope_waits_its_own_limit_after_a_give_up' (150542401) panicked at crates/storage-engine/tests/upload_slots.rs:56:9:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 5.01s
+  RED rc=101: cargo test -p slicefs --lib e2e_no_wal_a_busy_destroy
+    test patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+    thread 'patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file' (150546873) panicked at crates/slicefs/src/patient_wait_tests.rs:3531:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 960 filtered out; finished in 0.10s
+  RED rc=101: cargo test -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_with_no_write_log
+    test a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest ... FAILED
+    thread 'a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest' (150550840) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1571:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.31s
+## U1: the final step of the unmount has no own-stall scope
+  RED rc=101: cargo test -p slicefs --lib e2e_no_wal_a_destroy_after_a_busy_release
+    test patient_wait_tests::e2e_no_wal_a_destroy_after_a_busy_release_waits_its_own_limit_and_keeps_the_bytes ... FAILED
+    thread 'patient_wait_tests::e2e_no_wal_a_destroy_after_a_busy_release_waits_its_own_limit_and_keeps_the_bytes' (150555923) panicked at crates/slicefs/src/patient_wait_tests.rs:3454:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 960 filtered out; finished in 0.18s
+  RED rc=101: cargo test -p slicefs --lib e2e_no_wal_a_busy_destroy
+    test patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+    thread 'patient_wait_tests::e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file' (150556040) panicked at crates/slicefs/src/patient_wait_tests.rs:3531:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 960 filtered out; finished in 0.12s
+  RED rc=101: cargo test -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_with_no_write_log
+    test a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest ... FAILED
+    thread 'a_busy_finalize_at_destroy_with_no_write_log_commits_the_rest' (150560127) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1571:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.30s
+## U2: the own-stall scope also with a write log that can replay
+  RED rc=101: cargo test -p slicefs --lib e2e_fsynced_overlay_bytes_survive
+    test patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy ... FAILED
+    thread 'patient_wait_tests::e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy' (150561466) panicked at crates/slicefs/src/patient_wait_tests.rs:3413:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 960 filtered out; finished in 0.23s
+## U3: log_can_replay ignores a failed append
+  RED rc=101: cargo test -p slicefs --lib e2e_failed_log_a_busy_destroy
+    test patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file ... FAILED
+    thread 'patient_wait_tests::e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file' (150564525) panicked at crates/slicefs/src/patient_wait_tests.rs:3577:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 960 filtered out; finished in 0.10s
+  RED rc=101: cargo test -p slicefs-cli --test store_busy_tests a_busy_finalize_at_destroy_after_a_failed_log_append
+    test a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored ... FAILED
+    thread 'a_busy_finalize_at_destroy_after_a_failed_log_append_commits_what_is_stored' (150567324) panicked at crates/slicefs-cli/tests/store_busy_tests.rs:1934:5:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.33s
+# tree after the mutations: clean
