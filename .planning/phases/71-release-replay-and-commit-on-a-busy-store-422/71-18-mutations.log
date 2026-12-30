@@ -191,3 +191,37 @@
     thread 'a_file_error_stops_the_seed' (143395641) panicked at crates/slicefs-cli/tests/seed_parallel_tests.rs:289:9:
     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.70s
 # tree after the mutations: clean
+
+# Fourth run on HEAD 778699e6 (the cure of the #851 gap after a give-up)
+## G1b: the mark is off (final code: the offline replay and root keep tests)
+  RED rc=101: cargo test -p slicefs-cli --test busy_exit_codes whose_replay
+    test offline_root_commit_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit ... FAILED
+    test root_keep_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit ... FAILED
+    thread 'offline_root_commit_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit' (143837857) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:738:5:
+    thread 'root_keep_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit' (143837858) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:738:5:
+    test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.36s
+  RED rc=101: cargo test -p chunk-store --test upload_slots a_close_after
+    test a_close_after_a_busy_put_with_no_progress_ends_at_once ... FAILED
+    thread 'a_close_after_a_busy_put_with_no_progress_ends_at_once' (143842050) panicked at crates/chunk-store/tests/upload_slots.rs:973:9:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.01s
+  RED rc=101: cargo test -p storage-engine --test upload_slots gu01
+    test gu01_after_a_give_up_a_new_put_and_a_flush_end_at_once_until_an_upload_ends ... FAILED
+    thread 'gu01_after_a_give_up_a_new_put_and_a_flush_end_at_once_until_an_upload_ends' (143845559) panicked at crates/storage-engine/tests/upload_slots.rs:2103:13:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.01s
+## C1: the upload thread does not record the return of its write
+  RED rc=101: cargo test -p storage-engine --test upload_slots gu07
+    test gu07_a_write_that_returned_after_a_give_up_ends_the_state_before_its_count ... FAILED
+    thread 'gu07_a_write_that_returned_after_a_give_up_ends_the_state_before_its_count' (143847502) panicked at crates/storage-engine/tests/upload_slots.rs:2382:13:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.01s
+  RED rc=101: cargo test -p storage-engine --test upload_slots gu08
+    test gu08_a_write_that_returned_before_the_stall_limit_is_progress_before_its_count ... FAILED
+    thread 'gu08_a_write_that_returned_before_the_stall_limit_is_progress_before_its_count' (143847598) panicked at crates/storage-engine/tests/upload_slots.rs:2438:30:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.01s
+## C2: the stall key of an engine wait is the counted ends only
+  RED rc=101: cargo test -p storage-engine --test upload_slots gu08
+    test gu08_a_write_that_returned_before_the_stall_limit_is_progress_before_its_count ... FAILED
+    thread 'gu08_a_write_that_returned_before_the_stall_limit_is_progress_before_its_count' (143850014) panicked at crates/storage-engine/tests/upload_slots.rs:2438:30:
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.01s
+  green rc=0: cargo test -p storage-engine --test upload_slots gu07
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.01s
+# tree after the mutations: clean
