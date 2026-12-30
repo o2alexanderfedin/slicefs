@@ -84,7 +84,9 @@ The branch was rebased onto `origin/develop` 9295e7b9 (#898) before the final ga
 | `24b7686f` | the cure of the gap: the activity count (writes that returned + counted ends); gu08 |
 | `d9a65b00` | mutations C1, C2 |
 | `85e0e5a3` | the `seal` slot-wait test lets the put see the last upload end before the clock moves (a rig race seen once in the suites) |
-| `f4befffe`, `b252d6d3` | the gate logs of the superseded heads; no home or temp path in the logs |
+| `f4befffe`, `b252d6d3`, `3f2ec918`, `c59fac98` | gate logs; no home or temp path in the logs; the summary draft, STATE and ROADMAP |
+| `349d2093` | red: a pack write that returned is progress for a busy retry too (advisor finding: the retry stall counted only the counted ends, its record used the activity count) |
+| `d581f2b8` | the cure: `Patience` compares the activity count too |
 
 ## Design (final)
 
@@ -92,6 +94,7 @@ The branch was rebased onto `origin/develop` 9295e7b9 (#898) before the final ga
 - **The activity count** (`Store::activity`) is the number of pack writes that returned plus the number of upload ends that the engine counted (`progress`). The upload thread notes the return of its write at once, before it takes the slot lock. So a write that returned is progress in the gap of #851. The engine waits observe this count.
 - **Where it lives.** `Store` keeps its fields (coordinator: no break of a released API). The give-up mark and the count of returned writes are in the own part of `Store::stop` (`StopFlag`, private fields), which the clones of one `Store` share. The mark also holds the identity of the `progress` counter, so it never matches another store. `crates/storage-engine/tests/store_shape.rs` builds `Store` with a struct expression of all its fields, as an embedding program does (mutation S1: a new field breaks that build).
 - **Who records.** The two engine stall exits, and the `Stalled` give-up of `retry_busy_with` (its tries met a busy store; a retry whose tries hand back gives up with no engine stall). Not a hand-back, and not the stall of a step, gate or park wait (that can come on a store with no upload in flight).
+- **`Patience` (the slicefs waits)** compares the activity count too, so a returned write is progress for a busy retry, a park, a step and a gate wait, and a retry give-up never records a count that a returned write already passed.
 - **Who honours.** The first turn of `slot_turn` and `flush_turn`, and the start of `retry_busy_with` (`Patience::start_retry`: it gives up at the check after its first try). The park, step and gate waits of a request keep their own stall; their engine waits end at once.
 - **Exception: the final commit at the unmount** runs in a scope of `storage_engine::OwnStall` and waits its own stall limit. With `no-wal` or a write log with a failed append it is the last chance to keep the changes, and a store that recovers within the limit keeps them (the destroy tests of #846 CR-01/WR-01 show it; mutations G9, P2).
 - **Counters.** An at-once end is `Busy(slot_stall)` and counts on `busy.slot_wait`, as the stall exit does; no `slot_yields`, no reservation.
@@ -165,7 +168,7 @@ The same code (before the rebase, `85e0e5a3`) passed every gate: 215 of 215 suit
 ## Known limits
 
 - A give-up at a short `Tuning::slot_stall` also ends a later busy retry with a longer `mount.stall_limit` at its first check.
-- The record of a busy-retry give-up uses the activity count of its last check; a write that returns at the same moment as that give-up can be in it (a race of the give-up itself, as before this plan). The engine waits have no such gap: their stall key is the activity count.
+- A wait that is already in the give-up state when the unmount starts: the finalize of an open file ends busy at once, and only the final commit has its own stall (see the owner question).
 - A put that the program tries again after `Busy` fails at once while no upload ends (documented in the release note).
 
 ## Flakes and issues (for the coordinator: issues to file today)
@@ -180,7 +183,8 @@ I may not push or open PRs, so I did not file these. Each was seen once, on the 
 
 ## Owner question
 
-- **The final commit at the unmount keeps its own stall limit after a give-up** (an exception to the rule "every later wait ends at once"). With `no-wal`, or with a write log that has a failed append, it is the last chance to keep the changes; with the plain rule, a store that recovers within that limit would lose them. Kept as the default (data first); reversible by removing one `OwnStall` scope in `final_commit_step`. Is this exception right?
+- **The scope of the exception at the unmount.** The final commit keeps its own stall limit after a give-up (`OwnStall`; an exception to "every later wait ends at once"). With `no-wal`, or with a write log that has a failed append, it is the last chance to keep the changes; with the plain rule, a store that recovers within that limit would lose them. Kept as the default (data first). Open: when a release or a retry gave up earlier and no progress came since, the finalize of an open file at the unmount ends busy at once, so with `no-wal` the bytes of that file are lost even if the store recovers within the next limit. Options: (a) as now, only the commit; (b) the whole final unit when no write log can give the changes back (`no-wal` or a failed append). Both are reversible. Which scope?
+- **Force push.** The rebase onto 9295e7b9 rewrote 211 commits, 190 of them already on `origin/gsd/phase-71-busy-store` (PR #893). The next push needs a force push.
 
 ## Self-Check
 
