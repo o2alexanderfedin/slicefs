@@ -456,6 +456,13 @@ fn a_writer_that_waits_for_slots_waits_while_uploads_end_and_gives_busy_at_the_s
             manual.advance(wait - Duration::from_secs(1));
         }
         assert!(!c.is_finished(), "the put gave up while uploads of the store ended");
+        // The put runs a turn after the last upload end before the clock
+        // moves on (its slot wait wakes at least once a second of real
+        // time, and each turn reads the clock). Else, under load, it could see that end only after the
+        // moves below, start a new stall there, and wait for a clock that
+        // nobody moves (seen once in the 71-18 suites: the watchdog aborted).
+        let turns = spy.reads_of(id);
+        until(&|| "the put ran no turn after the last upload end".to_string(), || spy.reads_of(id) > turns);
         // No upload ends now: the put gives `Busy` at the stall limit.
         let last = manual.now();
         for _ in 0..(wait.as_secs() + 1) {
@@ -533,6 +540,11 @@ impl Spy {
     /// True when `id` has waited in slices.
     fn has_sliced(&self, id: std::thread::ThreadId) -> bool {
         self.sliced.lock().unwrap().contains(&id)
+    }
+
+    /// The clock reads of `id` so far (each turn of a wait reads the clock).
+    fn reads_of(&self, id: std::thread::ThreadId) -> usize {
+        self.reads.lock().unwrap().get(&id).map_or(0, Vec::len)
     }
 }
 
