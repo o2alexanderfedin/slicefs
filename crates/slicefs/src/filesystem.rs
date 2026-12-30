@@ -10011,6 +10011,8 @@ mod tests {
     /// cannot reach it there: this calls it directly. A read error of the
     /// committed state must be an errno. Before the fix it was "no content",
     /// and the switch installed an empty base over the committed bytes.
+    // The rig of `patient_wait_tests` (not built with `--cfg loom`).
+    #[cfg(not(loom))]
     #[test]
     fn cr01_the_base_of_a_switch_gives_the_errno_of_a_read_error() {
         let tuning = storage_engine::Tuning { pack_objects: 1, ..storage_engine::Tuning::default() };
@@ -10036,6 +10038,8 @@ mod tests {
     /// CR-01 of the Phase 72 review: the reads of the committed state that the
     /// write steps use. A missing inode or manifest is "no content" (a new
     /// file); every other read error is EIO.
+    // The rig of `patient_wait_tests` (not built with `--cfg loom`).
+    #[cfg(not(loom))]
     #[test]
     fn cr01_the_reads_of_the_committed_state_give_the_errno_of_a_read_error() {
         let tuning = storage_engine::Tuning { pack_objects: 1, ..storage_engine::Tuning::default() };

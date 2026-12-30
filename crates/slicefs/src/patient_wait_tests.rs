@@ -7235,6 +7235,9 @@ fn cr01_a_read_error_in_the_empty_file_rule_of_the_destroy_keeps_the_file() {
 
 // ── Plan 72-09 (WR-01 of the Phase 72 review): no stripe is held while a cell is awaited ──
 
+/// A request of another file, run on its own thread by the WR-01 test.
+type OtherRequest = Box<dyn FnOnce(&SliceFsFilesystem) -> Result<(), i32> + Send>;
+
 /// WR-01 of the Phase 72 review (SC4): a locked fallback step of file A holds
 /// the cell of A across its store I/O. A chmod of A (the fields part of
 /// setattr, `with_inode_locked`) waits for that cell. Before the fix it held
@@ -7306,7 +7309,7 @@ fn review72_wr01_a_chmod_of_a_file_in_a_locked_step_holds_no_stripe_while_it_wai
     rt::until("the chmod of A waits for the cell of A", || fs.test_cell_waiters() >= 1);
 
     // Other files in the stripe of A: an open of B, a create in D, an unlink of B.
-    let ends = |what: &str, f: Box<dyn FnOnce(&SliceFsFilesystem) -> Result<(), i32> + Send>| -> Result<(), String> {
+    let ends = |what: &str, f: OtherRequest| -> Result<(), String> {
         let (tx, rx) = channel();
         let fs2 = Arc::clone(&fs);
         std::thread::spawn(move || {
