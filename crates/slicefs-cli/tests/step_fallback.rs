@@ -9,7 +9,7 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use metadata::store::DictMetadataStore;
@@ -1246,4 +1246,120 @@ fn steps_line_shows_the_step_counters() {
     let line = r.fs.steps_line();
     assert!(line.starts_with("steps: save_steps="), "{line}");
     assert!(line.ends_with(" steps_dropped=3 step_fallbacks=1"), "the counters are the last fields: {line}");
+}
+
+// ---- a real contender: an fsync of the same file inside the I/O phase (Plan 72-07) ----
+
+/// What one write (or size change) left behind when a REAL `fsync` of the
+/// same file ran inside the I/O phase of its step.
+struct Real {
+    fs: Arc<SliceFsFilesystem>,
+    _dir: TempDir,
+    ino: u64,
+    fh: u64,
+    model: Vec<u8>,
+    /// The result of the write or of the size change.
+    result: Result<(), i32>,
+    /// The result of the fsync of the other handle, run by the hook: `None`
+    /// if the hook never ran it.
+    fsync: Option<Result<(), i32>>,
+    before: BusySnapshot,
+    after: BusySnapshot,
+}
+
+/// A hook for the test seam in the I/O phase of a step: at its FIRST call it
+/// runs `fsync` of `other` (a second handle of the same file) inline and keeps
+/// the result. A call that comes from that fsync itself (its own I/O phase runs
+/// the push hook) and every later call (the retry of the step) do nothing: the
+/// flag is swapped before the fsync runs.
+fn fsync_once(fs: &Arc<SliceFsFilesystem>, ino: u64, other: u64) -> Arc<Mutex<Option<Result<(), i32>>>> {
+    let armed = Arc::new(AtomicBool::new(true));
+    let seen = Arc::new(Mutex::new(None));
+    let hook = {
+        let (fs, seen) = (fs.clone(), seen.clone());
+        Arc::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                let r = fs.test_fsync(ino, other);
+                *seen.lock().unwrap() = Some(r);
+            }
+        })
+    };
+    fs.test_set_push_hook(Some(hook));
+    seen
+}
+
+/// A stream file with 64 KiB in order and no committed root, a second handle,
+/// then a 4 KiB write at 0 (a switch to an overlay) with a real fsync inside
+/// the I/O phase of the switch.
+fn real_fsync_switch(policy: Option<Arc<dyn StepPolicy>>) -> Real {
+    let (mut fs, dir) = fresh_fs();
+    if let Some(p) = policy {
+        fs.set_step_policy(p);
+    }
+    let fs = Arc::new(fs);
+    let (ino, fh) = fs.test_create(1, "r", 0o644, 0, 0, 0).unwrap();
+    let mut model = seeded(95, 64 * KIB);
+    fs.test_write(fh, 0, &model).unwrap();
+    let (other, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+    let seen = fsync_once(&fs, ino, other);
+    let patch = seeded(96, 4 * KIB);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    let result = fs.test_write(fh, 0, &patch).and_then(|n| if n as usize == patch.len() { Ok(()) } else { Err(-1) });
+    let after = counters.snapshot();
+    fs.test_set_push_hook(None);
+    if result.is_ok() {
+        put(&mut model, 0, &patch);
+    }
+    fs.test_release(ino, other).unwrap();
+    let fsync = *seen.lock().unwrap();
+    Real { fs, _dir: dir, ino, fh, model, result, fsync, before, after }
+}
+
+/// The checks of the three switch tests: the write went in whole, the fsync
+/// ran and succeeded, the content is the model (open and after the release),
+/// and the counters moved by `dropped` and `fallbacks` (no `step_tries`).
+fn check_real(r: Real, dropped: u64, fallbacks: u64) {
+    assert_eq!(r.fsync, Some(Ok(())), "the hook ran a real fsync inside the I/O phase, and it succeeded");
+    assert_eq!(r.result, Ok(()), "the write returns success, with no EIO");
+    assert_eq!(
+        r.after,
+        BusySnapshot {
+            steps_dropped: r.before.steps_dropped + dropped,
+            step_fallbacks: r.before.step_fallbacks + fallbacks,
+            ..r.before
+        },
+        "the real contender dropped the step {dropped} time(s), {fallbacks} locked step(s), no step_tries"
+    );
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content with the handle open");
+    r.fs.test_release(r.ino, r.fh).unwrap();
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content after the release");
+}
+
+/// A real fsync of the same file that installs a snapshot inside the I/O
+/// phase of a switch to an overlay moves `last_committed_root`, so the switch
+/// is dropped once (D-10, planning decision 1). Its retry finds a clean
+/// stream and publishes. The errno part (no EIO) is a declared control: it is
+/// green on the old code too, because a real fsync drops at most one step per
+/// file state. The observable is the count: before the test seam of
+/// `overlay_base` exists, no drop is seen.
+#[test]
+fn real_fsync_inside_a_switch_gives_one_counted_drop() {
+    check_real(real_fsync_switch(None), 1, 0);
+}
+
+/// The same with `After(1)`: the retry after the one drop runs locked, so
+/// there is one fallback. The hook does not run a second fsync (the cell is
+/// held in a locked step, and its lock is not reentrant).
+#[test]
+fn real_fsync_inside_a_switch_with_after_1_falls_back() {
+    check_real(real_fsync_switch(Some(Arc::new(After(1)))), 1, 1);
+}
+
+/// The same with `off` (the old rule): one drop is far below 16, so there is
+/// no EIO and no `step_tries`; the retry runs unlocked. A declared control for
+/// the errno, as above.
+#[test]
+fn real_fsync_inside_a_switch_with_off_gives_no_eio() {
+    check_real(real_fsync_switch(Some(Arc::new(Off))), 1, 0);
 }

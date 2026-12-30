@@ -3445,6 +3445,10 @@ impl SliceFsFilesystem {
             None => (None, 0),
         };
         let digest = self.meta.prepare_manifest(base.as_slice()).map_err(manifest_err)?;
+        // A test seam (#655): a test runs a real `fsync` of this file here, in
+        // the I/O phase of the switch. With no hook set it costs one short
+        // lock and no allocation.
+        self.run_push_hook();
         Ok((base, base_len, old, digest))
     }
 

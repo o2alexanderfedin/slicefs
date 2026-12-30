@@ -8,3 +8,15 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out;
 error: test failed, to rerun pass `-p slicefs-cli --test stress_harness`
 RESULT M42: red
 tree under crates/ clean after restore: True
+
+## M38: the seam call in overlay_base removed (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test step_fallback -- --exact real_fsync_inside_a_switch_gives_one_counted_drop (exit 101)
+test real_fsync_inside_a_switch_gives_one_counted_drop ... FAILED
+thread 'real_fsync_inside_a_switch_gives_one_counted_drop' (142409536) panicked at crates/slicefs-cli/tests/step_fallback.rs:1323:5:
+assertion `left == right` failed: the hook ran a real fsync inside the I/O phase, and it succeeded
+  left: None
+ right: Some(Ok(()))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.37s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M38: red
+tree under crates/ clean after restore: True
