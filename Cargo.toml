@@ -72,3 +72,13 @@ opt-level = 3
 # READs with pools off). Debug assertions stay on.
 [profile.dev.package.pools]
 opt-level = 3
+
+# Debug info of test builds (CI job folders held 57 GB, most of it the full
+# debug info in the test binaries). The workspace crates keep line
+# tables, so panics and backtraces still show file:line; the dependencies get
+# no debug info. For full debug info in one run, add
+#   --config 'profile.test.debug=true' --config 'profile.dev.package."*".debug=true'
+[profile.dev.package."*"]
+debug = false
+[profile.test]
+debug = "line-tables-only"
