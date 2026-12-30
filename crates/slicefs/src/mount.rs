@@ -971,6 +971,34 @@ pub fn store_options(opts: &MountOptions) -> Vec<StoreValue> {
     ]
 }
 
+/// `store_options` with the step policy that the `App` really runs (WR-02 of
+/// the Phase 72 review): a store process whose policy was injected
+/// (`AppBuilder::step_policy`) runs that policy, not the key, so a join that
+/// gives `--step-fallback` cannot get the value it gives; a joining `App`
+/// with an injected policy cannot get it from the store process either.
+/// Both use this list.
+///
+/// The policy that runs is compared with the policy of the key by its debug
+/// text (`StepPolicy` requires `Debug`; `Off` and `After(k)` derive it): an
+/// injected policy that is the same rule as the key (for example `After(3)`
+/// with the default key) keeps the value of the key.
+pub(crate) fn store_values<A: crate::app::HostPlaces>(app: &A, opts: &MountOptions) -> Vec<StoreValue> {
+    let mut values = store_options(opts);
+    let runs = app.step_policy();
+    let key = crate::step_policy::policy_of(step_fallback(&opts.config));
+    if format!("{runs:?}") != format!("{key:?}")
+        && let Some(v) = values.iter_mut().find(|v| v.name == "--step-fallback")
+    {
+        v.value = format!("{INJECTED_STEP_POLICY} ({runs:?})");
+        v.given = true;
+    }
+    values
+}
+
+/// The value of `--step-fallback` in [`store_values`] when the `App` runs an
+/// injected step policy. No value of the flag can be this text.
+pub(crate) const INJECTED_STEP_POLICY: &str = "an injected policy";
+
 /// The wire form of `values` (each value, or only the given ones).
 fn wire(values: Vec<StoreValue>, given_only: bool) -> Vec<crate::ctl::StoreOption> {
     values.into_iter().filter(|v| v.given || !given_only).map(|v| crate::ctl::StoreOption { name: v.name.to_owned(), value: v.value }).collect()
@@ -1976,7 +2004,7 @@ pub fn run_mount<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), B
         #[cfg(target_os = "macos")]
         appear_within: Some(APPEAR_WITHIN),
         serve: serve_step,
-        own: wire(store_options(opts), false),
+        own: wire(store_values(app, opts), false),
     });
     #[cfg(target_os = "macos")]
     let first = start_first(app, store_path, args, Some(&selected_backend), joiner, &print_sink())?;
@@ -2614,7 +2642,7 @@ fn run_joined<A: MountServices>(app: &A, opts: &MountOptions) -> Result<(), Box<
     // path has no App clock: the clock of the process, from the signal on;
     // the same `time_left` as the stop of the store process.
     let limit = unmount_limit(&opts.config);
-    let joined = crate::ctl::join(app, &opts.store, &mountpoint, root, wire(store_options(opts), true), move |_, lines| {
+    let joined = crate::ctl::join(app, &opts.store, &mountpoint, root, wire(store_values(app, opts), true), move |_, lines| {
         print_lines(lines);
         let on_stop = move |sig| {
             let clock = storage_engine::SystemClock::default();
@@ -3419,6 +3447,42 @@ mod tests {
         assert_eq!(option(off), Some(("off".to_owned(), true)));
         let five = crate::Config::builder().write_step_fallback(After(5)).build().unwrap();
         assert_eq!(option(five), Some(("5".to_owned(), true)));
+    }
+
+    /// WR-02 of the Phase 72 review: the store-wide `--step-fallback` is the
+    /// policy that the `App` runs. A store process with an injected policy
+    /// shows it as such, so a join that gives any value is refused (it would
+    /// get the injected policy, not its value), and a join that gives none
+    /// is let in. A joining `App` with an injected policy gives that, so a
+    /// store process that runs the key refuses it. With no injected policy
+    /// the value is the key, as before.
+    #[test]
+    fn wr02_the_store_wide_step_fallback_is_the_policy_that_the_app_runs() {
+        use crate::step_policy::Off;
+        let store = Path::new("/the/store");
+        let opts = MountOptions::default();
+        let plain = crate::App::builder(crate::Config::default()).build().unwrap();
+        let injected = crate::App::builder(crate::Config::default()).step_policy(Arc::new(Off)).build().unwrap();
+        let value = |app: &crate::App| store_values(app, &opts).into_iter().find(|v| v.name == "--step-fallback").map(|v| (v.value, v.given));
+        let opt = |v: &str| crate::ctl::StoreOption { name: "--step-fallback".to_owned(), value: v.to_owned() };
+        let (own_plain, own_injected) = (wire(store_values(&plain, &opts), false), wire(store_values(&injected, &opts), false));
+        let given_injected = wire(store_values(&injected, &opts), true);
+        let seen = (
+            value(&plain),
+            value(&injected),
+            crate::store_host::check_store_options(store, &own_injected, &[opt("off")]).is_err(),
+            crate::store_host::check_store_options(store, &own_injected, &[opt("3")]).is_err(),
+            crate::store_host::check_store_options(store, &own_injected, &[]).is_ok(),
+            crate::store_host::check_store_options(store, &own_plain, &given_injected).is_err(),
+        );
+        eprintln!("wr02: {seen:?}");
+        assert_eq!(seen.0, Some(("3".to_owned(), false)), "no injected policy: the key (default 3)");
+        assert_eq!(seen.1, Some((format!("{INJECTED_STEP_POLICY} (Off)"), true)), "an injected policy shows as such, and counts as given");
+        let same = crate::App::builder(crate::Config::default()).step_policy(Arc::new(crate::step_policy::After(3))).build().unwrap();
+        assert_eq!(value(&same), Some(("3".to_owned(), false)), "an injected policy that is the rule of the key keeps the key");
+        assert!(seen.2 && seen.3, "a join that gives a value is refused by a store process with an injected policy");
+        assert!(seen.4, "a join that gives no value is let in");
+        assert!(seen.5, "a joining App with an injected policy is refused by a store process that runs the key");
     }
 
     /// STALL-02: the stall limit is 60 s by default, else `mount.stall_limit`.
