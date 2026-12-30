@@ -3646,12 +3646,12 @@ impl SliceFsFilesystem {
             let Some(v) = pending.get(&o).cloned() else { return Ok(()) };
             if decision == StepDecision::Locked {
                 // The fallback (#655, D-01): the step runs with the cell
-                // locked and cannot be dropped. No token is in flight unless
-                // another writer started a step while the cell was unlocked.
-                if g.stepping.is_some() {
-                    g.wait_step()?;
-                    continue;
-                }
+                // locked and cannot be dropped. No token is in flight: the
+                // caller published its step with the cell held, and each
+                // unlocked step of this loop holds the token while the cell
+                // is unlocked and clears it before the cell is locked again,
+                // so no other step can start meanwhile (WR-04).
+                debug_assert!(g.stepping.is_none(), "a locked drain step runs with no step in flight");
                 tries.fell_back();
                 let r = self.stream_step_fallback(g, o, &v, Some(o));
                 locked_step_done(r, &mut g.notes, "drain")?;
@@ -4581,11 +4581,9 @@ impl SliceFsFilesystem {
                 if decision == StepDecision::Locked {
                     // The fallback (#655, D-01): the step runs with the cell
                     // locked and cannot be dropped. A stream writer waited
-                    // for the token at the top of this turn.
-                    if g.stepping.is_some() {
-                        g.wait_step()?;
-                        continue;
-                    }
+                    // for the token at the top of this turn, and a locked
+                    // turn does not unlock the cell before here (WR-04).
+                    debug_assert!(g.stepping.is_none(), "a locked gap step runs with no step in flight");
                     tries.fell_back();
                     let r = self.stream_step_fallback(&mut g, zeros_to, bytes, key);
                     if let Err(e) = locked_step_done(r, &mut g.notes, "gap") {
@@ -4612,11 +4610,10 @@ impl SliceFsFilesystem {
                     // The policy asks for the fallback (#655, D-01): this
                     // step runs with the cell locked, takes no token and
                     // cannot be dropped. A stream writer waited for the
-                    // token at the top of this turn, so none is in flight.
-                    if g.stepping.is_some() {
-                        g.wait_step()?;
-                        continue;
-                    }
+                    // token at the top of this turn, so none is in flight
+                    // (a locked turn does not unlock the cell before here,
+                    // WR-04).
+                    debug_assert!(g.stepping.is_none(), "a locked in-order step runs with no step in flight");
                     tries.fell_back();
                     let r = self.stream_step_fallback(&mut g, next, data, None);
                     locked_step_done(r, &mut g.notes, "stream")?;
@@ -4654,11 +4651,9 @@ impl SliceFsFilesystem {
             if decision == StepDecision::Locked {
                 // The policy asks for the fallback (#655, D-01): the switch
                 // runs with the cell locked and cannot be dropped. A stream
-                // writer waited for the token at the top of this turn.
-                if g.stepping.is_some() {
-                    g.wait_step()?;
-                    continue;
-                }
+                // writer waited for the token at the top of this turn (a
+                // locked turn does not unlock the cell before here, WR-04).
+                debug_assert!(g.stepping.is_none(), "a locked switch runs with no step in flight");
                 tries.fell_back();
                 let r = self.to_overlay_fallback(&mut g);
                 locked_step_done(r, &mut g.notes, "switch")?;
