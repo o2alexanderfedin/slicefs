@@ -1,0 +1,35 @@
+# ===== wait for /tmp/slicefs-linux-run.lock from 2026-12-30T12:39:41Z
+# lock taken 2026-12-30T13:50:19Z after 4238 s; host load averages: 108.23 88.96 76.69
+# HEAD 2133ca654fc76467e3561fc13baab4975684e058
+# docker ps: alexs-mac-pro-mac-runner-smoke-1798637935 alexs-mac-pro-mac-runner-smoke-1798637894 alexs-mac-pro-mac-runner-smoke-1798629653 actions-dispatcher-probe alexs-mac-pro-slicefs 
+# touched 393 files under crates/; git status --short: []
+# ===== run.sh cli-test mount_roots_tests --format pretty (the target that aborted in turn 1) =====
+test a_tag_mount_refuses_another_hash ... ok
+test a_second_mount_beside_a_tag_mount_is_refused ... ok
+test root_list_shows_the_writer ... ok
+test root_selector_errors_write_nothing ... ok
+test a_tag_mount_reads_and_refuses_writes ... ok
+test stop_without_shutdown_leaves_the_write_log ... ok
+test a_tag_mount_leaves_the_host_branch_alone ... ok
+test a_pin_mount_reads_the_pinned_commit has been running for over 60 seconds
+test a_reader_mount_renews_its_hold has been running for over 60 seconds
+test gc_scrub_and_stats_run_beside_a_mount has been running for over 60 seconds
+test mounts_the_named_branch has been running for over 60 seconds
+test mounts_the_named_branch ... ok
+test a_pin_mount_reads_the_pinned_commit ... ok
+test a_reader_mount_renews_its_hold ... ok
+test gc_scrub_and_stats_run_beside_a_mount ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 102.79s
+# END mount_roots_tests 2026-12-30T14:04:19Z exit=0; host load averages: 207.97 150.82 115.06
+# ===== coverage again: scripts/safety/coverage.sh =====
+     Summary [ 340.996s] 3669 tests run: 3669 passed (15 slow), 33 skipped
+COVERAGE tests workspace=95.61 chunk-store=95.21 metadata=96.23 object-core=95.77 pools=99.21 prolly=97.69 slicefs=94.89 slicefs-cli=94.47 slicefs-traits=100.00 storage=97.88 storage-cli=90.27 storage-engine=96.46 storage-s3=91.77 fuse_callbacks=83.79
+COVERAGE floor=95.00 result=ok
+COVERAGE merged workspace=95.62 fuse_callbacks=83.88
+# END coverage 2026-12-30T14:20:46Z exit=0; host load averages: 93.45 79.72 105.66
+# ===== run.sh all again =====
+RESULT multi-mount: FAIL
+# test result lines ok: 222
+# END run.sh all 2026-12-30T15:10:59Z exit=1; host load averages: 144.94 141.22 113.32
+# turn 2 note: run.sh all: all 222 cargo test results ok (0 failed); mt-linux, dedup-probe, roots-smoke passed; multi-mount FAIL at limit-stop-time (19624 ms, want 2000-10000) and signal-to-joined-client (status 143, want 0) at host load ~145; the steps after multi-mount did not run (run.sh all stops at the first failed script).
+# ===== turn 3: wait for /tmp/slicefs-linux-run.lock from 2026-12-30T15:11:39Z

@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 71
 current_phase_name: "Release, replay and commit on a busy store (#422)"
 status: planning
-stopped_at: Completed 72-08-PLAN.md
-last_updated: "2026-12-30T08:10:00.000Z"
+stopped_at: Completed 72-09-PLAN.md
+last_updated: "2026-12-30T14:21:36.530Z"
 last_activity: 2026-12-26
 last_activity_desc: Phase 70 complete, transitioned to Phase 71
-state_head: 1af7cbfd
+state_head: 2133ca654fc76467e3561fc13baab4975684e058
 progress:
   total_phases: 7
   completed_phases: 1
-  total_plans: 30
-  completed_plans: 30
+  total_plans: 31
+  completed_plans: 31
   percent: 14
 ---
 
@@ -165,6 +165,7 @@ Last activity: 2026-12-30 — 71-18: the give-up state of a store (engine), OwnS
 | Phase 72 P05 | 3h | 3 tasks | 5 files |
 | Phase 72 P06 | 1h15 | 3 tasks | 9 files |
 | Phase 72 P07 | 4h | 3 tasks | 5 files |
+| Phase 72 P09 | about 9 h | 10 tasks | 13 files |
 
 ## Accumulated Context
 
@@ -372,6 +373,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 72]: 72-05: the post-apply loop has no count of its own; only the off policy gives up. Tries::in_a_row removed.
 - [Phase 72]: 72-06: live.steps_dropped and live.step_fallbacks are flat keys of live (busy_sources keeps seven keys); rows Steps dropped and Step fallbacks; the steps: line and the S7 line end with the counters
 - [Phase 72]: 72-07: the push hook is the seam of the real-fsync tests (overlay_base and the empty manifest of a truncate to 0); the one-file stress case uses drop_every 1 with a 1 KiB dirty limit
+- [Phase 72]: 72-09: a read error of the committed state is an errno at every write-path reader; only NotFound is no content (CR-01)
+- [Phase 72]: 72-09: with_inode_locked waits for a cell with no stripe held (try under the stripe, wait, retake); reclaim_inode left for #900
 
 ### Pending Todos
 
@@ -466,8 +469,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-30T03:25:31.684Z
-Stopped at: Completed 72-07-PLAN.md
+Last session: 2026-12-30T14:21:34.963Z
+Stopped at: Completed 72-09-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
