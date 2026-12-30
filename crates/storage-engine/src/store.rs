@@ -673,24 +673,44 @@ impl Store {
         }
     }
 
-    /// A wait on this store gave up busy at its stall limit: the progress
-    /// count `progress` did not change for that whole limit (plan 71-18).
-    /// Until the count changes, a later wait for an upload of this store
-    /// that starts with this count ends busy at once (see
-    /// [`Store::in_give_up_at`]). The mark is in the own part of
-    /// [`Store::stop`], which the clones of this `Store` share.
+    /// The activity count of this store (plan 71-18): the pack writes that
+    /// returned plus the ends of uploads that the engine counted
+    /// (`progress`). Both only go up, so the sum changes at each of them. A
+    /// write that returned is progress before its end is counted (the gap
+    /// of #851): the upload thread notes it at once. The waits of the engine
+    /// for uploads observe this count, and a give-up records it.
     #[doc(hidden)]
-    pub fn note_give_up(&self, progress: u64) {
-        self.stop.gave_up().note(self.progress_id(), progress);
+    pub fn activity(&self) -> u64 {
+        // The writes first: a write is noted before its end is counted, so
+        // this order never sees a counted end whose write is not seen.
+        let writes = self.stop.writes_ended();
+        writes.wrapping_add(self.progress.load(std::sync::atomic::Ordering::Acquire))
     }
 
-    /// True when a wait that read the progress count `seen` starts in the
+    /// A pack write of this store returned (ok or error): the upload thread
+    /// notes it right after the write, before it counts the end.
+    pub(crate) fn note_write_ended(&self) {
+        self.stop.note_write_ended();
+    }
+
+    /// A wait on this store gave up busy at its stall limit: the activity
+    /// count `seen` ([`Store::activity`]) did not change for that whole
+    /// limit (plan 71-18). Until the count changes, a later wait for an
+    /// upload of this store that starts with this count ends busy at once
+    /// (see [`Store::in_give_up_at`]). The mark is in the own part of
+    /// [`Store::stop`], which the clones of this `Store` share.
+    #[doc(hidden)]
+    pub fn note_give_up(&self, seen: u64) {
+        self.stop.gave_up().note(self.progress_id(), seen);
+    }
+
+    /// True when a wait that read the activity count `seen` starts in the
     /// state of an earlier give-up (plan 71-18): a wait gave up at the count
     /// `seen`, and the count is still `seen` after the read of the mark. The
     /// caller read `seen` before this call (a snapshot with its clock).
     #[doc(hidden)]
     pub fn in_give_up_at(&self, seen: u64) -> bool {
-        self.stop.gave_up().holds(self.progress_id(), seen) && self.progress.load(std::sync::atomic::Ordering::Acquire) == seen
+        self.stop.gave_up().holds(self.progress_id(), seen) && self.activity() == seen
     }
 
     /// The identity of the progress counter of this store: the address of

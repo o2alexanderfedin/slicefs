@@ -2402,9 +2402,11 @@ impl Writer {
     /// 2. The lease is lost (`Core::lost`): the put gives `LeaseLost`.
     /// 3. The front closes (`Core::closing`, see [`Writer::set_closing`]):
     ///    the put gives `Stopped`.
-    /// 4. The stall: `Store::progress` did not change for
-    ///    [`Tuning::slot_stall`]. The put gives `Busy(slot_stall)`. An upload
-    ///    of any writer of the store is progress. The stop flag is not read
+    /// 4. The stall: the activity count ([`Store::activity`]: the pack
+    ///    writes that returned and the counted upload ends) did not change
+    ///    for [`Tuning::slot_stall`]. The put gives `Busy(slot_stall)`. An
+    ///    upload of any writer of the store is progress, from the return of
+    ///    its write (the gap of #851, plan 71-18). The stop flag is not read
     ///    (D-04): this wait waits for uploads that end by themselves, as
     ///    `flush` does. The stall exit records the give-up
     ///    ([`Store::note_give_up`]). A wait whose first turn finds the count
@@ -2485,8 +2487,9 @@ impl Writer {
     ///    (`None`: no pack is taken, see the failed upload thread in
     ///    `flush`).
     /// 2. The lease is lost (`Core::lost`): the flush gives `LeaseLost`.
-    /// 3. The stall: `Store::progress` did not change for
-    ///    [`Tuning::slot_stall`] from the first turn of the call. The flush
+    /// 3. The stall: the activity count ([`Store::activity`]) did not
+    ///    change for [`Tuning::slot_stall`] from the first turn of the call.
+    ///    The flush
     ///    gives `Busy(slot_stall)` and adds 1 to `busy.slot_wait`. An upload
     ///    end of any writer of the store is progress. As in
     ///    [`Writer::slot_turn`], the exit records the give-up, and a first
@@ -2525,10 +2528,11 @@ impl Writer {
         Ok(())
     }
 
-    /// The progress count of the store and the time of its clock as one
-    /// snapshot (#853), for a turn of an upload wait.
+    /// The activity count of the store ([`Store::activity`]: the writes
+    /// that returned and the counted upload ends) and the time of its clock
+    /// as one snapshot (#853), for a turn of an upload wait.
     fn progress_at(&self) -> (u64, Duration) {
-        crate::stall::progress_at(|| self.store.progress.load(Ordering::Acquire), &*self.store.clock)
+        crate::stall::progress_at(|| self.store.activity(), &*self.store.clock)
     }
 
     /// The stall of an upload wait at its first turn, from the snapshot
@@ -3643,6 +3647,9 @@ impl Core {
     fn upload(&self, job: Job, background: bool) -> Result<()> {
         let unwound = Unwound { core: self, seq: job.seq, background, counted: std::cell::Cell::new(false) };
         let done = self.write_pack(&job);
+        // The write returned: progress of the store, before the end is
+        // counted under the slot lock (the gap of #851, plan 71-18).
+        self.store.note_write_ended();
         #[cfg(feature = "conformance")]
         {
             let hook = lock(&self.after_write).clone();

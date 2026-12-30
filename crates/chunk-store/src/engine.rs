@@ -1043,17 +1043,25 @@ impl ChunkStore {
         self.store.progress.load(Ordering::Acquire)
     }
 
-    /// A wait of a caller gave up busy: the progress count `progress` did
-    /// not change for its whole stall limit (plan 71-18). A later wait for an
+    /// The activity count of the engine store of this front
+    /// (`storage_engine::Store::activity`, plan 71-18): the pack writes that
+    /// returned plus the counted upload ends. It takes no lock.
+    #[doc(hidden)]
+    pub fn activity(&self) -> u64 {
+        self.store.activity()
+    }
+
+    /// A wait of a caller gave up busy: the activity count `seen` did not
+    /// change for its whole stall limit (plan 71-18). A later wait for an
     /// upload of the store that starts with that count ends busy at once
     /// (see `storage_engine::Store::note_give_up`).
     #[doc(hidden)]
-    pub fn note_give_up(&self, progress: u64) {
-        self.store.note_give_up(progress);
+    pub fn note_give_up(&self, seen: u64) {
+        self.store.note_give_up(seen);
     }
 
-    /// True when a wait that read the progress count `seen`
-    /// ([`ChunkStore::progress`]) starts in the state of an earlier give-up
+    /// True when a wait that read the activity count `seen`
+    /// ([`ChunkStore::activity`]) starts in the state of an earlier give-up
     /// of this store (plan 71-18; `storage_engine::Store::in_give_up_at`).
     #[doc(hidden)]
     pub fn in_give_up_at(&self, seen: u64) -> bool {
@@ -1064,7 +1072,7 @@ impl ChunkStore {
     /// (plan 71-18): a new wait for an upload now ends busy at once.
     #[doc(hidden)]
     pub fn in_give_up(&self) -> bool {
-        self.in_give_up_at(self.progress())
+        self.in_give_up_at(self.activity())
     }
 
     /// The stop flag of the engine store of this front: for a store that an

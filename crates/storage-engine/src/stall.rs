@@ -173,12 +173,14 @@ impl GiveUpMark {
     }
 }
 
-/// The own part of a [`StopFlag`]: the stop of one store, and the give-up
-/// mark of that store.
+/// The own part of a [`StopFlag`]: the stop of one store, the give-up mark
+/// of that store, and the count of the pack writes of the store that
+/// returned (see `Store::activity`).
 #[derive(Debug, Default)]
 struct Own {
     stopped: AtomicBool,
     gave_up: GiveUpMark,
+    writes_ended: std::sync::atomic::AtomicU64,
 }
 
 /// The stop flag of a store: two levels behind one handle.
@@ -217,6 +219,17 @@ impl StopFlag {
     /// own part.
     pub(crate) fn gave_up(&self) -> &GiveUpMark {
         &self.own.gave_up
+    }
+
+    /// A pack write of the store returned (ok or error), before the engine
+    /// counts the end of its upload (plan 71-18).
+    pub(crate) fn note_write_ended(&self) {
+        self.own.writes_ended.fetch_add(1, Ordering::Release);
+    }
+
+    /// The pack writes of the store that returned so far.
+    pub(crate) fn writes_ended(&self) -> u64 {
+        self.own.writes_ended.load(Ordering::Acquire)
     }
 
     /// A handle with the same process part and a new own part.

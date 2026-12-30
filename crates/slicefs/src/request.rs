@@ -289,6 +289,9 @@ pub(crate) struct Patience {
     part: Option<(usize, u64)>,
     /// The progress count of the store that the last check saw.
     count: u64,
+    /// The activity count of the store (`ChunkStore::activity`, plan 71-18)
+    /// in the same snapshot as `count`: the key of a give-up.
+    activity: u64,
     /// +1 at each change of the key that a check saw.
     epoch: u64,
 }
@@ -329,7 +332,7 @@ impl Patience {
         // The count and the start of the stall as one snapshot (#853): a
         // change between the two reads is in the count, so the first check
         // does not take it for a change after the start.
-        let (count, now) = storage_engine::progress_at(|| content.progress(), &*clock);
+        let ((count, activity), now) = storage_engine::progress_at(|| (content.progress(), content.activity()), &*clock);
         if let Some(d) = &deadline
             && d.saw(count)
         {
@@ -338,9 +341,9 @@ impl Patience {
         }
         // The mark is read after the count, and the count again after it: a
         // give-up pairs only with a count that did not change (plan 71-18).
-        let given_up = in_give_up && content.in_give_up_at(count);
+        let given_up = in_give_up && content.in_give_up_at(activity);
         let stall = if given_up { Stall::given_up(0, now, limit) } else { Stall::new(0, now, limit) };
-        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), heed_stop, stall, limit, deadline, part: None, count, epoch: 0 }
+        Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), heed_stop, stall, limit, deadline, part: None, count, activity, epoch: 0 }
     }
 
     /// True when `(part, count)` is not the key of the last check. Each
@@ -370,7 +373,7 @@ impl Patience {
         if self.stopped() {
             return Verdict::Stopped;
         }
-        let ((part, count), now) = storage_engine::progress_at(|| (part(), self.content.progress()), &*self.clock);
+        let ((part, count, activity), now) = storage_engine::progress_at(|| (part(), self.content.progress(), self.content.activity()), &*self.clock);
         if self.differs(part, count) {
             self.epoch += 1;
             crate::pool::tick();
@@ -384,7 +387,7 @@ impl Patience {
                 d.extend(d.clock().now());
             }
         }
-        (self.part, self.count) = (Some(part), count);
+        (self.part, self.count, self.activity) = (Some(part), count, activity);
         let stalled = self.stall.observe(self.epoch, now);
         if self.deadline.as_ref().is_some_and(Deadline::passed) {
             Verdict::Deadline
@@ -416,21 +419,22 @@ impl Patience {
     /// comes before the time of the restart is in the count, so the next
     /// check does not take it for a change after the restart.
     pub(crate) fn restart(&mut self) {
-        let (count, now) = storage_engine::progress_at(|| self.content.progress(), &*self.clock);
-        self.count = count;
+        let ((count, activity), now) = storage_engine::progress_at(|| (self.content.progress(), self.content.activity()), &*self.clock);
+        (self.count, self.activity) = (count, activity);
         // A new period: the stall starts at `now`, whatever the last change.
         self.epoch += 1;
         self.stall.observe(self.epoch, now);
     }
 
-    /// Records a give-up of this wait in the store (plan 71-18): the count
-    /// that its last check saw did not change for the stall limit. For a
+    /// Records a give-up of this wait in the store (plan 71-18): the
+    /// activity count that its last check saw (the progress count of that
+    /// check did not change for the stall limit). For a
     /// busy retry whose tries met a busy store (so uploads were in flight
     /// and did not end): a later wait for an upload of the store that starts
     /// with this count ends at once. Not for the other waits of a request:
     /// their stall can come on a store with no upload in flight.
     pub(crate) fn note_give_up(&self) {
-        self.content.note_give_up(self.count);
+        self.content.note_give_up(self.activity);
     }
 
     /// The stall limit of the wait.

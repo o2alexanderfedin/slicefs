@@ -2396,3 +2396,48 @@ fn gu07_a_write_that_returned_after_a_give_up_ends_the_state_before_its_count() 
     r.a.test_after_write(None);
     r.reads_back(&[data], 0);
 }
+
+/// Plan 71-18: a write that returned is progress of the store for the
+/// stall of a wait too, before its end is counted (the gap of #851). P
+/// waits from 0 s. At 59 s one held upload of writer A ends its write and
+/// stops in the gap (a test hook). At 60 s P must not give up: the store
+/// made progress at 59 s. When the upload is counted, P stores its object.
+#[test]
+fn gu08_a_write_that_returned_before_the_stall_limit_is_progress_before_its_count() {
+    let _dog = watchdog("gu08_a_write_that_returned_before_the_stall_limit_is_progress_before_its_count", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let data = noise(130, OBJECT);
+    let p = r.put_a(&data);
+    r.wait_turn(&p, true);
+    let gap = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+    let hook_gap = Arc::clone(&gap);
+    r.a.test_after_write(Some(Arc::new(move || {
+        let (m, cv) = &*hook_gap;
+        let mut g = m.lock().unwrap();
+        g.0 += 1;
+        cv.notify_all();
+        // real time: watchdog: a write waits in the gap until the test lets it go; bounded so a failed test does not hang
+        let _ = cv.wait_timeout_while(g, EVENT, |g| !g.1).unwrap();
+    })));
+    r.manual.advance(LIMIT - STEP);
+    r.gate.release_one();
+    until(&|| "the released upload did not reach the gap".to_string(), || gap.0.lock().unwrap().0 >= 1);
+    r.manual.advance(STEP);
+    // P runs its turn at 60 s and must go on waiting.
+    let turns = r.spy.slices_of(p.id);
+    until(&|| "P ran no turn at the stall limit".to_string(), || r.spy.slices_of(p.id) > turns || p.now().is_some());
+    if let Some((got, at)) = p.now() {
+        panic!("P gave {got:?} at {at:?}: a write returned at 59 s, so the store made progress");
+    }
+    {
+        let (m, cv) = &*gap;
+        m.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+    let (got, at) = p.wait().expect("P did not end after the upload was counted");
+    let id = got.unwrap_or_else(|e| panic!("P gave {e:?} at {at:?} after the upload was counted"));
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.a.test_after_write(None);
+    r.reads_back(&[data], 0);
+}
