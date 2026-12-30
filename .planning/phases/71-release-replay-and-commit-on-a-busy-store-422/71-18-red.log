@@ -102,3 +102,7 @@ thread 'gu07_a_write_that_returned_after_a_give_up_ends_the_state_before_its_cou
 a put after the writes returned ended at once with Err(Busy(60s)) at 60s: the store made progress since the give-up
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 54 filtered out; finished in 0.01s
 
+
+## The gap of #851 in a busy retry (advisor finding; code of c59fac98 + this test): red
+test handlers::tests::a_write_that_returned_is_progress_for_a_busy_retry ... FAILED
+panicked: the retry gave up after 10s: a write returned at 9 s, so the store made progress then

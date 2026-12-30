@@ -688,8 +688,10 @@ impl Store {
     }
 
     /// A pack write of this store returned (ok or error): the upload thread
-    /// notes it right after the write, before it counts the end.
-    pub(crate) fn note_write_ended(&self) {
+    /// notes it right after the write, before it counts the end. Public for
+    /// the tests of the workspace (a write in the gap of #851).
+    #[doc(hidden)]
+    pub fn note_write_ended(&self) {
         self.stop.note_write_ended();
     }
 

@@ -1459,6 +1459,40 @@ mod tests {
         assert!(n > 1, "after progress the retry tries again ({n} attempts)");
     }
 
+    /// Plan 71-18 (the gap of #851): a pack write that returned is progress
+    /// of the store for a busy retry too, before the engine counts the end of
+    /// its upload. A write returns at 9 s (the count does not move): the retry
+    /// does not give up at the stall limit (10 s), and its give-up comes one
+    /// stall limit after that write.
+    #[test]
+    fn a_write_that_returned_is_progress_for_a_busy_retry() {
+        let limit = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        store.clock = manual.clone();
+        let engine = store.clone();
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        let fs = SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None);
+        fs.test_set_stall_limit(limit);
+        let clock = fs.clock();
+        let mut returned = false;
+        let r = manual.drive(DRIVE_STEP, 4 * limit, || {
+            retry_busy(&fs, "flush", || {
+                if !returned && clock.now() >= std::time::Duration::from_secs(9) {
+                    engine.note_write_ended();
+                    returned = true;
+                }
+                busy_eio()
+            }, is_eio)
+        });
+        let Retried::GaveUp { why, waited, .. } = r else { panic!("the retry did not give up: {r:?}") };
+        assert_eq!(why, GiveUp::Stalled);
+        assert!(returned, "the rig: no write returned");
+        assert!(waited >= std::time::Duration::from_secs(19), "the retry gave up after {waited:?}: a write returned at 9 s, so the store made progress then");
+    }
+
     /// The last pause is cut to the time left, so the give-up is at exactly
     /// the stall limit, not at the limit plus a pause.
     #[test]
