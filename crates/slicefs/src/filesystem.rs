@@ -5901,9 +5901,20 @@ impl SliceFsFilesystem {
                     // The fallback (#655, D-01): the node is made with the
                     // cell locked; no token, no drop.
                     tries.fell_back();
-                    self.meta.prepare_manifest(&[]).map_err(manifest_err)?
+                    let digest = self.meta.prepare_manifest(&[]).map_err(manifest_err)?;
+                    // A test seam, as in `overlay_base` (#655): with the cell
+                    // held, a hook must not lock this file.
+                    self.run_push_hook();
+                    digest
                 } else {
-                    g.run_step(|| self.meta.prepare_manifest(&[]).map_err(manifest_err))?
+                    g.run_step(|| -> Result<_, i32> {
+                        let digest = self.meta.prepare_manifest(&[]).map_err(manifest_err)?;
+                        // A test seam (#655): a test runs a real `fsync` of
+                        // this file here, in the I/O phase of the step. With
+                        // no hook set it costs one short lock.
+                        self.run_push_hook();
+                        Ok(digest)
+                    })?
                 };
                 if g.retired {
                     return Ok(false);

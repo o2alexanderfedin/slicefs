@@ -158,23 +158,35 @@ pub(crate) fn rig() -> Rig {
 
 /// `rig` with the step policy `policy` (a test fake), or the default.
 pub(crate) fn rig_with(policy: Option<Arc<dyn crate::step_policy::StepPolicy>>) -> Rig {
-    rig_on_with(|manual, _| manual, policy)
+    rig_tuned(policy, storage_engine::Tuning::default())
+}
+
+/// `rig_with` and the store tuning `tuning` (for example `pack_objects: 1`,
+/// so each object that is put is written to the packs at once).
+pub(crate) fn rig_tuned(policy: Option<Arc<dyn crate::step_policy::StepPolicy>>, tuning: storage_engine::Tuning) -> Rig {
+    rig_on_with(|manual, _| manual, policy, tuning)
 }
 
 /// [`rig`] whose store has the clock that `clock` makes from the manual
 /// clock of the rig and the progress count of the store (a clock of a
 /// test that wraps the manual clock).
 fn rig_on(clock: impl FnOnce(Arc<ManualClock>, &Arc<AtomicU64>) -> Arc<dyn Clock>) -> Rig {
-    rig_on_with(clock, None)
+    rig_on_with(clock, None, storage_engine::Tuning::default())
 }
 
-/// [`rig_on`] with the step policy `policy` (a test fake), or the default.
-fn rig_on_with(clock: impl FnOnce(Arc<ManualClock>, &Arc<AtomicU64>) -> Arc<dyn Clock>, policy: Option<Arc<dyn crate::step_policy::StepPolicy>>) -> Rig {
+/// [`rig_on`] with the step policy `policy` (a test fake), or the default,
+/// and the store tuning `tuning`.
+fn rig_on_with(
+    clock: impl FnOnce(Arc<ManualClock>, &Arc<AtomicU64>) -> Arc<dyn Clock>,
+    policy: Option<Arc<dyn crate::step_policy::StepPolicy>>,
+    tuning: storage_engine::Tuning,
+) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
     let mem = Arc::new(storage::mem_shared::MemShared::new());
     let mut store = storage_engine::Store::new(mem.clone(), mem.clone(), dir.path().join("scratch"));
     store.clock = clock(Arc::clone(&manual), &store.progress);
+    store.t = tuning;
     let progress = Arc::clone(&store.progress);
     let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
     let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
@@ -6927,4 +6939,75 @@ fn step_fallback_spike_a_a_locked_step_with_no_store_progress_ends_at_the_stall_
     assert!(after.step_fallbacks > before.step_fallbacks, "no locked fallback step was counted");
     assert_eq!(released, Ok(()), "the release of file A");
     assert!(committed, "the unmount commits");
+}
+
+/// STEP-01, SC1 (#655, D-09): a REAL store error keeps its errno through a
+/// locked step. The store writes each object to its packs at once
+/// (`pack_objects: 1`), so `fail_writes` and `fail_reads` reach the step.
+/// Three shapes, each first as a control under the default policy (the error
+/// reaches the write as `EIO` with an unlocked step) and then under
+/// `AlwaysLocked`: an in-order write (the locked stream step stores a chunk),
+/// a random write on a stream (the locked switch stores the base), and a
+/// random write on a file with committed content and a fresh stream (the locked
+/// switch reads the committed size). Each gives `EIO`, drops no step, moves
+/// no counter of a busy source, and changes nothing in the file; after the
+/// store recovers, the same write gives `Ok` and the content of the model.
+#[test]
+fn step_fallback_locked_steps_keep_the_errno_of_a_store_error() {
+    #[derive(Clone, Copy, Debug)]
+    enum Shape {
+        InOrder,
+        Switch,
+        CommittedSwitch,
+    }
+    let tuning = storage_engine::Tuning { pack_objects: 1, ..storage_engine::Tuning::default() };
+    for locked in [false, true] {
+        for shape in [Shape::InOrder, Shape::Switch, Shape::CommittedSwitch] {
+            let what = format!("{shape:?}, locked={locked}");
+            let policy: Option<Arc<dyn crate::step_policy::StepPolicy>> = locked.then(|| Arc::new(AlwaysLocked) as _);
+            let rig = rig_tuned(policy, tuning.clone());
+            let fs = Arc::clone(&rig.fs);
+            let (ino, mut fh) = fs.test_create(1, "e", 0o644, 0, 0, 0).unwrap();
+            let first = seeded(1, CHUNK);
+            assert_eq!(fs.test_write(fh, 0, &first), Ok(CHUNK as u32), "{what}: the first write");
+            if matches!(shape, Shape::CommittedSwitch) {
+                fs.test_release(ino, fh).unwrap();
+                fh = fs.test_open(ino, libc::O_RDWR).unwrap().0;
+            }
+            let (offset, data) = match shape {
+                Shape::InOrder => (CHUNK as u64, seeded(2, CHUNK)),
+                Shape::Switch | Shape::CommittedSwitch => (0, seeded(2, 4096)),
+            };
+            let mut model = first.clone();
+            let before = rig.counters();
+            match shape {
+                Shape::CommittedSwitch => rig.mem.fail_reads(true),
+                _ => rig.mem.fail_writes(true),
+            }
+            let failed = fs.test_write(fh, offset, &data);
+            rig.mem.fail_reads(false);
+            rig.mem.fail_writes(false);
+            let after = rig.counters();
+            assert_eq!(failed, Err(libc::EIO), "{what}: the store error keeps its errno");
+            assert_eq!(
+                (after.steps_dropped, after.step_tries, after.slot_wait, after.step_wait),
+                (before.steps_dropped, before.step_tries, before.slot_wait, before.step_wait),
+                "{what}: no dropped step, no give-up, no busy source moved"
+            );
+            if locked {
+                assert!(after.step_fallbacks > before.step_fallbacks, "{what}: the locked step ran");
+            }
+            assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "{what}: the failed write changed nothing");
+            // The store is back: the same write works, and the content is right.
+            assert_eq!(fs.test_write(fh, offset, &data), Ok(data.len() as u32), "{what}: the write after the recovery");
+            let end = offset as usize + data.len();
+            if model.len() < end {
+                model.resize(end, 0);
+            }
+            model[offset as usize..end].copy_from_slice(&data);
+            assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "{what}: content with the handle open");
+            fs.test_release(ino, fh).unwrap();
+            assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "{what}: content after the release");
+        }
+    }
 }

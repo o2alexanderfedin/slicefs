@@ -25,3 +25,18 @@ thread 'real_fsync_inside_a_switch_with_off_gives_no_eio' (142352201) panicked a
   left: None
  right: Some(Ok(()))
 test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 50 filtered out; finished in 0.87s
+
+# Task 2: real fsync inside a truncate to 0
+# HEAD 7254d60095c24a56fb5b0ef68c36ff4a9f1df051
+# break: no seam in the empty manifest step
+# run: cargo test -p slicefs-cli --test step_fallback real_fsync_inside_a_truncate
+test real_fsync_inside_a_truncate_to_zero_gives_one_counted_drop ... FAILED
+test real_fsync_inside_a_truncate_to_zero_with_after_1_falls_back ... FAILED
+thread 'real_fsync_inside_a_truncate_to_zero_gives_one_counted_drop' (142417854) panicked at crates/slicefs-cli/tests/step_fallback.rs:1323:5:
+  left: None
+ right: Some(Ok(()))
+thread 'real_fsync_inside_a_truncate_to_zero_with_after_1_falls_back' (142417855) panicked at crates/slicefs-cli/tests/step_fallback.rs:1323:5:
+  left: None
+ right: Some(Ok(()))
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 53 filtered out; finished in 0.57s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`

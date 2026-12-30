@@ -1363,3 +1363,91 @@ fn real_fsync_inside_a_switch_with_after_1_falls_back() {
 fn real_fsync_inside_a_switch_with_off_gives_no_eio() {
     check_real(real_fsync_switch(Some(Arc::new(Off))), 1, 0);
 }
+
+/// A dirty stream file (16 KiB, no committed root), a second handle, then a
+/// truncate to 0 with a real fsync inside the I/O phase of its empty-manifest
+/// step. The fsync installs a snapshot (`last_committed_root` moves), so the
+/// step is dropped once; the retry sees a clean stream and publishes.
+fn real_fsync_truncate(policy: Option<Arc<dyn StepPolicy>>) -> Real {
+    let (mut fs, dir) = fresh_fs();
+    if let Some(p) = policy {
+        fs.set_step_policy(p);
+    }
+    let fs = Arc::new(fs);
+    let (ino, fh, mut model) = stream_file(&fs);
+    let (other, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+    let seen = fsync_once(&fs, ino, other);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    let result = fs.test_setattr_size(ino, Some(fh), 0);
+    let after = counters.snapshot();
+    fs.test_set_push_hook(None);
+    if result.is_ok() {
+        model.clear();
+    }
+    fs.test_release(ino, other).unwrap();
+    let fsync = *seen.lock().unwrap();
+    Real { fs, _dir: dir, ino, fh, model, result, fsync, before, after }
+}
+
+/// A real fsync of the same file inside the I/O phase of the empty-manifest
+/// step of a truncate to 0 drops that step once; the truncate succeeds and the
+/// file is empty. As for the switch, the errno part is a declared control
+/// (green on the old code); the observable is the count, red until the second
+/// test seam (after `prepare_manifest(&[])` in `setattr_size_open`) exists.
+#[test]
+fn real_fsync_inside_a_truncate_to_zero_gives_one_counted_drop() {
+    check_real(real_fsync_truncate(None), 1, 0);
+}
+
+/// The same with `After(1)`: the retry of the empty-manifest step runs locked,
+/// one fallback.
+#[test]
+fn real_fsync_inside_a_truncate_to_zero_with_after_1_falls_back() {
+    check_real(real_fsync_truncate(Some(Arc::new(After(1)))), 1, 1);
+}
+
+// ---- a real step error keeps its errno through a locked step (Plan 72-07) ----------
+
+/// STEP-01, SC1 (D-09): a failed cap step (`test_fail_steps`) gives EIO
+/// through the locked twin of the cap step with the cell held. The failed write
+/// changes nothing, drops no step, gives up no call and moves no counter of a
+/// busy source. After the failure the SAME write works (the cell lock was given
+/// back and the state is whole) and the content is the model. The store
+/// errors of the stream step and the switch are in `patient_wait_tests.rs`
+/// (`step_fallback_locked_steps_keep_the_errno_of_a_store_error`).
+#[test]
+fn policy_always_locked_cap_step_store_error_gives_eio() {
+    let (mut fs, _dir) = fresh_fs();
+    fs.set_step_policy(Arc::new(AlwaysLocked));
+    let (ino, fh) = fs.test_create(1, "f", 0o644, 0, 0, 0).unwrap();
+    let mut model = seeded(1, MIB);
+    fs.test_write(fh, 0, &model).unwrap();
+    fs.test_release(ino, fh).unwrap();
+    fs.test_set_dirty_limit(CAP_LIMIT);
+    let (fh, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+    let a = seeded(2, 8 * MIB - 64 * KIB);
+    fs.test_write(fh, 0, &a).unwrap();
+    put(&mut model, 0, &a);
+    let b = seeded(3, 10 * MIB);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    fs.test_fail_steps(1);
+    let failed = fs.test_write(fh, 16 * MIB as u64, &b);
+    fs.test_fail_steps(0);
+    let after = counters.snapshot();
+    assert_eq!(failed, Err(libc::EIO), "the failed locked cap step gives EIO");
+    assert_eq!(
+        (after.steps_dropped, after.step_tries, after.slot_wait, after.step_wait),
+        (before.steps_dropped, before.step_tries, before.slot_wait, before.step_wait),
+        "no dropped step, no give-up, no busy source moved"
+    );
+    assert!(after.step_fallbacks > before.step_fallbacks, "the locked cap step ran");
+    assert!(fs.test_read(ino, 0, 32 << 20).unwrap() == model, "the failed write changed nothing");
+    // The same write now: no partial state is left, and the cell is free.
+    assert_eq!(fs.test_write(fh, 16 * MIB as u64, &b), Ok(b.len() as u32), "the write after the failure");
+    put(&mut model, 16 * MIB, &b);
+    assert!(fs.test_read(ino, 0, 32 << 20).unwrap() == model, "content with the handle open");
+    fs.test_release(ino, fh).unwrap();
+    assert!(fs.test_read(ino, 0, 32 << 20).unwrap() == model, "content after the release");
+}
