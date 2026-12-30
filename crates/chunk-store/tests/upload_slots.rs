@@ -943,3 +943,48 @@ fn close_gives_busy_at_the_stall_and_leaves_the_front_usable() {
         assert_eq!(&reader.read(&storage_engine::object_id(d)).unwrap(), d);
     }
 }
+
+/// Plan 71-18, the embedder case: a program puts, the put gives the busy
+/// error at the stall limit (no upload of the store ended), and the program
+/// then calls `close()`. The close ends with the busy error at once, with no
+/// move of the clock: the store made no progress since the give-up, so a
+/// second stall limit would only wait. Before, the flush of the close waited
+/// a whole second stall limit. After the holds end, the front is usable and
+/// a second close gives Ok.
+#[test]
+fn a_close_after_a_busy_put_with_no_progress_ends_at_once() {
+    let _dog = watchdog("a_close_after_a_busy_put_with_no_progress_ends_at_once", DOG);
+    let mut r = Fronts::case1();
+    r.fill_a();
+    let p = r.put_a(&noise(16, OBJECT));
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - Duration::from_secs(1));
+    assert!(p.now().is_none(), "the put ended before the stall limit");
+    r.manual.advance(Duration::from_secs(1));
+    let (got, at) = p.wait().expect("the put did not end at the stall limit");
+    assert!(got.as_ref().is_err_and(|e| chunk_store::is_store_busy(e)), "the put gave {got:?}");
+    assert_eq!(at, start + LIMIT);
+    let c = r.call_a("close", |a| a.close());
+    let t = Instant::now();
+    let (got, at) = loop {
+        if let Some(got) = c.now() {
+            break got;
+        }
+        assert!(!r.spy.has_sliced(c.id), "close() after a busy put waits on the clock: it does not end at once");
+        // real time: event-wait: the bound of the result of the close on its own thread
+        assert!(t.elapsed() < EVENT, "close() gave no result");
+        std::thread::yield_now();
+    };
+    let e = got.expect_err("close() gave Ok with no upload end");
+    assert!(chunk_store::is_store_busy(&e), "{e}");
+    assert_eq!(at, start + LIMIT, "close() ended at {at:?}, not at once");
+    r.gate.open();
+    for f in r.fillers_done() {
+        f.unwrap();
+    }
+    r.a.close().unwrap();
+    let reader = ChunkStore::new(r.s.clone(), Options { read_only: true, ..Options::default() }).unwrap();
+    for d in &r.filled {
+        assert_eq!(&reader.read(&storage_engine::object_id(d)).unwrap(), d);
+    }
+}

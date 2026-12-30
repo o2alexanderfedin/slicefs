@@ -1412,6 +1412,50 @@ mod tests {
         assert_eq!(fs.store_busy_retries(), before, "no pause");
     }
 
+    /// Plan 71-18 (owner decision): a busy retry that gave up at the stall
+    /// limit puts the store in the "no progress since the give-up" state. A
+    /// later retry on the same store whose attempt is busy gives up at once,
+    /// after its first attempt, while no progress came. After one progress
+    /// of the store a retry waits its whole stall limit again. The attempts
+    /// here make no engine wait: the give-up of the first retry is its own
+    /// (as a retry whose tries hand back).
+    #[test]
+    fn a_retry_after_a_give_up_with_no_progress_gives_up_after_its_first_attempt() {
+        let limit = std::time::Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let manual = storage_engine::ManualClock::new();
+        let mut store = chunk_store::engine::dir_store(dir.path()).unwrap();
+        store.clock = manual.clone();
+        let progress = Arc::clone(&store.progress);
+        let cs = chunk_store::ChunkStore::new(store, metadata::refs::options()).unwrap();
+        let io = Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::new(cs))));
+        let fs = SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io, None);
+        fs.test_set_stall_limit(limit);
+        let retry = |n: &mut u32| {
+            manual.drive(DRIVE_STEP, 3 * limit, || {
+                retry_busy(&fs, "flush", || {
+                    *n += 1;
+                    busy_eio()
+                }, is_eio)
+            })
+        };
+        let mut n = 0;
+        let Retried::GaveUp { why, waited, .. } = retry(&mut n) else { panic!("the first retry did not give up") };
+        assert_eq!((why, waited), (GiveUp::Stalled, limit), "the first retry gives up at the stall limit");
+        let before = fs.busy_counters().snapshot();
+        let mut n = 0;
+        let Retried::GaveUp { why, waited, .. } = retry(&mut n) else { panic!("the second retry did not give up") };
+        assert_eq!(why, GiveUp::Stalled);
+        assert_eq!(waited, std::time::Duration::ZERO, "a retry after a give-up with no progress since then must give up at once");
+        assert_eq!(n, 1, "the second retry makes its first attempt and no other");
+        assert_eq!(fs.busy_counters().snapshot(), storage_engine::BusySnapshot { busy_limit: before.busy_limit + 1, ..before }, "the at-once give-up counts one busy_limit");
+        progress.fetch_add(1, std::sync::atomic::Ordering::Release);
+        let mut n = 0;
+        let Retried::GaveUp { why, waited, .. } = retry(&mut n) else { panic!("the third retry did not give up") };
+        assert_eq!((why, waited), (GiveUp::Stalled, limit), "after progress a retry waits its whole stall limit");
+        assert!(n > 1, "after progress the retry tries again ({n} attempts)");
+    }
+
     /// The last pause is cut to the time left, so the give-up is at exactly
     /// the stall limit, not at the limit plus a pause.
     #[test]

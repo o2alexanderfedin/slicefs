@@ -417,9 +417,18 @@ struct Front {
 /// pack. So the next put of the command that needs a slot waits in the slot
 /// wait until the stall limit, and no upload ends while the disk is held.
 fn busy_front(disk: &Arc<HeldDisk>, app: &slicefs::App, front: &Arc<Front>) -> slicefs_cli::seed::StoreHook {
-    let (disk, busy, front, clock) = (Arc::clone(disk), app.busy_counters(), Arc::clone(front), app.clock());
+    busy_front_on(disk, app.clock(), front)
+}
+
+/// [`busy_front`] with the clock `clock` and no `App`: the hook reads the
+/// busy counters of the front (for a store that an `App` opened, the
+/// counters of that `App`). For a hook that goes into the `App` (the
+/// recovery hook).
+fn busy_front_on(disk: &Arc<HeldDisk>, clock: Arc<dyn Clock>, front: &Arc<Front>) -> slicefs_cli::seed::StoreHook {
+    let (disk, front) = (Arc::clone(disk), Arc::clone(front));
     front.armed_at.store(u64::MAX, Ordering::SeqCst);
     Arc::new(move |cs: &Arc<chunk_store::ChunkStore>| {
+        let busy = cs.busy_counters();
         *front.cs.lock().unwrap() = Some(Arc::clone(cs));
         disk.hold(true);
         for h in 0..2u64 {
@@ -539,7 +548,7 @@ fn on_a_busy_front<T: std::fmt::Debug + Send>(clock: &Arc<ManualClock>, disk: &A
         }
         cmd.join().expect("the command panicked")
     });
-    let at = front.armed_clock.lock().unwrap().expect("the hook made the front busy");
+    let at = front.armed_clock.lock().unwrap().unwrap_or_else(|| panic!("the hook did not make the front busy; the command gave {r:?}"));
     let took = clock.now() - at;
     let gave_up = busy.snapshot().slot_wait - armed();
     disk.hold(false);
@@ -657,4 +666,133 @@ fn import_whose_tar_view_finish_meets_a_busy_store_exits_75() {
     let got = import_on_a_busy_store(&[("d/".to_owned(), Vec::new())], true);
     assert!(got.text.starts_with("import: the tar view: "), "the busy put is not the one of the tar view finish: {}", got.text);
     gave_up_once("the import --tar-view of one directory", &got, 1);
+}
+
+// ── Plan 71-18: after a give-up, a later wait of the command ends at once ────
+
+/// The `App` of [`command_app`] with a recovery hook that makes the own
+/// front of a recovery busy before its replay ([`busy_front_on`]), once.
+fn recovery_app(clock: &Arc<ManualClock>, disk: &Arc<HeldDisk>, front: &Arc<Front>) -> slicefs::App {
+    let arm = busy_front_on(disk, Arc::clone(clock) as Arc<dyn Clock>, front);
+    let armed = Arc::new(AtomicBool::new(false));
+    let hook: slicefs::RecoveryHook = Arc::new(move |p, cs| {
+        if p == slicefs::RecoveryPoint::BeforeReplay && !armed.swap(true, Ordering::SeqCst) {
+            arm(cs);
+        }
+    });
+    let config = slicefs::Config::builder().mount_stall_limit(STALL.as_secs()).build().unwrap();
+    slicefs::App::builder(config)
+        .clock(Arc::clone(clock) as Arc<dyn Clock>)
+        .tuning(Tuning { pack_objects: 4, ..Tuning::default() })
+        .backend(Arc::new(HeldBackend(Arc::clone(disk))))
+        .file_sync(FileSync::Skip)
+        .recovery_hook(hook)
+        .build()
+        .unwrap()
+}
+
+/// A seeded store in `dir/store`, made while the disk is free.
+fn seeded_store(app: &slicefs::App, dir: &Path) -> PathBuf {
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+    let store = dir.join("store");
+    slicefs_cli::test_flow::create_seed_clone(app, &store, &src, "base", None).unwrap();
+    store
+}
+
+/// A mount of `store` with `args` that writes the file `logged.bin` (64 KiB
+/// that do not compress) and then crashes: its write log is synced and the
+/// mount stops with no shutdown, so the write is only in the write log of
+/// the branch. The disk is free.
+fn crash_with_a_logged_write(app: &slicefs::App, store: &Path, args: &slicefs_cli::mount::StartArgs) {
+    let quiet: slicefs_cli::lease::Sink = Arc::new(|_: &str| {});
+    let started = slicefs_cli::mount::start_with_lines(app, store, args, None, quiet).unwrap();
+    use slicefs_cli::handlers;
+    let fs = &started.fs;
+    let handlers::CreateResult::Ok(ino, fh, _) = handlers::handle_create(fs, 1, "logged.bin", 0o100_644, 0o022, 501, 20, libc::O_RDWR) else {
+        panic!("create logged.bin")
+    };
+    let data = noise(64 << 10, 71_18);
+    assert!(matches!(handlers::handle_write(fs, fh, 0, &data), handlers::WriteResult::Ok(_)), "write logged.bin");
+    assert!(matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok), "release logged.bin");
+    fs.meta().flush_wal().unwrap();
+    drop(started.stop());
+}
+
+/// The give-up of a command on a busy front with no later wait (Plan
+/// 71-18): exit 75, `took` the stall limit from the arm of the hook. A
+/// later wait of the command ends at once, so it adds no time; it can add
+/// to `busy.slot_wait`, so only one give-up or more is checked.
+fn gave_up_at_the_stall_limit(what: &str, got: &OnBusy) {
+    let OnBusy { code, text, took, gave_up } = got;
+    eprintln!("{what} on a busy store: exit {code} after {took:?}, {gave_up} waits gave up: {text}");
+    assert_eq!(*code, 75, "{what} on a store with no progress: {text}");
+    assert!(*gave_up >= 1, "{what}: no wait of the command gave up ({gave_up}): the front was not busy for it");
+    assert_eq!(*took, STALL, "{what} gave up after {took:?}, not at the stall limit {STALL:?}");
+}
+
+/// Plan 71-18: `slicefs root commit <store>` with no mount replays the write
+/// log of a crash first (`recover_pending_log`). On a store with no progress
+/// the replay gives up at the stall limit, and the close of the front after
+/// it ends at once: the command exits 75 after one stall limit. Before, the
+/// close flushed the open pack and waited a second stall limit (14 s).
+#[test]
+fn offline_root_commit_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (clock, disk) = (ManualClock::new(), Arc::new(HeldDisk::default()));
+    let front = Arc::new(Front::default());
+    let app = recovery_app(&clock, &disk, &front);
+    let store = seeded_store(&app, dir.path());
+    crash_with_a_logged_write(&app, &store, &slicefs_cli::mount::StartArgs::default());
+    let got = on_a_busy_front(&clock, &disk, &app, &front, 1, || slicefs_cli::roots::commit(&app, &store, None, None, false, None, false));
+    assert!(got.text.contains("write log replay failed"), "the busy wait is not the one of the replay: {}", got.text);
+    gave_up_at_the_stall_limit("the offline root commit", &got);
+}
+
+/// Plan 71-18: `slicefs root keep` of a temporary branch with a write log
+/// (a crash of the temp mount) replays that log first. On a store with no
+/// progress it gives up at one stall limit, with exit 75. Before, the close
+/// after the failed replay waited a second stall limit.
+#[test]
+fn root_keep_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (clock, disk) = (ManualClock::new(), Arc::new(HeldDisk::default()));
+    let front = Arc::new(Front::default());
+    let app = recovery_app(&clock, &disk, &front);
+    let store = seeded_store(&app, dir.path());
+    let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
+    let host = refs.resolve(&slicefs::HostPlaces::branch(&app).unwrap(), |_| true).unwrap().commit_key().to_hex();
+    let temp = slicefs_cli::mount::StartArgs { commit: Some(host), temp: true, ..slicefs_cli::mount::StartArgs::default() };
+    crash_with_a_logged_write(&app, &store, &temp);
+    let refs = slicefs_cli::open::ref_map(&app, &store).unwrap();
+    let temps = refs.list(&[metadata::names::RefKind::Temp]).unwrap();
+    assert_eq!(temps.len(), 1, "the crash keeps the temp branch");
+    let id = temps[0].id.to_string();
+    let got = on_a_busy_front(&clock, &disk, &app, &front, 1, || slicefs_cli::roots::keep(&app, &store, &id, Some("saved"), false));
+    assert!(got.text.contains("did not replay"), "the busy wait is not the one of the replay: {}", got.text);
+    gave_up_at_the_stall_limit("the root keep", &got);
+}
+
+/// Plan 71-18: `slicefs rehash` into a copy whose front is busy (both
+/// upload slots wait, no upload ends) gives up at one stall limit, with exit
+/// 75.
+#[test]
+fn rehash_into_a_busy_copy_gives_up_at_one_stall_limit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (clock, disk) = (ManualClock::new(), Arc::new(HeldDisk::default()));
+    let app = command_app(&clock, &disk);
+    let store = new_store(&app, dir.path());
+    let src = files_in(dir.path(), 16);
+    let opts = slicefs_cli::seed::SeedOptions { name: "base".into(), ..slicefs_cli::seed::SeedOptions::default() };
+    slicefs_cli::seed::run_seed_opts(&app, &store, &src, &opts).expect("the seed on a free disk");
+    let dst = dir.path().join("copy");
+    let front = Arc::new(Front::default());
+    let arm = busy_front(&disk, &app, &front);
+    let on_front = move |cs: &Arc<chunk_store::ChunkStore>| arm(cs);
+    let got = on_a_busy_front(&clock, &disk, &app, &front, 1, || {
+        let args = slicefs_cli::rehash::RehashArgs { on_front: Some(&on_front), ..slicefs_cli::rehash::RehashArgs::new(&store, Some(&dst), Some("sha256"), false) };
+        slicefs_cli::rehash::rehash_report_with(&app, &args, &mut |_: &str| {})
+    });
+    gave_up_at_the_stall_limit("the rehash", &got);
 }

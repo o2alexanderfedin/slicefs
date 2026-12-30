@@ -2067,3 +2067,207 @@ fn res08_a_large_put_of_the_owner_reserves_a_large_slot() {
     drop(res);
     r.reads_back(&[noise(902, LARGE)], 0);
 }
+
+// ── Plan 71-18: a later wait after a give-up of the store ends at once ──────
+
+impl Two {
+    /// Runs `call` on writer A on its own thread named `name`.
+    fn call_a<T: Send + 'static>(&self, name: &str, call: impl FnOnce(&Writer) -> Result<T, Error> + Send + 'static) -> Pending<T> {
+        let (tx, rx) = mpsc::channel();
+        let (a, manual) = (self.a.clone(), self.manual.clone());
+        let h = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let got = call(&a);
+                tx.send((got, manual.now())).ok();
+            })
+            .unwrap();
+        Pending { rx, id: h.thread().id() }
+    }
+
+    /// The result of `p`, which must end with no wait on the clock: it fails
+    /// the test as soon as `p` waits in a slice of the clock (it does not end
+    /// at once), or when no result comes within `EVENT` of real time.
+    fn at_once<T>(&self, p: &Pending<T>, what: &str) -> Got<T> {
+        let start = Instant::now();
+        loop {
+            if let Some(got) = p.now() {
+                return got;
+            }
+            assert!(!self.spy.has_sliced(p.id), "{what} waits on the clock: it does not end at once");
+            // real time: event-wait: the bound of the result of the call on its own thread
+            assert!(start.elapsed() < EVENT, "{what} gave no result");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Waits (real time) until `p` waits on the clock.
+    fn on_clock<T>(&self, p: &Pending<T>, what: &str) {
+        until(&|| format!("{what} does not wait on the clock"), || self.spy.has_sliced(p.id));
+    }
+
+    /// Writer B puts one object and flushes: its pack passes the turnstile
+    /// (no hold is armed), so `Store::progress` moves.
+    fn end_one_upload_of_b(&self, n: u64) {
+        let before = self.s.progress.load(std::sync::atomic::Ordering::Acquire);
+        self.b.put(&noise(n, OBJECT)).unwrap();
+        self.b.flush().unwrap();
+        assert!(self.s.progress.load(std::sync::atomic::Ordering::Acquire) > before, "writer B ended no upload");
+    }
+}
+
+/// The busy result of a stall: `Busy(LIMIT)`.
+fn stalled<T: std::fmt::Debug>(got: &Result<T, Error>) -> bool {
+    matches!(got, Err(Error::Busy(d)) if *d == LIMIT)
+}
+
+/// Plan 71-18 (owner decision): a put P of writer A gives up at the stall
+/// limit with no store progress. Then a new put and a flush of writer A end
+/// with `Busy(slot_stall)` at once, with no move of the clock: the store
+/// made no progress since the give-up. Each at-once end counts once on
+/// `busy.slot_wait` and is no hand-back. After one upload end of writer B (on
+/// the same store), a new put waits the whole stall limit again.
+#[test]
+fn gu01_after_a_give_up_a_new_put_and_a_flush_end_at_once_until_an_upload_ends() {
+    let _dog = watchdog("gu01_after_a_give_up_a_new_put_and_a_flush_end_at_once_until_an_upload_ends", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let p = r.put_a(&noise(60, OBJECT));
+    r.wait_turn(&p, true);
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - STEP);
+    assert!(p.now().is_none(), "P ended before the stall limit");
+    r.manual.advance(STEP);
+    let (got, at) = p.wait().expect("P did not end at the stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "P gave {got:?} at {at:?}");
+    let gave_up = r.manual.now();
+
+    let (got, at) = r.at_once(&r.put_a(&noise(61, OBJECT)), "a put after the give-up");
+    assert!(stalled(&got), "a put after the give-up gave {got:?}");
+    assert_eq!(at, gave_up, "a put after the give-up ended at {at:?}, not at once");
+    let (got, at) = r.at_once(&r.call_a("flush", |a| a.flush()), "a flush after the give-up");
+    assert!(stalled(&got), "a flush after the give-up gave {got:?}");
+    assert_eq!(at, gave_up, "a flush after the give-up ended at {at:?}, not at once");
+    assert_eq!(r.s.busy.snapshot(), BusySnapshot { slot_wait: 3, ..BusySnapshot::default() }, "each busy end counts once on slot_wait");
+    assert_eq!(r.a.slot_yields(), 0, "an at-once end is no hand-back");
+
+    // One upload end of the store: a new wait gets the whole stall limit.
+    r.end_one_upload_of_b(62);
+    let p3 = r.put_a(&noise(63, OBJECT));
+    r.on_clock(&p3, "a put after the upload end");
+    let start3 = r.manual.now();
+    r.manual.advance(LIMIT - STEP);
+    if let Some((got, at)) = p3.now() {
+        panic!("a put after the upload end gave {got:?} at {at:?}, before its own stall limit");
+    }
+    r.manual.advance(STEP);
+    let (got, at) = p3.wait().expect("the put after the upload end did not end at its stall limit");
+    assert!(stalled(&got) && at == start3 + LIMIT, "the put after the upload end gave {got:?} at {at:?}");
+    r.reads_back(&[], 0);
+}
+
+/// Plan 71-18: a wait that started before the give-up of another wait keeps
+/// its own stall limit from its own start (the rule of 71-03 for it). P1
+/// waits from 0 s, P2 from 3 s; P1 gives up at 60 s, P2 at 63 s.
+#[test]
+fn gu02_a_wait_that_started_before_the_give_up_keeps_its_own_stall() {
+    let _dog = watchdog("gu02_a_wait_that_started_before_the_give_up_keeps_its_own_stall", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let p1 = r.put_a(&noise(70, OBJECT));
+    r.wait_turn(&p1, true);
+    let start = r.manual.now();
+    r.manual.advance(Duration::from_secs(3));
+    let p2 = r.put_a(&noise(71, OBJECT));
+    r.on_clock(&p2, "P2");
+    r.manual.advance(LIMIT - Duration::from_secs(3));
+    let (got, at) = p1.wait().expect("P1 did not end at its stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "P1 gave {got:?} at {at:?}");
+    r.manual.advance(Duration::from_secs(2));
+    if let Some((got, at)) = p2.now() {
+        panic!("P2 gave {got:?} at {at:?}, before its own stall limit (it started before the give-up)");
+    }
+    r.manual.advance(STEP);
+    let (got, at) = p2.wait().expect("P2 did not end at its stall limit");
+    assert!(stalled(&got) && at == start + Duration::from_secs(3) + LIMIT, "P2 gave {got:?} at {at:?}");
+    r.reads_back(&[], 0);
+}
+
+/// Plan 71-18: the hand-back of a caller with a park is no give-up of the
+/// store (it comes on a store that makes progress too). After P hands back
+/// at 5 s, a put with no hand-back waits its whole stall limit.
+#[test]
+fn gu03_a_hand_back_is_no_give_up() {
+    let _dog = watchdog("gu03_a_hand_back_is_no_give_up", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let five = Duration::from_secs(5);
+    let p = r.put_a_in(&noise(80, OBJECT), &[Some(five)]);
+    r.wait_turn(&p, true);
+    r.manual.advance(five);
+    let (got, _) = p.wait().expect("P did not hand back");
+    assert!(matches!(got, Err(Error::Busy(d)) if d == five), "P gave {got:?}");
+    let p2 = r.put_a(&noise(81, OBJECT));
+    r.on_clock(&p2, "a put after the hand-back");
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - STEP);
+    if let Some((got, at)) = p2.now() {
+        panic!("a put after a hand-back gave {got:?} at {at:?}, before its stall limit");
+    }
+    r.manual.advance(STEP);
+    let (got, at) = p2.wait().expect("the put did not end at its stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "the put gave {got:?} at {at:?}");
+    r.reads_back(&[], 0);
+}
+
+/// Plan 71-18: a wait that starts in the state still uploads again a pack of
+/// its writer whose upload failed: that upload is progress. Writer A has a
+/// failed pack in a slot; writer B (on the same store) gives up at its
+/// stall limit; then a put of writer A takes the failed pack, uploads it and
+/// stores its own object, with no move of the clock.
+#[test]
+fn gu04_a_wait_in_the_state_still_uploads_a_failed_pack_again() {
+    let _dog = watchdog("gu04_a_wait_in_the_state_still_uploads_a_failed_pack_again", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    r.gate.fail_one();
+    // Both slots of writer B wait in held uploads, as `fill_a` does it for A.
+    r.gate.hold_next(2);
+    let spawn_b = |name: &str, data: Vec<Vec<u8>>| {
+        let b = r.b.clone();
+        std::thread::Builder::new().name(name.to_string()).spawn(move || data.iter().map(|d| b.put(d)).collect::<Vec<_>>()).unwrap()
+    };
+    let b_data: Vec<Vec<u8>> = (91..=93).map(|n| noise(n, OBJECT)).collect();
+    let b1 = spawn_b("held-b1", b_data[..2].to_vec());
+    r.gate.wait_held(2);
+    let b2 = spawn_b("held-b2", b_data[2..].to_vec());
+    r.gate.wait_held(3);
+    let (tx, rx) = mpsc::channel();
+    let (b, manual) = (r.b.clone(), r.manual.clone());
+    let pb = std::thread::Builder::new()
+        .name("pb".to_string())
+        .spawn(move || {
+            let got = b.put(&noise(94, OBJECT));
+            tx.send((got, manual.now())).ok();
+        })
+        .unwrap();
+    let pb = Pending { rx, id: pb.thread().id() };
+    r.on_clock(&pb, "the put of writer B");
+    let start = r.manual.now();
+    r.manual.advance(LIMIT);
+    let (got, at) = pb.wait().expect("the put of writer B did not end at its stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "the put of writer B gave {got:?} at {at:?}");
+
+    let data = noise(95, OBJECT);
+    let put = data.clone();
+    let (got, at) = r.at_once(&r.call_a("p", move |a| a.put(&put)), "the put of writer A");
+    let id = got.unwrap_or_else(|e| panic!("the put of writer A gave {e:?} at {at:?}: it did not upload the failed pack again"));
+    assert_eq!(r.a.get(&id).unwrap(), data);
+    r.gate.open();
+    for h in [b1, b2] {
+        for got in h.join().unwrap() {
+            got.unwrap();
+        }
+    }
+    r.reads_back(&[data], 1);
+}
