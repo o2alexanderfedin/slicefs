@@ -141,6 +141,8 @@ at the shut-down flag. It tries again while the store makes progress, and
 it gives up only after `Tuning::slot_stall` with no progress. A give-up
 keeps the write log and the lease of the branch.
 
+The give-up state (plan 71-18). A wait for uploads gives up when the store makes no progress for the stall limit. Then the store records the progress count of that give-up (`Store::note_give_up`). An engine wait (`Writer::slot_turn`, `Writer::flush_turn`) that starts with that same count ends busy at once, at its stall check. This check comes after three steps: the upload again of a failed pack, the check for a lost lease, and the check for a closing front. A busy retry (`handlers::retry_busy_with`) that starts with that count gives up after its first try. Each `Stalled` verdict of a `Patience` (the stall rule of a slicefs wait) also records the count. Thus a retry whose tries hand back also puts the store in this state. The first upload end changes the count, and the state ends. A wait that started before the give-up keeps its own stall. The other waits of a request (the park, a step wait, a gate wait) keep their own stall, but their engine waits end at once. The record is in the own part of the stop flag of the store. Thus the clones of one `Store` share it, and `Store` keeps its fields. The record also holds the identity of the progress counter. Thus it never matches the count of another store. This choice is reversible.
+
 A known effect: the commit of the timer has no retry. Its interval is its
 retry. Its cut under the exclusive gate (`commit_cut_begin_with`) has no
 hand-back. When the cut needs a free upload slot, it waits until an upload

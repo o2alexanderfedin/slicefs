@@ -2386,7 +2386,10 @@ impl Writer {
     ///    [`Tuning::slot_stall`]. The put gives `Busy(slot_stall)`. An upload
     ///    of any writer of the store is progress. The stop flag is not read
     ///    (D-04): this wait waits for uploads that end by themselves, as
-    ///    `flush` does.
+    ///    `flush` does. The stall exit records the give-up
+    ///    ([`Store::note_give_up`]). A wait whose first turn finds the count
+    ///    of a give-up ([`Store::in_give_up_at`], plan 71-18) is stalled at
+    ///    once: it gives `Busy(slot_stall)` here, after steps 1 to 3.
     /// 5. The hand-back of the calling thread (see [`crate::HandBack`]) has
     ///    passed: the put gives `Busy(hand-back)`. The stall comes first, so
     ///    a tie goes to the stall. A thread in the owner scope of a
@@ -2465,7 +2468,10 @@ impl Writer {
     /// 3. The stall: `Store::progress` did not change for
     ///    [`Tuning::slot_stall`] from the first turn of the call. The flush
     ///    gives `Busy(slot_stall)` and adds 1 to `busy.slot_wait`. An upload
-    ///    end of any writer of the store is progress.
+    ///    end of any writer of the store is progress. As in
+    ///    [`Writer::slot_turn`], the exit records the give-up, and a first
+    ///    turn that finds the count of a give-up is stalled at once (plan
+    ///    71-18).
     ///
     /// Else the turn waits one slice of the time to the stall, at most the
     /// wake cap of the writer ([`Writer::slot_wake`]). The close flag of the

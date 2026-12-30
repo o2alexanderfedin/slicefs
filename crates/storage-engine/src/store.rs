@@ -321,7 +321,10 @@ pub struct Tuning {
     /// flushes. Such a wait gives [`crate::Error::Busy`] only when no pack
     /// upload of the store ends for this time. An upload of any writer of the
     /// store counts. So a wait on a slow disk or link goes on while uploads
-    /// end. Default 60 s, the same as `mount.stall_limit` of slicefs. In a
+    /// end. After such a give-up, a later wait of the store that starts
+    /// while no upload ended since gives `Busy` at once (plan 71-18, see
+    /// [`Store::note_give_up`]). Default 60 s, the same as
+    /// `mount.stall_limit` of slicefs. In a
     /// slicefs `App`, a store takes `mount.stall_limit`, unless the program
     /// set another value here. This value replaces the fixed wait of
     /// `slot_wait` of earlier releases. The limit does not apply to one
