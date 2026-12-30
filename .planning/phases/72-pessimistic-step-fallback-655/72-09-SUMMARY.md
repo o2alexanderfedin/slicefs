@@ -72,7 +72,7 @@ status: complete
 
 | Item | Fix | Red before the fix | Mutation |
 |---|---|---|---|
-| 1 CR-01 / SC1 | `committed_size`, `has_manifest`, `has_content -> Result`, `meta_read_err`. Callers: the append size read and the content check of `write_in_cell` (locked and unlocked), the content check of `setattr_size_open` (both), `overlay_base`, `empty_rule` (release), `destroy_steps` (destroy). Only `NotFound` is "no content". | 32 of 32 cases red (31 lost data; the append with 1 failed read returned Ok with an append at the end), the release lost the file (0 bytes), the destroy reported success with an empty manifest, the integration test 8 of 8 red (`72-09-tdd-red.log`) | M43, M44, M45, M46 red |
+| 1 CR-01 / SC1 | `committed_size`, `has_manifest`, `has_content -> Result`, `meta_read_err`. Callers: the append size read and the content check of `write_in_cell` (locked and unlocked), the content check of `setattr_size_open` (both), `overlay_base`, `empty_rule` (release), `destroy_steps` (destroy). Only `NotFound` is "no content". | 28 of 28 cases red: 24 lost the old bytes; the 4 appends with one failed inode read returned Ok and appended at the right place (the next turn read the size again), so they were red only for the missing errno. Data loss on an append needs two failed reads or a manifest fault (this corrects scenario 1 of the review). The release lost the file (0 bytes); the destroy reported success with an empty manifest; the integration test was 8 of 8 red (`72-09-tdd-red.log`) | M43, M44, M45, M46 red |
 | 2 WR-01 / SC4 | `with_inode_locked` only tries the cell under the stripe; if it is held: stripe released, cell awaited with no stripe, pass again | open, create and unlink of other files in the stripe of A did not end in 10 s (red log) | M47 red |
 | 3 WR-02 | `store_values` (host list and joiner list): an injected policy that is not the rule of the key shows as `an injected policy (<Debug>)`, given | the injected `Off` showed `3` and a join with `3` was let in (red log) | M48 red |
 | 4 WR-04 | four dead branches are `debug_assert!`s; no behavior change (step_fallback 58, lock_free_io 33, stress short cases pass) | n/a (no behavior change) | M51 (inverted assert) red: the assert runs |
@@ -81,6 +81,13 @@ status: complete
 | 7 SC4 concurrent | `serialize_off_one_file_writers_and_an_fsync_loop_with_forced_drops`: 7 writers + 1 fsync loop on one file, serialize off, 4 s of the manual clock, `drop_every` 1, `After(1)`, 64 KiB limit | with `off`: 864 dropped, 54 EIO writes (red log) | M53 red |
 | 8 72-05 name | 72-05 PLAN and SUMMARY name `short_one_file_small_limit_drop_every_1_after_1` and the reason | n/a | n/a |
 | 9 docs | whats-new: the CR-01 fix; `Config.write` for embedders; the 0 refusal; the injected-policy value. "Other files do not wait" (whats-new, config.md, `--help`, commands.md) now says that only the background flusher can wait, and then a write over the dirty budget waits at most 200 ms (IN-01). IN-04 (two reads and one step, also a `stat`) in config.md and the `stepping` doc; IN-05 doc. Text through af:plain | n/a | n/a |
+
+Mutations M43 to M53 ran at `e79330e0`, before `8c0be1ce`; that commit changed only a test type alias, two `cfg(not(loom))` attributes and an inventory rule.
+
+Not changed, with reasons:
+- The `.ok()` on the read of `old` in `overlay_base` stays: a failed read there only makes one more install of the same digest, or the EIO of the `old.ok_or(EIO)` branch.
+- "Requests for other files do not wait" still has one exception: the reclaim of an unlinked inode after a failed last release (#900). The docs do not name it (it needs a store error, a size change by path that falls back and an unlink at the same time).
+- The `destroy_steps` fix changes an unmount: a manifest read error of a file that is open for writing now fails the unmount (no empty manifest). The whats-new text names the close only.
 
 Info items: IN-01 documented (a `try_lock` in `flush_step` would also skip short memory holds; not changed). IN-02 not changed: `off` can count one `step_tries` less when the 16th drop of `drain_lined_up` is a retire; the result is not visible (the drain error is only printed), and a test needs a retire at exactly the 16th drop. IN-04 and IN-05 fixed in docs. IN-06 tested. WR-03 docs only; `#[non_exhaustive]` on `StepFallback` and `StepDecision` is an owner question (a public change).
 
@@ -92,7 +99,7 @@ Final code head: `8c0be1ce` (the gate log head `2133ca65` adds only `.planning` 
 |---|---|---|
 | Suite, one cargo per target under `timeout 590`, debug build | 164 of 164 cargo test targets PASS (158 suite targets + build + 5 extra targets); `slicefs --lib` 890, `step_fallback` 58, `stress_harness` 11 (6 ignored by design), `lock_free_io` 33, `slicefs-cli --lib` 90 | 72-09-gates.log |
 | `cargo check --workspace --all-targets` | ok | gates |
-| clippy (`scripts/safety/clippy.sh`, stable = rustc 1.100.0, `-D warnings`) | `CLIPPY result=ok`, `UNSAFE result=ok` | gates |
+| clippy (`scripts/safety/clippy.sh`, stable: clippy 0.1.100, rustc 1.100.0 (0ef1bc386 2026-11-09), `-D warnings`) | `CLIPPY result=ok`, `UNSAFE result=ok` | gates |
 | loom (`scripts/safety/model.sh`) | `MODEL ok` (chunk-store 1, slicefs 12) | gates |
 | `time-inventory.sh --gate` | ok (`unclassified=0 unmarked=0`) | gates |
 | `storage-inventory.sh --gate` | ok (`unclassified=0 store-path=0`) | gates |
@@ -123,7 +130,7 @@ Final code head: `8c0be1ce` (the gate log head `2133ca65` adds only `.planning` 
 - #900: a reclaim of an unlinked inode can wait for a locked step with stripes held.
 - #901: two Linux coverage tests and `mount_roots_tests` fail on a loaded VM (real-time limits).
 - #902: `each_step` needs 429 to 564 s, near and over the 590 s limit.
-- #903: `multi-mount.sh` limit-stop-time over 10 s and signal-to-joined-client status 143 on a loaded VM (no write runs during that stop).
+- #903: `multi-mount.sh` limit-stop-time over 10 s and signal-to-joined-client status 143 on a loaded VM. The run cannot show if a step of that stop fell back: `multi-mount.sh` prints no `steps:` line (the issue asks for it).
 
 ## Owner questions
 
