@@ -296,6 +296,18 @@ mod tests {
         let stall = dir.path().join("stall.toml");
         std::fs::write(&stall, "[mount]\nstall_limit = 30\n").unwrap();
         assert_eq!(given(&loaded(&["--config", stall.to_str().unwrap(), "mount", "/mnt", "--store", "/s"], &[])), want);
+        // Phase 72: the step fallback is a value of the whole store (the
+        // policy of the first mount serves every root of the store process),
+        // from a flag, a variable or a key of the file.
+        assert_eq!(value(&none, "--step-fallback"), "3", "the default of the store process");
+        assert_eq!(value(&loaded(&[&base[..], &["--step-fallback", "off"]].concat(), &[]), "--step-fallback"), "off");
+        assert_eq!(given(&loaded(&[&base[..], &["--step-fallback", "off"]].concat(), &[])), vec![("--step-fallback", "off".to_owned())]);
+        let want = vec![("--step-fallback", "5".to_owned())];
+        assert_eq!(given(&loaded(&base, &[("SLICEFS_WRITE_STEP_FALLBACK", "5")])), want);
+        let step = dir.path().join("step.toml");
+        std::fs::write(&step, "[write]\nstep_fallback = 5\n").unwrap();
+        assert_eq!(given(&loaded(&["--config", step.to_str().unwrap(), "mount", "/mnt", "--store", "/s"], &[])), want);
+        assert_eq!(value(&loaded(&["--config", step.to_str().unwrap(), "mount", "/mnt", "--store", "/s"], &[]), "--step-fallback"), "5");
     }
 
     /// D3: the options of one root are never values of the whole store.

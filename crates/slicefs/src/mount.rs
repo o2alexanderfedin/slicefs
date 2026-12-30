@@ -960,6 +960,10 @@ pub fn store_options(opts: &MountOptions) -> Vec<StoreValue> {
         v("--workers", opts.workers.unwrap_or_else(crate::pool::default_workers).to_string(), c.mount.workers.is_some()),
         // Phase 68: a value of the whole store; named by its flag.
         v("--stall-limit", stall_limit(c).as_secs().to_string(), c.mount.stall_limit.is_some()),
+        // Phase 72: a value of the whole store (the policy of the first
+        // mount's `App` serves every root of the store process); named by its
+        // flag.
+        v("--step-fallback", step_fallback(c).to_string(), c.write.step_fallback.is_some()),
         // Phase 64: the store process stops every mount of the store with its
         // own limit, so a later mount that gives another one is refused (it
         // has no flag: the name is the key).
@@ -2201,6 +2205,13 @@ pub(crate) fn stall_limit(config: &crate::Config) -> Duration {
     config.mount.stall_limit.map_or(crate::config::STALL_LIMIT_DEFAULT, Duration::from_secs)
 }
 
+/// The step fallback of the store process (Phase 72, #655): `write.step_fallback`
+/// of `config`, else [`crate::config::STEP_FALLBACK_DEFAULT`]. `store_options`
+/// reads it, and the `App` builds the policy of every mount from the same key.
+pub(crate) fn step_fallback(config: &crate::Config) -> crate::StepFallback {
+    config.write.step_fallback.unwrap_or(crate::config::STEP_FALLBACK_DEFAULT)
+}
+
 /// What a signal stop knows of one mount point (CR-01 and WR-01 of the
 /// Phase 64 review). macOS: the id of its volume, read before the first
 /// unmount of the stop. The mount table does not show a volume while an
@@ -3389,6 +3400,25 @@ mod tests {
         };
         assert_eq!(run(Arc::new(Off), 16), (Err(5), 0, 1), "Off: EIO at 16 drops");
         assert_eq!(run(Arc::new(After(1)), 1), (Ok(16 * KIB as u32), 1, 0), "After(1): the fallback at 1 drop");
+    }
+
+    /// Phase 72: the step fallback of the store process is 3 by default, else
+    /// `write.step_fallback`; `store_options` lists it as `--step-fallback`
+    /// (given only when the key is set), in the text form of the flag.
+    #[test]
+    fn the_step_fallback_comes_from_the_config_and_is_a_whole_store_option() {
+        use crate::StepFallback::{After, Off};
+        assert_eq!(step_fallback(&crate::Config::default()), After(3));
+        let option = |config: crate::Config| {
+            let opts = MountOptions { config, ..MountOptions::default() };
+            store_options(&opts).into_iter().find(|v| v.name == "--step-fallback").map(|v| (v.value, v.given))
+        };
+        assert_eq!(option(crate::Config::default()), Some(("3".to_owned(), false)));
+        let off = crate::Config::builder().write_step_fallback(Off).build().unwrap();
+        assert_eq!(step_fallback(&off), Off);
+        assert_eq!(option(off), Some(("off".to_owned(), true)));
+        let five = crate::Config::builder().write_step_fallback(After(5)).build().unwrap();
+        assert_eq!(option(five), Some(("5".to_owned(), true)));
     }
 
     /// STALL-02: the stall limit is 60 s by default, else `mount.stall_limit`.
@@ -7724,6 +7754,20 @@ mod join_tests {
             end.unwrap_err(),
             format!(
                 "this mount gives other values for options of the whole store than the store process of {} runs with:\n--stall-limit: the store process has 60, this mount has 30\ngive the same values, or leave these options out, or unmount the other mounts of the store first",
+                store.display()
+            )
+        );
+        assert_eq!(host.roots(), 1, "the refused join added no root");
+        // Phase 72: `--step-fallback` is a value of the whole store too (the
+        // policy of the first mount serves every root).
+        let (_, end) = join_with(&app, &store, &dir.path().join("m6"), root(), vec![given("--step-fallback", "3")]);
+        assert_eq!(end.map(|e| e.error), Ok(None), "the host default: the join runs");
+        let (start, end) = join_with(&app, &store, &dir.path().join("m7"), root(), vec![given("--step-fallback", "off")]);
+        assert_eq!(start, Vec::new());
+        assert_eq!(
+            end.unwrap_err(),
+            format!(
+                "this mount gives other values for options of the whole store than the store process of {} runs with:\n--step-fallback: the store process has 3, this mount has off\ngive the same values, or leave these options out, or unmount the other mounts of the store first",
                 store.display()
             )
         );

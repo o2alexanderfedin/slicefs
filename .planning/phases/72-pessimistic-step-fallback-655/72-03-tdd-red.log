@@ -43,3 +43,70 @@ failures:
     config_file::tests::the_step_fallback_key_comes_from_a_flag_a_variable_or_the_file
 test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 85 filtered out; finished in 0.05s
 error: test failed, to rerun pass `-p slicefs-cli --lib`
+
+# 72-03 Task 2: red run against the base of the store option (store_options has no --step-fallback line; the helper step_fallback(config) exists).
+# run: cargo test -p slicefs-cli --lib cmd::mount::tests::a_whole_store_value
+   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/slicefs)
+   Compiling slicefs-cli v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/slicefs-cli)
+635 | pub(crate) struct cuse_init_in {
+644 | pub(crate) struct cuse_init_out {
+689 | pub(crate) struct fuse_ioctl_iovec {
+815 | pub(crate) struct fuse_notify_retrieve_out {
+825 | pub(crate) struct fuse_notify_retrieve_in {
+2142 | pub(crate) fn step_fallback(config: &crate::Config) -> crate::StepFallback {
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 45.78s
+     Running unittests src/lib.rs (target/debug/deps/slicefs_cli-c6dfac4678a7beb1)
+running 1 test
+test cmd::mount::tests::a_whole_store_value_is_given_by_a_flag_a_variable_or_a_key_of_the_file ... FAILED
+failures:
+---- cmd::mount::tests::a_whole_store_value_is_given_by_a_flag_a_variable_or_a_key_of_the_file stdout ----
+thread 'cmd::mount::tests::a_whole_store_value_is_given_by_a_flag_a_variable_or_a_key_of_the_file' (141450766) panicked at crates/slicefs-cli/src/cmd/mount.rs:237:79:
+called `Option::unwrap()` on a `None` value
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    cmd::mount::tests::a_whole_store_value_is_given_by_a_flag_a_variable_or_a_key_of_the_file
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 89 filtered out; finished in 0.03s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+
+# run: cargo test -p slicefs --lib mount::tests::the_step_fallback_comes_from mount::tests::a_join_with_another_whole_store_value
+   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/slicefs)
+635 | pub(crate) struct cuse_init_in {
+644 | pub(crate) struct cuse_init_out {
+689 | pub(crate) struct fuse_ioctl_iovec {
+815 | pub(crate) struct fuse_notify_retrieve_out {
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 26s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+running 1 test
+test mount::tests::the_step_fallback_comes_from_the_config_and_is_a_whole_store_option ... FAILED
+failures:
+---- mount::tests::the_step_fallback_comes_from_the_config_and_is_a_whole_store_option stdout ----
+thread 'mount::tests::the_step_fallback_comes_from_the_config_and_is_a_whole_store_option' (141455843) panicked at crates/slicefs/src/mount.rs:3294:9:
+assertion `left == right` failed
+  left: None
+ right: Some(("3", false))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    mount::tests::the_step_fallback_comes_from_the_config_and_is_a_whole_store_option
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 874 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+
+# run: cargo test -p slicefs --lib mount::join_tests::a_join_with_another_whole_store_value_is_refused
+[00:50:53.902][FUSE] destroy: EXIT — commit_ok=true
+[00:50:54.594][FUSE] destroy: ENTRY
+[00:50:54.710][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:50:54.710][FUSE] destroy: pools: compress hits=9 misses=1 returns=10 dropped=0 held=1 decompress hits=54 misses=1 returns=55 dropped=0 held=1 buffers hits=141 misses=2 returns=143 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:50:54.710][FUSE] destroy: EXIT — commit_ok=true
+[00:50:55.177][FUSE] destroy: ENTRY
+[00:50:55.294][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[00:50:55.294][FUSE] destroy: pools: compress hits=9 misses=1 returns=10 dropped=0 held=1 decompress hits=63 misses=1 returns=64 dropped=0 held=1 buffers hits=165 misses=2 returns=167 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[00:50:55.294][FUSE] destroy: EXIT — commit_ok=true
+thread 'mount::join_tests::a_join_with_another_whole_store_value_is_refused' (141457559) panicked at crates/slicefs/src/mount.rs:6116:9:
+assertion `left == right` failed
+  left: [Line { stream: Out, text: "Compression of new data: zstd default level (the engine has no setting for none)." }, Line { stream: Out, text: "SliceFS mounted at /private/var/folders/wq/96153w8s3pj2qyvd2cj0p3lr0000gn/T/.tmpgF7qHT/m7" }]
+ right: []
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+failures:
+    mount::join_tests::a_join_with_another_whole_store_value_is_refused
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 874 filtered out; finished in 5.75s
+error: test failed, to rerun pass `-p slicefs --lib`

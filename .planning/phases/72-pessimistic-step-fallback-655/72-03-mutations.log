@@ -1,0 +1,32 @@
+# 72-03 mutations: tests staged, one break applied to a file, one test run with --exact, file restored (byte compare). RESULT line only when the build worked, one test ran, it panicked and the exit is not 0.
+
+## M14: store_options omits --step-fallback (crates/slicefs/src/mount.rs)
+test cmd::mount::tests::a_whole_store_value_is_given_by_a_flag_a_variable_or_a_key_of_the_file ... FAILED
+thread 'cmd::mount::tests::a_whole_store_value_is_given_by_a_flag_a_variable_or_a_key_of_the_file' (141499405) panicked at crates/slicefs-cli/src/cmd/mount.rs:237:79:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 89 filtered out; finished in 0.03s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+RESULT M14: red
+
+## M17: parse_step_fallback accepts 0 (crates/slicefs-cli/src/cli.rs)
+test config_file::tests::the_step_fallback_key_comes_from_a_flag_a_variable_or_the_file ... FAILED
+thread 'config_file::tests::the_step_fallback_key_comes_from_a_flag_a_variable_or_the_file' (141503994) panicked at crates/slicefs-cli/src/config_file.rs:664:9:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 89 filtered out; finished in 0.03s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+RESULT M17: red
+
+## M26: the KEYS row reads another variable name (crates/slicefs-cli/src/config_file.rs)
+test a_bad_step_fallback_exits_1_and_names_its_source ... FAILED
+thread 'a_bad_step_fallback_exits_1_and_names_its_source' (141508772) panicked at crates/slicefs-cli/tests/config_file_tests.rs:125:5:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.35s
+error: test failed, to rerun pass `-p slicefs-cli --test config_file_tests`
+RESULT M26: red
+
+## M27: the flag value does not reach Config (the row has no flag) (crates/slicefs-cli/src/config_file.rs)
+test config_file::tests::the_step_fallback_key_comes_from_a_flag_a_variable_or_the_file ... FAILED
+thread 'config_file::tests::the_step_fallback_key_comes_from_a_flag_a_variable_or_the_file' (141511111) panicked at crates/slicefs-cli/src/config_file.rs:653:9:
+assertion `left == right` failed: the flag wins over the variable
+  left: Some(After(4))
+ right: Some(After(6))
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 89 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+RESULT M27: red
