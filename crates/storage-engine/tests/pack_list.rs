@@ -7,11 +7,13 @@
 //! real-time watchdog.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::io::Write as _;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use storage::mem_shared::MemShared;
 use storage::{PackKey, PackName, SharedPacks, SnapName, Space, Values};
 use std::collections::BTreeSet;
+use storage_engine::conformance::counting::CountingStore;
 use storage_engine::conformance::{Rng, TestRefs, blob, commit_listed, condemn, list_peak, node, publish_listed};
 use storage_engine::pack_list::{ListBuilder, ListReader, PackListCfg, commit_pack_vec, commit_packs};
 use storage_engine::snapshot::{Origin, ROLE_LIST_INDEX, ROLE_LIST_PAGE, ROLE_SNAP, SnapshotReader};
@@ -25,11 +27,261 @@ fn watchdog(name: &'static str, limit: Duration) -> mpsc::Sender<()> {
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::spawn(move || {
         if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(limit) {
-            eprintln!("watchdog: test {name} did not finish in {} s", limit.as_secs());
-            std::process::abort();
+            abort_watchdog(format_args!("watchdog: test {name} did not finish in {} s", limit.as_secs()));
         }
     });
     tx
+}
+
+
+/// #854: write fatal diagnostics directly to stderr, not libtest's captured
+/// print buffer (which is discarded on abort).
+fn abort_watchdog(message: std::fmt::Arguments<'_>) -> ! {
+    {
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(err, "{message}");
+        let _ = err.flush();
+    }
+    std::process::abort();
+}
+
+/// One finite phase of a test, with an exact number of units of work.
+type Phase = (&'static str, usize);
+
+/// All time values are elapsed from one start, sampled under the same lock
+/// as the progress counters. No unrelated thread may report progress.
+struct ProgressState {
+    phases: &'static [Phase],
+    phase: usize,
+    completed: usize,
+    last: Duration,
+    phase_start: Duration,
+    max_gap: Duration,
+    stopped: bool,
+}
+
+impl ProgressState {
+    fn new(phases: &'static [Phase]) -> Self {
+        assert!(!phases.is_empty() && phases.iter().all(|(_, n)| *n > 0));
+        Self {
+            phases,
+            phase: 0,
+            completed: 0,
+            last: Duration::ZERO,
+            phase_start: Duration::ZERO,
+            max_gap: Duration::ZERO,
+            stopped: false,
+        }
+    }
+
+    /// Only a strictly advancing, bounded counter is progress. In particular
+    /// emitting the same value repeatedly cannot keep a stalled test alive.
+    fn record(&mut self, completed: usize, now: Duration) -> bool {
+        let (_, expected) = self.phases[self.phase];
+        assert!((self.completed..=expected).contains(&completed));
+        if completed == self.completed {
+            return false;
+        }
+        self.max_gap = self.max_gap.max(now.saturating_sub(self.last));
+        self.completed = completed;
+        self.last = now;
+        true
+    }
+
+    /// The test can enter the next phase only after the exact count of work.
+    /// Changing phases is not by itself progress.
+    fn end_phase(&mut self, now: Duration) -> (&'static str, Duration, Duration) {
+        let (phase, expected) = self.phases[self.phase];
+        assert_eq!(self.completed, expected, "incomplete phase {phase}");
+        let result = (phase, now.saturating_sub(self.phase_start), self.max_gap);
+        self.phase += 1;
+        self.completed = 0;
+        self.phase_start = now;
+        self.max_gap = Duration::ZERO;
+        result
+    }
+
+    fn done(&self) -> bool {
+        self.stopped
+    }
+
+    fn remaining(&self, now: Duration, limit: Duration) -> Duration {
+        // #854, as #585: bound the time since the last completed unit, not
+        // the total duration of a test that is still making progress.
+        limit.saturating_sub(now.saturating_sub(self.last))
+    }
+}
+
+/// A progress-based watchdog for the three large tests. The test itself moves
+/// the counters, after completed work, not a heartbeat or a background task.
+struct ProgressTrace {
+    name: &'static str,
+    start: Instant,
+    state: Arc<(Mutex<ProgressState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProgressTrace {
+    fn new(name: &'static str, phases: &'static [Phase]) -> Self {
+        Self::with_limit(name, phases, LIMIT)
+    }
+
+    fn with_limit(name: &'static str, phases: &'static [Phase], limit: Duration) -> Self {
+        let start = Instant::now();
+        let state = Arc::new((Mutex::new(ProgressState::new(phases)), Condvar::new()));
+        let worker = state.clone();
+        let thread = std::thread::spawn(move || {
+            let (lock, changed) = &*worker;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if state.done() {
+                    return;
+                }
+                let now = start.elapsed();
+                let remaining = state.remaining(now, limit);
+                if remaining.is_zero() {
+                    // The timeout decision and the phase/counter/time sample
+                    // are coherent; no I/O is done under the state lock.
+                    let (phase, expected) = state.phases.get(state.phase).copied().unwrap_or(("cleanup", 1));
+                    let completed = state.completed;
+                    let idle = now.saturating_sub(state.last);
+                    drop(state);
+                    abort_watchdog(format_args!(
+                        "PACK_LIST_WATCHDOG test={name} phase={phase} completed={completed} expected={expected} idle_ms={} elapsed_ms={} limit_ms={}",
+                        idle.as_millis(), now.as_millis(), limit.as_millis()
+                    ));
+                }
+                // real time: watchdog: bound the wait for completed test work.
+                let (next, _) = changed.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner());
+                state = next;
+            }
+        });
+        Self { name, start, state, thread: Some(thread) }
+    }
+
+    fn step(&self, completed: usize) {
+        let (lock, _) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // The watcher rechecks the latest deadline at its previous wakeup.
+        // No cross-thread wake is needed for every verified page.
+        state.record(completed, self.start.elapsed());
+    }
+
+    fn end_phase(&self) {
+        let (lock, _) = &*self.state;
+        let (phase, elapsed, gap) = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.end_phase(self.start.elapsed())
+        };
+        eprintln!("PACK_LIST_PHASE test={} phase={phase} elapsed_ms={} max_gap_ms={}", self.name, elapsed.as_millis(), gap.as_millis());
+    }
+}
+
+impl Drop for ProgressTrace {
+    fn drop(&mut self) {
+        let (lock, changed) = &*self.state;
+        {
+            // A failing assertion is already a test failure; do not turn it
+            // into a later watchdog abort, even if the mutex was poisoned.
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.stopped = true;
+            changed.notify_one();
+        }
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("pack-list watchdog thread");
+        }
+    }
+}
+
+
+#[test]
+fn progress_watchdog_tracks_only_completed_work() {
+    const PHASES: &[Phase] = &[("input", 2), ("verify", 1)];
+    let sec = Duration::from_secs;
+    let mut state = ProgressState::new(PHASES);
+    assert_eq!(state.remaining(sec(299), LIMIT), sec(1));
+    assert_eq!(state.remaining(sec(300), LIMIT), Duration::ZERO);
+
+    // Progress near the old absolute deadline renews the stall bound.
+    assert!(state.record(1, sec(299)));
+    assert_eq!(state.remaining(sec(300), LIMIT), sec(299));
+    // Duplicate reports do not advance the clock, even if they are frequent.
+    assert!(!state.record(1, sec(597)));
+    assert_eq!(state.remaining(sec(597), LIMIT), sec(2));
+    // A progressing test can outlive the absolute limit.
+    assert!(state.record(2, sec(598)));
+    assert_eq!(state.remaining(sec(598), LIMIT), LIMIT);
+    state.end_phase(sec(598));
+    assert!(!state.done());
+    // Merely changing phase cannot renew a deadline.
+    assert_eq!(state.remaining(sec(897), LIMIT), sec(1));
+    assert!(state.record(1, sec(897)));
+    state.end_phase(sec(897));
+    assert_eq!(state.phase, PHASES.len());
+    // The guard stays armed through teardown until its owner drops it.
+    assert!(!state.done());
+    state.stopped = true;
+    assert!(state.done());
+}
+
+#[test]
+#[should_panic(expected = "incomplete phase")]
+fn progress_watchdog_cannot_skip_work() {
+    let mut state = ProgressState::new(&[("verify", 2)]);
+    state.record(1, Duration::ZERO);
+    state.end_phase(Duration::ZERO);
+}
+
+#[test]
+#[should_panic]
+fn progress_watchdog_cannot_exceed_work_bound() {
+    let mut state = ProgressState::new(&[("verify", 2)]);
+    state.record(3, Duration::ZERO);
+}
+
+#[test]
+#[should_panic]
+fn progress_watchdog_cannot_move_backwards() {
+    let mut state = ProgressState::new(&[("verify", 2)]);
+    state.record(2, Duration::ZERO);
+    state.record(1, Duration::ZERO);
+}
+
+/// Exercise the actual abort and diagnostic in a child with libtest capture
+/// enabled. A short *test of the watchdog* is distinct from LIMIT, which
+/// remains 300 s for the scale/merge tests. The parent has a safety guard.
+#[test]
+fn progress_watchdog_aborts_a_stalled_child() {
+    const CHILD: &str = "SLICEFS_PACK_LIST_WATCHDOG_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let _trace = ProgressTrace::with_limit("intentional_stall", &[("verify", 2)], Duration::from_millis(100));
+        let (tx, rx) = mpsc::channel::<()>();
+        // This wait can end only if the watchdog aborts the child.
+        let result = rx.recv();
+        drop(tx);
+        panic!("stalled child returned: {result:?}");
+    }
+
+    let _dog = watchdog("progress_watchdog_aborts_a_stalled_child", LIMIT);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "progress_watchdog_aborts_a_stalled_child"])
+        .env(CHILD, "1")
+        .env_remove("RUST_TEST_NOCAPTURE")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "the stalled child must abort");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(output.status.signal(), Some(6), "expected SIGABRT, not a test panic");
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("PACK_LIST_WATCHDOG test=intentional_stall phase=verify completed=0 expected=2"), "{stderr}");
+}
+
+fn log_counts(phase: &str, counting: &CountingStore) {
+    counting.disarm();
+    eprintln!("PACK_LIST_REQUESTS phase={phase} {:?}", counting.counts());
 }
 
 /// A memory store on a manual clock, with small list pages.
@@ -44,13 +296,27 @@ fn store(cfg: PackListCfg) -> (Store, Arc<MemShared>) {
 
 const SMALL: PackListCfg = PackListCfg { cut_one_in: 64, max_entries: 256 };
 
+// #854: reduce fixed per-page scratch work without increasing either memory bound.
+const LARGE_TRACER: PackListCfg = PackListCfg { cut_one_in: 1024, max_entries: SMALL.max_entries };
+
 /// `n` synthetic pack names (a counter, hashed), sorted. The packs are not
 /// written.
 fn names(s: &Store, n: u64, salt: u64) -> Vec<PackName> {
-    let mut out: Vec<PackName> = (0..n)
-        .map(|k| PackName { key: PackKey(s.object_id(&[k.to_le_bytes(), salt.to_le_bytes()].concat()).0), len: 1000 + k })
-        .collect();
+    let mut out = unsorted_names(s, n, salt, |_| {});
     out.sort();
+    out
+}
+
+/// Keep exactly the same fixture; the large tracer observes completed batches
+/// during generation, separately from sorting.
+fn unsorted_names(s: &Store, n: u64, salt: u64, mut progress: impl FnMut(usize)) -> Vec<PackName> {
+    let mut out = Vec::with_capacity(n as usize);
+    for k in 0..n {
+        out.push(PackName { key: PackKey(s.object_id(&[k.to_le_bytes(), salt.to_le_bytes()].concat()).0), len: 1000 + k });
+        if (k + 1) % 1024 == 0 || k + 1 == n {
+            progress((k + 1) as usize);
+        }
+    }
     out
 }
 
@@ -97,32 +363,94 @@ fn role(s: &Store, name: SnapName) -> u8 {
 /// pages of entries.
 #[test]
 fn a_commit_names_more_than_453000_packs() {
-    let _dog = watchdog("a_commit_names_more_than_453000_packs", LIMIT);
-    let (s, m) = store(SMALL);
-    let all = names(&s, 500_000, 0);
+    const N: usize = 500_000;
+    let trace = ProgressTrace::new("a_commit_names_more_than_453000_packs", &[
+        ("setup", 1), ("generate", N), ("sort", 1), ("writer_open", 1),
+        ("build_pages", N), ("publish_close", 1), ("tag", 1),
+        ("list_reader", N), ("commit_packs", N), ("object_counts", 1),
+    ]);
+    let m = Arc::new(MemShared::new());
+    let counting = CountingStore::new(m.clone(), m);
+    let mut s = Store::new(counting.clone(), counting.clone(), std::env::temp_dir());
+    s.clock = ManualClock::new();
+    s.t.pack_list = LARGE_TRACER;
+    trace.step(1);
+    trace.end_phase();
+
+    let mut all = unsorted_names(&s, N as u64, 0, |n| trace.step(n));
+    trace.end_phase();
+    all.sort();
+    assert_eq!(all.len(), N);
+    // A historical inline entry needs at least its key and one length byte.
+    assert!(all.len() * (storage::PACK_KEY + 1) > 16 * 1024 * 1024);
+    trace.step(1);
+    trace.end_phase();
+
+    counting.arm();
     let w = Writer::open(&s).unwrap();
     let root = ObjectId(all[0].key.0);
-    let (commit, peak) = publish_listed(&w, "big", root, 0, &mut all.iter().copied()).unwrap();
+    trace.step(1);
+    trace.end_phase();
+
+    // build_list calls next() only after the previous push has returned.
+    // Observe completed pushes, not the next item just handed to the writer.
+    let (commit, peak) = {
+        let mut input = all.iter().copied();
+        let mut consumed = 0;
+        let mut ended = false;
+        let mut tracked = std::iter::from_fn(|| {
+            if ended {
+                return None;
+            }
+            if consumed > 0 && (consumed % 1024 == 0 || consumed == N) {
+                trace.step(consumed);
+            }
+            match input.next() {
+                Some(p) => {
+                    consumed += 1;
+                    Some(p)
+                }
+                None => {
+                    trace.end_phase();
+                    ended = true;
+                    None
+                }
+            }
+        });
+        let result = publish_listed(&w, "big", root, 0, &mut tracked).unwrap();
+        assert!(ended, "the publisher must consume the iterator to its end");
+        result
+    };
     w.close().unwrap();
     assert!(commit.snap.is_none());
     let list = commit.list.expect("a list object");
     assert!(peak <= 2 * SMALL.max_entries, "the builder held {peak} entries");
+    log_counts("publish", &counting);
+    trace.step(1);
+    trace.end_phase();
 
     // The record of the tag stays small.
-    let (bytes, _) = m.get(Space::Name, "big").unwrap().expect("the tag");
+    counting.arm();
+    let (bytes, _) = counting.get(Space::Name, "big").unwrap().expect("the tag");
     assert!(bytes.len() < 1024, "the record has {} bytes", bytes.len());
     let read = s.tag("big").unwrap();
     assert_eq!(read, commit);
+    log_counts("tag", &counting);
+    trace.step(1);
+    trace.end_phase();
 
     // Every name comes back, in order, once, one page at a time.
+    counting.arm();
     let mut r = ListReader::open(&s, list).unwrap();
     assert_eq!(r.role(), ROLE_LIST_INDEX);
     let mut at = 0usize;
     let mut count = 0usize;
     while let Some(page) = r.next_page().unwrap() {
+        assert!(!page.is_empty() && page.len() <= SMALL.max_entries);
         assert_eq!(page[..], all[at..at + page.len()]);
         at += page.len();
         count += 1;
+        trace.step(at);
     }
     assert_eq!(at, all.len());
     assert!(count > 1000, "{count} pages");
@@ -132,14 +460,34 @@ fn a_commit_names_more_than_453000_packs() {
         bytes.len(),
         r.peak_entries()
     );
+    log_counts("list_reader", &counting);
+    trace.end_phase();
+
+    counting.arm();
     let mut got = 0usize;
     commit_packs(&s, &read, &mut |page| {
+        assert!(!page.is_empty() && page.len() <= SMALL.max_entries);
         assert_eq!(page[..], all[got..got + page.len()]);
         got += page.len();
+        trace.step(got);
         Ok(())
     })
     .unwrap();
     assert_eq!(got, all.len());
+    log_counts("commit_packs", &counting);
+    trace.end_phase();
+
+    // Count stored bytes and objects without building another list in RAM.
+    let (mut objects, mut stored_bytes) = (0usize, 0u64);
+    s.packs.snap_each(&mut |name| {
+        objects += 1;
+        stored_bytes += name.len;
+        Ok(())
+    }).unwrap();
+    assert!(objects > count, "the list pages and their index are stored");
+    eprintln!("PACK_LIST_OBJECTS pages={count} objects={objects} bytes={stored_bytes}");
+    trace.step(1);
+    trace.end_phase();
 }
 
 /// The cut points of the pages depend only on the pack keys: two lists of
@@ -1078,9 +1426,11 @@ fn seeded_change(s: &Store, rng: &mut Rng, cfg: PackListCfg, cur: &[PackName], p
 /// before the first pack and with no list), a pack that comes again. Each merge passes [`check_merge`].
 #[test]
 fn seeded_merges_keep_every_pack_and_the_pages_of_a_new_build() {
-    let _dog = watchdog("seeded_merges_keep_every_pack_and_the_pages_of_a_new_build", LIMIT);
     const SEEDS: u64 = 1_200;
     const STEPS: u64 = 6;
+    let trace = ProgressTrace::new("seeded_merges_keep_every_pack_and_the_pages_of_a_new_build", &[
+        ("verified_merges", (SEEDS * STEPS) as usize),
+    ]);
     let mut merges = 0u64;
     let (mut reused, mut written, mut new_arm) = (0u64, 0u64, 0u64);
     for seed in 0..SEEDS {
@@ -1113,10 +1463,12 @@ fn seeded_merges_keep_every_pack_and_the_pages_of_a_new_build() {
             written += m.written;
             list = m.list;
             cur = read_pages(&s, list).into_iter().flatten().collect();
+            trace.step(merges as usize);
         }
     }
     eprintln!("seeded merges: {SEEDS} seeds, {merges} merges, {reused} pages named again, {written} objects written, {new_arm} merges with a gap add and a page named again");
     assert!(new_arm > 2_000, "the seeds reach the case of #836: {new_arm}");
+    trace.end_phase();
 }
 
 /// The base of the edge cases (`max_entries` 4; `c` = a cut key):
@@ -1314,9 +1666,13 @@ fn the_seeds_of_836_write_their_exact_counts() {
 /// build, and it writes only the pages whose packs changed and the index.
 #[test]
 fn one_new_pack_on_20000_packs_writes_only_changed_pages() {
-    let _dog = watchdog("one_new_pack_on_20000_packs_writes_only_changed_pages", LIMIT);
+    let trace = ProgressTrace::new("one_new_pack_on_20000_packs_writes_only_changed_pages", &[
+        ("setup", 1), ("verified_seeds", 300),
+    ]);
     let (s, _, _) = driven();
     let (base, _) = build(&s, 1, &names(&s, 20_000, 7));
+    trace.step(1);
+    trace.end_phase();
     let mut hist = std::collections::BTreeMap::<u64, u64>::new();
     for i in 20_000..20_300u64 {
         let (r1, n) = probe_inputs(&s, i);
@@ -1325,6 +1681,8 @@ fn one_new_pack_on_20000_packs_writes_only_changed_pages() {
         let m2 = check_merge(&s, m1.list, &[n], &[], id + 1);
         assert!((2..=4).contains(&m2.written), "seed {i}: {} objects", m2.written);
         *hist.entry(m2.written).or_default() += 1;
+        trace.step((i - 20_000 + 1) as usize);
     }
     eprintln!("one new pack on 20,000 packs: objects written {hist:?}");
+    trace.end_phase();
 }
