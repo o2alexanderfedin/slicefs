@@ -1,0 +1,54 @@
+# 71-17 mutations of the product fix (each built and run on the three command tests of busy_exit_codes.rs)
+## M1: finish() closes (and so flushes) a failed build again
+== M1 / seed_on_a_busy_store_exits_75 (run 1): exit 101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.24s
+the seed on a busy store: exit 75 after 14s, 5 waits gave up: <tmp>/src/f000: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'seed_on_a_busy_store_exits_75' (142296516) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:579:5:
+assertion `left == right` failed: the seed gave up after 14s, not at the stall limit 7s
+== M1 / import_on_a_busy_store_exits_75 (run 1): exit 101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.10s
+the import (tar view false) on a busy store: exit 75 after 14s, 2 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'import_on_a_busy_store_exits_75' (142296534) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:579:5:
+assertion `left == right` failed: the import (tar view false) gave up after 14s, not at the stall limit 7s
+== M1 / import_whose_tar_view_finish_meets_a_busy_store_exits_75 (run 1): exit 101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.09s
+the import --tar-view of one directory on a busy store: exit 75 after 14s, 2 waits gave up: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'import_whose_tar_view_finish_meets_a_busy_store_exits_75' (142296547) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:579:5:
+assertion `left == right` failed: the import --tar-view of one directory gave up after 14s, not at the stall limit 7s
+## M2: work() does not record the failed file (failed_at stays u64::MAX): a worker takes later files again
+== M2 / seed_on_a_busy_store_exits_75 (run 1): exit 101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.08s
+the seed on a busy store: exit 75 after 14s, 6 waits gave up: <tmp>/src/f000: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'seed_on_a_busy_store_exits_75' (142298607) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:579:5:
+assertion `left == right` failed: the seed gave up after 14s, not at the stall limit 7s
+== M2 / seed_on_a_busy_store_exits_75 (run 2): exit 101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.16s
+the seed on a busy store: exit 75 after 14s, 7 waits gave up: <tmp>/src/f000: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'seed_on_a_busy_store_exits_75' (142298623) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:579:5:
+assertion `left == right` failed: the seed gave up after 14s, not at the stall limit 7s
+== M2 / seed_on_a_busy_store_exits_75 (run 3): exit 101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.08s
+the seed on a busy store: exit 75 after 21s, 8 waits gave up: <tmp>/src/f000: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'seed_on_a_busy_store_exits_75' (142298643) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:579:5:
+assertion `left == right` failed: the seed gave up after 21s, not at the stall limit 7s
+== M2 / import_on_a_busy_store_exits_75 (run 1): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.09s
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== M2 / import_on_a_busy_store_exits_75 (run 2): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.13s
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== M2 / import_on_a_busy_store_exits_75 (run 3): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.09s
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== M2 / import_whose_tar_view_finish_meets_a_busy_store_exits_75 (run 1): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.05s
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== M2 / import_whose_tar_view_finish_meets_a_busy_store_exits_75 (run 2): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.04s
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== M2 / import_whose_tar_view_finish_meets_a_busy_store_exits_75 (run 3): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.04s
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
