@@ -260,9 +260,18 @@ struct Seed<'a> {
 /// The end of each seed: the renew thread stops, then the front gives its
 /// lease back, also after an error. A lost lease ends the seed with
 /// [`crate::lease::seed_lost_text`]: the seed has published nothing.
+///
+/// After an error of the build there is no `close`: a failed seed or import
+/// publishes nothing, so a flush of its objects has no use, and on a busy
+/// store it waits one more stall limit (Plan 71-17: the build gave up at the
+/// stall, and the close waited a second one). The drop of the front then
+/// gives the lease back, with no flush.
 fn finish<T>(cs: &Content, renew: Option<RenewThread>, target: &str, made: SeedResult<T>) -> SeedResult<T> {
     drop(renew);
-    let closed = cs.close();
+    let closed = match made.is_ok() {
+        true => cs.close(),
+        false => Ok(()),
+    };
     if cs.is_failed() {
         return Err(crate::lease::seed_lost_text(target).into());
     }
@@ -703,7 +712,8 @@ type FileFailed = Box<dyn std::error::Error + Send + Sync>;
 /// So the root ID does not depend on the job count. At most 2 * jobs files
 /// are in flight (sent to a worker, not yet applied): the reorder buffer
 /// holds results only (content key and size), never data. The first error
-/// stops the seed; every thread is joined, and nothing is published.
+/// stops the seed; every thread is joined, and nothing is published. After
+/// the first file that fails, no worker starts a later file (see [`work`]).
 fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedOptions, scratch: PathBuf) -> SeedResult<SeedStats> {
     let jobs = opts.jobs.unwrap_or_else(default_jobs).max(1);
     let window = 2 * jobs;
@@ -722,6 +732,8 @@ fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedO
     let job_rx = Mutex::new(job_rx);
     let applied = AtomicU64::new(0);
     let stop = AtomicBool::new(false);
+    // The least job number of a file that failed (`u64::MAX`: none yet).
+    let failed_at = AtomicU64::new(u64::MAX);
     let workers = AtomicUsize::new(0);
     let hooks = &opts.hooks;
     let walk = Walk {
@@ -745,8 +757,8 @@ fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedO
         });
         for _ in 0..jobs {
             let done = done_tx.clone();
-            let (job_rx, stop, workers) = (&job_rx, &stop, &workers);
-            s.spawn(move || work(job_rx, done, cs, hooks, stop, workers));
+            let (job_rx, stop, failed_at, workers) = (&job_rx, &stop, &failed_at, &workers);
+            s.spawn(move || work(job_rx, done, cs, hooks, stop, failed_at, workers));
         }
         drop(done_tx);
         // The receivers drop when it returns: a walk that waits on a full
@@ -768,20 +780,30 @@ fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedO
 }
 
 /// A worker: it takes file jobs until the walk ends, and sends each result.
-/// After an error of the seed (`stop`) it drops its jobs.
-fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Content, hooks: &SeedHooks, stop: &AtomicBool, workers: &AtomicUsize) {
+/// After an error of the seed (`stop`) it drops its jobs. It also drops each
+/// job after the first file that failed (`failed_at`, the least job number of
+/// a failed file): the seed fails at or before that file, so a later file is
+/// never applied, and on a busy store its put would wait a new stall limit
+/// (Plan 71-17). The apply thread never waits for a dropped job: one channel
+/// gives the jobs in order, so each job before a failed one was taken before
+/// it, and a taken job that is not after a failed one always sends its
+/// result.
+fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Content, hooks: &SeedHooks, stop: &AtomicBool, failed_at: &AtomicU64, workers: &AtomicUsize) {
     let _end = ThreadEnd(hooks.thread_end.as_deref());
     workers.fetch_add(1, Ordering::Relaxed);
     loop {
         let next = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
         let Ok(job) = next else { return };
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || job.seq > failed_at.load(Ordering::Relaxed) {
             continue;
         }
         // A panic is an error of this file: the apply thread must not wait
         // for a result that never comes.
         let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store_file(&job.path, cs, hooks)))
             .unwrap_or_else(|_| Err(format!("{}: the seed worker panicked", job.path.display()).into()));
+        if stored.is_err() {
+            failed_at.fetch_min(job.seq, Ordering::Relaxed);
+        }
         if done.send((job.seq, stored)).is_err() {
             return;
         }
