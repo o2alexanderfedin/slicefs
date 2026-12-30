@@ -30,8 +30,8 @@ files_reviewed_list:
 findings:
   critical: 1
   warning: 4
-  info: 5
-  total: 10
+  info: 6
+  total: 11
   necessity: 1
 status: issues_found
 ---
@@ -53,7 +53,7 @@ The core design holds:
 - `CellGuard` gives the cell lock back on every path through RAII. Every locked branch either publishes, returns an error, or calls `wait_step` (which unlocks the cell). After `published()` the next turn is optimistic again, so no locked branch can loop while it holds the cell.
 - `off` keeps the old EIO-at-16 rule and the old `step_tries` count. The only difference is a 16th drop caused by a retire in `drain_lined_up` (IN-02).
 - Each counter moves exactly once per event: one per drop, one per locked step, and `step_tries` only in `off`.
-- No globals: the policy goes from `App` to `set_step_policy`.
+- No globals: the policy goes from `App` to `set_step_policy`. Every writable production file system gets it: `start_in` (`mount.rs:1455`) and `recovery_fs` (`mount.rs:294`). `follow.rs:241` is read-only, and every other `SliceFsFilesystem::new` call is in a `#[cfg(test)]` module.
 - Per-file memory stays bounded: a locked step does the same bounded copy as an unlocked one.
 - The tests are not tautological. Each site has 15/16/17/1000 cases that check the end state (pending drained, cost under the cap, exact counter deltas). The real-fsync tests say openly that their errno part is a control. The spikes use the manual clock with bounded real-time watchdogs.
 
@@ -62,6 +62,7 @@ Concerns:
 2. **WR-01.** "Other files do not wait" (docs and SC4) is false through the namespace stripes. A chmod, utimens or xattr change of file A during A's locked step holds `stripe(A)`, and open, close, create and unlink of unrelated inodes in that stripe then wait for A's store I/O.
 3. **WR-02.** The store-wide `--step-fallback` check reports the config key, not the policy that the host actually runs.
 4. **WR-03.** `Config` gets a new public field, which breaks struct literals in embedding programs. The release notes do not say so.
+5. **IN-06.** A stop signal does not end a wait on the cell lock behind a locked step. The research accepts this, but no test covers it.
 
 ## Public API changes
 
@@ -82,7 +83,7 @@ Concerns:
 
 ## Critical Issues
 
-### CR-01: The locked twins turn a store read error into "empty file" (silent data loss, not an honest errno)
+### CR-01: A store read error becomes "empty file" in the locked twins (pre-existing, copied into the locked twins): silent data loss, not an honest errno
 
 **File:** `crates/slicefs/src/filesystem.rs:4381`, `:4435`, `:5659`; `:3390` (reached through `to_overlay_fallback`); `:3285-3288` (`has_content`)
 **Issue:** The locked paths that this phase adds call two helpers that swallow store errors:
@@ -146,7 +147,7 @@ The store-wide check exists so that a join gets the value it asks for, and here 
 
 **File:** `crates/slicefs/src/config.rs:18`; `docs/releases/whats-new.md` (section "Changes for programs that embed SliceFS")
 **Issue:** At `v2.9.2`, `Config` is `pub struct Config { pub host, pub s3, pub mount, pub gc }`, with `#[derive(Default)]` and no `#[non_exhaustive]` (`git show v2.9.2:crates/slicefs/src/config.rs`). An embedding program that writes `Config { host, s3, mount, gc }` or `let Config { host, s3, mount, gc } = c;` no longer compiles after this change. `whats-new.md` calls the release "a patch release". Its embedder section names the `Tuning::slot_wait` break and `AppBuilder::step_policy`, but not this break.
-**Fix:** Add a line to the embedder section: "`Config` has a new field `write` (`WriteConfig`). A struct literal of `Config` needs `write: Default::default()` or `..Default::default()`; an exhaustive pattern needs `write` or `..`." Also mark the types that are new in this phase `#[non_exhaustive]` now, while it costs nothing (`WriteConfig`, `StepFallback`, `StepDecision`), so the next key or variant does not repeat this break.
+**Fix:** Add a line to the embedder section: "`Config` has a new field `write` (`WriteConfig`). A struct literal of `Config` needs `write: Default::default()` or `..Default::default()`; an exhaustive pattern needs `write` or `..`." Also mark the enums that are new in this phase `#[non_exhaustive]` now, while it costs nothing (`StepFallback`, `StepDecision`), so the next variant does not repeat this break. Do not put it on `WriteConfig`: on a struct it also stops `..Default::default()` in another crate, and the sibling config structs do not have it.
 
 ### WR-04: Impossible-state guard — `g.stepping.is_some()` before each locked stream step
 
@@ -191,6 +192,12 @@ So `wait_step(); continue` never runs. `to_overlay_in` already has `debug_assert
 **File:** `crates/slicefs/src/app.rs:84-91`
 **Issue:** The doc says "the policy that `AppBuilder::step_policy` gives, else the policy of `write.step_fallback` of the config". The provided body returns `policy_of(STEP_FALLBACK_DEFAULT)` and reads no config. Another implementer of `HostPlaces` gets `After(3)` whatever its config says.
 **Fix:** Change the doc to "Default: `After(3)`. `App` returns the injected policy or the policy of `write.step_fallback`."
+
+### IN-06: A stop does not end a wait on the cell lock behind a locked step
+
+**File:** `crates/slicefs/src/filesystem.rs:2319-2324` (`lock_cell`), `:812-853` (`wait_step`)
+**Issue:** A request that waits for the token of an unlocked step (`wait_step`) ends at once when the stop flag of the store is set. A request that waits in `lock_cell` behind a locked step has no stop flag and no deadline. The holder's slot wait does not read the stop flag either (`docs/user/config.md`). So after the first stop signal, the reader, fsync or release of file A can still wait up to `mount.stall_limit` (60 s by default) for the holder. Before this phase it got EIO within one second. The research accepts this ("a mutex waiter has no stop flag, deadline or `pool::tick()` of its own, so its bound is the bound of the holder", CONTEXT D-02). No test stops a mount during a locked step: spike (a) ends the step by the stall, not by a stop.
+**Fix:** Add a test that sends the stop while a locked step is parked in a slot wait, and assert the unmount time bound. Or let the locked step's store wait read the stop flag.
 
 ---
 
