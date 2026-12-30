@@ -1,0 +1,40 @@
+# kind: red before the change of 72-05 (site B, drain_lined_up; base = 409b037b)
+# command: cargo test -p slicefs-cli --test step_fallback -- sites_b_
+635 | pub(crate) struct cuse_init_in {
+644 | pub(crate) struct cuse_init_out {
+689 | pub(crate) struct fuse_ioctl_iovec {
+815 | pub(crate) struct fuse_notify_retrieve_out {
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.50s
+     Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
+running 4 tests
+test sites_b_drain_drop_16 ... FAILED
+test sites_b_drain_drop_17 ... FAILED
+test sites_b_drain_drop_1000 ... FAILED
+test sites_b_drain_drop_15 ... ok
+failures:
+---- sites_b_drain_drop_16 stdout ----
+[01:34:44.751][FUSE] test_write: CAS I/O error while draining pending writes: 5
+thread 'sites_b_drain_drop_16' (141910596) panicked at crates/slicefs-cli/tests/step_fallback.rs:779:5:
+assertion `left == right` failed: the lined-up pending write was streamed (no pending bytes left)
+  left: 16384
+ right: 0
+---- sites_b_drain_drop_17 stdout ----
+[01:34:44.751][FUSE] test_write: CAS I/O error while draining pending writes: 5
+thread 'sites_b_drain_drop_17' (141910597) panicked at crates/slicefs-cli/tests/step_fallback.rs:779:5:
+assertion `left == right` failed: the lined-up pending write was streamed (no pending bytes left)
+  left: 16384
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+---- sites_b_drain_drop_1000 stdout ----
+[01:34:44.792][FUSE] test_write: CAS I/O error while draining pending writes: 5
+thread 'sites_b_drain_drop_1000' (141910594) panicked at crates/slicefs-cli/tests/step_fallback.rs:779:5:
+assertion `left == right` failed: the lined-up pending write was streamed (no pending bytes left)
+  left: 16384
+ right: 0
+failures:
+    sites_b_drain_drop_1000
+    sites_b_drain_drop_16
+    sites_b_drain_drop_17
+test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.83s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`

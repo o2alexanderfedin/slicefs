@@ -3571,27 +3571,44 @@ impl SliceFsFilesystem {
 
     /// Push the pending writes of the stream of `g` that now start at its
     /// end, one stream step each, with the I/O unlocked. A dropped step is
-    /// tried again (at most `STEP_TRIES` in a row, then EIO; the entry then
-    /// stays pending).
+    /// tried again; after K dropped steps in a row (the policy of the file
+    /// system) the next step runs with the cell locked (#655, D-01), cannot
+    /// be dropped, and the entry is streamed. With `write.step_fallback =
+    /// off`: at most `STEP_TRIES` in a row, then EIO (counted in
+    /// `step_tries`), and the entry stays pending. The count of drops is of
+    /// this call to `drain_lined_up` (D-06).
     fn drain_lined_up(&self, g: &mut CellGuard<'_>) -> Result<(), i32> {
-        let mut drops = 0usize;
+        let mut tries = self.tries();
         loop {
             if g.retired {
                 return Ok(());
+            }
+            let decision = tries.decide();
+            if decision == StepDecision::GiveUp {
+                tries.gave_up();
+                return Err(libc::EIO);
             }
             let WriteMode::Streaming { next_expected_offset, pending, .. } = &g.file.write_mode else {
                 return Ok(());
             };
             let o = *next_expected_offset;
             let Some(v) = pending.get(&o).cloned() else { return Ok(()) };
-            if self.stream_step(g, o, &v, Some(o))? {
-                drops = 0;
-            } else {
-                drops += 1;
-                if drops >= STEP_TRIES {
-                    self.flush_ctl.busy_sources.step_tries.fetch_add(1, Ordering::Relaxed);
-                    return Err(libc::EIO);
+            if decision == StepDecision::Locked {
+                // The fallback (#655, D-01): the step runs with the cell
+                // locked and cannot be dropped. No token is in flight unless
+                // another writer started a step while the cell was unlocked.
+                if g.stepping.is_some() {
+                    g.wait_step()?;
+                    continue;
                 }
+                tries.fell_back();
+                let r = self.stream_step_fallback(g, o, &v, Some(o));
+                locked_step_done(r, &mut g.notes, "drain")?;
+                tries.published();
+            } else if self.stream_step(g, o, &v, Some(o))? {
+                tries.published();
+            } else {
+                tries.dropped();
             }
         }
     }

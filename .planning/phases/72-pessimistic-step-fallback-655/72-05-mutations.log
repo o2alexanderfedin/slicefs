@@ -1,0 +1,21 @@
+# 72-05 mutations: the code and the tests of the task are staged; one break is applied to a staged file; one test runs with --exact; the file is restored from the index (git checkout --). RESULT red only when one test ran, it panicked and the exit is not 0.
+
+## M5: the drain ignores the Locked decision (crates/slicefs/src/filesystem.rs)
+test sites_b_drain_drop_16 ... FAILED
+thread 'sites_b_drain_drop_16' (141924516) panicked at crates/slicefs-cli/tests/step_fallback.rs:782:5:
+assertion `left == right` failed: 3 steps_dropped, 1 step_fallbacks, and no step_tries (no EIO exit)
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 0, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 16, step_fallbacks: 0 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.30s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M5: red
+file restored from the index: True
+
+## M35: the drain keeps an exit at STEP_TRIES in After mode (crates/slicefs/src/filesystem.rs)
+test policy_after_20_drain_drop_1000 ... FAILED
+thread 'policy_after_20_drain_drop_1000' (141929363) panicked at crates/slicefs-cli/tests/step_fallback.rs:840:5:
+assertion `left == right` failed: 20 steps_dropped, 1 step_fallbacks, no step_tries
+  left: BusySnapshot { slot_wait: 0, step_wait: 0, step_tries: 1, request_deadline: 0, gate_deadline: 0, parked_queue_space: 0, busy_limit: 0, steps_dropped: 16, step_fallbacks: 0 }
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.62s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M35: red
+file restored from the index: True

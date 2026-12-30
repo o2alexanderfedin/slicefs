@@ -704,3 +704,146 @@ fn policy_always_locked_append_to_a_file_with_content() {
     fs.test_release(ino, fh).unwrap();
     assert!(fs.test_read(ino, 0, 1 << 20).unwrap() == model, "content after the release");
 }
+
+// ---- site B: drain_lined_up (Plan 72-05) ---------------------------------------------
+
+/// What one write that lines a pending write up left behind, with `drops`
+/// dropped drain steps armed.
+struct Drain {
+    fs: Arc<SliceFsFilesystem>,
+    _dir: TempDir,
+    ino: u64,
+    fh: u64,
+    model: Vec<u8>,
+    result: Result<u32, i32>,
+    before: BusySnapshot,
+    after: BusySnapshot,
+    /// The dirty cost of the file on return (the bytes of its pending writes).
+    cost_after: usize,
+}
+
+/// A new stream file with 16 KiB in order at 0, then 16 KiB at 32 KiB (ahead
+/// of the stream: a pending write), then 16 KiB at 16 KiB (in order: it
+/// publishes, and `drain_lined_up` then streams the entry at 32 KiB). A push
+/// hook arms `test_drop_steps(drops)` at its second call only: the first call
+/// is the in-order step of the last write, the second is the first drain step,
+/// whose Phase C then sees the drop. The hook is removed and the drops are
+/// disarmed after the write.
+fn drain_with(policy: Option<Arc<dyn StepPolicy>>, drops: usize) -> Drain {
+    let (mut fs, dir) = fresh_fs();
+    if let Some(p) = policy {
+        fs.set_step_policy(p);
+    }
+    let fs = Arc::new(fs);
+    let (ino, fh) = fs.test_create(1, "d", 0o644, 0, 0, 0).unwrap();
+    let mut model = Vec::new();
+    for (seed, off) in [(95, 0), (96, 32 * KIB)] {
+        let part = seeded(seed, 16 * KIB);
+        fs.test_write(fh, off as u64, &part).unwrap();
+        put(&mut model, off, &part);
+    }
+    assert_eq!(fs.test_dirty_cost(ino), 16 * KIB, "the write at 32 KiB is pending");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook = {
+        let (fs, calls) = (fs.clone(), calls.clone());
+        Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                fs.test_drop_steps(drops);
+            }
+        })
+    };
+    fs.test_set_push_hook(Some(hook));
+    let mid = seeded(97, 16 * KIB);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    let result = fs.test_write(fh, 16 * KIB as u64, &mid);
+    fs.test_set_push_hook(None);
+    fs.test_drop_steps(0);
+    let after = counters.snapshot();
+    if result.is_ok() {
+        put(&mut model, 16 * KIB, &mid);
+    }
+    let cost_after = fs.test_dirty_cost(ino);
+    Drain { fs, _dir: dir, ino, fh, model, result, before, after, cost_after }
+}
+
+fn drain(drops: usize) -> Drain {
+    drain_with(None, drops)
+}
+
+/// The checks of the site B tests: the write is in, the lined-up entry was
+/// streamed (no pending bytes left), `step_tries` did not move, and the
+/// content is right before and after the release.
+fn check_drain(r: Drain) {
+    assert_eq!(r.result, Ok(16 * KIB as u32), "the write returns success");
+    assert_eq!(r.cost_after, 0, "the lined-up pending write was streamed (no pending bytes left)");
+    // The default policy `After(3)`: 3 dropped drain steps, then one locked
+    // step. The in-order step of the write itself was not dropped.
+    assert_eq!(
+        r.after,
+        BusySnapshot { steps_dropped: r.before.steps_dropped + 3, step_fallbacks: r.before.step_fallbacks + 1, ..r.before },
+        "3 steps_dropped, 1 step_fallbacks, and no step_tries (no EIO exit)"
+    );
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content before the release");
+    r.fs.test_release(r.ino, r.fh).unwrap();
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content after the release");
+}
+
+/// A declared control: 15 dropped drain steps in a row end with the 16th step
+/// published, with the old rule and with the fallback.
+#[test]
+fn sites_b_drain_drop_15() {
+    check_drain(drain(15));
+}
+
+/// 16 dropped drain steps in a row: the old rule leaves the entry pending.
+#[test]
+fn sites_b_drain_drop_16() {
+    check_drain(drain(16));
+}
+
+#[test]
+fn sites_b_drain_drop_17() {
+    check_drain(drain(17));
+}
+
+#[test]
+fn sites_b_drain_drop_1000() {
+    check_drain(drain(1000));
+}
+
+/// The policy `Off` is the old rule at the drain: 16 dropped steps in a row
+/// end the drain with EIO (it only prints it), count one `step_tries` and 16
+/// `steps_dropped`, no fallback. The write is in and returns success, and the
+/// entry stays pending (a read composes it).
+#[test]
+fn policy_off_drain_drop_16_leaves_the_entry_pending() {
+    let r = drain_with(Some(Arc::new(Off)), 16);
+    assert_eq!(r.result, Ok(16 * KIB as u32), "the write returns success");
+    assert_eq!(
+        r.after,
+        BusySnapshot { step_tries: r.before.step_tries + 1, steps_dropped: r.before.steps_dropped + 16, ..r.before },
+        "one step_tries, 16 steps_dropped, no step_fallbacks"
+    );
+    assert_eq!(r.cost_after, 16 * KIB, "the entry stays pending");
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "a read composes the pending write");
+    r.fs.test_release(r.ino, r.fh).unwrap();
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content after the release");
+}
+
+/// K above 16 is valid at the drain too: with `After(20)`, 1000 armed drops
+/// give 20 dropped steps, then one locked step, and the entry is streamed.
+#[test]
+fn policy_after_20_drain_drop_1000() {
+    let r = drain_with(Some(Arc::new(After(20))), 1000);
+    assert_eq!(r.result, Ok(16 * KIB as u32), "the write returns success");
+    assert_eq!(
+        r.after,
+        BusySnapshot { steps_dropped: r.before.steps_dropped + 20, step_fallbacks: r.before.step_fallbacks + 1, ..r.before },
+        "20 steps_dropped, 1 step_fallbacks, no step_tries"
+    );
+    assert_eq!(r.cost_after, 0, "the entry was streamed");
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content before the release");
+    r.fs.test_release(r.ino, r.fh).unwrap();
+    assert!(r.fs.test_read(r.ino, 0, 1 << 20).unwrap() == r.model, "content after the release");
+}
