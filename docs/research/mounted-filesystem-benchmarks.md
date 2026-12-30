@@ -1,9 +1,97 @@
 # Mounted filesystem workload qualification
 
-Status: first real mounted FUSE diagnostic completed; balanced independent
-repetition and further competitor/environment qualification remain pending. The existing [artifact retention and delivery report](real-workload-benchmarks.md)
+Status: six independent balanced local mounted FUSE rounds completed;
+the [S3QL 6.3.1 local double-order diagnostic](mounted-s3ql-benchmark.md) also passed; further competitor/environment qualification remains pending. The existing [artifact retention and delivery report](real-workload-benchmarks.md)
 is supplemental. Do not use tar, restic, or a full materialization operation as
 the comparator for live filesystem access.
+
+## Six independent balanced mounted trials (2026-12-29 UTC)
+
+**Qualified result:** every arm in every one of six fully balanced order
+permutations mounted successfully, completed the normal POSIX workload,
+unmounted/remounted, executed and built/ran the Go program, and verified the
+complete file manifest. That is 18 independent fresh stores, 36 real mounts
+and 54 verified SDK trees (14,738 / 14,738 / 14,740 paths in each arm).
+No archive or library-only shortcut was used.
+
+The same three pinned SDKs total 678.72 MiB of logical regular-file data.
+Configuration is identical to the diagnostic below, except that every
+permutation is represented and stores are removed only after unmount.
+Each arm occurred twice in each of the three execution positions. The
+container base digest was unchanged; actual balanced image ID
+`sha256:982afa5f56a9ffcd1cd5e5d72a78ccf4714a83eb847ad26d7762ceb111e5f604`.
+The independent client remounts and mount identity checks are retained.
+
+### Balanced results
+
+Each displayed cell is the median of six independent rounds, followed by
+the observed min–max. Copy and fsync are **sums** over the three SDK
+versions within each round; tool/read/build values are the within-round
+median of three distinct SDK versions. The paired ratio column is the
+median of the six **same-round** JuiceFS/SliceFS 2.9.2 ratios, not the ratio
+of separate medians. Larger than 1 favors SliceFS for elapsed time or
+allocation. No p95/p99 or significance claims are justified by six
+independent rounds.
+
+| Metric | SliceFS 2.8.0 | SliceFS 2.9.2 | JuiceFS 1.4.2 | Paired ratio (range) |
+| --- | ---: | ---: | ---: | ---: |
+| POSIX copy (s) | 32.81 (29.34–39.11) | 29.83 (28.79–38.88) | 134.94 (128.33–135.93) | 4.44× (3.47–4.65) |
+| File/directory fsync (s) | 10.51 (9.27–14.20) | 11.67 (9.62–19.28) | 45.08 (42.62–46.67) | 3.80× (2.21–4.67) |
+| Copy + fsync (s) | 42.91 (39.64–53.31) | 40.78 (39.49–55.27) | 180.19 (171.67–182.09) | 4.33× (3.15–4.61) |
+| Allocated after populate unmount (MiB) | 129.13 (129.12–129.14) | 129.12 (129.11–129.14) | 369.84 (369.82–369.85) | 2.86× (2.864–2.865) |
+| Allocated after read unmount (MiB) | 129.13 (129.12–129.14) | 129.12 (129.12–129.15) | 365.98 (365.97–365.98) | 2.83× (2.834–2.835) |
+| Apparent after populate (MiB) | 129.07 (129.06–129.08) | 129.06 (129.06–129.08) | 249.61 (249.59–249.61) | 1.93× (1.934–1.934) |
+| First tool execution (ms) | 103.60 (72.37–122.42) | 85.98 (77.76–98.92) | 256.74 (215.18–347.25) | 2.86× (2.40–4.47) |
+| First metadata walk (s) | 1.34 (1.23–1.84) | 1.32 (1.17–1.81) | 3.78 (3.31–3.81) | 2.75× (2.10–3.23) |
+| Repeat metadata walk (s) | 1.11 (1.06–1.97) | 1.18 (1.01–1.91) | 3.61 (3.32–3.89) | 3.13× (1.88–3.74) |
+| Binary read after execution (ms) | 118.42 (112.18–188.78) | 112.60 (109.00–131.89) | 106.34 (92.00–120.75) | 0.89× (0.77–1.09) |
+| Repeated binary read (ms) | 118.59 (109.52–169.56) | 112.16 (109.32–122.28) | 51.45 (41.14–53.30) | 0.44× (0.37–0.48) |
+| First offline Go compile/run (s) | 14.12 (13.82–30.96) | 14.06 (13.22–14.56) | 11.94 (10.77–12.49) | 0.83× (0.75–0.90) |
+| Repeat with warm local build cache (s) | 1.36 (1.29–1.59) | 1.32 (1.24–1.41) | 1.50 (1.27–1.69) | 1.12× (0.99–1.30) |
+| Clean populate unmount (s) | 0.39 (0.25–1.61) | 0.39 (0.33–1.36) | 0.14 (0.12–0.17) | 0.37× (0.11–0.46) |
+| Clean read unmount (s) | 0.14 (0.12–0.23) | 0.14 (0.12–0.15) | 0.20 (0.17–0.24) | 1.49× (1.33–1.65) |
+
+The robust result is **4.33× median paired faster copy + fsync** and
+**65.1% lower allocated disk footprint** than JuiceFS under this specific
+local workload, with all paired rounds favoring SliceFS. First executable
+use and metadata walks also favored SliceFS. JuiceFS won repeated binary
+read, first compile/run and clean populate unmount. The balanced comparison
+does not show a large consistent gain for 2.9.2 over 2.8.0 in this workload:
+copy + fsync only 1.045× median paired, range 0.717–1.145. The single
+diagnostic below materially overstated the version-to-version speedup.
+Retain both favorable and unfavorable measurements.
+
+Allocation includes backing store, SQLite database and WAL/SHM where
+applicable, client/journal/cache directories and the empty unmounted
+mountpoint. It excludes fixtures, downloaded tool binaries, logs and the
+external Go build cache. Apparent versus allocated bytes distinguish the
+compressed logical stored footprint from block allocation; neither is a
+pure deduplication ratio. These are local product configurations with
+different cache and durability semantics; equivalent physical durability
+under crash/power loss has not been established. The host is not guaranteed
+exclusive and no cache dropping was performed. Mount readiness is dominated
+by the same one-second polling cadence. CPU/RSS, remote S3 request/wire
+bytes, tail latency and distributed workloads remain open.
+
+### Raw evidence and reproduction
+
+- [Exact six-permutation orchestration](../../benchmarks/real-workloads/mounted-balanced.sh)
+  and [same SDK harness](../../benchmarks/real-workloads/mounted_sdk.py).
+  Use a fresh dedicated Linux FUSE-enabled container with no host Docker
+  socket, and the prerequisites/configuration below.
+- [648 sanitized operation/verification records](data/mounted-sdk-balanced-operations-2026-12-29.jsonl)
+  and [288 allocation component records](data/mounted-sdk-balanced-allocation-2026-12-29.jsonl).
+- [18 per-round aggregates](data/mounted-sdk-balanced-rounds-2026-12-29.jsonl).
+  Raw trial positions are embedded in the operation and allocation records.
+  [Summary generator](../../benchmarks/real-workloads/summarize_mounted_balanced.py)
+  reconstructs all aggregates from these sanitized records.
+- No private runner URLs, logs, machine identifiers or scratch paths are
+  included. The original successful test recorded each actual FUSE arm
+  and all six permutations.
+
+Next: qualify S3QL as a block-deduplicating FUSE comparator, ZeroFS with
+its real FUSE client, then comparable products using the same S3-compatible
+endpoint. Keep local, remote and distributed scenarios distinct.
 
 ## Measured diagnostic: local mounted Go SDK workload (2026-12-29 UTC)
 

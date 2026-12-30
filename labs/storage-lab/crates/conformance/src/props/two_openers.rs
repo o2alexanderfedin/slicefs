@@ -12,9 +12,9 @@ use super::common::{
     Cases, Check, Failures, Say, all_there, gc, head_number, ids, next_head, objects, put, record,
     replay, writer,
 };
-use crate::gate::{Beside, OTHER, View, beside, stops};
+use crate::gate::{Beside, OTHER, RaceTrace, View, beside, stops};
 use crate::{BOTH, Backend, Lab, Outcome, Property};
-use lab_facade::{CrashModel, ErrorKind, Exec, OpenMode, Session, World};
+use lab_facade::{CrashModel, ErrorKind, Exec, OpenMode, Session, StoreError, World};
 use std::sync::Arc;
 
 pub(crate) const PROPERTY: Property = Property {
@@ -113,40 +113,213 @@ fn hosts(lab: &Lab, model: CrashModel, two: bool) -> Check<Hosts> {
     Ok(h)
 }
 
+/// Preserve the typed result of the last commit, together with the session
+/// whose put, log append and fsync have already returned Ok.
+enum FastRun {
+    Complete(Arc<dyn Session>),
+    CommitConflict(Arc<dyn Session>, StoreError),
+}
+
 /// What the writers do beside the slow open. Gives the fast one.
-fn others(lab: &Lab, h: &Hosts, way: Way) -> Check<Arc<dyn Session>> {
+fn others(lab: &Lab, h: &Hosts, way: Way, trace: &Arc<RaceTrace>) -> Check<FastRun> {
+    let world = View::of_host_traced(&h.shared, &h.fast, trace.clone(), "fast").world();
+    for i in 1..way.openers {
+        let s = writer(lab, &world)?;
+        trace.note(
+            "fast",
+            format!("intermediate open {i} Ok epoch={}", s.epoch().0),
+        );
+        let version = next_head(&*s, 10 + i)?;
+        trace.note(
+            "fast",
+            format!("intermediate commit {i} Ok version={version:?}"),
+        );
+    }
+    let s = writer(lab, &world)?;
+    trace.note("fast", format!("open Ok epoch={}", s.epoch().0));
+    put(&*s, &objects(2, N, LEN))?;
+    trace.note("fast", "put Ok".into());
+    s.log_append(&record(FAST)).say("log_append")?;
+    trace.note("fast", "log_append Ok".into());
+    s.fsync().say("fsync")?;
+    trace.note("fast", "fsync Ok".into());
+    if way.commits {
+        let expected = s.head().say("head")?.map(|(_, v)| v);
+        match s.commit(expected.as_ref(), &super::common::head(20)) {
+            Ok(version) => trace.note("fast", format!("commit Ok version={version:?}")),
+            Err(e) if e.kind == ErrorKind::CasConflict => {
+                trace.note("fast", format!("commit Err {e}"));
+                return Ok(FastRun::CommitConflict(s, e));
+            }
+            Err(e) => return Err(format!("commit: {e}")),
+        }
+    } else {
+        s.barrier().say("barrier")?;
+        trace.note("fast", "barrier Ok".into());
+    }
+    Ok(FastRun::Complete(s))
+}
+
+/// A deadline can release the paused opener before the fast script commits.
+/// In that schedule a later epoch can legitimately fence the final commit.
+/// Prove that outcome, including the acknowledged log and earlier commits,
+/// instead of treating any conflict as success or retrying the failed call.
+fn after_commit_conflict(
+    lab: &Lab,
+    h: &Hosts,
+    way: Way,
+    slow: Arc<dyn Session>,
+    fast: Arc<dyn Session>,
+) -> Check<Arc<dyn Session>> {
+    if way.two_hosts || !way.commits || slow.epoch() <= fast.epoch() {
+        return Err("a commit conflict is not proven to be a newer same-host writer".into());
+    }
+    let old_head = if way.openers == 1 { 1 } else { 9 + way.openers };
+    let records = if way.openers == 1 {
+        vec![record(FIRST), record(FAST)]
+    } else {
+        vec![record(FAST)]
+    };
+    let check = |s: &dyn Session| -> Check {
+        if head_number(s)?.0 != old_head {
+            return Err("the conflicted commit changed the acknowledged head".into());
+        }
+        if replay(s)? != records {
+            return Err("the acknowledged fsync records were lost or duplicated".into());
+        }
+        all_there(s, &objects(1, N, LEN), "previously committed objects")
+    };
+    check(&*slow)?;
+    fenced(&*fast, &*slow)?;
+    // A rejected older mutation must not change the current head or replay.
+    check(&*slow)?;
+    drop((slow, fast));
+    h.shared.crash();
+    let recovered = writer(lab, &View::of_host(&h.shared, &h.fast).world())?;
+    check(&*recovered)?;
+    // The fast put had no successful barrier or commit, so it was not
+    // promised durable. Re-put it after checking the acknowledged state.
+    // The subsequent commit, crash and GC must preserve all three sets.
+    put(&*recovered, &objects(2, N, LEN))?;
+    can_work(&*recovered, 30, "recovered writer after proven fencing")?;
+    Ok(recovered)
+}
+
+/// Verify every acknowledged final object across reopen and GC.
+fn verify_after_work(
+    lab: &Lab,
+    h: &Hosts,
+    way: Way,
+    newest: Arc<dyn Session>,
+    end_view: impl FnOnce(),
+) -> Check {
+    let sets = [1, 2, 90].map(|k| objects(k, N, LEN));
+    let there = |s: &dyn Session, what: &str| {
+        if head_number(s)?.0 != 30 {
+            return Err(format!("{what}: the head is not the last one"));
+        }
+        sets.iter().try_for_each(|set| all_there(s, set, what))
+    };
+    there(&*newest, "the newest writer")?;
+    drop(newest);
+    end_view();
+    for w in [&h.shared, &h.slow, &h.fast] {
+        w.crash();
+    }
+    for own in [&h.slow, &h.fast] {
+        let s = writer(lab, &View::of_host(&h.shared, own).world())?;
+        there(&*s, "after a crash")?;
+        if !way.two_hosts && !replay(&*s)?.is_empty() {
+            return Err("after a crash: a covered or a late record is replayed".into());
+        }
+        let keep: Vec<_> = sets.iter().flat_map(|set| ids(set)).collect();
+        gc(&*s, &keep)?;
+        there(&*s, "after a crash and a GC")?;
+    }
+    Ok(())
+}
+
+/// Force the same ordering without relying on physical I/O latency or a
+/// wall-clock sleep. This exercises the new oracle even on a fast machine.
+fn ordered_conflict_control(lab: &Lab, model: CrashModel) -> Check<bool> {
+    let way = Way { two_hosts: false, openers: 3, commits: true };
+    let h = hosts(lab, model, false)?;
     let world = View::of_host(&h.shared, &h.fast).world();
     for i in 1..way.openers {
         let s = writer(lab, &world)?;
         next_head(&*s, 10 + i)?;
     }
-    let s = writer(lab, &world)?;
-    put(&*s, &objects(2, N, LEN))?;
-    s.log_append(&record(FAST)).say("log_append")?;
-    s.fsync().say("fsync")?;
-    if way.commits {
-        next_head(&*s, 20)?;
-    } else {
-        s.barrier().say("barrier")?;
+    let fast = writer(lab, &world)?;
+    put(&*fast, &objects(2, N, LEN))?;
+    fast.log_append(&record(FAST)).say("log_append")?;
+    fast.fsync().say("fsync")?;
+    let expected = fast.head().say("head")?.map(|(_, v)| v);
+    let slow = writer(lab, &View::of_host(&h.shared, &h.slow).world())?;
+    match fast.commit(expected.as_ref(), &super::common::head(20)) {
+        Err(e) if e.kind == ErrorKind::CasConflict => {}
+        Err(e) => return Err(format!("ordered stale commit returned {e}")),
+        Ok(_) => return Err("ordered stale commit succeeded".into()),
     }
-    Ok(s)
+    let recovered = after_commit_conflict(lab, &h, way, slow, fast)?;
+    verify_after_work(lab, &h, way, recovered, || ())?;
+    Ok(true)
 }
 
 fn one(lab: &Lab, model: CrashModel, way: Way, at: u64) -> Check<Beside> {
     let h = hosts(lab, model, way.two_hosts)?;
-    let view = View::of_host(&h.shared, &h.slow);
+    let trace = Arc::new(RaceTrace::new());
+    let view = View::of_host_traced(&h.shared, &h.slow, trace.clone(), "slow");
     let slow_world = view.world();
     let (slow, fast, how) = beside(
         &view,
         at,
         OTHER,
-        || lab.candidate.open(&slow_world, OpenMode::Writer),
-        || others(lab, &h, way),
+        || {
+            let got = lab.candidate.open(&slow_world, OpenMode::Writer);
+            trace.note(
+                "slow",
+                match &got {
+                    Ok(s) => format!("open Ok epoch={}", s.epoch().0),
+                    Err(e) => format!("open Err {e}"),
+                },
+            );
+            got
+        },
+        || {
+            let got = others(lab, &h, way, &trace);
+            if let Err(e) = &got {
+                trace.note("fast", format!("Err {e}"));
+            }
+            got
+        },
     );
     if how == Beside::NotStopped {
         return Ok(how);
     }
-    let fast = fast.map_err(|e| format!("the fast writer: {e}"))?;
+    let failure = |e: &str| {
+        format!(
+            "the fast writer: {e}; schedule={how:?}; race trace: {}",
+            trace.report()
+        )
+    };
+    let fast = match fast.map_err(|e| failure(&e))? {
+        FastRun::Complete(s) => s,
+        FastRun::CommitConflict(s, e) => {
+            // Only the final commit after successful fsync, and only an
+            // observed overlap with a strictly newer same-host epoch.
+            if how != Beside::Waited || way.two_hosts {
+                return Err(failure(&e.to_string()));
+            }
+            let slow = slow.map_err(|why| failure(&format!("{e}; slow open: {why}")))?;
+            let recovered = after_commit_conflict(lab, &h, way, slow, s)
+                .map_err(|why| failure(&format!("{e}; {why}")))?;
+            verify_after_work(lab, &h, way, recovered, || view.end())?;
+            if std::env::var_os("LAB_CASES").is_some() {
+                eprintln!("LAB-TWO-OPENERS verified final-commit fencing and recovery; {e}");
+            }
+            return Ok(how);
+        }
+    };
     // The records that a replay must have, when the host is the one of the
     // fast writer.
     let left: Vec<usize> = match (way.commits, way.openers > 1) {
@@ -207,29 +380,7 @@ fn one(lab: &Lab, model: CrashModel, way: Way, at: u64) -> Check<Beside> {
             fast
         }
     };
-    let sets = [1, 2, 90].map(|k| objects(k, N, LEN));
-    let there = |s: &dyn Session, what: &str| {
-        if head_number(s)?.0 != 30 {
-            return Err(format!("{what}: the head is not the last one"));
-        }
-        sets.iter().try_for_each(|set| all_there(s, set, what))
-    };
-    there(&*newest, "the newest writer")?;
-    drop(newest);
-    view.end();
-    for w in [&h.shared, &h.slow, &h.fast] {
-        w.crash();
-    }
-    for own in [&h.slow, &h.fast] {
-        let s = writer(lab, &View::of_host(&h.shared, own).world())?;
-        there(&*s, "after a crash")?;
-        if !way.two_hosts && !replay(&*s)?.is_empty() {
-            return Err("after a crash: a covered or a late record is replayed".into());
-        }
-        let keep: Vec<_> = sets.iter().flat_map(|set| ids(set)).collect();
-        gc(&*s, &keep)?;
-        there(&*s, "after a crash and a GC")?;
-    }
+    verify_after_work(lab, &h, way, newest, || view.end())?;
     Ok(how)
 }
 
@@ -253,6 +404,8 @@ fn each_stop(lab: &Lab, model: CrashModel, way: Way) -> Check<bool> {
 
 fn run(lab: &Lab, model: CrashModel) -> Outcome {
     let mut cases = Cases::default();
+    // The original cases and all their stop points remain mandatory.
+    cases.add("ordered stale commit after acknowledged fsync", ordered_conflict_control(lab, model));
     for two_hosts in [false, true] {
         if two_hosts && model != CrashModel::AckDurable {
             continue;

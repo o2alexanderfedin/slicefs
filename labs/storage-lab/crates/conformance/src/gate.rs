@@ -44,12 +44,41 @@ struct State {
     ended: bool,
 }
 
+/// One in-memory event journal for both sides of a writer race.
+/// No extra storage calls: a trace records only the calls already made.
+pub(crate) struct RaceTrace {
+    start: Instant,
+    events: Mutex<Vec<String>>,
+}
+
+impl RaceTrace {
+    pub(crate) fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn note(&self, role: &str, event: String) {
+        let mut events = self.events.lock().unwrap();
+        events.push(format!(
+            "{}ms {role}: {event}",
+            self.start.elapsed().as_millis()
+        ));
+    }
+
+    pub(crate) fn report(&self) -> String {
+        self.events.lock().unwrap().join(" | ")
+    }
+}
+
 /// See the top of this file.
 pub struct View {
     shared: Arc<dyn World>,
     own: Arc<dyn World>,
     state: Mutex<State>,
     changed: Condvar,
+    trace: Option<(Arc<RaceTrace>, &'static str)>,
 }
 
 impl View {
@@ -60,12 +89,36 @@ impl View {
 
     /// The view of a host that has its own log and local space.
     pub fn of_host(shared: &Arc<dyn World>, own: &Arc<dyn World>) -> Arc<View> {
+        Self::with_trace(shared, own, None)
+    }
+
+    pub(crate) fn of_host_traced(
+        shared: &Arc<dyn World>,
+        own: &Arc<dyn World>,
+        trace: Arc<RaceTrace>,
+        role: &'static str,
+    ) -> Arc<View> {
+        Self::with_trace(shared, own, Some((trace, role)))
+    }
+
+    fn with_trace(
+        shared: &Arc<dyn World>,
+        own: &Arc<dyn World>,
+        trace: Option<(Arc<RaceTrace>, &'static str)>,
+    ) -> Arc<View> {
         Arc::new(View {
             shared: shared.clone(),
             own: own.clone(),
             state: Mutex::default(),
             changed: Condvar::new(),
+            trace,
         })
+    }
+
+    fn note(&self, event: impl FnOnce() -> String) {
+        if let Some((trace, role)) = &self.trace {
+            trace.note(role, event());
+        }
     }
 
     pub fn world(self: &Arc<Self>) -> Arc<dyn World> {
@@ -117,6 +170,7 @@ impl View {
     /// The stopped thread goes on.
     pub fn release(&self) {
         self.lock().released = true;
+        self.note(|| "gate released".into());
         self.changed.notify_all();
     }
 
@@ -151,12 +205,14 @@ impl View {
             return Ok(());
         }
         s.stopped = true;
+        self.note(|| format!("gate stopped at {n}: {space:?}.{op}"));
         self.changed.notify_all();
         let (mut s, _) = self
             .changed
             .wait_timeout_while(s, MAX, |s| !s.released)
             .unwrap();
         s.stopped = false;
+        self.note(|| format!("gate resumed at {n}: released={}", s.released));
         if s.ended { gone() } else { Ok(()) }
     }
 }
@@ -275,8 +331,23 @@ impl BlobSpace for View {
     fn limits(&self) -> BlobLimits {
         self.shared.blobs().expect("the space is there").limits()
     }
+    fn put(&self, key: &str, data: &[u8], cond: PutCond<'_>) -> Result<Version> {
+        self.enter(Space::Blob, "put")?;
+        let conditional = !matches!(cond, PutCond::Always);
+        if conditional {
+            self.note(|| format!("blob.put {key} {cond:?} begin"));
+        }
+        let got = self
+            .shared
+            .blobs()
+            .expect("the space is there")
+            .put(key, data, cond);
+        if conditional {
+            self.note(|| format!("blob.put {key} {got:?}"));
+        }
+        got
+    }
     pass! { BlobSpace, Blob, shared.blobs:
-        fn put(&self, key: &str, data: &[u8], cond: PutCond<'_>) -> Result<Version>;
         fn head(&self, key: &str) -> Result<Option<(u64, Version)>>;
         fn get_range(&self, key: &str, off: u64, buf: &mut [u8]) -> Result<usize>;
         fn delete(&self, keys: &[&str]) -> Result<()>;
@@ -296,9 +367,19 @@ impl BlobSpace for View {
 }
 
 impl RefSpace for View {
+    fn cas(&self, key: &str, expected: Option<&Version>, new: &[u8]) -> Result<Version> {
+        self.enter(Space::Ref, "cas")?;
+        self.note(|| format!("ref.cas {key} expected={expected:?} begin"));
+        let got = self
+            .shared
+            .refs()
+            .expect("the space is there")
+            .cas(key, expected, new);
+        self.note(|| format!("ref.cas {key} {got:?}"));
+        got
+    }
     pass! { RefSpace, Ref, shared.refs:
         fn get(&self, key: &str) -> Result<Option<(Vec<u8>, Version)>>;
-        fn cas(&self, key: &str, expected: Option<&Version>, new: &[u8]) -> Result<Version>;
         fn sync(&self) -> Result<()>;
     }
 }
