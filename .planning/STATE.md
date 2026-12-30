@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 71
 current_phase_name: "Release, replay and commit on a busy store (#422)"
 status: planning
-stopped_at: Completed 72-05-PLAN.md
-last_updated: "2026-12-30T02:14:27.180Z"
+stopped_at: Completed 72-06-PLAN.md
+last_updated: "2026-12-30T02:33:03.000Z"
 last_activity: 2026-12-26
 last_activity_desc: Phase 70 complete, transitioned to Phase 71
-state_head: a8b073fa0a82d13b023639f6ca9966f777b1bb20
+state_head: f101d00803b9a36a004e1d42b8406b10ccd7747d
 progress:
   total_phases: 7
   completed_phases: 1
   total_plans: 30
-  completed_plans: 27
+  completed_plans: 28
   percent: 14
 ---
 
@@ -163,6 +163,7 @@ Last activity: 2026-12-30 — 71-18: the give-up state of a store (engine), OwnS
 | Phase 72 P03 | 85min | 3 tasks | 7 files |
 | Phase 72 P04 | 35min | 3 tasks | 5 files |
 | Phase 72 P05 | 3h | 3 tasks | 5 files |
+| Phase 72 P06 | 1h15 | 3 tasks | 9 files |
 
 ## Accumulated Context
 
@@ -368,6 +369,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 72]: 72-01: StepPolicy (Off, After(K), default 3) injected by set_step_policy; Tries per call; locked in-order stream step is final (Ok(false) = EIO with note, never a loop); D-02 part (b) passed
 - [Phase 72]: 72-02: write.step_fallback (off | whole number >= 1, default 3, 0 refused) from Config through the App (AppBuilder::step_policy wins) to the mount and recovery file systems; D-02 part (a) passed: a locked step with no store progress ends at the stall limit; a read of a stream needs the tail stored, so the spike warms A first
 - [Phase 72]: 72-05: the post-apply loop has no count of its own; only the off policy gives up. Tries::in_a_row removed.
+- [Phase 72]: 72-06: live.steps_dropped and live.step_fallbacks are flat keys of live (busy_sources keeps seven keys); rows Steps dropped and Step fallbacks; the steps: line and the S7 line end with the counters
 
 ### Pending Todos
 
@@ -463,7 +465,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-30T02:14:25.851Z
-Stopped at: Completed 72-05-PLAN.md
+Stopped at: Completed 72-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
