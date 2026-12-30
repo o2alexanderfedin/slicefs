@@ -235,37 +235,6 @@ fn make_dir_with(
     if sync { flush_parent(above) } else { Ok(()) }
 }
 
-#[cfg(test)]
-mod directory_tests {
-    use super::*;
-
-    #[test]
-    fn new_directory_names_are_flushed_in_parent_first_order() {
-        let root = tempfile::tempdir().unwrap();
-        let parent = root.path().join("parent");
-        let child = parent.join("child");
-        let mut flushed = Vec::new();
-        make_dir_with(&child, true, &mut |path| {
-            flushed.push(path.to_path_buf());
-            Ok(())
-        })
-        .unwrap();
-        assert!(child.is_dir());
-        assert_eq!(flushed, [root.path().to_path_buf(), parent]);
-        make_dir_with(&child, true, &mut |_| panic!("existing directories need no creation flush"))
-            .unwrap();
-    }
-
-    #[test]
-    fn no_sync_directory_creation_never_flushes_a_parent() {
-        let root = tempfile::tempdir().unwrap();
-        let child = root.path().join("parent").join("child");
-        make_dir_with(&child, false, &mut |_| panic!("no-sync mode flushed a parent"))
-            .unwrap();
-        assert!(child.is_dir());
-    }
-}
-
 /// Reads until the buffer is full or the file ends.
 pub(crate) fn read_full(f: &File, mut off: u64, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
@@ -339,5 +308,36 @@ pub(crate) fn punch_hole(f: &File, off: u64, len: u64) -> io::Result<()> {
     match unsafe { libc::fallocate(f.as_raw_fd(), mode, off, len) } {
         -1 => Err(io::Error::last_os_error()),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+
+    #[test]
+    fn new_directory_names_are_flushed_in_parent_first_order() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let child = parent.join("child");
+        let mut flushed = Vec::new();
+        make_dir_with(&child, true, &mut |path| {
+            flushed.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(child.is_dir());
+        assert_eq!(flushed, [root.path().to_path_buf(), parent]);
+        make_dir_with(&child, true, &mut |_| panic!("existing directories need no creation flush"))
+            .unwrap();
+    }
+
+    #[test]
+    fn no_sync_directory_creation_never_flushes_a_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("parent").join("child");
+        make_dir_with(&child, false, &mut |_| panic!("no-sync mode flushed a parent"))
+            .unwrap();
+        assert!(child.is_dir());
     }
 }
