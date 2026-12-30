@@ -1,0 +1,23 @@
+# 72-04 tdd-red: each run has one break of the code of the task (tests and code staged); the file is restored from the index after the run.
+
+# break: the locked cap step does not call the accounting helper (rebase_step_counted counts nothing) (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test step_fallback -- policy_always_locked_cap_step_keeps_the_step_accounting
+# exit: 101
+test policy_always_locked_cap_step_keeps_the_step_accounting ... FAILED
+thread 'policy_always_locked_cap_step_keeps_the_step_accounting' (141716152) panicked at crates/slicefs-cli/tests/step_fallback.rs:502:5:
+assertion `left == right` failed: save_steps
+  left: 1
+ right: 2
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 3.16s
+# restored, tree under crates/ clean: True
+
+# break: the locked step ignores a forced failure (rebase_step_in skips forced_fail) (crates/slicefs/src/filesystem.rs)
+# run: cargo test -p slicefs-cli --test step_fallback -- policy_always_locked_cap_step_failure_gives_eio
+# exit: 101
+test policy_always_locked_cap_step_failure_gives_eio ... FAILED
+thread 'policy_always_locked_cap_step_failure_gives_eio' (141724010) panicked at crates/slicefs-cli/tests/step_fallback.rs:526:5:
+assertion `left == right` failed: the failed locked step gives EIO
+  left: Ok(10485760)
+ right: Err(5)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 1.17s
+# restored, tree under crates/ clean: True

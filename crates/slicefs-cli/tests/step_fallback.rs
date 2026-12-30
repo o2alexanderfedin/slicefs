@@ -355,3 +355,176 @@ fn sites_a_switch_drop_17() {
 fn sites_a_switch_drop_1000() {
     check_switch(switch(1000));
 }
+
+// ---- site A: the cap step (Plan 72-04) ---------------------------------------------
+
+const MIB: usize = 1 << 20;
+/// The dirty limit of the cap tests. The hard cap is `CAP_LIMIT + CAP_LIMIT /
+/// GROW_DIV + 2 * REBASE_STEP` (6.5 MiB for 4 MiB).
+const CAP_LIMIT: usize = 8 * MIB;
+
+fn hard_cap() -> usize {
+    CAP_LIMIT + CAP_LIMIT / slicefs_cli::overlay::GROW_DIV + 2 * slicefs_cli::filesystem::REBASE_STEP
+}
+
+/// What one write at the hard cap left behind, with `drops` dropped steps
+/// armed.
+struct Cap {
+    fs: SliceFsFilesystem,
+    _dir: TempDir,
+    ino: u64,
+    fh: u64,
+    model: Vec<u8>,
+    result: Result<u32, i32>,
+    before: BusySnapshot,
+    after: BusySnapshot,
+    /// The dirty cost just before the write, and on its return.
+    cost_before: usize,
+    cost_after: usize,
+}
+
+/// A 1 MiB file, closed, then open with a dirty limit of 4 MiB. A 3 MiB write
+/// at offset 0 puts it in overlay mode with dirty cost near 3 MiB (under the
+/// limit: no step). Then one 4 MiB write at 8 MiB: the dirty cost before it
+/// is above 0 and the predicted cost (about 7 MiB) is above the hard cap
+/// (6.5 MiB), so the cap gate runs a rebase step first. `drops` dropped steps
+/// are armed for that write only.
+fn cap(drops: usize) -> Cap {
+    cap_with(None, drops)
+}
+
+/// `cap` with an injected step policy.
+fn cap_with(policy: Option<Arc<dyn StepPolicy>>, drops: usize) -> Cap {
+    let (mut fs, dir) = fresh_fs();
+    if let Some(p) = policy {
+        fs.set_step_policy(p);
+    }
+    let (ino, fh) = fs.test_create(1, "f", 0o644, 0, 0, 0).unwrap();
+    let mut model = seeded(1, MIB);
+    fs.test_write(fh, 0, &model).unwrap();
+    fs.test_release(ino, fh).unwrap();
+    fs.test_set_dirty_limit(CAP_LIMIT);
+    let (fh, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+    let a = seeded(2, 8 * MIB - 64 * KIB);
+    fs.test_write(fh, 0, &a).unwrap();
+    put(&mut model, 0, &a);
+    let b = seeded(3, 10 * MIB);
+    let cost_before = fs.test_dirty_cost(ino);
+    let counters = fs.busy_counters();
+    let before = counters.snapshot();
+    fs.test_drop_steps(drops);
+    let result = fs.test_write(fh, 16 * MIB as u64, &b);
+    fs.test_drop_steps(0);
+    let after = counters.snapshot();
+    let cost_after = fs.test_dirty_cost(ino);
+    if result.is_ok() {
+        put(&mut model, 16 * MIB, &b);
+    }
+    Cap { fs, _dir: dir, ino, fh, model, result, before, after, cost_before, cost_after }
+}
+
+/// The value of `key=` in the `steps:` line.
+fn steps_val(fs: &SliceFsFilesystem, key: &str) -> u64 {
+    let line = fs.steps_line();
+    let at = line.find(&format!("{key}=")).unwrap_or_else(|| panic!("{key} in {line}")) + key.len() + 1;
+    line[at..].split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+}
+
+fn check_cap(r: Cap) {
+    assert_eq!(r.result, Ok(10 * MIB as u32), "the write returns success");
+    assert_eq!(r.after.step_tries, r.before.step_tries, "no EIO exit of the call");
+    // The default policy `After(3)`: one cap step (it frees 7 MiB of the
+    // 8 MiB of dirty cost, and then the write fits under the hard cap), which
+    // is dropped 3 times and then runs locked. The step of the over-limit rule
+    // after the apply (`rebase_cell`) is no `Tries` step and counts nothing here.
+    assert_eq!(
+        r.after,
+        BusySnapshot { steps_dropped: r.before.steps_dropped + 3, step_fallbacks: r.before.step_fallbacks + 1, ..r.before },
+        "3 steps_dropped, 1 step_fallbacks, and no step_tries (no EIO exit)"
+    );
+    assert!(r.cost_before > 0, "the cap gate ran with dirty cost before the write");
+    assert!(r.cost_after <= hard_cap(), "dirty cost {} on return is above the cap {}", r.cost_after, hard_cap());
+    assert!(r.fs.test_read(r.ino, 0, 32 << 20).unwrap() == r.model, "content before the release");
+    r.fs.test_release(r.ino, r.fh).unwrap();
+    assert!(r.fs.test_read(r.ino, 0, 32 << 20).unwrap() == r.model, "content after the release");
+}
+
+/// A declared control: 15 dropped steps in a row end with the 16th step
+/// published, with the old rule and with the fallback.
+#[test]
+fn sites_a_cap_drop_15() {
+    check_cap(cap(15));
+}
+
+/// 16 dropped steps in a row of the cap step: EIO with the old rule.
+#[test]
+fn sites_a_cap_drop_16() {
+    check_cap(cap(16));
+}
+
+#[test]
+fn sites_a_cap_drop_17() {
+    check_cap(cap(17));
+}
+
+#[test]
+fn sites_a_cap_drop_1000() {
+    check_cap(cap(1000));
+}
+
+/// The locked cap step counts what the unlocked one counts (planning decision
+/// 7): `save_steps`, `freed_bytes` and the bounded-copy mark. Two file systems
+/// run the same cap write with no drop hook, one with the default policy (the
+/// step runs unlocked) and one with `AlwaysLocked` (the step runs locked).
+#[test]
+fn policy_always_locked_cap_step_keeps_the_step_accounting() {
+    let run = |policy: Option<Arc<dyn StepPolicy>>| {
+        let locked = policy.is_some();
+        let r = cap_with(policy, 0);
+        assert_eq!(r.result, Ok(10 * MIB as u32));
+        // The first cap step frees 7 MiB; the over-limit step after the apply
+        // frees about 4 MiB (it is the second step). The cap step copied more
+        // than that, so the mark is the one of the cap step.
+        let copy = r.fs.test_last_write_max_copy();
+        let (steps, freed) = (steps_val(&r.fs, "save_steps"), steps_val(&r.fs, "freed_bytes"));
+        let fallbacks = r.after.step_fallbacks - r.before.step_fallbacks;
+        assert_eq!(fallbacks, u64::from(locked), "the locked run falls back once, the other never");
+        assert_eq!(r.after.steps_dropped, r.before.steps_dropped, "no dropped step");
+        assert!(r.fs.test_read(r.ino, 0, 32 << 20).unwrap() == r.model, "content before the release");
+        r.fs.test_release(r.ino, r.fh).unwrap();
+        assert!(r.fs.test_read(r.ino, 0, 32 << 20).unwrap() == r.model, "content after the release");
+        (steps, freed, copy, r.model)
+    };
+    let unlocked = run(None);
+    let locked = run(Some(Arc::new(AlwaysLocked)));
+    assert_eq!(unlocked.0, 2, "the cap step and the over-limit step");
+    assert!(unlocked.2 >= 6 * MIB as u64, "the cap step copied about 7 MiB (and the over-limit step 4 MiB), the mark says {}", unlocked.2);
+    assert_eq!(locked.0, unlocked.0, "save_steps");
+    assert_eq!(locked.1, unlocked.1, "freed_bytes");
+    assert_eq!(locked.2, unlocked.2, "the bounded-copy mark");
+    assert!(locked.3 == unlocked.3, "the content");
+}
+
+/// A step that fails (`test_fail_steps`) gives EIO through the locked cap step
+/// too, and the write changes nothing.
+#[test]
+fn policy_always_locked_cap_step_failure_gives_eio() {
+    let (mut fs, _dir) = fresh_fs();
+    fs.set_step_policy(Arc::new(AlwaysLocked));
+    let (ino, fh) = fs.test_create(1, "f", 0o644, 0, 0, 0).unwrap();
+    let mut model = seeded(1, MIB);
+    fs.test_write(fh, 0, &model).unwrap();
+    fs.test_release(ino, fh).unwrap();
+    fs.test_set_dirty_limit(CAP_LIMIT);
+    let (fh, _) = fs.test_open(ino, libc::O_RDWR).unwrap();
+    let a = seeded(2, 8 * MIB - 64 * KIB);
+    fs.test_write(fh, 0, &a).unwrap();
+    put(&mut model, 0, &a);
+    fs.test_fail_steps(1);
+    let r = fs.test_write(fh, 16 * MIB as u64, &seeded(3, 10 * MIB));
+    fs.test_fail_steps(0);
+    assert_eq!(r, Err(libc::EIO), "the failed locked step gives EIO");
+    assert!(fs.test_read(ino, 0, 32 << 20).unwrap() == model, "the failed write changed nothing");
+    fs.test_release(ino, fh).unwrap();
+    assert!(fs.test_read(ino, 0, 32 << 20).unwrap() == model, "content after the release");
+}

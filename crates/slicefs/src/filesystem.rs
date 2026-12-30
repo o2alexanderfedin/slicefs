@@ -3611,13 +3611,32 @@ impl SliceFsFilesystem {
     /// and the old base stays in the manifest until the new root is
     /// installed.
     ///
-    /// Only for `finalize_locked` (`test_destroy`, where no request runs);
-    /// never on a request path. Returns the rebase trace line, for
+    /// Used by `finalize_locked` (`test_destroy`, where no request runs) and
+    /// by the locked fallback of a cap step (`cap_step`, #655), which counts
+    /// its step as an unlocked one does (`rebase_step_counted`). The rebase
+    /// hook runs with the cell held in both: a test hook must not wait for
+    /// a request of the same file. Returns the rebase trace line, for
     /// the caller to print after its hold.
     fn rebase_step(&self, ino: u64, s: &mut OpenFileState, free: usize) -> Result<Option<String>, i32> {
+        self.rebase_step_in(ino, s, free, false)
+    }
+
+    /// `rebase_step` that also keeps the step accounting of an unlocked step
+    /// (`mark_copy`, `count_published`): the bounded-copy mark, `save_steps`
+    /// and `freed_bytes`.
+    fn rebase_step_counted(&self, ino: u64, s: &mut OpenFileState, free: usize) -> Result<Option<String>, i32> {
+        self.rebase_step_in(ino, s, free, true)
+    }
+
+    /// The body of `rebase_step` and `rebase_step_counted`.
+    fn rebase_step_in(&self, ino: u64, s: &mut OpenFileState, free: usize, counted: bool) -> Result<Option<String>, i32> {
         let Some((plan, part)) = Self::step_plan(s, free, free != usize::MAX) else {
             return Ok(None);
         };
+        if counted {
+            Self::mark_copy(&plan);
+        }
+        let cost_before = plan.cost_before;
         let (root, digest, line) = match (&part, &s.write_mode) {
             (Some(p), _) => self.step_io(ino, p, &plan),
             (None, WriteMode::Overlay(ov)) => self.step_io(ino, ov, &plan),
@@ -3627,7 +3646,31 @@ impl SliceFsFilesystem {
         if self.forced_fail() {
             return Err(libc::EIO);
         }
-        self.step_publish(ino, s, plan, (root, digest)).map(|_| Some(line))
+        let published = self.step_publish(ino, s, plan, (root, digest))?;
+        if counted && published {
+            self.count_published(cost_before, s);
+        }
+        Ok(Some(line))
+    }
+
+    /// The bounded-copy mark of a step: the most bytes that one step of this
+    /// thread's write copied with the cell locked (its Phase A).
+    fn mark_copy(plan: &StepPlan) {
+        let copied = plan.pieces.iter().map(|&(_, n)| n as u64).sum::<u64>();
+        WRITE_MAX_COPY.with(|c| c.set(c.get().max(copied)));
+    }
+
+    /// The step accounting after a rebase step published: `save_steps` and
+    /// `freed_bytes` (the cost freed from `cost_before`). One place for the
+    /// unlocked step (`rebase_unlocked`) and the locked cap step.
+    fn count_published(&self, cost_before: usize, s: &OpenFileState) {
+        let after = match &s.write_mode {
+            WriteMode::Overlay(ov) => ov.cost(),
+            _ => 0,
+        };
+        let c = &*self.flush_ctl;
+        c.save_steps.fetch_add(1, Ordering::Relaxed);
+        c.freed_bytes.fetch_add(cost_before.saturating_sub(after) as u64, Ordering::Relaxed);
     }
 
     /// Most dirty cost of one file (#98, RESEARCH Pitfall 1): the limit, the
@@ -3662,7 +3705,12 @@ impl SliceFsFilesystem {
     /// move up to `REORDER_WINDOW` of pending writes in, and one step then
     /// copies no more than `final_step` in its Phase A hold; the caller
     /// steps again while it is above the cap). A dropped own step counts in
-    /// `tries`, a published one resets it. The caller looks at the cost again.
+    /// `tries`, a published one resets it. After K dropped steps in a row
+    /// (the policy of the file system) the step runs locked (#655, D-01):
+    /// `rebase_step_counted` with the cell held, no token, no drop hook, so
+    /// it cannot be dropped; it counts `save_steps`, `freed_bytes` and the
+    /// bounded-copy mark as an unlocked step does, and its trace line goes
+    /// to the notes of the guard. The caller looks at the cost again.
     /// The caller has counted itself at the cap (`CellGuard::enter_cap`):
     /// no other writer changes the overlay while this step is in flight, so
     /// only a forced drop (a test hook) or a retire drops it (CR-01).
@@ -3671,7 +3719,18 @@ impl SliceFsFilesystem {
             return g.wait_step();
         }
         let most = self.final_step.load(Ordering::Relaxed).max(1);
-        if self.rebase_unlocked(g, excess.max(REBASE_STEP).min(most))? {
+        let free = excess.max(REBASE_STEP).min(most);
+        if tries.decide() == StepDecision::Locked {
+            // No token is in flight (the wait above); the cell stays locked.
+            tries.fell_back();
+            let ino = g.file.ino;
+            if let Some(line) = self.rebase_step_counted(ino, &mut g.file, free)? {
+                g.notes.push(line);
+            }
+            tries.published();
+            return Ok(());
+        }
+        if self.rebase_unlocked(g, free)? {
             tries.published();
         } else {
             tries.dropped();
@@ -3697,8 +3756,7 @@ impl SliceFsFilesystem {
         let Some((plan, Some(part))) = Self::step_plan(&g.file, free, true) else {
             return Ok(true);
         };
-        let copied = plan.pieces.iter().map(|&(_, n)| n as u64).sum::<u64>();
-        WRITE_MAX_COPY.with(|c| c.set(c.get().max(copied)));
+        Self::mark_copy(&plan);
         let ino = g.file.ino;
         let done = g.run_step(|| -> Result<(Option<ObjectKey>, ObjectKey), i32> {
             let (root, digest, line) = self.step_io(ino, &part, &plan)?;
@@ -3719,13 +3777,7 @@ impl SliceFsFilesystem {
         let cost_before = plan.cost_before;
         let published = self.step_publish(ino, &mut g.file, plan, done)?;
         if published {
-            let after = match &g.file.write_mode {
-                WriteMode::Overlay(ov) => ov.cost(),
-                _ => 0,
-            };
-            let c = &*self.flush_ctl;
-            c.save_steps.fetch_add(1, Ordering::Relaxed);
-            c.freed_bytes.fetch_add(cost_before.saturating_sub(after) as u64, Ordering::Relaxed);
+            self.count_published(cost_before, &g.file);
         }
         Ok(published)
     }

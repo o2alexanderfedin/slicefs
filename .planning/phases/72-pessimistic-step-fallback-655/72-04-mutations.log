@@ -10,3 +10,25 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out;
 error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
 RESULT M4: red
 tree under crates/ clean after restore: True
+
+## M12: the locked cap step skips save_steps (it counts no published step) (crates/slicefs/src/filesystem.rs)
+test policy_always_locked_cap_step_keeps_the_step_accounting ... FAILED
+thread 'policy_always_locked_cap_step_keeps_the_step_accounting' (141736941) panicked at crates/slicefs-cli/tests/step_fallback.rs:502:5:
+assertion `left == right` failed: save_steps
+  left: 1
+ right: 2
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 2.76s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M12: red
+tree under crates/ clean after restore: True
+
+## M28: the locked cap step does not set the bounded-copy mark (WRITE_MAX_COPY) (crates/slicefs/src/filesystem.rs)
+test policy_always_locked_cap_step_keeps_the_step_accounting ... FAILED
+thread 'policy_always_locked_cap_step_keeps_the_step_accounting' (141741870) panicked at crates/slicefs-cli/tests/step_fallback.rs:504:5:
+assertion `left == right` failed: the bounded-copy mark
+  left: 4194240
+ right: 7274624
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 17 filtered out; finished in 3.24s
+error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
+RESULT M28: red
+tree under crates/ clean after restore: True
