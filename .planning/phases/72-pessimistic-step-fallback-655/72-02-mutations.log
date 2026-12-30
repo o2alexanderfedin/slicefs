@@ -215,3 +215,43 @@ error: test failed, to rerun pass `-p slicefs --lib`
 ```
 tree under crates/ clean before the break: True; restored after: True
 RESULT M13b: red
+
+Task 2 (spike part a): the test is staged, not yet committed. Base for M25: a0730656b8017c76f05e46d18114ffe2aad5f4e6
+
+## M25: the locked step tries its put again after a busy error, so it never gives the cell back (a retry as a band-aid) -> patient_wait_tests::step_fallback_spike_a_a_locked_step_with_no_store_progress_ends_at_the_stall_limit
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/filesystem.rs b/crates/slicefs/src/filesystem.rs
+index 02ed1026..257113ed 100644
+--- a/crates/slicefs/src/filesystem.rs
++++ b/crates/slicefs/src/filesystem.rs
+@@ -3445,7 +3445,12 @@ impl SliceFsFilesystem {
+             }),
+             StepMode::Settle => io(&mut st),
+             StepMode::Fallback => {
+-                let r = io(&mut st);
++                let orig = st.clone();
++                let mut r = io(&mut st);
++                while matches!(&r, Err(e) if chunk_store::is_store_busy(e)) {
++                    st = orig.clone();
++                    r = io(&mut st);
++                }
+                 self.run_push_hook();
+                 r
+             }
+```
+
+$ cargo test -p slicefs --lib -- --exact patient_wait_tests::step_fallback_spike_a_a_locked_step_with_no_store_progress_ends_at_the_stall_limit
+exit: 101
+
+```
+running 1 test
+test patient_wait_tests::step_fallback_spike_a_a_locked_step_with_no_store_progress_ends_at_the_stall_limit ... FAILED
+thread 'patient_wait_tests::step_fallback_spike_a_a_locked_step_with_no_store_progress_ends_at_the_stall_limit' (141180255) panicked at crates/storage-engine/src/manual_clock.rs:429:17:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 873 filtered out; finished in 0.18s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+tree under crates/ clean before the break: True; restored after: True
+RESULT M25: red

@@ -1876,18 +1876,31 @@ fn slow_mount_on(config: crate::Config, tuning: storage_engine::Tuning) -> SlowM
 /// [`slow_mount_on`] with the chunk profile `profile` of the store (`None`:
 /// the default profile).
 fn slow_mount_full(config: crate::Config, tuning: storage_engine::Tuning, profile: Option<chunk_store::ChunkProfile>) -> SlowMount {
+    slow_mount_built(config, tuning, profile, None)
+}
+
+/// [`slow_mount_full`] with the step policy `policy` injected through the
+/// `App` builder (`None`: the policy of the config).
+fn slow_mount_built(
+    config: crate::Config,
+    tuning: storage_engine::Tuning,
+    profile: Option<chunk_store::ChunkProfile>,
+    policy: Option<Arc<dyn crate::step_policy::StepPolicy>>,
+) -> SlowMount {
     let dir = tempfile::tempdir().unwrap();
     let manual = ManualClock::new();
     let slow = Arc::new(SlowBackend::on(&manual));
     let home = Arc::new(storage_engine::conformance::MemHome::new(862));
-    let app = crate::App::builder(config)
+    let mut builder = crate::App::builder(config)
         .clock(manual.clone())
         .tuning(tuning)
         .backend(Arc::new(Arc::clone(&slow)))
         .host_ids(storage_engine::LogHome::ids(&*home))
-        .log_home(home.clone())
-        .build()
-        .unwrap();
+        .log_home(home.clone());
+    if let Some(p) = policy {
+        builder = builder.step_policy(p);
+    }
+    let app = builder.build().unwrap();
     let (src, store) = (dir.path().join("src"), dir.path().join("store"));
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed").unwrap();
@@ -6780,4 +6793,138 @@ fn step_fallback_spike_b_a_parked_locked_step_blocks_only_its_own_file() {
         "one fallback step; no step_wait, slot_wait or step_tries"
     );
     fs.test_set_push_hook(None);
+}
+
+/// D-02 part (a) (Plan 72-02): on a mount whose upload slots stay full with no
+/// upload end, a locked fallback step ends at the stall limit of the config
+/// (`mount.stall_limit`, here 7 s) with an error, so the cell lock is given
+/// back. The reader of the same file (a waiter on the cell lock) and a queued
+/// commit (a waiter on the gate, which the write request holds shared) are
+/// both seen waiting before the clock moves, and both end within one clock
+/// step after the stall.
+///
+/// This is a design check: there is no locked step on the code base, so the
+/// test cannot be red there. Its red evidence is mutation M25 (the locked step
+/// tries its put again after a busy error, so it never gives the cell back).
+#[test]
+fn step_fallback_spike_a_a_locked_step_with_no_store_progress_ends_at_the_stall_limit() {
+    const STALL: Duration = Duration::from_secs(7);
+    const WRITER: &str = "the writer of file A";
+    let config = crate::Config::builder().mount_stall_limit(STALL.as_secs()).build().unwrap();
+    let tuning = storage_engine::Tuning { pack_objects: 4, ..storage_engine::Tuning::default() };
+    let m = slow_mount_built(config, tuning, None, Some(Arc::new(AlwaysLocked)));
+    let started = m.start();
+    let fs = Arc::clone(&started.fs);
+
+    // File A: one chunk in order (the store is free; its step is locked).
+    let (ino_a, fh_a) = fs.test_create(1, "a", 0o644, 0, 0, 0).unwrap();
+    let first = seeded(41, CHUNK);
+    assert_eq!(fs.test_write(fh_a, 0, &first), Ok(CHUNK as u32));
+    assert!(fs.test_is_streaming(fh_a), "file A is a stream");
+    // A read of a stream finishes a clone of its writer: the tail of the file
+    // is put to the store. Read A once while the store is free, so the tail
+    // is stored: a read with no free slot then finds it there and needs none.
+    assert!(fs.test_read(ino_a, 0, 1 << 20).unwrap() == first, "the first read of A gives the first chunk");
+    // Both upload slots wait in the held backend and the open pack is full.
+    let mut helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 1));
+
+    // Control (a failure here is a fault of the rig, not of D-02): with the
+    // hold on and no writer, a read of A needs no upload slot. It ends at once
+    // with the first chunk and waits for no cell lock.
+    {
+        let (tx, rx) = channel();
+        let f = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            tx.send(f.test_read(ino_a, 0, 1 << 20)).ok();
+        });
+        let got = match rt::within(&rx) {
+            Ok(got) => got,
+            Err(_) => panic!("control read did not end: {}", m.slow.state()),
+        };
+        assert!(got.unwrap() == first, "control: the read of A gives the first chunk");
+        assert_eq!(fs.test_cell_waiters(), 0, "control: no cell waiter");
+    }
+
+    // The writer holds the gate shared for its whole request, as `serve` does.
+    // Its first step is locked (the fake); its put needs a slot and waits in
+    // the engine with the cell lock held.
+    let more = seeded(42, CHUNK);
+    let before = fs.busy_counters().snapshot();
+    let (write_tx, write_rx) = channel();
+    let writer = {
+        let (f, data, clock) = (Arc::clone(&fs), more.clone(), fs.clock());
+        std::thread::Builder::new()
+            .name(WRITER.to_string())
+            .spawn(move || {
+                // A tracked thread: a step of the clock returns only when the
+                // writer waits on the clock again or has sent its result. So
+                // the clock never moves after the stall ended the step, and
+                // the times below are exact, not a race.
+                let _track = clock.track(WRITER);
+                let _gate = f.gate_shared();
+                let r = f.test_write(fh_a, CHUNK as u64, &data);
+                write_tx.send((r, clock.now())).ok();
+            })
+            .unwrap()
+    };
+    let waits = || m.manual.describe().contains(&format!("{WRITER} until"));
+    rt::until_with("the locked step waits for a slot on the clock", || m.manual.describe(), || waits() || writer.is_finished());
+    assert!(waits(), "the writer returned with no wait for a slot: the test did not run the case");
+
+    // The reader of A and a queued commit, seen waiting before the clock moves.
+    let (read_tx, read_rx) = channel();
+    let reader = {
+        let (f, clock) = (Arc::clone(&fs), fs.clock());
+        std::thread::spawn(move || {
+            let r = f.test_read(ino_a, 0, 1 << 20);
+            read_tx.send((r, clock.now())).ok();
+        })
+    };
+    let (commit_tx, commit_rx) = channel();
+    let commit = {
+        let (f, clock) = (Arc::clone(&fs), fs.clock());
+        std::thread::spawn(move || {
+            let _gate = f.gate_exclusive();
+            commit_tx.send(clock.now()).ok();
+        })
+    };
+    rt::until("the reader of A waits on the cell lock", || fs.test_cell_waiters() >= 1);
+    rt::until("the commit waits on the gate", || fs.test_gate_exclusive_waiters() == 1);
+    assert!(write_rx.try_recv().is_err() && read_rx.try_recv().is_err() && commit_rx.try_recv().is_err(), "nothing has ended before the clock moves");
+    let t0 = m.manual.now();
+
+    // The clock moves until the writer has its result: the slot stall ends the
+    // locked step's put.
+    let mut written = None;
+    m.manual.advance_until(STEP, 4 * STALL, || {
+        written = written.take().or_else(|| write_rx.try_recv().ok());
+        written.is_some()
+    });
+    let (result, at) = written.unwrap();
+    let (read, read_at) = rt::within(&read_rx).expect("the reader of A ends after the locked step gave the cell back");
+    let commit_at = rt::within(&commit_rx).expect("the commit gets the gate after the write request ended");
+    rt::until("the reader of A was released from the cell lock", || fs.test_cell_waiters() == 0);
+    rt::until("the commit left the queue", || fs.test_gate_exclusive_waiters() == 0);
+    let after = fs.busy_counters().snapshot();
+    eprintln!("spike a: writer {result:?} at {:?}, reader at {:?}, commit at {:?} (stall {STALL:?}, step {STEP:?})", at - t0, read_at - t0, commit_at - t0);
+
+    // Free the store, end the threads and the mount.
+    helpers.free();
+    writer.join().expect("the writer thread");
+    reader.join().expect("the reader thread");
+    commit.join().expect("the commit thread");
+    let released = fs.test_release(ino_a, fh_a);
+    drop(fs);
+    let committed = m.unmount(started);
+
+    assert!(result.is_err(), "the locked step gave {result:?}: with no upload end it must end with an error at the stall limit");
+    assert!(at - t0 >= STALL && at - t0 <= STALL + STEP, "the locked step ended after {:?}: the stall limit of the config is {STALL:?}", at - t0);
+    assert!(read.unwrap() == first, "the reader of A sees the first chunk");
+    assert!(read_at <= t0 + STALL + 2 * STEP, "the reader of A ended at {:?} after the start", read_at - t0);
+    assert!(commit_at <= t0 + STALL + 2 * STEP, "the commit got the gate at {:?} after the start", commit_at - t0);
+    assert_eq!(after.slot_wait, before.slot_wait + 1, "the stall counts once on busy.slot_wait");
+    assert!(after.step_fallbacks > before.step_fallbacks, "no locked fallback step was counted");
+    assert_eq!(released, Ok(()), "the release of file A");
+    assert!(committed, "the unmount commits");
 }
