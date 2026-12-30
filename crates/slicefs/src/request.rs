@@ -290,7 +290,9 @@ pub(crate) struct Patience {
     /// The progress count of the store that the last check saw.
     count: u64,
     /// The activity count of the store (`ChunkStore::activity`, plan 71-18)
-    /// in the same snapshot as `count`: the key of a give-up.
+    /// in the same snapshot as `count`: a pack write that returned is
+    /// progress before its end is counted (the gap of #851), and it is the
+    /// key of a give-up.
     activity: u64,
     /// +1 at each change of the key that a check saw.
     epoch: u64,
@@ -346,11 +348,11 @@ impl Patience {
         Patience { content: Arc::clone(content), clock, stop: content.stop_flag(), heed_stop, stall, limit, deadline, part: None, count, activity, epoch: 0 }
     }
 
-    /// True when `(part, count)` is not the key of the last check. Each
+    /// True when `(part, count, activity)` is not the key of the last check. Each
     /// element is compared; a sum would hide a change (a new step token at
     /// 0 while the store count went up by the old token count).
-    fn differs(&self, part: (usize, u64), count: u64) -> bool {
-        count != self.count || self.part.is_some_and(|seen| seen != part)
+    fn differs(&self, part: (usize, u64), count: u64, activity: u64) -> bool {
+        count != self.count || activity != self.activity || self.part.is_some_and(|seen| seen != part)
     }
 
     /// One turn of the wait, with the part of the key of the wait
@@ -374,7 +376,7 @@ impl Patience {
             return Verdict::Stopped;
         }
         let ((part, count, activity), now) = storage_engine::progress_at(|| (part(), self.content.progress(), self.content.activity()), &*self.clock);
-        if self.differs(part, count) {
+        if self.differs(part, count, activity) {
             self.epoch += 1;
             crate::pool::tick();
             // The progress gives the whole request a new stall limit. Before
@@ -401,7 +403,7 @@ impl Patience {
     /// True when the key with `part` differs from the key of the last check:
     /// for the cancel check of a blocking wait (it reads only atomics).
     pub(crate) fn changed(&self, part: (usize, u64)) -> bool {
-        self.differs(part, self.content.progress())
+        self.differs(part, self.content.progress(), self.content.activity())
     }
 
     /// The time to the end of the wait if the key does not change: the
