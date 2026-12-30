@@ -77,7 +77,7 @@ impl Stall {
     }
 
     /// A wait that starts at `now` with the count `progress` in the state of
-    /// an earlier give-up of the same count (see [`GiveUpMark`]): the store
+    /// an earlier give-up of the same count (see [`crate::Store::note_give_up`]): the store
     /// made no progress for a whole limit before this wait, and none since.
     /// It is stalled at once. A change of the count ends that state, and
     /// the wait then has the whole `limit` from the change.
