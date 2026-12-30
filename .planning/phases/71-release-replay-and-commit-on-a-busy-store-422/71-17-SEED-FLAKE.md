@@ -46,7 +46,7 @@ Local loops of the old rig (70 runs, loaded host): took 7 s (63 runs), 7.85 s (6
 |--------|--------|
 | b955c741 `test(71-17)` | The rig of `on_a_busy_front` keeps the disk held until the command returns (the hook keeps a clone of the front, so the drop of the front, which waits for the held uploads, is not in the command). It moves the clock only while the expected waiters of the command wait (the 4 workers of the seed, now `jobs: Some(4)`; the one thread of an import), and at most to the next deadline. The helpers of the hook have a name and do not count as waiters. The bound is now exact: `took == STALL`, and only the first waits gave up (`busy.slot_wait` grew by the number of first waits). |
 | bf6e56f7 `fix(71-17)` | `seed.rs`: a worker drops each job after the first file that failed (`failed_at`, the least job number of a failed file). `finish` does not close after a failed build: the drop of the front gives the lease back with no flush. |
-| 518f448c `test(71-17)` | `seed_parallel_tests::a_file_error_stops_the_seed` checks that the failed seed leaves no lease record (a guard of the drop path; the rig of busy_exit_codes keeps a clone of the front, so it does not see that drop). |
+| 518f448c `test(71-17)` | `seed_parallel_tests::a_file_error_stops_the_seed` checks that the failed seed leaves no lease record (a guard of the drop path; the rig of busy_exit_codes keeps a clone of the front, so it does not see that drop). An import shares `finish` and `new_root`, but no import test checks the lease record. |
 
 Why the apply thread never waits for a dropped job: one channel gives the jobs in walk order, and the workers take them under one lock. So each job before a failed one was taken before the failed one. A taken job with a number at or below `failed_at` always runs and sends its result. The apply thread stops at the first failed file in walk order, which is at or below `failed_at`, so it never needs a later job. The seed still reports the first failed file in walk order, so the busy type and exit 75 stay.
 
@@ -74,6 +74,17 @@ The seed shows 28 s, not the 21 s of the DBG run. After the first give-up the ne
 | M1: `finish` closes (and so flushes) a failed build again | red: seed 14 s with 5 give-ups; both imports 14 s with 2 |
 | M2: `work` does not record the failed file (`failed_at` stays `u64::MAX`) | red: seed 14 s, 14 s, 21 s in 3 runs (6 to 8 give-ups); the imports stay green (an import has no workers) |
 | M3: `finish` keeps the lease of a failed build at the drop (`keep_lease_at_drop(true)`) | red: `seed_parallel_tests::a_file_error_stops_the_seed` ("the failed seed left a lease record") |
+
+The 71-15 mutations that these tests kill (WR-02, WR-03), again on the new rig (HEAD 3f4c71ec). The exact text of X7-X10 was not kept in 71-15, so each one is written again from its name:
+
+| mutation | result |
+|----------|--------|
+| X7c: the seed file error is text only (no `StepFailed` source) | red: seed exit 1 (at 7 s) |
+| X8c: the error of the tar view finish is text only | red: import `--tar-view` of one directory exit 1 |
+| X9c: the member data error keeps only text as its source | red: import exit 1 |
+| X10c: `is_busy_error` does not look through `TarError::Io` | red: import `--tar-view` of one directory exit 1 |
+
+Each mutant failed at the exit-code assert within one run of about 0.1 s. None ended at the 60 s event bound or at `HOLD_CAP`. The source tree was clean after each one.
 
 ### Rig proof (`71-17-rig-proof.log`)
 
@@ -122,7 +133,8 @@ Gates on 518f448c: `cargo clippy -p slicefs -p slicefs-cli --all-targets -- -D w
 1. A worker that took its file before the first failure, but starts its first wait later on a real clock, still gets its own whole stall limit. On a real clock this delay is the time to read and cut one chunk, so it is small. To end such a wait at once, the engine must carry the start of a stall from one wait to the next. That changes the rule of 71-03 (one stall for each wait). It is an engine decision for the owner.
 2. A program that embeds SliceFS and puts, gets the busy error, and then calls `ChunkStore::close` waits a second stall limit in the flush of the close. This is the 71-03 rule. The fix is only in the seed and the import.
 3. After a failed seed or import, the drop of the front now gives the lease back, with no flush. The drop ends the upload threads and waits for each one to end its upload (the known limit of 71-03: a backend call that never returns keeps that wait). Before, `close` waited the same way after its flush.
-4. The release note (`docs/releases/whats-new.md`) does not say how long a seed or an import waits on a busy store. A possible line: "A seed or an import on a busy store ends after `mount.stall_limit` with no store progress. After the first file that fails, it starts no other file, and it does not make the objects of the failed build durable." Not added: the owner decides.
+4. Not checked: other commands that close a front after a busy failure (for example `rehash`, `root keep` and the offline replay) can also wait a second stall limit in that close. 71-17 looked only at seed and import.
+5. The release note (`docs/releases/whats-new.md`) does not say how long a seed or an import waits on a busy store. A possible line: "A seed or an import on a busy store ends after `mount.stall_limit` with no store progress. After the first file that fails, it starts no other file, and it does not make the objects of the failed build durable." Not added: the owner decides.
 
 ## Logs
 

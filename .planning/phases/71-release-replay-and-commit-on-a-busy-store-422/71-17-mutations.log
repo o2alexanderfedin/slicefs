@@ -59,3 +59,52 @@ the failed seed left a lease record: ["386fbb736b58f11505670d2d4fa80c32"]
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1.20s
 error: test failed, to rerun pass `-p slicefs-cli --test seed_parallel_tests`
 Reverted: crates/slicefs/src/seed.rs equals bf6e56f7 again; the test is green.
+
+# The 71-15 mutations of WR-02 and WR-03 again on the new rig (HEAD 3f4c71ec). The exact text of X7-X10 was not kept in 71-15, so each one is written again from its name: X7c the seed file error is text only (no StepFailed source); X8c the tar view finish error is text only; X9c the member data error keeps only text as its source; X10c is_busy_error does not look through TarError::Io.
+## X7c-seed-file-text: crates/slicefs/src/seed.rs
+== X7c / seed_on_a_busy_store_exits_75 (run 1): exit 101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 1.30s
+the seed on a busy store: exit 1 after 7s, 4 waits gave up: <tmp>/src/f000: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'seed_on_a_busy_store_exits_75' (142954704) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:578:5:
+== X7c / import_on_a_busy_store_exits_75 (run 1): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 1.43s
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== X7c / import_whose_tar_view_finish_meets_a_busy_store_exits_75 (run 1): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.86s
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+## X8c-import-view-finish-text: crates/slicefs/src/import.rs
+== X8c / seed_on_a_busy_store_exits_75 (run 1): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.07s
+the seed on a busy store: exit 75 after 7s, 4 waits gave up: <tmp>/src/f000: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== X8c / import_on_a_busy_store_exits_75 (run 1): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.25s
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== X8c / import_whose_tar_view_finish_meets_a_busy_store_exits_75 (run 1): exit 101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.05s
+the import --tar-view of one directory on a busy store: exit 1 after 7s, 1 waits gave up: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'import_whose_tar_view_finish_meets_a_busy_store_exits_75' (142964904) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:578:5:
+## X9c-import-member-data-text: crates/slicefs/src/import.rs
+== X9c / seed_on_a_busy_store_exits_75 (run 1): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.06s
+the seed on a busy store: exit 75 after 7s, 4 waits gave up: <tmp>/src/f000: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== X9c / import_on_a_busy_store_exits_75 (run 1): exit 101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.04s
+the import (tar view false) on a busy store: exit 1 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'import_on_a_busy_store_exits_75' (142967619) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:578:5:
+== X9c / import_whose_tar_view_finish_meets_a_busy_store_exits_75 (run 1): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.03s
+the import --tar-view of one directory on a busy store: exit 75 after 7s, 1 waits gave up: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+## X10c-is-busy-no-tar-error: crates/slicefs/src/lib.rs
+== X10c / seed_on_a_busy_store_exits_75 (run 1): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.63s
+the seed on a busy store: exit 75 after 7s, 4 waits gave up: <tmp>/src/f000: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== X10c / import_on_a_busy_store_exits_75 (run 1): exit 0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.55s
+the import (tar view false) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+the import (tar view true) on a busy store: exit 75 after 7s, 1 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+== X10c / import_whose_tar_view_finish_meets_a_busy_store_exits_75 (run 1): exit 101
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.05s
+the import --tar-view of one directory on a busy store: exit 1 after 7s, 1 waits gave up: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'import_whose_tar_view_finish_meets_a_busy_store_exits_75' (142971942) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:578:5:

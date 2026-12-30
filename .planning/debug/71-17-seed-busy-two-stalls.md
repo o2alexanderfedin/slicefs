@@ -58,7 +58,7 @@ started: test added in Plan 71-15 (review WR-03)
   implication: "the rig moves the clock while the command does real work: in one advance past the arm, and after the free while uploads are pending outside HeldDisk::write"
 
 - timestamp: 2026-12-29T18:30:00Z
-  checked: "the seed with the disk held for the whole command (DBG_NOFREE, 71-17-nofree-seed.log)"
+  checked: "the seed with the disk held for the whole command (DBG_NOFREE, 71-17-nofree-all.log)"
   found: "armed at 1 s; worker stalls at 8 s (and 9, 10, 11 s for workers that started late); two new worker waits start at 8 s with progress 0 and stall at 15 s; then the command thread waits until 22 s (lease-renew gone: finish -> close); exit 75 after 21 s"
   implication: "the product waits the stall limit three times in a row with no progress: a worker put, new jobs after a Busy, and the close flush of finish"
 
@@ -76,6 +76,13 @@ started: test added in Plan 71-15 (review WR-03)
 
 root_cause: "AND-gate. (1) Product: after a failed build on a busy store, a seed or an import started new store waits, each with its own stall limit by the 71-03 rule: workers took the next file after their busy error (only the apply thread set `stop`), and `finish` closed the front, whose flush waited again. Seed: 3 stall limits, import: 2. (2) Rig: it freed the disk at the first give-up (so it hid (1)), then moved the clock while the released uploads were not yet counted (#851 gap), so a later wait of (1) could stall a second time; one advance also went past the arm of the hook (+0.85 s), and the clock moved with one waiter (late first waits)."
 fix: "b955c741 (test): rig holds the disk until the command returns, moves the clock only while the expected waiters wait, at most to the next deadline; exact bound took == STALL and give-ups == first waits. bf6e56f7 (fix): seed.rs work() drops each job after the first failed file (failed_at); finish() does not close a failed build (the drop gives the lease back, no flush)."
-verification: "red on 49e4cbbf (71-17-red.log: seed 28 s/8, imports 14 s/2); green on bf6e56f7 (7 s, first waits only); mutations M1, M2 red (71-17-mutations.log); rig proof with forced upload and open delays (71-17-rig-proof.log: old rig fails, CI value 14.85 s reproduced; new rig passes); loops 500 seed runs and 300 + 150 + 60 runs of the other three tests under parallel load, 0 failed (71-17-loops.log); suites 101 sets 0 failed on bf6e56f7 (71-17-suites.log); M3 lease guard red (518f448c); Linux run.sh cli-test busy_exit_codes 15 of 15 passed (71-17-linux.log); coverage build not run"
+verification:
+  summary: "red on 49e4cbbf (71-17-red.log: seed 28 s/8, imports 14 s/2); green on bf6e56f7 (7 s, first waits only); rig proof with forced upload and open delays (71-17-rig-proof.log: the old rig fails, the value 14.85 s comes again with the old rig on the fixed product; the new rig passes); loops: 500 seed runs and 300 + 150 + 60 runs of the other three tests under parallel load, 0 failed (71-17-loops.log); Linux run.sh cli-test busy_exit_codes 15 of 15 passed (71-17-linux.log); the instrumented coverage build was not run"
+  target_test: { result: pass, tests: "busy_exit_codes: seed_on_a_busy_store_exits_75, import_on_a_busy_store_exits_75, import_whose_tar_view_finish_meets_a_busy_store_exits_75" }
+  mutation_check: { result: pass, tool: "manual mutations (Rust; no Stryker), 71-17-mutations.log", mutant_killed: "M1 (finish closes a failed build), M2 (no failed_at), M3 (failed build keeps its lease), X7c-X10c (the 71-15 WR-02/WR-03 mutations again on the new rig): all red" }
+  no_op_deletion: { result: pass, deletion_justified_by_rca: true, note: "the fix removes the flush of a failed build and the later jobs of a failed seed; the RCA shows that neither can change the result (nothing is published, a later file is never applied)" }
+  adjacent_tests: { result: pass, suites_run: ["71-suites.sh: 101 sets of slicefs and slicefs-cli on bf6e56f7, 0 failed", "seed_parallel_tests on 518f448c: 3 passed", "clippy -D warnings on slicefs and slicefs-cli", "scripts/time-inventory.sh --gate"] }
+  revert_and_reconfirm: { result: pass, bug_returned_on_revert: true, fixed_on_reapply: true, note: "seed.rs of 49e4cbbf with the committed test: 28 s / 14 s / 14 s; seed.rs of bf6e56f7: 7 s" }
+  guardrail_verdict: accepted
 oracle_type: specified
 files_changed: [crates/slicefs-cli/tests/busy_exit_codes.rs, crates/slicefs/src/seed.rs, crates/slicefs-cli/tests/seed_parallel_tests.rs]
