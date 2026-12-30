@@ -674,6 +674,9 @@ pub fn retry_busy_with<T>(fs: &SliceFsFilesystem, what: &str, opts: RetryOpts, m
                 Some(GiveUp::Deadline)
             }
             Verdict::Stalled => {
+                // The tries met a busy store and no upload ended for the
+                // stall limit: the give-up state of the store (plan 71-18).
+                p.note_give_up();
                 busy.busy_limit.fetch_add(1, Ordering::Relaxed);
                 Some(GiveUp::Stalled)
             }

@@ -673,10 +673,16 @@ fn import_whose_tar_view_finish_meets_a_busy_store_exits_75() {
 /// The `App` of [`command_app`] with a recovery hook that makes the own
 /// front of a recovery busy before its replay ([`busy_front_on`]), once.
 fn recovery_app(clock: &Arc<ManualClock>, disk: &Arc<HeldDisk>, front: &Arc<Front>) -> slicefs::App {
+    hooked_app(clock, disk, front, slicefs::RecoveryPoint::BeforeReplay)
+}
+
+/// The `App` of [`command_app`] with a test hook that makes the front of
+/// the point `at` busy ([`busy_front_on`]), once.
+fn hooked_app(clock: &Arc<ManualClock>, disk: &Arc<HeldDisk>, front: &Arc<Front>, at: slicefs::RecoveryPoint) -> slicefs::App {
     let arm = busy_front_on(disk, Arc::clone(clock) as Arc<dyn Clock>, front);
     let armed = Arc::new(AtomicBool::new(false));
     let hook: slicefs::RecoveryHook = Arc::new(move |p, cs| {
-        if p == slicefs::RecoveryPoint::BeforeReplay && !armed.swap(true, Ordering::SeqCst) {
+        if p == at && !armed.swap(true, Ordering::SeqCst) {
             arm(cs);
         }
     });
@@ -775,23 +781,22 @@ fn root_keep_whose_replay_meets_a_busy_store_gives_up_at_one_stall_limit() {
 }
 
 /// Plan 71-18: `slicefs rehash` into a copy whose front is busy (both
-/// upload slots wait, no upload ends) gives up at one stall limit, with exit
-/// 75.
+/// upload slots wait, no upload ends; the test hook of the `App` at
+/// `RecoveryPoint::CopyOpened`) gives up at one stall limit, with exit 75.
+/// It was green on the plan base too: a guard.
 #[test]
 fn rehash_into_a_busy_copy_gives_up_at_one_stall_limit() {
     let dir = tempfile::TempDir::new().unwrap();
     let (clock, disk) = (ManualClock::new(), Arc::new(HeldDisk::default()));
-    let app = command_app(&clock, &disk);
+    let front = Arc::new(Front::default());
+    let app = hooked_app(&clock, &disk, &front, slicefs::RecoveryPoint::CopyOpened);
     let store = new_store(&app, dir.path());
     let src = files_in(dir.path(), 16);
     let opts = slicefs_cli::seed::SeedOptions { name: "base".into(), ..slicefs_cli::seed::SeedOptions::default() };
     slicefs_cli::seed::run_seed_opts(&app, &store, &src, &opts).expect("the seed on a free disk");
     let dst = dir.path().join("copy");
-    let front = Arc::new(Front::default());
-    let arm = busy_front(&disk, &app, &front);
-    let on_front = move |cs: &Arc<chunk_store::ChunkStore>| arm(cs);
     let got = on_a_busy_front(&clock, &disk, &app, &front, 1, || {
-        let args = slicefs_cli::rehash::RehashArgs { on_front: Some(&on_front), ..slicefs_cli::rehash::RehashArgs::new(&store, Some(&dst), Some("sha256"), false) };
+        let args = slicefs_cli::rehash::RehashArgs::new(&store, Some(&dst), Some("sha256"), false);
         slicefs_cli::rehash::rehash_report_with(&app, &args, &mut |_: &str| {})
     });
     gave_up_at_the_stall_limit("the rehash", &got);

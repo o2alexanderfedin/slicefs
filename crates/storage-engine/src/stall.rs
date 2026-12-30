@@ -228,6 +228,44 @@ impl StopFlag {
 thread_local! {
     /// The hand-back of the calling thread (see [`HandBack`]).
     static HAND_BACK: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// The own stall of the calling thread (see [`OwnStall`]).
+    static OWN_STALL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A thread scope in which each wait for an upload has its own stall limit,
+/// also when it starts in the state of an earlier give-up of the store (plan
+/// 71-18, see `Store::note_give_up`). For a step whose wait can still change
+/// the result: the final commit at the unmount of a mount, which is the last
+/// chance to keep the changes when no write log can give them back. A store
+/// that makes progress within that stall limit then keeps them.
+///
+/// The scope is RAII: its drop gives back the value before it, also at a
+/// panic. Scopes nest. A scope stays on its thread.
+#[doc(hidden)]
+#[must_use = "the drop of the scope ends the own stall"]
+pub struct OwnStall {
+    /// The value of the thread before this scope.
+    before: bool,
+    /// The value is a value of the thread: the scope stays on its thread.
+    _thread: PhantomData<*const ()>,
+}
+
+impl OwnStall {
+    /// Start a scope of own stalls on the calling thread.
+    pub fn enter() -> OwnStall {
+        OwnStall { before: OWN_STALL.with(|c| c.replace(true)), _thread: PhantomData }
+    }
+
+    /// True when the calling thread is in a scope of own stalls.
+    pub fn current() -> bool {
+        OWN_STALL.with(Cell::get)
+    }
+}
+
+impl Drop for OwnStall {
+    fn drop(&mut self) {
+        OWN_STALL.with(|c| c.set(self.before));
+    }
 }
 
 /// The hand-back of a put that waits for a free upload slot: after this

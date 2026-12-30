@@ -2301,3 +2301,35 @@ fn gu05_a_flush_that_gives_up_is_a_give_up_too() {
     assert!(stalled(&got) && at == start + LIMIT, "a put after the give-up of a flush gave {got:?} at {at:?}");
     r.reads_back(&[], 0);
 }
+
+/// Plan 71-18: in a scope of `OwnStall` (the final commit of an unmount) a
+/// wait that starts after a give-up with no progress since still waits its
+/// own stall limit; outside the scope the same wait ends at once.
+#[test]
+fn gu06_a_wait_in_an_own_stall_scope_waits_its_own_limit_after_a_give_up() {
+    let _dog = watchdog("gu06_a_wait_in_an_own_stall_scope_waits_its_own_limit_after_a_give_up", DOG);
+    let mut r = Two::case1();
+    r.fill_a();
+    let p = r.put_a(&noise(110, OBJECT));
+    r.wait_turn(&p, true);
+    r.manual.advance(LIMIT);
+    let (got, _) = p.wait().expect("P did not end at the stall limit");
+    assert!(stalled(&got), "P gave {got:?}");
+    let data = noise(111, OBJECT);
+    let own = r.call_a("own", move |a| {
+        let _own = storage_engine::OwnStall::enter();
+        a.put(&data)
+    });
+    r.on_clock(&own, "the put in the scope");
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - STEP);
+    if let Some((got, at)) = own.now() {
+        panic!("the put in an own-stall scope gave {got:?} at {at:?}, before its own stall limit");
+    }
+    r.manual.advance(STEP);
+    let (got, at) = own.wait().expect("the put in the scope did not end at its stall limit");
+    assert!(stalled(&got) && at == start + LIMIT, "the put in the scope gave {got:?} at {at:?}");
+    let (got, _) = r.at_once(&r.put_a(&noise(112, OBJECT)), "a put out of the scope");
+    assert!(stalled(&got), "a put out of the scope gave {got:?}");
+    r.reads_back(&[], 0);
+}

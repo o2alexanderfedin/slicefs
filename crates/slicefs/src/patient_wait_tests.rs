@@ -3244,36 +3244,6 @@ fn busy_destroy_with(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: He
     BusyDestroy { committed, slot_waits: fs.busy_counters().snapshot().slot_wait - before, took }
 }
 
-/// [`busy_destroy`], but the disk is free at the start of the final commit
-/// (`Pause::FinalCommitBegin`, after the finalize of an open file gave up at
-/// the stall limit), not at [`DESTROY_FREE`]: the uploads of the helpers end
-/// there, so the store made progress since that give-up, and the final
-/// commit has its own stall limit. Plan 71-18: a commit right after the
-/// give-up with no progress since ends busy at once.
-fn busy_destroy_freed_before_the_commit(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, helpers: Helpers) -> BusyDestroy {
-    m.manual.drive(STEP, LIMIT, || fill_open_pack(fs, 7));
-    let before = fs.busy_counters().snapshot().slot_wait;
-    let t0 = m.manual.now();
-    let held = Arc::new(Mutex::new(Some(helpers)));
-    let at_commit = Arc::clone(&held);
-    fs.test_set_pause_hook(Some(Arc::new(move |p| {
-        if p == crate::filesystem::Pause::FinalCommitBegin
-            && let Some(mut helpers) = at_commit.lock().unwrap().take()
-        {
-            helpers.free();
-        }
-    })));
-    let committed = m.manual.drive(STEP, 4 * DESTROY_STALL, || {
-        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(fs), None));
-        fs.final_commit_ok()
-    });
-    let took = m.manual.now() - t0;
-    fs.test_set_pause_hook(None);
-    let freed = held.lock().unwrap().take().is_none();
-    assert!(freed, "the final unit made no final commit after the give-up of the finalize (no FinalCommitBegin)");
-    BusyDestroy { committed, slot_waits: fs.busy_counters().snapshot().slot_wait - before, took }
-}
-
 /// A create through the handler (its record goes into the write log).
 fn create_logged(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
     match crate::handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
@@ -3497,7 +3467,7 @@ fn e2e_no_wal_a_busy_destroy_commits_what_is_stored_and_names_the_file() {
     let (open_ino, fh) = create_logged(&fs, "open.bin");
     write_logged(&fs, fh, 0, &seeded(52, CHUNK));
     let helpers = Helpers::start(&m, &fs);
-    let d = busy_destroy_freed_before_the_commit(&m, &fs, helpers);
+    let d = busy_destroy(&m, &fs, helpers);
     drop(fs);
     let report = started.stop();
     let kept_back = m.try_read_back("kept.bin");
@@ -3545,7 +3515,7 @@ fn e2e_failed_log_a_busy_destroy_commits_what_is_stored_and_names_the_file() {
     let (open_ino, fh) = create_logged(&fs, "open.bin");
     write_logged(&fs, fh, 0, &seeded(62, CHUNK));
     let helpers = Helpers::start(&m, &fs);
-    let d = busy_destroy_freed_before_the_commit(&m, &fs, helpers);
+    let d = busy_destroy(&m, &fs, helpers);
     drop(fs);
     let report = started.stop();
     let hole_back = m.try_read_back("hole.bin");

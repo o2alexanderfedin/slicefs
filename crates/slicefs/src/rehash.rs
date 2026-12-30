@@ -193,17 +193,13 @@ pub struct RehashArgs<'a> {
     /// hook is looked at (a test changes the source here).
     #[doc(hidden)]
     pub on_step: Option<&'a dyn Fn(Step)>,
-    /// For tests: called with the chunk store of the copy right after it
-    /// opened, before the first put of the copy (a test makes it busy here).
-    #[doc(hidden)]
-    pub on_front: Option<&'a dyn Fn(&Arc<chunk_store::ChunkStore>)>,
 }
 
 impl<'a> RehashArgs<'a> {
     /// A run with progress lines every [`PROGRESS_EVERY`], no hooks, and the
     /// profile of `src`.
     pub fn new(src: &'a Path, dst: Option<&'a Path>, to: Option<&'a str>, dry_run: bool) -> Self {
-        RehashArgs { src, dst, to, profile: None, dry_run, progress_every: PROGRESS_EVERY, stop_after: None, stop_after_values: None, stop_after_refs: None, on_step: None, on_front: None }
+        RehashArgs { src, dst, to, profile: None, dry_run, progress_every: PROGRESS_EVERY, stop_after: None, stop_after_values: None, stop_after_refs: None, on_step: None }
     }
 }
 
@@ -972,8 +968,10 @@ fn copy_and_switch(
         Err(e) if e.to_string() == crate::lease::busy_text(branch) => return Err(Box::new(DstBusy(e.to_string()))),
         Err(e) => return Err(e.into()),
     };
-    if let Some(on_front) = args.on_front {
-        on_front(&cs_dst);
+    // The test hook of the `App` (`RecoveryPoint::CopyOpened`): a test
+    // makes the copy busy here, before its first put.
+    if let Some(hook) = app.recovery_hook() {
+        hook(crate::RecoveryPoint::CopyOpened, &cs_dst);
     }
     let before = gc::store_usage(app, args.src)?;
     let map_dir = tmp_dir(app, dst)?;

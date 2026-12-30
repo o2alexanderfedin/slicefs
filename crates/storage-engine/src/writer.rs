@@ -2517,11 +2517,11 @@ impl Writer {
     /// that give-up, [`Store::in_give_up_at`]), the stall is over at once
     /// ([`Stall::given_up`]): the wait ends busy at its stall check, after
     /// the steps before that check (the upload again of a failed pack, a
-    /// lost lease, a closing front). Else it is a new stall of
-    /// [`Tuning::slot_stall`].
+    /// lost lease, a closing front). Else, and always in a scope of
+    /// [`crate::OwnStall`], it is a new stall of [`Tuning::slot_stall`].
     fn first_stall(&self, progress: u64, now: Duration) -> Stall {
         let limit = self.store.t.slot_stall;
-        if self.store.in_give_up_at(progress) { Stall::given_up(progress, now, limit) } else { Stall::new(progress, now, limit) }
+        if !crate::OwnStall::current() && self.store.in_give_up_at(progress) { Stall::given_up(progress, now, limit) } else { Stall::new(progress, now, limit) }
     }
 
     /// Uploads a sealed pack on this thread (see [`Core::upload`]).

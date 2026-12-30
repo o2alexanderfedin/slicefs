@@ -88,8 +88,8 @@ pub trait HostPlaces {
     }
 }
 
-/// A point of the recovery of a write log where the hook of
-/// [`AppBuilder::recovery_hook`] runs.
+/// A point of the recovery of a write log (and the open of the copy of a
+/// rehash) where the hook of [`AppBuilder::recovery_hook`] runs.
 ///
 /// For the tests of the workspace only. Not a stable API.
 #[doc(hidden)]
@@ -101,6 +101,9 @@ pub enum RecoveryPoint {
     /// A recovery of a command (`recover_pending_log`) ended its replay and
     /// its commit; the chunk store is not closed.
     BeforeClose,
+    /// Not a recovery: `slicefs rehash` opened the chunk store of its copy,
+    /// and the copy did not put anything yet (plan 71-18).
+    CopyOpened,
 }
 
 /// A function that a test runs at each [`RecoveryPoint`], with the chunk

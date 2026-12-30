@@ -1047,6 +1047,7 @@ impl ChunkStore {
     /// not change for its whole stall limit (plan 71-18). A later wait for an
     /// upload of the store that starts with that count ends busy at once
     /// (see `storage_engine::Store::note_give_up`).
+    #[doc(hidden)]
     pub fn note_give_up(&self, progress: u64) {
         self.store.note_give_up(progress);
     }
@@ -1054,12 +1055,14 @@ impl ChunkStore {
     /// True when a wait that read the progress count `seen`
     /// ([`ChunkStore::progress`]) starts in the state of an earlier give-up
     /// of this store (plan 71-18; `storage_engine::Store::in_give_up_at`).
+    #[doc(hidden)]
     pub fn in_give_up_at(&self, seen: u64) -> bool {
         self.store.in_give_up_at(seen)
     }
 
     /// True when the store made no progress since a wait on it gave up busy
     /// (plan 71-18): a new wait for an upload now ends busy at once.
+    #[doc(hidden)]
     pub fn in_give_up(&self) -> bool {
         self.in_give_up_at(self.progress())
     }

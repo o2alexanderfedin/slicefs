@@ -389,10 +389,6 @@ impl Patience {
         if self.deadline.as_ref().is_some_and(Deadline::passed) {
             Verdict::Deadline
         } else if stalled {
-            // The store count did not change for the whole stall limit: the
-            // give-up mark of the store (plan 71-18). A later wait for an
-            // upload of the store that starts with this count ends at once.
-            self.content.note_give_up(count);
             Verdict::Stalled
         } else {
             Verdict::Wait
@@ -425,6 +421,16 @@ impl Patience {
         // A new period: the stall starts at `now`, whatever the last change.
         self.epoch += 1;
         self.stall.observe(self.epoch, now);
+    }
+
+    /// Records a give-up of this wait in the store (plan 71-18): the count
+    /// that its last check saw did not change for the stall limit. For a
+    /// busy retry whose tries met a busy store (so uploads were in flight
+    /// and did not end): a later wait for an upload of the store that starts
+    /// with this count ends at once. Not for the other waits of a request:
+    /// their stall can come on a store with no upload in flight.
+    pub(crate) fn note_give_up(&self) {
+        self.content.note_give_up(self.count);
     }
 
     /// The stall limit of the wait.
