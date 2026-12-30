@@ -212,16 +212,12 @@ pub(crate) fn open_rw(path: &Path, new: bool) -> io::Result<File> {
 
 /// Makes a directory and those above it. Syncs new names only in real-sync mode.
 pub(crate) fn make_dir(path: &Path, sync: bool) -> io::Result<()> {
-    make_dir_with(path, &mut |above| {
-        if sync {
-            File::open(above)?.sync_all()?;
-        }
-        Ok(())
-    })
+    make_dir_with(path, sync, &mut |above| File::open(above)?.sync_all())
 }
 
 fn make_dir_with(
     path: &Path,
+    sync: bool,
     flush_parent: &mut impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     if path.is_dir() {
@@ -231,12 +227,12 @@ fn make_dir_with(
         Some(p) if p != Path::new("") => p,
         _ => Path::new("."),
     };
-    make_dir_with(above, flush_parent)?;
+    make_dir_with(above, sync, flush_parent)?;
     match fs::create_dir(path) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
         r => r?,
     }
-    flush_parent(above)
+    if sync { flush_parent(above) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -249,15 +245,24 @@ mod directory_tests {
         let parent = root.path().join("parent");
         let child = parent.join("child");
         let mut flushed = Vec::new();
-        make_dir_with(&child, &mut |path| {
+        make_dir_with(&child, true, &mut |path| {
             flushed.push(path.to_path_buf());
             Ok(())
         })
         .unwrap();
         assert!(child.is_dir());
         assert_eq!(flushed, [root.path().to_path_buf(), parent]);
-        make_dir_with(&child, &mut |_| panic!("existing directories need no creation flush"))
+        make_dir_with(&child, true, &mut |_| panic!("existing directories need no creation flush"))
             .unwrap();
+    }
+
+    #[test]
+    fn no_sync_directory_creation_never_flushes_a_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let child = root.path().join("parent").join("child");
+        make_dir_with(&child, false, &mut |_| panic!("no-sync mode flushed a parent"))
+            .unwrap();
+        assert!(child.is_dir());
     }
 }
 
