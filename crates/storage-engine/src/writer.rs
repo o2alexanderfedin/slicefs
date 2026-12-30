@@ -232,7 +232,7 @@ struct Flight {
     /// the release or the drop of the reservation and at
     /// [`Writer::set_closing`]; each end adds 1 to `events` and wakes the
     /// waiters.
-    reserved: [Option<Arc<crate::reserve::Claim>>; 2],
+    reserved: crate::reserve::Book,
 }
 
 /// A sealed pack that one thread uploads.
@@ -1450,7 +1450,7 @@ impl Writer {
         // A closing front keeps no slot for a reservation: its owner gets
         // `Stopped` as each other put does.
         if on {
-            lock(&self.core.flight).reserved = [None, None];
+            lock(&self.core.flight).reserved.clear();
         }
         self.core.wake_slot_waiters();
     }
@@ -1693,7 +1693,7 @@ impl Writer {
     fn slot_free(&self, fl: &Flight, large: bool) -> bool {
         let t = &self.store.t;
         let slots = if large { t.large_slots() } else { t.seals_in_flight };
-        let kept = fl.reserved[usize::from(large)].as_ref().is_some_and(|c| !crate::reserve::owns(c));
+        let kept = fl.reserved.keeps(large);
         fl.packs.iter().filter(|s| s.large == large).count() + usize::from(kept) < slots.max(1)
     }
 
@@ -1701,7 +1701,7 @@ impl Writer {
     /// writer (see [`crate::SlotReservation`]), for tests.
     #[doc(hidden)]
     pub fn slot_reserved(&self, large: bool) -> bool {
-        lock(&self.core.flight).reserved[usize::from(large)].is_some()
+        lock(&self.core.flight).reserved.is_registered(large)
     }
 
     /// The object is in a pack of the dedup map, of a base snapshot or of the
@@ -3524,6 +3524,21 @@ impl Writer {
     }
 }
 
+
+impl crate::reserve::Keeper for Core {
+    /// Ends each reservation of `claim` in this core, as an event of the
+    /// slot wait: the change, then `events`, then the wake, with no lost
+    /// wake (see `Writer::slot_turn`). The caller holds no lock of this core.
+    fn unreserve(&self, claim: &Arc<crate::reserve::Claim>) {
+        let mut fl = lock(&self.flight);
+        if fl.reserved.end(claim) {
+            fl.events = fl.events.wrapping_add(1);
+            drop(fl);
+            self.slot.notify_all();
+        }
+    }
+}
+
 impl Core {
     /// Adds 1 to `Flight::events` under the `flight` lock, and wakes each put
     /// that waits for a slot, after the lock is let go. The caller holds no
@@ -3541,29 +3556,8 @@ impl Core {
     /// The caller holds `fl`, the `flight` lock of this core, and found no
     /// free slot of that kind. No wake: a reservation only keeps a slot.
     fn reserve(self: &Arc<Self>, fl: &mut Flight, large: bool, claim: Arc<crate::reserve::Claim>) {
-        let k = usize::from(large);
-        if fl.reserved[k].is_none() && claim.note(self) {
-            fl.reserved[k] = Some(claim);
-        }
-    }
-
-    /// Ends each reservation of `claim` in this core, as an event of the
-    /// slot wait: the change, then `events`, then the wake, with no lost
-    /// wake (see `Writer::slot_turn`). The caller holds no lock of this core.
-    pub(crate) fn unreserve(&self, claim: &Arc<crate::reserve::Claim>) {
-        let mut fl = lock(&self.flight);
-        let mut ended = false;
-        for r in &mut fl.reserved {
-            if r.as_ref().is_some_and(|c| Arc::ptr_eq(c, claim)) {
-                *r = None;
-                ended = true;
-            }
-        }
-        if ended {
-            fl.events = fl.events.wrapping_add(1);
-            drop(fl);
-            self.slot.notify_all();
-        }
+        let keeper: Arc<dyn crate::reserve::Keeper> = Arc::clone(self) as Arc<dyn crate::reserve::Keeper>;
+        fl.reserved.register(large, claim, &keeper);
     }
 
     /// The pack whose write ended that the index of places of this writer

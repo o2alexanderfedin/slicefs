@@ -57,3 +57,20 @@ fn the_give_up_mark_of_one_counter_does_not_match_another_counter() {
     assert!(a.in_give_up_at(0));
     assert!(!b.in_give_up_at(0), "the give-up of store a matched the count of store b");
 }
+
+/// The read order of the mark (count, mark, count again): a wait that read
+/// the count 5 before an upload end (the count is 6 now) is not in the
+/// state of a give-up at 5, also when that give-up is noted after its read
+/// of the count. Without the second read of the count it would end busy at
+/// once although the store made progress.
+#[test]
+fn a_give_up_does_not_pair_with_a_count_that_changed_since_its_read() {
+    let m = Arc::new(MemShared::new());
+    let s = Store::new(m.clone(), m, std::env::temp_dir());
+    s.progress.store(5, Ordering::Release);
+    let seen = s.progress.load(Ordering::Acquire);
+    s.progress.fetch_add(1, Ordering::Release);
+    s.note_give_up(5);
+    assert!(!s.in_give_up_at(seen), "a stale count paired with the give-up mark");
+    assert!(!s.in_give_up_at(6), "a give-up at 5 matched the count 6");
+}
