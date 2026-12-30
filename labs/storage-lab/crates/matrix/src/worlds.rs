@@ -90,7 +90,7 @@ pub(crate) fn s3_target() -> Result<S3Target, String> {
 }
 
 /// The lab of a row. Each world has a directory of its own below the temporary
-/// directory of the process; the runner removes that one.
+/// directory owned by this lab; the runner also removes its per-row parent.
 ///
 /// `no_world` is called when a world cannot be made. That is no result of the
 /// candidate, so it must end the process.
@@ -100,10 +100,14 @@ pub(crate) fn lab(
     scale: Scale,
     no_world: fn(String) -> !,
 ) -> Option<Lab> {
+    // Direct `cell` invocations may share TMPDIR. The counter starts at zero
+    // for every lab, so give each lab its own owned scratch root, even when
+    // the caller did not supply the matrix runner's per-row directory.
+    let root = tempfile::tempdir().unwrap_or_else(|e| no_world(e.to_string()));
     let next = AtomicU64::new(0);
     let world: Box<WorldFactory> = Box::new(move |spec| {
         let n = next.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("world-{n}"));
+        let dir = root.path().join(format!("world-{n}"));
         match place.make(&dir, spec) {
             Ok(w) => w,
             Err(why) => no_world(why),
@@ -114,4 +118,39 @@ pub(crate) fn lab(
         world,
         scale,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lab_facade::Location;
+
+    fn no_world(why: String) -> ! {
+        panic!("could not make a world: {why}")
+    }
+
+    #[test]
+    fn independent_labs_do_not_reopen_each_others_world_zero() {
+        let spec = WorldSpec {
+            model: CrashModel::DirtyWindow,
+            payload_on_disk: false,
+            seed: 38,
+        };
+        // The same process and TMPDIR, but different candidates and labs.
+        let a = lab(Place::LocalNoSync, "proto-b", Scale::Small, no_world).unwrap();
+        let b = lab(Place::LocalNoSync, "proto-c", Scale::Small, no_world).unwrap();
+        let wa = (a.world)(&spec);
+        let wb = (b.world)(&spec);
+        let Location::Dir(pa) = wa.location() else { panic!("expected local world") };
+        let Location::Dir(pb) = wb.location() else { panic!("expected local world") };
+        assert_ne!(pa, pb);
+        assert_ne!(pa.parent(), pb.parent());
+        assert_eq!(pa.file_name(), pb.file_name());
+        wa.refs().unwrap().cas("head", None, b"candidate-b").unwrap();
+        assert!(wb.refs().unwrap().get("head").unwrap().is_none());
+        assert_eq!(wa.refs().unwrap().get("head").unwrap().unwrap().0, b"candidate-b");
+        drop((wa, wb, a, b));
+        assert!(!pa.exists());
+        assert!(!pb.exists());
+    }
 }

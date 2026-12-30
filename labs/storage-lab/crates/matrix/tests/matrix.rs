@@ -58,8 +58,8 @@ fn directory_with_no_syncs() {
 #[test]
 #[cfg(feature = "extended-tests")]
 fn directory_with_real_syncs() {
-    // Real syncs on a shared/virtualized CI disk can take longer than 300 s.
-    // Keep every case and the strict all-Pass assertion; bound each candidate.
+    // Real syncs contend for the same physical storage. Do not overlap rows.
+    // Keep every case, the 900 s budget and the strict all-Pass assertion.
     check(&plan(Place::Local, 1, 900), 16, &[]);
 }
 

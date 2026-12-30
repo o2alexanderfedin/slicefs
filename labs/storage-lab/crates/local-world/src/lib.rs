@@ -174,7 +174,7 @@ impl LocalWorld {
     fn open_as(dir: &Path, sync: bool) -> Result<Arc<LocalWorld>> {
         let io = io_err("open");
         let root = dir.join("spaces");
-        make_dir(&root).map_err(&io)?;
+        make_dir(&root, sync).map_err(&io)?;
         let meter = Meter::default();
         let mut opened = opened();
         let lock = OpenOptions::new()
