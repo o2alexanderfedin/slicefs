@@ -325,7 +325,11 @@ Options:
           the step is dropped, and the write tries it again. After N dropped steps in a row, the
           write runs its next step with the file locked. In that step, no other request can change
           the file. So contention on one file does not make the write fail. While that one step
-          runs, other requests for the same file wait for it. Other files do not wait.
+          runs, other requests for the same file wait for it. Requests for other files do not wait
+          for this step. Only the background flusher can wait for it. While the flusher waits, a
+          write of another file can be above the dirty budget (the maximum of data in RAM that is
+          not stored yet, for all open files). Such a write waits for a maximum of 200 ms. Then that
+          write stores its own data.
 
           `off` keeps the old rule. A write ends with an input/output (I/O) error (`EIO`) after 16
           dropped steps in a row.

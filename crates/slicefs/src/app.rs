@@ -87,11 +87,11 @@ pub trait HostPlaces {
     fn recovery_hook(&self) -> Option<RecoveryHook> {
         None
     }
-    /// The step policy of the writes (#655): the policy that
-    /// [`AppBuilder::step_policy`] gives, else the policy of
-    /// `write.step_fallback` of the config (default
-    /// [`crate::config::STEP_FALLBACK_DEFAULT`]). Each file system that a
-    /// mount or a write-log recovery builds gets it.
+    /// The step policy of the writes (#655). Each file system that a mount
+    /// or a write-log recovery builds gets it. The default body gives
+    /// `After(STEP_FALLBACK_DEFAULT)` (3) and reads no config. [`App`] gives
+    /// the policy of [`AppBuilder::step_policy`], else the policy of
+    /// `write.step_fallback` of its config.
     fn step_policy(&self) -> Arc<dyn StepPolicy> {
         crate::step_policy::policy_of(crate::config::STEP_FALLBACK_DEFAULT)
     }

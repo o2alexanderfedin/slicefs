@@ -2,7 +2,7 @@ This is a patch release (a release with small changes and fixes). The store form
 
 ### Changes
 
-- A write or a size change of a file does not end with `EIO` when other requests of the same file make it drop its step again and again. Before this release, the 16th dropped step in a row gave `EIO` (errno 5). Now, after 3 dropped steps in a row, the next step runs with the file locked, and the write finishes. Other files do not wait. The new key `write.step_fallback` sets this number (flag `--step-fallback`, variable `SLICEFS_WRITE_STEP_FALLBACK`). The value `off` keeps the old rule. `slicefs stats` shows two new counters in `Live mount counters`: `Steps dropped` and `Step fallbacks` (JSON: `live.steps_dropped` and `live.step_fallbacks`). The `steps:` line of the unmount also shows them.
+- A write or a size change of a file does not end with `EIO` when other requests of the same file make it drop its step again and again. Before this release, the 16th dropped step in a row gave `EIO` (errno 5). Now, after 3 dropped steps in a row, the next step runs with the file locked, and the write finishes. Requests for other files do not wait for this step. Only the background flusher can wait for it. While the flusher waits, a write of another file can be above the dirty budget (the maximum of data in RAM that is not stored yet, for all open files). Such a write waits for a maximum of 200 ms. Then that write stores its own data. The new key `write.step_fallback` sets this number (flag `--step-fallback`, variable `SLICEFS_WRITE_STEP_FALLBACK`). The value `off` keeps the old rule. `slicefs stats` shows two new counters in `Live mount counters`: `Steps dropped` and `Step fallbacks` (JSON: `live.steps_dropped` and `live.step_fallbacks`). The `steps:` line of the unmount also shows them.
 
 ### Fixes
 
@@ -26,6 +26,12 @@ This is a patch release (a release with small changes and fixes). The store form
   - A flush, an `fsync` and the flush of a `close` wait and try again. A write waits and tries again. The flusher tries again on its next pass. The file stays dirty until its manifest page is stored.
   - The last release of a file gives an I/O error (errno 5). The file stays dirty in memory, and a later flush, commit or release stores it.
   - A truncate or a size change of a file, and the create of a symbolic link, give an I/O error (errno 5). A busy data chunk on these paths gave the same error before. A symbolic link that fails in this way leaves no entry, so you can create it again.
+- A store read error can no longer make a write, a size change or a close lose the data of the file. Before this release, SliceFS read the size and the manifest of a file from the store when the file was opened again for writing. Sometimes this read failed for a short time. An example is a read error of an S3 store when the metadata nodes were not in the cache. Then SliceFS used size 0 or "no content", with these results:
+  - The write started the file again at offset 0.
+  - The size change kept no old bytes.
+  - The close wrote an empty manifest.
+
+  The request returned success, and the old bytes of the file were lost. This error was in releases before this release too. Now the request gives an I/O error (errno 5), and the file keeps its data.
 
 ### Changes
 
@@ -53,3 +59,6 @@ These items tell what changes since v2.9.2.
 - The control socket has a new value: a busy commit gets a typed busy reply. An older client that reads this reply prints a parse error and exits with code 1. An older client also exited with code 1 for a busy commit before.
 - New public items: `oplog::ReplayError`, `oplog::replay_log_typed`, `SliceFsFilesystem::final_failure_is_busy`, and `handlers::RetryOpts` with `retry_busy_with`. These items are for the tests and the CLI of the workspace, and they are not a stable API (`#[doc(hidden)]`): `retry_busy_with`, `chunk_store::test_busy_error` (a busy error for tests), `slicefs::is_busy_error` and the end-result helper of `slicefs::mount` (`mount::end_result`).
 - `AppBuilder::step_policy` injects a step policy. A step policy is an object of the trait `StepPolicy`. It decides when a write step runs with the file locked. When a program injects no policy, the key `write.step_fallback` decides.
+- `Config` has a new field `write` (type `WriteConfig`). If a program builds a `Config` and names each field, it must add `write`, for example `write: WriteConfig::default()`. If a program uses `..Default::default()`, it needs no change. If a pattern names each field of `Config`, it must add `write` or `..`.
+- `AppBuilder::build` refuses a step fallback of 0 and gives the error kind `InvalidInput`. It checks the field `Config.write`. It also does this check when the program sets the field directly and not through `ConfigBuilder`. It also refuses an injected step policy that locks the first step, for example `After(0)`.
+- Sometimes the `App` of the store process uses an injected step policy that is not the rule of `write.step_fallback`. Then the whole-store option `--step-fallback` shows `an injected policy (...)`. If a later mount gives `--step-fallback`, that mount is refused. If the `App` of a mount has such an injected policy, a store process that uses the key refuses that mount.

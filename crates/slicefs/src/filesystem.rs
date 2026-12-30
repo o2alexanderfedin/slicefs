@@ -715,9 +715,13 @@ struct CellState {
     /// step. Readers and flushes never take it or wait for it. A fallback
     /// step (`stream_step_fallback`, #655) takes no token: it holds the cell
     /// lock across its I/O, so readers, fsync, the flusher step and the
-    /// release of the same file wait on the cell lock for that one step. This
-    /// is the accepted cost of the fallback (D-01), and it comes only after K
-    /// dropped steps in a row.
+    /// release of the same file wait on the cell lock for that step. The
+    /// read-only locked twins (the append size read, the content check) do
+    /// not publish, so one locked turn of a write can hold the cell across
+    /// two metadata reads and one step (IN-04 of the Phase 72 review). A
+    /// setattr or xattr change of the file waits for the cell with no stripe
+    /// held (`with_inode_locked`, WR-01). This is the accepted cost of the
+    /// fallback (D-01), and it comes only after K dropped steps in a row.
     stepping: Option<StepToken>,
     /// Writers of the cell at the hard cap (`CellGuard::enter_cap`). While
     /// it is not 0, no ordinary rebase step starts (`rebase_cell`), and an
