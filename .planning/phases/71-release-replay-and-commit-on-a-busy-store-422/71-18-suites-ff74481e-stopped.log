@@ -1,7 +1,7 @@
 # HEAD ff74481e490a5ca742df0e7df3c88c2088dbf15e
 # changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/wal/journal.rs crates/metadata/src/wal/mod.rs crates/metadata/src/xattr.rs crates/slicefs-cli/src/cli.rs crates/slicefs-cli/src/cmd/mod.rs crates/slicefs-cli/src/cmd/mount.rs crates/slicefs-cli/src/cmd/offline.rs crates/slicefs-cli/src/cmd/refs.rs crates/slicefs-cli/src/cmd/store.rs crates/slicefs-cli/tests/busy_exit_codes.rs crates/slicefs-cli/tests/collector_wiring_tests.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/crash_inproc/commit_retry.rs crates/slicefs-cli/tests/crash_inproc/fault.rs crates/slicefs-cli/tests/crash_inproc/hosts.rs crates/slicefs-cli/tests/crash_inproc/main.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/reply_after_locks.rs crates/slicefs-cli/tests/seed_parallel_tests.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-cli/tests/stress_harness.rs crates/slicefs-cli/tests/upload_slot_waits.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/app.rs crates/slicefs/src/collector.rs crates/slicefs/src/commit_timer.rs crates/slicefs/src/ctl.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/gc.rs crates/slicefs/src/handlers.rs crates/slicefs/src/import.rs crates/slicefs/src/lib.rs crates/slicefs/src/mount.rs crates/slicefs/src/mount_target.rs crates/slicefs/src/open.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/pool.rs crates/slicefs/src/rehash.rs crates/slicefs/src/request.rs crates/slicefs/src/retry.rs crates/slicefs/src/roots.rs crates/slicefs/src/seed.rs crates/slicefs/src/store_host.rs crates/storage-engine/Cargo.toml crates/storage-engine/src/lib.rs crates/storage-engine/src/reserve.rs crates/storage-engine/src/stall.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/collect_index.rs crates/storage-engine/tests/seal.rs crates/storage-engine/tests/store_shape.rs crates/storage-engine/tests/upload_slots.rs 
 # suite: -p storage-engine --lib
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 30.98s
      Running unittests src/lib.rs (target/debug/deps/storage_engine-1932fc87fb1aefdb)
 
@@ -194,7 +194,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 all doctests ran in 1.62s; merged doctests compilation took 0.81s
 exit=0
 # suite: -p storage-engine --test adaptive_io
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.17s
      Running tests/adaptive_io.rs (target/debug/deps/adaptive_io-15f7ac1908121940)
 
@@ -211,7 +211,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test attacks
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.11s
      Running tests/attacks.rs (target/debug/deps/attacks-b61207594797102a)
 
@@ -242,7 +242,7 @@ test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test bad_copies
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.89s
      Running tests/bad_copies.rs (target/debug/deps/bad_copies-ef0c5372bf49f0cb)
 
@@ -261,7 +261,7 @@ test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test bad_copies_index
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.18s
      Running tests/bad_copies_index.rs (target/debug/deps/bad_copies_index-a70e2ac2c6418703)
 
@@ -274,7 +274,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test big_objects
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.08s
      Running tests/big_objects.rs (target/debug/deps/big_objects-a170afdfbf06445d)
 
@@ -296,7 +296,7 @@ test result: ok. 11 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test branch_log_faults
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.28s
      Running tests/branch_log_faults.rs (target/debug/deps/branch_log_faults-c53ef2fd718082e0)
 
@@ -310,7 +310,7 @@ test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test branch_open_gets
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.29s
      Running tests/branch_open_gets.rs (target/debug/deps/branch_open_gets-04d260f69a7fcc39)
 
@@ -323,7 +323,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test build
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.75s
      Running tests/build.rs (target/debug/deps/build-eeb472b71510d297)
 
@@ -342,7 +342,7 @@ test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test check_in_place
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.06s
      Running tests/check_in_place.rs (target/debug/deps/check_in_place-6095b8347aa696bc)
 
@@ -354,7 +354,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test collect_index
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 6.50s
      Running tests/collect_index.rs (target/debug/deps/collect_index-9eb638d9697fc92c)
 
@@ -377,7 +377,7 @@ test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test collect_lists
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 6.55s
      Running tests/collect_lists.rs (target/debug/deps/collect_lists-cbb66438407d3003)
 
@@ -391,7 +391,7 @@ test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test collect_snapshots
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 9.39s
      Running tests/collect_snapshots.rs (target/debug/deps/collect_snapshots-b4dda31e97ac27eb)
 
@@ -406,7 +406,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test dead_leases
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 6.44s
      Running tests/dead_leases.rs (target/debug/deps/dead_leases-ef3b73eac9341253)
 
@@ -427,7 +427,7 @@ test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test dedup
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 15.67s
      Running tests/dedup.rs (target/debug/deps/dedup-c4e73f08dbf9a778)
 
@@ -449,7 +449,7 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test each_step
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.50s
      Running tests/each_step.rs (target/debug/deps/each_step-d249568b4d313245)
 
@@ -476,10 +476,10 @@ test a_collector ... ok
 test a_writer_with_a_sibling ... ok
 exit=124
 # suite: -p storage-engine --test fork
-   Compiling pools v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/pools)
-   Compiling storage v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage)
-   Compiling object-core v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/object-core)
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling pools v2.9.2 (<repo>/crates/pools)
+   Compiling storage v2.9.2 (<repo>/crates/storage)
+   Compiling object-core v2.9.2 (<repo>/crates/object-core)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 9.07s
      Running tests/fork.rs (target/debug/deps/fork-c2775a91ec814bc0)
 
@@ -511,7 +511,7 @@ test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test hashes
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.13s
      Running tests/hashes.rs (target/debug/deps/hashes-8d906f44f7cd6108)
 
@@ -529,7 +529,7 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test index_memory
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.74s
      Running tests/index_memory.rs (target/debug/deps/index_memory-1426ef40625b91ba)
 
@@ -540,7 +540,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test index_reads
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.62s
      Running tests/index_reads.rs (target/debug/deps/index_reads-5e4071fba66e94d0)
 
@@ -554,7 +554,7 @@ exit=0
     Blocking waiting for file lock on package cache
     Blocking waiting for file lock on package cache
     Blocking waiting for file lock on package cache
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.14s
      Running tests/manual_clock.rs (target/debug/deps/manual_clock-0472fe5b753bf919)
 
@@ -576,7 +576,7 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test mem_shared
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.67s
      Running tests/mem_shared.rs (target/debug/deps/mem_shared-c0d52858b697ab6e)
 
@@ -588,7 +588,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test model
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.38s
      Running tests/model.rs (target/debug/deps/model-96a39becd81c8463)
 
@@ -601,7 +601,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test pack_keys
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.22s
      Running tests/pack_keys.rs (target/debug/deps/pack_keys-6ab6156e1df2d53d)
 
@@ -613,7 +613,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test pack_list
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 11.78s
      Running tests/pack_list.rs (target/debug/deps/pack_list-684b44beef18b14e)
 
@@ -640,10 +640,10 @@ test a_commit_names_more_than_453000_packs ... ok
 error: test failed, to rerun pass `-p storage-engine --test pack_list`
 
 Caused by:
-  process didn't exit successfully: `/Users/alexanderfedin/projects/slicefs-wt-71/target/debug/deps/pack_list-684b44beef18b14e` (signal: 6, SIGABRT: process abort signal)
+  process didn't exit successfully: `<repo>/target/debug/deps/pack_list-684b44beef18b14e` (signal: 6, SIGABRT: process abort signal)
 exit=101
 # suite: -p storage-engine --test progress
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.26s
      Running tests/progress.rs (target/debug/deps/progress-03758fda801a5e8c)
 
@@ -657,7 +657,7 @@ test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test put_bench
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.89s
      Running tests/put_bench.rs (target/debug/deps/put_bench-c4ff34212d3e81ed)
 
@@ -668,7 +668,7 @@ test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test read_batch
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 9.24s
      Running tests/read_batch.rs (target/debug/deps/read_batch-966b9f7cbe5eaabc)
 
@@ -690,7 +690,7 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test review
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.96s
      Running tests/review.rs (target/debug/deps/review-0e238a903dd55c03)
 
@@ -706,7 +706,7 @@ test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test same_seed
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.88s
      Running tests/same_seed.rs (target/debug/deps/same_seed-6e1f0ca42bc326f1)
 
@@ -717,7 +717,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test seal
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 10.30s
      Running tests/seal.rs (target/debug/deps/seal-1f11c2dcc7ad381c)
 
@@ -757,10 +757,10 @@ test a_writer_that_waits_for_slots_waits_while_uploads_end_and_gives_busy_at_the
 error: test failed, to rerun pass `-p storage-engine --test seal`
 
 Caused by:
-  process didn't exit successfully: `/Users/alexanderfedin/projects/slicefs-wt-71/target/debug/deps/seal-1f11c2dcc7ad381c` (signal: 6, SIGABRT: process abort signal)
+  process didn't exit successfully: `<repo>/target/debug/deps/seal-1f11c2dcc7ad381c` (signal: 6, SIGABRT: process abort signal)
 exit=101
 # suite: -p storage-engine --test siblings
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.23s
      Running tests/siblings.rs (target/debug/deps/siblings-02c58ff87b77c30e)
 
@@ -779,7 +779,7 @@ test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test snapshot
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 6.57s
      Running tests/snapshot.rs (target/debug/deps/snapshot-54cec158bb583e76)
 
@@ -799,7 +799,7 @@ test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test snapshot_publish
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.91s
      Running tests/snapshot_publish.rs (target/debug/deps/snapshot_publish-3622cb42200344d4)
 
@@ -820,7 +820,7 @@ test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test snapshot_store
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.26s
      Running tests/snapshot_store.rs (target/debug/deps/snapshot_store-9469152a12eac093)
 
@@ -831,7 +831,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test stop
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.86s
      Running tests/stop.rs (target/debug/deps/stop-caafd6943cde6af6)
 
@@ -843,7 +843,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test store_index
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 7.07s
      Running tests/store_index.rs (target/debug/deps/store_index-b8c8d4ef3d596952)
 
@@ -877,7 +877,7 @@ test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test store_index_objects
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.04s
      Running tests/store_index_objects.rs (target/debug/deps/store_index_objects-fc2b7f5a331e585c)
 
@@ -893,7 +893,7 @@ test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test store_index_writer
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 7.37s
      Running tests/store_index_writer.rs (target/debug/deps/store_index_writer-e14a40ffeaa5a371)
 
@@ -921,7 +921,7 @@ test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test takeover
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 6.79s
      Running tests/takeover.rs (target/debug/deps/takeover-ab6a736ce5d37b0d)
 
@@ -960,7 +960,7 @@ test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test tiers
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 6.10s
      Running tests/tiers.rs (target/debug/deps/tiers-e87e9c8f92cb451b)
 
@@ -975,7 +975,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p storage-engine --test tombstones
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.02s
      Running tests/tombstones.rs (target/debug/deps/tombstones-94fc32d148565847)
 
@@ -993,7 +993,7 @@ exit=0
 # suite: -p storage-engine --test upload_slots
     Blocking waiting for file lock on package cache
     Blocking waiting for file lock on package cache
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.17s
      Running tests/upload_slots.rs (target/debug/deps/upload_slots-a17824b66f02d75e)
 
@@ -1059,7 +1059,7 @@ test result: ok. 56 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p storage-engine --test writer_get
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.06s
      Running tests/writer_get.rs (target/debug/deps/writer_get-03701ef8f7d0d5e5)
 
@@ -1082,9 +1082,9 @@ test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p chunk-store --lib
-   Compiling object-core v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/object-core)
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling object-core v2.9.2 (<repo>/crates/object-core)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 6.33s
      Running unittests src/lib.rs (target/debug/deps/chunk_store-4c352c2873c82c24)
 
@@ -1187,7 +1187,7 @@ test result: ok. 93 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p chunk-store --doc
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.32s
    Doc-tests chunk_store
 
@@ -1197,7 +1197,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p chunk-store --test adaptive_stream
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.74s
      Running tests/adaptive_stream.rs (target/debug/deps/adaptive_stream-6e0fc97a39e38103)
 
@@ -1214,7 +1214,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p chunk-store --test file_tests
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.12s
      Running tests/file_tests.rs (target/debug/deps/file_tests-26216aa587290d60)
 
@@ -1234,7 +1234,7 @@ test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p chunk-store --test file_writers_memory
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.05s
      Running tests/file_writers_memory.rs (target/debug/deps/file_writers_memory-159ed0ca4cb738d6)
 
@@ -1245,7 +1245,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p chunk-store --test front_bounded_memory
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.60s
      Running tests/front_bounded_memory.rs (target/debug/deps/front_bounded_memory-f591089d52e04382)
 
@@ -1258,7 +1258,7 @@ test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p chunk-store --test front_faults
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.77s
      Running tests/front_faults.rs (target/debug/deps/front_faults-faf2e891635bb0af)
 
@@ -1276,7 +1276,7 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p chunk-store --test front_limits
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.34s
      Running tests/front_limits.rs (target/debug/deps/front_limits-271b499944cabe70)
 
@@ -1287,7 +1287,7 @@ test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p chunk-store --test front_parity
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.09s
      Running tests/front_parity.rs (target/debug/deps/front_parity-f854399f921db9f9)
 
@@ -1351,7 +1351,7 @@ test result: ok. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p chunk-store --test profile_tests
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.59s
      Running tests/profile_tests.rs (target/debug/deps/profile_tests-c7eb2a133c9d265f)
 
@@ -1371,7 +1371,7 @@ test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p chunk-store --test put_kind_tests
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.74s
      Running tests/put_kind_tests.rs (target/debug/deps/put_kind_tests-e1bb533aa6eceee8)
 
@@ -1389,7 +1389,7 @@ test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p chunk-store --test read_plan
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.77s
      Running tests/read_plan.rs (target/debug/deps/read_plan-5a3c06ee5ed37cc5)
 
@@ -1410,7 +1410,7 @@ test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p chunk-store --test read_slot
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.36s
      Running tests/read_slot.rs (target/debug/deps/read_slot-468db128531e956a)
 
@@ -1436,7 +1436,7 @@ test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p chunk-store --test upload_slots
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 9.35s
      Running tests/upload_slots.rs (target/debug/deps/upload_slots-c3b8d980b947df61)
 
@@ -1458,11 +1458,11 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p metadata --lib
-   Compiling slicefs-traits v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs-traits)
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
-   Compiling prolly v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/prolly)
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling slicefs-traits v2.9.2 (<repo>/crates/slicefs-traits)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
+   Compiling prolly v2.9.2 (<repo>/crates/prolly)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 39.87s
      Running unittests src/lib.rs (target/debug/deps/metadata-c544d03aaf264141)
 
@@ -1656,7 +1656,7 @@ test result: ok. 184 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fi
 
 exit=0
 # suite: -p metadata --doc
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 15.21s
    Doc-tests metadata
 
@@ -1666,7 +1666,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test branch_wal_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.83s
      Running tests/branch_wal_tests.rs (target/debug/deps/branch_wal_tests-d1ac5ed4d5b7ed73)
 
@@ -1693,7 +1693,7 @@ test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p metadata --test commit_bench
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.42s
      Running tests/commit_bench.rs (target/debug/deps/commit_bench-a674d59b469e400d)
 
@@ -1705,7 +1705,7 @@ test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test commit_counter_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.93s
      Running tests/commit_counter_tests.rs (target/debug/deps/commit_counter_tests-2520bd9029c61789)
 
@@ -1721,7 +1721,7 @@ test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test commit_crash_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 6.37s
      Running tests/commit_crash_tests.rs (target/debug/deps/commit_crash_tests-afb9a92a8bd23c21)
 
@@ -1743,7 +1743,7 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p metadata --test commit_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.45s
      Running tests/commit_tests.rs (target/debug/deps/commit_tests-67ff5de451184300)
 
@@ -1772,7 +1772,7 @@ test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p metadata --test commit_view_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.03s
      Running tests/commit_view_tests.rs (target/debug/deps/commit_view_tests-8fb21caafdc9470d)
 
@@ -1787,7 +1787,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test create_bench
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.73s
      Running tests/create_bench.rs (target/debug/deps/create_bench-952a5b379edbe30f)
 
@@ -1798,7 +1798,7 @@ test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test dir_prolly_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.90s
      Running tests/dir_prolly_tests.rs (target/debug/deps/dir_prolly_tests-4cea145c6f38eb3b)
 
@@ -1811,7 +1811,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test manifest_pages_memory_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 1.18s
      Running tests/manifest_pages_memory_tests.rs (target/debug/deps/manifest_pages_memory_tests-27f74cad8c6da1de)
 
@@ -1822,7 +1822,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test names_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.04s
      Running tests/names_tests.rs (target/debug/deps/names_tests-e83f951d879a6034)
 
@@ -1843,7 +1843,7 @@ test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p metadata --test no_refcount_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.25s
      Running tests/no_refcount_tests.rs (target/debug/deps/no_refcount_tests-868ab6ddbb96c7c1)
 
@@ -1855,7 +1855,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test node_crash_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.23s
      Running tests/node_crash_tests.rs (target/debug/deps/node_crash_tests-bfc0c259fa5981b1)
 
@@ -1869,7 +1869,7 @@ test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test raw_names_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.34s
      Running tests/raw_names_tests.rs (target/debug/deps/raw_names_tests-0057551165400619)
 
@@ -1886,7 +1886,7 @@ test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test scrub_walk_memory_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.67s
      Running tests/scrub_walk_memory_tests.rs (target/debug/deps/scrub_walk_memory_tests-a940877471fb6e07)
 
@@ -1897,7 +1897,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test scrub_walk_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.77s
      Running tests/scrub_walk_tests.rs (target/debug/deps/scrub_walk_tests-92a16f215c78ecca)
 
@@ -1915,7 +1915,7 @@ test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test scrub_walk_tree_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.15s
      Running tests/scrub_walk_tree_tests.rs (target/debug/deps/scrub_walk_tree_tests-4e06303418812bb0)
 
@@ -1927,7 +1927,7 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test slice_refs_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.01s
      Running tests/slice_refs_tests.rs (target/debug/deps/slice_refs_tests-e622bc9019b4744d)
 
@@ -1949,7 +1949,7 @@ test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p metadata --test snapshot_tags_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.06s
      Running tests/snapshot_tags_tests.rs (target/debug/deps/snapshot_tags_tests-ff59f52598b4d2dd)
 
@@ -1972,7 +1972,7 @@ test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p metadata --test wal_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.28s
      Running tests/wal_tests.rs (target/debug/deps/wal_tests-20c29453bf73fe67)
 
@@ -1992,7 +1992,7 @@ test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 exit=0
 # suite: -p metadata --test write_log_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.19s
      Running tests/write_log_tests.rs (target/debug/deps/write_log_tests-110f308f1788e5cf)
 
@@ -2008,7 +2008,7 @@ test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test xattr_memory_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.24s
      Running tests/xattr_memory_tests.rs (target/debug/deps/xattr_memory_tests-1254d92d2c5408c6)
 
@@ -2019,7 +2019,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p metadata --test xattr_prolly_tests
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.22s
      Running tests/xattr_prolly_tests.rs (target/debug/deps/xattr_prolly_tests-139ca6188e62030d)
 
@@ -2035,7 +2035,7 @@ test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p slicefs-traits --lib
-   Compiling slicefs-traits v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs-traits)
+   Compiling slicefs-traits v2.9.2 (<repo>/crates/slicefs-traits)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.82s
      Running unittests src/lib.rs (target/debug/deps/slicefs_traits-242cf0ccf7bc21c1)
 
@@ -2050,7 +2050,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p slicefs-traits --doc
-   Compiling slicefs-traits v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs-traits)
+   Compiling slicefs-traits v2.9.2 (<repo>/crates/slicefs-traits)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
    Doc-tests slicefs_traits
 
@@ -2060,8 +2060,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 exit=0
 # suite: -p slicefs --lib
-   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs)
-   Compiling storage v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage)
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
+   Compiling storage v2.9.2 (<repo>/crates/storage)
 warning: struct `cuse_init_in` is never constructed
    --> vendor/fuser/src/ll/fuse_abi.rs:635:19
     |
@@ -2095,11 +2095,11 @@ warning: struct `fuse_notify_retrieve_in` is never constructed
     |                   ^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `fuser` (lib) generated 5 warnings
-   Compiling object-core v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/object-core)
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
-   Compiling prolly v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/prolly)
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling object-core v2.9.2 (<repo>/crates/object-core)
+   Compiling storage-engine v2.9.2 (<repo>/crates/storage-engine)
+   Compiling chunk-store v2.9.2 (<repo>/crates/chunk-store)
+   Compiling prolly v2.9.2 (<repo>/crates/prolly)
+   Compiling metadata v2.9.2 (<repo>/crates/metadata)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 46.33s
      Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
 
@@ -2629,14 +2629,14 @@ test mount::tests::a_failed_commit_after_a_replay_keeps_the_lease_at_the_drop_of
 test mount::tests::a_mount_start_keeps_the_typed_error_of_its_recovery ... ok
 01a2c5e1-c710-7485-9e1d-b86ce98c1575
 01a2c5e1-ca5e-7cc1-a904-fea8c526453f
-umount: /private/var/folders/wq/96153w8s3pj2qyvd2cj0p3lr0000gn/T/.tmpH22h3S/gone: not currently mounted
+umount: /private<tmp>: not currently mounted
 test mount::tests::a_failed_replay_marks_nothing_as_replayed ... ok
 01a2c5e1-d09b-779c-be16-792e9e610064
 01a2c5e1-ced4-7f93-be00-e48ece7765c4
 test mount::join_tests::the_role_of_a_mount_follows_the_locks_of_ctl ... ok
 test mount::join_tests::a_single_mount_gives_its_lines_to_its_sink ... ok
 test mount::tests::a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type ... ok
-umount: /private/var/folders/wq/96153w8s3pj2qyvd2cj0p3lr0000gn/T/.tmpJvC0IY/mp: not currently mounted
+umount: /private<tmp>: not currently mounted
 test mount::join_tests::a_join_whose_client_is_gone_leaves_no_root ... ok
 test mount::tests::a_volume_that_an_unmount_hides_is_busy_at_a_signal ... ok
 01a2c5e1-e0ba-795a-8e47-c34822818342
@@ -3323,7 +3323,7 @@ test unmount::tests::a_mount_daemon_is_selected_by_one_of_the_names_of_its_progr
 test unmount::tests::a_mount_daemon_of_this_program_under_another_name_is_selected ... ok
 test unmount::tests::a_mount_point_with_a_space_chooses_only_its_own_server ... ok
 test unmount::tests::a_mount_point_with_a_space_finds_only_its_own_daemon ... ok
-umount: /var/folders/wq/96153w8s3pj2qyvd2cj0p3lr0000gn/T/.tmpG91SYC: not currently mounted
+umount: <tmp>: not currently mounted
 test unmount::tests::a_path_that_is_not_mounted_is_refused ... ok
 test unmount::tests::a_store_with_no_mount_is_free ... ok
 test unmount::tests::fuse_t_servers_of_skips_pids_that_are_not_one_other_process ... ok
@@ -3474,7 +3474,7 @@ warning: struct `fuse_notify_retrieve_in` is never constructed
     |                   ^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `fuser` (lib) generated 5 warnings
-   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs)
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 19.40s
    Doc-tests slicefs
 
@@ -3525,7 +3525,7 @@ warning: struct `fuse_notify_retrieve_in` is never constructed
     |                   ^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `fuser` (lib) generated 5 warnings
-   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs)
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.54s
      Running tests/backend_conformance.rs (target/debug/deps/backend_conformance-2674e9c12c1fc544)
 
@@ -3571,7 +3571,7 @@ warning: struct `fuse_notify_retrieve_in` is never constructed
     |                   ^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `fuser` (lib) generated 5 warnings
-   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs)
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.78s
      Running tests/big_alloc_tests.rs (target/debug/deps/big_alloc_tests-78dbb56aa2bcc91c)
 
@@ -3615,7 +3615,7 @@ warning: struct `fuse_notify_retrieve_in` is never constructed
     |                   ^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `fuser` (lib) generated 5 warnings
-   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs)
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 5.15s
      Running tests/branch_open_gets.rs (target/debug/deps/branch_open_gets-e7a319174d79e5e8)
 
@@ -3674,7 +3674,7 @@ warning: struct `fuse_notify_retrieve_in` is never constructed
     |                   ^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `fuser` (lib) generated 5 warnings
-   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs)
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.29s
      Running tests/clock_contract.rs (target/debug/deps/clock_contract-55e32c41947ace65)
 
@@ -3722,7 +3722,7 @@ warning: struct `fuse_notify_retrieve_in` is never constructed
     |                   ^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `fuser` (lib) generated 5 warnings
-   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs)
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.79s
      Running tests/library_commit.rs (target/debug/deps/library_commit-c1c81b5ed986fc72)
 
@@ -3767,7 +3767,7 @@ warning: struct `fuse_notify_retrieve_in` is never constructed
     |                   ^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `fuser` (lib) generated 5 warnings
-   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs)
+   Compiling slicefs v2.9.2 (<repo>/crates/slicefs)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.93s
      Running tests/slice_waits.rs (target/debug/deps/slice_waits-bb7dd8da5033dad0)
 
