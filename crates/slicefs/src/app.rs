@@ -198,7 +198,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, log_home: None, codecs: None, buffers: None, share_dedup: true, recovery_hook: None, step_policy: None }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, log_home: None, codecs: None, buffers: None, share_dedup: true, recovery_hook: None, step_policy: None, check_step_policy: true }
     }
 
     pub fn config(&self) -> &Config {
@@ -426,6 +426,9 @@ pub struct AppBuilder {
     share_dedup: bool,
     recovery_hook: Option<RecoveryHook>,
     step_policy: Option<Arc<dyn StepPolicy>>,
+    /// False only for an in-crate test that needs a policy that locks the
+    /// first step (`step_policy_unchecked`).
+    check_step_policy: bool,
 }
 
 impl AppBuilder {
@@ -472,9 +475,42 @@ impl AppBuilder {
     /// The step policy of the writes of every file system of a mount and of
     /// a write-log recovery (default: the policy of `write.step_fallback`).
     /// An injected policy wins over the key. A program that embeds SliceFS or
-    /// a test sets it.
+    /// a test sets it. [`AppBuilder::build`] refuses a policy that locks the
+    /// first step (`After(0)`), as the key refuses 0.
     pub fn step_policy(mut self, p: Arc<dyn StepPolicy>) -> Self {
         self.step_policy = Some(p);
+        self
+    }
+
+    /// The one check of the step fallback at the composition root (IN-03 of
+    /// the Phase 72 review): 0 means "never optimistic" and is refused, also
+    /// when it does not come through `ConfigBuilder` (the public field
+    /// `Config.write`) and when it comes as an injected policy that locks the
+    /// first step (`After(0)`).
+    fn check_step_fallback(&self) -> io::Result<()> {
+        let refuse = |text: String| Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+        if let Some(f) = self.config.write.step_fallback
+            && let Err(e) = crate::config::check_step_fallback(f)
+        {
+            return refuse(format!("write.step_fallback: {e}"));
+        }
+        if let Some(p) = &self.step_policy
+            && self.check_step_policy
+            && p.decide(0) == crate::step_policy::StepDecision::Locked
+        {
+            return refuse(format!(
+                "the injected step policy {p:?} locks the first step (a step fallback of 0): it is not valid; use off or a fallback after 1 or more dropped steps"
+            ));
+        }
+        Ok(())
+    }
+
+    /// `step_policy` with no check, for an in-crate test that runs every step
+    /// locked (`AlwaysLocked`).
+    #[cfg(test)]
+    pub(crate) fn step_policy_unchecked(mut self, p: Arc<dyn StepPolicy>) -> Self {
+        self.step_policy = Some(p);
+        self.check_step_policy = false;
         self
     }
 
@@ -551,6 +587,7 @@ impl AppBuilder {
     }
 
     pub fn build(self) -> io::Result<App> {
+        self.check_step_fallback()?;
         let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
         if !self.backends.iter().any(|b| b.scheme().is_empty()) {
             backends.push(match self.file_sync {
@@ -577,7 +614,8 @@ impl AppBuilder {
                 _ => Buffers::pooled(),
             })
         });
-        // One policy for the whole `App`: an injected one wins over the key.
+        // One policy for the whole `App`: an injected one wins over the key
+        // (both checked above).
         let step_policy = self
             .step_policy
             .unwrap_or_else(|| crate::step_policy::policy_of(self.config.write.step_fallback.unwrap_or(crate::config::STEP_FALLBACK_DEFAULT)));
@@ -608,6 +646,28 @@ impl AppBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// IN-03 of the Phase 72 review: a step fallback of 0 ("never
+    /// optimistic") is refused also when it does not come through
+    /// `ConfigBuilder` (the public field `Config.write`) and when it comes as
+    /// an injected policy object (`After(0)`): one check, at the build of the
+    /// `App`. A valid value and a valid injected policy are kept.
+    #[test]
+    fn in03_the_app_refuses_a_step_fallback_of_0_from_the_field_and_from_an_injected_policy() {
+        use crate::config::{StepFallback, WriteConfig};
+        use crate::step_policy::{After, Off};
+        let field = |f| Config { write: WriteConfig { step_fallback: Some(f) }, ..Config::default() };
+        let refused = |r: io::Result<App>| r.err().map(|e| (e.kind(), e.to_string()));
+        let from_field = refused(App::builder(field(StepFallback::After(0))).build());
+        let injected = refused(App::builder(Config::default()).step_policy(Arc::new(After(0))).build());
+        eprintln!("in03: from the field {from_field:?}; injected {injected:?}");
+        assert!(from_field.as_ref().is_some_and(|(k, t)| *k == io::ErrorKind::InvalidInput && t.contains("write.step_fallback") && t.contains("0 is not a valid value")), "the field: {from_field:?}");
+        assert!(injected.as_ref().is_some_and(|(k, t)| *k == io::ErrorKind::InvalidInput && t.contains("locks the first step")), "an injected After(0): {injected:?}");
+        assert!(App::builder(field(StepFallback::After(1))).build().is_ok(), "1 is valid");
+        assert!(App::builder(field(StepFallback::Off)).build().is_ok(), "off is valid");
+        assert!(App::builder(Config::default()).step_policy(Arc::new(After(1))).build().is_ok(), "an injected After(1)");
+        assert!(App::builder(Config::default()).step_policy(Arc::new(Off)).build().is_ok(), "an injected Off");
+    }
 
     fn app(local: Option<&Path>) -> App {
         let mut c = Config::builder().branch("b");

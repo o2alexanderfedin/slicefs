@@ -100,3 +100,20 @@ test patient_wait_tests::wr01_a_chmod_of_a_file_in_a_locked_step_holds_no_stripe
     patient_wait_tests::wr01_a_chmod_of_a_file_in_a_locked_step_holds_no_stripe_while_it_waits
 test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 885 filtered out; finished in 30.07s
 
+# Task 5 (IN-03): a step fallback of 0 through the public field and through an injected After(0)
+# HEAD 73086317d3a6a724257ff99e156edcf2919761f3 (+ the new test, uncommitted)
+# run: cargo test -p slicefs --lib in03_ -- --nocapture
+in03: from the field None; injected None
+thread 'app::tests::in03_the_app_refuses_a_step_fallback_of_0_from_the_field_and_from_an_injected_policy' (146129088) panicked at crates/slicefs/src/app.rs:574:9:
+test app::tests::in03_the_app_refuses_a_step_fallback_of_0_from_the_field_and_from_an_injected_policy ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 887 filtered out; finished in 0.00s
+
+# Task 3 (WR-02): the store-wide --step-fallback shows the key, not the injected policy (the seam store_values is store_options, as the code before the fix)
+# HEAD 73086317d3a6a724257ff99e156edcf2919761f3 (+ the new test and the seam, uncommitted)
+# run: cargo test -p slicefs --lib wr02_ -- --nocapture
+wr02: (Some(("3", false)), Some(("3", false)), true, false, true, false)
+thread 'mount::tests::wr02_the_store_wide_step_fallback_is_the_policy_that_the_app_runs' (146154821) panicked at crates/slicefs/src/mount.rs:3348:9:
+test mount::tests::wr02_the_store_wide_step_fallback_is_the_policy_that_the_app_runs ... FAILED
+    mount::tests::wr02_the_store_wide_step_fallback_is_the_policy_that_the_app_runs
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 888 filtered out; finished in 0.00s
+

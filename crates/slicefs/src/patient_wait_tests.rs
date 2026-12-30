@@ -1910,7 +1910,9 @@ fn slow_mount_built(
         .host_ids(storage_engine::LogHome::ids(&*home))
         .log_home(home.clone());
     if let Some(p) = policy {
-        builder = builder.step_policy(p);
+        // The tests here inject `AlwaysLocked`, which the public builder
+        // refuses (it locks the first step).
+        builder = builder.step_policy_unchecked(p);
     }
     let app = builder.build().unwrap();
     let (src, store) = (dir.path().join("src"), dir.path().join("store"));
