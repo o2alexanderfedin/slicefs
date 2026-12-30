@@ -1,0 +1,1592 @@
+[
+  {
+    "allocation": [
+      {
+        "bytes": 4096,
+        "component": "iam",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 4096,
+        "component": "local-populate",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 135421952,
+        "component": "store",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 21,
+        "component": "iam",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 69,
+        "component": "local-populate",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 135360268,
+        "component": "store",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 4096,
+        "component": "iam",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 4096,
+        "component": "local-populate",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 4096,
+        "component": "local-read",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 135421952,
+        "component": "store",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 21,
+        "component": "iam",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 69,
+        "component": "local-populate",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 118,
+        "component": "local-read",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 135360284,
+        "component": "store",
+        "metric": "apparent",
+        "stage": "read"
+      }
+    ],
+    "audit": [
+      {
+        "gateway_logged_body_bytes": {
+          "s3_DeleteObjects": 154,
+          "s3_GetObject": 0,
+          "s3_ListObjectsV2": 3619,
+          "s3_PutObject": 0
+        },
+        "get_object_count": 53,
+        "get_object_max_requests_per_key": 14,
+        "get_object_repeated_keys": 6,
+        "get_object_unique_keys": 10,
+        "http_status": {
+          "200": 91,
+          "404": 8
+        },
+        "operations": {
+          "s3_DeleteObjects": 2,
+          "s3_GetObject": 53,
+          "s3_ListObjectsV2": 12,
+          "s3_PutObject": 32
+        },
+        "records": 99,
+        "stage": "populate",
+        "unique_request_ids": 99
+      },
+      {
+        "gateway_logged_body_bytes": {
+          "s3_DeleteObjects": 77,
+          "s3_GetObject": 0,
+          "s3_ListObjectsV2": 7618,
+          "s3_PutObject": 0
+        },
+        "get_object_count": 244128,
+        "get_object_max_requests_per_key": 68748,
+        "get_object_repeated_keys": 17,
+        "get_object_unique_keys": 20,
+        "http_status": {
+          "200": 244139,
+          "404": 37
+        },
+        "operations": {
+          "s3_DeleteObjects": 1,
+          "s3_GetObject": 244128,
+          "s3_ListObjectsV2": 7,
+          "s3_PutObject": 40
+        },
+        "records": 244176,
+        "stage": "read",
+        "unique_request_ids": 244176
+      }
+    ],
+    "operations": [
+      {
+        "elapsed_ns": 1016770860,
+        "phase": "mount_to_stat",
+        "stage": "populate"
+      },
+      {
+        "direct_reference": false,
+        "filesystem": "fuse",
+        "phase": "mount_identity"
+      },
+      {
+        "logical_bytes": 237212974,
+        "phase": "posix_copy",
+        "seconds": 13.51975662499899,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 3.5073223450017394,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 237214752,
+        "phase": "posix_copy",
+        "seconds": 7.944232212001225,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 2.886919332006073,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 237264163,
+        "phase": "posix_copy",
+        "seconds": 10.296188742002414,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 3.4367923480022,
+        "version": "1.23.7"
+      },
+      {
+        "elapsed_ns": 421146834,
+        "phase": "clean_unmount",
+        "stage": "populate"
+      },
+      {
+        "phase": "s3_audit_records",
+        "records": 99,
+        "stage": "populate"
+      },
+      {
+        "elapsed_ns": 1014330473,
+        "phase": "mount_to_stat",
+        "stage": "read"
+      },
+      {
+        "direct_reference": false,
+        "filesystem": "fuse",
+        "phase": "mount_identity"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.8656963689936674,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 3.8646521440023207,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 3.2365169460026664,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.35956423800234916,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_repeat",
+        "seconds": 0.36597838300076546,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 54.63055573699967,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 11.098703859002853,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14738,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.6350864600026398,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 3.005299999000272,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 3.2131729340035236,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.42421621800167486,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_repeat",
+        "seconds": 0.39212318600039,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 56.34541518599872,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 11.554269779000606,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14738,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.6920225189969642,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 4.00554426600138,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 3.326839036999445,
+        "version": "1.23.7"
+      },
+      {
+        "logical_bytes": 13405575,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.4287245260056807,
+        "version": "1.23.7"
+      },
+      {
+        "logical_bytes": 13405575,
+        "phase": "binary_read_repeat",
+        "seconds": 0.42052923000301234,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 59.50938969499839,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 12.090795932002948,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14740,
+        "version": "1.23.7"
+      },
+      {
+        "elapsed_ns": 127617027,
+        "phase": "clean_unmount",
+        "stage": "read"
+      },
+      {
+        "phase": "s3_audit_records",
+        "records": 244176,
+        "stage": "read"
+      }
+    ],
+    "trial": {
+      "arm": "slice-2.9.2",
+      "position": 0,
+      "round": 0
+    }
+  },
+  {
+    "allocation": [
+      {
+        "bytes": 1073455104,
+        "component": "cache-populate",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 4096,
+        "component": "config.toml",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 4096,
+        "component": "iam",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 680202240,
+        "component": "store",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 1073741860,
+        "component": "cache-populate",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 481,
+        "component": "config.toml",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 21,
+        "component": "iam",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 679856606,
+        "component": "store",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 1073455104,
+        "component": "cache-populate",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 1073623040,
+        "component": "cache-read",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 4096,
+        "component": "config.toml",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 4096,
+        "component": "iam",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 679981056,
+        "component": "store",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 1073741860,
+        "component": "cache-populate",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 1073741860,
+        "component": "cache-read",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 477,
+        "component": "config.toml",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 21,
+        "component": "iam",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 679753564,
+        "component": "store",
+        "metric": "apparent",
+        "stage": "read"
+      }
+    ],
+    "audit": [
+      {
+        "gateway_logged_body_bytes": {
+          "s3_CompleteMultipartUpload": 4150,
+          "s3_CreateMultipartUpload": 2331,
+          "s3_DeleteObject": 0,
+          "s3_GetObject": 0,
+          "s3_HeadObject": 0,
+          "s3_ListObjectsV2": 5397662,
+          "s3_PutObject": 0,
+          "s3_UploadPart": 0
+        },
+        "get_object_count": 460,
+        "get_object_max_requests_per_key": 17,
+        "get_object_repeated_keys": 89,
+        "get_object_unique_keys": 178,
+        "http_status": {
+          "200": 1275,
+          "404": 2,
+          "412": 3,
+          "416": 12
+        },
+        "operations": {
+          "s3_CompleteMultipartUpload": 9,
+          "s3_CreateMultipartUpload": 9,
+          "s3_DeleteObject": 58,
+          "s3_GetObject": 460,
+          "s3_HeadObject": 2,
+          "s3_ListObjectsV2": 501,
+          "s3_PutObject": 209,
+          "s3_UploadPart": 44
+        },
+        "records": 1292,
+        "stage": "populate",
+        "unique_request_ids": 1292
+      },
+      {
+        "gateway_logged_body_bytes": {
+          "s3_DeleteObject": 0,
+          "s3_GetObject": 0,
+          "s3_ListObjectsV2": 4468091,
+          "s3_PutObject": 0
+        },
+        "get_object_count": 531,
+        "get_object_max_requests_per_key": 267,
+        "get_object_repeated_keys": 10,
+        "get_object_unique_keys": 33,
+        "http_status": {
+          "200": 1186,
+          "412": 1,
+          "416": 5
+        },
+        "operations": {
+          "s3_DeleteObject": 55,
+          "s3_GetObject": 531,
+          "s3_ListObjectsV2": 599,
+          "s3_PutObject": 7
+        },
+        "records": 1192,
+        "stage": "read",
+        "unique_request_ids": 1192
+      }
+    ],
+    "operations": [
+      {
+        "elapsed_ns": 1005985622,
+        "phase": "server_start_to_socket",
+        "stage": "populate"
+      },
+      {
+        "elapsed_ns": 1014727312,
+        "phase": "mount_to_stat",
+        "stage": "populate"
+      },
+      {
+        "direct_reference": false,
+        "filesystem": "fuse",
+        "phase": "mount_identity"
+      },
+      {
+        "logical_bytes": 237212974,
+        "phase": "posix_copy",
+        "seconds": 27.90105289799976,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 12.822067443004926,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 237214752,
+        "phase": "posix_copy",
+        "seconds": 30.293513814998732,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 14.104571470001247,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 237264163,
+        "phase": "posix_copy",
+        "seconds": 29.15889753800002,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 13.3348602929982,
+        "version": "1.23.7"
+      },
+      {
+        "elapsed_ns": 1017840064,
+        "phase": "clean_unmount",
+        "stage": "populate"
+      },
+      {
+        "elapsed_ns": 1009269227,
+        "phase": "server_shutdown",
+        "stage": "populate"
+      },
+      {
+        "phase": "s3_audit_records",
+        "records": 1292,
+        "stage": "populate"
+      },
+      {
+        "elapsed_ns": 1006202672,
+        "phase": "server_start_to_socket",
+        "stage": "read"
+      },
+      {
+        "elapsed_ns": 1016740239,
+        "phase": "mount_to_stat",
+        "stage": "read"
+      },
+      {
+        "direct_reference": false,
+        "filesystem": "fuse",
+        "phase": "mount_identity"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.2629920819963445,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 4.4967279019983835,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 3.7339953199989395,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.15050900600181194,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_repeat",
+        "seconds": 0.11409484300384065,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 15.497056647000136,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 2.075433885001985,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14738,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.48850618099822896,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 4.281491937996179,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 3.9105970579985296,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.1210188620025292,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_repeat",
+        "seconds": 0.1001391239988152,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 14.830711067996162,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 1.9785873939981684,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14738,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.3611039869938395,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 4.404557096000644,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 3.859825588995591,
+        "version": "1.23.7"
+      },
+      {
+        "logical_bytes": 13405575,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.21557732300425414,
+        "version": "1.23.7"
+      },
+      {
+        "logical_bytes": 13405575,
+        "phase": "binary_read_repeat",
+        "seconds": 0.12108357300166972,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 16.703726142004598,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 2.262993472002563,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14740,
+        "version": "1.23.7"
+      },
+      {
+        "elapsed_ns": 1012697115,
+        "phase": "clean_unmount",
+        "stage": "read"
+      },
+      {
+        "elapsed_ns": 1007361478,
+        "phase": "server_shutdown",
+        "stage": "read"
+      },
+      {
+        "phase": "s3_audit_records",
+        "records": 1192,
+        "stage": "read"
+      }
+    ],
+    "trial": {
+      "arm": "zerofs-1.2.5",
+      "position": 1,
+      "round": 0
+    }
+  },
+  {
+    "allocation": [
+      {
+        "bytes": 4096,
+        "component": "iam",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 4096,
+        "component": "local-populate",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 135458816,
+        "component": "store",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 21,
+        "component": "iam",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 69,
+        "component": "local-populate",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 135395756,
+        "component": "store",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 4096,
+        "component": "iam",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 4096,
+        "component": "local-populate",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 4096,
+        "component": "local-read",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 135458816,
+        "component": "store",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 21,
+        "component": "iam",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 69,
+        "component": "local-populate",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 118,
+        "component": "local-read",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 135395772,
+        "component": "store",
+        "metric": "apparent",
+        "stage": "read"
+      }
+    ],
+    "audit": [
+      {
+        "gateway_logged_body_bytes": {
+          "s3_DeleteObjects": 154,
+          "s3_GetObject": 0,
+          "s3_ListObjectsV2": 3619,
+          "s3_PutObject": 0
+        },
+        "get_object_count": 46,
+        "get_object_max_requests_per_key": 14,
+        "get_object_repeated_keys": 6,
+        "get_object_unique_keys": 10,
+        "http_status": {
+          "200": 83,
+          "404": 8
+        },
+        "operations": {
+          "s3_DeleteObjects": 2,
+          "s3_GetObject": 46,
+          "s3_ListObjectsV2": 12,
+          "s3_PutObject": 31
+        },
+        "records": 91,
+        "stage": "populate",
+        "unique_request_ids": 91
+      },
+      {
+        "gateway_logged_body_bytes": {
+          "s3_DeleteObjects": 77,
+          "s3_GetObject": 0,
+          "s3_ListObjectsV2": 7257,
+          "s3_PutObject": 0
+        },
+        "get_object_count": 243945,
+        "get_object_max_requests_per_key": 68741,
+        "get_object_repeated_keys": 17,
+        "get_object_unique_keys": 19,
+        "http_status": {
+          "200": 243956,
+          "404": 37
+        },
+        "operations": {
+          "s3_DeleteObjects": 1,
+          "s3_GetObject": 243945,
+          "s3_ListObjectsV2": 7,
+          "s3_PutObject": 40
+        },
+        "records": 243993,
+        "stage": "read",
+        "unique_request_ids": 243993
+      }
+    ],
+    "operations": [
+      {
+        "elapsed_ns": 1016517368,
+        "phase": "mount_to_stat",
+        "stage": "populate"
+      },
+      {
+        "direct_reference": false,
+        "filesystem": "fuse",
+        "phase": "mount_identity"
+      },
+      {
+        "logical_bytes": 237212974,
+        "phase": "posix_copy",
+        "seconds": 14.31134535500314,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 3.0521823199960636,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 237214752,
+        "phase": "posix_copy",
+        "seconds": 7.882564954001282,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 3.092940875001659,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 237264163,
+        "phase": "posix_copy",
+        "seconds": 9.066823615998146,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 3.2431506409993744,
+        "version": "1.23.7"
+      },
+      {
+        "elapsed_ns": 1675413858,
+        "phase": "clean_unmount",
+        "stage": "populate"
+      },
+      {
+        "phase": "s3_audit_records",
+        "records": 91,
+        "stage": "populate"
+      },
+      {
+        "elapsed_ns": 1015541027,
+        "phase": "mount_to_stat",
+        "stage": "read"
+      },
+      {
+        "direct_reference": false,
+        "filesystem": "fuse",
+        "phase": "mount_identity"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.6281033729974297,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 3.8385358749947045,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 3.2993193740039715,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.3994089109983179,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_repeat",
+        "seconds": 0.40667014300561277,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 56.38287087500066,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 11.715551565997885,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14738,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.6917790490042535,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 3.6502896240053815,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 2.914537295997434,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.43085404299927177,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_repeat",
+        "seconds": 0.44384533199627185,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 58.75933156100655,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 11.594685485004447,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14738,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.7046163609993528,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 3.131019157000992,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 3.3118596100030118,
+        "version": "1.23.7"
+      },
+      {
+        "logical_bytes": 13405575,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.4439408679972985,
+        "version": "1.23.7"
+      },
+      {
+        "logical_bytes": 13405575,
+        "phase": "binary_read_repeat",
+        "seconds": 0.4313783159959712,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 60.23583370599954,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 11.62051438799972,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14740,
+        "version": "1.23.7"
+      },
+      {
+        "elapsed_ns": 122665868,
+        "phase": "clean_unmount",
+        "stage": "read"
+      },
+      {
+        "phase": "s3_audit_records",
+        "records": 243993,
+        "stage": "read"
+      }
+    ],
+    "trial": {
+      "arm": "slice-2.9.2",
+      "position": 1,
+      "round": 1
+    }
+  },
+  {
+    "allocation": [
+      {
+        "bytes": 1073459200,
+        "component": "cache-populate",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 4096,
+        "component": "config.toml",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 4096,
+        "component": "iam",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 675221504,
+        "component": "store",
+        "metric": "allocated",
+        "stage": "populate"
+      },
+      {
+        "bytes": 1073741860,
+        "component": "cache-populate",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 481,
+        "component": "config.toml",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 21,
+        "component": "iam",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 674872867,
+        "component": "store",
+        "metric": "apparent",
+        "stage": "populate"
+      },
+      {
+        "bytes": 1073459200,
+        "component": "cache-populate",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 1073627136,
+        "component": "cache-read",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 4096,
+        "component": "config.toml",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 4096,
+        "component": "iam",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 674975744,
+        "component": "store",
+        "metric": "allocated",
+        "stage": "read"
+      },
+      {
+        "bytes": 1073741860,
+        "component": "cache-populate",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 1073741860,
+        "component": "cache-read",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 477,
+        "component": "config.toml",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 21,
+        "component": "iam",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 0,
+        "component": "mnt",
+        "metric": "apparent",
+        "stage": "read"
+      },
+      {
+        "bytes": 674763455,
+        "component": "store",
+        "metric": "apparent",
+        "stage": "read"
+      }
+    ],
+    "audit": [
+      {
+        "gateway_logged_body_bytes": {
+          "s3_CompleteMultipartUpload": 4150,
+          "s3_CreateMultipartUpload": 2331,
+          "s3_DeleteObject": 0,
+          "s3_GetObject": 0,
+          "s3_HeadObject": 0,
+          "s3_ListObjectsV2": 5469241,
+          "s3_PutObject": 0,
+          "s3_UploadPart": 0
+        },
+        "get_object_count": 456,
+        "get_object_max_requests_per_key": 17,
+        "get_object_repeated_keys": 93,
+        "get_object_unique_keys": 178,
+        "http_status": {
+          "200": 1291,
+          "404": 2,
+          "412": 2,
+          "416": 11
+        },
+        "operations": {
+          "s3_CompleteMultipartUpload": 9,
+          "s3_CreateMultipartUpload": 9,
+          "s3_DeleteObject": 58,
+          "s3_GetObject": 456,
+          "s3_HeadObject": 1,
+          "s3_ListObjectsV2": 515,
+          "s3_PutObject": 215,
+          "s3_UploadPart": 43
+        },
+        "records": 1306,
+        "stage": "populate",
+        "unique_request_ids": 1306
+      },
+      {
+        "gateway_logged_body_bytes": {
+          "s3_DeleteObject": 0,
+          "s3_GetObject": 0,
+          "s3_ListObjectsV2": 4666653,
+          "s3_PutObject": 0
+        },
+        "get_object_count": 553,
+        "get_object_max_requests_per_key": 266,
+        "get_object_repeated_keys": 18,
+        "get_object_unique_keys": 33,
+        "http_status": {
+          "200": 1239,
+          "412": 1,
+          "416": 3
+        },
+        "operations": {
+          "s3_DeleteObject": 60,
+          "s3_GetObject": 553,
+          "s3_ListObjectsV2": 623,
+          "s3_PutObject": 7
+        },
+        "records": 1243,
+        "stage": "read",
+        "unique_request_ids": 1243
+      }
+    ],
+    "operations": [
+      {
+        "elapsed_ns": 1007014389,
+        "phase": "server_start_to_socket",
+        "stage": "populate"
+      },
+      {
+        "elapsed_ns": 1019710426,
+        "phase": "mount_to_stat",
+        "stage": "populate"
+      },
+      {
+        "direct_reference": false,
+        "filesystem": "fuse",
+        "phase": "mount_identity"
+      },
+      {
+        "logical_bytes": 237212974,
+        "phase": "posix_copy",
+        "seconds": 28.70280760499736,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 12.676478111003235,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 237214752,
+        "phase": "posix_copy",
+        "seconds": 31.670017124997685,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 14.586618074004946,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 237264163,
+        "phase": "posix_copy",
+        "seconds": 30.74979130399879,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "file_directory_fsync",
+        "seconds": 13.680210268998053,
+        "version": "1.23.7"
+      },
+      {
+        "elapsed_ns": 1010445034,
+        "phase": "clean_unmount",
+        "stage": "populate"
+      },
+      {
+        "elapsed_ns": 1007035420,
+        "phase": "server_shutdown",
+        "stage": "populate"
+      },
+      {
+        "phase": "s3_audit_records",
+        "records": 1306,
+        "stage": "populate"
+      },
+      {
+        "elapsed_ns": 1005348052,
+        "phase": "server_start_to_socket",
+        "stage": "read"
+      },
+      {
+        "elapsed_ns": 1017744895,
+        "phase": "mount_to_stat",
+        "stage": "read"
+      },
+      {
+        "direct_reference": false,
+        "filesystem": "fuse",
+        "phase": "mount_identity"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.25948381399939535,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 4.343010014999891,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 4.080524772994977,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.14910355699976208,
+        "version": "1.23.5"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_repeat",
+        "seconds": 0.10441896799602546,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 15.920611863999511,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 2.1901790729971253,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14738,
+        "version": "1.23.5"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.3646504569987883,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 4.512767885003996,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 4.025777941998967,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.1376226329957717,
+        "version": "1.23.6"
+      },
+      {
+        "logical_bytes": 13397287,
+        "phase": "binary_read_repeat",
+        "seconds": 0.10575397300272016,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 16.560211228003027,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 2.0604440399984014,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14738,
+        "version": "1.23.6"
+      },
+      {
+        "phase": "mounted_tool_first_use",
+        "seconds": 0.3814173779974226,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "metadata_walk_first",
+        "seconds": 4.462149293001858,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "metadata_walk_repeat",
+        "seconds": 4.1901659310024115,
+        "version": "1.23.7"
+      },
+      {
+        "logical_bytes": 13405575,
+        "phase": "binary_read_after_execution",
+        "seconds": 0.13048327699652873,
+        "version": "1.23.7"
+      },
+      {
+        "logical_bytes": 13405575,
+        "phase": "binary_read_repeat",
+        "seconds": 0.10352265499386704,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "compile_run_first",
+        "seconds": 16.05452171700017,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "compile_run_warm_local_build_cache",
+        "seconds": 2.356179027003236,
+        "version": "1.23.7"
+      },
+      {
+        "phase": "verified_manifest",
+        "verified_paths": 14740,
+        "version": "1.23.7"
+      },
+      {
+        "elapsed_ns": 1010685296,
+        "phase": "clean_unmount",
+        "stage": "read"
+      },
+      {
+        "elapsed_ns": 1009773922,
+        "phase": "server_shutdown",
+        "stage": "read"
+      },
+      {
+        "phase": "s3_audit_records",
+        "records": 1243,
+        "stage": "read"
+      }
+    ],
+    "trial": {
+      "arm": "zerofs-1.2.5",
+      "position": 0,
+      "round": 1
+    }
+  }
+]
