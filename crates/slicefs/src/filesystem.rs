@@ -2380,6 +2380,16 @@ impl SliceFsFilesystem {
             let _waiting = Waiting::enter(&self.flush_ctl.cell_waiters);
             cell.state.lock()
         });
+        self.cell_guard(cell, state)
+    }
+
+    /// `lock_cell` with no wait: `None` if another thread holds the cell.
+    fn try_lock_cell<'a>(&'a self, cell: &'a FileCell) -> Option<CellGuard<'a>> {
+        cell.state.try_lock().map(|state| self.cell_guard(cell, state))
+    }
+
+    /// The guard of the held cell lock `state` of `cell`.
+    fn cell_guard<'a>(&'a self, cell: &'a FileCell, state: sync::MutexGuard<'a, CellState>) -> CellGuard<'a> {
         CellGuard {
             total: &self.dirty_total,
             ctl: &self.flush_ctl,
@@ -4165,12 +4175,30 @@ impl SliceFsFilesystem {
     /// Run `f` with `stripe(ino)` held and then the inode's cell locked, if
     /// it has a live one (RESEARCH Pattern 4 rule 5: stripe, then cell), so
     /// a setattr or xattr change of the inode is ordered with its writes.
+    ///
+    /// No stripe is held while the cell is awaited (WR-01 of the Phase 72
+    /// review): a locked fallback step (#655) holds the cell across its store
+    /// I/O, and a stripe is shared by other inodes (1 of 256), whose opens,
+    /// closes, creates and unlinks must not wait for that I/O. So under the
+    /// stripe the cell lock is only tried. If another thread holds it, the
+    /// stripe is released, the cell is awaited with no stripe held, and the
+    /// pass starts again with the stripe (the rank order stays stripe, then
+    /// cell). Each pass that starts again waited for one hold of the cell.
     fn with_inode_locked<R>(&self, ino: u64, f: impl FnOnce(Option<&mut OpenFileState>) -> R) -> R {
-        let _ns = self.ns.lock(&[ino]);
-        let cell = self.cells.get(ino);
-        self.pause(Pause::FieldsStriped);
-        let mut g = cell.as_deref().map(|c| self.lock_cell(c)).filter(|g| !g.retired);
-        f(g.as_mut().map(|g| &mut g.file))
+        loop {
+            let ns = self.ns.lock(&[ino]);
+            let cell = self.cells.get(ino);
+            self.pause(Pause::FieldsStriped);
+            let Some(cell) = cell else { return f(None) };
+            if let Some(mut g) = self.try_lock_cell(&cell) {
+                let r = f((!g.retired).then_some(&mut g.file));
+                drop(g);
+                drop(ns);
+                return r;
+            }
+            drop(ns);
+            drop(self.lock_cell(&cell));
+        }
     }
 
     /// Orphans kept for open handles (for tests).

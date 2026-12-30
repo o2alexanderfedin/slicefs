@@ -91,3 +91,12 @@ write at 0, 1 failed reads, locked=true: result Ok(()), file kept: false
 extend, 1 failed reads, locked=true: result Ok(()), file kept: false
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 57 filtered out; finished in 2.26s
 
+# Task 2 (WR-01): a chmod of A waits for the cell of A with the stripe of A held
+# HEAD 0baacec58d1709355b19991722c0f56ab3743d01 (+ the new test, uncommitted; named wr01_a_chmod_... in this run, renamed review72_wr01_... after it: an older test has the prefix wr01_)
+# run: cargo test -p slicefs --lib wr01_ -- --nocapture
+wr01: open Err("open of B: did not end while A is in its locked step"), create Err("create in D: did not end while A is in its locked step"), unlink Err("unlink of B: did not end while A is in its locked step"); clock still true; chmod waited true, then Ok(384); write Ok(65536)
+thread 'patient_wait_tests::wr01_a_chmod_of_a_file_in_a_locked_step_holds_no_stripe_while_it_waits' (145984412) panicked at crates/slicefs/src/patient_wait_tests.rs:4169:5:
+test patient_wait_tests::wr01_a_chmod_of_a_file_in_a_locked_step_holds_no_stripe_while_it_waits ... FAILED
+    patient_wait_tests::wr01_a_chmod_of_a_file_in_a_locked_step_holds_no_stripe_while_it_waits
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 885 filtered out; finished in 30.07s
+

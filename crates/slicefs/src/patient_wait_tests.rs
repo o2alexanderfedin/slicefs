@@ -7230,3 +7230,109 @@ fn cr01_a_read_error_in_the_empty_file_rule_of_the_destroy_keeps_the_file() {
     assert!(!destroyed, "a failed manifest read in the destroy work fails the destroy");
     assert!(failure.as_deref().is_some_and(|f| f.contains(&format!("inode {ino} "))), "the failure names the file: {failure:?}");
 }
+
+// ── Plan 72-09 (WR-01 of the Phase 72 review): no stripe is held while a cell is awaited ──
+
+/// WR-01 of the Phase 72 review (SC4): a locked fallback step of file A holds
+/// the cell of A across its store I/O. A chmod of A (the fields part of
+/// setattr, `with_inode_locked`) waits for that cell. Before the fix it held
+/// the namespace stripe of A while it waited, so an open, an unlink and a
+/// create of other files whose stripe is the stripe of A (1 of 256) waited
+/// for the store I/O of A too. Now the chmod waits for the cell with no
+/// stripe held: those requests end at once, with no move of the clock, and
+/// the chmod ends after the step of A.
+#[test]
+fn review72_wr01_a_chmod_of_a_file_in_a_locked_step_holds_no_stripe_while_it_waits() {
+    use crate::locks::stripe;
+    let rig = rig_with(Some(Arc::new(AlwaysLocked)));
+    let fs = Arc::clone(&rig.fs);
+    let t0 = rig.manual.now();
+    let a_first = seeded(61, CHUNK);
+    let (ino_a, fh_a) = fs.test_create(1, "a", 0o644, 0, 0, 0).unwrap();
+    assert_eq!(fs.test_write(fh_a, 0, &a_first), Ok(CHUNK as u32));
+    // A file B and a directory D in the stripe of A (other inodes).
+    let sa = stripe(ino_a);
+    let (mut b, mut d) = (None, None);
+    for i in 0..8192 {
+        if b.is_none() {
+            let (ino, fh) = fs.test_create(1, &format!("b{i}"), 0o644, 0, 0, 0).unwrap();
+            fs.test_release(ino, fh).unwrap();
+            if stripe(ino) == sa {
+                b = Some((ino, format!("b{i}")));
+            }
+        }
+        if d.is_none() {
+            let (ino, _) = fs.test_mkdir_full(1, &format!("d{i}"), 0o755, 0, 0, 0).unwrap();
+            if stripe(ino) == sa {
+                d = Some(ino);
+            }
+        }
+        if b.is_some() && d.is_some() {
+            break;
+        }
+    }
+    let ((ino_b, name_b), ino_d) = (b.expect("a file in the stripe of A"), d.expect("a directory in the stripe of A"));
+
+    // The hook parks the next locked step of A (after its I/O, cell held).
+    let (parked_tx, parked) = channel::<()>();
+    let (go, go_rx) = channel::<()>();
+    let (once, go_rx, parked_tx) = (AtomicBool::new(true), Mutex::new(go_rx), Mutex::new(parked_tx));
+    fs.test_set_push_hook(Some(Arc::new(move || {
+        if once.swap(false, Ordering::SeqCst) {
+            parked_tx.lock().unwrap().send(()).ok();
+            rt::hold(&go_rx.lock().unwrap());
+        }
+    })));
+    let (write_tx, write_rx) = channel();
+    {
+        let f = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            let _gate = f.gate_shared();
+            write_tx.send(f.test_write(fh_a, CHUNK as u64, &seeded(62, CHUNK))).ok();
+        });
+    }
+    rt::within(&parked).expect("the locked step of A reached its I/O with the cell held");
+
+    // A chmod of A waits for the cell of A.
+    let (chmod_tx, chmod_rx) = channel();
+    {
+        let f = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            chmod_tx.send(f.test_setattr(ino_a, Some(0o600), None, None, None, None, None).map(|m| m.mode & 0o7777)).ok();
+        });
+    }
+    rt::until("the chmod of A waits for the cell of A", || fs.test_cell_waiters() >= 1);
+
+    // Other files in the stripe of A: an open of B, a create in D, an unlink of B.
+    let ends = |what: &str, f: Box<dyn FnOnce(&SliceFsFilesystem) -> Result<(), i32> + Send>| -> Result<(), String> {
+        let (tx, rx) = channel();
+        let fs2 = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            tx.send(f(&fs2)).ok();
+        });
+        match rt::within(&rx) {
+            Ok(r) => r.map_err(|e| format!("{what}: errno {e}")),
+            Err(_) => Err(format!("{what}: did not end while A is in its locked step")),
+        }
+    };
+    let opened = ends("open of B", Box::new(move |fs| fs.test_open(ino_b, libc::O_RDONLY).map(|_| ())));
+    let created = ends("create in D", Box::new(move |fs| fs.test_create(ino_d, "x", 0o644, 0, 0, 0).map(|_| ())));
+    let unlinked = ends("unlink of B", Box::new(move |fs| fs.simulate_unlink(1, &name_b)));
+    let clock_still = rig.manual.now() == t0;
+    let chmod_waits = chmod_rx.try_recv().is_err();
+
+    // Release: the write and the chmod end.
+    go.send(()).ok();
+    let written = rt::within(&write_rx).expect("the write of A ends");
+    let chmod = rt::within(&chmod_rx).expect("the chmod of A ends");
+    fs.test_set_push_hook(None);
+    eprintln!("wr01: open {opened:?}, create {created:?}, unlink {unlinked:?}; clock still {clock_still}; chmod waited {chmod_waits}, then {chmod:?}; write {written:?}");
+    assert_eq!(opened, Ok(()), "an open of another file in the stripe of A");
+    assert_eq!(created, Ok(()), "a create in a directory in the stripe of A");
+    assert_eq!(unlinked, Ok(()), "an unlink of another file in the stripe of A");
+    assert!(clock_still, "the requests of other files did not move the clock");
+    assert!(chmod_waits, "the chmod of A waited for the step of A");
+    assert_eq!(written, Ok(CHUNK as u32), "the write of A");
+    assert_eq!(chmod, Ok(0o600), "the chmod of A");
+    assert_eq!(fs.test_getattr(ino_a).map(|m| m.mode & 0o7777).ok(), Some(0o600), "the mode of A");
+}
