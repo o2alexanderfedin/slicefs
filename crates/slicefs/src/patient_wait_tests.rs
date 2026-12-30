@@ -3227,12 +3227,18 @@ fn busy_destroy(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, helpers: Helpers) ->
 
 /// `busy_destroy` with more events of the script: each runs at its time
 /// after the start of the destroy work (before [`DESTROY_FREE`]).
-fn busy_destroy_with(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> BusyDestroy {
+fn busy_destroy_with(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, helpers: Helpers, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>) -> BusyDestroy {
+    busy_destroy_freed_at(m, fs, helpers, events, DESTROY_FREE)
+}
+
+/// [`busy_destroy_with`] with the free of the disk at `free_at` after the
+/// start of the destroy work.
+fn busy_destroy_freed_at(m: &SlowMount, fs: &Arc<SliceFsFilesystem>, mut helpers: Helpers, events: Vec<(Duration, Box<dyn FnOnce() + Send>)>, free_at: Duration) -> BusyDestroy {
     m.manual.drive(STEP, LIMIT, || fill_open_pack(fs, 7));
     let before = fs.busy_counters().snapshot().slot_wait;
     let t0 = m.manual.now();
     let mut events: Vec<(Duration, Box<dyn FnOnce() + Send>)> = events.into_iter().map(|(at, e)| (t0 + at, e)).collect();
-    events.push((t0 + DESTROY_FREE, Box::new(move || helpers.free())));
+    events.push((t0 + free_at, Box::new(move || helpers.free())));
     let script = script_on(&m.manual, events);
     let committed = m.manual.drive(STEP, 4 * DESTROY_STALL, || {
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(fs), None));
@@ -3408,6 +3414,46 @@ fn e2e_fsynced_overlay_bytes_survive_a_busy_release_and_a_busy_destroy() {
     assert!(!d.committed, "the final commit was made after a finalize that failed: it covers the fsync'd bytes in the write log");
     assert!(report.final_commit_failed, "the stop must report the failed final commit: {report:?}");
     assert!(content.as_ref().is_ok_and(|c| *c == model), "the next mount must read the fsync'd bytes: {}", match &content { Ok(c) => format!("{} bytes, patch kept={}", c.len(), c.get(..PATCH) == Some(&patch[..])), Err(e) => e.clone() });
+}
+
+/// Plan 71-18, owner decision: at the unmount with no write log that can
+/// give the changes back (`no-wal`), the whole final step waits its own
+/// stall limit, also when an earlier wait gave up with no progress since.
+/// The release of `saved.bin` gives up on the busy store (the give-up
+/// state); then the destroy work finalizes it, and the disk is free 4 s
+/// into that finalize (within its own limit of 7 s). The bytes are stored and
+/// the final commit keeps them. With the plain 71-18 rule the finalize ended
+/// busy at once, and with `no-wal` the bytes of the file were lost.
+#[test]
+fn e2e_no_wal_a_destroy_after_a_busy_release_waits_its_own_limit_and_keeps_the_bytes() {
+    let m = destroy_mount();
+    let args = crate::mount::StartArgs { wal_strategy: Some("no-wal".into()), ..crate::mount::StartArgs::default() };
+    let started = m.start_args(&args);
+    let fs = Arc::clone(&started.fs);
+    fs.test_pause_flusher(true);
+    let data = seeded(71, CHUNK);
+    let (ino, fh) = create_logged(&fs, "saved.bin");
+    write_logged(&fs, fh, 0, &data);
+    let helpers = Helpers::start(&m, &fs);
+    m.manual.drive(STEP, LIMIT, || fill_open_pack(&fs, 3));
+    // The close of the program: the release gives up at the stall limit.
+    let released = m.manual.drive(STEP, 4 * DESTROY_STALL, || crate::handlers::handle_release(&fs, ino, fh));
+    assert!(matches!(released, EmptyResult::Error(_)), "the release must meet the busy store: the test did not run the case ({released:?})");
+    assert!(fs.content().in_give_up(), "the release left the store in the give-up state");
+    let d = busy_destroy_freed_at(&m, &fs, helpers, Vec::new(), Duration::from_secs(4));
+    drop(fs);
+    let report = started.stop();
+    let content = m.try_read_back("saved.bin");
+    eprintln!(
+        "no-wal destroy after a busy release: committed={} slot_waits={} took={:?}; report={report:?}; next mount: {}",
+        d.committed,
+        d.slot_waits,
+        d.took,
+        match &content { Ok(c) => format!("{} bytes, equal={}", c.len(), *c == data), Err(e) => e.clone() }
+    );
+    assert!(d.committed, "the final commit was not made: {report:?}");
+    assert!(!report.final_commit_failed, "the unmount must keep the bytes: {report:?}");
+    assert!(content.as_ref().is_ok_and(|c| *c == data), "the next mount must read the bytes of saved.bin: {}", match &content { Ok(c) => format!("{} bytes, not equal", c.len()), Err(e) => e.clone() });
 }
 
 /// D-28 end to end, a buffered write log (`--wal-strategy flush-on-fsync`):

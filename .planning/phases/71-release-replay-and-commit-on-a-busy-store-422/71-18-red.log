@@ -106,3 +106,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 54 filtered out;
 ## The gap of #851 in a busy retry (advisor finding; code of c59fac98 + this test): red
 test handlers::tests::a_write_that_returned_is_progress_for_a_busy_retry ... FAILED
 panicked: the retry gave up after 10s: a write returned at 9 s, so the store made progress then
+
+## The unmount exception extended (owner decision), red on HEAD f78ab68c + the test
+test patient_wait_tests::e2e_no_wal_a_destroy_after_a_busy_release_waits_its_own_limit_and_keeps_the_bytes ... FAILED
+no-wal destroy after a busy release: committed=false slot_waits=1 took=4s; failure: the store of open files failed at the unmount: inode 3 (errno 5) ...; next mount: read saved.bin: errno 5
