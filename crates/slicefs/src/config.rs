@@ -15,6 +15,7 @@ pub struct Config {
     pub s3: S3Config,
     pub mount: MountConfig,
     pub gc: GcConfig,
+    pub write: WriteConfig,
 }
 
 /// The keys of this machine.
@@ -111,6 +112,38 @@ pub struct GcConfig {
     pub name_grace: Option<u64>,
 }
 
+/// The keys of the write path of a mount and of the replay of a write log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteConfig {
+    /// `write.step_fallback`: what a write does after its unlocked steps are
+    /// dropped (#655). `None`: [`STEP_FALLBACK_DEFAULT`].
+    pub step_fallback: Option<StepFallback>,
+}
+
+/// The value of `write.step_fallback`: what a write does after it has dropped
+/// steps in a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepFallback {
+    /// `off`: the old rule. A write tries its step again with the cell
+    /// unlocked, and gives EIO after 16 dropped steps in a row.
+    Off,
+    /// A whole number K of 1 or more: after K dropped steps in a row, the
+    /// next step of the call runs with the cell locked. It cannot be dropped,
+    /// so the write finishes. There is no upper bound.
+    After(u32),
+}
+
+impl std::fmt::Display for StepFallback {
+    /// The text form of the flag, the variable and `store_options`: `off` or
+    /// the number.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StepFallback::Off => f.write_str("off"),
+            StepFallback::After(k) => write!(f, "{k}"),
+        }
+    }
+}
+
 /// A bad value of a configuration key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the configuration key {key}: {why}")]
@@ -196,6 +229,8 @@ impl ConfigBuilder {
         mount_unmount_limit: mount.unmount_limit: u64;
         /// `mount.stall_limit` (seconds).
         mount_stall_limit: mount.stall_limit: u64;
+        /// `write.step_fallback`.
+        write_step_fallback: write.step_fallback: StepFallback;
         /// `gc.grace` (seconds).
         gc_grace: gc.grace: u64;
         /// `gc.name_grace` (seconds).
@@ -225,8 +260,26 @@ impl ConfigBuilder {
         if let Some(secs) = self.config.mount.stall_limit {
             check_stall_limit(secs).map_err(|why| ConfigError { key: "mount.stall_limit", why })?;
         }
+        if let Some(f) = self.config.write.step_fallback {
+            check_step_fallback(f).map_err(|why| ConfigError { key: "write.step_fallback", why })?;
+        }
         Ok(self.config)
     }
+}
+
+/// The default of `write.step_fallback`: after 3 dropped steps in a row, the
+/// next step runs with the cell locked.
+pub const STEP_FALLBACK_DEFAULT: StepFallback = StepFallback::After(crate::step_policy::STEP_FALLBACK_AFTER_DEFAULT);
+
+/// The one check of `write.step_fallback` for the flag, the variable, the key
+/// of the file and [`ConfigBuilder::build`]: `off`, or a whole number of 1 or
+/// more. There is no upper bound: a larger number only means that the write
+/// tries the step unlocked more often before it locks the cell.
+pub fn check_step_fallback(f: StepFallback) -> Result<StepFallback, String> {
+    if f == StepFallback::After(0) {
+        return Err("0 is not a valid value: use off or a whole number of 1 or more".to_string());
+    }
+    Ok(f)
 }
 
 /// The default of `mount.stall_limit`: 60 s.
@@ -354,6 +407,34 @@ mod tests {
         assert_eq!(Config::builder().mount_stall_limit(67u64).build().unwrap_err().key, "mount.stall_limit");
         assert_eq!(Config::builder().mount_stall_limit(30u64).build().unwrap().mount.stall_limit, Some(30));
         assert_eq!(Config::default().mount.stall_limit, None);
+    }
+
+    /// D-05 of Phase 72 (#655): `write.step_fallback` is `off` or a whole
+    /// number of 1 or more, with no upper bound. 0 is refused with a text that
+    /// names the key, `off` and the range. The check is the same for
+    /// `check_step_fallback` and for `build`. No key: the default, 3.
+    #[test]
+    fn the_step_fallback_of_zero_is_refused_and_the_rest_is_kept() {
+        assert_eq!(Config::default().write.step_fallback, None);
+        assert_eq!(STEP_FALLBACK_DEFAULT, StepFallback::After(3));
+        let why = check_step_fallback(StepFallback::After(0)).unwrap_err();
+        assert!(why.contains("off") && why.contains("1 or more"), "{why}");
+        let e = Config::builder().write_step_fallback(StepFallback::After(0)).build().unwrap_err();
+        assert_eq!(e.key, "write.step_fallback");
+        assert!(e.why.contains("off") && e.why.contains("1 or more"), "{e}");
+        for ok in [StepFallback::Off, StepFallback::After(1), StepFallback::After(3), StepFallback::After(u32::MAX)] {
+            assert_eq!(check_step_fallback(ok), Ok(ok));
+            assert_eq!(Config::builder().write_step_fallback(ok).build().unwrap().write.step_fallback, Some(ok));
+        }
+    }
+
+    /// The text form of the value is `off` or the number: the form of the
+    /// flag, the variable and `store_options`.
+    #[test]
+    fn the_step_fallback_shows_as_off_or_the_number() {
+        assert_eq!(StepFallback::Off.to_string(), "off");
+        assert_eq!(StepFallback::After(3).to_string(), "3");
+        assert_eq!(StepFallback::After(u32::MAX).to_string(), "4294967295");
     }
 
     /// WR-01 of the Phase 70 review: a mount refuses a `slot_stall` of 0 and

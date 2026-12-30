@@ -1,0 +1,217 @@
+# Plan 72-02 mutation check (owner rule 2026-12-25)
+
+Each row: no unstaged change under crates/ (the Task tests are staged, not yet
+committed); one break is applied; the named test runs alone (--exact); the
+output is below; the file is restored with git checkout. "RESULT Mn: red" is
+written only when the build worked, exactly one test ran, that test is FAILED
+with a panic, and the exit is not 0.
+Harness: a script in the session scratchpad (not in the repo).
+Base (HEAD when Task 1 mutations ran): 2f087f7f1126cca534935f9868000d0ce86bca77
+
+## M13: the App ignores write.step_fallback and builds the default policy -> mount::tests::the_step_fallback_of_the_config_reaches_the_file_system
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/app.rs b/crates/slicefs/src/app.rs
+index 236db294..c1b0b466 100644
+--- a/crates/slicefs/src/app.rs
++++ b/crates/slicefs/src/app.rs
+@@ -529,7 +529,7 @@ impl AppBuilder {
+         // One policy for the whole `App`: an injected one wins over the key.
+         let step_policy = self
+             .step_policy
+-            .unwrap_or_else(|| crate::step_policy::policy_of(self.config.write.step_fallback.unwrap_or(crate::config::STEP_FALLBACK_DEFAULT)));
++            .unwrap_or_else(|| crate::step_policy::policy_of(crate::config::STEP_FALLBACK_DEFAULT));
+         Ok(App {
+             inner: Arc::new(Inner {
+                 config: self.config,
+```
+
+$ cargo test -p slicefs --lib -- --exact mount::tests::the_step_fallback_of_the_config_reaches_the_file_system
+exit: 101
+
+```
+running 1 test
+test mount::tests::the_step_fallback_of_the_config_reaches_the_file_system ... FAILED
+thread 'mount::tests::the_step_fallback_of_the_config_reaches_the_file_system' (140982583) panicked at crates/slicefs/src/mount.rs:3198:9:
+assertion `left == right` failed: off: EIO at 16 drops
+  left: (Ok(16384), 3, 1, 0)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 872 filtered out; finished in 28.87s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+tree under crates/ clean before the break: True; restored after: True
+RESULT M13: red
+
+## M21: AppBuilder::step_policy is not used (the injected policy is dropped) -> mount::tests::the_step_fallback_of_the_config_reaches_the_file_system
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/app.rs b/crates/slicefs/src/app.rs
+index 236db294..99b4a55c 100644
+--- a/crates/slicefs/src/app.rs
++++ b/crates/slicefs/src/app.rs
+@@ -527,8 +527,7 @@ impl AppBuilder {
+             })
+         });
+         // One policy for the whole `App`: an injected one wins over the key.
+-        let step_policy = self
+-            .step_policy
++        let step_policy = None::<Arc<dyn StepPolicy>>
+             .unwrap_or_else(|| crate::step_policy::policy_of(self.config.write.step_fallback.unwrap_or(crate::config::STEP_FALLBACK_DEFAULT)));
+         Ok(App {
+             inner: Arc::new(Inner {
+```
+
+$ cargo test -p slicefs --lib -- --exact mount::tests::the_step_fallback_of_the_config_reaches_the_file_system
+exit: 101
+
+```
+running 1 test
+test mount::tests::the_step_fallback_of_the_config_reaches_the_file_system has been running for over 60 seconds
+test mount::tests::the_step_fallback_of_the_config_reaches_the_file_system ... FAILED
+thread 'mount::tests::the_step_fallback_of_the_config_reaches_the_file_system' (140988251) panicked at crates/slicefs/src/mount.rs:3208:9:
+assertion `left == right` failed: the injected policy wins over the key
+  left: (Ok(16384), 1, 0, 0)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 872 filtered out; finished in 75.68s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+tree under crates/ clean before the break: True; restored after: True
+RESULT M21: red
+
+## M22: recovery_fs does not set the policy of its settings -> mount::tests::the_recovery_file_system_gets_the_step_policy_of_its_settings
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/mount.rs b/crates/slicefs/src/mount.rs
+index b889b7f4..d8fcb507 100644
+--- a/crates/slicefs/src/mount.rs
++++ b/crates/slicefs/src/mount.rs
+@@ -292,7 +292,6 @@ pub(crate) fn open_meta(
+ /// step policy).
+ fn recovery_fs(meta: DictMetadataStore, io: &Arc<Mutex<StoreIo>>, store_path: &Path, opts: &crate::mount_target::RecoverOpts) -> SliceFsFilesystem {
+     let mut fs = SliceFsFilesystem::with_stall_limit(meta, io.clone(), Some(store_path.to_path_buf()), opts.stall_limit);
+-    fs.set_step_policy(Arc::clone(&opts.step_policy));
+     fs.content().set_zstd_level(opts.zstd_level);
+     fs.set_dirty_config(opts.dirty);
+     fs
+```
+
+$ cargo test -p slicefs --lib -- --exact mount::tests::the_recovery_file_system_gets_the_step_policy_of_its_settings
+exit: 101
+
+```
+running 1 test
+test mount::tests::the_recovery_file_system_gets_the_step_policy_of_its_settings ... FAILED
+thread 'mount::tests::the_recovery_file_system_gets_the_step_policy_of_its_settings' (141000416) panicked at crates/slicefs/src/mount.rs:3271:9:
+assertion `left == right` failed: Off: EIO at 16 drops
+  left: (Ok(16384), 1, 0)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 872 filtered out; finished in 0.94s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+tree under crates/ clean before the break: True; restored after: True
+RESULT M22: red
+
+## M23: check_step_fallback accepts 0 -> config::tests::the_step_fallback_of_zero_is_refused_and_the_rest_is_kept
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/config.rs b/crates/slicefs/src/config.rs
+index bd26163f..db338f5c 100644
+--- a/crates/slicefs/src/config.rs
++++ b/crates/slicefs/src/config.rs
+@@ -276,7 +276,7 @@ pub const STEP_FALLBACK_DEFAULT: StepFallback = StepFallback::After(crate::step_
+ /// more. There is no upper bound: a larger number only means that the write
+ /// tries the step unlocked more often before it locks the cell.
+ pub fn check_step_fallback(f: StepFallback) -> Result<StepFallback, String> {
+-    if f == StepFallback::After(0) {
++    if false {
+         return Err("0 is not a valid value: use off or a whole number of 1 or more".to_string());
+     }
+     Ok(f)
+```
+
+$ cargo test -p slicefs --lib -- --exact config::tests::the_step_fallback_of_zero_is_refused_and_the_rest_is_kept
+exit: 101
+
+```
+running 1 test
+test config::tests::the_step_fallback_of_zero_is_refused_and_the_rest_is_kept ... FAILED
+thread 'config::tests::the_step_fallback_of_zero_is_refused_and_the_rest_is_kept' (141006962) panicked at crates/slicefs/src/config.rs:420:63:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 872 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+tree under crates/ clean before the break: True; restored after: True
+RESULT M23: red
+
+## M24: policy_of(Off) gives After(3) -> mount::tests::the_step_fallback_of_the_config_reaches_the_file_system
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/step_policy.rs b/crates/slicefs/src/step_policy.rs
+index d2003f0c..9eadfdfb 100644
+--- a/crates/slicefs/src/step_policy.rs
++++ b/crates/slicefs/src/step_policy.rs
+@@ -70,7 +70,7 @@ impl StepPolicy for After {
+ pub fn policy_of(f: crate::config::StepFallback) -> std::sync::Arc<dyn StepPolicy> {
+     use crate::config::StepFallback;
+     match f {
+-        StepFallback::Off => std::sync::Arc::new(Off),
++        StepFallback::Off => std::sync::Arc::new(After(3)),
+         StepFallback::After(k) => std::sync::Arc::new(After(k)),
+     }
+ }
+```
+
+$ cargo test -p slicefs --lib -- --exact mount::tests::the_step_fallback_of_the_config_reaches_the_file_system
+exit: 101
+
+```
+running 1 test
+test mount::tests::the_step_fallback_of_the_config_reaches_the_file_system ... FAILED
+thread 'mount::tests::the_step_fallback_of_the_config_reaches_the_file_system' (141012973) panicked at crates/slicefs/src/mount.rs:3198:9:
+assertion `left == right` failed: off: EIO at 16 drops
+  left: (Ok(16384), 3, 1, 0)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 872 filtered out; finished in 11.43s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+tree under crates/ clean before the break: True; restored after: True
+RESULT M24: red
+
+## M13b: the mount (start_in) does not set the policy of the App on its file system -> mount::tests::the_step_fallback_of_the_config_reaches_the_file_system
+
+Break (git diff):
+
+```diff
+diff --git a/crates/slicefs/src/mount.rs b/crates/slicefs/src/mount.rs
+index b889b7f4..f417ecdf 100644
+--- a/crates/slicefs/src/mount.rs
++++ b/crates/slicefs/src/mount.rs
+@@ -1449,7 +1449,6 @@ pub(crate) fn start_in<A: MountServices>(
+     let mut record_guard = RecordGuard(record.as_ref().map(|(p, _)| p.clone()));
+ 
+     let mut fs = SliceFsFilesystem::with_stall_limit(meta, io, Some(store_path.to_path_buf()), app.stall_limit());
+-    fs.set_step_policy(app.step_policy());
+     fs.set_read_only(!mount_writable);
+     if mount_writable && matches!(location(store_path), Ok(crate::Location::Dir(_)))
+         && matches!(parse_wal_config(args.wal_strategy.as_deref()), WalConfig::PerOp)
+```
+
+$ cargo test -p slicefs --lib -- --exact mount::tests::the_step_fallback_of_the_config_reaches_the_file_system
+exit: 101
+
+```
+running 1 test
+test mount::tests::the_step_fallback_of_the_config_reaches_the_file_system ... FAILED
+thread 'mount::tests::the_step_fallback_of_the_config_reaches_the_file_system' (141019007) panicked at crates/slicefs/src/mount.rs:3197:9:
+assertion `left == right` failed: off: EIO at 16 drops
+  left: (Ok(16384), 3, 1, 0)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 872 filtered out; finished in 2.30s
+error: test failed, to rerun pass `-p slicefs --lib`
+```
+tree under crates/ clean before the break: True; restored after: True
+RESULT M13b: red

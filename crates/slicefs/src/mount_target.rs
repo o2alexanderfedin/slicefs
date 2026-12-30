@@ -64,6 +64,8 @@ pub(crate) struct RecoverOpts<'a> {
     /// The test hook of the recovery (`HostPlaces::recovery_hook`; `None`:
     /// no hook).
     pub(crate) hook: Option<crate::RecoveryHook>,
+    /// The step policy of the writes of the replay (`HostPlaces::step_policy`).
+    pub(crate) step_policy: std::sync::Arc<dyn crate::step_policy::StepPolicy>,
 }
 
 impl<'a> RecoverOpts<'a> {
@@ -84,6 +86,7 @@ impl<'a> RecoverOpts<'a> {
             message,
             stall_limit: app.stall_limit(),
             hook: app.recovery_hook(),
+            step_policy: app.step_policy(),
         }
     }
 }

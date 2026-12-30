@@ -15,6 +15,7 @@ use crate::collector::{Collector, EngineCollector};
 use crate::config::Config;
 use crate::location::{self, Location};
 use crate::opener::OpenMode;
+use crate::step_policy::StepPolicy;
 
 /// The one function that builds an engine `Store` (see [`App::open_store`]).
 pub trait StoreOpener {
@@ -85,6 +86,14 @@ pub trait HostPlaces {
     #[doc(hidden)]
     fn recovery_hook(&self) -> Option<RecoveryHook> {
         None
+    }
+    /// The step policy of the writes (#655): the policy that
+    /// [`AppBuilder::step_policy`] gives, else the policy of
+    /// `write.step_fallback` of the config (default
+    /// [`crate::config::STEP_FALLBACK_DEFAULT`]). Each file system that a
+    /// mount or a write-log recovery builds gets it.
+    fn step_policy(&self) -> Arc<dyn StepPolicy> {
+        crate::step_policy::policy_of(crate::config::STEP_FALLBACK_DEFAULT)
     }
 }
 
@@ -177,6 +186,9 @@ struct Inner {
     /// at the first stop signal. Each store gets its own per-mount part
     /// through `StopFlag::for_store`.
     stop: StopFlag,
+    /// What a write does after dropped steps in a row (#655): built once, in
+    /// `AppBuilder::build`.
+    step_policy: Arc<dyn StepPolicy>,
 }
 
 impl App {
@@ -186,7 +198,7 @@ impl App {
     }
 
     pub fn builder(config: Config) -> AppBuilder {
-        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, log_home: None, codecs: None, buffers: None, share_dedup: true, recovery_hook: None }
+        AppBuilder { config, clock: None, tuning: None, backends: Vec::new(), host_ids: None, hashers: Vec::new(), known_flags: Vec::new(), collector: None, file_sync: FileSync::Full, log_home: None, codecs: None, buffers: None, share_dedup: true, recovery_hook: None, step_policy: None }
     }
 
     pub fn config(&self) -> &Config {
@@ -375,6 +387,10 @@ impl HostPlaces for App {
     fn recovery_hook(&self) -> Option<RecoveryHook> {
         self.inner.recovery_hook.clone()
     }
+
+    fn step_policy(&self) -> Arc<dyn StepPolicy> {
+        Arc::clone(&self.inner.step_policy)
+    }
 }
 
 impl CollectorService for App {
@@ -409,6 +425,7 @@ pub struct AppBuilder {
     buffers: Option<Arc<Buffers>>,
     share_dedup: bool,
     recovery_hook: Option<RecoveryHook>,
+    step_policy: Option<Arc<dyn StepPolicy>>,
 }
 
 impl AppBuilder {
@@ -449,6 +466,15 @@ impl AppBuilder {
     /// (default: [`EngineCollector`], the rounds of today).
     pub fn collector(mut self, c: Arc<dyn Collector>) -> Self {
         self.collector = Some(c);
+        self
+    }
+
+    /// The step policy of the writes of every file system of a mount and of
+    /// a write-log recovery (default: the policy of `write.step_fallback`).
+    /// An injected policy wins over the key. A program that embeds SliceFS or
+    /// a test sets it.
+    pub fn step_policy(mut self, p: Arc<dyn StepPolicy>) -> Self {
+        self.step_policy = Some(p);
         self
     }
 
@@ -551,6 +577,10 @@ impl AppBuilder {
                 _ => Buffers::pooled(),
             })
         });
+        // One policy for the whole `App`: an injected one wins over the key.
+        let step_policy = self
+            .step_policy
+            .unwrap_or_else(|| crate::step_policy::policy_of(self.config.write.step_fallback.unwrap_or(crate::config::STEP_FALLBACK_DEFAULT)));
         Ok(App {
             inner: Arc::new(Inner {
                 config: self.config,
@@ -569,6 +599,7 @@ impl AppBuilder {
                 recovery_hook: self.recovery_hook,
                 stop: StopFlag::default(),
                 siblings: self.share_dedup.then(Mutex::default),
+                step_policy,
             }),
         })
     }

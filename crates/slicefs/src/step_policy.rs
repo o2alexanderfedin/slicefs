@@ -65,6 +65,16 @@ impl StepPolicy for After {
     }
 }
 
+/// The policy object of the value of `write.step_fallback`. The composition
+/// root (`App`) calls it once.
+pub fn policy_of(f: crate::config::StepFallback) -> std::sync::Arc<dyn StepPolicy> {
+    use crate::config::StepFallback;
+    match f {
+        StepFallback::Off => std::sync::Arc::new(Off),
+        StepFallback::After(k) => std::sync::Arc::new(After(k)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +115,19 @@ mod tests {
         }
         assert_eq!(p.decide(20), StepDecision::Locked);
         assert_eq!(p.decide(1000), StepDecision::Locked);
+    }
+
+    /// `policy_of` maps the data of the key to the policy object.
+    #[test]
+    fn policy_of_maps_the_data_of_the_key_to_the_policy() {
+        use crate::config::StepFallback;
+        let off = policy_of(StepFallback::Off);
+        assert_eq!(off.decide(15), StepDecision::Unlocked);
+        assert_eq!(off.decide(16), StepDecision::GiveUp);
+        let five = policy_of(StepFallback::After(5));
+        assert_eq!(five.decide(4), StepDecision::Unlocked);
+        assert_eq!(five.decide(5), StepDecision::Locked);
+        assert_eq!(five.decide(16), StepDecision::Locked, "no EIO exit in the fallback mode");
     }
 
     #[test]
