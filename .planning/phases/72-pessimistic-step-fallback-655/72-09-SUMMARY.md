@@ -66,7 +66,7 @@ status: complete
 
 # Phase 72 Plan 09: Gap closure of the review and the verification Summary
 
-**A store read error of a file's committed state is now EIO at every write-path reader (it lost data before, also before Phase 72); a setattr or xattr change no longer holds a namespace stripe while it waits for a locked cell; the store-wide `--step-fallback` shows the policy that runs; `AppBuilder::build` refuses 0 from the field and from an injected `After(0)`; new IN-06 and concurrent SC4 tests; 11 red mutations (M43 to M53); all local gates pass on the final head (178 of 178), coverage 95.61.**
+**A store read error of a file's committed state is now EIO at every write-path reader (it lost data before, also before Phase 72); a setattr or xattr change no longer holds a namespace stripe while it waits for a locked cell; the store-wide `--step-fallback` shows the policy that runs; `AppBuilder::build` refuses 0 from the field and from an injected `After(0)`; new IN-06 and concurrent SC4 tests; 11 red mutations (M43 to M53); all local gates pass on the final head (178 of 178), Linux coverage 95.61 (floor 95.00) and a clean Linux `run.sh all` under the lock.**
 
 ## Results by item
 
@@ -107,7 +107,7 @@ Final code head: `8c0be1ce` (the gate log head `2133ca65` adds only `.planning` 
 | docs-check `commands`, `selftest`, `pages`, `index`, `facts` x2; `make-notes.sh --self-test` | all ok | gates |
 | Invariants | `Cargo.lock`, `Cargo.toml`s, coverage floor unchanged against `6bec6f9e`; no crate outside `slicefs`, `slicefs-cli` and `storage-engine/src/busy.rs` changed (store format 11 untouched) | gates |
 | Coverage (`scripts/safety/coverage.sh`, the command of job `coverage` in safety.yml), Linux Docker, under the lock | 3669 tests passed; `COVERAGE tests workspace=95.61` (slicefs 94.89, slicefs-cli 94.47); `COVERAGE floor=95.00 result=ok` | 72-09-linux.log |
-| Linux `run.sh all` under the lock | turn 2: 222 of 222 cargo test results ok; mt-linux, dedup-probe, roots-smoke passed; multi-mount failed 2 checks at load 145 (#903); turn 3 (multi-mount and the scripts after it) pending | 72-09-linux.log |
+| Linux `run.sh all` under the lock (`/tmp/slicefs-linux-run.lock`, `SLICEFS_TARGET_VOL=slicefs-target-4026934643`, after a touch of 393 files under `crates/`) | **turn 4, head `f70f306c` (code `8c0be1ce`): exit 0**; 222 cargo test results ok, 0 failed; `RESULT multi-mount: PASS`, `RESULT gc-cut: PASS`; quick-start ok; the mt-linux `steps:` line shows `steps_dropped=0 step_fallbacks=0`. Earlier turns: turn 2 (head `2133ca65`) all cargo tests ok, multi-mount failed 2 timing checks at load 145 (#903); turn 3 multi-mount PASS, gc-cut failed its first mount wait of 60 s at load 33 to 72 (#895, rerun PASS in 68 s), tag-cache, raw-names, tar-view, fixture-v11, quick-start passed | 72-09-linux.log |
 | Mutation tally | 11 of 11 red (M43 to M53); phase total 56 red records (45 + 11) | 72-09-mutations.log |
 
 ### The first gate run (head `e79330e0`, kept as 72-09-gates-run1.log and 72-09-linux-run1.log)
@@ -147,3 +147,10 @@ None.
 ## Threat Flags
 
 None.
+
+## Self-Check: PASSED
+
+- Files: 72-09-PLAN.md, 72-09-SUMMARY.md, 72-09-tdd-red.log, 72-09-mutations.log, 72-09-gates.log, 72-09-gates-run1.log, 72-09-linux.log, 72-09-linux-run1.log exist.
+- Commits a3bdc270, 0baacec5, 73086317, 9c64f63d, 7bfe79c1, 52627ba1, 65e2c20b, a85516ed, 9664276f, 1eece56b, e79330e0, 8c0be1ce, 2133ca65 are ancestors of HEAD.
+- `git diff --quiet 8c0be1ce HEAD -- crates scripts docs Cargo.lock` exits 0: the gates, the coverage run and turn 4 ran on the code of `8c0be1ce`.
+- 72-09-gates.log: `# end ... PASS=178 FAIL=0`; 72-09-mutations.log: 11 `RESULT ...: red`; 72-09-linux.log: `COVERAGE floor=95.00 result=ok` and `# END all ... exit=0` (turn 4).
