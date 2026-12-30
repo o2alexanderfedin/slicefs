@@ -446,6 +446,9 @@ Plans:
 **Wave 13** *(owner decision on D-15)*
 - [x] 71-16-PLAN.md — a slot reservation for the cut of `root commit` in place of the growing hand-back; `store create` has no exit 75; the final gate on one head
 
+**Wave 14** *(owner decision: cure the multi-wait give-up in the engine)*
+- [x] 71-18-PLAN.md — after a give-up with no store progress, a later wait on the same store ends at once; the final commit at the unmount keeps its own stall; a returned pack write is progress (the gap of #851); loom models of the slot reservation
+
 ### Phase 72: Pessimistic step fallback (#655)
 
 **Goal**: Contention on one file never fails a write: after K dropped steps the write runs its step with the cell locked and finishes, unless the store has a real error.

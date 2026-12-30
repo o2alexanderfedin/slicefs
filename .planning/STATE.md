@@ -5,16 +5,16 @@ milestone_name: Writes do not fail under load
 current_phase: 71
 current_phase_name: "Release, replay and commit on a busy store (#422)"
 status: phase-complete
-stopped_at: "Phase 71 complete (71-16: slot reservation, final gates)"
+stopped_at: "Phase 71 complete (71-18: a later wait after a give-up ends at once, final gates)"
 last_updated: "2026-12-30T01:16:51.532Z"
-last_activity: 2026-12-29
-last_activity_desc: Phase 71 complete (16 plans; 71-16 the slot reservation of root commit)
+last_activity: 2026-12-30
+last_activity_desc: Phase 71 complete (71-18 after 71-16 and the 71-17 seed flake fix: a later wait on a store with no progress since a give-up ends at once)
 state_head: b7ca69a71a3fe102a905a92e458dfd915aae2613
 progress:
   total_phases: 7
   completed_phases: 5
-  total_plans: 38
-  completed_plans: 38
+  total_plans: 39
+  completed_plans: 39
   percent: 71
 ---
 
@@ -30,9 +30,9 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 ## Current Position
 
 Phase: 71 (Release, replay and commit on a busy store (#422)) — COMPLETE
-Plan: 16 of 16 (71-16: a slot reservation for the cut of root commit)
+Plan: 18 (71-18: a later wait on a store with no progress since a give-up ends at once; 71-17 was the seed flake fix with no plan file)
 Status: Phase complete; branch gsd/phase-71-busy-store, not pushed, no PR
-Last activity: 2026-12-29 — Phase 71 complete; WAIT-03, REL-01, REL-02, REL-03 done
+Last activity: 2026-12-30 — 71-18: the give-up state of a store (engine), OwnStall for the final commit of the unmount, the activity count (#851 gap); fast gates and suites on the rebased head; Linux and coverage pending
 
 
 ## Performance Metrics
@@ -357,6 +357,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 70]: 70-07: the slow-link floor in limits.md uses the pack size of the code (32 MiB default, up to 64 MiB), not the 8-16 MiB of the plan context
 - [Phase 70]: 70-07: config.md says apart that the stop signal does not end the slot wait (D-04)
 - [Phase 71]: 71-16: the root commit retry keeps the next free upload slot for its cut (storage_engine::SlotReservation) in place of the growing hand-back of 71-15; the cut hands back at once at each try (D-15 again); the reservation ends at the made cut, at every end of the retry and at the close of the front
+- [Phase 71]: 71-18: after a wait gives up at its stall limit, a later wait on the same store ends busy at once until a pack write returns (engine rule; the mark lives in the own part of StopFlag, Store keeps its fields)
+- [Phase 71]: 71-18: the final commit at the unmount keeps its own stall limit (storage_engine::OwnStall): with no write log it is the last chance to keep the changes (owner question)
+- [Phase 71]: 71-18: a pack write that returned is progress before its end is counted (the activity count; the gap of #851)
 
 ### Pending Todos
 
@@ -452,7 +455,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-29T22:27:03.578Z
-Stopped at: Phase 71 complete (71-16: slot reservation, final gates)
+Stopped at: Phase 71 complete (71-18: a later wait after a give-up ends at once, final gates)
 Resume file: None
 
 ## Operator Next Steps
