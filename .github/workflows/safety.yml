@@ -39,7 +39,7 @@ permissions:
   contents: read
 
 env:
-  RUST_STABLE: "1.100.0"
+  RUST_STABLE: "1.101.0"
   NIGHTLY: nightly-2026-02-11
   KANI_VERSION: "0.68.0"
   CARGO_TERM_COLOR: never
@@ -170,7 +170,7 @@ jobs:
     # and `COVERAGE merged ...` (with the FUSE smoke, information only). The
     # gate is the tests-only workspace number against
     # scripts/safety/coverage-floor.txt; with no floor the job fails.
-    # The toolchain is the one of the Docker image (rust:1.100.0-bookworm, the same version as RUST_STABLE).
+    # The toolchain is the one of the Docker image (rust:1.101.0-bookworm, the same version as RUST_STABLE).
     # The instrumented build goes to a host folder that actions/cache keeps,
     # as in the Linux job of ci.yml. With no cache, the build of the whole
     # workspace took most of the time limit (9 min 35 s of 10 min in run

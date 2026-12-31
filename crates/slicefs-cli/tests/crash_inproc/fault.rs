@@ -20,6 +20,15 @@
 //! of the shared directory. A halted host gives nothing back (no lease, no
 //! close), as a crashed process. At the release, each halted call and each
 //! later call fails at once with an I/O error.
+//!
+//! The hold (`hold_packs`, plan 71-10) is not a stop: while it is on, each
+//! pack write of host A waits in clock sleeps of `poll` before the inner
+//! write, and then writes. So the store is slow, not dead: a real stall of
+//! the engine (its upload slots stay full). `let_one` lets one held write
+//! go on. A held write that sees the stop halts as any other call.
+//!
+//! A fault can count the visits of its stop from a later point (`disarm`,
+//! then `arm`): the n-th call of the class after `arm` fires the stop.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -103,6 +112,24 @@ pub struct HostFault {
     halted: Mutex<Vec<String>>,
     /// Set at the end of the round: each halted call returns an error.
     released: AtomicBool,
+    /// While set, each pack write waits in clock sleeps before the inner
+    /// write (`hold_packs`).
+    holding: AtomicBool,
+    /// The count of the pack writes that are in the hold now.
+    held: AtomicUsize,
+    /// The thread names of the pack writes that are in the hold now.
+    held_by: Mutex<Vec<String>>,
+    /// The count of held writes that may go on (`let_one`).
+    let_go: AtomicUsize,
+    /// The count of the pack writes that started (each call of `write` and
+    /// `write_shared`).
+    started: AtomicU64,
+    /// The count of the pack writes that returned (ok or error): the engine
+    /// counts one store progress for each such end of an upload.
+    ended: AtomicU64,
+    /// While clear, the calls of the class of a `StopAt::Visit` stop do not
+    /// count (`disarm`, `arm`).
+    armed: AtomicBool,
 }
 
 impl HostFault {
@@ -125,7 +152,120 @@ impl HostFault {
             parked: AtomicUsize::new(0),
             halted: Mutex::new(Vec::new()),
             released: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
+            held: AtomicUsize::new(0),
+            held_by: Mutex::new(Vec::new()),
+            let_go: AtomicUsize::new(0),
+            started: AtomicU64::new(0),
+            ended: AtomicU64::new(0),
+            armed: AtomicBool::new(true),
         })
+    }
+
+    /// Turn the hold of the pack writes on or off. While it is on, each pack
+    /// write of host A (after its count and its stop check) waits in clock
+    /// sleeps of `poll` until the hold is off, `let_one` picks it, or the
+    /// stop fired; then it goes on to the inner write. It never fails a
+    /// write by itself.
+    pub fn hold_packs(&self, on: bool) {
+        self.holding.store(on, Ordering::SeqCst);
+    }
+
+    /// Let one held pack write go on: the first held write that wakes takes it.
+    pub fn let_one(&self) {
+        self.let_go.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The count of the pack writes that are in the hold now.
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    /// The count of the pack writes of host A that returned, ok or error.
+    /// When the engine has counted each of these ends, its store progress
+    /// (`ChunkStore::progress`) is equal to it.
+    pub fn ended_writes(&self) -> u64 {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    /// The count of the held pack writes whose thread name starts with `prefix`.
+    pub fn held_on(&self, prefix: &str) -> usize {
+        self.held_threads().iter().filter(|t| t.starts_with(prefix)).count()
+    }
+
+    /// The thread names of the held pack writes.
+    pub fn held_threads(&self) -> Vec<String> {
+        self.held_by.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// True when each pack write of host A that started is in the hold (a
+    /// clock sleep) or returned, and the engine counted each end
+    /// (`progress` is its store progress). Then no write runs off the
+    /// clock, and a move of the clock cannot pass an end of an upload that
+    /// the engine has not counted yet (#851).
+    pub fn writes_settled(&self, progress: u64) -> bool {
+        let ended = self.ended.load(Ordering::SeqCst);
+        let started = self.started.load(Ordering::SeqCst);
+        started - ended == self.held() as u64 && progress == ended
+    }
+
+    /// From now, the calls of the class of a `StopAt::Visit` stop do not
+    /// count, until `arm`.
+    pub fn disarm(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+    }
+
+    /// Count the calls of the class of a `StopAt::Visit` stop from now: the
+    /// n-th call of the class after this call fires the stop.
+    pub fn arm(&self) {
+        self.hits.store(0, Ordering::SeqCst);
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Take one `let_one`, if there is one.
+    fn take_let_go(&self) -> bool {
+        let mut n = self.let_go.load(Ordering::SeqCst);
+        while n > 0 {
+            match self.let_go.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(now) => n = now,
+            }
+        }
+        false
+    }
+
+    /// The hold of one pack write: true when the write waited in it.
+    fn hold(&self) -> bool {
+        if !self.holding.load(Ordering::SeqCst) {
+            return false;
+        }
+        let me = std::thread::current().name().unwrap_or("unnamed").to_string();
+        self.held_by.lock().unwrap_or_else(PoisonError::into_inner).push(me.clone());
+        self.held.fetch_add(1, Ordering::SeqCst);
+        while self.holding.load(Ordering::SeqCst) && self.fired.get().is_none() {
+            if self.take_let_go() {
+                break;
+            }
+            self.clock.sleep(self.poll);
+        }
+        self.held.fetch_sub(1, Ordering::SeqCst);
+        {
+            let mut by = self.held_by.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(i) = by.iter().position(|t| *t == me) {
+                by.remove(i);
+            }
+        }
+        true
+    }
+
+    /// A pack write: the count and the stop check, the hold, and (after a
+    /// hold) the stop check again, so a write held across the stop halts.
+    fn before_pack_write(&self, call: &'static str) -> storage::Result<()> {
+        self.before_change(call, None)?;
+        if self.hold() {
+            self.before_any(call, None)?;
+        }
+        Ok(())
     }
 
     /// Stop the host now (the after-op stop): each later call halts.
@@ -202,6 +342,7 @@ impl HostFault {
             self.visits.fetch_add(1, Ordering::SeqCst);
             *self.per_label.lock().unwrap_or_else(PoisonError::into_inner).entry(label.clone()).or_default() += 1;
             if let StopAt::Visit { class, n } = self.stop
+                && self.armed.load(Ordering::SeqCst)
                 && class.holds(thread, call, space)
                 && self.hits.fetch_add(1, Ordering::SeqCst) + 1 == n
             {
@@ -272,13 +413,17 @@ impl SharedPacks for FaultPacks {
     }
 
     fn write(&self, name: PackName, data: &[u8]) -> storage::Result<()> {
-        self.fault.before_change("packs.write", None)?;
-        self.inner.write(name, data)
+        self.fault.started.fetch_add(1, Ordering::SeqCst);
+        let r = self.fault.before_pack_write("packs.write").and_then(|()| self.inner.write(name, data));
+        self.fault.ended.fetch_add(1, Ordering::SeqCst);
+        r
     }
 
     fn write_shared(&self, name: PackName, data: Arc<Vec<u8>>) -> storage::Result<()> {
-        self.fault.before_change("packs.write_shared", None)?;
-        self.inner.write_shared(name, data)
+        self.fault.started.fetch_add(1, Ordering::SeqCst);
+        let r = self.fault.before_pack_write("packs.write_shared").and_then(|()| self.inner.write_shared(name, data));
+        self.fault.ended.fetch_add(1, Ordering::SeqCst);
+        r
     }
 
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {

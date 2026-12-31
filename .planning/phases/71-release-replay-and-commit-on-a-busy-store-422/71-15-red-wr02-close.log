@@ -1,0 +1,22 @@
+# HEAD 7fc7ca5693b0a16c774dcc9af4aa593e5ec9c56c + the recovery hook and its tests, no fix of mount_target
+# red: cargo test -p slicefs --lib -- a_mount_start_whose_own_replay a_command_recovery_whose_close
+# (the start test passes on this tree: the start keeps the type; it closes a test gap, see the mutation log)
+running 2 tests
+mount::tests::a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type --- FAILED
+.
+failures:
+
+---- mount::tests::a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type stdout ----
+a recovery with a busy close: closing the chunk store failed: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full); held 2
+
+thread 'mount::tests::a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type' (137203455) panicked at crates/slicefs/src/mount.rs:6820:9:
+the busy close lost its type (exit 1, not 75): "closing the chunk store failed: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    mount::tests::a_command_recovery_whose_close_meets_a_stalled_store_keeps_the_busy_type
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 951 filtered out; finished in 9.52s
+
+error: test failed, to rerun pass `-p slicefs --lib`

@@ -1,0 +1,11 @@
+# 71-16 red: the WR-01 test (reworked rig: every gate hold, two tries) on the 71-15 code (HEAD b5cfab44 + the test change only)
+$ cargo test -p slicefs --lib wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends
+[22:02:24.117][FUSE] content store error: chunk store I/O: the chunk store waited 0 s for a free upload slot of a pack
+[22:02:24.142][FUSE] content store error: chunk store I/O: the chunk store waited 50 ms for a free upload slot of a pack
+[22:02:24.168][FUSE] content store error: chunk store I/O: the chunk store waited 100 ms for a free upload slot of a pack
+[22:02:24.191][FUSE] content store error: chunk store I/O: the chunk store waited 200 ms for a free upload slot of a pack
+[22:02:24.217][FUSE] content store error: chunk store I/O: the chunk store waited 400 ms for a free upload slot of a pack
+[22:02:24.252][FUSE] content store error: chunk store I/O: the chunk store waited 800 ms for a free upload slot of a pack
+thread 'patient_wait_tests::wr01_a_root_commit_whose_slots_are_full_at_every_cut_while_the_store_makes_progress_ends' (140060683) panicked at crates/slicefs/src/patient_wait_tests.rs:5501:5:
+a try held the exclusive gate for a wait (holds of the tries: [0ns, 50ms, 100ms, 200ms, 400ms, 800ms, 1.01s]): the cut must not wait for a slot under the gate
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 955 filtered out; finished in 0.24s

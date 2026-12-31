@@ -1,0 +1,81 @@
+# Plan 71-10 mutations. HEAD 8a8cc4b19419acae52074c351cc9a8393bd545fa. Each: the break, the output of the named tests (exact names), the result, the revert.
+
+# break: M25 crates/slicefs-cli/tests/crash_inproc/commit_retry.rs: the load calls the one-try path (commit_timer::commit_now, the root commit path before 71-08) in place of commit_retrying
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... FAILED
+test commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try ... FAILED
+thread 'commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data' (127686209) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:441:9:
+seed 7110000000000001: no visit of a second try: the commit made 1 cut(s) and gave Some(Err(("the store is busy: it made no progress for 7 s (no pack upload ended); try the call again", true))) (busy tries 0)
+thread 'commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try' (127686210) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:441:9:
+seed 7110000000000002: no visit of a second try: the commit made 1 cut(s) and gave Some(Err(("the store is busy: it made no progress for 7 s (no pack upload ended); try the call again", true))) (busy tries 0)
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 55 filtered out; finished in 19.75s
+RESULT M25: red
+# reverted: git diff --quiet -- crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0
+
+# break: X-relog-dropped crates/slicefs/src/filesystem.rs: the cut does not log the overlay extents again (it counts their bytes, and logs no Write record)
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... ok
+test commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try ... FAILED
+sc4-count seed 7110000000000002: host B: open after 60s; check Err("crash round FAIL seed=7110000000000002 stop=after-commit visit=0 label=after-commit: check p0: FAIL the tree equals no model k in [7, 59]; nearest k=57 differs at 1 paths, first d1/f2; nearest k=57: 1 different paths; d1/f2: expected f size=160000, found f size=160000, first different offset 40000; run it again: SLICEFS_CRASH_SEED=7110000000000002 cargo test -p slicefs-cli --test crash_inproc -- --exact one_seed --nocapture")
+sc4-count seed 7110000000000002: third mount: open after 0ns; check Err("crash round FAIL seed=7110000000000002 stop=after-commit visit=0 label=after-commit: check p0: FAIL the tree equals no model k in [7, 59]; nearest k=57 differs at 1 paths, first d1/f2; nearest k=57: 1 different paths; d1/f2: expected f size=160000, found f size=160000, first different offset 40000; run it again: SLICEFS_CRASH_SEED=7110000000000002 cargo test -p slicefs-cli --test crash_inproc -- --exact one_seed --nocapture")
+thread 'commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try' (127703947) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:463:51:
+seed 7110000000000002, host B: crash round FAIL seed=7110000000000002 stop=after-commit visit=0 label=after-commit: check p0: FAIL the tree equals no model k in [7, 59]; nearest k=57 differs at 1 paths, first d1/f2; nearest k=57: 1 different paths; d1/f2: expected f size=160000, found f size=160000, first different offset 40000; run it again: SLICEFS_CRASH_SEED=7110000000000002 cargo test -p slicefs-cli --test crash_inproc -- --exact one_seed --nocapture
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.47s
+RESULT X-relog-dropped: red
+# reverted: git diff --quiet -- crates/slicefs/src/filesystem.rs exits 0
+
+# break: X-commit-start-race crates/slicefs-cli/tests/crash_inproc/commit_retry.rs: the round does not wait for the track of the commit thread, and the commit thread starts 300 ms of real time late (the race of the two Linux failures, made sure); HEAD 0c01bf9af0060a6a54c04b0a11cdd33624b9ca2d
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... FAILED
+sc4 seed 7110000000000001 stop Some((PackWrite, 1)): commit None; gate waits 2; cuts 2; relogs [40000, 60000]; busy tries 1; first-try slot waits 0; head Some(1) -> Some(1); label Some("slicefs-commit:packs.write_shared:Pack"); rig ["the first try did not end in 21s of virtual time (held [\"commit-retry-helper-0\", \"commit-retry-helper-1\"])"]
+thread 'commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data' (128127210) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:468:9:
+assertion `left == right` failed: seed 7110000000000001: a rig fault
+  left: ["the first try did not end in 21s of virtual time (held [\"commit-retry-helper-0\", \"commit-retry-helper-1\"])"]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 19.05s
+RESULT X-commit-start-race: red
+# reverted: git diff --quiet -- crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0
+
+# control (not a mutation): crates/slicefs-cli/tests/crash_inproc/fault.rs: a helper write that leaves the hold waits 300 ms of real time before it leaves the hold function (an OS that runs it late); the fix is in place; HEAD 21c02f580fe84025679a379b91bf6337620adbb5; rc=0
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 1.48s
+
+# break: X-helper-untracked crates/slicefs-cli/tests/crash_inproc/commit_retry.rs: the helpers have no clock track (with the same 300 ms late helper of the control); HEAD 21c02f580fe84025679a379b91bf6337620adbb5
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... FAILED
+thread 'commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data' (128428551) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:495:9:
+  left: ["the held writes did not end after the hold (held [\"commit-retry-helper-1\", \"commit-retry-helper-0\"])"]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.57s
+RESULT X-helper-untracked: red
+# reverted: git diff --quiet -- crates/slicefs-cli/tests/crash_inproc/fault.rs crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0
+
+# M25 again at the final rig (HEAD 21c02f580fe84025679a379b91bf6337620adbb5):
+
+# break: M25 crates/slicefs-cli/tests/crash_inproc/commit_retry.rs: the load calls the one-try path (commit_timer::commit_now) in place of commit_retrying
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... FAILED
+thread 'commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data' (128433329) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:497:9:
+seed 7110000000000001: no visit of a second try: the commit made 1 cut(s) and gave Some(Err(("the store is busy: it made no progress for 7 s (no pack upload ended); try the call again", true))) (busy tries 0)
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 56 filtered out; finished in 0.14s
+RESULT M25: red
+# reverted: git diff --quiet -- crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0
+
+# break: X-replay-drops-last-record crates/storage-engine/src/branch_log.rs: BranchLog::replay gives each record one step late and never gives the last one (host B loses the newest record: the write after the second cut); HEAD ce838cd4 (the load syncs the log after its last write)
+test commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try ... FAILED
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... FAILED
+thread 'commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try' (128776989) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:534:51:
+thread 'commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data' (128776988) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:534:51:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 55 filtered out; finished in 4.25s
+seed 7110000000000001, host B: crash round FAIL seed=7110000000000001 stop=pack-write visit=1 label=slicefs-commit:packs.write_shared:Pack: check p0: FAIL the tree equals no model k in [62, 62]; nearest k=62 differs at 1 paths, first d1/f2; nearest k=62: 1 different paths; d1/f2: expected f size=160000, found f size=160000, firs
+RESULT X-replay-drops-last-record: red
+# the same break with the test of aaca053d (the window of the check began at the fsync of d1/f2, op 7): the tracer passed, so a lost newest record was not seen in a stop round:
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 56 filtered out; finished in 4.57s
+# reverted: git diff --quiet -- crates/storage-engine/src/branch_log.rs crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0
+
+# M25 at the final test (HEAD 7ce3c3168ae8b35a78e29c64b59c32b2539ffbfc):
+
+# break: M25 crates/slicefs-cli/tests/crash_inproc/commit_retry.rs: the load calls the one-try path (commit_timer::commit_now) in place of commit_retrying
+test commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try ... FAILED
+test commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data ... FAILED
+thread 'commit_retry::commit_retry_seeds_stop_at_each_visit_of_the_second_try' (128790751) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:511:9:
+seed 7110000000000002: no visit of a second try: the commit made 1 cut(s) and gave Some(Err(("the store is busy: it made no progress for 7 s (no pack upload ended); try the call again", true))) (busy tries 0)
+thread 'commit_retry::commit_retry_after_a_made_cut_loses_no_acknowledged_data' (128790750) panicked at crates/slicefs-cli/tests/crash_inproc/commit_retry.rs:511:9:
+seed 7110000000000001: no visit of a second try: the commit made 1 cut(s) and gave Some(Err(("the store is busy: it made no progress for 7 s (no pack upload ended); try the call again", true))) (busy tries 0)
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 55 filtered out; finished in 0.15s
+RESULT M25: red
+# reverted: git diff --quiet -- crates/slicefs-cli/tests/crash_inproc/commit_retry.rs exits 0

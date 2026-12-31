@@ -127,9 +127,17 @@ A write, a truncate, a setattr or an xattr change of an inode that is gone
 that is not there (`MetaError::NotFound`, errno `ENOENT`) is "gone". A store read error
 of the inode (errno `EIO`) is not: it stops the mount (#846 review, CR-02
 and WR-03). Before this fix, any read error counted as a gone inode, and
-the record was dropped. A truncate of an inode that is there, whose open
-with `O_TRUNC` fails (for example, on a busy store at the put of the empty
-manifest page), does not apply, and it stops the mount (#847).
+the record was dropped.
+A truncate whose store work meets a busy store waits while the store
+makes progress, and the replay tries the record again (Phase 71, R3-B1).
+The same is true for a write, a size change and a release. For example, the open of a truncate with
+`O_TRUNC` puts the empty manifest page of the file. The record stops the
+mount only when the store makes no progress for the stall limit
+(`mount.stall_limit`). Then the journal and the lease stay, and the mount
+exits with code 75. A truncate of an inode that is there, whose open with
+`O_TRUNC` fails for another reason, does not apply, and it stops the mount
+at once (#847). In v2.9.2, a busy store also stopped the mount at the first
+busy result.
 After a replay or commit error, the journal stays as it was, for the next
 start. The lease of the branch stays in the store too, as after a crash
 ([#849](https://github.com/o2alexanderfedin/slicefs/issues/849)). The error
@@ -259,6 +267,12 @@ syncs it. A store on a busy store can wait one stall limit, and a stop
 that kills the process in that wait keeps the records of a buffered log
 (`flush-on-fsync`, `periodic`).
 
+On a busy store, the unmount first tries again while the store makes
+progress (Phase 71). The store of the open files and the final commit are
+one unit, and the unit tries again also after the stop signal. The result
+in the table comes only when the store makes no progress for the stall
+limit (`mount.stall_limit`), or at an error that is not busy.
+
 The unmount may not store the bytes of an open file (for example, when
 the store is busy: no pack upload ends for the stall limit). The result
 depends on the log (#846):
@@ -268,7 +282,9 @@ depends on the log (#846):
 | `per-op`, `flush-on-fsync`, `periodic`, and no append of the log failed | It makes no final commit. That commit would cover the records of the file, but the bytes of the file are in no commit. It writes out the log, syncs it, and stops at the first file that fails. | All changes since the last commit. The next mount replays the log. The other open files also wait for that replay: each more store of a file can wait one more stall limit and gives nothing. |
 | `no-wal` (the log keeps no request records), or an earlier append of the log failed (the log has a hole until the next commit) | It stores the other open files, then makes the final commit of all that is stored. A commit is the only way to keep the changes. | All changes, except the bytes of the files that were not stored. Those bytes are lost. A read of such a file can fail with an I/O error (errno 5). |
 
-In both cases the mount exits with code 1. The error names the inode and
+In the first row, the mount exits with code 75 when the store was busy,
+and with code 1 for another error. In the second row, bytes are lost, and
+the mount exits with code 1. The error names the inode and
 the errno of each file that was not stored, and it says what stays. It
 says that the next mount replays the log only when that is true.
 

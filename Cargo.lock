@@ -2420,6 +2420,7 @@ version = "2.9.2"
 dependencies = [
  "blake3",
  "libc",
+ "loom",
  "object-core",
  "pools",
  "storage",

@@ -23,6 +23,7 @@ mod check;
 #[path = "../../examples/crash_load/load.rs"]
 mod load;
 
+mod commit_retry;
 mod control;
 mod fault;
 mod hosts;

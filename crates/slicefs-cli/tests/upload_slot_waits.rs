@@ -178,7 +178,12 @@ fn slow_disk<'s>(r: &'s Rig, s: &'s thread::Scope<'s, '_>, stop: &'s AtomicBool)
 
 /// Fill the open pack with small objects while the uploads of two packs wait:
 /// the put that fills it finds no free slot and gives a busy error.
+///
+/// The fill is rig work: it runs in a short hand-back scope, so its busy put
+/// hands back and is no give-up of the store (plan 71-18: after a give-up
+/// with no progress since, a later wait of the test would end at once).
 fn fill_to_the_cap(fs: &SliceFsFilesystem) {
+    let _hand_back = storage_engine::HandBack::enter(Some(Duration::from_millis(150)));
     let mut x = 0x1234_5678_9abc_def1u64;
     for i in 0u64.. {
         let obj: Vec<u8> = (0..4096)
@@ -276,7 +281,7 @@ fn a_flusher_step_waits_for_a_slot_while_uploads_end() {
         let _end = FreeDisk(&r, &stop);
         // The put that fills the pack waits for a slot on the clock.
         r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
-        // No thread of this rig has a hand-back scope.
+        // No thread of this rig has a hand-back scope after the fill.
         let yields = r.fs.content().slot_yields();
         let start = r.manual.now();
         let script = upload_ends(&r, s, helpers, &stop, &done);
@@ -330,7 +335,7 @@ fn a_commit_waits_for_a_slot_while_uploads_end() {
         r.manual.drive(STEP, LIMIT, || fill_to_the_cap(&r.fs));
         // The last put of the fill set the mark on this thread.
         chunk_store::clear_store_busy();
-        // No thread of this rig has a hand-back scope.
+        // No thread of this rig has a hand-back scope after the fill.
         let yields = r.fs.content().slot_yields();
         let start = r.manual.now();
         let script = upload_ends(&r, s, helpers, &stop, &done);

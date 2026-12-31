@@ -163,7 +163,7 @@ fn build_tree(io: &Arc<Mutex<metadata::store_io::StoreIo>>, cs: &Content, note: 
     let mut tree = Tree { meta: &meta, cs, stats: ImportStats::default() };
     let mut scan = Scanner::new(Tee { r: input, view: view.then(|| ViewSink::new(cs)), on: true });
     let end = loop {
-        let event = scan.next_event().map_err(|e| format!("import: {e}"))?;
+        let event = scan.next_event().map_err(|e| crate::roots::caused(format!("import: {e}"), e))?;
         match event {
             Some(ScanEvent::Member { entry, header_span, .. }) => {
                 tree.stats.members += 1;
@@ -176,7 +176,7 @@ fn build_tree(io: &Arc<Mutex<metadata::store_io::StoreIo>>, cs: &Content, note: 
     let mut stats = tree.stats;
     stats.bytes = end;
     if let Some(sink) = scan.get_mut().view.take() {
-        let (root, counts) = sink.finish().map_err(|e| format!("import: the tar view: {e}"))?;
+        let (root, counts) = sink.finish().map_err(|e| crate::roots::caused(format!("import: the tar view: {e}"), e))?;
         // The view is the input: each byte went in once (T-49-38).
         if counts.bytes != end {
             return Err(format!("import: the tar view has {} bytes, the input {end}", counts.bytes).into());
@@ -223,6 +223,9 @@ impl Tree<'_> {
         let fail = |why: &dyn std::fmt::Display| -> Box<dyn std::error::Error> {
             format!("import: the member at byte {at} ({}): {why}", shown(&entry.path)).into()
         };
+        // The error `e` of a store step keeps it as the source (review WR-02):
+        // a busy store stays busy for the exit code.
+        let failed = |why: String, e: Box<dyn std::error::Error>| crate::roots::caused(format!("import: the member at byte {at} ({}): {why}", shown(&entry.path)), e);
         let path = normalize_path(&entry.path).map_err(|e| fail(&e))?;
         let uid = u32::try_from(entry.uid).map_err(|_| fail(&format_args!("the uid {} is too large (at most {})", entry.uid, u32::MAX)))?;
         let gid = u32::try_from(entry.gid).map_err(|_| fail(&format_args!("the gid {} is too large (at most {})", entry.gid, u32::MAX)))?;
@@ -238,40 +241,40 @@ impl Tree<'_> {
                 scan.get_mut().on = false;
                 let stored = content::put_reader(self.cs, &mut scan.data_reader());
                 scan.get_mut().on = true;
-                let (key, n) = stored.map_err(|e| fail(&format_args!("the data: {e}")))?;
+                let (key, n) = stored.map_err(|e| failed(format!("the data: {e}"), e.into()))?;
                 if n != *size {
                     return Err(fail(&format_args!("the data has {n} bytes, the header says {size}")));
                 }
                 if *size > 0
                     && let Some(v) = scan.get_mut().view.as_mut()
                 {
-                    v.file_data(&key, *size).map_err(|e| fail(&format_args!("the tar view: {e}")))?;
+                    v.file_data(&key, *size).map_err(|e| failed(format!("the tar view: {e}"), e.into()))?;
                 }
                 let mut m = InodeMeta::new_file(0, uid, gid, S_IFREG | mode);
                 (m.size, m.mtime_sec) = (*size, mtime);
-                self.put(&path, &m, Some(key)).map_err(|e| fail(&e))?;
+                self.put(&path, &m, Some(key)).map_err(|e| failed(e.to_string(), e))?;
                 self.stats.files += 1;
             }
             EntryKind::Dir => {
-                self.dir(&path, uid, gid, mode, mtime).map_err(|e| fail(&e))?;
+                self.dir(&path, uid, gid, mode, mtime).map_err(|e| failed(e.to_string(), e))?;
                 self.stats.dirs += 1;
             }
             EntryKind::Symlink { target } => {
-                let key = content::put_all(self.cs, target).map_err(|e| fail(&e))?;
+                let key = content::put_all(self.cs, target).map_err(|e| failed(e.to_string(), e.into()))?;
                 let mut m = InodeMeta::new_file(0, uid, gid, S_IFLNK | mode);
                 (m.size, m.mtime_sec) = (target.len() as u64, mtime);
-                self.put(&path, &m, Some(key)).map_err(|e| fail(&e))?;
+                self.put(&path, &m, Some(key)).map_err(|e| failed(e.to_string(), e))?;
                 self.stats.symlinks += 1;
             }
             EntryKind::HardLink { target } => {
                 let target = normalize_path(target).map_err(|e| fail(&format_args!("the link target: {e}")))?;
-                self.hard_link(&path, &target).map_err(|e| fail(&e))?;
+                self.hard_link(&path, &target).map_err(|e| failed(e.to_string(), e))?;
                 self.stats.hard_links += 1;
             }
             EntryKind::Fifo => {
                 let mut m = InodeMeta::new_file(0, uid, gid, S_IFIFO | mode);
                 m.mtime_sec = mtime;
-                self.put(&path, &m, None).map_err(|e| fail(&e))?;
+                self.put(&path, &m, None).map_err(|e| failed(e.to_string(), e))?;
                 self.stats.fifos += 1;
             }
             EntryKind::Char { major, minor } | EntryKind::Block { major, minor } => {
@@ -281,7 +284,7 @@ impl Tree<'_> {
                     fail(&format_args!("the device numbers ({major}, {minor}) do not fit the stored form (major up to 4095, minor up to 1048575)"))
                 })?;
                 m.mtime_sec = mtime;
-                self.put(&path, &m, None).map_err(|e| fail(&e))?;
+                self.put(&path, &m, None).map_err(|e| failed(e.to_string(), e))?;
                 self.stats.devices += 1;
             }
         }
@@ -290,7 +293,7 @@ impl Tree<'_> {
 
     /// A new inode `m` at `path` (not the root), with the content `content`;
     /// what was at `path` goes first.
-    fn put(&mut self, path: &[u8], m: &InodeMeta, content: Option<ObjectKey>) -> Result<(), String> {
+    fn put(&mut self, path: &[u8], m: &InodeMeta, content: Option<ObjectKey>) -> Result<(), TreeError> {
         let (parent, name) = self.parent_of(path)?;
         // The manifest page first: a failed put (#830) changes nothing.
         let digest = content.map(|key| self.meta.prepare_manifest(&[key])).transpose().map_err(text)?;
@@ -305,7 +308,7 @@ impl Tree<'_> {
 
     /// A directory member: a directory at `path` gets the metadata and keeps
     /// its entries; anything else at `path` goes first.
-    fn dir(&mut self, path: &[u8], uid: u32, gid: u32, mode: u32, mtime: i64) -> Result<(), String> {
+    fn dir(&mut self, path: &[u8], uid: u32, gid: u32, mode: u32, mtime: i64) -> Result<(), TreeError> {
         let set = |m: &mut InodeMeta| {
             (m.mode, m.uid, m.gid) = (S_IFDIR | mode, uid, gid);
             (m.mtime_sec, m.mtime_nsec, m.ctime_sec, m.ctime_nsec) = (mtime, 0, mtime, 0);
@@ -328,11 +331,11 @@ impl Tree<'_> {
 
     /// A hard link at `path` to the inode at `target`, which must be in the
     /// tree and not a directory.
-    fn hard_link(&mut self, path: &[u8], target: &[u8]) -> Result<(), String> {
+    fn hard_link(&mut self, path: &[u8], target: &[u8]) -> Result<(), TreeError> {
         let missing = || format!("a hard link to {}, a path that is not in the tree", shown(target));
-        let first = self.resolve(target)?.ok_or_else(missing)?;
+        let first = self.resolve(target)?.ok_or_else(|| TreeError::from(missing()))?;
         if self.is_dir(first)? {
-            return Err(format!("a hard link to {}, a directory", shown(target)));
+            return Err(format!("a hard link to {}, a directory", shown(target)).into());
         }
         let (parent, name) = self.parent_of(path)?;
         match self.lookup(parent, name)? {
@@ -342,7 +345,7 @@ impl Tree<'_> {
             None => {}
         }
         // Again: making the parents or clearing the name can remove the target.
-        let ino = self.resolve(target)?.filter(|&i| i == first).ok_or_else(missing)?;
+        let ino = self.resolve(target)?.filter(|&i| i == first).ok_or_else(|| TreeError::from(missing()))?;
         self.meta.link_name(parent, name, ino).map_err(text)?;
         self.meta.modify_inode(ino, |m| m.nlinks += 1).map_err(text)?;
         Ok(())
@@ -352,7 +355,7 @@ impl Tree<'_> {
     /// that is not there is made (D-5: mode 0755, uid 0, gid 0, mtime 0); a
     /// parent that is not a directory is replaced by such a directory (no
     /// symlink is followed).
-    fn parent_of<'p>(&mut self, path: &'p [u8]) -> Result<(InodeId, &'p [u8]), String> {
+    fn parent_of<'p>(&mut self, path: &'p [u8]) -> Result<(InodeId, &'p [u8]), TreeError> {
         let (dirs, name) = match path.iter().rposition(|&b| b == b'/') {
             Some(i) => (&path[..i], &path[i + 1..]),
             None => (&path[..0], path),
@@ -372,7 +375,7 @@ impl Tree<'_> {
     }
 
     /// A directory `name` in `parent` that no member names (D-5).
-    fn implied_dir(&mut self, parent: InodeId, name: &[u8]) -> Result<InodeId, String> {
+    fn implied_dir(&mut self, parent: InodeId, name: &[u8]) -> Result<InodeId, TreeError> {
         let ino = self.meta.create_directory_name(parent, name, &InodeMeta::new_directory(0, 0, 0, IMPLIED_DIR_MODE)).map_err(text)?;
         self.stats.implied_dirs += 1;
         Ok(ino)
@@ -380,7 +383,7 @@ impl Tree<'_> {
 
     /// The inode at `path` (empty: the root), or `None`. A part that is not
     /// a directory ends the walk with `None` (no symlink is followed).
-    fn resolve(&self, path: &[u8]) -> Result<Option<InodeId>, String> {
+    fn resolve(&self, path: &[u8]) -> Result<Option<InodeId>, TreeError> {
         let mut at = ROOT;
         for part in path.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
             if !self.is_dir(at)? {
@@ -395,7 +398,7 @@ impl Tree<'_> {
     }
 
     /// The inode of `name` in the directory `parent`, or `None`.
-    fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<Option<InodeId>, String> {
+    fn lookup(&self, parent: InodeId, name: &[u8]) -> Result<Option<InodeId>, TreeError> {
         match self.meta.lookup_name(parent, name) {
             Ok(ino) => Ok(Some(ino)),
             Err(MetaError::NotFound(_)) => Ok(None),
@@ -403,12 +406,12 @@ impl Tree<'_> {
         }
     }
 
-    fn is_dir(&self, ino: InodeId) -> Result<bool, String> {
+    fn is_dir(&self, ino: InodeId) -> Result<bool, TreeError> {
         Ok(self.meta.get_inode(ino).map_err(text)?.mode & S_IFMT == S_IFDIR)
     }
 
     /// Removes the name `name` of `parent`, if it is there.
-    fn clear(&mut self, parent: InodeId, name: &[u8]) -> Result<(), String> {
+    fn clear(&mut self, parent: InodeId, name: &[u8]) -> Result<(), TreeError> {
         match self.lookup(parent, name)? {
             Some(ino) => self.remove(parent, name, ino),
             None => Ok(()),
@@ -417,7 +420,7 @@ impl Tree<'_> {
 
     /// Removes the name `name` (inode `ino`) of `parent`: a directory with
     /// its whole subtree, else one link of the inode.
-    fn remove(&mut self, parent: InodeId, name: &[u8], ino: InodeId) -> Result<(), String> {
+    fn remove(&mut self, parent: InodeId, name: &[u8], ino: InodeId) -> Result<(), TreeError> {
         self.meta.unlink_name(parent, name).map_err(text)?;
         if self.is_dir(ino)? {
             // The `..` of the directory was a link of the parent.
@@ -433,7 +436,7 @@ impl Tree<'_> {
     /// Deletes the directory `top`, whose name is gone, and all below it. An
     /// explicit stack of open directories, each with the last name it
     /// removed: no listing is held, only one path of names.
-    fn remove_subtree(&mut self, top: InodeId) -> Result<(), String> {
+    fn remove_subtree(&mut self, top: InodeId) -> Result<(), TreeError> {
         let mut stack: Vec<(InodeId, Option<Vec<u8>>)> = vec![(top, None)];
         while let Some((dir, after)) = stack.last_mut() {
             let mut next = None;
@@ -470,7 +473,7 @@ impl Tree<'_> {
     }
 
     /// One link less of the inode `ino`; at no link, the inode goes.
-    fn drop_link(&mut self, ino: InodeId) -> Result<(), String> {
+    fn drop_link(&mut self, ino: InodeId) -> Result<(), TreeError> {
         let left = self
             .meta
             .modify_inode(ino, |m| {
@@ -495,9 +498,13 @@ fn stored_rdev(major: u32, minor: u32) -> Option<u32> {
     Some((minor & 0xff) | (major << 8) | ((minor & !0xff) << 12))
 }
 
-/// The text of a metadata error.
-fn text(e: MetaError) -> String {
-    e.to_string()
+/// The error of a step of the tree side of an import. A metadata error
+/// stays the error itself (not its text), so a busy store stays visible to
+/// the exit code of the CLI (owner answer Q2 of Phase 71: 75).
+type TreeError = Box<dyn std::error::Error>;
+
+fn text(e: MetaError) -> TreeError {
+    Box::new(e)
 }
 
 /// A path of the archive as text for a message: bytes that are not UTF-8

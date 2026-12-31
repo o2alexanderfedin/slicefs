@@ -225,6 +225,14 @@ struct Flight {
     /// [`Writer::try_put`]): that caller reads the count before its try and
     /// sees each event since then.
     events: u64,
+    /// The reservation of each kind of slot (index 0: the slots of the packs
+    /// of many objects, 1: the large slots), if one is registered (see
+    /// [`crate::SlotReservation`]). A put or a flush that is not its owner
+    /// sees one slot fewer of that kind ([`Writer::slot_free`]). It ends at
+    /// the release or the drop of the reservation and at
+    /// [`Writer::set_closing`]; each end adds 1 to `events` and wakes the
+    /// waiters.
+    reserved: crate::reserve::Book,
 }
 
 /// A sealed pack that one thread uploads.
@@ -290,6 +298,14 @@ pub(crate) const SLOT_WAKE: Duration = Duration::from_secs(1);
 pub struct SlotWait {
     stall: Option<Stall>,
     yield_from: Option<Duration>,
+}
+
+/// The state of the upload waits of one [`Writer::flush`] call (see
+/// [`Writer::flush_turn`]): one stall for the whole call, from its first wait
+/// turn, and the scope of the wait in slices while the call waits.
+struct FlushWait<'s> {
+    stall: Option<Stall>,
+    scope: Option<SliceScope<'s>>,
 }
 
 /// The result of [`Writer::try_put`], a put that never waits for a free
@@ -418,7 +434,16 @@ pub(crate) struct Core {
     /// The entries of the packs that this writer stored since its last
     /// commit, for its next delta. Its lock is taken with no other lock held.
     delta: Mutex<DeltaLog>,
+    /// For tests: runs on the upload thread right after the write of a pack
+    /// returned, before the end of the upload is counted (the gap of #851).
+    #[cfg(feature = "conformance")]
+    after_write: Mutex<Option<AfterWrite>>,
 }
+
+/// A test hook of an upload (see `Writer::test_after_write`).
+#[cfg(feature = "conformance")]
+#[doc(hidden)]
+pub type AfterWrite = Arc<dyn Fn() + Send + Sync>;
 
 /// The upload threads of the one-entry packs of large objects
 /// ([`Tuning::background_uploads`]): at most `large_slots()`, each
@@ -467,7 +492,9 @@ impl Uploads {
 
     /// Ends the threads: each one ends the upload that it runs, and takes no
     /// new job. A queued pack stays sealed; what no commit has goes with the
-    /// writer.
+    /// writer. This wait has no stall limit ([`Tuning::slot_stall`] bounds
+    /// only the waits for uploads to end): a backend call that never returns
+    /// keeps it.
     fn stop(&self) {
         lock(&self.core.flight).stop = true;
         self.core.work.notify_all();
@@ -488,7 +515,8 @@ impl Drop for Uploads {
 /// Ends an upload whose write panicked (a backend client, an `expect`) as a
 /// failed upload (WR-01 of the phase 57 review): the pack is no longer busy,
 /// an upload thread keeps an error in `Flight::failed`, and the waiters wake.
-/// Without it a flush, a commit and the unmount wait for the pack for ever.
+/// Without it the pack stays busy for ever: each flush, commit and unmount
+/// waits for it until the stall limit and then gives `Busy`.
 /// It does nothing when the upload ends with no panic. `counted` is set when
 /// `Core::upload` counted its end: then a later unwind of the thread, which
 /// has no link to this upload, must not count the end again.
@@ -1213,6 +1241,8 @@ impl Writer {
             }),
             delta_on: AtomicBool::new(false),
             delta: Mutex::default(),
+            #[cfg(feature = "conformance")]
+            after_write: Mutex::new(None),
         });
         let uploads = Uploads {
             core: core.clone(),
@@ -1431,6 +1461,11 @@ impl Writer {
     #[doc(hidden)]
     pub fn set_closing(&self, on: bool) {
         self.core.closing.store(on, Ordering::SeqCst);
+        // A closing front keeps no slot for a reservation: its owner gets
+        // `Stopped` as each other put does.
+        if on {
+            lock(&self.core.flight).reserved.clear();
+        }
         self.core.wake_slot_waiters();
     }
 
@@ -1727,13 +1762,32 @@ impl Writer {
         }
     }
 
-    /// True when an upload slot of the kind `large` is free: a large pack
-    /// counts against the large slots, any other sealed pack against the
-    /// slots of the packs of many objects.
+    /// True when an upload slot of the kind `large` is free for the calling
+    /// thread: a large pack counts against the large slots, any other sealed
+    /// pack against the slots of the packs of many objects. A reservation of
+    /// that kind that the thread does not own keeps one slot (see
+    /// [`crate::SlotReservation`]).
     fn slot_free(&self, fl: &Flight, large: bool) -> bool {
         let t = &self.store.t;
         let slots = if large { t.large_slots() } else { t.seals_in_flight };
-        fl.packs.iter().filter(|s| s.large == large).count() < slots.max(1)
+        let kept = fl.reserved.keeps(large);
+        fl.packs.iter().filter(|s| s.large == large).count() + usize::from(kept) < slots.max(1)
+    }
+
+    /// For tests: `hook` runs on the upload thread of each pack of this
+    /// writer right after its write returned, before the end of the upload
+    /// is counted (`None`: no hook).
+    #[cfg(feature = "conformance")]
+    #[doc(hidden)]
+    pub fn test_after_write(&self, hook: Option<AfterWrite>) {
+        *lock(&self.core.after_write) = hook;
+    }
+
+    /// True when a reservation of the kind `large` is registered in this
+    /// writer (see [`crate::SlotReservation`]), for tests.
+    #[doc(hidden)]
+    pub fn slot_reserved(&self, large: bool) -> bool {
+        lock(&self.core.flight).reserved.is_registered(large)
     }
 
     /// The object is in a pack of the dedup map, of a base snapshot or of the
@@ -2412,17 +2466,13 @@ impl Writer {
     }
 
     /// The wait of `flush` for a slot of a pack of many objects: all those
-    /// slots are taken. Uploads again such a pack that failed, or waits
-    /// until an upload ends, with no time limit: it reads no stall, no
-    /// hand-back and no clock (the unbounded waits of `flush` are for a
-    /// later phase). The caller tests the slots again after it.
-    fn flush_wait_slot(&self, mut fl: MutexGuard<'_, Flight>) -> Result<()> {
-        if let Some(job) = Self::claim(&mut fl, |s| !s.large) {
-            drop(fl);
-            return self.upload(job);
-        }
-        drop(self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner()));
-        Ok(())
+    /// slots are taken. One turn of the flush wait ([`Writer::flush_turn`]):
+    /// it uploads again such a pack that failed, or waits until an upload
+    /// ends. It gives `Busy` after [`Tuning::slot_stall`] with no store
+    /// progress, and `LeaseLost` at a lost lease; it does not read the close
+    /// flag. The caller tests the slots again after `Ok`.
+    fn flush_wait_slot<'s>(&'s self, w: &mut FlushWait<'s>, fl: MutexGuard<'_, Flight>) -> Result<()> {
+        self.flush_turn(w, fl, Some(&|s: &Sealed| !s.large))
     }
 
     /// One turn of the wait of a put for a free slot of one kind (`large`:
@@ -2435,14 +2485,22 @@ impl Writer {
     /// 2. The lease is lost (`Core::lost`): the put gives `LeaseLost`.
     /// 3. The front closes (`Core::closing`, see [`Writer::set_closing`]):
     ///    the put gives `Stopped`.
-    /// 4. The stall: `Store::progress` did not change for
-    ///    [`Tuning::slot_stall`]. The put gives `Busy(slot_stall)`. An upload
-    ///    of any writer of the store is progress. The stop flag is not read
+    /// 4. The stall: the activity count ([`Store::activity`]: the pack
+    ///    writes that returned and the counted upload ends) did not change
+    ///    for [`Tuning::slot_stall`]. The put gives `Busy(slot_stall)`. An
+    ///    upload of any writer of the store is progress, from the return of
+    ///    its write (the gap of #851, plan 71-18). The stop flag is not read
     ///    (D-04): this wait waits for uploads that end by themselves, as
-    ///    `flush` does.
+    ///    `flush` does. The stall exit records the give-up
+    ///    ([`Store::note_give_up`]). A wait whose first turn finds the count
+    ///    of a give-up ([`Store::in_give_up_at`], plan 71-18) is stalled at
+    ///    once: it gives `Busy(slot_stall)` here, after steps 1 to 3.
     /// 5. The hand-back of the calling thread (see [`crate::HandBack`]) has
     ///    passed: the put gives `Busy(hand-back)`. The stall comes first, so
-    ///    a tie goes to the stall.
+    ///    a tie goes to the stall. A thread in the owner scope of a
+    ///    [`crate::SlotReservation`] registers it here, for the kind `large`,
+    ///    with `flight` still held: the next slot that frees stays free for
+    ///    it.
     ///
     /// Each exit with `Busy` adds 1 to `busy.slot_wait`. Else the turn waits
     /// one slice of the time to the earlier end. The real time of the slice
@@ -2460,9 +2518,9 @@ impl Writer {
         // count did not change while the time was read, #853): the stall,
         // the hand-back and the slice count from them. The first turn starts
         // the stall and the hand-back, also when it uploads.
-        let (progress, now) = crate::stall::progress_at(|| self.store.progress.load(Ordering::Acquire), &*self.store.clock);
+        let (progress, now) = self.progress_at();
         let limit = self.store.t.slot_stall;
-        let stall = w.stall.get_or_insert_with(|| Stall::new(progress, now, limit));
+        let stall = w.stall.get_or_insert_with(|| self.first_stall(progress, now));
         let from = *w.yield_from.get_or_insert(now);
         if let Some(job) = Self::claim(&mut fl, |s| s.large == large) {
             drop(fl);
@@ -2476,6 +2534,7 @@ impl Writer {
             return Err(Error::Stopped);
         }
         if stall.observe(progress, now) {
+            self.store.note_give_up(progress);
             self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
             return Err(Error::Busy(limit));
         }
@@ -2485,6 +2544,9 @@ impl Writer {
         if let Some(y) = HandBack::current() {
             let end = from.saturating_add(y);
             if now >= end {
+                if let Some(claim) = crate::reserve::current() {
+                    self.core.reserve(&mut fl, large, claim);
+                }
                 self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
                 self.slot_yields.fetch_add(1, Ordering::Relaxed);
                 return Err(Error::Busy(y));
@@ -2495,6 +2557,78 @@ impl Writer {
         // lost here (see the doc of this function).
         drop(self.core.slot.wait_timeout(fl, scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
         Ok(())
+    }
+
+    /// One turn of an upload wait of [`Writer::flush`]. The caller holds
+    /// `fl` and found that it must wait: for a slot of a pack of many objects
+    /// (`flush_wait_slot`), or for the packs sealed before the call. It tests
+    /// its condition again after `Ok`. `w` is the state of the whole `flush`
+    /// call. In this order:
+    ///
+    /// 1. A sealed pack that `want` accepts failed its upload: the flush
+    ///    uploads it again on its own thread, after the end of the scope
+    ///    (`None`: no pack is taken, see the failed upload thread in
+    ///    `flush`).
+    /// 2. The lease is lost (`Core::lost`): the flush gives `LeaseLost`.
+    /// 3. The stall: the activity count ([`Store::activity`]) did not
+    ///    change for [`Tuning::slot_stall`] from the first turn of the call.
+    ///    The flush
+    ///    gives `Busy(slot_stall)` and adds 1 to `busy.slot_wait`. An upload
+    ///    end of any writer of the store is progress. As in
+    ///    [`Writer::slot_turn`], the exit records the give-up, and a first
+    ///    turn that finds the count of a give-up is stalled at once (plan
+    ///    71-18).
+    ///
+    /// Else the turn waits one slice of the time to the stall, at most the
+    /// wake cap of the writer ([`Writer::slot_wake`]). The close flag of the
+    /// front is not read: the close of a front sets it before its own flush.
+    /// The hand-back of the thread is not read either: only a put of a caller
+    /// with a park hands back. As in [`Writer::slot_turn`], each turn reads
+    /// the progress count and the clock as one snapshot (#853), and the turn
+    /// holds `fl` from its checks to the wait, so no wake is lost.
+    fn flush_turn<'s>(&'s self, w: &mut FlushWait<'s>, mut fl: MutexGuard<'_, Flight>, want: Option<&dyn Fn(&Sealed) -> bool>) -> Result<()> {
+        let (progress, now) = self.progress_at();
+        let limit = self.store.t.slot_stall;
+        let stall = w.stall.get_or_insert_with(|| self.first_stall(progress, now));
+        if let Some(want) = want
+            && let Some(job) = Self::claim(&mut fl, want)
+        {
+            drop(fl);
+            drop(w.scope.take());
+            return self.upload(job);
+        }
+        if self.core.lost.load(Ordering::SeqCst) {
+            return Err(Error::LeaseLost);
+        }
+        if stall.observe(progress, now) {
+            self.store.note_give_up(progress);
+            self.store.busy.slot_wait.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::Busy(limit));
+        }
+        let left = stall.left(now);
+        // `fl` is held from the checks above to this wait (see the doc).
+        drop(self.core.slot.wait_timeout(fl, w.scope.get_or_insert_with(|| SliceScope::new(&*self.store.clock)).slice(left).min(self.slot_wake())).unwrap_or_else(|e| e.into_inner()));
+        Ok(())
+    }
+
+    /// The activity count of the store ([`Store::activity`]: the writes
+    /// that returned and the counted upload ends) and the time of its clock
+    /// as one snapshot (#853), for a turn of an upload wait.
+    fn progress_at(&self) -> (u64, Duration) {
+        crate::stall::progress_at(|| self.store.activity(), &*self.store.clock)
+    }
+
+    /// The stall of an upload wait at its first turn, from the snapshot
+    /// `(progress, now)` of that turn (plan 71-18). When the store gave up a
+    /// wait at this same count (no upload ended since
+    /// that give-up, [`Store::in_give_up_at`]), the stall is over at once
+    /// ([`Stall::given_up`]): the wait ends busy at its stall check, after
+    /// the steps before that check (the upload again of a failed pack, a
+    /// lost lease, a closing front). Else, and always in a scope of
+    /// [`crate::OwnStall`], it is a new stall of [`Tuning::slot_stall`].
+    fn first_stall(&self, progress: u64, now: Duration) -> Stall {
+        let limit = self.store.t.slot_stall;
+        if !crate::OwnStall::current() && self.store.in_give_up_at(progress) { Stall::given_up(progress, now, limit) } else { Stall::new(progress, now, limit) }
     }
 
     /// Uploads a sealed pack on this thread (see [`Core::upload`]).
@@ -2634,8 +2768,20 @@ impl Writer {
     /// threads, and makes again an upload that failed. After an upload thread
     /// failed, it gives that first error (once), when the other uploads of its
     /// packs have ended; the failed pack stays sealed for the next flush.
+    ///
+    /// Its waits for uploads (for a free slot, and for the packs sealed
+    /// before the call) end by the stall rule of a put: `Busy(slot_stall)`
+    /// when no pack upload of the store ends for [`Tuning::slot_stall`], and
+    /// `LeaseLost` at a lost lease. A slow store that makes progress never
+    /// gives `Busy`. One stall counts for the whole call, and it adds 1 to
+    /// `busy.slot_wait`. A busy flush drops nothing: the open pack stays in
+    /// RAM and the sealed packs stay for the next flush. The close flag of
+    /// the front ([`Writer::set_closing`]) is not read: the close of a front
+    /// sets it before its own flush. The hand-back of the thread is not read
+    /// either.
     pub fn flush(&self) -> Result<()> {
-        let limit = self.store.t.seals_in_flight.max(1);
+        // The stall and the wait scope of the whole call (see `flush_turn`).
+        let mut w = FlushWait { stall: None, scope: None };
         let mut upto = 0;
         for class in [Class::Small, Class::Ordinary] {
             upto = loop {
@@ -2646,13 +2792,17 @@ impl Writer {
                     break fl.next;
                 }
                 // The open packs of many objects wait for the slots of such
-                // packs only: a large pack in flight does not hold them.
-                if fl.packs.iter().filter(|s| !s.large).count() >= limit {
+                // packs only: a large pack in flight does not hold them. A
+                // reservation that this thread does not own keeps one slot.
+                if !self.slot_free(&fl, false) {
                     drop(opens);
                     self.slot_waits.fetch_add(1, Ordering::Relaxed);
-                    self.flush_wait_slot(fl)?;
+                    self.flush_wait_slot(&mut w, fl)?;
                     continue;
                 }
+                // A slot is free: the wait has ended, and an upload is work
+                // that a clock that a test moves must not wait for.
+                drop(w.scope.take());
                 let job = self.detach(open, &mut fl);
                 let upto = fl.next;
                 drop(fl);
@@ -2662,22 +2812,20 @@ impl Writer {
             };
         }
         let mut fl = lock(&self.core.flight);
-        while fl.packs.iter().any(|s| s.seq < upto) {
+        let before = |s: &Sealed| s.seq < upto;
+        while fl.packs.iter().any(before) {
             // An upload thread failed: the flush gives its error when no
             // upload of its packs runs any more, and does not upload the
             // failed pack again (the next flush does).
-            if fl.failed.is_some() {
-                if !fl.packs.iter().any(|s| s.seq < upto && s.busy) {
-                    break;
-                }
-            } else if let Some(job) = Self::claim(&mut fl, |s| s.seq < upto) {
-                drop(fl);
-                self.upload(job)?;
-                fl = lock(&self.core.flight);
-                continue;
+            let failed = fl.failed.is_some();
+            if failed && !fl.packs.iter().any(|s| s.seq < upto && s.busy) {
+                break;
             }
-            fl = self.core.slot.wait(fl).unwrap_or_else(|e| e.into_inner());
+            let want: Option<&dyn Fn(&Sealed) -> bool> = if failed { None } else { Some(&before) };
+            self.flush_turn(&mut w, fl, want)?;
+            fl = lock(&self.core.flight);
         }
+        drop(w.scope.take());
         match fl.failed.take() {
             Some(e) => Err(e),
             None => Ok(()),
@@ -3440,7 +3588,10 @@ impl Writer {
         Ok(None)
     }
 
-    /// Ends the writer. What it did not publish goes.
+    /// Ends the writer. What it did not publish goes. It first ends the
+    /// upload threads, and waits for each thread to end the upload that it
+    /// runs. That wait has no stall limit: a backend call that never returns
+    /// keeps it.
     pub fn close(mut self) -> Result<()> {
         // No other writer of the set asks this one any more.
         drop(self.sibling.take());
@@ -3486,6 +3637,21 @@ impl Writer {
     }
 }
 
+
+impl crate::reserve::Keeper for Core {
+    /// Ends each reservation of `claim` in this core, as an event of the
+    /// slot wait: the change, then `events`, then the wake, with no lost
+    /// wake (see `Writer::slot_turn`). The caller holds no lock of this core.
+    fn unreserve(&self, claim: &Arc<crate::reserve::Claim>) {
+        let mut fl = lock(&self.flight);
+        if fl.reserved.end(claim) {
+            fl.events = fl.events.wrapping_add(1);
+            drop(fl);
+            self.slot.notify_all();
+        }
+    }
+}
+
 impl Core {
     /// Adds 1 to `Flight::events` under the `flight` lock, and wakes each put
     /// that waits for a slot, after the lock is let go. The caller holds no
@@ -3496,6 +3662,15 @@ impl Core {
         fl.events = fl.events.wrapping_add(1);
         drop(fl);
         self.slot.notify_all();
+    }
+
+    /// Registers `claim` for the kind `large` (see [`crate::SlotReservation`]),
+    /// when that kind has no reservation and no other writer keeps `claim`.
+    /// The caller holds `fl`, the `flight` lock of this core, and found no
+    /// free slot of that kind. No wake: a reservation only keeps a slot.
+    fn reserve(self: &Arc<Self>, fl: &mut Flight, large: bool, claim: Arc<crate::reserve::Claim>) {
+        let keeper: Arc<dyn crate::reserve::Keeper> = Arc::clone(self) as Arc<dyn crate::reserve::Keeper>;
+        fl.reserved.register(large, claim, &keeper);
     }
 
     /// The pack whose write ended that the index of places of this writer
@@ -3555,6 +3730,16 @@ impl Core {
     fn upload(&self, job: Job, background: bool) -> Result<()> {
         let unwound = Unwound { core: self, seq: job.seq, background, counted: std::cell::Cell::new(false) };
         let done = self.write_pack(&job);
+        // The write returned: progress of the store, before the end is
+        // counted under the slot lock (the gap of #851, plan 71-18).
+        self.store.note_write_ended();
+        #[cfg(feature = "conformance")]
+        {
+            let hook = lock(&self.after_write).clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         {
             let mut fl = lock(&self.flight);
             match &done {

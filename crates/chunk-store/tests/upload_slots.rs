@@ -285,24 +285,24 @@ impl SharedPacks for Turnstile {
     }
 }
 
-/// The result of a put on its own thread, and the time of the clock when it
-/// returned.
-type Got = (Result<ObjectId, Error>, Duration);
+/// The result of a call on its own thread (a put gives an `ObjectId`, a
+/// sync or a close gives `()`), and the time of the clock when it returned.
+type Got<T = ObjectId> = (Result<T, Error>, Duration);
 
-/// A put P that runs on its own thread.
-struct Pending {
-    rx: mpsc::Receiver<Got>,
+/// A call (a put P, a sync or a close) that runs on its own thread.
+struct Pending<T = ObjectId> {
+    rx: mpsc::Receiver<Got<T>>,
     id: ThreadId,
 }
 
-impl Pending {
-    /// The result, if P has returned.
-    fn now(&self) -> Option<Got> {
+impl<T> Pending<T> {
+    /// The result, if the call has returned.
+    fn now(&self) -> Option<Got<T>> {
         self.rx.try_recv().ok()
     }
 
-    /// The result, when P returns within `EVENT` of real time.
-    fn wait(&self) -> Option<Got> {
+    /// The result, when the call returns within `EVENT` of real time.
+    fn wait(&self) -> Option<Got<T>> {
         // real time: watchdog: the bound of the result of the put on its own thread; a put that does not return fails the test
         self.rx.recv_timeout(EVENT).ok()
     }
@@ -778,4 +778,213 @@ fn ending_one_held_upload_waits_until_the_engine_counted_it() {
     }
     assert!(after > before, "the step returned before the engine counted the end of the upload ({before} -> {after})");
     assert_eq!(r.a.read(&storage_engine::object_id(&first)).unwrap(), first);
+}
+
+// ── Owner answer Q3 of Phase 71: `sync` and `close` end at the stall ─────────
+
+impl Fronts {
+    /// Row 2 of the flush waits: `n` helper threads (at most 2) each put one
+    /// object on front A and sync. Each sync seals the open pack and uploads
+    /// it on its helper thread, where the upload holds. After it the open
+    /// packs of front A are empty: a sync or a close of front A seals
+    /// nothing and waits only for the packs of the helpers.
+    fn seal_a(&mut self, n: usize) {
+        self.gate.hold_next(n);
+        for k in 1..=n {
+            let d = noise(200 + k as u64, OBJECT);
+            let (a, put) = (self.a.clone(), d.clone());
+            let h = std::thread::Builder::new()
+                .name(format!("sealed-{k}"))
+                .spawn(move || {
+                    let got = a.put(&put);
+                    let synced = a.sync().map(|()| storage_engine::object_id(&put));
+                    vec![got, synced]
+                })
+                .unwrap();
+            self.fillers.push(h);
+            self.gate.wait_held(k);
+            self.filled.push(d);
+        }
+    }
+
+    /// Runs `call` on front A on its own thread named `name`.
+    fn call_a(&self, name: &str, call: impl FnOnce(&ChunkStore) -> Result<(), Error> + Send + 'static) -> Pending<()> {
+        let (tx, rx) = mpsc::channel();
+        let (a, manual) = (self.a.clone(), self.manual.clone());
+        let h = std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let got = call(&a);
+                tx.send((got, manual.now())).ok();
+            })
+            .unwrap();
+        Pending { rx, id: h.thread().id() }
+    }
+
+    /// True when the thread `id` waits on the clock within 5 s of real time.
+    /// A test uses it as a soft gate before it moves the clock: a wait with
+    /// no clock never slices, and the test then fails at its result with the
+    /// reason of the missing rule, not here.
+    fn waits_on_clock(&self, id: ThreadId) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.spy.has_sliced(id) {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            // real time: event poll: a wait of a sync or a close on the clock; false at the bound, and the test then fails at its result
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+/// Q3 on a front: `sync` of front A waits for the two packs that the helper
+/// threads sealed (row 2). With no upload end it gives the busy error at
+/// exactly the stall limit: `is_store_busy` knows it, and its text names
+/// the stall. After the holds end, each object reads back.
+#[test]
+fn sync_ends_with_busy_at_the_stall_and_is_store_busy() {
+    let _dog = watchdog("sync_ends_with_busy_at_the_stall_and_is_store_busy", DOG);
+    let mut r = Fronts::case1();
+    r.seal_a(2);
+    let f = r.call_a("sync", |a| a.sync());
+    let sliced = r.waits_on_clock(f.id);
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - Duration::from_secs(1));
+    if let Some((got, at)) = f.now() {
+        panic!("the sync gave {got:?} at {at:?}, before the stall limit");
+    }
+    r.manual.advance(Duration::from_secs(1));
+    let Some((got, at)) = f.wait() else {
+        panic!("no Busy at the stall limit: the flush wait has no limit");
+    };
+    assert!(sliced, "the sync did not wait on the clock before the clock moved");
+    let e = got.expect_err("the sync gave Ok with no upload end");
+    assert!(chunk_store::is_store_busy(&e), "{e}");
+    assert!(e.to_string().contains("no pack upload of the store ended for 60 s"), "{e}");
+    assert_eq!(at, start + LIMIT, "the busy error came at {at:?}");
+    assert_eq!(r.s.busy.snapshot().slot_wait, 1, "the stall of the sync did not count once on busy.slot_wait");
+    r.reads_back(&[]);
+}
+
+/// Q3 on a front: `close()` waits while the uploads of front A end, one every
+/// 59 s, past the stall limit (118 s in all), and gives Ok. Both slots of
+/// front A hold uploads and its open pack has an object (row 1). Each round
+/// ends its upload with `end_one_upload` (the #851 rule: the engine counted
+/// it), and only then the clock moves. Every object that front A put reads
+/// back through a new reader.
+#[test]
+fn close_with_held_uploads_waits_while_uploads_end_and_returns_ok() {
+    let _dog = watchdog("close_with_held_uploads_waits_while_uploads_end_and_returns_ok", DOG);
+    let mut r = Fronts::case1();
+    r.fill_a();
+    let c = r.call_a("close", |a| a.close());
+    r.waits_on_clock(c.id);
+    let start = r.manual.now();
+    let progress = r.s.progress.clone();
+    for k in 1..=2u32 {
+        r.manual.advance(ROUND);
+        if let Some((got, at)) = c.now() {
+            panic!("close() gave {got:?} at {at:?} (round {k}) while the uploads of front A ended every {ROUND:?}");
+        }
+        end_one_upload(&r.gate, &progress);
+    }
+    let Some((got, at)) = c.wait() else {
+        panic!("close() did not return after the held uploads ended");
+    };
+    got.unwrap_or_else(|e| panic!("close() gave {e:?} at {at:?} while the uploads of front A ended every {ROUND:?}"));
+    assert!(at >= start + 2 * ROUND, "close() returned at {at:?}, before the last round");
+    for f in r.fillers_done() {
+        f.unwrap();
+    }
+    let reader = ChunkStore::new(r.s.clone(), Options { read_only: true, ..Options::default() }).unwrap();
+    for d in &r.filled {
+        assert_eq!(&reader.read(&storage_engine::object_id(d)).unwrap(), d);
+    }
+}
+
+/// Q3 on a front: with no upload end, `close()` gives the busy error at
+/// exactly the stall limit (`is_store_busy`). A busy close leaves the front
+/// usable and drops nothing: after the holds end, a put and a second
+/// `close()` give Ok, and every object reads back through a new reader.
+#[test]
+fn close_gives_busy_at_the_stall_and_leaves_the_front_usable() {
+    let _dog = watchdog("close_gives_busy_at_the_stall_and_leaves_the_front_usable", DOG);
+    let mut r = Fronts::case1();
+    r.fill_a();
+    let c = r.call_a("close", |a| a.close());
+    let sliced = r.waits_on_clock(c.id);
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - Duration::from_secs(1));
+    if let Some((got, at)) = c.now() {
+        panic!("close() gave {got:?} at {at:?}, before the stall limit");
+    }
+    r.manual.advance(Duration::from_secs(1));
+    let Some((got, at)) = c.wait() else {
+        panic!("no Busy at the stall limit: the flush wait of close() has no limit");
+    };
+    assert!(sliced, "close() did not wait on the clock before the clock moved");
+    let e = got.expect_err("close() gave Ok with no upload end");
+    assert!(chunk_store::is_store_busy(&e), "{e}");
+    assert_eq!(at, start + LIMIT, "the busy error came at {at:?}");
+    r.gate.open();
+    for f in r.fillers_done() {
+        f.unwrap();
+    }
+    // The close flag is clear and the front is open: a put works, and a second
+    // close gives Ok.
+    let more = noise(50, OBJECT);
+    r.a.put(&more).unwrap();
+    r.a.close().unwrap();
+    let reader = ChunkStore::new(r.s.clone(), Options { read_only: true, ..Options::default() }).unwrap();
+    for d in r.filled.iter().chain(std::iter::once(&more)) {
+        assert_eq!(&reader.read(&storage_engine::object_id(d)).unwrap(), d);
+    }
+}
+
+/// Plan 71-18, the embedder case: a program puts, the put gives the busy
+/// error at the stall limit (no upload of the store ended), and the program
+/// then calls `close()`. The close ends with the busy error at once, with no
+/// move of the clock: the store made no progress since the give-up, so a
+/// second stall limit would only wait. Before, the flush of the close waited
+/// a whole second stall limit. After the holds end, the front is usable and
+/// a second close gives Ok.
+#[test]
+fn a_close_after_a_busy_put_with_no_progress_ends_at_once() {
+    let _dog = watchdog("a_close_after_a_busy_put_with_no_progress_ends_at_once", DOG);
+    let mut r = Fronts::case1();
+    r.fill_a();
+    let p = r.put_a(&noise(16, OBJECT));
+    let start = r.manual.now();
+    r.manual.advance(LIMIT - Duration::from_secs(1));
+    assert!(p.now().is_none(), "the put ended before the stall limit");
+    r.manual.advance(Duration::from_secs(1));
+    let (got, at) = p.wait().expect("the put did not end at the stall limit");
+    assert!(got.as_ref().is_err_and(|e| chunk_store::is_store_busy(e)), "the put gave {got:?}");
+    assert_eq!(at, start + LIMIT);
+    let c = r.call_a("close", |a| a.close());
+    let t = Instant::now();
+    let (got, at) = loop {
+        if let Some(got) = c.now() {
+            break got;
+        }
+        assert!(!r.spy.has_sliced(c.id), "close() after a busy put waits on the clock: it does not end at once");
+        // real time: event-wait: the bound of the result of the close on its own thread
+        assert!(t.elapsed() < EVENT, "close() gave no result");
+        std::thread::yield_now();
+    };
+    let e = got.expect_err("close() gave Ok with no upload end");
+    assert!(chunk_store::is_store_busy(&e), "{e}");
+    assert_eq!(at, start + LIMIT, "close() ended at {at:?}, not at once");
+    r.gate.open();
+    for f in r.fillers_done() {
+        f.unwrap();
+    }
+    r.a.close().unwrap();
+    let reader = ChunkStore::new(r.s.clone(), Options { read_only: true, ..Options::default() }).unwrap();
+    for d in &r.filled {
+        assert_eq!(&reader.read(&storage_engine::object_id(d)).unwrap(), d);
+    }
 }

@@ -1,0 +1,661 @@
+# HEAD 8987c6c306b770a79bb52d771e9d6d9629943e6b
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/src/cmd/mod.rs crates/slicefs-cli/src/cmd/mount.rs crates/slicefs-cli/src/cmd/refs.rs crates/slicefs-cli/tests/busy_exit_codes.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/crash_inproc/commit_retry.rs crates/slicefs-cli/tests/crash_inproc/fault.rs crates/slicefs-cli/tests/crash_inproc/hosts.rs crates/slicefs-cli/tests/crash_inproc/main.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/reply_after_locks.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-cli/tests/stress_harness.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/app.rs crates/slicefs/src/commit_timer.rs crates/slicefs/src/ctl.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/lib.rs crates/slicefs/src/mount.rs crates/slicefs/src/open.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/pool.rs crates/slicefs/src/request.rs crates/slicefs/src/retry.rs crates/slicefs/src/roots.rs crates/slicefs/src/store_host.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# task 1: the stub commit (end_result ignores the busy kind, stop_with_busy gives false, MountEnd.busy has no serde default and is never set, start_failure and joined_result drop the busy fact)
+# suite: -p slicefs --lib (the six named tests of the slicefs crate)
+   Compiling slicefs v2.9.2 (<home>/projects/slicefs-wt-71/crates/slicefs)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+warning: function `busy_error` is never used
+    --> crates/slicefs/src/ctl.rs:2083:15
+     |
+2083 | pub(crate) fn busy_error(text: String) -> Box<dyn Error + Send + Sync> {
+     |               ^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `slicefs` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 18s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 6 tests
+test mount::tests::the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error ... FAILED
+test ctl::tests::a_mount_end_record_carries_the_busy_fact ... FAILED
+test mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error ... FAILED
+01a2c0af-3935-7cf5-a54e-d423d05b3873
+01a2c0af-3935-76c0-8d43-1c5a290ef984
+test patient_wait_tests::a_mount_whose_final_commit_gives_up_busy_reports_it ... FAILED
+test patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy ... FAILED
+test mount::join_tests::a_joined_mount_whose_start_gives_up_busy_returns_a_typed_busy_error ... FAILED
+
+failures:
+
+---- mount::tests::the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error stdout ----
+
+thread 'mount::tests::the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error' (131251033) panicked at crates/slicefs/src/mount.rs:3058:9:
+the end of a busy give-up has no busy type: "the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- ctl::tests::a_mount_end_record_carries_the_busy_fact stdout ----
+
+thread 'ctl::tests::a_mount_end_record_carries_the_busy_fact' (131251030) panicked at crates/slicefs/src/ctl.rs:2642:9:
+a busy failure must give a busy record: MountEnd { schema: 1, error: Some("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed"), lines: [], busy: false }
+
+---- mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error stdout ----
+
+thread 'mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error' (131251031) panicked at crates/slicefs/src/mount.rs:7255:108:
+called `Result::unwrap()` on an `Err` value: "gggggggggggggggggggggggggggggggg is not a mount ID"
+
+thread 'mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error' (131251031) panicked at crates/slicefs/src/mount.rs:7260:78:
+called `Result::unwrap()` on an `Err` value: Custom { kind: InvalidInput, error: "not a mount ID" }
+
+---- patient_wait_tests::a_mount_whose_final_commit_gives_up_busy_reports_it stdout ----
+01a2c0af-3928-77e0-9485-d65a26f2fb0e base
+[07:23:58.673][FUSE] destroy: ENTRY
+[07:23:58.685][FUSE] final commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[07:23:58.716][FUSE] final commit: the chunk store stayed busy for 8.3 s (3 new tries); it gives up (Stalled) with the last error
+[07:23:58.716][FUSE] destroy: the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+[07:23:58.716][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[07:23:58.716][FUSE] destroy: pools: compress hits=30 misses=1 returns=31 dropped=0 held=1 decompress hits=17 misses=1 returns=18 dropped=0 held=1 buffers hits=44 misses=2 returns=46 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[07:23:58.716][FUSE] destroy: EXIT — commit_ok=false
+branch alexs-mac-pro.local was held by writer ae104147da3943815887bb583ddd2af7, a process of this kernel that ended (same boot, same journal lock); taking it at once
+a busy final commit at the stop: committed=false slot_waits=4 busy=false report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") } end=Err("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") replayed=["Replayed 3 request(s) from the write log of the branch alexs-mac-pro.local (0 skipped)."]
+
+thread 'patient_wait_tests::a_mount_whose_final_commit_gives_up_busy_reports_it' (131251034) panicked at crates/slicefs/src/patient_wait_tests.rs:5712:5:
+the stop must give the busy kind of a final unit that gave up on a busy store: StopReport { temp: None, final_commit_failed: true, failure: Some("the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") }
+
+---- patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy stdout ----
+01a2c0af-3928-73ac-b982-589e5309cbfe base
+[07:23:58.672][FUSE] destroy: ENTRY
+[07:23:58.683][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 2 s (the upload slots stay full)
+[07:23:58.683][FUSE] final commit: the chunk store is busy (a slow seal or sync); it waits and tries again while the store makes progress
+[07:23:58.695][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 2 s (the upload slots stay full)
+[07:23:58.707][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 2 s (the upload slots stay full)
+[07:23:58.718][FUSE] content store error: chunk store I/O: no pack upload of the store ended for 2 s (the upload slots stay full)
+[07:23:58.718][FUSE] final commit: the chunk store stayed busy for 8.3 s (3 new tries); it gives up (Stalled) with the last error
+[07:23:58.718][FUSE] destroy: could not store open file inode 3: errno 5; no final commit: the next mount replays the write log
+[07:23:58.718][FUSE] destroy: the store is busy: it made no progress for 7 s (no pack upload ended); the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires
+[07:23:58.718][FUSE] destroy: steps: save_steps=0 steps_per_s=0.00 freed_per_step=0 freed_bytes=0
+[07:23:58.718][FUSE] destroy: pools: compress hits=25 misses=2 returns=27 dropped=0 held=2 decompress hits=17 misses=1 returns=18 dropped=0 held=1 buffers hits=43 misses=2 returns=45 dropped=0 held=2 held_bytes=393216 slots hits=0 misses=0 kept=0 evicted=0 held=0 held_bytes=0 waits=0
+[07:23:58.718][FUSE] destroy: EXIT — commit_ok=false
+branch alexs-mac-pro.local was held by writer e6508f3d33d63ba81ce27c3aee7302a4, a process of this kernel that ended (same boot, same journal lock); taking it at once
+a busy finalize at the unmount with no progress: committed=false took=9s slot_waits=4 record_busy=true busy=false head_moved=false failure=Some("the store is busy: it made no progress for 7 s (no pack upload ended); the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires"); report=StopReport { temp: None, final_commit_failed: true, failure: Some("the store is busy: it made no progress for 7 s (no pack upload ended); the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") }; end=Err("the store is busy: it made no progress for 7 s (no pack upload ended); the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires"); lease=Some("WriterId(306140728012747399884196266644904018596)"); next mount: 65536 bytes, equal=true replayed=["Replayed 2 request(s) from the write log of the branch alexs-mac-pro.local (0 skipped)."]
+
+thread 'patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy' (131251035) panicked at crates/slicefs/src/patient_wait_tests.rs:5775:5:
+the stop must give the busy kind: StopReport { temp: None, final_commit_failed: true, failure: Some("the store is busy: it made no progress for 7 s (no pack upload ended); the store of open file inode 3 failed at the unmount (errno 5); the mount made no final commit; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires") }
+
+---- mount::join_tests::a_joined_mount_whose_start_gives_up_busy_returns_a_typed_busy_error stdout ----
+
+thread 'mount::join_tests::a_joined_mount_whose_start_gives_up_busy_returns_a_typed_busy_error' (131251032) panicked at crates/slicefs/src/mount.rs:7299:9:
+the error of a busy joined start has no busy type: SendError("write log replay failed: the store made no progress for 7 s; the write log stays as it was, and the next mount replays it again", false)
+
+
+failures:
+    ctl::tests::a_mount_end_record_carries_the_busy_fact
+    mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error
+    mount::join_tests::a_joined_mount_whose_start_gives_up_busy_returns_a_typed_busy_error
+    mount::tests::the_end_of_a_mount_whose_final_commit_gave_up_busy_is_a_typed_busy_error
+    patient_wait_tests::a_mount_whose_final_commit_gives_up_busy_reports_it
+    patient_wait_tests::a_mount_whose_open_file_meets_a_busy_store_at_the_unmount_reports_it_busy
+
+test result: FAILED. 0 passed; 6 failed; 0 ignored; 0 measured; 934 filtered out; finished in 0.23s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+# suite: -p slicefs-cli --lib exit_code_of_a_busy_mount_end_is_75
+   Compiling slicefs-cli v2.9.2 (<home>/projects/slicefs-wt-71/crates/slicefs-cli)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+   Compiling slicefs v2.9.2 (<home>/projects/slicefs-wt-71/crates/slicefs)
+warning: function `busy_error` is never used
+    --> crates/slicefs/src/ctl.rs:2083:15
+     |
+2083 | pub(crate) fn busy_error(text: String) -> Box<dyn Error + Send + Sync> {
+     |               ^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `slicefs` (lib) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 01s
+     Running unittests src/lib.rs (target/debug/deps/slicefs_cli-c6dfac4678a7beb1)
+
+running 1 test
+test cmd::mount::tests::exit_code_of_a_busy_mount_end_is_75 ... FAILED
+
+failures:
+
+---- cmd::mount::tests::exit_code_of_a_busy_mount_end_is_75 stdout ----
+
+thread 'cmd::mount::tests::exit_code_of_a_busy_mount_end_is_75' (131263396) panicked at crates/slicefs-cli/src/cmd/mount.rs:135:9:
+assertion `left == right` failed: the store is busy: it made no progress for 60 s (no pack upload ended); the final commit at the unmount failed; the next mount replays a write log that the mount left
+  left: 1
+ right: 75
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    cmd::mount::tests::exit_code_of_a_busy_mount_end_is_75
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 91 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+exit=101
+
+# task 1, rerun of one test after a rig fix (the first run above failed on a mount ID that is not hex, a wrong reason)
+# HEAD 8984cec298b2956a8dab20f7864706331ded0d87
+# suite: -p slicefs --lib a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error
+   Compiling slicefs v2.9.2 (<home>/projects/slicefs-wt-71/crates/slicefs)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+warning: function `busy_error` is never used
+    --> crates/slicefs/src/ctl.rs:2083:15
+     |
+2083 | pub(crate) fn busy_error(text: String) -> Box<dyn Error + Send + Sync> {
+     |               ^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `slicefs` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 05s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 1 test
+test mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error ... FAILED
+
+failures:
+
+---- mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error stdout ----
+
+thread 'mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error' (131311153) panicked at crates/slicefs/src/mount.rs:7325:13:
+assertion `left == right` failed: busy kind true: the error of the joined mount: "the store is busy: it made no progress for 7 s (no pack upload ended); the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left; the lease of the branch stays, as after a crash: the next mount on this machine with the same journal folder (--local-dir) takes the branch at once and replays the log; a mount with another journal folder waits until the lease expires"
+  left: false
+ right: true
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    mount::join_tests::a_joined_mount_whose_final_commit_gives_up_busy_returns_a_typed_busy_error
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 939 filtered out; finished in 0.21s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+
+# task 2
+# HEAD 9bfc4b85d1daa99e7057181e4e1bf9ae4b88acd2
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/src/cmd/mod.rs crates/slicefs-cli/src/cmd/mount.rs crates/slicefs-cli/src/cmd/offline.rs crates/slicefs-cli/src/cmd/refs.rs crates/slicefs-cli/tests/busy_exit_codes.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/crash_inproc/commit_retry.rs crates/slicefs-cli/tests/crash_inproc/fault.rs crates/slicefs-cli/tests/crash_inproc/hosts.rs crates/slicefs-cli/tests/crash_inproc/main.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/reply_after_locks.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-cli/tests/stress_harness.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/app.rs crates/slicefs/src/commit_timer.rs crates/slicefs/src/ctl.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/lib.rs crates/slicefs/src/mount.rs crates/slicefs/src/open.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/pool.rs crates/slicefs/src/rehash.rs crates/slicefs/src/request.rs crates/slicefs/src/retry.rs crates/slicefs/src/roots.rs crates/slicefs/src/store_host.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# state: the Task 1 commit e70fd325 + the Task 2 tests; step_failed of rehash.rs is a stub that drops the error of the step; the call sites of the commands are not changed yet
+# suite: -p slicefs-cli --lib (the Task 2 tests)
+   Compiling slicefs-cli v2.9.2 (<home>/projects/slicefs-wt-71/crates/slicefs-cli)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+   Compiling slicefs v2.9.2 (<home>/projects/slicefs-wt-71/crates/slicefs)
+warning: struct `StepFailed` is never constructed
+   --> crates/slicefs/src/rehash.rs:902:8
+    |
+902 | struct StepFailed {
+    |        ^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `slicefs` (lib) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 56.35s
+     Running unittests src/lib.rs (target/debug/deps/slicefs_cli-c6dfac4678a7beb1)
+
+running 3 tests
+test cmd::offline::tests::exit_code_of_a_busy_seed_close_is_75 ... ok
+test cmd::offline::tests::gc_exit_code_index_step_wins_over_busy ... FAILED
+test cmd::tests::every_fail_site_passes_exit_code ... FAILED
+
+failures:
+
+---- cmd::offline::tests::gc_exit_code_index_step_wins_over_busy stdout ----
+
+thread 'cmd::offline::tests::gc_exit_code_index_step_wins_over_busy' (131430079) panicked at crates/slicefs-cli/src/cmd/offline.rs:137:9:
+assertion `left == right` failed: a busy gc with no index-step failure
+  left: 1
+ right: 75
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- cmd::tests::every_fail_site_passes_exit_code stdout ----
+
+thread 'cmd::tests::every_fail_site_passes_exit_code' (131430080) panicked at crates/slicefs-cli/src/cmd/mod.rs:193:13:
+assertion `left == right` failed: offline.rs: a fail( call with a code that does not go through exit_code(
+  left: [["json", "\"seed\"", "&e", "1"], ["json", "\"import\"", "&format!(\"{}: {e}\", input.display())", "1"], ["json", "\"import\"", "&e", "1"], ["json", "\"rehash\"", "&e", "1"], ["json", "\"stats\"", "&e", "1"], ["json", "\"report\"", "&e", "1"]]
+ right: []
+
+
+failures:
+    cmd::offline::tests::gc_exit_code_index_step_wins_over_busy
+    cmd::tests::every_fail_site_passes_exit_code
+
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 92 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+exit=101
+# suite: -p slicefs --lib (the rehash tests of Task 2)
+    Blocking waiting for file lock on package cache
+   Compiling slicefs v2.9.2 (<home>/projects/slicefs-wt-71/crates/slicefs)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+warning: struct `StepFailed` is never constructed
+   --> crates/slicefs/src/rehash.rs:902:8
+    |
+902 | struct StepFailed {
+    |        ^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `slicefs` (lib test) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 12s
+     Running unittests src/lib.rs (target/debug/deps/slicefs-c30c70bf42df8a3b)
+
+running 2 tests
+test rehash::tests::a_busy_rehash_copy_keeps_the_busy_type ... FAILED
+test rehash::tests::a_busy_rehash_sync_keeps_the_busy_type ... FAILED
+
+failures:
+
+---- rehash::tests::a_busy_rehash_copy_keeps_the_busy_type stdout ----
+
+thread 'rehash::tests::a_busy_rehash_copy_keeps_the_busy_type' (131462306) panicked at crates/slicefs/src/rehash.rs:1228:9:
+a busy put of the copy must keep its busy type: rehash stopped before the switch: cannot write a new object: chunk store I/O: no pack upload of the store ended for 60 s (the upload slots stay full). The copy in /stores/copy is not done and is refused at open; run the same slicefs rehash command again to finish it.
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- rehash::tests::a_busy_rehash_sync_keeps_the_busy_type stdout ----
+
+thread 'rehash::tests::a_busy_rehash_sync_keeps_the_busy_type' (131462307) panicked at crates/slicefs/src/rehash.rs:1211:9:
+a busy sync must keep its busy type: rehash stopped before the switch: chunk store I/O: no pack upload of the store ended for 60 s (the upload slots stay full). The copy in /stores/copy is not done and is refused at open; run the same slicefs rehash command again to finish it.
+
+
+failures:
+    rehash::tests::a_busy_rehash_copy_keeps_the_busy_type
+    rehash::tests::a_busy_rehash_sync_keeps_the_busy_type
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 940 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p slicefs --lib`
+exit=101
+
+# task 3
+# HEAD 86b011064e7cbea079df37ff8ce0587d1c253198
+# changed vs base: crates/chunk-store/src/engine.rs crates/chunk-store/src/lib.rs crates/chunk-store/tests/upload_slots.rs crates/metadata/src/busy_map_tests.rs crates/metadata/src/closure.rs crates/metadata/src/lib.rs crates/metadata/src/pmap.rs crates/metadata/src/rehash/mod.rs crates/metadata/src/store.rs crates/metadata/src/store_io.rs crates/metadata/src/xattr.rs crates/slicefs-cli/src/cli.rs crates/slicefs-cli/src/cmd/mod.rs crates/slicefs-cli/src/cmd/mount.rs crates/slicefs-cli/src/cmd/offline.rs crates/slicefs-cli/src/cmd/refs.rs crates/slicefs-cli/src/cmd/store.rs crates/slicefs-cli/tests/busy_exit_codes.rs crates/slicefs-cli/tests/coverage_boost_tests.rs crates/slicefs-cli/tests/crash_inproc/commit_retry.rs crates/slicefs-cli/tests/crash_inproc/fault.rs crates/slicefs-cli/tests/crash_inproc/hosts.rs crates/slicefs-cli/tests/crash_inproc/main.rs crates/slicefs-cli/tests/follow_tests.rs crates/slicefs-cli/tests/reply_after_locks.rs crates/slicefs-cli/tests/store_busy_tests.rs crates/slicefs-cli/tests/stress_harness.rs crates/slicefs-traits/src/metadata.rs crates/slicefs/src/app.rs crates/slicefs/src/commit_timer.rs crates/slicefs/src/ctl.rs crates/slicefs/src/filesystem.rs crates/slicefs/src/fuse_callbacks.rs crates/slicefs/src/handlers.rs crates/slicefs/src/lib.rs crates/slicefs/src/mount.rs crates/slicefs/src/open.rs crates/slicefs/src/oplog.rs crates/slicefs/src/patient_wait_tests.rs crates/slicefs/src/pool.rs crates/slicefs/src/rehash.rs crates/slicefs/src/request.rs crates/slicefs/src/retry.rs crates/slicefs/src/roots.rs crates/slicefs/src/store_host.rs crates/storage-engine/src/store.rs crates/storage-engine/src/writer.rs crates/storage-engine/tests/upload_slots.rs 
+# state: the Task 2 commits + the help tests; the help text has no line for 75
+# suite: -p slicefs-cli --lib gc_help_lists_each_exit_status busy_exit_help_is_on_each_command_that_can_be_busy
+   Compiling slicefs-cli v2.9.2 (<home>/projects/slicefs-wt-71/crates/slicefs-cli)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.47s
+     Running unittests src/lib.rs (target/debug/deps/slicefs_cli-c6dfac4678a7beb1)
+
+running 2 tests
+test cli::tests::gc_help_lists_each_exit_status ... FAILED
+test cli::tests::busy_exit_help_is_on_each_command_that_can_be_busy ... FAILED
+
+failures:
+
+---- cli::tests::gc_help_lists_each_exit_status stdout ----
+
+thread 'cli::tests::gc_help_lists_each_exit_status' (131595523) panicked at crates/slicefs-cli/src/cli.rs:1605:13:
+no "\n  75   the store is busy" in:
+Run the ref expiry pass and the engine collector on a SliceFS block store.
+
+Free the space of deleted data with the engine collector.
+
+First the expiry pass: each pin and each temporary branch whose end time has passed is deleted by name. Then collector rounds: the packs that no ref and no lease reaches are deleted, the live part of a pack that is one fifth dead is copied, and small packs are put together. The command takes no lock: it is safe beside mounts of this and of other machines. Two readers of this machine stop it: a mount of a store that this release can only read, and a running `slicefs rehash` of the store. Another collector that runs makes a round skipped, with a note; that is no error.
+
+Usage: gc [OPTIONS] <STORE>
+
+Arguments:
+  <STORE>
+          Path to the SliceFS block store directory
+
+Options:
+      --grace <SECS>
+          Seconds between the choice of a pack and its delete. A reader with no hold can go on that long after its ref was deleted
+          
+          [default: 0]
+
+      --name-grace <SECS>
+          Seconds that the name of a deleted tag or branch stays taken, on the clock of this process (default 24 h)
+          
+          [default: 86400]
+
+      --for <SECS>
+          Go on with rounds for so many seconds after a round has found nothing to do
+          
+          [default: 0]
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+Exit status:
+  0    gc worked, and the store-index step did not fail
+  1    gc was refused or failed; or a pack does not read, or a live
+       object has no pack (run slicefs scrub). The code is 1 also
+       when the store-index step failed
+  2    the command line is wrong
+  3    the store-index step failed in a round; gc still deleted the
+       packs that it chose, and the next gc tries the index step again
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- cli::tests::busy_exit_help_is_on_each_command_that_can_be_busy stdout ----
+
+thread 'cli::tests::busy_exit_help_is_on_each_command_that_can_be_busy' (131595522) panicked at crates/slicefs-cli/src/cli.rs:1623:17:
+slicefs mount: no "Exit status:" in:
+Mount a SliceFS store at the given mountpoint.
+
+The first mount of a store on this machine becomes the store process of the store. A later mount of the same store sends a request to the store process. The store process then serves the new mount too. The later `slicefs mount` stays in the foreground until its own mount ends. The store process ends after the last mount of the store ends.
+
+Each mount has its own root (`--branch`, `--root`, `--commit` or `--temp`), its own mount point, and its own values of `--read-only`, `--follow-interval`, `--tar`, `--force-takeover`, `--hash` and `--chunk-profile`. The options that set how the store process runs are options of the whole store (for example `--local-dir`, `--workers`, `--commit-interval`, `--gc-interval`, `--compression`, `--stall-limit` and `--dirty-limit`). The first mount sets them. A later mount can give an option of the whole store as a flag, as an environment variable or as a key of the configuration file. If that value is not the value of the store process, the mount is refused. The message names the option and the two values. An option that the later mount does not give takes the value of the store process.
+
+A branch has one writable mount. When no store process of the store runs on this machine, a `--read-only` mount runs alone in its own process.
+
+SIGTERM, SIGINT or SIGHUP to the store process requests a clean unmount of every mount of the store on this machine. Each mount has 5 s to unmount before SliceFS attempts forced teardown and a final commit. A busy macOS FSKit mount may remain mounted after exit (issue #786). Programs using a stopped mount get I/O errors. The key `mount.unmount_limit` or the variable `SLICEFS_MOUNT_UNMOUNT_LIMIT` sets the wait, not the final commit deadline. A second signal stops the process immediately. The mounts that still run get no final commit. Recorded writes replay at the next mount. A signal to a later `slicefs mount` ends only the mount of that command.
+
+Usage: mount [OPTIONS] --store <STORE> <MOUNTPOINT>
+
+Arguments:
+  <MOUNTPOINT>
+          Directory to mount the filesystem at
+
+Options:
+      --store <STORE>
+          Path to the SliceFS block store directory
+
+      --noatime
+          Do not update access times (recommended for dedup workloads). On by default, and this flag cannot set it off: use the key `mount.noatime = false` or `SLICEFS_MOUNT_NOATIME=false`
+
+      --cache-size <CACHE_SIZE>
+          Accepted for compatibility; it has no effect now (there is no read cache)
+          
+          [default: 0]
+
+      --allow-other
+          Allow other users to access the mount (passes allow_other to FUSE)
+
+      --wal-strategy <STRATEGY>
+          WAL durability strategy: per-op, periodic, flush-on-fsync, or no-wal.
+          
+          - per-op (default): each completed request is written to the log file at once, so it survives a crash of the daemon; fsync, fsyncdir or a commit makes it survive a power loss (POSIX rules) - flush-on-fsync: keep up to 4 MiB of records in RAM; write them to the log at fsync, at a commit, or when they pass 4 MiB - periodic: as flush-on-fsync, and also sync the log every 5 s - no-wal: no request log; commits and ref changes are still written and synced, requests since the last commit are lost on a crash
+          
+          After a crash with no fsync, flush-on-fsync and periodic can lose up to the last 4 MiB of records, and a file can come back shorter: a correct first part of the data that was written.
+
+      --backend <BACKEND>
+          FUSE-T backend (macOS): fskit, the default and only backend. Needs the FUSE-T extension enabled in System Settings
+
+      --force
+          Accepted for compatibility; currently has no effect (no backend is blocked)
+
+      --commit-interval <SECS>
+          Commit metadata every SECS seconds while mounted, when something changed (0 = only at unmount). A commit also syncs the write log. With per-op (the default), a crash of the daemon loses no completed request; a power loss can lose the changes of about the last SECS seconds that no fsync synced. With no-wal, a crash of the daemon can also lose that much
+          
+          [default: 30]
+
+      --gc-interval <SECS>
+          Run the engine collector in a thread of the mount every SECS seconds (0: off). A round does what `slicefs gc` does. When another collector runs, the round is skipped with a note. Only a mount that writes runs the collector. A store process with several mounts runs one collector thread for all of them. The first mount sets the interval
+          
+          [default: 0]
+
+      --compression <SPEC>
+          Compression of new file data in this mount: `zstd`, `zstd:LEVEL` (1-22) or `none`. Data already stored keeps its form, so this can change at each mount. The engine has no "no compression": `none` gives the default zstd level
+          
+          [default: zstd:3]
+
+      --hash <NAME>
+          Refuse the mount when the store has another hash (`blake3-256` or `sha256`). Default: the hash that the store records. The hash of a store is fixed when the store is made; `slicefs rehash` copies a store to another hash
+
+      --chunk-profile <MIN/AVG/MAX>
+          Refuse the mount when the store has another chunk profile (MIN/AVG/MAX in KiB, MAX at most 16384, for example 16/64/256). Default: the profile that the store records. A mount does not make a store, so it never sets the profile: `slicefs store create` does.
+          
+          Each chunk of 1 MiB (1024 KiB) or more goes into its own object. A profile with a MIN of 1024 or more gives one object for each chunk. A profile with an AVG or MAX of 1024 or more gives one object for some chunks.
+
+      --dirty-budget <SIZE>
+          Most dirty file data (data that is not stored yet) of all open files together. This is memory that the daemon may use. SIZE is bytes, or a number with K, M or G (1024-based). Default 64M, at least 4M, no upper bound. A writer over it waits up to 200 ms for the background flusher, then stores part of its own file. Below 64M, a file that is written from start to end with out-of-order writes (a stream) can become a file changed in place (an overlay) when the total reaches the budget
+          
+          [default: 64M]
+
+      --dirty-limit <SIZE>
+          Most dirty file data of one file that is changed in place (an overlay). SIZE is bytes, or a number with K, M or G (1024-based). Default 32M, or --dirty-budget if that is less. At least 4M, not above --dirty-budget. A file that is written from start to end (a stream) can also hold out-of-order writes up to a fixed 64 MiB window, whatever this limit is
+
+      --dirty-idle <SECS>
+          Store the dirty data of a file after SECS seconds with no write to it (default 5, at least 1)
+          
+          [default: 5]
+
+      --dirty-expire <SECS>
+          Store dirty data that is SECS seconds old (default 30, at least 1). A file that is written with no pause of 300 ms or more is kept under its limit by its own writer instead
+          
+          [default: 30]
+
+      --meta-cache-size <SIZE>
+          Byte cap of the metadata node cache (the decoded nodes of the metadata trees). This is memory that the daemon may use, beside --dirty-budget. SIZE is bytes, or a number with K, M or G (1024-based). Default 64M. A small cap makes metadata reads slower; it does not change any result
+          
+          [default: 64M]
+
+      --workers <N>
+          Request worker threads. Default: half the CPUs, at least 1 and at most 8 on Linux, at most 4 on macOS. With 1, each request runs on the FUSE reader thread. At least 1; an explicit value above 8 is allowed
+
+      --stall-limit <SECONDS>
+          The stall limit of the store process, in whole seconds. The range is 1 to 66. The default is 60. When the store makes no progress for this time, a wait for the store ends with an error (EIO). One pack upload that ends is one step of progress. Each step starts the time again. A pack that needs more time than the limit to upload looks like no progress. A stop signal or the unmount ends the wait within one second. The maximum is 66 because the pool watchdog (the check that stops the daemon when the workers do not move) needs `SUBMIT_WAIT > 3 x stall_limit`. `SUBMIT_WAIT` is 200 s. This is an option of the whole store. A later mount with a different value is refused. The key `mount.stall_limit` or the variable `SLICEFS_MOUNT_STALL_LIMIT` also sets it
+
+      --root <REF>
+          The ref to mount: a branch mounts writable, a tag or a pin read-only (a write gives "Read-only file system"). A tag mount holds its commit, so the collector keeps it while the mount runs, also when the tag is deleted. A temporary branch is not mounted this way: keep it first with `slicefs root keep`
+
+      --commit <HASH>
+          Mount the commit HASH (66 hex digits) through a new temporary branch. Needs --temp
+
+      --temp
+          With --commit: make a temporary branch at the commit and mount it writable. A clean unmount removes the temporary branch and prints its final commit
+
+      --force-takeover
+          Take the branch at once, with no wait, from the writer that has its lease. Use it when you know that writer is dead (a mount that was killed, on a host that is lost). That writer loses the data that no commit has; its next commit fails. Without this option, a mount of a branch that another writer holds waits for that writer to renew its lease, and prints how long it waits
+
+      --read-only
+          Mount the branch (--branch NAME, else the branch of this host) read-only, through a reader that holds its newest commit. The mount takes no writer lease and writes no data (only the hold records of its reader), so the writer of the branch (for example on another machine) runs on. The mount shows new commits of the branch (see --follow-interval); a file that is open keeps its commit
+
+      --follow-interval <SECS>
+          With --read-only: look at the head of the branch every SECS seconds and show a new commit when there is one (default 10; 0 = show only the commit that the mount opened). One look reads one small record. A file that is open keeps reading the commit that it was opened on; the newest commit shows for new opens and new lookups, within SECS seconds and the attribute cache time of one second
+
+      --tar
+          With --root TAG (or a pin): show one read-only file, NAME.tar, whose bytes are the stored tar view of the commit (the tag name, else the ID of the ref, with .tar). The bytes are the same as `slicefs root tar`. Reads come from the chunks of the view, and the kernel keeps what it read. A commit with no stored view is refused: make one with `slicefs seed --tar-view` or `slicefs import --tar-view`. A branch is refused
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+
+
+failures:
+    cli::tests::busy_exit_help_is_on_each_command_that_can_be_busy
+    cli::tests::gc_help_lists_each_exit_status
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 94 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p slicefs-cli --lib`
+exit=101
