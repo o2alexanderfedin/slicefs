@@ -271,13 +271,24 @@ impl StoreIo {
     /// (a mount opens its branch through `slicefs_cli::content`, with the node
     /// id of the header as the store id), so it uses a fixed store id.
     pub fn open_on(root: impl Into<PathBuf>, branch: &str) -> io::Result<(Self, Arc<storage_engine::BranchLog>)> {
+        Self::open_on_with(root, branch, storage::FileSync::Full)
+    }
+
+    /// [`StoreIo::open_on`] with the sync `sync` of the store folder and of
+    /// the journal. `FileSync::Skip` is only for a test whose store is in a
+    /// temporary folder: then the real time of the test does not follow the
+    /// sync time of the disk (#907). Every other opener of the same folder in
+    /// the process must use the same sync (`dir_store_with`): a handle of
+    /// another sync replaces the shared handle of the folder.
+    pub fn open_on_with(root: impl Into<PathBuf>, branch: &str, sync: storage::FileSync) -> io::Result<(Self, Arc<storage_engine::BranchLog>)> {
         let root = root.into();
         let opts = crate::refs::options();
-        let store = ChunkStore::prepare(chunk_store::engine::dir_store(&root).map_err(io::Error::other)?, &opts).map_err(io::Error::other)?;
+        let store = ChunkStore::prepare(chunk_store::engine::dir_store_with(&root, sync).map_err(io::Error::other)?, &opts).map_err(io::Error::other)?;
         // A fixed id of the store: this helper has no header. A lease of a dead
         // writer on this journal folder is then taken at once (liveness proof, row 1).
         let take = storage_engine::OpenOptions { store_id: Some(*b"slicefs-test-sto"), ..storage_engine::OpenOptions::default() };
-        let (writer, log) = storage_engine::BranchLog::open_with(&store, branch, &storage_engine::DirHome::new(&root.join("local")), &take)
+        let home = storage_engine::DirHome::new(&root.join("local")).with_sync(sync);
+        let (writer, log) = storage_engine::BranchLog::open_with(&store, branch, &home, &take)
             .map_err(|e| io::Error::other(chunk_store::engine::map_err(e)))?;
         let cs = ChunkStore::on_branch(store, writer, opts).map_err(io::Error::other)?;
         Ok((Self::new(root, Arc::new(cs)), Arc::new(log)))
@@ -445,5 +456,32 @@ mod tests {
         assert_eq!((io.unsynced_count(), io.sync_count()), (0, 1));
         io.sync_written().unwrap();
         assert_eq!(io.sync_count(), 1);
+    }
+
+    /// An open of a `StoreIo` with its journal in a folder.
+    type Open = dyn Fn(&Path) -> io::Result<(StoreIo, Arc<storage_engine::BranchLog>)>;
+
+    /// The disk syncs on this thread of an open with `open`, a put, a sync
+    /// of the written nodes and a close, in a new folder.
+    fn syncs_of(open: &Open) -> u64 {
+        let dir = TempDir::new().unwrap();
+        let before = storage::syncs_on_this_thread();
+        let (mut io, log) = open(dir.path()).unwrap();
+        io.put_node(b"x");
+        io.sync_written().unwrap();
+        let cs = Arc::clone(io.store());
+        drop((io, log));
+        cs.close().unwrap();
+        storage::syncs_on_this_thread() - before
+    }
+
+    /// #907: `open_on_with` with `FileSync::Skip` makes no disk sync, in the
+    /// store folder and in the journal, so a test on it does not wait for the
+    /// disk. `open_on` keeps the full sync.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+    fn open_on_with_skip_makes_no_disk_sync() {
+        assert_eq!(syncs_of(&|d| StoreIo::open_on_with(d, "main", storage::FileSync::Skip)), 0);
+        assert!(syncs_of(&|d| StoreIo::open_on(d, "main")) > 0, "open_on makes the store durable");
     }
 }
