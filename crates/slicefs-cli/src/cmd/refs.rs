@@ -10,10 +10,11 @@ use slicefs::App;
 use crate::cli::{Cmd, PinCmd, RootCmd};
 use crate::{pins, roots};
 
-use super::fail;
+use super::{exit_code, fail};
 
 /// Runs `root` or `pin`. A closed stdout (`| head -1`) is no error: the
-/// reader wants no more output (exit 0, no message).
+/// reader wants no more output (exit 0, no message). A give-up on a busy
+/// store exits 75 ([`super::EX_TEMPFAIL`]); every other error exits 1.
 pub fn run(app: &App, command: Cmd, json: bool) {
     let (name, result) = match command {
         Cmd::Root { cmd } => ("root", root(app, cmd, json)),
@@ -24,7 +25,7 @@ pub fn run(app: &App, command: Cmd, json: bool) {
         if roots::is_broken_pipe(&*e) {
             std::process::exit(0);
         }
-        fail(json, name, &e, 1);
+        fail(json, name, &e, exit_code(&*e, 1));
     }
 }
 

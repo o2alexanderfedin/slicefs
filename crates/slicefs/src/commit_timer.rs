@@ -20,6 +20,17 @@
 //! request thread of the mount holds that lock from the read of a target of
 //! the mounted ref to the write of a ref at that target, so no commit of the
 //! timer moves the head between the two (review WR-02 of Phase 35).
+//!
+//! On a busy store (Phase 71, REL-03): a commit gives `MetaError::Busy` when
+//! its pre-gate sync or a later store wait ends busy. The timer has no retry
+//! (its interval is its retry). `root commit` on a mount runs on the
+//! blocking busy retry ([`commit_retrying`], D-14): a busy try is followed by
+//! a new whole commit after a pause with no gate held, while the store makes
+//! progress. Its cut hands back at once when the upload slots are full
+//! (D-15), so requests do not wait behind a slot wait of the cut. After a
+//! busy cut, the retry keeps the next free upload slot for its next cut
+//! (`storage_engine::SlotReservation`, plan 71-16): writers that fill the
+//! slots again cannot keep the cut busy while the store makes progress.
 
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
@@ -29,6 +40,7 @@ use chunk_store::sync::raw::RwLock;
 use chunk_store::sync::MutexGuard;
 
 use crate::filesystem::{Pause, SliceFsFilesystem};
+use crate::handlers::{retry_busy_with, GiveUp, Retried, RetryOpts};
 use crate::stop::StopSignal;
 use metadata::store::CommitOutcome;
 use slicefs_traits::metadata::MetaError;
@@ -62,7 +74,7 @@ pub struct CommitTimes {
 /// can take the gate before the woken writer runs (issue #332).
 pub fn timed_commit(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<Option<CommitTimes>, MetaError> {
     let head = fs.hold_head();
-    Ok(commit(fs, gate, None, &head)?.map(|(t, _)| t))
+    Ok(commit(fs, gate, None, &head, None, None)?.map(|(t, _)| t))
 }
 
 /// The commit of `root commit` on a mounted store (ROOT-06): the commit of
@@ -80,28 +92,128 @@ pub fn commit_now(
     message: Option<String>,
     head: &MutexGuard<'_, ()>,
 ) -> Result<Option<CommitOutcome>, MetaError> {
-    Ok(commit(fs, gate, message, head)?.map(|(_, o)| o))
+    Ok(commit(fs, gate, message, head, None, None)?.map(|(_, o)| o))
+}
+
+/// [`commit_now`] on the blocking busy retry (D-14, REL-03): `root commit`
+/// on a mount. Each try is one whole commit: the pre-gate sync, the cut
+/// under the exclusive gate, and the finish. A try that ends with
+/// `MetaError::Busy` (also after a made cut: the dropped `PreparedCommit`
+/// gives its trees back to the next commit) is followed by a new whole
+/// commit, after a pause on the clock of the mount with no gate held. The
+/// retry goes on while the store makes progress
+/// ([`crate::handlers::retry_busy_with`]); `opts` gives its options, and
+/// busy is always the type of the result (`busy_by_result`), not the busy
+/// mark of the thread. `hand_back` is the hand-back of the cut of each try
+/// (D-15). The retry has one slot reservation
+/// (`storage_engine::SlotReservation`, plan 71-16, review WR-01): a cut that
+/// hands back registers it, so the next upload slot that frees stays free
+/// for the next try, and writers that fill the slots again before each cut
+/// cannot keep the commit busy while the store makes progress. A made cut
+/// releases it, and the drop at the return ends it on every path (success,
+/// give-up, stop, error). A give-up gives the error of [`retried_result`].
+/// The caller holds the head lock `head`; `opts.allow_ranks` must allow it in
+/// a pause.
+pub fn commit_retrying(
+    fs: &SliceFsFilesystem,
+    gate: &RwLock<()>,
+    message: Option<String>,
+    head: &MutexGuard<'_, ()>,
+    hand_back: Option<Duration>,
+    opts: RetryOpts,
+) -> Result<Option<CommitOutcome>, MetaError> {
+    let reserve = storage_engine::SlotReservation::new();
+    retried_unit(fs, "commit", opts, || commit(fs, gate, message.clone(), head, hand_back, Some(&reserve)).map(|o| o.map(|(_, o)| o)))
+}
+
+/// One commit unit on the blocking busy retry (D-14): `unit` makes one try,
+/// a whole commit. The commit after replay (`mount::recover_pending`) has
+/// no gate and no cut of a file system (the recovery file system has no
+/// requests), so its unit is the metadata commit alone; [`commit_retrying`]
+/// gives a whole commit of the mount. A failed try drops its prepared
+/// commit, so the next try is a new whole commit. Busy is the type of the
+/// result, `MetaError::Busy` (`busy_by_result`; the other options are
+/// `opts`). A give-up gives the error of [`retried_result`].
+pub(crate) fn retried_unit<T>(fs: &SliceFsFilesystem, what: &str, opts: RetryOpts, unit: impl FnMut() -> Result<T, MetaError>) -> Result<T, MetaError> {
+    let opts = RetryOpts { busy_by_result: true, ..opts };
+    retried_result(fs, what, retry_busy_with(fs, what, opts, unit, is_busy))
+}
+
+/// True for a result that is the typed busy error (`MetaError::Busy`).
+pub(crate) fn is_busy<T>(r: &Result<T, MetaError>) -> bool {
+    matches!(r, Err(MetaError::Busy { .. }))
+}
+
+/// The result of a retried commit unit (`what`, for the text). `Done` gives
+/// its result. A give-up at the stall gives `MetaError::Busy` with the stall
+/// limit of the retry (D-18: the text names the limit, also when the last
+/// try ended at a hand-back, which has no limit) and the store error of the
+/// last try as its source. A stop or a shut down is not busy (owner answer
+/// Q2): an I/O error of kind `Interrupted` whose text says why. A deadline
+/// does not come (a commit runs in no request scope); it would be a busy
+/// give-up too.
+pub(crate) fn retried_result<T>(fs: &SliceFsFilesystem, what: &str, r: Retried<Result<T, MetaError>>) -> Result<T, MetaError> {
+    let (last, why) = match r {
+        Retried::Done(r) => return r,
+        Retried::GaveUp { last, why, .. } => (last, why),
+    };
+    let stopped = |why: &str| MetaError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, format!("the {what} was not made: {why}")));
+    match why {
+        GiveUp::Stalled | GiveUp::Deadline => Err(MetaError::busy(Some(fs.stall_limit()), busy_source(last))),
+        GiveUp::Stopped => Err(stopped("a stop signal came while the store was busy")),
+        GiveUp::ShutDown => Err(stopped("the file system shut down while the store was busy")),
+    }
+}
+
+/// The store error of a busy result, if it has one.
+fn busy_source<T>(last: Result<T, MetaError>) -> Option<std::io::Error> {
+    match last {
+        Err(MetaError::Busy { source, .. }) => source,
+        _ => None,
+    }
 }
 
 /// `timed_commit` with `message`: `Ok(None)` and no commit when the file
 /// system is shut down, checked before the sync and with the exclusive gate
 /// held (see `timed_commit`). Every commit of this module comes here, so no
 /// commit runs after the final commit. `_head` is the head lock, which the
-/// caller holds.
+/// caller holds. `hand_back` is the hand-back scope of the cut (D-15; `None`:
+/// no scope, the cut waits for a slot by the stall rule, Phase 70).
+/// `reserve` is the slot reservation of a retry ([`commit_retrying`]): the
+/// pre-gate sync and the cut run in its owner scope (the pause hook between
+/// them does not), and a made cut releases it.
 fn commit(
     fs: &SliceFsFilesystem,
     gate: &RwLock<()>,
     message: Option<String>,
     _head: &MutexGuard<'_, ()>,
+    hand_back: Option<Duration>,
+    reserve: Option<&storage_engine::SlotReservation>,
 ) -> Result<Option<(CommitTimes, CommitOutcome)>, MetaError> {
     if fs.is_shut_down() {
         return Ok(None);
     }
+    // A busy mark of an earlier call must not make an error of this commit
+    // busy (research P6).
+    chunk_store::clear_store_busy();
     // Sync the objects so far before the gate: writes go on while
     // it runs, and the sync inside the commit (pre_root_sync) then
-    // has only the bytes written since (#108). An error here is
-    // seen again by that sync, which fails the commit.
-    let _ = fs.content().sync();
+    // has only the bytes written since (#108). A busy sync (no upload of
+    // the store ended for the stall limit) ends the commit here, before
+    // the gate, with `MetaError::Busy` (research P4): with the slots full,
+    // the cut would meet the same busy store under the gate. Another error
+    // is seen again by that sync, which fails the commit. The owner of a
+    // reservation may use its kept slot here: with one slot, a sync that
+    // could not would wait for its own reservation.
+    let synced = {
+        let _own = reserve.map(storage_engine::SlotReservation::enter);
+        fs.content().sync()
+    };
+    if let Err(e) = synced
+        && chunk_store::is_store_busy(&e)
+    {
+        return Err(metadata::store_io::busy_or(e, |e| MetaError::Io(std::io::Error::other(e))));
+    }
     fs.pause(Pause::CommitGateWait);
     // The times of the log line are on the clock of the mount.
     let clock = fs.clock();
@@ -118,11 +230,25 @@ fn commit(
     }
     let gate_wait = clock.now().saturating_sub(w);
     let t = clock.now();
-    // Only the generation switch runs under the gate (#108).
-    let cut = fs.commit_cut_begin_with(message);
+    // Only the generation switch runs under the gate (#108). With a
+    // hand-back (D-15, a commit that retries), a put of the cut that finds
+    // the upload slots full ends busy after the hand-back, so the retry
+    // waits outside the gate. Only the cut is in the scope: the finish
+    // after the gate waits by the stall rule. A cut that hands back
+    // registers the reservation of a retry (plan 71-16); a made cut releases
+    // it, so the finish keeps no slot from the writers.
+    let cut = {
+        let _hand_back = hand_back.map(|d| storage_engine::HandBack::enter(Some(d)));
+        let _own = reserve.map(storage_engine::SlotReservation::enter);
+        fs.commit_cut_begin_with(message)
+    };
     drop(all);
     let hold = clock.now().saturating_sub(t);
+    fs.note_gate_hold(hold);
     let cut = cut?;
+    if let Some(r) = reserve {
+        r.release();
+    }
     fs.pause(Pause::CommitGateReleased);
     let outcome = fs.commit_cut_finish_outcome(cut)?;
     Ok(Some((CommitTimes { gate_wait, hold, total: clock.now().saturating_sub(w) }, outcome)))
@@ -429,5 +555,40 @@ mod tests {
         assert_ne!(fs.meta().current_root(), before, "the commit moved the root");
         fs.test_release(ino, fh).unwrap();
         assert_eq!(fs.test_read(ino, 0, 16).unwrap(), b"during", "the write during the commit is kept");
+    }
+
+    /// D-18 and owner answer Q2: the result of a retried commit unit. `Done`
+    /// passes. A give-up at the stall is `MetaError::Busy` that names the
+    /// stall limit of the retry, also when the last try ended at a hand-back
+    /// (a busy error with no limit), and keeps the store error of the last
+    /// try. A stop and a shut down are not busy: `Interrupted`, with a text
+    /// that says why.
+    #[test]
+    fn a_retried_commit_gives_busy_with_the_stall_limit_and_a_stop_is_not_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = fs_on_disk(dir.path());
+        let limit = Duration::from_secs(7);
+        fs.test_set_stall_limit(limit);
+        let busy = || Err::<u32, _>(MetaError::busy(None, Some(std::io::Error::other("the hand-back of the cut"))));
+        let gave_up = |why| Retried::GaveUp { last: busy(), why, waited: limit };
+        assert!(matches!(retried_result(&fs, "commit", Retried::Done(Ok(7))), Ok(7)), "Done passes");
+        for why in [GiveUp::Stalled, GiveUp::Deadline] {
+            match retried_result(&fs, "commit", gave_up(why)) {
+                Err(MetaError::Busy { stall, source, .. }) => {
+                    assert_eq!(stall, Some(limit), "{why:?}: the busy error names the stall limit of the retry");
+                    assert_eq!(source.map(|e| e.to_string()), Some("the hand-back of the cut".to_string()), "{why:?}: the store error of the last try");
+                }
+                other => panic!("{why:?}: not MetaError::Busy: {other:?}"),
+            }
+        }
+        for (why, text) in [(GiveUp::Stopped, "a stop signal"), (GiveUp::ShutDown, "shut down")] {
+            match retried_result(&fs, "commit", gave_up(why)) {
+                Err(MetaError::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "{why:?}");
+                    assert!(e.to_string().contains(text) && e.to_string().contains("the commit was not made"), "{why:?}: {e}");
+                }
+                other => panic!("{why:?}: a stop is not busy: {other:?}"),
+            }
+        }
     }
 }

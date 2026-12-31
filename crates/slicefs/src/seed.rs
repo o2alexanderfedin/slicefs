@@ -82,7 +82,14 @@ pub struct SeedHooks {
     pub walk_full: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Called when the walk thread or a worker ends.
     pub thread_end: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Called with the front of the new root of a seed or an import after it
+    /// opens, before the first put of the build (a test makes that store
+    /// busy: plan 71-15).
+    pub on_store: Option<StoreHook>,
 }
+
+/// The type of [`SeedHooks::on_store`].
+pub type StoreHook = Arc<dyn Fn(&Arc<chunk_store::ChunkStore>) + Send + Sync>;
 
 impl std::fmt::Debug for SeedHooks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -92,6 +99,7 @@ impl std::fmt::Debug for SeedHooks {
             .field("before_open", &self.before_open.is_some())
             .field("walk_full", &self.walk_full.is_some())
             .field("thread_end", &self.thread_end.is_some())
+            .field("on_store", &self.on_store.is_some())
             .finish()
     }
 }
@@ -252,9 +260,18 @@ struct Seed<'a> {
 /// The end of each seed: the renew thread stops, then the front gives its
 /// lease back, also after an error. A lost lease ends the seed with
 /// [`crate::lease::seed_lost_text`]: the seed has published nothing.
+///
+/// After an error of the build there is no `close`: a failed seed or import
+/// publishes nothing, so a flush of its objects has no use, and on a busy
+/// store it waits one more stall limit (Plan 71-17: the build gave up at the
+/// stall, and the close waited a second one). The drop of the front then
+/// gives the lease back, with no flush.
 fn finish<T>(cs: &Content, renew: Option<RenewThread>, target: &str, made: SeedResult<T>) -> SeedResult<T> {
     drop(renew);
-    let closed = cs.close();
+    let closed = match made.is_ok() {
+        true => cs.close(),
+        false => Ok(()),
+    };
     if cs.is_failed() {
         return Err(crate::lease::seed_lost_text(target).into());
     }
@@ -313,6 +330,9 @@ pub(crate) fn new_root<T>(
     cs.wait_for_upload_slots()?;
     let target = format!("the tag {}", crate::roots::printable(&engine_name));
     let renew = start_renew(&cs, &target, &opts.hooks);
+    if let Some(hook) = &opts.hooks.on_store {
+        hook(&cs);
+    }
     let made = build(&io, &cs, &note).and_then(|(commit, out)| {
         let made = metadata::commit::Commit::decode(&cs.read(&ObjectId(commit.0))?)?;
         // Looked up before the publish, so the new tag is not one of them.
@@ -672,7 +692,12 @@ struct Job {
 
 /// The result of a file job: its sequence number, and the content key and
 /// size, or the error text (with the path).
-type Done = (u64, Result<(ObjectKey, u64), String>);
+type Done = (u64, Result<(ObjectKey, u64), FileFailed>);
+
+/// The error of the content of one file of a seed (a worker gives it to the
+/// apply thread). A store error stays its source, so a busy store stays
+/// visible to the exit code of the CLI (owner answer Q2 of Phase 71: 75).
+type FileFailed = Box<dyn std::error::Error + Send + Sync>;
 
 /// The tree of `source` into `meta` (front `cs`), with
 /// [`SeedOptions::jobs`] workers (OBJ-04):
@@ -687,7 +712,8 @@ type Done = (u64, Result<(ObjectKey, u64), String>);
 /// So the root ID does not depend on the job count. At most 2 * jobs files
 /// are in flight (sent to a worker, not yet applied): the reorder buffer
 /// holds results only (content key and size), never data. The first error
-/// stops the seed; every thread is joined, and nothing is published.
+/// stops the seed; every thread is joined, and nothing is published. After
+/// the first file that fails, no worker starts a later file (see [`work`]).
 fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedOptions, scratch: PathBuf) -> SeedResult<SeedStats> {
     let jobs = opts.jobs.unwrap_or_else(default_jobs).max(1);
     let window = 2 * jobs;
@@ -706,6 +732,8 @@ fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedO
     let job_rx = Mutex::new(job_rx);
     let applied = AtomicU64::new(0);
     let stop = AtomicBool::new(false);
+    // The least job number of a file that failed (`u64::MAX`: none yet).
+    let failed_at = AtomicU64::new(u64::MAX);
     let workers = AtomicUsize::new(0);
     let hooks = &opts.hooks;
     let walk = Walk {
@@ -729,8 +757,8 @@ fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedO
         });
         for _ in 0..jobs {
             let done = done_tx.clone();
-            let (job_rx, stop, workers) = (&job_rx, &stop, &workers);
-            s.spawn(move || work(job_rx, done, cs, hooks, stop, workers));
+            let (job_rx, stop, failed_at, workers) = (&job_rx, &stop, &failed_at, &workers);
+            s.spawn(move || work(job_rx, done, cs, hooks, stop, failed_at, workers));
         }
         drop(done_tx);
         // The receivers drop when it returns: a walk that waits on a full
@@ -752,20 +780,30 @@ fn seed_tree(source: &Path, meta: &DictMetadataStore, cs: &Content, opts: &SeedO
 }
 
 /// A worker: it takes file jobs until the walk ends, and sends each result.
-/// After an error of the seed (`stop`) it drops its jobs.
-fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Content, hooks: &SeedHooks, stop: &AtomicBool, workers: &AtomicUsize) {
+/// After an error of the seed (`stop`) it drops its jobs. It also drops each
+/// job after the first file that failed (`failed_at`, the least job number of
+/// a failed file): the seed fails at or before that file, so a later file is
+/// never applied, and on a busy store its put would wait a new stall limit
+/// (Plan 71-17). The apply thread never waits for a dropped job: one channel
+/// gives the jobs in order, so each job before a failed one was taken before
+/// it, and a taken job that is not after a failed one always sends its
+/// result.
+fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Content, hooks: &SeedHooks, stop: &AtomicBool, failed_at: &AtomicU64, workers: &AtomicUsize) {
     let _end = ThreadEnd(hooks.thread_end.as_deref());
     workers.fetch_add(1, Ordering::Relaxed);
     loop {
         let next = jobs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
         let Ok(job) = next else { return };
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || job.seq > failed_at.load(Ordering::Relaxed) {
             continue;
         }
         // A panic is an error of this file: the apply thread must not wait
         // for a result that never comes.
         let stored = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store_file(&job.path, cs, hooks)))
-            .unwrap_or_else(|_| Err(format!("{}: the seed worker panicked", job.path.display())));
+            .unwrap_or_else(|_| Err(format!("{}: the seed worker panicked", job.path.display()).into()));
+        if stored.is_err() {
+            failed_at.fetch_min(job.seq, Ordering::Relaxed);
+        }
         if done.send((job.seq, stored)).is_err() {
             return;
         }
@@ -775,8 +813,8 @@ fn work(jobs: &Mutex<mpsc::Receiver<Job>>, done: mpsc::Sender<Done>, cs: &Conten
 /// The content of the file `path` into the chunk store: streamed through
 /// the chunker (FastCDC chunks) with a fixed buffer, so the memory does not
 /// depend on the file size. An error names the path.
-fn store_file(path: &Path, cs: &Content, hooks: &SeedHooks) -> Result<(ObjectKey, u64), String> {
-    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+fn store_file(path: &Path, cs: &Content, hooks: &SeedHooks) -> Result<(ObjectKey, u64), FileFailed> {
+    let fail = |e: std::io::Error| -> FileFailed { Box::new(crate::rehash::StepFailed::new(format!("{}: {e}", path.display()), e)) };
     if let Some(h) = &hooks.before_open {
         h(path).map_err(fail)?;
     }
@@ -844,7 +882,7 @@ fn apply_in_order(a: &mut Apply<'_>, ops: mpsc::Receiver<Op>, done: mpsc::Receiv
                 open.pop();
             }
             Op::File { name, mut meta, key, seq } => {
-                let (content, size) = result_of(seq, &mut early, &done, &mut a.stats)??;
+                let (content, size) = result_of(seq, &mut early, &done, &mut a.stats)?.map_err(|e| -> Box<dyn std::error::Error> { e })?;
                 // First the count, then the slot: the walk never sees more
                 // than 2 * jobs in flight.
                 applied.fetch_add(1, Ordering::Release);
@@ -891,7 +929,7 @@ fn apply_in_order(a: &mut Apply<'_>, ops: mpsc::Receiver<Op>, done: mpsc::Receiv
 
 /// The result of the file job `seq`: from the reorder buffer `early`, else
 /// from `done`; a result of a later job waits in `early` (at most 2 * jobs).
-fn result_of(seq: u64, early: &mut HashMap<u64, Result<(ObjectKey, u64), String>>, done: &mpsc::Receiver<Done>, stats: &mut SeedStats) -> SeedResult<Result<(ObjectKey, u64), String>> {
+fn result_of(seq: u64, early: &mut HashMap<u64, Result<(ObjectKey, u64), FileFailed>>, done: &mpsc::Receiver<Done>, stats: &mut SeedStats) -> SeedResult<Result<(ObjectKey, u64), FileFailed>> {
     loop {
         if let Some(r) = early.remove(&seq) {
             return Ok(r);

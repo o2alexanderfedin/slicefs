@@ -22,5 +22,7 @@ pub mod scrub_walk;
 pub mod rehash;
 pub mod names;
 mod pmap;
+#[cfg(test)]
+mod busy_map_tests;
 #[doc(hidden)]
 pub mod testkit;

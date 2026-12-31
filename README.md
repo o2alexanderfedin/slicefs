@@ -77,7 +77,7 @@ Other platforms are not supported. SliceFS builds against a patched copy of
 ## Build
 
 The repository has no pinned toolchain file. The crates use Rust edition
-2021 or 2024. CI builds with Rust 1.100.0 on Linux (the Docker image of
+2021 or 2024. CI builds with Rust 1.101.0 on Linux (the Docker image of
 `scripts/docker-linux-test/Dockerfile`).
 
 Install the platform parts first:

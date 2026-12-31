@@ -27,7 +27,7 @@
 
 - [x] **WAIT-01**: A writer that waits for another writer's step does not get EIO while the store makes progress, also when one pack upload takes longer than 15 s. `STEP_WAIT_MAX` is removed.
 - [x] **WAIT-02**: The request deadline, the commit-gate wait and the parked-queue space wait do not end in EIO while the store makes progress.
-- [ ] **WAIT-03**: Replay, commit and the test harness use one blocking busy-retry on `Stall`. The pool watchdog sees progress from these waits. Partly done in Phase 69 (the harness, the flush retry and the parked write); the production commit and replay Write and Release move in Phase 71.
+- [x] **WAIT-03**: Replay, commit and the test harness use one blocking busy-retry on `Stall`. The pool watchdog sees progress from these waits. Partly done in Phase 69 (the harness, the flush retry and the parked write); the production commit and replay Write and Release move in Phase 71. Done in Phase 71 (2026-12-29).
 
 ### Engine slot wait (ENG, #734)
 
@@ -37,9 +37,9 @@
 
 ### Release, replay, commit (REL, #422)
 
-- [ ] **REL-01**: A `release` on a busy store keeps its dirty data and finishes it later through the retry queue. The handle is freed once. Only the finalize step runs again, in order per inode, with no request deadline.
-- [ ] **REL-02**: Write-log replay at mount waits on a busy store and does not stop. A record whose inode could not be finished is not marked as replayed. Partly done 2026-12-23 (#793, v2.8.1): a failed release now stops the replay and nothing is marked as replayed. Still open: the wait on a busy store (today the mount start fails).
-- [ ] **REL-03**: `root commit`, the commit after replay and the final commit at unmount try again on a busy store, outside the exclusive gate. A crash test shows that a whole-commit retry after a made cut is safe.
+- [x] **REL-01**: A `release` on a busy store keeps its dirty data and finishes it later through the retry queue. The handle is freed once. Only the finalize step runs again, in order per inode, with no request deadline.
+- [x] **REL-02**: Write-log replay at mount waits on a busy store and does not stop. A record whose inode could not be finished is not marked as replayed. Partly done 2026-12-23 (#793, v2.8.1): a failed release now stops the replay and nothing is marked as replayed. The wait on a busy store is done in Phase 71 (2026-12-29).
+- [x] **REL-03**: `root commit`, the commit after replay and the final commit at unmount try again on a busy store, outside the exclusive gate. A crash test shows that a whole-commit retry after a made cut is safe.
 
 ### Step fallback (STEP, #655)
 
@@ -101,13 +101,13 @@
 | STALL-04 | Phase 68 | Complete |
 | WAIT-01 | Phase 69 | Complete |
 | WAIT-02 | Phase 69 | Complete |
-| WAIT-03 | Phase 69, 71 | Partial (rest in Phase 71) |
+| WAIT-03 | Phase 69, 71 | Complete |
 | ENG-01 | Phase 70 | Complete |
 | ENG-02 | Phase 70 | Complete |
 | ENG-03 | Phase 70 | Complete |
-| REL-01 | Phase 71 | Pending |
-| REL-02 | Phase 71 | Partial (#793) |
-| REL-03 | Phase 71 | Pending |
+| REL-01 | Phase 71 | Complete |
+| REL-02 | Phase 71 | Complete |
+| REL-03 | Phase 71 | Complete |
 | STEP-01 | Phase 72 | Pending |
 | STEP-02 | Phase 72 | Pending |
 | STEP-03 | Phase 72 | Pending |

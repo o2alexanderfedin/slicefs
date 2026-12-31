@@ -1,0 +1,45 @@
+# 71-17: the old rig (49e4cbbf) with temporary DBG lines (not committed) in slot_turn, Core::upload and the rig: one run with took = 10s
+test seed_on_a_busy_store_exits_75 ... DBG upload end: Some("seed_on_a_busy_store_exits_75") progress 0 -> 1 ok true at 0ns
+DBG slot_turn first: None at 0ns progress 0 handback Some(150ms)
+DBG advance: armed None freed false slot_wait 0 | clock at 0ns; loops: [lease-renew (thread lease-renew) waits for 15s]; sleeps: []; slice waits: [ThreadId(3) until 150ms; lease-renew until 15s]
+DBG armed at 1s slot_wait 1
+DBG slot_turn first: None at 1s progress 0 handback None
+DBG slot_turn first: None at 1s progress 0 handback None
+DBG slot_turn first: None at 1s progress 0 handback None
+DBG slot_turn first: None at 1s progress 0 handback None
+DBG slot_turn first: None at 1s progress 0 handback None
+DBG slot_turn first: None at 1s progress 0 handback None
+DBG slot_turn first: None at 1s progress 0 handback None
+DBG slot_turn first: None at 1s progress 0 handback None
+DBG advance: armed Some(1s) freed false slot_wait 1 | clock at 1s; loops: [lease-renew (thread lease-renew) waits for 15s]; sleeps: []; slice waits: [ThreadId(10) until 8s; ThreadId(11) until 8s; ThreadId(12) until 8s; ThreadId(13) until 8s; ThreadId(14) until 8s; ThreadId(15) until 8s; ThreadId(8) until 8s; ThreadId(9) until 8s; lease-renew until 15s]
+DBG advance: armed Some(1s) freed false slot_wait 1 | clock at 2s; loops: [lease-renew (thread lease-renew) waits for 15s]; sleeps: []; slice waits: [ThreadId(10) until 8s; ThreadId(11) until 8s; ThreadId(12) until 8s; ThreadId(13) until 8s; ThreadId(14) until 8s; ThreadId(15) until 8s; ThreadId(8) until 8s; ThreadId(9) until 8s; lease-renew until 15s]
+DBG advance: armed Some(1s) freed false slot_wait 1 | clock at 3s; loops: [lease-renew (thread lease-renew) waits for 15s]; sleeps: []; slice waits: [ThreadId(10) until 8s; ThreadId(11) until 8s; ThreadId(12) until 8s; ThreadId(13) until 8s; ThreadId(14) until 8s; ThreadId(15) until 8s; ThreadId(8) until 8s; ThreadId(9) until 8s; lease-renew until 15s]
+DBG advance: armed Some(1s) freed false slot_wait 1 | clock at 4s; loops: [lease-renew (thread lease-renew) waits for 15s]; sleeps: []; slice waits: [ThreadId(10) until 8s; ThreadId(11) until 8s; ThreadId(12) until 8s; ThreadId(13) until 8s; ThreadId(14) until 8s; ThreadId(15) until 8s; ThreadId(8) until 8s; ThreadId(9) until 8s; lease-renew until 15s]
+DBG advance: armed Some(1s) freed false slot_wait 1 | clock at 5s; loops: [lease-renew (thread lease-renew) waits for 15s]; sleeps: []; slice waits: [ThreadId(10) until 8s; ThreadId(11) until 8s; ThreadId(12) until 8s; ThreadId(13) until 8s; ThreadId(14) until 8s; ThreadId(15) until 8s; ThreadId(8) until 8s; ThreadId(9) until 8s; lease-renew until 15s]
+DBG advance: armed Some(1s) freed false slot_wait 1 | clock at 6s; loops: [lease-renew (thread lease-renew) waits for 15s]; sleeps: []; slice waits: [ThreadId(10) until 8s; ThreadId(11) until 8s; ThreadId(12) until 8s; ThreadId(13) until 8s; ThreadId(14) until 8s; ThreadId(15) until 8s; ThreadId(8) until 8s; ThreadId(9) until 8s; lease-renew until 15s]
+DBG advance: armed Some(1s) freed false slot_wait 1 | clock at 7s; loops: [lease-renew (thread lease-renew) waits for 15s]; sleeps: []; slice waits: [ThreadId(10) until 8s; ThreadId(11) until 8s; ThreadId(12) until 8s; ThreadId(13) until 8s; ThreadId(14) until 8s; ThreadId(15) until 8s; ThreadId(8) until 8s; ThreadId(9) until 8s; lease-renew until 15s]
+DBG slot_turn STALL: None at 8s progress 0
+DBG slot_turn STALL: None at 8s progress 0
+DBG slot_turn STALL: None at 8s progress 0
+DBG slot_turn STALL: None at 8s progress 0
+DBG slot_turn STALL: None at 8s progress 0
+DBG slot_turn STALL: None at 8s progress 0
+DBG slot_turn STALL: None at 8s progress 0
+DBG slot_turn first: None at 8s progress 0 handback None
+DBG slot_turn first: None at 8s progress 0 handback None
+DBG slot_turn STALL: None at 8s progress 0
+DBG gave_up -> free at 8s slot_wait 9
+DBG slot_turn first: None at 8s progress 0 handback None
+DBG slot_turn first: None at 8s progress 0 handback None
+DBG upload end: None progress 0 -> 1 ok true at 8s
+DBG advance: armed Some(1s) freed true slot_wait 9 | clock at 8s; loops: [lease-renew (thread lease-renew) waits for 15s]; sleeps: []; slice waits: [ThreadId(11) until 15s; ThreadId(12) until 15s; ThreadId(14) until 15s; ThreadId(8) until 15s; lease-renew until 15s]
+DBG upload end: None progress 1 -> 2 ok true at 8s
+DBG advance: armed Some(1s) freed true slot_wait 9 | clock at 9s; loops: [lease-renew (thread lease-renew) waits for 15s]; sleeps: []; slice waits: [ThreadId(11) until 15s; ThreadId(12) until 15s; ThreadId(14) until 15s; ThreadId(8) until 15s; lease-renew until 15s]
+DBG advance: armed Some(1s) freed true slot_wait 9 | clock at 10s; loops: [lease-renew (thread lease-renew) waits for 15s]; sleeps: []; slice waits: [ThreadId(12) until 15s; ThreadId(8) until 15s; lease-renew until 15s]
+DBG upload end: None progress 2 -> 3 ok true at 11s
+DBG upload end: None progress 3 -> 4 ok true at 11s
+DBG upload end: None progress 4 -> 5 ok true at 11s
+DBG upload end: None progress 5 -> 6 ok true at 11s
+DBG upload end: None progress 6 -> 7 ok true at 11s
+seed on a busy store: exit 75 after 10s: <tmp>/src/f000: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.10s

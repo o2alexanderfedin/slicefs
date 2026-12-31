@@ -150,7 +150,8 @@ impl HostA {
             Some(a_local),
         )
         .unwrap();
-        let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+        // The stall limit of the config of `app`, as `mount::start` gives it.
+        let fs = SliceFsFilesystem::with_stall_limit(meta, io, Some(store.to_path_buf()), app.stall_limit());
         fs.set_dirty_config(&DirtyConfig::default());
         let fs = Arc::new(fs);
         fs.start_flusher();

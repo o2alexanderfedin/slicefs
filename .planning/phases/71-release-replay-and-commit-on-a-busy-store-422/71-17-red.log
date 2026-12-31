@@ -1,0 +1,19 @@
+# 71-17 red: the committed test (new rig: the disk stays held until the command returns; took == STALL and one give-up per first wait) on the product of 49e4cbbf (crates/slicefs/src/seed.rs of 49e4cbbf)
+== seed_on_a_busy_store_exits_75
+the seed on a busy store: exit 75 after 28s, 8 waits gave up: <tmp>/src/f000: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'seed_on_a_busy_store_exits_75' (142332301) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:579:5:
+assertion `left == right` failed: the seed gave up after 28s, not at the stall limit 7s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.11s
+== import_on_a_busy_store_exits_75
+the import (tar view false) on a busy store: exit 75 after 14s, 2 waits gave up: import: the member at byte 0 (f000): the data: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'import_on_a_busy_store_exits_75' (142332328) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:579:5:
+assertion `left == right` failed: the import (tar view false) gave up after 14s, not at the stall limit 7s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.08s
+== import_whose_tar_view_finish_meets_a_busy_store_exits_75
+the import --tar-view of one directory on a busy store: exit 75 after 14s, 2 waits gave up: import: the tar view: chunk store I/O: no pack upload of the store ended for 7 s (the upload slots stay full)
+thread 'import_whose_tar_view_finish_meets_a_busy_store_exits_75' (142332340) panicked at crates/slicefs-cli/tests/busy_exit_codes.rs:579:5:
+assertion `left == right` failed: the import --tar-view of one directory gave up after 14s, not at the stall limit 7s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.07s
+== root_commit_on_a_busy_mount_exits_75
+root commit on a busy mount: exit Some(75) after 7s of the clock; stderr: slicefs root error: commit failed: the store is busy: it made no progress for 7 s (no pack upload ended); try the call again
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 1.51s

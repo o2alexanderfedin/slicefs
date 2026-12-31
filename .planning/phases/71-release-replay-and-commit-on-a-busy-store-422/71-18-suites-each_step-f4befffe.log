@@ -1,0 +1,36 @@
+# HEAD b252d6d305d25be6a457d6a41ab49229ffc03ed8; -p storage-engine --test each_step, one cargo per test, each under timeout 590; load { 38.76 44.91 47.52 }
+# test: a_collector
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 85.11s
+exit=0
+# test: a_collector_beside_siblings
+exit=1
+# test: a_collector_of_the_store_index
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 137.79s
+exit=0
+# test: a_second_collector
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 39.92s
+exit=0
+# test: a_second_writer_of_a_branch
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 19.93s
+exit=0
+# test: a_second_writer_with_a_sibling
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 72.12s
+exit=0
+# test: a_writer_of_a_branch
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 16.94s
+exit=0
+# test: a_writer_of_deltas
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 40.10s
+exit=0
+# test: a_writer_of_tags
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 22.32s
+exit=0
+# test: a_writer_with_a_sibling
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 149.66s
+exit=0
+# test: somebody_who_deletes_tags
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 13.38s
+exit=0
+# again, alone: a_collector_beside_siblings; load { 67.01 93.95 90.54 }
+exit=0
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 373.56s

@@ -101,10 +101,79 @@ pub mod unmount;
 #[cfg(all(test, not(loom)))]
 mod patient_wait_tests;
 
-pub use app::{App, AppBuilder, CollectorService, Hashers, HostPlaces, MountServices, StoreOpener};
+pub use app::{App, AppBuilder, CollectorService, Hashers, HostPlaces, MountServices, RecoveryHook, RecoveryPoint, StoreOpener};
 pub use backend::{Backend, DirBackend, Parts};
 pub use storage::FileSync;
 pub use config::{Config, ConfigBuilder, ConfigError, GcConfig, HostConfig, MountConfig, S3Config};
 pub use location::Location;
 pub use opener::OpenMode;
 pub use storage_engine::{Clock, InScope, LoopTrack, ManualClock, SliceScope, SystemClock};
+
+/// True when the error `e` says that the store is busy: somewhere in its
+/// chain there is a [`MetaError::Busy`](slicefs_traits::metadata::MetaError::Busy),
+/// a busy error of the chunk store (`chunk_store::is_store_busy`), or a busy
+/// error of the storage engine (`storage_engine::Error::Busy`: an upload wait
+/// gave up; the error of a gc round). The caller can try the same call again
+/// later (owner answer Q2 of Phase 71: the CLI exits 75, `EX_TEMPFAIL`, for
+/// such an error). The other engine kinds with "busy" in their name
+/// (`CollectorBusy`, `BranchBusy`) are not a busy store.
+///
+/// It walks the chain with `source()`. `io::Error::source` skips the error
+/// that an `io::Error` wraps, so at each `io::Error` it also walks on from
+/// `get_ref()`. A stop or a shutdown during a busy wait is not busy: those
+/// errors have no busy error in their chain.
+///
+/// For the workspace only (the CLI and the tests). Not a stable API.
+#[doc(hidden)]
+pub fn is_busy_error(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(e);
+    while let Some(e) = next {
+        if matches!(e.downcast_ref::<slicefs_traits::metadata::MetaError>(), Some(slicefs_traits::metadata::MetaError::Busy { .. }))
+            || matches!(e.downcast_ref::<storage_engine::Error>(), Some(storage_engine::Error::Busy(_)))
+            || chunk_store::is_store_busy(e)
+        {
+            return true;
+        }
+        if let Some(inner) = e.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref)
+            && is_busy_error(inner)
+        {
+            return true;
+        }
+        // `TarError::Io` is transparent: its `source()` is the source of the
+        // `io::Error`, which skips the store error inside it (plan 71-15).
+        if let Some(crate::tar::canon::TarError::Io(io)) = e.downcast_ref::<crate::tar::canon::TarError>()
+            && is_busy_error(io)
+        {
+            return true;
+        }
+        next = e.source();
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use storage_engine::Error;
+
+    use super::is_busy_error;
+
+    /// A busy error of the storage engine (`storage_engine::Error::Busy`: a
+    /// put or a flush gave up on its upload wait) is busy, also as the source
+    /// of another error and inside an `io::Error`. The other kinds of the
+    /// engine that have "busy" in their name are not: another collector
+    /// (`CollectorBusy`), another writer of the branch (`BranchBusy`), a stop
+    /// and a lost lease. A gc round gives its error as an engine error, so
+    /// `slicefs gc` exits 75 only through this rule.
+    #[test]
+    fn an_engine_busy_error_is_busy_and_the_other_engine_kinds_are_not() {
+        let busy = Error::Busy(Duration::from_secs(60));
+        assert!(is_busy_error(&busy), "{busy}");
+        let wrapped = std::io::Error::other(Error::Busy(Duration::from_secs(10)));
+        assert!(is_busy_error(&wrapped), "{wrapped}");
+        for other in [Error::CollectorBusy, Error::BranchBusy, Error::Stopped, Error::LeaseLost, Error::NotFound] {
+            assert!(!is_busy_error(&other), "{other} is not busy");
+        }
+    }
+}

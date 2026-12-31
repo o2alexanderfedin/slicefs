@@ -44,13 +44,14 @@ pub const DEFAULT_WORKERS_MAX_MACOS: usize = 4;
 /// raised: one job with no progress ends by itself. Its request deadline
 /// slides only while the store makes progress, and each such progress ticks
 /// this watchdog. The two bounds, with the default `stall_limit` of 60 s:
-/// - a write, flush or fsync job: `stall_limit` + one engine slot wait that
-///   ends at the hand-back of 10 s (`retry::SLOT_YIELD`) + the 0.2 s
-///   throttle wait = 70.2 s;
-/// - a job with no park that puts (a release, a truncate): `stall_limit` +
-///   one engine slot wait that ends at the stall limit (`Tuning::slot_stall`,
-///   60 s) + 0.2 s = 120.2 s (on the system clock up to 1 s more: each slice
-///   of the slot wait lasts at most 1 s).
+/// - a write, flush, fsync or release job: `stall_limit` + one engine slot
+///   wait that ends at the hand-back of 10 s (`retry::SLOT_YIELD`) + the
+///   0.2 s throttle wait = 70.2 s. A release job ends at its hand-back: then
+///   it parks the rest of its work and replies (D-07);
+/// - a job with no park that puts (a truncate): `stall_limit` + one engine
+///   slot wait that ends at the stall limit (`Tuning::slot_stall`, 60 s) +
+///   0.2 s = 120.2 s (on the system clock up to 1 s more: each slice of the
+///   slot wait lasts at most 1 s).
 ///
 /// Its store work and its `flush_wal` come in addition, and they count as
 /// progress. `check_stall_limit` keeps this value above 3 x `stall_limit`.

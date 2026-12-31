@@ -334,8 +334,12 @@ fn note_store_busy(e: &(dyn std::error::Error + 'static)) {
 /// after a busy content put (#830). The caller installs no digest.
 fn manifest_err(e: MetaError) -> i32 {
     eprintln!("[{}][FUSE] manifest store error: {e}", ts());
-    if let MetaError::Io(e) = &e {
-        note_store_busy(e);
+    match &e {
+        // A busy page put (owner answer Q1 of Phase 71): the busy mark of
+        // this thread, so the caller that can wait tries again.
+        MetaError::Busy { .. } => chunk_store::mark_store_busy(),
+        MetaError::Io(e) => note_store_busy(e),
+        _ => {}
     }
     libc::EIO
 }
@@ -394,6 +398,9 @@ pub enum Pause {
     /// A commit has made its cut and released the exclusive gate, before it
     /// writes the nodes; it holds the head lock and the commit lock.
     CommitGateReleased,
+    /// The final unit of `shutdown` made the final commit and shut down the
+    /// WAL, before it closes the chunk store; it holds the gate shared.
+    FinalCommitMade,
 }
 
 /// A function the tests run at a `Pause` point (see `test_set_pause_hook`).
@@ -1292,6 +1299,24 @@ pub(crate) struct Handle {
     pub(crate) append: bool,
 }
 
+/// A handle that `SliceFsFilesystem::release_detach` took from the table:
+/// its inode, and whether it was a write handle (then the second step of
+/// the release, `finalize_released`, is due for the inode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Detached {
+    pub(crate) ino: u64,
+    pub(crate) write: bool,
+}
+
+/// What a test sees of a live cell (`SliceFsFilesystem::test_cell_of`).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CellView {
+    pub(crate) write_handles: usize,
+    /// The cell holds bytes that are not stored (not `is_clean`).
+    pub(crate) dirty: bool,
+}
+
 /// The per-inode reader of `SliceFsFilesystem::readers`, its seed and the
 /// decoded-chunk slot of the inode. The seed is a fork of the reader, taken
 /// after its last READ. A READ that finds the reader busy forks the seed (the
@@ -1455,6 +1480,10 @@ pub struct SliceFsFilesystem {
     rebase_count: AtomicU64,
     /// `Write` payload bytes the last commit logged again (for tests).
     last_relog_bytes: AtomicU64,
+    /// The time (ns of the clock of the mount) that the last commit of
+    /// `commit_timer` held the gate exclusively, also when its cut failed
+    /// (for tests).
+    last_gate_hold: AtomicU64,
     /// Run inside each rebase, after the new root is finished and before it
     /// is installed, with the cell unlocked unless the step holds it (for
     /// tests: online GC during a rebase, a parked rebase). A size change of
@@ -1505,10 +1534,11 @@ pub struct SliceFsFilesystem {
     /// only when `test_destroy` committed. The stop of a temp mount reads it
     /// as the clean-unmount flag.
     final_commit_ok: AtomicBool,
-    /// Why the last `shutdown()` did not end clean, in words for the user:
-    /// what the unmount kept and what it lost (#846). `None` after a clean
-    /// shutdown and before one. `Rank::Short`.
-    final_failure: sync::Mutex<Option<String>>,
+    /// Why the last `shutdown()` did not end clean: the words for the user
+    /// (what the unmount kept and what it lost, #846) and the busy kind of
+    /// the record (Plan 71-09). `None` after a clean shutdown and before one.
+    /// `Rank::Short`.
+    final_failure: sync::Mutex<Option<FinalFailure>>,
     /// Threads that wait for the exclusive commit gate now (a test hook;
     /// see `ExclusiveWait`).
     gate_xwaiters: raw::atomic::AtomicUsize,
@@ -1642,6 +1672,7 @@ impl SliceFsFilesystem {
             final_step: AtomicUsize::new(FINAL_STEP),
             rebase_count: AtomicU64::new(0),
             last_relog_bytes: AtomicU64::new(0),
+            last_gate_hold: AtomicU64::new(0),
             rebase_hook: sync::Mutex::new(Rank::Short, None),
             read_hook: sync::Mutex::new(Rank::Short, None),
             read_bytes_hook: sync::Mutex::new(Rank::Short, None),
@@ -1768,6 +1799,19 @@ impl SliceFsFilesystem {
     /// Test hook: the `Write` payload bytes the last commit logged again.
     pub fn test_last_relog_bytes(&self) -> u64 {
         self.last_relog_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Note the exclusive gate hold of a commit of `commit_timer`.
+    pub(crate) fn note_gate_hold(&self, hold: Duration) {
+        self.last_gate_hold.store(u64::try_from(hold.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    /// Test hook: the time on the clock of the mount that the last commit of
+    /// `commit_timer` held the gate exclusively (each try of a retried
+    /// commit, also a try whose cut failed).
+    #[doc(hidden)]
+    pub fn test_last_gate_hold(&self) -> Duration {
+        Duration::from_nanos(self.last_gate_hold.load(Ordering::Relaxed))
     }
 
     /// Test hook: run `hook` inside each rebase, after the new root is
@@ -2264,23 +2308,7 @@ impl SliceFsFilesystem {
         if g.write_handles > 0 {
             return Ok(());
         }
-        self.finalize(cell, g)
-    }
-
-    /// A write handle of `ino` ends (see `leave`). With `time`, a release
-    /// that finalized and retired the cell appends its `Release` record in
-    /// that last hold (D-08): not the release of a write handle that was
-    /// not the last, nor one whose finalize a new writer stopped.
-    fn release_write(&self, ino: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
-        let Some(cell) = self.cells.get(ino) else { return (Ok(()), None) };
-        let mut g = self.lock_cell(&cell);
-        if g.retired {
-            return (Ok(()), None);
-        }
-        let r = self.leave(&cell, &mut g);
-        let rec = |time| crate::oplog::Record { time, op: crate::oplog::Op::Release { ino: cell.ino } };
-        let lsn = if g.retired { time.and_then(|t| self.log_append(rec(t))) } else { None };
-        (r, lsn)
+        self.finalize(cell, g).0
     }
 
     /// The last write handle of the cell `g` is gone (D-03): store its
@@ -2296,15 +2324,18 @@ impl SliceFsFilesystem {
     /// no unstored byte is lost. Reads still see it, a commit cut flushes it
     /// or logs it again, and the next open and last release (or destroy)
     /// store it; an unlink of the last link drops it (`reclaim_inode`).
-    fn finalize(&self, cell: &Arc<FileCell>, g: &mut CellGuard<'_>) -> Result<(), i32> {
+    /// The flag is true when this call retired the cell: not when another
+    /// finalize or `reclaim_inode` retired it while a step of this call ran
+    /// with the cell unlocked.
+    fn finalize(&self, cell: &Arc<FileCell>, g: &mut CellGuard<'_>) -> (Result<(), i32>, bool) {
         let r = self.finalize_steps(g);
         g.no_drop_hook = false;
         if g.retired || g.write_handles > 0 || (r.is_err() && !Self::is_clean(&g.file)) {
-            return r;
+            return (r, false);
         }
         g.retired = true;
         self.cells.remove(cell);
-        r
+        (r, true)
     }
 
     /// The steps of `finalize`; returns when the content is clean, the cell
@@ -2499,14 +2530,16 @@ impl SliceFsFilesystem {
     /// for each pause. Progress and the stop flag are read at least once a
     /// second (`chunk_store::sync::WAKE`). A gate that is free at the first
     /// ask costs no `Patience`. A request with no deadline (`release`,
-    /// `releasedir` under `request::without_deadline`) waits as
-    /// `gate_shared` does: a release that gives up would leave its handle
-    /// open. The FUSE `serve` takes the gate through this.
+    /// `releasedir` under `request::without_deadline`, SC5, D-08) runs the
+    /// same turn with a `Patience` that has no deadline: its wait ends only
+    /// after `stall_limit` with no progress (counts `gate_deadline`) or at
+    /// the stop flag (counts nothing). The caller of such a wait decides
+    /// what an end means for its handle (`fuse_callbacks::release_request_parked`,
+    /// `releasedir_request`). The FUSE `serve` takes the gate through this.
     pub(crate) fn gate_shared_bounded(&self) -> Result<GateGuard<'_>, i32> {
-        let Some(deadline) = crate::request::deadline() else {
-            // A plain wait: with no turn the hold never gives up.
-            return hold_shared_until(&self.commit_gate, &self.gate_wake, None).ok_or(libc::EIO);
-        };
+        // `None` for a request with no deadline: the stall limit and the
+        // stop flag still end the wait.
+        let deadline = crate::request::deadline();
         let mut wait: Option<Patience> = None;
         // The track of this wait on a clock that a test moves (made at the
         // first sleep, kept until the wait ends).
@@ -2514,7 +2547,7 @@ impl SliceFsFilesystem {
         let mut verdict = Verdict::Wait;
         let got = {
             let mut turn = |seen: u64| {
-                let p = wait.get_or_insert_with(|| Patience::start(self.content(), self.stall_limit(), Some(deadline.clone())));
+                let p = wait.get_or_insert_with(|| Patience::start(self.content(), self.stall_limit(), deadline.clone()));
                 // Store-wide progress keeps the wait and ticks the pool
                 // watchdog (review WR-01): the holder of the gate is a
                 // commit, and the commit waits for the uploads of the store.
@@ -2961,6 +2994,16 @@ pub fn meta_error_to_fuse_errno(e: &MetaError) -> Errno {
         MetaError::NameTooLong(_) => Errno::ENAMETOOLONG,
         MetaError::Corrupted(_) => Errno::EIO,
         MetaError::Io(_) => Errno::EIO,
+        // A1 of Phase 71: no errno means "busy"; EAGAIN is wrong for a
+        // blocking write(2). The caller tells busy by the type, not by the
+        // errno.
+        MetaError::Busy { .. } => Errno::EIO,
+        // `MetaError` is non-exhaustive. Each variant has its own arm
+        // above; a test of every variant checks that none comes here.
+        e => {
+            debug_assert!(false, "a MetaError variant with no arm: {e:?}");
+            Errno::EIO
+        }
     }
 }
 
@@ -2977,6 +3020,14 @@ pub fn meta_error_to_errno(e: &MetaError) -> i32 {
         MetaError::NameTooLong(_) => libc::ENAMETOOLONG,
         MetaError::Corrupted(_) => libc::EIO,
         MetaError::Io(_) => libc::EIO,
+        // A1 of Phase 71: see `meta_error_to_fuse_errno`. Never ENOENT: the
+        // replay and the FUSE open take ENOENT as a gone inode.
+        MetaError::Busy { .. } => libc::EIO,
+        // See `meta_error_to_fuse_errno`.
+        e => {
+            debug_assert!(false, "a MetaError variant with no arm: {e:?}");
+            libc::EIO
+        }
     }
 }
 
@@ -4492,14 +4543,73 @@ impl SliceFsFilesystem {
     /// before this hold (#332). Returns the result of
     /// `test_destroy` (true if the commit succeeded), and keeps it for
     /// [`Self::final_commit_ok`].
+    ///
+    /// The final unit (the finalize of the open files, the final commit and
+    /// the close of the chunk store, see `final_try`) runs on the blocking
+    /// busy retry (D-14, D-17 of Phase 71): a try that meets a busy store
+    /// ends with its busy result, and the retry tries the unit again while
+    /// the store makes progress. The retry does not read the stop flag (the
+    /// FUSE `destroy` sets it before this call) and does not end at the shut
+    /// down flag (this call sets it first): it ends only after the stall
+    /// limit with no progress of the store. A second stop signal still ends
+    /// the process at once. Each try takes the gate shared for its own span,
+    /// so no lock is held in a pause. A step that a try made (the final
+    /// commit) is not made again. At a give-up the per-WAL branch of #846
+    /// runs once with the busy result as its error (`final_gave_up`).
     pub fn shutdown(&self) -> bool {
         self.shut_down.store(true, Ordering::SeqCst);
         self.stop_flusher();
         self.stop_ctl();
-        let _op = self.gate_shared();
-        let ok = self.test_destroy();
+        let ok = self.final_unit();
         self.final_commit_ok.store(ok, Ordering::SeqCst);
         ok
+    }
+
+    /// The final unit of `shutdown` on the busy retry (see `shutdown`).
+    fn final_unit(&self) -> bool {
+        if self.read_only {
+            return true;
+        }
+        let mut done = FinalDone::default();
+        let opts = crate::handlers::RetryOpts { heed_stop: false, heed_shutdown: false, busy_by_result: true, ..crate::handlers::RetryOpts::default() };
+        let tried = crate::handlers::retry_busy_with(
+            self,
+            "final commit",
+            opts,
+            || {
+                let _op = self.gate_shared();
+                self.final_try(&mut done, FinalMode::Retried)
+            },
+            Result::is_err,
+        );
+        match tried {
+            crate::handlers::Retried::Done(Ok(end)) => end == FinalEnd::Clean,
+            // Busy is the type of the result: an `Err` is busy, so `Done`
+            // has none. The arm keeps the match whole.
+            crate::handlers::Retried::Done(Err(busy)) | crate::handlers::Retried::GaveUp { last: Err(busy), .. } => self.final_gave_up(&mut done, &busy),
+            crate::handlers::Retried::GaveUp { last: Ok(end), .. } => end == FinalEnd::Clean,
+        }
+    }
+
+    /// The end of a final unit whose retry gave up on a busy store: the
+    /// per-WAL branch of #846 runs once with the busy result `busy` as the
+    /// error of its step. No step runs again.
+    fn final_gave_up(&self, done: &mut FinalDone, busy: &FinalBusy) -> bool {
+        let _op = self.gate_shared();
+        let end = self.final_try(done, FinalMode::GaveUp(busy));
+        if matches!(end, Ok(FinalEnd::LogKept)) {
+            // The one place of the busy kind: the unit gave up on a busy
+            // store and left the write log (and the lease) for the next
+            // mount. The text keeps the words of the #846 branch (the
+            // default words of the stop report after a commit), with the
+            // busy reason first.
+            let mut record = self.final_failure.lock();
+            let base = record.take().map_or_else(|| format!("{FINAL_COMMIT_FAILED}; {LEASE_STAYS}"), |f| f.text);
+            let text = format!("{}; {base}", busy_reason(self.stall_limit()));
+            eprintln!("[{}][FUSE] destroy: {text}", ts());
+            *record = Some(FinalFailure { text, busy: true });
+        }
+        matches!(end, Ok(FinalEnd::Clean))
     }
 
     /// True after `shutdown()` started.
@@ -4517,7 +4627,20 @@ impl SliceFsFilesystem {
     /// and what it lost, true for the WAL strategy of the mount (#846).
     /// `None` after a clean shutdown, and before one.
     pub fn final_failure(&self) -> Option<String> {
-        self.final_failure.lock().clone()
+        self.final_failure.lock().as_ref().map(|f| f.text.clone())
+    }
+
+    /// True when the record of [`Self::final_failure`] is busy: the final
+    /// unit of the last `shutdown()` gave up on a busy store (no progress for
+    /// the stall limit) and left the write log for the next mount. False
+    /// after a clean shutdown, before one, and after any other failure.
+    pub fn final_failure_is_busy(&self) -> bool {
+        self.final_failure.lock().as_ref().is_some_and(|f| f.busy)
+    }
+
+    /// Keep `text` as the record of [`Self::final_failure`] (not busy).
+    fn set_final_failure(&self, text: String) {
+        *self.final_failure.lock() = Some(FinalFailure { text, busy: false });
     }
 
     /// The flush control block.
@@ -4614,15 +4737,87 @@ impl SliceFsFilesystem {
     ///
     /// Empty files (byte_count==0) set empty manifest without CAS push.
     ///
-    /// The handle leaves the table first, so a write handle is counted out
-    /// of its cell exactly once; only the last write handle of the inode
-    /// finalizes. An unknown handle is ignored.
+    /// One try of both steps of a release (`release_logged`): the handle
+    /// leaves the table first, so a write handle is counted out of its cell
+    /// exactly once; only the last write handle of the inode finalizes. An
+    /// unknown handle is ignored. A busy store gives EIO, and the dirty cell
+    /// stays in the map.
     pub fn test_release(&self, ino: u64, fh: u64) -> Result<(), i32> {
         self.release_logged(ino, fh, None).0
     }
 
-    /// `test_release` that logs (see `release_write`); returns the LSN of
-    /// the `Release` record, if one was appended.
+    /// Step 1 of a release (D-05): take the handle `fh` from the table, take
+    /// one off the write handles of its cell (a write handle), and take one
+    /// off the open count of its inode (`uncount`). It does no store work.
+    /// It runs once for a handle: only one caller gets the handle from the
+    /// table, so a second call for the same `fh` gives `None` and changes
+    /// nothing. The open count goes down before the finalize of step 2: the
+    /// last handle of an unlinked inode reclaims the inode here and drops
+    /// its dirty cell (`reclaim_inode`), with no store work. Not for a
+    /// `follow` mount (`release_logged` ends a handle there).
+    pub(crate) fn release_detach(&self, fh: u64) -> Option<Detached> {
+        let h = self.take_handle(fh)?;
+        if h.write
+            && let Some(cell) = self.cells.get(h.ino)
+        {
+            let mut g = self.lock_cell(&cell);
+            if !g.retired {
+                g.write_handles = g.write_handles.saturating_sub(1);
+            }
+        }
+        self.uncount(h.ino);
+        Some(Detached { ino: h.ino, write: h.write })
+    }
+
+    /// Step 2 of a release (D-05): finalize the cell of `ino` (see
+    /// `finalize`). No cell or a retired cell gives `Ok`. A cell with a
+    /// write handle gives `Ok` too: a new writer owns it, and its last
+    /// release finalizes. It can run again: after an error the dirty cell
+    /// stays in the map (WR-04), and the next call stores it. With `time`
+    /// (the time of the release request), the call that retires the cell
+    /// appends the `Release` record of the inode in that hold (D-08). A
+    /// call that does not retire it appends nothing: also a call that finds
+    /// the cell retired after a step that ran with the cell unlocked (a
+    /// second finalize of the same cell, or an unlink that reclaimed the
+    /// inode), so one retire gives one record.
+    pub(crate) fn finalize_released(&self, ino: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
+        let Some(cell) = self.cells.get(ino) else { return (Ok(()), None) };
+        let mut g = self.lock_cell(&cell);
+        if g.retired || g.write_handles > 0 {
+            return (Ok(()), None);
+        }
+        let (r, retired) = self.finalize(&cell, &mut g);
+        let rec = |time| crate::oplog::Record { time, op: crate::oplog::Op::Release { ino: cell.ino } };
+        let lsn = if retired { time.and_then(|t| self.log_append(rec(t))) } else { None };
+        (r, lsn)
+    }
+
+    /// Test seam: the write handles and the dirty state of the live cell of
+    /// `ino` (`None`: the map has no live cell for `ino`).
+    #[cfg(test)]
+    pub(crate) fn test_cell_of(&self, ino: u64) -> Option<CellView> {
+        let cell = self.cells.get(ino)?;
+        let g = self.lock_cell(&cell);
+        (!g.retired).then(|| CellView { write_handles: g.write_handles, dirty: !Self::is_clean(&g.file) })
+    }
+
+    /// Test seam: true when the directory handle `fh` has a resume cursor.
+    #[cfg(test)]
+    pub(crate) fn test_has_dir_cursor(&self, fh: u64) -> bool {
+        self.dir_cursors.lock().contains_key(&fh)
+    }
+
+    /// Test seam: the open handles of `ino` that the table counts.
+    #[cfg(test)]
+    pub(crate) fn test_open_count(&self, ino: u64) -> usize {
+        self.handles.lock().open_count.get(&ino).copied().unwrap_or(0) as usize
+    }
+
+    /// `test_release` that logs: one try of both steps of a release (D-05,
+    /// D-04), `release_detach` and then, for a write handle,
+    /// `finalize_released` with `time`. Returns the LSN of the `Release`
+    /// record, if one was appended. An error leaves the handle detached and
+    /// the dirty cell in the map (WR-04).
     pub(crate) fn release_logged(&self, ino: u64, fh: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
         if self.follow.is_some() {
             // The handle ends: the view that it kept loses one user. The last
@@ -4642,10 +4837,10 @@ impl SliceFsFilesystem {
             drop(bound);
             return (Ok(()), None);
         }
-        let Some(h) = self.take_handle(fh) else { return (Ok(()), None) };
-        let result = if h.write { self.release_write(h.ino, time) } else { (Ok(()), None) };
-        self.uncount(h.ino);
-        result
+        match self.release_detach(fh) {
+            Some(Detached { ino, write: true }) => self.finalize_released(ino, time),
+            Some(Detached { write: false, .. }) | None => (Ok(()), None),
+        }
     }
 
     /// Flush the write buffer for `fh` to CAS, then reset the buffer to empty.
@@ -4835,8 +5030,10 @@ impl SliceFsFilesystem {
             return Err(libc::EROFS);
         }
         let view = self.served().expect("a following mount has a view");
-        if view.fs().meta().get_inode(ino).is_err() {
-            return Err(libc::ENOENT);
+        // Only a gone inode is ENOENT: a busy store or a read error is not
+        // (owner answer Q1 of Phase 71).
+        if let Err(e) = view.fs().meta().get_inode(ino) {
+            return Err(meta_error_to_errno(&e));
         }
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed) + 1;
         self.handles.lock().views.insert(fh, (view, ino));
@@ -4923,12 +5120,23 @@ impl SliceFsFilesystem {
         let cells = self.cells.all();
         // Streamed prefixes go into the manifests (cheap: an ended clone).
         for cell in &cells {
+            // The busy mark tells a busy flush from a real error (the errno
+            // does not). It is cleared before each flush, so a stale mark of
+            // an earlier call does not make a real error busy (research P6).
+            clear_store_busy();
             let r = {
                 let mut g = self.lock_cell(cell);
                 // Locked: the exclusive gate is held, so no request runs.
                 if g.retired { Ok(()) } else { self.flush_cell(&mut g, FlushIo::Locked).map(|_| ()) }
             };
             if let Err(e) = r {
+                // Owner answer Q1 of Phase 71: a busy store is `Busy`. The
+                // mark stays set for the caller: a retry loop (`retry_busy`)
+                // tells busy by the mark.
+                if chunk_store::take_store_busy() {
+                    chunk_store::mark_store_busy();
+                    return Err(MetaError::busy_unknown());
+                }
                 return Err(MetaError::Corrupted(format!("cut: flush of open file {} failed: errno {e}", cell.ino)));
             }
         }
@@ -5228,8 +5436,10 @@ impl SliceFsFilesystem {
             // manifest, which this change replaces in one install). Only an
             // open, a second size change or a fields setattr of the inode
             // waits (19-07 order).
-            if self.meta.get_inode(ino).is_err() {
-                return Err(libc::ENOENT);
+            // Only a gone inode is ENOENT: a busy store or a read error is
+            // not (owner answer Q1 of Phase 71).
+            if let Err(e) = self.meta.get_inode(ino) {
+                return Err(meta_error_to_errno(&e));
             }
             let cell = Arc::new(FileCell::transient(ino, &self.cells.clock));
             let mut g = self.lock_cell(&cell);
@@ -5825,7 +6035,9 @@ impl SliceFsFilesystem {
         // RENAME_NOREPLACE: fail if target already exists
         let target_ino = match dst {
             Ok(ino) => Some(ino),
-            Err(MetaError::NameTooLong(n)) => return Err(meta_error_to_errno(&MetaError::NameTooLong(n))),
+            // A busy store is not "no target" (owner answer Q1 of Phase 71):
+            // the rename stops with its errno.
+            Err(e @ (MetaError::NameTooLong(_) | MetaError::Busy { .. })) => return Err(meta_error_to_errno(&e)),
             Err(_) => None,
         };
         if flags & 1 != 0 && target_ino.is_some() {
@@ -6193,6 +6405,12 @@ impl SliceFsFilesystem {
             // EIO: the replay must not take it for a gone inode (#846
             // review WR-03).
             if let Err(e) = self.meta.get_inode(ino) {
+                // A busy read (owner answer Q1 of Phase 71): the busy mark
+                // of this thread, as `manifest_err` sets it, so a caller
+                // that can wait (the replay) tries the open again.
+                if matches!(e, MetaError::Busy { .. }) {
+                    chunk_store::mark_store_busy();
+                }
                 return (Err(meta_error_to_errno(&e)), None);
             }
             self.open_handle(ino, is_write, flags & libc::O_APPEND != 0)
@@ -6612,9 +6830,69 @@ impl SliceFsFilesystem {
         if self.read_only {
             return true;
         }
+        matches!(self.final_try(&mut FinalDone::default(), FinalMode::Once), Ok(FinalEnd::Clean))
+    }
+
+    /// One try of the final unit (D-14 of Phase 71): the finalize of the
+    /// open files, the final commit and the shut down of the WAL (once: a
+    /// try after a made commit skips them, `done`), then the close of the
+    /// chunk store. See `test_destroy` for the per-WAL branches of a failed
+    /// step (#846). `mode` says what a busy step does: `Once` runs its
+    /// branch at once; `Retried` ends the try with the busy result (before
+    /// that, the write log is written out and synced for the next mount, so
+    /// a stop in the pause of the retry keeps its records); `GaveUp` runs
+    /// the branch with the busy result of the last try and runs no step of
+    /// it again.
+    fn final_try(&self, done: &mut FinalDone, mode: FinalMode<'_>) -> Result<FinalEnd, FinalBusy> {
         debug_assert!(!self.flush_ctl.running.load(Ordering::Acquire), "test_destroy while a flusher runs");
         *self.final_failure.lock() = None;
         self.content.keep_lease_at_drop(false);
+        let lost = match &done.committed {
+            Some(lost) => lost.clone(),
+            None => match self.final_commit_step(mode)? {
+                FinalStep::Committed(lost) => {
+                    done.committed = Some(lost.clone());
+                    self.pause(Pause::FinalCommitMade);
+                    lost
+                }
+                FinalStep::Ended(end) => return Ok(end),
+            },
+        };
+        if matches!(mode, FinalMode::GaveUp(FinalBusy::Close)) {
+            // The final commit is made: a close that did not end loses
+            // nothing, and the mount ends clean (R3-W2). The next open of
+            // the store scans the pack that the close did not seal.
+            eprintln!(
+                "[{}][FUSE] destroy: the close of the chunk store did not end: the store made no progress for {}; the final commit is made",
+                ts(),
+                limit_words(self.stall_limit())
+            );
+        } else if let Err(e) = self.content.close() {
+            // Seal the active pack (sync, index), so the next open needs no
+            // scan. A busy close keeps the writer, so the retry runs only
+            // the close again.
+            match metadata::store_io::busy_or(e, |e| MetaError::Io(std::io::Error::other(e))) {
+                MetaError::Busy { .. } if matches!(mode, FinalMode::Retried) => return Err(FinalBusy::Close),
+                e => eprintln!("[{}][FUSE] destroy: content store close failed: {}", ts(), e),
+            }
+        }
+        let Some(failure) = lost else { return Ok(FinalEnd::Clean) };
+        eprintln!("[{}][FUSE] destroy: {failure}", ts());
+        self.set_final_failure(failure);
+        Ok(FinalEnd::Lost)
+    }
+
+    /// The finalize of the open files and the final commit of `final_try`.
+    fn final_commit_step(&self, mode: FinalMode<'_>) -> Result<FinalStep, FinalBusy> {
+        // With no write log that can give the changes back (`no-wal`, or a
+        // failed append), the whole step (each finalize and the final
+        // commit) waits its own stall limit, also after an earlier give-up
+        // of the store with no progress since (plan 71-18, owner decision):
+        // it is the last chance to keep the changes, and a store that makes
+        // progress within the limit keeps them. With a log that can replay,
+        // the rule of 71-18 holds: a wait in the give-up state ends at once,
+        // and the log keeps the changes for the next mount.
+        let _own = (!self.meta.log_can_replay()).then(storage_engine::OwnStall::enter);
         // Write the content of handles that are still open (e.g. a forced
         // unmount), so the commit below keeps it.
         let mut not_stored: Vec<(u64, i32)> = Vec::new();
@@ -6628,83 +6906,198 @@ impl SliceFsFilesystem {
             // finalize; a commit after a good one makes the log moot.
             let _ = self.meta.flush_wal();
         }
+        // At a give-up the busy finalize of the last try is not run again:
+        // its file goes first to the branch of a failed finalize.
+        let given = match mode {
+            FinalMode::GaveUp(&FinalBusy::Finalize { ino, .. }) => Some(ino),
+            _ => None,
+        };
+        if let FinalMode::GaveUp(&FinalBusy::Finalize { ino, errno }) = mode
+            && let Some(end) = self.finalize_failed(ino, errno, &mut not_stored, &mut log)
+        {
+            return Ok(FinalStep::Ended(end));
+        }
         for cell in cells {
+            if Some(cell.ino) == given {
+                continue;
+            }
             let mut g = self.lock_cell(&cell);
             if g.retired {
                 continue;
             }
             // No request runs now: the steps keep the cell locked.
+            clear_store_busy();
             let Err(e) = self.finalize_locked(&cell, &mut g) else { continue };
             drop(g);
-            if not_stored.is_empty() {
-                log = self.meta.sync_for_replay();
+            if take_store_busy() && matches!(mode, FinalMode::Retried) {
+                // A busy store: the try ends with no commit and no keep, and
+                // the retry runs the finalize and the commit again (D-14,
+                // D-28). Write out and sync the log first (IN-01), so a stop
+                // in the pause keeps its records.
+                let _ = self.meta.sync_for_replay();
+                return Err(FinalBusy::Finalize { ino: cell.ino, errno: e });
             }
-            if log.is_ok() {
-                // No final commit (#846): it would cover the write log, and
-                // the bytes of this file are in no commit (a busy store, a
-                // store error). The log is now their only copy, and
-                // `sync_for_replay` wrote it out and synced it, so the next
-                // mount replays it, as after a crash. The other files wait
-                // for that replay too: one more finalize can wait one more
-                // stall limit and gives nothing.
-                eprintln!(
-                    "[{}][FUSE] destroy: could not store open file inode {}: errno {}; no final commit: the next mount replays the write log",
-                    ts(),
-                    cell.ino,
-                    e
-                );
-                *self.final_failure.lock() = Some(format!(
-                    "the store of open file inode {} failed at the unmount (errno {e}); the mount made no final commit; the next mount replays a write log that the mount left; {LEASE_STAYS}",
-                    cell.ino
-                ));
-                self.content.keep_lease_at_drop(true);
-                return false;
+            if let Some(end) = self.finalize_failed(cell.ino, e, &mut not_stored, &mut log) {
+                return Ok(FinalStep::Ended(end));
             }
-            // No write log can give the bytes back: only the commit keeps
-            // the changes of the mount. Store the other files too, then
-            // commit all that is stored.
-            eprintln!("[{}][FUSE] destroy: could not store open file inode {}: errno {}; its bytes that are not stored are lost", ts(), cell.ino, e);
-            not_stored.push((cell.ino, e));
         }
         // No handle survives unmount: unlinked-but-open inodes go away now.
         self.reclaim_all_orphans();
-        // The files whose bytes were not stored, for the message.
-        let lost = || {
-            let files: Vec<String> = not_stored.iter().map(|(ino, e)| format!("inode {ino} (errno {e})")).collect();
-            format!("the store of open files failed at the unmount: {}; the bytes of these files that were not stored are lost", files.join(", "))
+        // At a give-up the commit is not made again: its busy result is the
+        // error of the branch below.
+        let given = match mode {
+            FinalMode::GaveUp(FinalBusy::Commit(e)) => Some(e),
+            _ => None,
         };
-        let failure = match self.meta.commit() {
-            Ok(_root) => {
+        let made = if given.is_some() { None } else { Some(self.meta.commit()) };
+        let e = match (&made, given) {
+            (Some(Ok(_)), _) => {
                 let _ = self.meta.shutdown_wal();
-                // Seal the active pack (sync, index), so the next open needs no scan.
-                if let Err(e) = self.content.close() {
-                    eprintln!("[{}][FUSE] destroy: content store close failed: {}", ts(), e);
-                }
-                let Err(why) = &log else { return true };
-                format!("{}: {why}; the final commit keeps all other changes of the mount", lost())
+                let lost = log.err().map(|why| format!("{}: {why}; the final commit keeps all other changes of the mount", lost_text(&not_stored)));
+                return Ok(FinalStep::Committed(lost));
             }
-            Err(e) => {
-                if not_stored.is_empty() {
-                    log = self.meta.sync_for_replay();
-                }
-                match &log {
-                    // The log stays for the next mount (the default text
-                    // of the stop report says so), and so does the lease.
-                    Ok(()) => {
-                        self.content.keep_lease_at_drop(true);
-                        return false;
-                    }
-                    Err(why) if not_stored.is_empty() => {
-                        format!("the final commit at the unmount failed ({e}); the changes since the last commit are lost: {why}")
-                    }
-                    Err(why) => format!("{}: {why}; the final commit failed too ({e}), so all changes since the last commit are lost", lost()),
-                }
+            (Some(Err(e)), _) | (None, Some(e)) => e,
+            (None, None) => unreachable!("no commit and no given error"),
+        };
+        if matches!(mode, FinalMode::Retried) && matches!(e, MetaError::Busy { .. }) {
+            // The retry pauses next: write out and sync the log first
+            // (IN-01), so a stop in the pause keeps its records.
+            let _ = self.meta.sync_for_replay();
+            let Some(Err(busy)) = made else { unreachable!("a busy commit is an error") };
+            return Err(FinalBusy::Commit(busy));
+        }
+        if not_stored.is_empty() {
+            log = self.meta.sync_for_replay();
+        }
+        let failure = match &log {
+            // The log stays for the next mount (the default text of the
+            // stop report says so), and so does the lease.
+            Ok(()) => {
+                self.content.keep_lease_at_drop(true);
+                return Ok(FinalStep::Ended(FinalEnd::LogKept));
             }
+            Err(why) if not_stored.is_empty() => {
+                format!("the final commit at the unmount failed ({e}); the changes since the last commit are lost: {why}")
+            }
+            Err(why) => format!("{}: {why}; the final commit failed too ({e}), so all changes since the last commit are lost", lost_text(&not_stored)),
         };
         eprintln!("[{}][FUSE] destroy: {failure}", ts());
-        *self.final_failure.lock() = Some(failure);
-        false
+        self.set_final_failure(failure);
+        Ok(FinalStep::Ended(FinalEnd::Lost))
     }
+
+    /// The per-WAL branch of #846 for the open file `ino` whose finalize
+    /// failed with `e`. `Some` ends the destroy work with its end; `None`
+    /// goes on with the other files (no usable log: the file is noted in
+    /// `not_stored`).
+    fn finalize_failed(&self, ino: u64, e: i32, not_stored: &mut Vec<(u64, i32)>, log: &mut Result<(), metadata::store::NoReplay>) -> Option<FinalEnd> {
+        if not_stored.is_empty() {
+            *log = self.meta.sync_for_replay();
+        }
+        if log.is_ok() {
+            // No final commit (#846): it would cover the write log, and
+            // the bytes of this file are in no commit (a busy store, a
+            // store error). The log is now their only copy, and
+            // `sync_for_replay` wrote it out and synced it, so the next
+            // mount replays it, as after a crash. The other files wait
+            // for that replay too: one more finalize can wait one more
+            // stall limit and gives nothing.
+            eprintln!("[{}][FUSE] destroy: could not store open file inode {}: errno {}; no final commit: the next mount replays the write log", ts(), ino, e);
+            self.set_final_failure(format!(
+                "the store of open file inode {ino} failed at the unmount (errno {e}); the mount made no final commit; the next mount replays a write log that the mount left; {LEASE_STAYS}"
+            ));
+            self.content.keep_lease_at_drop(true);
+            return Some(FinalEnd::LogKept);
+        }
+        // No write log can give the bytes back: only the commit keeps
+        // the changes of the mount. Store the other files too, then
+        // commit all that is stored.
+        eprintln!("[{}][FUSE] destroy: could not store open file inode {}: errno {}; its bytes that are not stored are lost", ts(), ino, e);
+        not_stored.push((ino, e));
+        None
+    }
+}
+
+/// The files whose bytes were not stored at the destroy, for the message.
+fn lost_text(not_stored: &[(u64, i32)]) -> String {
+    let files: Vec<String> = not_stored.iter().map(|(ino, e)| format!("inode {ino} (errno {e})")).collect();
+    format!("the store of open files failed at the unmount: {}; the bytes of these files that were not stored are lost", files.join(", "))
+}
+
+/// The record of [`SliceFsFilesystem::final_failure`]: the words for the
+/// user and the busy kind (Plan 71-09).
+#[derive(Debug)]
+struct FinalFailure {
+    /// What the unmount kept and what it lost.
+    text: String,
+    /// The final unit gave up on a busy store and left the write log.
+    busy: bool,
+}
+
+/// The steps of the final unit that a try made (D-14 of Phase 71): a later
+/// try does not make them again.
+#[derive(Default)]
+struct FinalDone {
+    /// `Some` when the final commit is made and the WAL is shut down. The
+    /// inner text names the files whose bytes were lost (no usable log).
+    committed: Option<Option<String>>,
+}
+
+/// What a busy step of a try of the final unit does (see `final_try`).
+#[derive(Clone, Copy)]
+enum FinalMode<'a> {
+    /// The rule of #846 (`test_destroy`): the per-WAL branch at once.
+    Once,
+    /// A try of the retry of `shutdown`: the try ends with the busy result.
+    Retried,
+    /// The retry gave up: the per-WAL branch with this busy result.
+    GaveUp(&'a FinalBusy),
+}
+
+/// The busy step of a try of the final unit.
+#[derive(Debug)]
+enum FinalBusy {
+    /// The finalize of the open file `ino` met a busy store (`errno`).
+    Finalize { ino: u64, errno: i32 },
+    /// The final commit met a busy store.
+    Commit(MetaError),
+    /// The close of the chunk store after the final commit met a busy store.
+    Close,
+}
+
+/// The words of a final commit that failed with a write log for the next
+/// mount (the default text of `mount::StopReport::result`).
+pub(crate) const FINAL_COMMIT_FAILED: &str =
+    "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left";
+
+/// The busy reason of a final unit that gave up after `limit` with no
+/// progress of the store.
+fn busy_reason(limit: Duration) -> String {
+    format!("the store is busy: it made no progress for {} (no pack upload ended)", limit_words(limit))
+}
+
+/// A limit as whole seconds ("60 s"), else as milliseconds ("150 ms").
+pub(crate) fn limit_words(limit: Duration) -> String {
+    if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) }
+}
+
+/// How a try of the final unit ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinalEnd {
+    /// The final commit is made and nothing was lost.
+    Clean,
+    /// No final commit: the write log and the lease stay for the next mount.
+    LogKept,
+    /// Bytes or changes were lost (no usable log); the record says which.
+    Lost,
+}
+
+/// The end of the finalize and commit steps of a try.
+enum FinalStep {
+    /// The final commit is made (and the lost files, if any).
+    Committed(Option<String>),
+    /// The destroy work ended with no final commit.
+    Ended(FinalEnd),
 }
 
 
@@ -8003,6 +8396,27 @@ mod tests {
         assert_eq!(err, libc::EEXIST);
     }
 
+    /// Owner answer Q1 of Phase 71: a busy lookup of the target of a rename
+    /// is not "no target". A `RENAME_NOREPLACE` rename stops with EIO and
+    /// replaces nothing; with lookups that work it gives EEXIST.
+    #[test]
+    fn a_noreplace_rename_whose_target_lookup_is_busy_stops_with_eio() {
+        let (fs, _dir) = fresh_fs();
+        let dir_a = fs.simulate_mkdir(1, "a", 0o755, 0, 0, 0).unwrap();
+        let dir_b = fs.simulate_mkdir(1, "b", 0o755, 0, 0, 0).unwrap();
+        let (src, fh) = fs.test_create(dir_a, "f", 0o644, 0, 0, 0).unwrap();
+        fs.test_release(src, fh).unwrap();
+        let (dst, fh) = fs.test_create(dir_b, "f", 0o644, 0, 0, 0).unwrap();
+        fs.test_release(dst, fh).unwrap();
+        // Two busy lookups: `lock_namespace` looks the names up, takes the
+        // locks, and looks them up again until two looks agree.
+        fs.meta().test_busy_lookups(dir_b, 2);
+        assert_eq!(fs.simulate_rename(dir_a, "f", dir_b, "f", 1), Err(libc::EIO)); // RENAME_NOREPLACE=1
+        assert_eq!(fs.test_lookup(dir_a, "f").unwrap().0, src, "the source moved");
+        assert_eq!(fs.test_lookup(dir_b, "f").unwrap().0, dst, "the target was replaced");
+        assert_eq!(fs.simulate_rename(dir_a, "f", dir_b, "f", 1), Err(libc::EEXIST));
+    }
+
     #[test]
     fn test_rename_exchange_returns_enosys() {
         let (fs, _dir) = fresh_fs();
@@ -9088,7 +9502,7 @@ mod tests {
             let (seen, msg, go) = match at {
                 Pause::SizeClaimed => (&s_seen, "s-claimed", &go_s_rx),
                 Pause::FieldsStriped => (&f_seen, "f-armed", &go_f_rx),
-                Pause::SizeStripeWait | Pause::EntryStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased => return,
+                Pause::SizeStripeWait | Pause::EntryStripeWait | Pause::CommitGateWait | Pause::CommitGateReleased | Pause::FinalCommitMade => return,
             };
             if !seen.swap(true, Ordering::SeqCst) {
                 hook_tx.lock().unwrap().send(msg).unwrap();

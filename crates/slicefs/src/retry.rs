@@ -23,7 +23,7 @@
 //!   bound waits for space while the store makes progress. The wait ends after
 //!   `stall_limit` with no store progress or at the request deadline (then the
 //!   request fails with EIO), or at once at a stop. An item with no payload
-//!   (flush, fsync) is always admitted.
+//!   (flush, fsync, release) is always admitted.
 //! - Time. An item holds the [`Patience`] of its request, started on the
 //!   request thread before the first attempt: the stall limit
 //!   (`mount.stall_limit`), the sliding deadline of the request and the stop
@@ -32,8 +32,22 @@
 //!   one: it ends with EIO after `stall_limit` with no store progress, or at
 //!   the deadline. A stop makes the item due at once; it gets one last
 //!   attempt and then ends.
+//! - Release (D-06, REL-01). A release on a busy store replies `Ok` at
+//!   once and parks the rest of its work: a [`Parked::endless`] item with
+//!   weight 0 and no deadline. The stall limit does not end it. At each
+//!   stall period with no store progress it counts `busy_limit` once,
+//!   prints one line with its inode, and goes on. It ends when its cell is
+//!   finalized (or a new writer owns the cell), or at a stop or a park
+//!   close, after one last attempt. The count of these items is at most
+//!   the count of open handles. A request of the same inode that waits
+//!   behind it keeps its own wait (D-01): it never runs before the release,
+//!   and it ends with EIO after `stall_limit` with no store progress (or at
+//!   its deadline), as a head does. A release of another handle of the
+//!   inode that waits behind it is endless too: it has no caller that
+//!   waits, so it stays parked and runs in its turn (review CR-02).
 //! - Unmount. [`RetryPark::close_and_drain`] runs every item until it is done
-//!   or given up, then joins the thread. `MountedFs::destroy` calls it after the
+//!   or given up, then joins the thread. The close makes an endless item due
+//!   at once: it gets one last attempt and ends, so the drain ends. `MountedFs::destroy` calls it after the
 //!   pool drain. The wait aborts only after `DRAIN_WAIT` with no progress of the
 //!   mount (`pool::Progress`; the retry thread ticks after each attempt).
 //! - Panic. The thread name has the prefix `slicefs-retry-`, which
@@ -43,8 +57,9 @@
 //! attempt can wait for a free upload slot. After [`SLOT_YIELD`] (10 s) the
 //! put gives the busy result, and the request is parked. Each parked attempt
 //! has the same hand-back. This time counts in the `Patience` of the request.
-//! Only a caller with a park hands back. The flusher, a commit, a release and
-//! replay have no park: they wait by the rule of the engine.
+//! Only a caller with a park hands back: write, flush, fsync and release
+//! (D-07). The flusher, a commit, a truncate and replay have no park: they
+//! wait by the rule of the engine.
 //!
 //! Two layers. [`RetryPark`] has no fuser type and no file system: its items are
 //! `Box<dyn Parked>`. It is built on `chunk_store::sync::raw`, so the loom models
@@ -96,12 +111,20 @@ pub trait Parked: Send {
     /// It runs on the retry thread with no park lock held.
     fn attempt(&mut self) -> Step;
     /// End the request with EIO (a limit passed, or the park is closed). It
-    /// sends the reply. It is called at most once, and never after `Done`.
+    /// sends the reply (an endless item replied before it was parked: it
+    /// only prints). It is called at most once, and never after `Done`.
     fn give_up(self: Box<Self>);
     /// The inode of the request: the queue key.
     fn ino(&self) -> u64;
     /// The payload bytes that the item owns (0 for flush and fsync).
     fn weight(&self) -> usize;
+    /// True for an item with no time end (a release, D-06): no caller waits
+    /// for its reply. The stall limit does not end it: at each stall period
+    /// with no progress it counts `busy_limit` once, prints one line, and
+    /// goes on. Only a stop or a park close ends it, after one last attempt.
+    fn endless(&self) -> bool {
+        false
+    }
 }
 
 /// One item in the park, with its timing.
@@ -110,6 +133,8 @@ pub struct Item {
     p: Option<Box<dyn Parked>>,
     ino: u64,
     weight: usize,
+    /// [`Parked::endless`] of the item.
+    endless: bool,
     /// The first time that the next attempt may start (on the park clock).
     due: Duration,
     /// The pause after the next busy attempt.
@@ -123,8 +148,8 @@ impl Item {
     /// An item for `p` with the `Patience` of its request, started before
     /// its first attempt. The park sets its due time.
     pub(crate) fn new(p: Box<dyn Parked>, wait: Option<Patience>) -> Item {
-        let (ino, weight) = (p.ino(), p.weight());
-        Item { p: Some(p), ino, weight, due: Duration::ZERO, pause: PAUSE_MIN, patience: wait }
+        let (ino, weight, endless) = (p.ino(), p.weight(), p.endless());
+        Item { p: Some(p), ino, weight, endless, due: Duration::ZERO, pause: PAUSE_MIN, patience: wait }
     }
 
     /// The deadline of the request of the item, if any.
@@ -560,7 +585,10 @@ fn run_attempt(p: &mut dyn Parked, deadline: Option<Deadline>) -> Step {
 /// A head whose attempt runs has no box and is not chosen (one thread runs the
 /// attempts, so there is none when this looks; the check is for clarity). A
 /// head whose stop flag is set is due at once: it gets its last attempt now,
-/// with no wait for the clock.
+/// with no wait for the clock. After the close of the park an endless head
+/// is due at once too: it gets its last attempt (D-06), so the drain ends.
+/// Under loom an endless head waits for the close after a busy attempt
+/// (`WAITS_FOR_CLOSE`): a model has no time, so its pause has no end.
 fn pick(st: &State, at: Duration) -> Option<u64> {
     st.queues
         .iter()
@@ -568,15 +596,75 @@ fn pick(st: &State, at: Duration) -> Option<u64> {
             let h = q.front()?;
             h.p.as_ref()?;
             let stopped = h.patience.as_ref().is_some_and(Patience::stopped);
-            (cfg!(loom) || stopped || h.due <= at).then_some((*ino, h.due))
+            let closed = h.endless && st.closed;
+            let due = if cfg!(loom) { h.due != WAITS_FOR_CLOSE } else { h.due <= at };
+            (stopped || closed || due).then_some((*ino, h.due))
         })
         .min_by_key(|&(_, due)| due)
         .map(|(ino, _)| ino)
 }
 
-/// The time to the earliest due head, if no head is due now.
+/// The due time of an endless head under loom after a busy attempt: it
+/// waits for the close of the park (see `pick`).
+const WAITS_FOR_CLOSE: Duration = Duration::MAX;
+
+/// The time to the earliest due head, if no head is due now. Behind an
+/// endless head the end of the wait of each queued item that is not endless
+/// counts too (see `expire_behind_endless`), so the retry thread looks at
+/// its stall limit.
 fn next_due(st: &State, at: Duration) -> Option<Duration> {
-    st.queues.values().filter_map(|q| q.front()).map(|h| h.due.saturating_sub(at)).min()
+    let heads = st.queues.values().filter_map(|q| q.front()).map(|h| h.due.saturating_sub(at));
+    let behind = st
+        .queues
+        .values()
+        .filter(|q| q.front().is_some_and(|h| h.endless))
+        .flat_map(|q| q.iter().skip(1))
+        .filter(|i| !i.endless)
+        .filter_map(|i| i.patience.as_ref().map(Patience::left));
+    heads.chain(behind).min()
+}
+
+/// The items that wait behind an endless head (a parked release, D-06)
+/// keep their own wait (D-01): only the head runs, so each one is checked
+/// here. An endless item behind the head (the release of another handle of
+/// the inode) is not checked: it ends only as the head does. An item whose wait ended (`stall_limit` with no store progress, or
+/// its deadline) is taken out of its queue, counts its exit as at the head
+/// (`count_exit`), and is returned to be given up with no lock held. The
+/// order per inode holds: an item behind the head never runs before it. A
+/// stop is not an end here: the head gets its last attempt first, then the
+/// next item is the head. The caller holds the lock.
+fn expire_behind_endless(s: &Shared, st: &mut State) -> Vec<Item> {
+    let mut ended = Vec::new();
+    for q in st.queues.values_mut() {
+        if !q.front().is_some_and(|h| h.endless) {
+            continue;
+        }
+        let mut i = 1;
+        while i < q.len() {
+            // An endless item (the release of another handle of the inode)
+            // has no caller that waits: its wait does not end it here. It
+            // runs in its turn, after the head (review CR-02).
+            if q[i].endless {
+                i += 1;
+                continue;
+            }
+            let v = q[i].check();
+            if matches!(v, WaitVerdict::Deadline | WaitVerdict::Stalled) {
+                count_exit(&s.busy, v);
+                ended.push(q.remove(i).expect("an item behind the head"));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for item in &ended {
+        st.bytes -= item.weight;
+        s.count.fetch_sub(1, Ordering::SeqCst);
+    }
+    if !ended.is_empty() {
+        s.space_freed();
+    }
+    ended
 }
 
 /// Close the park (the caller holds the lock): no new item is admitted, and
@@ -618,6 +706,23 @@ fn count_exit(busy: &storage_engine::BusyCounters, v: WaitVerdict) {
     };
 }
 
+/// An endless head (a parked release) at the end of a stall period with no
+/// progress: it counts `busy_limit` once, prints one line with its inode,
+/// starts its stall period again and stays parked (D-06, D-24).
+fn stay_parked(busy: &storage_engine::BusyCounters, head: &mut Item) {
+    busy.busy_limit.fetch_add(1, Ordering::Relaxed);
+    let limit = head.patience.as_ref().map_or(Duration::ZERO, Patience::limit);
+    eprintln!(
+        "[{}][FUSE] release of ino={}: the store made no progress for {:.1} s; the release stays parked and goes on",
+        crate::util::ts(),
+        head.ino,
+        limit.as_secs_f64()
+    );
+    if let Some(p) = head.patience.as_mut() {
+        p.restart();
+    }
+}
+
 /// Remove the head of `ino` and give it up with EIO, with no lock held; then
 /// wake the waits for space. It returns the lock.
 fn give_up_head<'a>(s: &'a Shared, mut st: MutexGuard<'a, State>, ino: u64, p: Box<dyn Parked>) -> MutexGuard<'a, State> {
@@ -637,6 +742,16 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
     drop(started);
     let mut st = s.lock();
     loop {
+        let ended = expire_behind_endless(s, &mut st);
+        if !ended.is_empty() {
+            drop(st);
+            for item in ended {
+                item.give_up();
+            }
+            s.space.notify_all();
+            st = s.lock();
+            continue;
+        }
         let at = s.clock.now();
         if let Some(ino) = pick(&st, at) {
             let head = st.queues.get_mut(&ino).and_then(VecDeque::front_mut).expect("the picked head");
@@ -645,8 +760,12 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
             // moves the deadline of the request on (an item that waited behind
             // another head had no check while it waited). At its limit the
             // item ends with no attempt; a stop still gets one last attempt.
+            // An endless item does not end at the stall: it counts it and
+            // makes its attempt.
             let before = head.check();
-            if matches!(before, WaitVerdict::Deadline | WaitVerdict::Stalled) {
+            if before == WaitVerdict::Stalled && head.endless {
+                stay_parked(&s.busy, head);
+            } else if matches!(before, WaitVerdict::Deadline | WaitVerdict::Stalled) {
                 count_exit(&s.busy, before);
                 st = give_up_head(s, st, ino, p);
                 continue;
@@ -664,14 +783,31 @@ fn retry_loop(s: &Shared, started: std::sync::mpsc::Sender<()>) {
                     st = s.lock();
                 }
                 Step::Busy => {
+                    let closed = st.closed;
                     let head = st.queues.get_mut(&ino).and_then(VecDeque::front_mut).expect("the running head");
                     let v = head.check();
-                    if v == WaitVerdict::Wait {
+                    if head.endless && closed {
+                        // The last attempt of an endless item at a park
+                        // close: it ends, with no count. (A stop ends it in
+                        // the arm below, as any item: `Stopped` counts
+                        // nothing.)
+                        st = give_up_head(s, st, ino, p);
+                        continue;
+                    }
+                    let stays = v == WaitVerdict::Stalled && head.endless;
+                    if stays {
+                        stay_parked(&s.busy, head);
+                    }
+                    if v == WaitVerdict::Wait || stays {
                         head.p = Some(p);
                         // The pause ends at the limit at the latest, so the
                         // exit is exact (the check before the next attempt).
                         let left = head.patience.as_ref().map_or(head.pause, Patience::left);
-                        head.due = s.clock.now().saturating_add(head.pause.min(left));
+                        head.due = if cfg!(loom) && head.endless {
+                            WAITS_FOR_CLOSE
+                        } else {
+                            s.clock.now().saturating_add(head.pause.min(left))
+                        };
                         head.pause = head.pause.saturating_mul(2).min(s.pause_max);
                     } else {
                         // One count per exit; a stop counts nothing.
@@ -924,11 +1060,13 @@ mod tests {
         attempts: u32,
         open: Option<Arc<AtomicBool>>,
         log: Arc<StdMutex<Vec<(u32, &'static str)>>>,
+        /// [`Parked::endless`] of the item (a parked release).
+        endless: bool,
     }
 
     impl Fake {
         fn new(id: u32, ino: u64, busy: u32, log: &Arc<StdMutex<Vec<(u32, &'static str)>>>) -> Fake {
-            Fake { id, ino, weight: 0, busy, attempts: 0, open: None, log: Arc::clone(log) }
+            Fake { id, ino, weight: 0, busy, attempts: 0, open: None, log: Arc::clone(log), endless: false }
         }
     }
 
@@ -951,6 +1089,9 @@ mod tests {
         }
         fn weight(&self) -> usize {
             self.weight
+        }
+        fn endless(&self) -> bool {
+            self.endless
         }
     }
 
@@ -1712,6 +1853,181 @@ mod tests {
         assert_eq!(*parked.lock().unwrap(), vec![Some(YIELD), Some(YIELD)], "the parked attempts");
         assert_eq!(after, None, "the scope ended on the request thread");
     }
+
+    // ── The endless item of a parked release (Plan 71-06, D-06) ─────────────
+
+    /// An endless item (a parked release) that stays busy until `open` is
+    /// set, with its log.
+    fn endless_fake(id: u32, ino: u64, open: &Arc<AtomicBool>, log: &Arc<StdMutex<Vec<(u32, &'static str)>>>) -> Fake {
+        Fake { open: Some(Arc::clone(open)), endless: true, ..Fake::new(id, ino, 0, log) }
+    }
+
+    /// D-06, D-24: an endless item does not end at the stall limit. With no
+    /// store progress for three stall periods it counts `busy_limit` once
+    /// for each period (3), stays in the park and makes no `give_up`. When
+    /// the store is free it completes. M3 (an endless item gives up at
+    /// `Stalled`) makes it red.
+    #[test]
+    fn an_endless_item_survives_the_stall_and_counts_busy_limit_once_per_period() {
+        let dir = TempDir::new().unwrap();
+        let (fs, manual, _) = manual_fs(&dir);
+        let limit = Duration::from_secs(10);
+        let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+        let before = fs.busy_counters().snapshot();
+        let (log, open) = (Arc::new(StdMutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        park.park(Item::new(Box::new(endless_fake(1, 5, &open, &log)), Some(Patience::start(fs.content(), limit, None))));
+        // Three periods and a half: the stalls are at about 10 s, 20 s and
+        // 30 s (each a step late at most), the next one at about 40 s.
+        advance_to(&manual, Duration::from_millis(100), 3 * limit + limit / 2, || false);
+        let counted = fs.busy_counters().snapshot();
+        let queued = park.len();
+        let gave_up = events(&log, "give_up");
+        open.store(true, StdOrdering::SeqCst);
+        let done = advance_to(&manual, Duration::from_millis(100), limit, || park.is_empty());
+        drain(&park);
+        assert_eq!(counted, storage_engine::BusySnapshot { busy_limit: before.busy_limit + 3, ..before }, "one busy_limit for each stall period, no other count");
+        assert_eq!(queued, 1, "the endless item stays in the park after the stalls");
+        assert!(gave_up.is_empty(), "the endless item gave up at a stall");
+        assert!(done, "the endless item completes when the store is free");
+        assert_eq!(events(&log, "done"), vec![1], "it completes once");
+    }
+
+    /// An item for the tests behind an endless head: it logs each event
+    /// with the time of the park clock, and is never busy.
+    struct Stamped {
+        ino: u64,
+        clock: Arc<dyn Clock>,
+        log: Arc<StdMutex<Vec<(&'static str, Duration)>>>,
+    }
+
+    impl Parked for Stamped {
+        fn attempt(&mut self) -> Step {
+            self.log.lock().unwrap().push(("done", self.clock.now()));
+            Step::Done
+        }
+        fn give_up(self: Box<Self>) {
+            self.log.lock().unwrap().push(("give_up", self.clock.now()));
+        }
+        fn ino(&self) -> u64 {
+            self.ino
+        }
+        fn weight(&self) -> usize {
+            0
+        }
+    }
+
+    /// D-01, D-06 (orchestrator decision (b)): a request that waits behind
+    /// an endless head (a parked release) of its inode keeps its own wait.
+    /// The head stays busy and the store makes no progress. The item behind
+    /// it (a stall limit of 10 s, parked 3 s after the head) makes no
+    /// attempt, and gives up at exactly its stall limit, 13 s on the clock,
+    /// with one `busy_limit`. The head stays parked; its own stall limit
+    /// (an hour) does not pass. Before decision (b) the item waited as long
+    /// as the head.
+    #[test]
+    fn an_item_behind_an_endless_head_ends_at_its_own_stall_limit() {
+        let dir = TempDir::new().unwrap();
+        let (fs, manual, _) = manual_fs(&dir);
+        let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+        let before = fs.busy_counters().snapshot();
+        let (log, open) = (Arc::new(StdMutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        park.park(Item::new(Box::new(endless_fake(1, 5, &open, &log)), Some(Patience::start(fs.content(), Duration::from_secs(3600), None))));
+        advance_to(&manual, Duration::from_millis(100), Duration::from_secs(3), || false);
+        let behind = Arc::new(StdMutex::new(Vec::new()));
+        let item = Stamped { ino: 5, clock: fs.clock(), log: Arc::clone(&behind) };
+        let wait = Patience::start(fs.content(), Duration::from_secs(10), None);
+        assert!(park.park_behind(5, || Item::new(Box::new(item), Some(wait))), "the item waits behind the endless head");
+        let ended = advance_to(&manual, Duration::from_millis(100), Duration::from_secs(20), || !behind.lock().unwrap().is_empty());
+        let counted = fs.busy_counters().snapshot();
+        let queued = park.len();
+        open.store(true, StdOrdering::SeqCst);
+        advance_to(&manual, Duration::from_millis(100), Duration::from_secs(10), || park.is_empty());
+        drain(&park);
+        assert!(ended, "the item behind the endless head did not end by its stall limit");
+        assert_eq!(*behind.lock().unwrap(), vec![("give_up", Duration::from_secs(13))], "no attempt; give_up at exactly its stall limit");
+        assert_eq!(counted, storage_engine::BusySnapshot { busy_limit: before.busy_limit + 1, ..before }, "one busy_limit, for the item behind");
+        assert_eq!(queued, 1, "the endless head stays parked");
+    }
+
+    /// Review CR-02 (REL-01, D-06): an endless item behind an endless head
+    /// of its inode (the release of a second handle behind a parked release)
+    /// has no caller that waits, so its stall limit does not end it. Both
+    /// stay busy with no store progress for three stall periods and a half:
+    /// the item behind is still parked and gives nothing up, and the retry
+    /// thread still waits for a time after now (the wait of the item behind
+    /// does not wake it at once). When the store is free both complete, in
+    /// order. Before the fix the item behind ended at its stall limit with
+    /// `give_up`, and its handle stayed open.
+    #[test]
+    fn an_endless_item_behind_an_endless_head_does_not_end_at_its_stall_limit() {
+        let dir = TempDir::new().unwrap();
+        let (fs, manual, _) = manual_fs(&dir);
+        let limit = Duration::from_secs(10);
+        let park = RetryPark::start_for_fs(Arc::new(Progress::default()), &fs).unwrap();
+        let (log, open) = (Arc::new(StdMutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        park.park(Item::new(Box::new(endless_fake(1, 5, &open, &log)), Some(Patience::start(fs.content(), limit, None))));
+        let behind = Item::new(Box::new(endless_fake(2, 5, &open, &log)), Some(Patience::start(fs.content(), limit, None)));
+        assert!(park.park_behind(5, || behind), "the second release waits behind the first one");
+        advance_to(&manual, Duration::from_millis(100), 3 * limit + limit / 2, || false);
+        let queued = park.len();
+        let gave_up = events(&log, "give_up");
+        let attempts_of_2 = events(&log, "attempt").iter().filter(|&&i| i == 2).count();
+        wait_until("the retry thread waits for a time after now", || manual.next_deadline().is_some());
+        open.store(true, StdOrdering::SeqCst);
+        let done = advance_to(&manual, Duration::from_millis(100), 2 * limit, || park.is_empty());
+        drain(&park);
+        assert_eq!(queued, 2, "the endless item behind the endless head stays parked after the stalls");
+        assert!(gave_up.is_empty(), "an endless item gave up at a stall: {gave_up:?}");
+        assert_eq!(attempts_of_2, 0, "the item behind made an attempt before the head ended");
+        assert!(done, "both items complete when the store is free");
+        assert_eq!(events(&log, "done"), vec![1, 2], "they complete once each, in order");
+    }
+
+    /// D-06: a stop gives an endless item one last attempt at once (no
+    /// clock move; its next attempt was 1000 s away), then it ends with
+    /// `give_up` and counts nothing.
+    #[test]
+    fn an_endless_item_gets_one_last_attempt_at_a_stop() {
+        const PAUSE: Duration = Duration::from_secs(1000);
+        let dir = TempDir::new().unwrap();
+        let (fs, manual, _) = manual_fs(&dir);
+        let park = RetryPark::with_limits(Arc::new(Progress::default()), fs.clock(), PAUSE, PAUSE, QUEUE_BYTES, fs.busy_counters()).unwrap();
+        let (log, open) = (Arc::new(StdMutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        park.park(Item::new(Box::new(endless_fake(1, 5, &open, &log)), Some(Patience::start(fs.content(), Duration::from_secs(3600), None))));
+        wait_until("the retry thread waits until 1000 s", || manual.next_deadline() == Some(PAUSE));
+        let (at, before) = (storage_engine::Clock::now(&*manual), fs.busy_counters().snapshot());
+        fs.stop_flag().stop_own();
+        wait_until("the endless item ends at the stop", || park.is_empty());
+        let (after, counted) = (storage_engine::Clock::now(&*manual), fs.busy_counters().snapshot());
+        drain(&park);
+        assert_eq!(*log.lock().unwrap(), vec![(1, "attempt"), (1, "give_up")], "one last attempt, then give_up");
+        assert_eq!(after, at, "the stop ended the item with no clock move");
+        assert_eq!(counted, before, "a stop counts nothing");
+    }
+
+    /// D-06, T-71-12: a park close makes an endless item due at once (its
+    /// next attempt was 1000 s away, and the clock does not move): it gets
+    /// one last attempt, `give_up` runs once, and `close_and_drain` returns
+    /// `Ok`. M5 (a close does not make the item due) makes the drain wait
+    /// for the clock: the test ends at its real-time bound.
+    #[test]
+    fn a_park_close_makes_an_endless_item_due_and_ends_it() {
+        const PAUSE: Duration = Duration::from_secs(1000);
+        let dir = TempDir::new().unwrap();
+        let (fs, manual, _) = manual_fs(&dir);
+        let park = Arc::new(RetryPark::with_limits(Arc::new(Progress::default()), fs.clock(), PAUSE, PAUSE, QUEUE_BYTES, fs.busy_counters()).unwrap());
+        let (log, open) = (Arc::new(StdMutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+        park.park(Item::new(Box::new(endless_fake(1, 5, &open, &log)), None));
+        wait_until("the retry thread waits until 1000 s", || manual.next_deadline() == Some(PAUSE));
+        let at = storage_engine::Clock::now(&*manual);
+        let p2 = Arc::clone(&park);
+        let closer = std::thread::spawn(move || p2.close_and_drain(Duration::from_secs(3600)));
+        wait_until("close_and_drain did not end: the close must make the endless item due", || closer.is_finished());
+        let drained = closer.join().unwrap();
+        assert_eq!(drained, Ok(()), "close_and_drain ends");
+        assert_eq!(*log.lock().unwrap(), vec![(1, "attempt"), (1, "give_up")], "one last attempt, then give_up once");
+        assert_eq!(storage_engine::Clock::now(&*manual), at, "the close ended the item with no clock move");
+    }
 }
 
 /// loom models of the park (Phase 44.04). Run only with `--cfg loom`
@@ -1733,6 +2049,8 @@ mod loom_tests {
         tries: u32,
         ends: Arc<Vec<LoomUsize>>,
         order: Arc<Mutex<Vec<usize>>>,
+        /// [`Parked::endless`] of the item (a parked release).
+        endless: bool,
     }
 
     impl Parked for Model {
@@ -1754,11 +2072,14 @@ mod loom_tests {
         fn weight(&self) -> usize {
             0
         }
+        fn endless(&self) -> bool {
+            self.endless
+        }
     }
 
     fn model(id: usize, ino: u64, busy: u32, ends: &Arc<Vec<LoomUsize>>, order: &Arc<Mutex<Vec<usize>>>) -> Item {
         Item::new(
-            Box::new(Model { id, ino, busy, tries: 0, ends: Arc::clone(ends), order: Arc::clone(order) }),
+            Box::new(Model { id, ino, busy, tries: 0, ends: Arc::clone(ends), order: Arc::clone(order), endless: false }),
             None,
         )
     }
@@ -1842,6 +2163,76 @@ mod loom_tests {
             assert_eq!(e[0].load(Ordering::SeqCst), 1);
             assert_eq!(e[1].load(Ordering::SeqCst), 1);
             assert_eq!(order.lock().unwrap().len(), 2);
+        });
+    }
+
+    /// D-06, T-71-12: an endless item (a parked release) that is always
+    /// busy, and the close of the park. The close and the retry thread
+    /// interleave in every order: the item gets its last attempt after the
+    /// close (or the attempt that runs at the close is its last), it ends
+    /// once with `give_up`, and `close_and_drain` ends. Under loom an
+    /// endless item that ended busy waits for the close (`WAITS_FOR_CLOSE`),
+    /// so a park close that does not make it due (M5) is a deadlock here.
+    /// Threads: main + the retry thread = 2.
+    #[test]
+    fn loom_close_ends_an_endless_item() {
+        loom::model(|| {
+            let (e, order) = (ends(1), Arc::new(Mutex::new(Vec::new())));
+            let p = park();
+            let endless = Model { id: 0, ino: 7, busy: u32::MAX, tries: 0, ends: Arc::clone(&e), order: Arc::clone(&order), endless: true };
+            p.park(Item::new(Box::new(endless), None));
+            p.close_and_drain(LONG).expect("drain");
+            assert_eq!(e[0].load(Ordering::SeqCst), 1, "the endless item ends once");
+            assert!(order.lock().unwrap().is_empty(), "an always busy item never completes");
+            assert!(p.is_empty());
+        });
+    }
+
+    /// D-01, D-06: an item that waits behind an endless head (a parked
+    /// release) of its inode, and the close of the park. In every order of
+    /// the threads the item behind never runs before the head: the head ends
+    /// once (its last attempt at the close, then `give_up`), then the item
+    /// behind runs and completes once, and `close_and_drain` ends. (A loom
+    /// run has no time, so the stall limit of the item behind is not
+    /// modeled.) Threads: main + the retry thread = 2.
+    #[test]
+    fn loom_close_ends_an_endless_head_and_then_runs_the_item_behind_it() {
+        loom::model(|| {
+            let (e, order) = (ends(2), Arc::new(Mutex::new(Vec::new())));
+            let p = park();
+            let endless = Model { id: 0, ino: 7, busy: u32::MAX, tries: 0, ends: Arc::clone(&e), order: Arc::clone(&order), endless: true };
+            p.park(Item::new(Box::new(endless), None));
+            // The head ends only at the close, so its queue is there.
+            assert!(p.park_behind(7, || model(1, 7, 0, &e, &order)), "the item waits behind the endless head");
+            p.close_and_drain(LONG).expect("drain");
+            assert_eq!(e[0].load(Ordering::SeqCst), 1, "the endless head ends once");
+            assert_eq!(e[1].load(Ordering::SeqCst), 1, "the item behind ends once");
+            assert_eq!(*order.lock().unwrap(), vec![1], "only the item behind completes, after the head ended");
+            assert!(p.is_empty());
+        });
+    }
+
+    /// Review CR-02: an endless item (the release of a second handle) that
+    /// waits behind an endless head of its inode, and the close of the park.
+    /// In every order of the threads the head ends once (its last attempt at
+    /// the close, then `give_up`); then the endless item behind is the head,
+    /// is due at the close, runs, and completes once; `close_and_drain`
+    /// ends. (A loom run has no time, so the stall limits are not modeled.)
+    /// Threads: main + the retry thread = 2.
+    #[test]
+    fn loom_close_runs_an_endless_item_behind_an_endless_head() {
+        loom::model(|| {
+            let (e, order) = (ends(2), Arc::new(Mutex::new(Vec::new())));
+            let p = park();
+            let head = Model { id: 0, ino: 7, busy: u32::MAX, tries: 0, ends: Arc::clone(&e), order: Arc::clone(&order), endless: true };
+            p.park(Item::new(Box::new(head), None));
+            let behind = Model { id: 1, ino: 7, busy: 0, tries: 0, ends: Arc::clone(&e), order: Arc::clone(&order), endless: true };
+            assert!(p.park_behind(7, || Item::new(Box::new(behind), None)), "the second release waits behind the first one");
+            p.close_and_drain(LONG).expect("drain");
+            assert_eq!(e[0].load(Ordering::SeqCst), 1, "the endless head ends once");
+            assert_eq!(e[1].load(Ordering::SeqCst), 1, "the endless item behind ends once");
+            assert_eq!(*order.lock().unwrap(), vec![1], "only the item behind completes, after the head ended");
+            assert!(p.is_empty());
         });
     }
 }

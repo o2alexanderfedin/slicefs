@@ -24,8 +24,8 @@ use fuser::{
 
 use crate::filesystem::{SliceFsFilesystem, TTL};
 use crate::pool::{Pool, DRAIN_WAIT};
-use crate::request::RequestScope;
-use crate::retry::{retry_or_park, RetryPark};
+use crate::request::{Patience, RequestScope};
+use crate::retry::{retry_or_park, Item, Parked, RetryPark, Step};
 use crate::util::ts;
 use crate::handlers::{
     handle_create, handle_fsyncdir, handle_getattr, handle_getlk,
@@ -136,8 +136,10 @@ pub(crate) fn request_scope(fs: &SliceFsFilesystem) -> RequestScope {
 /// are the only places in this file that take the gate (test
 /// `reply_after_locks`). In a debug build, it panics when its result keeps
 /// a ranked lock alive at the reply point. The wait for the gate ends at the
-/// deadline of the request: the result is then `T::fails(EIO)` and `f` does
-/// not run.
+/// deadline of the request, after `stall_limit` with no progress of the
+/// store, or at the stop flag (also for a request with no deadline,
+/// `release` and `releasedir`): the result is then `T::fails(EIO)` and `f`
+/// does not run.
 fn serve<T: Fails>(fs: &SliceFsFilesystem, f: impl FnOnce() -> T) -> T {
     let r = match fs.gate_shared_bounded() {
         Ok(_op) => f(),
@@ -151,22 +153,188 @@ fn serve<T: Fails>(fs: &SliceFsFilesystem, f: impl FnOnce() -> T) -> T {
     r
 }
 
-/// One `release` request. It has no deadline: the kernel does not make the
-/// process wait for it, and a release that gives up at the deadline would
-/// leave the handle and its write state open. It waits for the gate as
-/// `gate_shared` does.
-fn release_request(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
-    crate::request::without_deadline(|| serve(fs, || handle_release(fs, ino, fh)))
+/// One `release` request (REL-01, D-06, D-07). It has no deadline: the
+/// kernel does not make the process wait for it, and a release that gives
+/// up at a deadline would leave the handle and its write state open.
+///
+/// - If the inode has parked items, the release goes behind them as a
+///   [`ReleaseItem`] that did not detach yet, and the reply is `Ok` at
+///   once. So the order of the requests of one inode holds.
+/// - Else the first attempt runs on this thread ([`release_attempt`]): the
+///   detach of the handle, then the finalize of the cell, in one `serve`,
+///   with the hand-back of the park (`SLOT_YIELD`). If it is busy (a busy
+///   finalize, or a gate wait that ended, SC5), the rest of the work goes
+///   to the park as a `ReleaseItem`, and the reply is `Ok` at once. The
+///   dirty bytes stay in the cell and in the write log; the item finishes
+///   the finalize later.
+/// - Any other result is the reply: `Ok`, or EIO for a finalize that failed
+///   for another reason (the dirty cell stays in the map, WR-04).
+///
+/// The kernel does not give the reply of a release to the program
+/// (`close(2)` returns the result of `flush`).
+pub(crate) fn release_request_parked(fs: &Arc<SliceFsFilesystem>, park: &RetryPark, ino: u64, fh: u64) -> EmptyResult {
+    // The time of the request: the `Release` record of the inode has it,
+    // also when a parked attempt retires the cell later.
+    let time = crate::oplog::frozen_now().unwrap_or_else(crate::filesystem::system_now);
+    let start = || Patience::start(fs.content(), fs.stall_limit(), None);
+    let item = |detached: bool, wait: Patience| {
+        let it = ReleaseItem { fs: Arc::clone(fs), ino, fh, detached, time, slot_yield: park.slot_yield(), clock: fs.clock(), parked_at: fs.clock().now(), busy: 0 };
+        Item::new(Box::new(it), Some(wait))
+    };
+    if park.park_behind(ino, || item(false, start())) {
+        return EmptyResult::Ok;
+    }
+    let mut detached = false;
+    match release_attempt(fs, park.slot_yield(), ino, fh, &mut detached, time) {
+        Some(r) => r,
+        None => {
+            fs.count_store_busy_retry();
+            eprintln!(
+                "[{}][FUSE] release of ino={ino}: the chunk store is busy; the release replies now and goes on in the background while the store makes progress",
+                ts()
+            );
+            // The stall periods of the item count from the park: the first
+            // attempt ended at its own limit (the hand-back, or the gate
+            // wait that counted `gate_deadline`), so no period counts twice.
+            park.park(item(detached, start()));
+            EmptyResult::Ok
+        }
+    }
+}
+
+/// One attempt of a release: in one `serve` (the gate wait of a release,
+/// SC5), the detach of the handle if `detached` is false (it is then set,
+/// so the handle is freed once), then the finalize of the cell of `ino`
+/// and the write-out of its `Release` record. Each attempt has the
+/// hand-back `slot_yield` and the oplog time `time` of the request.
+/// `None`: the store was busy (the busy mark of a store call, or the gate
+/// wait ended and nothing ran); the attempt can run again.
+fn release_attempt(fs: &SliceFsFilesystem, slot_yield: Option<Duration>, ino: u64, fh: u64, detached: &mut bool, time: (i64, u32)) -> Option<EmptyResult> {
+    crate::filesystem::clear_store_busy();
+    let _hand_back = storage_engine::HandBack::enter(slot_yield);
+    let _time = crate::oplog::Clock::freeze_at(time);
+    let mut ran = false;
+    let r = crate::request::without_deadline(|| {
+        serve(fs, || {
+            ran = true;
+            release_step(fs, ino, fh, detached, time)
+        })
+    });
+    // The closure did not run: the gate wait ended, and nothing was
+    // detached (SC5, D-08).
+    let busy = !ran || (matches!(r, EmptyResult::Error(libc::EIO)) && crate::filesystem::take_store_busy());
+    (!busy).then_some(r)
+}
+
+/// The work of one release attempt, with the gate held (see `release_attempt`).
+fn release_step(fs: &SliceFsFilesystem, ino: u64, fh: u64, detached: &mut bool, time: (i64, u32)) -> EmptyResult {
+    if !*detached {
+        *detached = true;
+        if fs.is_following() {
+            // A `follow` mount: the handle keeps a view, not a cell. The
+            // one-try release frees it and does no store work of the mount.
+            return handle_release(fs, ino, fh);
+        }
+        match fs.release_detach(fh) {
+            Some(crate::filesystem::Detached { write: true, .. }) => {}
+            // A read handle, or a handle that is not in the table: done.
+            _ => return EmptyResult::Ok,
+        }
+    }
+    let (r, lsn) = fs.finalize_released(ino, Some(time));
+    fs.log_write_out(lsn);
+    match r {
+        Ok(()) => EmptyResult::Ok,
+        Err(_) => EmptyResult::Error(libc::EIO),
+    }
+}
+
+/// The rest of a release on a busy store, in the park (D-06): weight 0 (the
+/// dirty bytes stay in the cell, under the dirty budget), endless (no
+/// deadline; the stall limit does not end it, see [`Parked::endless`]).
+/// Each attempt is a [`release_attempt`]; `detached` makes sure that the
+/// handle is freed once.
+pub(crate) struct ReleaseItem {
+    fs: Arc<SliceFsFilesystem>,
+    ino: u64,
+    fh: u64,
+    /// The handle is out of the table (step 1 of the release ran).
+    detached: bool,
+    /// The time of the release request (its `Release` record).
+    time: (i64, u32),
+    slot_yield: Option<Duration>,
+    /// The clock of the mount, and the time of the park on it.
+    clock: Arc<dyn storage_engine::Clock>,
+    parked_at: Duration,
+    /// The attempts in the park that ended busy.
+    busy: u32,
+}
+
+impl Parked for ReleaseItem {
+    fn attempt(&mut self) -> Step {
+        match release_attempt(&self.fs, self.slot_yield, self.ino, self.fh, &mut self.detached, self.time) {
+            None => {
+                self.busy += 1;
+                self.fs.count_store_busy_retry();
+                Step::Busy
+            }
+            Some(EmptyResult::Ok) => Step::Done,
+            Some(EmptyResult::Error(e)) => {
+                // The reply was `Ok` already. The dirty cell stays in the
+                // map (WR-04): the next open and last release, or the
+                // unmount, store it.
+                eprintln!("[{}][FUSE] release of ino={}: the finalize failed with errno {e} (not a busy store); the dirty bytes stay for the next release or the unmount", ts(), self.ino);
+                Step::Done
+            }
+        }
+    }
+
+    fn give_up(self: Box<Self>) {
+        eprintln!(
+            "[{}][FUSE] release of ino={}: the park ends (a stop or the unmount) after {:.1} s ({} new tries); the dirty bytes stay for the unmount{}",
+            ts(),
+            self.ino,
+            self.clock.now().saturating_sub(self.parked_at).as_secs_f64(),
+            self.busy,
+            if self.detached { "" } else { ", and the handle stays open" }
+        );
+    }
+
+    fn ino(&self) -> u64 {
+        self.ino
+    }
+
+    fn weight(&self) -> usize {
+        0
+    }
+
+    fn endless(&self) -> bool {
+        true
+    }
 }
 
 /// One `releasedir` request: no deadline, for the same reason as
-/// `release_request`.
-fn releasedir_request(fs: &SliceFsFilesystem, fh: u64) -> Result<(), i32> {
+/// `release_request_parked`. Its wait for the gate ends as the wait of a
+/// release attempt does. It has no park (A8). Then it frees the handle with no gate and gives
+/// `Ok` (SC5, D-08, decision A8 of Plan 71-05): `release_dir_handle`
+/// changes no state that a commit cut reads. It removes the resume cursor
+/// of the handle (`dir_cursors`, a short lock that no commit takes). On a
+/// `follow` mount it removes the view of the handle (`dir_views`) and can
+/// drop the last user of an old view: that drop closes the read-only front
+/// of that view (its hold on its commit), not the front of the mount, and a
+/// `follow` mount refuses changes, so it makes no commit. So no handle
+/// leaks when the gate wait ends.
+pub(crate) fn releasedir_request(fs: &SliceFsFilesystem, fh: u64) -> Result<(), i32> {
     crate::request::without_deadline(|| {
-        serve(fs, || {
+        let served = serve(fs, || {
             fs.release_dir_handle(fh);
             Ok(())
-        })
+        });
+        if served.is_err() {
+            // Only the gate wait can fail: the handler gives `Ok`.
+            fs.release_dir_handle(fh);
+        }
+        Ok(())
     })
 }
 
@@ -383,8 +551,10 @@ impl Filesystem for MountedFs {
         // It is set before the pool drain and the park drain (not in
         // `shutdown`, whose `is_shut_down` comes after both drains). Only the
         // own part is set, so the other mounts of the store process go on.
-        // The final commit after the drains runs with the flag set; Phase 70
-        // decides how it waits.
+        // The final commit after the drains runs with the flag set. Its retry
+        // does not read the flag: on a busy store it tries again while the
+        // store makes progress and ends after the stall limit with no
+        // progress (D-17 of Phase 71). A second stop signal ends the process.
         self.fs.stop_flag().stop_own();
         // The reader has ended, so no new job comes. Run every queued job and
         // join the workers first: the destroy work assumes that no request
@@ -591,10 +761,12 @@ impl Filesystem for MountedFs {
         reply: ReplyEmpty,
     ) {
         let (ino, fh, flags, owner) = (ino.0, fh.0, _flags.0, _lock_owner.map(|l| l.0));
-        let fs = Arc::clone(&self.fs);
+        let (fs, park) = (Arc::clone(&self.fs), Arc::clone(&self.park));
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] release: ENTRY ino={}, fh={}, flush={}, flags={:#x}, lock_owner={:?}", ts(), ino, fh, flush, flags, owner);
-            match release_request(&fs, ino, fh) {
+            // On a busy store the release parks the rest of its work and
+            // replies `Ok` at once (REL-01, D-06).
+            match release_request_parked(&fs, &park, ino, fh) {
                 EmptyResult::Ok => {
                     fuse_trace!("[{}][FUSE] release: EXIT ino={}, fh={} -> ok", ts(), ino, fh);
                     reply.ok();
@@ -1622,8 +1794,8 @@ mod tests {
     }
 
     /// A release after a passed deadline still finishes: with the gate held
-    /// by another thread for a short while, `release_request` waits for it,
-    /// returns Ok, and the write handle is gone (a deadline-bound `serve`
+    /// by another thread for a short while, `release_request_parked` waits
+    /// for it, returns Ok with nothing parked, and the write handle is gone (a deadline-bound `serve`
     /// would give EIO at once and leave the handle open). The holder gives the
     /// gate up when the releaser reports it is done, or after 200 ms.
     #[test]
@@ -1636,10 +1808,11 @@ mod tests {
             CreateResult::Error(e) => panic!("create failed: {e}"),
         };
         assert!(fs.handle(fh).is_some(), "the write handle is open");
+        let park = RetryPark::start_for_fs(Arc::new(crate::pool::Progress::default()), &fs).unwrap();
         let held = std::sync::Barrier::new(2);
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let (r, dir_r) = std::thread::scope(|sc| {
-            let (fs, held) = (&fs, &held);
+            let (fs, held, park) = (&fs, &held, &park);
             sc.spawn(move || {
                 let _x = fs.gate_exclusive();
                 held.wait();
@@ -1650,7 +1823,7 @@ mod tests {
             let releaser = sc.spawn(move || {
                 let _scope = RequestScope::enter(fs.clock(), Duration::ZERO);
                 let dh = fs.alloc_dir_handle();
-                let r = release_request(fs, ino, fh);
+                let r = release_request_parked(fs, park, ino, fh);
                 let dir_r = releasedir_request(fs, dh);
                 let _ = done_tx.send(());
                 (r, dir_r)
@@ -1660,6 +1833,7 @@ mod tests {
         assert!(matches!(r, EmptyResult::Ok), "release finished: {r:?}");
         assert_eq!(dir_r, Ok(()), "releasedir finished");
         assert!(fs.handle(fh).is_none(), "the write handle is freed");
+        assert!(park.is_empty(), "nothing is parked");
     }
 
     /// A result that keeps a ranked entry alive (for the test below).
