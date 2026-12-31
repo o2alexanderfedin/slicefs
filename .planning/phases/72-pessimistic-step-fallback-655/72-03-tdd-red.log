@@ -46,8 +46,8 @@ error: test failed, to rerun pass `-p slicefs-cli --lib`
 
 # 72-03 Task 2: red run against the base of the store option (store_options has no --step-fallback line; the helper step_fallback(config) exists).
 # run: cargo test -p slicefs-cli --lib cmd::mount::tests::a_whole_store_value
-   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/slicefs)
-   Compiling slicefs-cli v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/slicefs-cli)
+   Compiling slicefs v2.9.2 (crates/slicefs)
+   Compiling slicefs-cli v2.9.2 (crates/slicefs-cli)
 635 | pub(crate) struct cuse_init_in {
 644 | pub(crate) struct cuse_init_out {
 689 | pub(crate) struct fuse_ioctl_iovec {
@@ -69,7 +69,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 89 filtered out;
 error: test failed, to rerun pass `-p slicefs-cli --lib`
 
 # run: cargo test -p slicefs --lib mount::tests::the_step_fallback_comes_from mount::tests::a_join_with_another_whole_store_value
-   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/slicefs)
+   Compiling slicefs v2.9.2 (crates/slicefs)
 635 | pub(crate) struct cuse_init_in {
 644 | pub(crate) struct cuse_init_out {
 689 | pub(crate) struct fuse_ioctl_iovec {

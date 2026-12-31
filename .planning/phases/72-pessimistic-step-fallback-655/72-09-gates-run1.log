@@ -1,5 +1,5 @@
 # HEAD e79330e006b0d3ed8675ff08356284d92ed7fd1f
-# TREE /Users/alexanderfedin/projects/slicefs-wt-72
+# TREE <worktree>
 # date 2026-12-30T11:02:23Z
 # git status --short: []
 ## build
@@ -195,7 +195,7 @@ test a_second_writer_with_a_sibling ... ok
 test a_collector ... ok
 exit=124 secs=591
 FAIL timeout 590 cargo test -p storage-engine --test each_step
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/storage-engine)
+   Compiling storage-engine v2.9.2 (crates/storage-engine)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.68s
      Running tests/each_step.rs (target/debug/deps/each_step-d249568b4d313245)
 
@@ -1778,15 +1778,15 @@ warning: struct `fuse_notify_retrieve_in` is never constructed
     |                   ^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `fuser` (lib) generated 5 warnings
-    Checking object-core v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/object-core)
-    Checking storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/storage-engine)
-    Checking chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/chunk-store)
-    Checking storage-s3 v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/storage-s3)
-    Checking index-bench v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/benchmarks/index-bench)
-    Checking prolly v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/prolly)
-    Checking storage-cli v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/storage-cli)
-    Checking metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/metadata)
-    Checking prolly-bench v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/benchmarks/prolly-bench)
+    Checking object-core v2.9.2 (crates/object-core)
+    Checking storage-engine v2.9.2 (crates/storage-engine)
+    Checking chunk-store v2.9.2 (crates/chunk-store)
+    Checking storage-s3 v2.9.2 (crates/storage-s3)
+    Checking index-bench v2.9.2 (benchmarks/index-bench)
+    Checking prolly v2.9.2 (crates/prolly)
+    Checking storage-cli v2.9.2 (crates/storage-cli)
+    Checking metadata v2.9.2 (crates/metadata)
+    Checking prolly-bench v2.9.2 (benchmarks/prolly-bench)
 error: very complex type used. Consider factoring parts into `type` definitions
     --> crates/slicefs/src/patient_wait_tests.rs:4148:32
      |
@@ -1814,10 +1814,10 @@ exit=1 secs=65
 FAIL timeout 590 scripts/safety/model.sh
 
 warning: `fuser` (lib) generated 5 warnings
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/storage-engine)
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/chunk-store)
-   Compiling prolly v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/prolly)
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/metadata)
+   Compiling storage-engine v2.9.2 (crates/storage-engine)
+   Compiling chunk-store v2.9.2 (crates/chunk-store)
+   Compiling prolly v2.9.2 (crates/prolly)
+   Compiling metadata v2.9.2 (crates/metadata)
 warning: ignoring -C extra-filename flag due to -o flag
 
 error[E0433]: cannot find `patient_wait_tests` in the crate root

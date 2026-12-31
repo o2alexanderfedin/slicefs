@@ -3,7 +3,7 @@
  M crates/slicefs-cli/tests/step_fallback.rs
 # kind: red before the change of 72-04 (switch to an overlay: no locked twin yet)
 # cmd: timeout 590 cargo test -p slicefs-cli --test step_fallback -- --test-threads=1 sites_a_switch_
-   Compiling slicefs-cli v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/slicefs-cli)
+   Compiling slicefs-cli v2.9.2 (crates/slicefs-cli)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 14.94s
      Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
 running 4 tests
@@ -46,7 +46,7 @@ error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
  M crates/slicefs-cli/tests/step_fallback.rs
 # kind: red before the change of 72-04 (the cap step has no locked twin yet)
 # cmd: timeout 590 cargo test -p slicefs-cli --test step_fallback -- --test-threads=1 sites_a_cap_
-   Compiling slicefs-cli v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/slicefs-cli)
+   Compiling slicefs-cli v2.9.2 (crates/slicefs-cli)
 419 | fn steps_val(fs: &SliceFsFilesystem, key: &str) -> u64 {
     Finished `test` profile [unoptimized + debuginfo] target(s) in 3.89s
      Running tests/step_fallback.rs (target/debug/deps/step_fallback-f3bc4368aeb13e81)
@@ -90,7 +90,7 @@ error: test failed, to rerun pass `-p slicefs-cli --test step_fallback`
  M crates/slicefs-cli/tests/step_fallback.rs
 # kind: red before the change of 72-04 (the gap step, the content check and the append size read have no locked twin; the interim exit is still there)
 # cmd: timeout 590 cargo test -p slicefs-cli --test step_fallback -- --test-threads=1 sites_a_gap_ policy_after_20_
-   Compiling slicefs-cli v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/slicefs-cli)
+   Compiling slicefs-cli v2.9.2 (crates/slicefs-cli)
 536 | struct Gap {
 ...
 543 |     before: BusySnapshot,

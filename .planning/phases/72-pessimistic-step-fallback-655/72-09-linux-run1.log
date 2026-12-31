@@ -1,7 +1,7 @@
 # wait for /tmp/slicefs-linux-run.lock from 2026-12-30T11:02:25Z
 # lock taken 2026-12-30T11:02:25Z after 0 s
 # HEAD e79330e006b0d3ed8675ff08356284d92ed7fd1f
-# TREE /Users/alexanderfedin/projects/slicefs-wt-72
+# TREE <worktree>
 # SLICEFS_TARGET_VOL=slicefs-target-4026934643
 # docker ps --filter ancestor=slicefs-fusetest: 0 ; --filter volume=slicefs-target-4026934643: 0
 # touched 393 files (.rs and Cargo.toml under crates/); git status --short: []

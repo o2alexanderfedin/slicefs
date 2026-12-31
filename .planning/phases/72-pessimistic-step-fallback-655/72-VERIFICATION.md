@@ -55,7 +55,7 @@ human_verification:
 **Verified:** 2026-12-30T09:36:13Z
 **Status:** gaps_found (one FAILED truth: store read errors through the locked twins; one partial: other files can wait through the namespace stripe; one mechanical gap: a renamed stress case; plus three owner items)
 **Re-verification:** No (initial verification)
-**Tree:** /Users/alexanderfedin/projects/slicefs-wt-72, code at c48e2ed2 (HEAD later moved to 7ebceadf and 747072e2, which change only 72-REVIEW.md), base develop 6bec6f9e. No file under crates, scripts, docs or Cargo.lock changed after the gate head 80c9ab9a (only planning docs commits after it).
+**Tree:** <worktree>, code at c48e2ed2 (HEAD later moved to 7ebceadf and 747072e2, which change only 72-REVIEW.md), base develop 6bec6f9e. No file under crates, scripts, docs or Cargo.lock changed after the gate head 80c9ab9a (only planning docs commits after it).
 
 ## Goal Achievement
 

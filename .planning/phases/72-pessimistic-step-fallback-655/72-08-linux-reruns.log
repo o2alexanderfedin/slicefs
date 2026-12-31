@@ -4,7 +4,7 @@
 ########## RUN 3
 # RUN 3: run.sh all under /tmp/slicefs-linux-run.lock (orchestrator rerun)
 # HEAD 84c4bc27a4efefc43c943346c0f8cfec13fe9086
-# TREE /Users/alexanderfedin/projects/slicefs-wt-72
+# TREE <worktree>
 # START 2026-12-30T07:52:37Z lock waited 1 s
 ...08:08:38Z MON adoring_chatterjee slicefs-fusetest
 .07:58:37Z MON vigorous_dubinsky slicefs-fusetest
@@ -23,7 +23,7 @@ test result: FAILED. 862 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 ########## RUN 4
 # RUN 4: run.sh all under /tmp/slicefs-linux-run.lock (orchestrator rerun)
 # HEAD 84c4bc27a4efefc43c943346c0f8cfec13fe9086
-# TREE /Users/alexanderfedin/projects/slicefs-wt-72
+# TREE <worktree>
 # START 2026-12-30T08:16:30Z lock waited 1 s
 .................................09:05:01Z MON charming_booth slicefs-fusetest
 ...............08:44:57Z MON charming_booth slicefs-fusetest

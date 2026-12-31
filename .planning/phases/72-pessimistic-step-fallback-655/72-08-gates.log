@@ -1,5 +1,5 @@
 # HEAD a8ec2b4fd84286e75f395d689b8c9b182dcef51a
-# TREE /Users/alexanderfedin/projects/slicefs-wt-72
+# TREE <worktree>
 # date 2026-12-30T03:27:11Z
 ## Task 1 step 1: doc sweep (D-01), git grep STEP_TRIES and 'in a row'
 crates/slicefs/src/filesystem.rs:24:use crate::step_policy::{After, StepDecision, StepPolicy, STEP_FALLBACK_AFTER_DEFAULT, STEP_TRIES};
@@ -69,16 +69,16 @@ $ timeout 590 cargo test -p slicefs -p slicefs-cli -p storage-engine -p chunk-st
   Executable tests/writer_get.rs (target/debug/deps/writer_get-e041090667898c7c)
 exit=0
 ## Task 1 step 3: the phase's own targets (one cargo each, timeout 590)
-   Compiling pools v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/pools)
-   Compiling fuser v0.19.0 (/Users/alexanderfedin/projects/slicefs-wt-71/vendor/fuser)
-   Compiling slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs)
-   Compiling storage v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage)
-   Compiling slicefs-traits v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/slicefs-traits)
-   Compiling object-core v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/object-core)
-   Compiling storage-engine v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/storage-engine)
-   Compiling chunk-store v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/chunk-store)
-   Compiling prolly v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/prolly)
-   Compiling metadata v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-71/crates/metadata)
+   Compiling pools v2.9.2 (<home>/projects/slicefs-wt-71/crates/pools)
+   Compiling fuser v0.19.0 (<home>/projects/slicefs-wt-71/vendor/fuser)
+   Compiling slicefs v2.9.2 (<home>/projects/slicefs-wt-71/crates/slicefs)
+   Compiling storage v2.9.2 (<home>/projects/slicefs-wt-71/crates/storage)
+   Compiling slicefs-traits v2.9.2 (<home>/projects/slicefs-wt-71/crates/slicefs-traits)
+   Compiling object-core v2.9.2 (<home>/projects/slicefs-wt-71/crates/object-core)
+   Compiling storage-engine v2.9.2 (<home>/projects/slicefs-wt-71/crates/storage-engine)
+   Compiling chunk-store v2.9.2 (<home>/projects/slicefs-wt-71/crates/chunk-store)
+   Compiling prolly v2.9.2 (<home>/projects/slicefs-wt-71/crates/prolly)
+   Compiling metadata v2.9.2 (<home>/projects/slicefs-wt-71/crates/metadata)
 warning: struct `cuse_init_in` is never constructed
    --> vendor/fuser/src/ll/fuse_abi.rs:635:19
     |
@@ -290,7 +290,7 @@ warning: struct `fuse_notify_retrieve_in` is never constructed
     |                   ^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `fuser` (lib) generated 5 warnings
-    Checking prolly-bench v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/benchmarks/prolly-bench)
+    Checking prolly-bench v2.9.2 (benchmarks/prolly-bench)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.65s
 CLIPPY os=Darwin toolchain=stable result=ok
 UNSAFE files=38 tokens=184 result=ok
@@ -1021,9 +1021,9 @@ PASS -p slicefs-cli --example gen_assets (test result: ok. 1 passed; 0 failed; 0
 
 ## Task 2 step 2 and 4: workspace check, docs commands
 $ timeout 590 cargo check --workspace --all-targets
-    Checking slicefs v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/slicefs)
-    Checking slicefs-cli v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/crates/slicefs-cli)
-    Checking prolly-bench v2.9.2 (/Users/alexanderfedin/projects/slicefs-wt-72/benchmarks/prolly-bench)
+    Checking slicefs v2.9.2 (crates/slicefs)
+    Checking slicefs-cli v2.9.2 (crates/slicefs-cli)
+    Checking prolly-bench v2.9.2 (benchmarks/prolly-bench)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 33.21s
 exit=0
 $ cargo build -q -p slicefs-cli && python3 -I scripts/docs-check.py commands target/debug/slicefs

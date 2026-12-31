@@ -1,7 +1,7 @@
 # NOTE: runs that are NOT used (kept out of this file): (1) the first run.sh all (exit=1: multi-mount, a mount of branch main not mounted after 20 s) and a multi-mount rerun (same cause), while the Docker VM was loaded by CI smoke containers; (2) a cli-test run that started at the same second as a Phase 71 run on the same target volume (coordinator: invalid, both containers stopped). The two runs below are the valid ones: no other slicefs-fusetest container ran during them (MON lines).
 # ===== RUN 1: run.sh all =====
 # HEAD 80c9ab9a744526e13485c1ea013b29b7cfd54245
-# TREE /Users/alexanderfedin/projects/slicefs-wt-72
+# TREE <worktree>
 # date 2026-12-30T05:43:11Z
 # SLICEFS_TARGET_VOL=slicefs-target-4026934643
 # waiting: 1 test container(s) run (minute 0)
@@ -2755,7 +2755,7 @@ quick-start: 9 commands run and compared, ok
 exit=0
 # ===== RUN 2: run.sh cli-test step_fallback --format pretty (taken under /tmp/slicefs-linux-run.lock; the test names are printed; the quiet form of this run printed 57 passed too) =====
 # HEAD 80c9ab9a744526e13485c1ea013b29b7cfd54245
-# TREE /Users/alexanderfedin/projects/slicefs-wt-72
+# TREE <worktree>
 # date 2026-12-30T07:39:58Z
 # SLICEFS_TARGET_VOL=slicefs-target-4026934643
 # waiting: 1 test container(s) run (minute 0)

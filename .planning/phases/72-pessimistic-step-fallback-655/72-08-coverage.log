@@ -1,5 +1,5 @@
 # HEAD 80c9ab9a744526e13485c1ea013b29b7cfd54245
-# TREE /Users/alexanderfedin/projects/slicefs-wt-72
+# TREE <worktree>
 # date 2026-12-30T04:38:32Z
 # SLICEFS_TARGET_VOL=slicefs-target-4026934643
 # docker ps at start (all containers; the CI runner containers do not run the image slicefs-fusetest and mount neither the target volume nor this tree):
@@ -252,7 +252,7 @@ exit=0
 ## Proof that this run used this tree's code (T-72-22)
 # nextest runs with --status-level fail, so the test names are not printed. The lcov file that this run wrote to the target volume (timestamps 04:47Z, the end of this run) holds step_policy.rs, a file that exists only in this tree, and counted calls of this phase's functions. Read-only docker run, own log below (HEAD 80c9ab9a).
 # HEAD 80c9ab9a744526e13485c1ea013b29b7cfd54245
-# TREE /Users/alexanderfedin/projects/slicefs-wt-72
+# TREE <worktree>
 # date 2026-12-30T04:49:37Z
 # SLICEFS_TARGET_VOL=slicefs-target-4026934643
 # docker ps at start (all containers; the CI runner containers do not run the image slicefs-fusetest and mount neither the target volume nor this tree):
