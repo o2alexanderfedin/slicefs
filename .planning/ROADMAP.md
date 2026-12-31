@@ -297,8 +297,6 @@ Release `v2.8.0` (2026-12-23), tagged by `release.yml` on `main`; it has Phases 
 - [x] **Phase 69: Patient waiters in the mount** - step wait, request deadline, commit gate and parked-queue space wait while the store makes progress (#655, #422 wait cases) (completed 2026-12-25)
 - [x] **Phase 70: Engine slot wait (#734)** - a put of a pack of many objects waits for slots while uploads finish; `Busy` only after the stall limit (completed 2026-12-26)
 - [x] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss (completed 2026-12-29)
-- [ ] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
-- [ ] **Phase 71: Release, replay and commit on a busy store (#422)** - release, replay and commit wait and try again, with no data loss
 - [x] **Phase 72: Pessimistic step fallback (#655)** - after K dropped steps the write runs its step with the cell locked and finishes
 - [ ] **Phase 73: Close #170 and docs** - S7 and a slow disk give no EIO; `docs/user/limits.md` says what a wait is and how to leave a stuck store
 
@@ -461,7 +459,7 @@ Plans:
   2. After K dropped steps (default 3, key `write.step_fallback` in `Config` with `off` or a number, injected through `App`) the step runs with the cell locked; `off` keeps the old behavior (STEP-01).
   3. `slicefs stats` shows the dropped steps and the fallbacks, and a test sees both counters go up (STEP-02).
   4. A reader of another file is not blocked while file A falls back; a writer plus an fsync loop on one file gives no EIO; the rank checker and the stress harness (`drop_every`) show no deadlock (STEP-03).
-**Plans**: 9/9 plans executed
+**Plans**: 9/10 plans executed
 
 Plans:
 **Wave 1**
@@ -490,6 +488,9 @@ Plans:
 
 **Wave 9**
 - [x] 72-09-PLAN.md — gap closure of the review and the verification: CR-01 (a read error is an errno), WR-01 (no stripe held while a cell is awaited), WR-02, WR-04, IN-03, IN-06, the concurrent SC4 case, docs
+
+**Wave 10**
+- [ ] 72-10-PLAN.md — after the rebase onto develop (Phase 71 merged): `#[non_exhaustive]` on `StepFallback` and `StepDecision`, a stop ends the slot wait of a locked step, the unmount note in whats-new, gates on the final head
 
 ### Phase 73: Close #170 and docs
 

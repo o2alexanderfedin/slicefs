@@ -108,12 +108,6 @@
 | REL-01 | Phase 71 | Complete |
 | REL-02 | Phase 71 | Complete |
 | REL-03 | Phase 71 | Complete |
-| STEP-01 | Phase 72 | Pending |
-| STEP-02 | Phase 72 | Pending |
-| STEP-03 | Phase 72 | Pending |
-| REL-01 | Phase 71 | Pending |
-| REL-02 | Phase 71 | Partial (#793) |
-| REL-03 | Phase 71 | Pending |
 | STEP-01 | Phase 72 | Complete |
 | STEP-02 | Phase 72 | Complete |
 | STEP-03 | Phase 72 | Complete |

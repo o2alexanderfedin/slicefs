@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v2.10
 milestone_name: Writes do not fail under load
-current_phase: 71
-current_phase_name: "Release, replay and commit on a busy store (#422)"
-status: planning
-stopped_at: Completed 72-09-PLAN.md
-last_updated: "2026-12-30T14:21:36.530Z"
-last_activity: 2026-12-26
-last_activity_desc: Phase 70 complete, transitioned to Phase 71
-state_head: 2133ca654fc76467e3561fc13baab4975684e058
+current_phase: 72
+current_phase_name: "Pessimistic step fallback (#655)"
+status: executing
+stopped_at: "Phase 72 rebased onto develop cfd4533e (Phase 71 merged); 72-10 next"
+last_updated: "2026-12-30T20:30:00.000Z"
+last_activity: 2026-12-30
+last_activity_desc: Phase 72 rebased onto develop cfd4533e after the merge of Phase 71 (#893)
+state_head: cfd4533e
 progress:
   total_phases: 7
-  completed_phases: 1
-  total_plans: 31
-  completed_plans: 31
-  percent: 14
+  completed_phases: 5
+  total_plans: 49
+  completed_plans: 48
+  percent: 71
 ---
 
 # Project State
@@ -29,10 +29,10 @@ See: .planning/PROJECT.md (updated 2026-12-23)
 
 ## Current Position
 
-Phase: 71 (Release, replay and commit on a busy store (#422)) — COMPLETE
-Plan: 18 (71-18: a later wait on a store with no progress since a give-up ends at once; 71-17 was the seed flake fix with no plan file)
-Status: Phase complete; branch gsd/phase-71-busy-store, not pushed, no PR
-Last activity: 2026-12-30 — 71-18: the give-up state of a store (engine), OwnStall for the final commit of the unmount, the activity count (#851 gap); all gates on the final head ed5985ed (rebased onto develop 9295e7b9)
+Phase: 72 (Pessimistic step fallback (#655)) — EXECUTING
+Plan: 10 (72-10: `#[non_exhaustive]` on the public step enums, a stop ends the slot wait of a locked step, the unmount note)
+Status: Plans 72-01 to 72-09 complete; branch gsd/phase-72-step-fallback rebased onto develop cfd4533e (Phase 71 merged, #893); no PR
+Last activity: 2026-12-30 — rebase of Phase 72 onto develop: Phase 71 (MetaError::Busy, slot_stall, the give-up state, OwnStall) and the step fallback kept
 
 
 ## Performance Metrics
@@ -470,7 +470,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-30T14:21:34.963Z
-Stopped at: Completed 72-09-PLAN.md
+Stopped at: Phase 72 rebased onto develop cfd4533e; 72-10 next
 Resume file: None
 
 ## Operator Next Steps
